@@ -56,9 +56,9 @@ public actor CompanionTurnPlayback {
         let task = Task {
             let initial = try await controller.resolveTurn(reference)
             try admission.bind(initial, token: token)
-            let pcm = try await media.resolvePCM(.init(nativeStoreID: reference.nativeStoreID, identity: initial.sourceIdentity))
+            let pcm = try await media.resolvePCM(.init(nativeStoreID: reference.nativeStoreID, source: initial.source, identity: initial.sourceIdentity))
             let current = try await controller.resolveTurn(reference)
-            guard CompanionController.sameWire(initial.sourceIdentity, current.sourceIdentity),
+            guard initial.source == current.source, CompanionController.sameWire(initial.sourceIdentity, current.sourceIdentity),
                   initial.firstPassReferences == current.firstPassReferences else { throw CompanionError.staleEvidence }
             try Task.checkCancellation(); try admission.check(token)
             return Selection(turn: current, pcm: pcm)

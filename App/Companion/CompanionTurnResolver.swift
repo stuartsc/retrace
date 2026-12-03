@@ -8,7 +8,7 @@ enum CompanionTurnResolver {
         guard reference.nativeStoreID == batch.nativeStoreID, reference.jobID == batch.jobID,
               batch.turnReferences.indices.contains(reference.turnIndex),
               batch.turnReferences[reference.turnIndex] == reference,
-              batch.enhancement.turns.indices.contains(reference.turnIndex), !batch.firstPassReferences.isEmpty else { throw CompanionError.staleEvidence }
+              batch.enhancement.turns.indices.contains(reference.turnIndex), batch.hasMatchingTrackReferences else { throw CompanionError.staleEvidence }
         let turn = batch.enhancement.turns[reference.turnIndex], source = batch.enhancement.sourceIdentity
         guard source.isValid, turn.start.isFinite, turn.end.isFinite, turn.start >= 0, turn.start < turn.end,
               turn.end <= Double(source.sampleCount) / 16000 else { throw CompanionError.invalidPayload }
@@ -29,6 +29,7 @@ enum CompanionTurnResolver {
         else { status = .unknown; label = turn.speakerLabel }
         return .init(reference: reference, turn: turn, sourceIdentity: selected, displayLabel: label, speakerStatus: status,
             firstPassText: batch.firstPassText, firstPassSourceIdentity: batch.firstPassSourceIdentity,
-            firstPassReferences: batch.firstPassReferences, sourceDependencies: batch.sourceDependencies)
+            firstPassReferences: batch.firstPassReferences, sourceDependencies: batch.sourceDependencies,
+            source: batch.enhancement.captureTrack)
     }
 }

@@ -38,7 +38,7 @@ extension ContextDatabase {
     }
     /// Called inside the NEW manifest's registration transaction. Never enroll old retries.
     func enrollCompanionManifest(_ manifest: AudioMediaManifest) throws {
-        guard manifest.source == .microphone, let current = try activeCompanionEnrollment() else { return }
+        guard manifest.source.isNativeCaptureTrack, let current = try activeCompanionEnrollment() else { return }
         try run("INSERT INTO companion_batch_candidates(manifest_id,enrollment_id,revision,state) VALUES(?,?,?,'waiting')",
             [.text(manifest.id.uuidString), .text(current.id.uuidString), .text(UUID().uuidString)])
     }

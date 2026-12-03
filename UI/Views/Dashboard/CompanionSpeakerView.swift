@@ -27,7 +27,7 @@ struct CompanionSpeakerView: View {
                     ForEach(presentations, id: \.jobID) { presentation in
                         VStack(alignment: .leading, spacing: 9) {
                             let source = presentation.enhancement.sourceIdentity
-                            Text("Recording around \(source.approximateOrigin.addingTimeInterval(Double(source.startSample) / Double(source.sampleRate)).formatted(date: .abbreviated, time: .standard))")
+                            Text("\(presentation.enhancement.captureTrack.displayName) · \(source.approximateOrigin.addingTimeInterval(Double(source.startSample) / Double(source.sampleRate)).formatted(date: .abbreviated, time: .standard))")
                                 .font(.headline)
                             ForEach(Array(presentation.enhancement.turns.enumerated()), id: \.offset) { _, turn in
                                 let correction = presentation.corrections.first { $0.speakerID == turn.speakerID }

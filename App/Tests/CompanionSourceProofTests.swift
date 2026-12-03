@@ -7,6 +7,54 @@ import XCTest
 @testable import App
 
 final class CompanionSourceProofTests: XCTestCase {
+    func testMacAudioKeepsItsTrackAcrossQualityRequestsAndRejectsResultsFromAnotherSource() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try await Fixture.make(root)
+        let rows = try await fixture.insertFirstPass(source: .system)
+        let request = try fixture.request(rows, source: .system)
+        try await fixture.reader.revalidate(request)
+        let payload = try CompanionWire.encode(request)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        XCTAssertEqual((fields["speaker"] as? [String: Any])?["source"] as? String, "system")
+        let speaker = try XCTUnwrap(request.speaker), id = CompanionWire.digest(payload)
+        XCTAssertThrowsError(try fixture.request(rows, source: .microphone))
+        func result(_ track: AudioSource?) throws -> CompanionResult {
+            var enrichment: [String: Any] = ["sourceIdentity": try JSONSerialization.jsonObject(with: CompanionWire.encode(speaker.sourceIdentity)),
+                "firstPassSHA256": CompanionWire.digest(Data(speaker.firstPassText.utf8)), "enhancedText": "Authored voice",
+                "turns": [], "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "a", count: 64)]
+            enrichment["source"] = track?.rawValue
+            let envelope: [String: Any] = ["version": 1, "sourceStoreID": fixture.native.uuidString, "kind": "speaker",
+                "jobID": id, "speakerEnrichment": enrichment]
+            return try CompanionWire.decode(CompanionResult.self, data: JSONSerialization.data(withJSONObject: envelope), limit: 4096)
+        }
+        XCTAssertNoThrow(try CompanionWire.validate(result(.system), request: request, id: id))
+        XCTAssertThrowsError(try CompanionWire.validate(result(nil), request: request, id: id))
+        XCTAssertThrowsError(try CompanionWire.validate(result(.microphone), request: request, id: id))
+        try await fixture.close()
+    }
+
+    func testLegacyMicrophoneRequestsReencodeByteForByteWithoutAnAddedTrack() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try await Fixture.make(root)
+        let rows = try await fixture.insertFirstPass()
+        let request = try fixture.request(rows)
+        let bytes = try CompanionWire.encode(request)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        var speaker = try XCTUnwrap(fields["speaker"] as? [String: Any])
+        XCTAssertNil(speaker.removeValue(forKey: "source"))
+        fields["speaker"] = speaker
+        let legacy = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
+        let decoded = try CompanionWire.decode(CompanionJobRequest.self, data: legacy, limit: 4096)
+        XCTAssertEqual(decoded.speaker?.captureTrack, .microphone)
+        XCTAssertEqual(try CompanionWire.encode(decoded), bytes)
+        XCTAssertEqual(CompanionWire.digest(legacy), CompanionWire.digest(bytes))
+        try await fixture.close()
+    }
+
     func testOriginalFirstPassSurvivesHigherPassAndReopenButMutationRevokesIt() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -156,23 +204,23 @@ final class CompanionSourceProofTests: XCTestCase {
                 recall: recall, admission: {}, validateSpeaker: { _, _ in })
             return .init(database: database, adapter: adapter, reader: reader, audio: audio, native: native)
         }
-        func insertFirstPass() async throws -> [AudioTranscription] {
+        func insertFirstPass(source: AudioSource = .microphone) async throws -> [AudioTranscription] {
             _ = try await audio.insertTranscription(sessionID: nil, text: "Original first sentence",
-                startTime: time, endTime: time.addingTimeInterval(1), source: .microphone, confidence: nil,
+                startTime: time, endTime: time.addingTimeInterval(1), source: source, confidence: nil,
                 words: [], audioPath: batch, transcriptionPass: 1, batchAudioPath: batch)
             _ = try await audio.insertTranscription(sessionID: nil, text: "Original second sentence",
-                startTime: time.addingTimeInterval(1), endTime: time.addingTimeInterval(2), source: .microphone,
+                startTime: time.addingTimeInterval(1), endTime: time.addingTimeInterval(2), source: source,
                 confidence: nil, words: [], audioPath: batch, transcriptionPass: 1, batchAudioPath: batch)
             return try await audio.getContextBatchEntries(batchAudioPath: batch)
         }
-        func request(_ rows: [AudioTranscription]) throws -> CompanionJobRequest {
+        func request(_ rows: [AudioTranscription], source: AudioSource = .microphone) throws -> CompanionJobRequest {
             let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
                 startSample: 0, sampleCount: 32000, sampleRate: 16000, approximateOrigin: time)
             return .init(sourceStoreID: native, observedAt: time,
                 speaker: .init(sourceIdentity: identity, firstPassText: rows.map(\.text).joined(separator: "\n"),
                     media: [.init(sha256: String(repeating: "a", count: 64), byteCount: 128,
                         mediaID: String(repeating: "b", count: 64), offsetSamples: 0, countSamples: 32000, sourceStartSample: 0)],
-                    firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native)))
+                    firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native, source: source), source: source))
         }
         func close() async throws { await reader.close(); await adapter.shutdown(); try await database.close() }
     }

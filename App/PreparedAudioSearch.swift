@@ -15,7 +15,7 @@ extension AppCoordinator {
             var extras: [AudioSearchHit] = [], covered = Set<Int64>(), omitted = enriched.incomplete
             for value in enriched.items {
                 try Task.checkCancellation()
-                guard let proof = value.firstPassReferences.first else { omitted = true; continue }
+                guard value.hasMatchingTrackReferences, let proof = value.firstPassReferences.first else { omitted = true; continue }
                 do {
                     let record = try await reader.resolveTranscript(proof)
                     let source = value.enhancement.sourceIdentity

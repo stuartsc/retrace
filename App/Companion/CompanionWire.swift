@@ -44,6 +44,7 @@ enum CompanionWire {
             }
         } else if let source = request.speaker {
             guard let enhanced = result.speakerEnrichment, result.contextProposal == nil,
+                  enhanced.captureTrack == source.captureTrack, source.captureTrack.isNativeCaptureTrack,
                   enhanced.sourceIdentity == source.sourceIdentity,
                   enhanced.firstPassSHA256 == digest(Data(source.firstPassText.utf8)),
                   !enhanced.automaticNamesCalibrated, enhanced.turns.count <= 4096 else { throw CompanionError.invalidPayload }

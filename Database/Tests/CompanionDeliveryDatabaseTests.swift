@@ -120,6 +120,41 @@ final class CompanionDeliveryDatabaseTests: XCTestCase {
         catch { XCTAssertEqual(error as? CompanionError, .nativeStoreMismatch) }
         try await wrong.close(); try await writer.close()
     }
+    func testCoverageFiltersTheTrackBeforeApplyingItsLimitAndWrongTrackCannotEnterSearch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let native = UUID(), db = CompanionDeliveryDatabase(databasePath: root.appendingPathComponent("delivery.db").path, nativeStoreID: native)
+        try await db.initialize()
+        let object = CompanionObjectReservation(sha256: String(repeating: "a", count: 64), byteCount: 128)
+        let mic = try speaker(native, object: object, start: 0)
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        let old = try XCTUnwrap(try decoder.decode(CompanionJobRequest.self, from: mic).speaker)
+        let mac = CompanionJobRequest(sourceStoreID: native, observedAt: old.sourceIdentity.approximateOrigin,
+            speaker: .init(sourceIdentity: old.sourceIdentity, firstPassText: old.firstPassText, media: old.media,
+                firstPassReferences: [.init(nativeStoreID: native, source: .system, rowID: 2, snapshotSHA256: String(repeating: "b", count: 64))],
+                source: .system))
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]; encoder.dateEncodingStrategy = .millisecondsSince1970
+        let macBytes = try encoder.encode(mac)
+        var ids = [String]()
+        for bytes in [mic, macBytes] {
+            let lease = UUID()
+            try await db.reserveObjects([object], owner: lease); try await db.markObjectReady(object)
+            let receipt = try await db.publishGroup(semanticPayload: bytes, requests: [bytes], reservationID: lease)
+            ids.append(try XCTUnwrap(receipt.jobIDs.first))
+        }
+        let micCoverage = try await db.speakerCoverage(intersecting: old.sourceIdentity, track: .microphone, limit: 1)
+        let macCoverage = try await db.speakerCoverage(intersecting: old.sourceIdentity, track: .system, limit: 1)
+        XCTAssertEqual(micCoverage.map(\.jobID), [ids[0]])
+        XCTAssertEqual(macCoverage.map(\.jobID), [ids[1]])
+        let wrong = try speakerResult(native, request: macBytes, id: ids[1])
+        do { try await db.storeResult(jobID: ids[1], payload: wrong); XCTFail("Microphone result attached to Mac output") }
+        catch { XCTAssertEqual(error as? CompanionError, .invalidPayload) }
+        let retained = try await db.record(jobID: ids[1])
+        XCTAssertNil(retained?.resultPayload)
+        try await db.close()
+    }
+
     func testSpeakerHistoryUsesStableKeysetAndExactRetainedResultsAcrossReopen() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

@@ -4,6 +4,17 @@ import XCTest
 @testable import App
 
 final class CompanionTurnReferenceTests: XCTestCase {
+    func testSpeakerTurnCarriesTheSourceAndRejectsReferencesFromTheOtherTrack() throws {
+        let mac = make(start: 0.2, end: 0.5, source: .system)
+        let selected = try CompanionTurnResolver.resolve(mac.0, reference: mac.1)
+        XCTAssertEqual(selected.source, .system)
+        XCTAssertEqual(selected.sourceIdentity.startSample, 35_200)
+        let forged = make(start: 0.2, end: 0.5, source: .system, proofSource: .microphone)
+        XCTAssertThrowsError(try CompanionTurnResolver.resolve(forged.0, reference: forged.1)) {
+            XCTAssertEqual($0 as? CompanionError, .staleEvidence)
+        }
+    }
+
     func testLateCancellationOfSupersededPreparationPreservesNewPlaybackAdmission() throws {
         let admission = CompanionTurnPlaybackAdmission(), fixture = make(start: 0, end: 1)
         let old = admission.begin(fixture.1)
@@ -40,7 +51,8 @@ final class CompanionTurnReferenceTests: XCTestCase {
             XCTAssertThrowsError(try CompanionTurnResolver.resolve(fixture.0, reference: fixture.1))
         }
     }
-    private func make(start: Double, end: Double) -> (CompanionSpeakerPresentation, CompanionTurnReference) {
+    private func make(start: Double, end: Double, source track: AudioSource = .microphone,
+                      proofSource: AudioSource? = nil) -> (CompanionSpeakerPresentation, CompanionTurnReference) {
         let native = UUID(), job = String(repeating: "a", count: 64)
         let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 32000,
             sampleCount: 16000, sampleRate: 16000, approximateOrigin: Date(timeIntervalSince1970: 1_800_000_000.123456))
@@ -49,9 +61,9 @@ final class CompanionTurnReferenceTests: XCTestCase {
         let reference = CompanionTurnReference(nativeStoreID: native, jobID: job, resultSHA256: String(repeating: "b", count: 64), turnIndex: 0, correctionRevision: nil)
         let enhancement = CompanionSpeakerEnrichment(sourceIdentity: source, firstPassSHA256: String(repeating: "c", count: 64),
             enhancedText: "Inferred turn", turns: [.init(start: start, end: end, text: "Inferred turn", speakerID: job + ":cluster:1",
-                speakerLabel: "Speaker 1", speakerStatus: .unknown)], automaticNamesCalibrated: false, modelFingerprint: String(repeating: "d", count: 64))
+                speakerLabel: "Speaker 1", speakerStatus: .unknown)], automaticNamesCalibrated: false, modelFingerprint: String(repeating: "d", count: 64), source: track)
         return (.init(jobID: job, nativeStoreID: native, firstPassText: "Full original first-pass text", enhancement: enhancement,
-            corrections: [], firstPassSourceIdentity: original, firstPassReferences: [.init(nativeStoreID: native, source: .microphone,
+            corrections: [], firstPassSourceIdentity: original, firstPassReferences: [.init(nativeStoreID: native, source: proofSource ?? track,
                 rowID: 1, snapshotSHA256: String(repeating: "e", count: 64))], turnReferences: [reference]), reference)
     }
 }

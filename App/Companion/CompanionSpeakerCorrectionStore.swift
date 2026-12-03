@@ -4,7 +4,12 @@ import Shared
 
 /// Independent manual overrides for an exact inference cluster. Never trains or edits Outlook.
 actor CompanionSpeakerCorrectionStore {
-    private struct Payload: Codable { let command: CompanionSpeakerCorrectionCommand; let nativeStoreID: UUID; let sourceIdentity: LiveAudioSampleIdentity }
+    private struct Payload: Codable {
+        let command: CompanionSpeakerCorrectionCommand
+        let nativeStoreID: UUID
+        let sourceIdentity: LiveAudioSampleIdentity
+        let source: AudioSource?
+    }
     private struct Record: Codable { let sequence: Int; let payload: Payload; let digest: String; let correction: CompanionSpeakerCorrection }
     private let spool: CompanionSpool
     private var lease: Int32?
@@ -13,22 +18,23 @@ actor CompanionSpeakerCorrectionStore {
     private var receipts: [String: Record] = [:]
     private var current: [String: CompanionSpeakerCorrection] = [:]
     init(root: URL, nativeStoreID: UUID) { spool = .init(root: root, nativeStoreID: nativeStoreID) }
-    func list(speakerIDs: Set<String>, sourceIdentity: LiveAudioSampleIdentity) throws -> [CompanionSpeakerCorrection] {
+    func list(speakerIDs: Set<String>, sourceIdentity: LiveAudioSampleIdentity, source: AudioSource = .microphone) throws -> [CompanionSpeakerCorrection] {
         let sourceIdentity = try canonicalSource(sourceIdentity)
         try initialize()
-        return speakerIDs.compactMap { current[$0] }.filter { $0.sourceIdentity == sourceIdentity }.sorted { $0.speakerID < $1.speakerID }
+        return speakerIDs.compactMap { current[$0] }.filter { $0.sourceIdentity == sourceIdentity && $0.captureTrack == source }.sorted { $0.speakerID < $1.speakerID }
     }
-    func apply(_ command: CompanionSpeakerCorrectionCommand, sourceIdentity: LiveAudioSampleIdentity,
+    func apply(_ command: CompanionSpeakerCorrectionCommand, sourceIdentity: LiveAudioSampleIdentity, source: AudioSource = .microphone,
                admission: @Sendable () throws -> Void = {}) throws -> CompanionSpeakerCorrection {
         try admission()
         let sourceIdentity = try canonicalSource(sourceIdentity)
         try CompanionBounds.text(command.clientID, max: 128)
         try CompanionBounds.digest(command.jobID); try CompanionBounds.text(command.speakerID, max: 160)
-        guard sourceIdentity.isValid, command.displayName != nil || command.personID == nil else { throw CompanionError.invalidPayload }
+        guard source.isNativeCaptureTrack, sourceIdentity.isValid, command.displayName != nil || command.personID == nil else { throw CompanionError.invalidPayload }
         if let label = command.displayName { try CompanionBounds.text(label, max: 256) }
         if let person = command.personID { try CompanionBounds.text(person, max: 128) }
         try initialize()
-        let payload = Payload(command: command, nativeStoreID: spool.nativeStoreID, sourceIdentity: sourceIdentity)
+        let payload = Payload(command: command, nativeStoreID: spool.nativeStoreID, sourceIdentity: sourceIdentity,
+                              source: source == .microphone ? nil : source)
         let digest = CompanionWire.digest(try CompanionWire.encode(payload))
         let key = CompanionWire.digest(try CompanionWire.encode([command.clientID, command.requestID.uuidString]))
         if let receipt = receipts[key] {
@@ -38,10 +44,10 @@ actor CompanionSpeakerCorrectionStore {
         }
         let old = current[command.speakerID]
         guard old?.revision == command.expectedRevision else { throw ContextStoreError.revisionConflict }
-        guard old == nil || old?.sourceIdentity == sourceIdentity else { throw CompanionError.staleEvidence }
+        if let old, old.sourceIdentity != sourceIdentity || old.captureTrack != source { throw CompanionError.staleEvidence }
         guard receipts.count < 1024 else { throw CompanionError.capacityExceeded }
         let correction = CompanionSpeakerCorrection(nativeStoreID: spool.nativeStoreID, speakerID: command.speakerID,
-            sourceIdentity: sourceIdentity, revision: UUID(), displayName: command.displayName, personID: command.personID, updatedAt: Date())
+            sourceIdentity: sourceIdentity, revision: UUID(), displayName: command.displayName, personID: command.personID, updatedAt: Date(), source: source)
         let data = try CompanionWire.encode(Record(sequence: receipts.count + 1, payload: payload, digest: digest, correction: correction))
         // Return the persisted representation on the first write as well as replay.
         // Date's epoch conversion can otherwise move the approximate wall clock by
@@ -74,6 +80,7 @@ actor CompanionSpeakerCorrectionStore {
                   record.payload.nativeStoreID == spool.nativeStoreID,
                   record.correction.nativeStoreID == spool.nativeStoreID,
                   record.correction.sourceIdentity == record.payload.sourceIdentity,
+                  record.correction.captureTrack.isNativeCaptureTrack, record.correction.captureTrack == (record.payload.source ?? .microphone),
                   record.correction.speakerID == record.payload.command.speakerID,
                   record.correction.displayName == record.payload.command.displayName,
                   record.correction.personID == record.payload.command.personID else { throw CompanionError.conflictingPublication }

@@ -209,13 +209,13 @@ public actor CompanionDeliveryDatabase {
         return try rows("WHERE j.active=1 AND j.sequence<?", [.integer(beforeSequence ?? Int64.max)], limit: limit,
                         order: "j.sequence DESC", index: "jobs_active_sequence")
     }
-    public func speakerCoverage(intersecting source: LiveAudioSampleIdentity, limit: Int = 256) throws -> [CompanionDeliveryRecord] {
-        try check(); guard source.isValid, (1...256).contains(limit) else { throw CompanionError.invalidPayload }
+    public func speakerCoverage(intersecting source: LiveAudioSampleIdentity, track: AudioSource = .microphone, limit: Int = 256) throws -> [CompanionDeliveryRecord] {
+        try check(); guard source.isValid, track.isNativeCaptureTrack, (1...256).contains(limit) else { throw CompanionError.invalidPayload }
         // Every request is <=60 seconds. Earlier starts cannot intersect this source.
         let lower = max(0, source.startSample - 960_000 + 1)
-        let records = try rows("WHERE j.kind='speaker' AND j.stage!='invalidated' AND j.recording_generation=? AND j.continuity=? AND j.origin=? AND j.sample_start>=? AND j.sample_start<? AND j.sample_end>?",
+        let records = try rows("WHERE j.kind='speaker' AND j.stage!='invalidated' AND j.recording_generation=? AND j.continuity=? AND j.origin=? AND j.sample_start>=? AND j.sample_start<? AND j.sample_end>? AND COALESCE(json_extract(CAST(j.request AS TEXT),'$.speaker.source'),'microphone')=?",
             [.text(source.recordingGeneration.uuidString), .text(source.continuityID.uuidString), .blob(try Self.origin(source.approximateOrigin)),
-             .integer(lower), .integer(source.startSample + source.sampleCount), .integer(source.startSample)], limit: limit + 1,
+             .integer(lower), .integer(source.startSample + source.sampleCount), .integer(source.startSample), .text(track.rawValue)], limit: limit + 1,
              order: "j.sample_start DESC,j.id DESC", index: "jobs_source_samples")
         guard records.count <= limit else { throw CompanionError.capacityExceeded }; return records
     }
@@ -316,6 +316,9 @@ public actor CompanionDeliveryDatabase {
         let request = try request(record.requestPayload), decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
         let result = try decoder.decode(CompanionResult.self, from: payload)
         guard result.version == 1, result.jobID == jobID, result.sourceStoreID == nativeStoreID, result.kind == request.kind else { throw CompanionError.invalidPayload }
+        if let speaker = request.speaker {
+            guard result.speakerEnrichment?.captureTrack == speaker.captureTrack else { throw CompanionError.invalidPayload }
+        }
         if let old = try self.record(jobID: jobID)?.resultPayload { guard old == payload else { throw CompanionError.conflictingPublication } }
         else { try run("INSERT INTO results(job_id,payload,digest) VALUES(?,?,?)", [.text(jobID), .blob(payload), .text(Self.digest(payload))]) }
         try indexSpeakerResult(jobID, result)

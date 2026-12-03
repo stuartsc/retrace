@@ -1,6 +1,6 @@
 import Foundation
 
-/// Exact native microphone samples. Civil-clock origin is callback-anchored and approximate.
+/// Exact samples of one native audio track. Civil-clock origin is approximate.
 /// This is a media coordinate, never a marker or a permission to read a recording.
 public struct NativeAudioSampleRange: Equatable, Sendable {
     public let nativeStoreID: UUID
@@ -35,6 +35,7 @@ public enum CompanionTurnSpeakerStatus: String, Sendable { case anonymous, manua
 public struct CompanionTurnPresentation: Sendable {
     public let reference: CompanionTurnReference
     public let turn: CompanionSpeakerTurn
+    public let source: AudioSource
     /// Enclosing source samples derived from model-estimated offsets, not measured word alignment.
     public let sourceIdentity: LiveAudioSampleIdentity
     public let displayLabel: String
@@ -49,8 +50,8 @@ public struct CompanionTurnPresentation: Sendable {
     public init(reference: CompanionTurnReference, turn: CompanionSpeakerTurn, sourceIdentity: LiveAudioSampleIdentity,
                 displayLabel: String, speakerStatus: CompanionTurnSpeakerStatus, firstPassText: String,
                 firstPassSourceIdentity: LiveAudioSampleIdentity, firstPassReferences: [V23TranscriptReference],
-                sourceDependencies: NativeSourceDependencies = .unknown) {
-        self.reference = reference; self.turn = turn; self.sourceIdentity = sourceIdentity
+                sourceDependencies: NativeSourceDependencies = .unknown, source: AudioSource = .microphone) {
+        self.reference = reference; self.turn = turn; self.sourceIdentity = sourceIdentity; self.source = source
         self.displayLabel = displayLabel; self.speakerStatus = speakerStatus; self.firstPassText = firstPassText
         self.firstPassSourceIdentity = firstPassSourceIdentity; self.firstPassReferences = firstPassReferences
         self.sourceDependencies = sourceDependencies

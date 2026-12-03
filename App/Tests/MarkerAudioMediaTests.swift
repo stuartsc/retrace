@@ -6,6 +6,31 @@ import XCTest
 @testable import App
 
 final class MarkerAudioMediaTests: XCTestCase {
+    func testCoincidentTracksPlayTheirOwnAACAndSpokenMarkersOnlyOpenTheMicrophone() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        _ = try await fixture.markers.setCompanionEnrollment(enabled: true)
+        let mac = try await fixture.save(start: 0, count: 32_000, source: .system, frequency: 920)
+        let marker = try await fixture.marker(start: 128, end: 12_800)
+        do {
+            _ = try await fixture.media.resolve(markerID: marker.id, expectedRevision: marker.revision)
+            XCTFail("Mac output must not stand in for a missing microphone recording")
+        } catch { XCTAssertEqual(error as? MarkerAudioMediaError, .incompleteCoverage) }
+        let mic = try await fixture.save(start: 0, count: 32_000)
+        let micSamples = try ExactAudioDecoder.decode(aac: Data(contentsOf: mic.receipt.fileURL), expectedFrames: 32_000)
+        let macSamples = try ExactAudioDecoder.decode(aac: Data(contentsOf: mac.receipt.fileURL), expectedFrames: 32_000)
+        let markerAudio = try await fixture.media.resolve(markerID: marker.id, expectedRevision: marker.revision)
+        let identity = LiveAudioSampleIdentity(recordingGeneration: fixture.generation, continuityID: fixture.continuity,
+            startSample: 128, sampleCount: 12_672, sampleRate: 16_000, approximateOrigin: fixture.origin)
+        let remoteAudio = try await fixture.media.resolvePCM(.init(nativeStoreID: fixture.storeID, source: .system, identity: identity))
+        XCTAssertTrue(markerAudio.pcm == micSamples.subdata(in: 256..<25_600))
+        XCTAssertTrue(remoteAudio == macSamples.subdata(in: 256..<25_600))
+        XCTAssertFalse(markerAudio.pcm == remoteAudio)
+        let candidates = try await fixture.markers.companionBatchCandidates(now: Date(), limit: 8)
+        XCTAssertEqual(Set(candidates.map(\.manifest.source)), [.microphone, .system])
+        try await fixture.markers.close()
+    }
+
     func testNativePlaybackUsesSuppressionAndDeletionStopsBeforeAcknowledgement() async throws {
         guard ProcessInfo.processInfo.environment["RETRACE_TEST_NATIVE_MARKER_PLAYBACK"] == "1" else {
             throw XCTSkip("Explicit native output fixture; plays authored PCM muted")
@@ -97,15 +122,16 @@ final class MarkerAudioMediaTests: XCTestCase {
             media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { id })
         }
         func remove() { try? FileManager.default.removeItem(at: root) }
-        func save(start: Int64, count: Int) async throws -> (receipt: PersistedAudioBatchReceipt, manifest: AudioMediaManifest) {
-            let samples = (0..<count).map { Int16(sin(Double(Int64($0) + start) * 2 * .pi * 440 / 16_000) * 10_000) }
+        func save(start: Int64, count: Int, source: AudioSource = .microphone,
+                  frequency: Double = 440) async throws -> (receipt: PersistedAudioBatchReceipt, manifest: AudioMediaManifest) {
+            let samples = (0..<count).map { Int16(sin(Double(Int64($0) + start) * 2 * .pi * frequency / 16_000) * 10_000) }
             let bytes = samples.withUnsafeBytes { Data($0) }
             let timestamp = origin.addingTimeInterval(Double(start) / 16_000)
             let saved = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(audioData: bytes,
-                timestamp: timestamp, source: .microphone)
+                timestamp: timestamp, source: source)
             let receipt = PersistedAudioBatchReceipt(rawBatchID: start + 1, relativePath: saved.filePath,
                 fileURL: root.appendingPathComponent(saved.filePath), fileSize: saved.fileSize, frameCount: Int64(count),
-                sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: timestamp,
+                sampleRate: 16_000, channels: 1, source: source, startTimestamp: timestamp,
                 endTimestamp: timestamp.addingTimeInterval(Double(count) / 16_000), sourceRanges: [
                     .init(source: .init(recordingGeneration: generation, continuityID: continuity, startSample: start,
                         sampleCount: Int64(count), sampleRate: 16_000, approximateOrigin: origin), batchStartSample: 0)])

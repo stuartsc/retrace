@@ -141,7 +141,9 @@ actor RetraceContextCommands {
         case .note(let value): return .object(["kind": .string("note"), "nativeStoreID": .string(value.nativeStoreID.uuidString), "id": .integer(value.comment.id.value), "snapshotSHA256": .string(CompanionWire.digest(try CompanionWire.encode(value.comment)))])
         case .marker(let value): return .object(["kind": .string("marker"), "nativeStoreID": .string(value.nativeStoreID.uuidString), "id": .string(value.id.uuidString), "revision": .string(value.revision.uuidString)])
         case .range(let marker, let range): return .object(["kind": .string("contextRange"), "nativeStoreID": .string(marker.nativeStoreID.uuidString), "markerID": .string(marker.id.uuidString), "markerRevision": .string(marker.revision.uuidString), "id": .string(range.id.uuidString), "revision": .string(range.revision.uuidString)])
-        case .speaker(let value): return .object(["kind": .string("speaker"), "nativeStoreID": .string(value.nativeStoreID.uuidString), "jobID": .string(value.jobID), "sourceIdentity": try .encode(value.enhancement.sourceIdentity), "correctionRevisions": .array(value.corrections.map { .string($0.revision.uuidString) })])
+        case .speaker(let value): return .object(["kind": .string("speaker"), "nativeStoreID": .string(value.nativeStoreID.uuidString),
+            "jobID": .string(value.jobID), "source": .string(value.enhancement.captureTrack.rawValue),
+            "sourceIdentity": try .encode(value.enhancement.sourceIdentity), "correctionRevisions": .array(value.corrections.map { .string($0.revision.uuidString) })])
         case .speakerTurn(let value): return .object(["kind": .string("speakerTurn"), "reference": try .encode(value)])
         }
     }

@@ -27,10 +27,10 @@ public actor CompanionEvidenceReader {
     /// first-pass set remains pending; it never manufactures a transcript from AAC.
     public func firstPassRecords(manifest: AudioMediaManifest) async throws -> [AudioTranscription] {
         try begin(); defer { end() }; try await checkSource()
-        guard manifest.nativeStoreID == nativeStoreID, manifest.source == .microphone else { throw CompanionError.nativeStoreMismatch }
+        guard manifest.nativeStoreID == nativeStoreID, manifest.source.isNativeCaptureTrack else { throw CompanionError.nativeStoreMismatch }
         let query = try reader()
         let records = try await query.getContextBatchEntries(batchAudioPath: manifest.relativePath)
-        if !records.isEmpty { _ = try CompanionTranscriptSnapshot.firstPassReferences(for: records, nativeStoreID: nativeStoreID) }
+        if !records.isEmpty { _ = try CompanionTranscriptSnapshot.firstPassReferences(for: records, nativeStoreID: nativeStoreID, source: manifest.source) }
         try await checkSource(); return records
     }
     public func resolve(_ reference: V23TranscriptReference) async throws -> AudioTranscription {
@@ -87,7 +87,7 @@ public actor CompanionEvidenceReader {
               let path = CompanionTranscriptSnapshot.firstPassMediaPath(original) else { throw CompanionError.staleEvidence }
         let current = try await query.getContextBatchEntries(batchAudioPath: path)
         let references: [V23TranscriptReference]
-        do { references = try CompanionTranscriptSnapshot.firstPassReferences(for: current, nativeStoreID: nativeStoreID) }
+        do { references = try CompanionTranscriptSnapshot.firstPassReferences(for: current, nativeStoreID: nativeStoreID, source: request.captureTrack) }
         catch { throw CompanionError.staleEvidence }
         guard references == request.firstPassReferences,
               current.map(\.text).joined(separator: "\n") == request.firstPassText else { throw CompanionError.staleEvidence }

@@ -106,7 +106,8 @@ struct TranscriptContentView: View {
                                 }
                             case .turn(let turn):
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(turn.displayLabel + " · " + turn.statusText).font(.caption).foregroundStyle(.secondary)
+                                    Text(turn.displayLabel + " · " + turn.presentation.enhancement.captureTrack.displayName + " · " + turn.statusText)
+                                        .font(.caption).foregroundStyle(.secondary)
                                     Text(turn.turn.text).textSelection(.enabled)
                                 }.padding(.vertical, 6)
                             case .original(let original):

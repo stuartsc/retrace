@@ -296,10 +296,10 @@ public actor CompanionEnrichmentService {
         }
     }
     func pendingCount() async throws -> Int { try await perform { try await self.initialize(); return try await self.catalog.activeCount() } }
-    func speakerCoverage(intersecting source: LiveAudioSampleIdentity) async throws -> [(String, CompanionJobRequest)] {
+    func speakerCoverage(intersecting source: LiveAudioSampleIdentity, track: AudioSource = .microphone) async throws -> [(String, CompanionJobRequest)] {
         try await perform {
             try await self.initialize()
-            return try await self.catalog.speakerCoverage(intersecting: source).map { ($0.jobID, try self.decodeRequest($0)) }
+            return try await self.catalog.speakerCoverage(intersecting: source, track: track).map { ($0.jobID, try self.decodeRequest($0)) }
         }
     }
     func pendingContextRefreshes(limit: Int = 8) async throws -> [CompanionContextRefresh] {

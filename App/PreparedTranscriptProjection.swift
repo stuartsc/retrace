@@ -63,7 +63,7 @@ public struct PreparedTranscriptProjection {
     public static func coversOriginal(_ presentation: CompanionSpeakerPresentation) -> Bool {
         let source = presentation.enhancement.sourceIdentity
         let original = presentation.firstPassSourceIdentity
-        guard source.isValid, original.isValid else { return false }
+        guard presentation.hasMatchingTrackReferences, source.isValid, original.isValid else { return false }
         return source.recordingGeneration == original.recordingGeneration &&
             source.continuityID == original.continuityID && source.sampleRate == original.sampleRate &&
             source.approximateOrigin == original.approximateOrigin &&
@@ -78,7 +78,7 @@ public struct PreparedTranscriptProjection {
         let bound = max(1, maximumTurns)
         var turns: [PreparedTranscriptTurn] = [], omitted = false
         for presentation in speakers {
-            guard presentation.turnReferences.count == presentation.enhancement.turns.count else { omitted = true; continue }
+            guard presentation.hasMatchingTrackReferences, presentation.turnReferences.count == presentation.enhancement.turns.count else { omitted = true; continue }
             let source = presentation.enhancement.sourceIdentity
             guard source.isValid else { omitted = true; continue }
             var count = 0
@@ -99,7 +99,7 @@ public struct PreparedTranscriptProjection {
         if turns.count > bound { turns = Array(turns.suffix(bound)); omitted = true }
         let displayedJobs = Set(turns.map { $0.presentation.jobID })
         var originals: [PreparedTranscriptOriginal] = [], seen = Set<String>()
-        for presentation in speakers where !presentation.firstPassReferences.isEmpty {
+        for presentation in speakers where presentation.hasMatchingTrackReferences {
             // All proofs participate; a shared timestamp or a first matching row is insufficient.
             let proof = presentation.firstPassReferences.map { "\($0.nativeStoreID):\($0.source.rawValue):\($0.rowID):\($0.snapshotSHA256)" }.joined(separator: "|")
             let key = "original:" + SHA256.hash(data: Data(proof.utf8)).map { String(format: "%02x", $0) }.joined()

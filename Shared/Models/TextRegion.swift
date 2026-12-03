@@ -158,6 +158,9 @@ public struct AudioCapture: Codable, Sendable, Equatable {
 
 /// Source of audio transcription
 public enum AudioSource: String, Codable, Sendable, CaseIterable {
+    /// The two independent PCM tracks recorded with native sample anchors.
+    public var isNativeCaptureTrack: Bool { self == .microphone || self == .system }
+
     /// Zoom meeting audio
     case zoom = "zoom"
 

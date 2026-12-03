@@ -592,10 +592,11 @@ extension ContextDatabase {
                 // Several original files deliberately retain overlapping five-second tails.
                 // Preserve all alternatives while refusing a conflicting origin for the same continuity.
                 let conflicts = try scalar("""
-                    SELECT EXISTS(SELECT 1 FROM audio_media_ranges
-                    WHERE recording_generation=? AND continuity_id=? AND approximate_origin!=? LIMIT 1)
+                    SELECT EXISTS(SELECT 1 FROM audio_media_ranges r JOIN audio_media_manifests m ON m.id=r.manifest_id
+                    WHERE r.recording_generation=? AND r.continuity_id=? AND r.approximate_origin!=?
+                    AND json_extract(CAST(m.payload AS TEXT),'$.source')=? LIMIT 1)
                     """, [.text(range.source.recordingGeneration.uuidString), .text(range.source.continuityID.uuidString),
-                          .real(range.source.approximateOrigin.timeIntervalSince1970)])
+                          .real(range.source.approximateOrigin.timeIntervalSince1970), .text(manifest.source.rawValue)])
                 guard conflicts == 0 else { throw ContextStoreError.mediaMappingConflict }
             }
             try run("INSERT INTO audio_media_manifests(id,relative_path,payload_digest,payload) VALUES(?,?,?,?)",
@@ -628,7 +629,8 @@ extension ContextDatabase {
         return try readMany(AudioMediaManifest.self, sql: """
             SELECT m.payload FROM audio_media_ranges r JOIN audio_media_manifests m ON m.id=r.manifest_id
             WHERE r.recording_generation=? AND r.continuity_id=? AND r.start_sample<? AND r.end_sample>?
-            AND r.approximate_origin=? GROUP BY m.id ORDER BY m.id LIMIT ?
+            AND r.approximate_origin=? AND json_extract(CAST(m.payload AS TEXT),'$.source')='microphone'
+            GROUP BY m.id ORDER BY m.id LIMIT ?
             """, bindings: [.text(anchor.recordingGeneration.uuidString), .text(anchor.continuityID.uuidString),
                               .int64(anchor.endSample), .int64(anchor.startSample),
                               .real(anchor.approximateOrigin.timeIntervalSince1970), .integer(limit)])
@@ -636,7 +638,7 @@ extension ContextDatabase {
 
     public func audioManifests(intersecting range: NativeAudioSampleRange, limit: Int) async throws -> [AudioMediaManifest] {
         try requireInitialized()
-        guard range.nativeStoreID == nativeStoreID, range.source == .microphone,
+        guard range.nativeStoreID == nativeStoreID, range.source.isNativeCaptureTrack,
               range.identity.isValid, (1...100).contains(limit) else { throw ContextStoreError.invalidInput }
         let source = range.identity
         // Generation/continuity/sample coordinates are exact. The App compares canonical
@@ -644,9 +646,10 @@ extension ContextDatabase {
         return try readMany(AudioMediaManifest.self, sql: """
             SELECT m.payload FROM audio_media_ranges r JOIN audio_media_manifests m ON m.id=r.manifest_id
             WHERE r.recording_generation=? AND r.continuity_id=? AND r.start_sample<? AND r.end_sample>?
-            GROUP BY m.id ORDER BY m.id LIMIT ?
+            AND json_extract(CAST(m.payload AS TEXT),'$.source')=? GROUP BY m.id ORDER BY m.id LIMIT ?
             """, bindings: [.text(source.recordingGeneration.uuidString), .text(source.continuityID.uuidString),
-                              .int64(source.startSample + source.sampleCount), .int64(source.startSample), .integer(limit)])
+                              .int64(source.startSample + source.sampleCount), .int64(source.startSample),
+                              .text(range.source.rawValue), .integer(limit)])
     }
 
     private struct SpokenOccurrence {
@@ -718,7 +721,7 @@ extension ContextDatabase {
     }
 
     private func validateManifest(_ manifest: AudioMediaManifest) throws {
-        guard manifest.nativeStoreID == nativeStoreID, manifest.source == .microphone, manifest.sampleRate == 16_000,
+        guard manifest.nativeStoreID == nativeStoreID, manifest.source.isNativeCaptureTrack, manifest.sampleRate == 16_000,
               manifest.frameCount > 0, manifest.frameCount <= 16_000 * 3_600,
               (1...256).contains(manifest.sourceRanges.count), manifest.sha256.utf8.count == 64,
               manifest.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {

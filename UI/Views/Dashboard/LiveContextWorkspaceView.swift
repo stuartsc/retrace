@@ -766,6 +766,7 @@ struct LiveContextWorkspaceView: View {
                 }.buttonStyle(.plain).foregroundStyle(selected ? Color.retraceAccent : Color.secondary)
                 Text(item.displayLabel).font(.callout.weight(.semibold))
                     .help("This speaker identity belongs only to the selected recording's saved inference.")
+                Text(item.presentation.enhancement.captureTrack.displayName).font(.caption).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 Button {
                     if playing || loading { companion.stopPlayback() }

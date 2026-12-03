@@ -29,6 +29,7 @@ actor RetraceSpeakerCommands {
                   current.firstPassText == item.firstPassText,
                   current.firstPassSourceIdentity == item.firstPassSourceIdentity else { throw RetraceCommandError.revisionConflict }
             values.append(.object(["jobID": .string(item.jobID), "nativeStoreID": .string(item.nativeStoreID.uuidString),
+                "source": .string(item.enhancement.captureTrack.rawValue),
                 "firstPassText": .string(item.firstPassText), "firstPassSourceIdentity": try .encode(item.firstPassSourceIdentity),
                 "enhancement": try .encode(item.enhancement), "corrections": try .encode(item.corrections),
                 "preparation": .string("Refined transcript"), "sourceReferences": try .encode(item.firstPassReferences),

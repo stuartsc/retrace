@@ -28,7 +28,7 @@ public actor MarkerAudioMediaService {
         self.root = storageRoot; self.markers = markers; self.nativeStoreID = nativeStoreID
     }
     @discardableResult public func register(_ receipt: PersistedAudioBatchReceipt) async throws -> AudioMediaManifest {
-        guard receipt.source == .microphone, receipt.sampleRate == 16_000, receipt.channels == 1,
+        guard receipt.source.isNativeCaptureTrack, receipt.sampleRate == 16_000, receipt.channels == 1,
               receipt.frameCount > 0, receipt.frameCount <= 16_000 * 120,
               !receipt.sourceRanges.isEmpty else { throw VoiceRecognitionError.invalidInput }
         let hash = try Self.digest(relativePath: receipt.relativePath, root: root,
@@ -38,7 +38,7 @@ public actor MarkerAudioMediaService {
         let bytes = Array(identityHash.prefix(16))
         let id = UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
-        return try await markers.registerAudioManifest(.init(id: id, nativeStoreID: storeID,
+        return try await markers.registerAudioManifest(.init(id: id, nativeStoreID: storeID, source: receipt.source,
             relativePath: receipt.relativePath, sha256: hash, frameCount: receipt.frameCount,
             sourceRanges: receipt.sourceRanges))
     }
@@ -66,7 +66,7 @@ public actor MarkerAudioMediaService {
     /// It never creates a marker or treats a sample coordinate as disclosure authority.
     func resolvePCM(_ range: NativeAudioSampleRange) async throws -> Data {
         let identity = range.identity
-        guard range.nativeStoreID == (try await nativeStoreID()), range.source == .microphone,
+        guard range.nativeStoreID == (try await nativeStoreID()), range.source.isNativeCaptureTrack,
               identity.isValid else { throw MarkerAudioMediaError.invalidMedia }
         let endSample = identity.startSample + identity.sampleCount
         let manifests = try await markers.audioManifests(intersecting: range, limit: 100)
@@ -79,7 +79,7 @@ public actor MarkerAudioMediaService {
         }
         let candidates = manifests.flatMap { manifest in manifest.sourceRanges.compactMap { mapping -> Slice? in
             let source = mapping.source
-            guard manifest.nativeStoreID == range.nativeStoreID, manifest.source == .microphone,
+            guard manifest.nativeStoreID == range.nativeStoreID, manifest.source == range.source,
                   source.recordingGeneration == identity.recordingGeneration, source.continuityID == identity.continuityID,
                   CompanionWire.sameWireDate(source.approximateOrigin, identity.approximateOrigin), source.sampleRate == identity.sampleRate,
                   source.startSample < endSample, source.startSample + source.sampleCount > identity.startSample else { return nil }

@@ -116,6 +116,9 @@ public struct CompanionMediaSlice: Codable, Equatable, Sendable {
 }
 
 public struct CompanionSpeakerRequest: Codable, Equatable, Sendable {
+    /// V1 microphone requests omit this field so existing job hashes remain stable.
+    public let source: AudioSource?
+    public var captureTrack: AudioSource { source ?? .microphone }
     public let sourceIdentity: LiveAudioSampleIdentity
     /// Original first-pass batch scope when overlapping leading PCM was already queued.
     /// Text remains verbatim and is not claimed to be aligned to the trimmed inference span.
@@ -126,7 +129,9 @@ public struct CompanionSpeakerRequest: Codable, Equatable, Sendable {
     public let firstPassReferences: [V23TranscriptReference]
     public let media: [CompanionMediaSlice]
     public init(sourceIdentity: LiveAudioSampleIdentity, firstPassText: String, media: [CompanionMediaSlice],
-                firstPassReferences: [V23TranscriptReference], firstPassSourceIdentity: LiveAudioSampleIdentity? = nil) {
+                firstPassReferences: [V23TranscriptReference], firstPassSourceIdentity: LiveAudioSampleIdentity? = nil,
+                source: AudioSource = .microphone) {
+        self.source = source == .microphone ? nil : source
         self.sourceIdentity = sourceIdentity; self.firstPassText = firstPassText; self.media = media
         self.firstPassReferences = firstPassReferences
         self.firstPassSourceIdentity = firstPassSourceIdentity
@@ -171,7 +176,7 @@ public struct CompanionJobRequest: Codable, Equatable, Sendable {
             }
             guard total <= 512 * 1024 else { throw CompanionError.invalidPayload }
         case .speaker:
-            guard let speaker, context == nil, speaker.sourceIdentity.isValid,
+            guard let speaker, context == nil, speaker.captureTrack.isNativeCaptureTrack, speaker.sourceIdentity.isValid,
                   (1...32).contains(speaker.media.count) else { throw CompanionError.invalidPayload }
             try CompanionBounds.date(speaker.sourceIdentity.approximateOrigin)
             if let original = speaker.firstPassSourceIdentity {
@@ -186,7 +191,7 @@ public struct CompanionJobRequest: Codable, Equatable, Sendable {
                   Set(speaker.firstPassReferences.map(\.rowID)).count == speaker.firstPassReferences.count else { throw CompanionError.invalidPayload }
             for reference in speaker.firstPassReferences {
                 guard reference.nativeStoreID == sourceStoreID, reference.version == 1,
-                      reference.source == .microphone, reference.rowID > 0,
+                      reference.source == speaker.captureTrack, reference.rowID > 0,
                       reference.recordingGeneration == nil else { throw CompanionError.invalidPayload }
                 try CompanionBounds.digest(reference.snapshotSHA256)
             }
@@ -259,6 +264,8 @@ public struct CompanionSpeakerTurn: Codable, Equatable, Sendable {
     }
 }
 public struct CompanionSpeakerEnrichment: Codable, Equatable, Sendable {
+    public let source: AudioSource?
+    public var captureTrack: AudioSource { source ?? .microphone }
     public let sourceIdentity: LiveAudioSampleIdentity
     public let firstPassSHA256: String
     public let enhancedText: String
@@ -267,7 +274,9 @@ public struct CompanionSpeakerEnrichment: Codable, Equatable, Sendable {
     public let automaticNamesCalibrated: Bool
     public let modelFingerprint: String
     public init(sourceIdentity: LiveAudioSampleIdentity, firstPassSHA256: String, enhancedText: String,
-                turns: [CompanionSpeakerTurn], automaticNamesCalibrated: Bool, modelFingerprint: String) {
+                turns: [CompanionSpeakerTurn], automaticNamesCalibrated: Bool, modelFingerprint: String,
+                source: AudioSource = .microphone) {
+        self.source = source == .microphone ? nil : source
         self.sourceIdentity = sourceIdentity; self.firstPassSHA256 = firstPassSHA256; self.enhancedText = enhancedText
         self.turns = turns; self.automaticNamesCalibrated = automaticNamesCalibrated; self.modelFingerprint = modelFingerprint
     }
@@ -330,6 +339,8 @@ public struct CompanionSpeakerCorrectionCommand: Codable, Equatable, Sendable {
 }
 public struct CompanionSpeakerCorrection: Codable, Equatable, Sendable {
     public let nativeStoreID: UUID
+    public let source: AudioSource?
+    public var captureTrack: AudioSource { source ?? .microphone }
     public let speakerID: String
     public let sourceIdentity: LiveAudioSampleIdentity
     public let revision: UUID
@@ -337,7 +348,8 @@ public struct CompanionSpeakerCorrection: Codable, Equatable, Sendable {
     public let personID: String?
     public let updatedAt: Date
     public init(nativeStoreID: UUID, speakerID: String, sourceIdentity: LiveAudioSampleIdentity, revision: UUID,
-                displayName: String?, personID: String?, updatedAt: Date) {
+                displayName: String?, personID: String?, updatedAt: Date, source: AudioSource = .microphone) {
+        self.source = source == .microphone ? nil : source
         self.nativeStoreID = nativeStoreID; self.speakerID = speakerID; self.sourceIdentity = sourceIdentity
         self.revision = revision; self.displayName = displayName; self.personID = personID; self.updatedAt = updatedAt
     }
@@ -353,6 +365,11 @@ public struct CompanionSpeakerPresentation: Sendable {
     public let firstPassReferences: [V23TranscriptReference]
     /// Matches enhancement.turns by index. A caller still resolves each reference before an action.
     public let turnReferences: [CompanionTurnReference]
+    public var hasMatchingTrackReferences: Bool {
+        enhancement.captureTrack.isNativeCaptureTrack && !firstPassReferences.isEmpty && firstPassReferences.allSatisfy {
+            $0.nativeStoreID == nativeStoreID && $0.source == enhancement.captureTrack
+        }
+    }
     public init(jobID: String, nativeStoreID: UUID, firstPassText: String, enhancement: CompanionSpeakerEnrichment,
                 corrections: [CompanionSpeakerCorrection], firstPassSourceIdentity: LiveAudioSampleIdentity? = nil,
                 sourceDependencies: NativeSourceDependencies = .unknown,

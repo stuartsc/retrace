@@ -17,9 +17,9 @@ struct CompanionBatchPlan {
     }
     private struct Plan: Codable { let batchKey: String; let coverageJobIDs: [String] }
     init(manifest: AudioMediaManifest, records: [AudioTranscription], nativeStoreID: UUID, enrollmentID: UUID) throws {
-        guard manifest.nativeStoreID == nativeStoreID, manifest.source == .microphone,
+        guard manifest.nativeStoreID == nativeStoreID, manifest.source.isNativeCaptureTrack,
               let first = manifest.sourceRanges.first, manifest.sourceRanges.count <= 32 else { throw CompanionError.invalidPayload }
-        references = try CompanionTranscriptSnapshot.firstPassReferences(for: records, nativeStoreID: nativeStoreID)
+        references = try CompanionTranscriptSnapshot.firstPassReferences(for: records, nativeStoreID: nativeStoreID, source: manifest.source)
         guard records.allSatisfy({ CompanionTranscriptSnapshot.firstPassMediaPath($0) == manifest.relativePath }) else { throw CompanionError.staleEvidence }
         firstPassText = records.map(\.text).joined(separator: "\n"); try CompanionBounds.text(firstPassText, max: 128 * 1024, empty: true)
         var end = first.source.startSample
@@ -54,6 +54,6 @@ struct CompanionBatchPlan {
         return .init(sourceStoreID: manifest.nativeStoreID,
             observedAt: window.approximateOrigin.addingTimeInterval(Double(window.startSample) / 16000),
             speaker: .init(sourceIdentity: window, firstPassText: firstPassText, media: slices,
-                firstPassReferences: references, firstPassSourceIdentity: identity))
+                firstPassReferences: references, firstPassSourceIdentity: identity, source: manifest.source))
     }
 }

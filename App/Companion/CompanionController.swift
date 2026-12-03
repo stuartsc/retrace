@@ -460,12 +460,14 @@ public actor CompanionController {
                 try gate.check(session.generation); return previous
             }
         }
-        let existing = try await session.service.speakerCoverage(intersecting: batch.identity)
+        let existing = try await session.service.speakerCoverage(intersecting: batch.identity, track: manifest.source)
         var covered: [LiveAudioSampleIdentity] = [], dependencyIDs: [String] = []
         for (id, request) in existing {
             do {
                 try await session.reader.revalidate(request)
-                if let source = request.speaker?.sourceIdentity { covered.append(source); dependencyIDs.append(id) }
+                if let speaker = request.speaker, speaker.captureTrack == manifest.source {
+                    covered.append(speaker.sourceIdentity); dependencyIDs.append(id)
+                }
             } catch where Self.isTerminalSourceFailure(error) { continue }
         }
         let windows = try CompanionSpeakerWindow.uncovered(batch.identity, covered: covered, limit: 32)
@@ -550,7 +552,8 @@ public actor CompanionController {
     private func presentation(_ id: String, catalog: CompanionSpeakerCatalog) async throws -> CompanionSpeakerPresentation? {
         guard let (request, result, digest) = try await catalog.retained(id), let speaker = request.speaker,
               let enhancement = result.speakerEnrichment else { return nil }
-        let corrections = try await corrections.list(speakerIDs: Set(enhancement.turns.map(\.speakerID)), sourceIdentity: speaker.sourceIdentity)
+        let corrections = try await corrections.list(speakerIDs: Set(enhancement.turns.map(\.speakerID)),
+            sourceIdentity: speaker.sourceIdentity, source: speaker.captureTrack)
         let dependencies = try await sourceDependencies(request)
         // Corrections and source rows are separate stores; re-read after gathering both.
         guard let final = try await catalog.retained(id), final.resultSHA256 == digest else { throw CompanionError.staleEvidence }
@@ -643,7 +646,7 @@ public actor CompanionController {
         return try await performLocal { catalog in
             guard let current = try await self.presentation(command.jobID, catalog: catalog),
                   current.enhancement.turns.contains(where: { $0.speakerID == command.speakerID }) else { throw CompanionError.staleEvidence }
-            let saved = try await self.corrections.apply(command, sourceIdentity: current.enhancement.sourceIdentity,
+            let saved = try await self.corrections.apply(command, sourceIdentity: current.enhancement.sourceIdentity, source: current.enhancement.captureTrack,
                 admission: { try Task.checkCancellation(); try permit {} })
             self.speakerChanges.invalidate(.correction(jobID: command.jobID, speakerID: command.speakerID))
             self.presentationHolder.invalidate()
@@ -763,12 +766,13 @@ public actor CompanionController {
     private nonisolated static func validateSpeaker(_ request: CompanionSpeakerRequest, records: [AudioTranscription], nativeStoreID: UUID,
         markers: TimelineMarkerService, verifiedBytes: @Sendable (AudioMediaManifest) async throws -> Data) async throws {
         let source = request.sourceIdentity
-        let manifests = try await markers.audioManifests(intersecting: NativeAudioSampleRange(nativeStoreID: nativeStoreID, identity: source), limit: 100)
+        let manifests = try await markers.audioManifests(intersecting: NativeAudioSampleRange(nativeStoreID: nativeStoreID,
+            source: request.captureTrack, identity: source), limit: 100)
         var verified = Set<UUID>()
         for slice in request.media {
             guard let manifest = manifests.first(where: { mediaID($0) == slice.mediaID && $0.sha256 == slice.sha256 }),
-                  manifest.source == .microphone,
-                  !records.isEmpty, records.allSatisfy({ CompanionTranscriptSnapshot.firstPassMediaPath($0) == manifest.relativePath && $0.source == .microphone }),
+                  manifest.source == request.captureTrack,
+                  !records.isEmpty, records.allSatisfy({ CompanionTranscriptSnapshot.firstPassMediaPath($0) == manifest.relativePath && $0.source == request.captureTrack }),
                   manifest.sourceRanges.contains(where: { range in
                       range.source.recordingGeneration == source.recordingGeneration && range.source.continuityID == source.continuityID &&
                       CompanionWire.sameWireDate(range.source.approximateOrigin, source.approximateOrigin) && range.source.startSample <= slice.sourceStartSample &&

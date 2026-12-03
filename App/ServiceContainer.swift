@@ -868,11 +868,14 @@ public actor ServiceContainer {
             markers: marker, nativeStoreID: { try await adapter.evidenceStoreID(source: .native) })
         markerAudioMedia = media
         let installed = await audioProcessing.setPersistedBatchHandler { receipt in
-            guard receipt.source == .microphone else { return }
-            if receipt.sourceMappingIncomplete { await owner.markMediaMappingIncomplete() }
+            guard receipt.source.isNativeCaptureTrack else { return }
+            if receipt.sourceMappingIncomplete, receipt.source == .microphone { await owner.markMediaMappingIncomplete() }
             guard !receipt.sourceRanges.isEmpty else { return }
             do { try await media.register(receipt) }
-            catch { await owner.markMediaMappingIncomplete(); throw error }
+            catch {
+                if receipt.source == .microphone { await owner.markMediaMappingIncomplete() }
+                throw error
+            }
         }
         if !installed { await owner.markMediaMappingIncomplete() }
         await owner.start()
@@ -1046,7 +1049,7 @@ public actor ServiceContainer {
         try await database.setSourceMutationObserver { [weak owner] change in owner?.sourceChanged(change) }
         try await ftsEngine.setSourceMutationObserver { [weak owner] change in owner?.sourceChanged(change) }
         let installed = await audioProcessing.setCommittedBatchHandler { receipt in
-            guard receipt.source == .microphone else { return }
+            guard receipt.source.isNativeCaptureTrack else { return }
             // The durable enrollment/candidate ledger owns delivery. This callback
             // accelerates it; a missed callback cannot lose eligible saved speech.
             owner.textCommitted()

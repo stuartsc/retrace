@@ -5,11 +5,12 @@ import Shared
 public enum CompanionTranscriptSnapshot {
     /// Speaker enhancement can retain a completed but uncertain first pass. Pending
     /// raw placeholders and later refinement rows are not first-pass publication.
-    public static func firstPassReferences(for rows: [AudioTranscription], nativeStoreID: UUID) throws -> [V23TranscriptReference] {
+    public static func firstPassReferences(for rows: [AudioTranscription], nativeStoreID: UUID,
+                                           source: AudioSource = .microphone) throws -> [V23TranscriptReference] {
         guard (1...1024).contains(rows.count), Set(rows.map(\.id)).count == rows.count,
               let path = rows.first.flatMap(firstPassMediaPath), !path.isEmpty, path.utf8.count <= 1024,
               !path.contains("\0"), rows.allSatisfy({ row in
-                  row.source == .microphone && row.transcriptionPass == 1 && firstPassMediaPath(row) == path &&
+                  source.isNativeCaptureTrack && row.source == source && row.transcriptionPass == 1 && firstPassMediaPath(row) == path &&
                   ["transcribed", "needs_repair"].contains(row.transcriptStatus)
               }) else { throw CompanionError.invalidPayload }
         return try rows.map { try recordingReference(for: $0, nativeStoreID: nativeStoreID) }
