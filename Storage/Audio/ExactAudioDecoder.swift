@@ -1,5 +1,6 @@
 import AudioToolbox
 import Foundation
+import Shared
 
 public enum ExactAudioDecodeError: Error, Equatable, Sendable {
     case invalidInput, unsupportedFormat, frameCountMismatch, decodeFailed
@@ -21,12 +22,28 @@ public enum ExactAudioDecoder {
         try read(media: media, expectedFrames: expectedFrames, format: requireALAC ? .verifyALAC24 : .canonical24)
     }
 
+    private static let nativeQueue = DispatchQueue(label: "io.retrace.exact-audio-decode", qos: .utility)
+
     private static func read(media aac: Data, expectedFrames: Int64, format output: Output) throws -> Data {
         try Task.checkCancellation()
         guard !aac.isEmpty, aac.count <= 16 * 1_024 * 1_024,
               expectedFrames > 0, expectedFrames <= 120 * 16_000 else {
             throw ExactAudioDecodeError.invalidInput
         }
+        // Running the same AAC converter from different Swift task execution contexts can
+        // change a few rounded samples. Use one native execution context for exact readers.
+        let state = NativeDecodeState()
+        nativeQueue.async {
+            state.finish(Result {
+                try nativeRead(aac, expectedFrames: expectedFrames, output: output, cancellation: state.cancellation)
+            })
+        }
+        return try state.wait()
+    }
+
+    private static func nativeRead(_ aac: Data, expectedFrames: Int64, output: Output,
+                                   cancellation: BackgroundProcessingCancellation) throws -> Data {
+        if cancellation.isCancelled { throw CancellationError() }
         let bytes = ExactAudioBytes(aac)
         let context = Unmanaged.passRetained(bytes).toOpaque()
         defer { Unmanaged<ExactAudioBytes>.fromOpaque(context).release() }
@@ -66,24 +83,27 @@ public enum ExactAudioDecoder {
         var lengthSize = UInt32(MemoryLayout<Int64>.size)
         guard ExtAudioFileGetProperty(reader, kExtAudioFileProperty_FileLengthFrames, &lengthSize, &length) == noErr,
               length == expectedFrames else { throw ExactAudioDecodeError.frameCountMismatch }
-        let canonical = output != .playback
-        let stride: UInt32 = canonical ? 4 : 2
-        let flags = canonical ? kLinearPCMFormatFlagIsFloat : kLinearPCMFormatFlagIsSignedInteger
+        if output == .playback {
+            return try playbackPCM(reader, expectedFrames: expectedFrames, cancellation: cancellation)
+        }
+        return try canonicalPCM(reader, expectedFrames: expectedFrames, cancellation: cancellation)
+    }
+
+    /// Preserve the native signed Int16 playback conversion and its exact buffer geometry.
+    private static func playbackPCM(_ reader: ExtAudioFileRef, expectedFrames: Int64, cancellation: BackgroundProcessingCancellation) throws -> Data {
         var client = AudioStreamBasicDescription(mSampleRate: 16_000, mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: flags | kLinearPCMFormatFlagIsPacked,
-            mBytesPerPacket: stride, mFramesPerPacket: 1, mBytesPerFrame: stride, mChannelsPerFrame: 1,
-            mBitsPerChannel: 8 * stride, mReserved: 0)
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2, mChannelsPerFrame: 1,
+            mBitsPerChannel: 16, mReserved: 0)
         guard ExtAudioFileSetProperty(reader, kExtAudioFileProperty_ClientDataFormat,
             UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &client) == noErr else {
             throw ExactAudioDecodeError.decodeFailed
         }
         var result = Data()
-        let expectedBytes = Int(expectedFrames) * (canonical ? 3 : 2)
-        result.reserveCapacity(expectedBytes)
-        // UInt32 storage supplies native Float32 alignment for the canonical conversion.
-        var samples = [UInt32](repeating: 0, count: 8_192)
+        result.reserveCapacity(Int(expectedFrames) * 2)
+        var samples = [Int16](repeating: 0, count: 8_192)
         while true {
-            try Task.checkCancellation()
+            if cancellation.isCancelled { throw CancellationError() }
             var count: UInt32 = 8_192
             let status = samples.withUnsafeMutableBytes { storage in
                 var buffers = AudioBufferList(mNumberBuffers: 1,
@@ -92,25 +112,71 @@ public enum ExactAudioDecoder {
             }
             guard status == noErr, count <= 8_192 else { throw ExactAudioDecodeError.decodeFailed }
             if count == 0 { break }
-            guard result.count + Int(count) * (canonical ? 3 : 2) <= expectedBytes else {
+            guard result.count + Int(count) * 2 <= Int(expectedFrames) * 2 else {
                 throw ExactAudioDecodeError.frameCountMismatch
             }
-            if canonical {
-                for bits in samples.prefix(Int(count)) {
-                    let sample = Float(bitPattern: bits)
-                    guard sample.isFinite else { throw ExactAudioDecodeError.decodeFailed }
-                    let scaled = (Double(sample) * 8_388_608).rounded(.toNearestOrEven)
-                    let integer = Int32(max(-8_388_608, min(8_388_607, scaled)))
-                    result.append(UInt8(truncatingIfNeeded: integer))
-                    result.append(UInt8(truncatingIfNeeded: integer >> 8))
-                    result.append(UInt8(truncatingIfNeeded: integer >> 16))
-                }
-            } else {
-                samples.withUnsafeBytes { result.append(contentsOf: $0.prefix(Int(count) * 2)) }
+            samples.withUnsafeBytes { result.append(contentsOf: $0.prefix(Int(count) * 2)) }
+        }
+        guard result.count == Int(expectedFrames) * 2 else { throw ExactAudioDecodeError.frameCountMismatch }
+        return result
+    }
+
+    private static func canonicalPCM(_ reader: ExtAudioFileRef, expectedFrames: Int64, cancellation: BackgroundProcessingCancellation) throws -> Data {
+        var client = AudioStreamBasicDescription(mSampleRate: 16_000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsFloat | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 1,
+            mBitsPerChannel: 32, mReserved: 0)
+        guard ExtAudioFileSetProperty(reader, kExtAudioFileProperty_ClientDataFormat,
+            UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &client) == noErr else {
+            throw ExactAudioDecodeError.decodeFailed
+        }
+        let expectedBytes = Int(expectedFrames) * 3
+        var result = Data()
+        result.reserveCapacity(expectedBytes)
+        var samples = [Float](repeating: 0, count: 8_192)
+        while true {
+            if cancellation.isCancelled { throw CancellationError() }
+            var count: UInt32 = 8_192
+            let status = samples.withUnsafeMutableBytes { storage in
+                var buffers = AudioBufferList(mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(storage.count), mData: storage.baseAddress))
+                return ExtAudioFileRead(reader, &count, &buffers)
+            }
+            guard status == noErr, count <= 8_192 else { throw ExactAudioDecodeError.decodeFailed }
+            if count == 0 { break }
+            guard result.count + Int(count) * 3 <= expectedBytes else { throw ExactAudioDecodeError.frameCountMismatch }
+            for sample in samples.prefix(Int(count)) {
+                guard sample.isFinite else { throw ExactAudioDecodeError.decodeFailed }
+                let scaled = (Double(sample) * 8_388_608).rounded(.toNearestOrEven)
+                let integer = Int32(max(-8_388_608, min(8_388_607, scaled)))
+                result.append(UInt8(truncatingIfNeeded: integer))
+                result.append(UInt8(truncatingIfNeeded: integer >> 8))
+                result.append(UInt8(truncatingIfNeeded: integer >> 16))
             }
         }
         guard result.count == expectedBytes else { throw ExactAudioDecodeError.frameCountMismatch }
         return result
+    }
+}
+
+/// The semaphore publishes a single result and joins native work before releasing its inputs.
+private final class NativeDecodeState: @unchecked Sendable {
+    let cancellation = BackgroundProcessingCancellation()
+    private let completed = DispatchSemaphore(value: 0)
+    private var result: Result<Data, Error>?
+
+    func finish(_ result: Result<Data, Error>) {
+        self.result = result
+        completed.signal()
+    }
+
+    func wait() throws -> Data {
+        while completed.wait(timeout: .now() + .milliseconds(25)) == .timedOut {
+            if Task.isCancelled { cancellation.cancel() }
+        }
+        try Task.checkCancellation()
+        guard let result else { throw ExactAudioDecodeError.decodeFailed }
+        return try result.get()
     }
 }
 

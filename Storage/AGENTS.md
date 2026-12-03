@@ -1,5 +1,7 @@
 # STORAGE Agent Instructions
 
+Exact native audio playback decodes immutable bytes on a serial utility queue and preserves the signed Int16 converter and buffer size. The 24-bit conversion for staged Apple Lossless replacements is separate. `ExactAudioDecoderTests` compares competing task priorities with an independent AVAudioFile reader on a native queue.
+
 Storage owns local media I/O, HEVC segment writing, raw screenshot WAL recovery, audio segment files and storage health. Depend on `Shared` protocols and models; database publication remains behind `DatabaseProtocol`.
 
 **Status:** HEVC encoding uses AVAssetWriter/VideoToolbox, interframe compression, default GOP 30, and a synthetic 30 fps encoded timebase. Audio is stored as AAC `.m4a` (16 kHz mono). Encryption is not currently implemented in this module. Performance and monthly storage targets are targets, not measured guarantees.

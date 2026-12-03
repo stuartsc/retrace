@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Shared
 import XCTest
@@ -29,6 +30,33 @@ final class ExactAudioDecoderTests: XCTestCase {
         }
         do { _ = try await cancelled.value; XCTFail("Cancelled decode must not open native resources") }
         catch { XCTAssertTrue(error is CancellationError) }
+    }
+
+    func testIndependentAACDecodesMatchNativeFilePlaybackAcrossConcurrentTasks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let count = 32_003
+        let samples = (0..<count).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16_000) * 10_000) }
+        let receipt = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(audioData: samples.withUnsafeBytes { Data($0) },
+            timestamp: Date(timeIntervalSince1970: 1_800_000_000), source: .microphone)
+        let url = root.appendingPathComponent(receipt.filePath), bytes = try Data(contentsOf: url)
+        // Obtain the reference on a separate native queue from the callback reader, using AVAudioFile and the file URL.
+        let reference: Data = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue(label: "retrace.test.independent-file-decode", qos: .utility).async {
+                continuation.resume(with: Result {
+                    let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: false)
+                    let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: UInt32(file.length)))
+                    try file.read(into: buffer)
+                    return Data(bytes: try XCTUnwrap(buffer.int16ChannelData)[0], count: Int(buffer.frameLength) * 2)
+                })
+            }
+        }
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            for priority in [TaskPriority.high, .medium, .low, .background] {
+                for _ in 0..<3 { group.addTask(priority: priority) { try ExactAudioDecoder.decode(aac: bytes, expectedFrames: Int64(count)) } }
+            }
+            for try await pcm in group { XCTAssertTrue(pcm == reference, "Every independently decoded sample must match") }
+        }
     }
 
     func testInvalidContainersAndUnboundedRequestsFailClosed() {
