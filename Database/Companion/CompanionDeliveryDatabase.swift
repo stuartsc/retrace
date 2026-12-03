@@ -280,6 +280,19 @@ public actor CompanionDeliveryDatabase {
         guard try scalar("SELECT count(*) FROM sqlite_master WHERE name='speaker_repair_owners'") == 1 else { return [] }
         return try rows("WHERE j.kind='speaker' AND j.stage!='invalidated' AND j.id IN (SELECT job_id FROM speaker_repair_owners WHERE row_id=?)", [.integer(rowID)], limit: 256)
     }
+    public func publishedSpeakerOwners(rowIDs: [Int64]) throws -> [CompanionDeliveryRecord] {
+        try check()
+        guard !rowIDs.isEmpty else { return [] }
+        guard rowIDs.count <= 100 else { throw CompanionError.capacityExceeded }
+        guard try scalar("SELECT count(*) FROM sqlite_master WHERE name='speaker_repair_owners'") == 1 else { return [] }
+        let slots = Array(repeating: "?", count: rowIDs.count).joined(separator: ",")
+        let records = try rows("""
+            WHERE j.kind='speaker' AND j.stage IN ('imported','acknowledged')
+              AND j.id IN (SELECT job_id FROM speaker_repair_owners WHERE row_id IN (\(slots)))
+            """, rowIDs.map(Binding.integer), limit: 257, order: "j.sequence DESC")
+        guard records.count <= 256 else { throw CompanionError.capacityExceeded }
+        return records
+    }
     private func indexSpeakerResult(_ id: String, _ result: CompanionResult) throws {
         guard let value = result.speakerEnrichment else { return }
         let searchable = ([value.enhancedText] + value.turns.map { $0.text }).joined(separator: "\n")

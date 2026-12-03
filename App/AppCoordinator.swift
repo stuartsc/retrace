@@ -2592,7 +2592,8 @@ public actor AppCoordinator {
                 try await self.companion().speakerPresentations(from: from, to: to, before: cursor, limit: limit)
             }, speaker: { try await self.companion().speakerPresentation(jobID: $0) },
             contextRanges: try await contextRanges(),
-            turn: { try await self.companion().resolveTurn($0) })
+            turn: { try await self.companion().resolveTurn($0) },
+            preferredRevisions: { try await self.companion().preferredRevisions(for: $0) })
     }
 
     /// Search for text across all captured frames

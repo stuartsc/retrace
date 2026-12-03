@@ -257,10 +257,14 @@ final class CompanionDeliveryDatabaseTests: XCTestCase {
         let found = try await db.searchSpeakers(query: "Authored", from: nil, to: nil, limit: 10)
         XCTAssertEqual(found.jobIDs, [id]) // result has full enhancedText, but no timed turns
         let owners = try await db.repairOwnerRecords(rowID: 1); XCTAssertEqual(owners.map(\.jobID), [id])
+        let published = try await db.publishedSpeakerOwners(rowIDs: [1, 2])
+        XCTAssertEqual(published.map(\.jobID), [id])
         try await db.transition(jobID: id, stage: .invalidated)
         let hidden = try await db.searchSpeakers(query: "Authored", from: nil, to: nil, limit: 10)
         XCTAssertTrue(hidden.jobIDs.isEmpty)
         let remaining = try await db.repairOwnerRecords(rowID: 1); XCTAssertTrue(remaining.isEmpty)
+        let afterRevocation = try await db.publishedSpeakerOwners(rowIDs: [1])
+        XCTAssertTrue(afterRevocation.isEmpty)
         try await db.close()
     }
     private func speaker(_ native: UUID, object: CompanionObjectReservation, start: Int64) throws -> Data {

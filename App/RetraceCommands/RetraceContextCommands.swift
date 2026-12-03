@@ -48,11 +48,19 @@ actor RetraceContextCommands {
         for item in selected {
             try await service.validateGranted(item.reference, context: context)
             let id = UUID(); pending.append((id, item.reference))
-            rows.append(.object(["selectionID": .string(id.uuidString), "kind": .string(item.kind),
+            var fields: [String: RetraceJSON] = ["selectionID": .string(id.uuidString), "kind": .string(item.kind),
                 "timestamp": .number(item.timestamp.timeIntervalSince1970 * 1000),
                 "title": .string(String(item.title.prefix(1024))), "text": .string(String(item.text.prefix(4096))),
                 "excerptTruncated": .bool(item.title.count > 1024 || item.text.count > 4096),
-                "reference": try Self.identity(item.reference)]))
+                "reference": try Self.identity(item.reference)]
+            switch item.reference {
+            case .transcript(let proof):
+                fields.merge(TranscriptPreparation.wireFields(item.transcriptRevision, id: proof.snapshotSHA256)) { current, _ in current }
+            case .speaker(let value):
+                fields.merge(TranscriptPreparation.wireFields(TranscriptPreparation.revision(value), id: try TranscriptPreparation.revisionID(value))) { current, _ in current }
+            default: break
+            }
+            rows.append(.object(fields))
         }
         for (_, reference) in pending { try await service.validateGranted(reference, context: context) }
         try await context.authorize()
@@ -73,9 +81,17 @@ actor RetraceContextCommands {
             "notice": .string("Each source pages independently within the selected interval. Results are current native evidence, not exhaustive context. Foreground application labels do not establish ownership of individual OCR regions.")])
     }
 
-    func registerTranscripts(_ rows: [AudioTranscription], interval: DateInterval, context: RetraceCommandContext) async throws -> [(UUID, RetraceJSON)] {
+    func registerTranscripts(_ rows: [AudioTranscription], interval: DateInterval, context: RetraceCommandContext,
+                             preferred: [Int64: CompanionSpeakerPresentation] = [:]) async throws -> [(UUID, RetraceJSON)] {
         let service = try await reader()
-        let references = try await service.transcriptReferencesGranted(rows, context: context)
+        var references = try await service.transcriptReferencesGranted(rows, context: context)
+        for (index, row) in rows.enumerated() {
+            if let value = preferred[row.id] {
+                let reference = LiveContextReference.speaker(value)
+                try await service.validateGranted(reference, context: context)
+                references[index] = reference
+            }
+        }
         prune()
         guard selections.count + references.count <= 1000 else { throw RetraceCommandError.unavailable }
         let weights = try references.map(Self.weight)

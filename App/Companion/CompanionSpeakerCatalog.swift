@@ -65,6 +65,20 @@ struct CompanionSpeakerCatalog: Sendable {
         } catch { try? await index.close(); throw error }
     }
 
+    func publishedOwnerIDs(rowIDs: Set<Int64>) async throws -> [String] {
+        if let index = try await openIndex() {
+            do {
+                let records = try await index.publishedSpeakerOwners(rowIDs: Array(rowIDs))
+                try await index.close()
+                return records.map(\.jobID)
+            } catch { try? await index.close(); throw error }
+        }
+        // Older stores publish imported result receipts beside immutable requests.
+        return try requests().filter { _, request in
+            request.speaker?.firstPassReferences.contains(where: { rowIDs.contains($0.rowID) }) == true
+        }.map(\.0)
+    }
+
     static func covers(_ scope: LiveAudioSampleIdentity, intervals: [LiveAudioSampleIdentity]) -> Bool {
         guard scope.isValid else { return false }
         var end = scope.startSample

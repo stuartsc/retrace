@@ -9,13 +9,17 @@ extension AppCoordinator {
         let lower = ranges.count == 1 ? ranges.first?.start : nil
         let upper = ranges.count == 1 ? ranges.first?.end : nil
         do {
-            let enriched = try await companion().searchSpeakerPresentations(query: query.text, from: lower, to: upper,
+            let owner = try await companion()
+            let enriched = try await owner.searchSpeakerPresentations(query: query.text, from: lower, to: upper,
                 limit: min(100, max(1, query.limit)), matchExpression: match, oldestFirst: query.sortOrder == .oldestFirst)
             let reader = try await liveContextSearch()
-            var extras: [AudioSearchHit] = [], covered = Set<Int64>(), omitted = enriched.incomplete
+            let promoted = try await owner.preferredRevisions(for: original.hits.map(\.record))
+            let currentEnrichment = try await owner.preferredRevisions(for: enriched.items.compactMap { $0.firstPassReferences.first })
+            var extras: [AudioSearchHit] = [], covered = Set(promoted.keys), omitted = enriched.incomplete
             for value in enriched.items {
                 try Task.checkCancellation()
                 guard value.hasMatchingTrackReferences, let proof = value.firstPassReferences.first else { omitted = true; continue }
+                if let latest = currentEnrichment[proof.rowID], latest.jobID != value.jobID { continue }
                 do {
                     let record = try await reader.resolveTranscript(proof)
                     let source = value.enhancement.sourceIdentity
@@ -44,8 +48,8 @@ extension AppCoordinator {
                 notice: omitted ? "Some refined transcripts remain unchecked; original text is still searched." : nil)
         } catch is CancellationError { throw CancellationError() }
         catch {
-            return AudioSearchPage(hits: original.hits, isTruncated: original.isTruncated,
-                notice: "Refined transcript search is unavailable; showing original transcript matches.")
+            return AudioSearchPage(hits: [], isTruncated: true,
+                notice: "Transcript revisions could not be checked. Refresh to search again.")
         }
     }
 
@@ -67,6 +71,8 @@ extension AppCoordinator {
     public func resolvePreparedAudioSearchHit(_ hit: AudioSearchHit) async throws -> AudioSearchHit {
         guard let expected = hit.enrichment else {
             _ = try await resolveAudioSearchHit(hit)
+            let current = try await companion().preferredRevisions(for: [hit.record])
+            guard current[hit.record.id] == nil else { throw AudioSearchError.changed }
             return hit
         }
         guard let current = try await companion().speakerPresentation(jobID: expected.jobID),
@@ -77,6 +83,8 @@ extension AppCoordinator {
               let proof = current.firstPassReferences.first else { throw AudioSearchError.changed }
         let reader = try await liveContextSearch()
         let record = try await reader.resolveTranscript(proof)
+        if let latest = try await companion().preferredRevisions(for: [record])[record.id],
+           latest.jobID != current.jobID { throw AudioSearchError.changed }
         let resolved = try AudioSearchHit(record: record, owner: current.nativeStoreID, enrichment: current)
         guard resolved.id == hit.id else { throw AudioSearchError.changed }
         // Repeat current-policy validation after the original-row read yielded.

@@ -38,6 +38,30 @@ final class CompanionTurnReferenceTests: XCTestCase {
         XCTAssertEqual(turn.speakerStatus, .anonymous)
         XCTAssertEqual(turn.displayLabel, "Speaker 1")
     }
+
+    func testResolvedRevisionSupersedesOnlyTheSameSavedTurn() throws {
+        let (quality, _) = make(start: 0, end: 1)
+        let repairID = String(repeating: "9", count: 64)
+        let turn = CompanionTurnReference(nativeStoreID: quality.nativeStoreID, jobID: repairID,
+            resultSHA256: String(repeating: "4", count: 64), turnIndex: 0, correctionRevision: nil)
+        let repair = CompanionSpeakerPresentation(jobID: repairID, nativeStoreID: quality.nativeStoreID,
+            firstPassText: quality.firstPassText, enhancement: quality.enhancement, corrections: [],
+            firstPassSourceIdentity: quality.firstPassSourceIdentity, firstPassReferences: quality.firstPassReferences,
+            turnReferences: [turn], processingStage: .repair)
+        let (other, _) = make(start: 0, end: 1, source: .system)
+        let start = quality.firstPassSourceIdentity.approximateOrigin
+        let projection = PreparedTranscriptProjection.make(recordings: [], speakers: [quality, other, repair],
+            interval: DateInterval(start: start, duration: 8))
+        let turns = projection.items.compactMap(\.turn)
+        XCTAssertEqual(turns.count, 2)
+        XCTAssertTrue(turns.contains { $0.presentation.jobID == repairID })
+        XCTAssertTrue(turns.contains { $0.presentation.enhancement.captureTrack == .system })
+        let metadata = TranscriptPreparation.revision(repair, turn: repair.enhancement.turns.first)
+        XCTAssertEqual(metadata.stage, .resolved)
+        XCTAssertFalse(metadata.provisional)
+        XCTAssertEqual(metadata.speakerStatus, "anonymous")
+        XCTAssertNil(metadata.speakerConfidence)
+    }
     func testReferenceCannotChangeResultTurnOrCorrectionAndInvalidTimingFails() throws {
         let (batch, reference) = make(start: 0, end: 1)
         for forged in [

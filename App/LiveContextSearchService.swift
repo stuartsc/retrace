@@ -20,6 +20,7 @@ public struct LiveContextSearchItem: Identifiable, Sendable {
     public let title: String
     public let text: String
     public let reference: LiveContextReference
+    public var transcriptRevision: AudioTranscriptRevision? = nil
 }
 public struct LiveContextSourceCoverage: Codable, Sendable {
     public let source: String
@@ -56,6 +57,7 @@ public actor LiveContextSearchService {
     public typealias SpeakerPageReader = @Sendable (Date, Date, String?, Int) async throws -> CompanionSpeakerPage
     public typealias SpeakerReader = @Sendable (String) async throws -> CompanionSpeakerPresentation?
     public typealias TurnReader = @Sendable (CompanionTurnReference) async throws -> CompanionTurnPresentation
+    public typealias PreferredRevisionReader = @Sendable ([V23TranscriptReference]) async throws -> [Int64: CompanionSpeakerPresentation]
     private let database: DatabaseManager
     private let audio: AudioTranscriptionQueries
     private let adapter: DataAdapter
@@ -65,6 +67,7 @@ public actor LiveContextSearchService {
     private let speakerPage: SpeakerPageReader?
     private let speaker: SpeakerReader?
     private let turn: TurnReader?
+    private let preferredRevisions: PreferredRevisionReader?
     private let captureState: @Sendable () async throws -> NativeCaptureState
     private static let sources: Set<String> = ["Transcripts", "Screens", "Apps and windows", "Notes", "Markers and ranges", "Speakers"]
 
@@ -72,11 +75,12 @@ public actor LiveContextSearchService {
                 recall: ProgressiveRecallService, markers: TimelineMarkerService,
                 captureState: @escaping @Sendable () async throws -> NativeCaptureState,
                 speakerPage: SpeakerPageReader? = nil, speaker: SpeakerReader? = nil, contextRanges: ContextRangePresentationService? = nil,
-                turn: TurnReader? = nil) {
+                turn: TurnReader? = nil, preferredRevisions: PreferredRevisionReader? = nil) {
         self.database = database; self.audio = audio; self.adapter = adapter; self.recall = recall
         self.markers = markers; self.speakerPage = speakerPage; self.speaker = speaker
         self.captureState = captureState; self.contextRanges = contextRanges
         self.turn = turn
+        self.preferredRevisions = preferredRevisions
     }
 
     public func search(interval: DateInterval, query: String, before: LiveContextSearchCursor? = nil) async throws -> LiveContextSearchPage {
@@ -118,10 +122,13 @@ public actor LiveContextSearchService {
                 switch source {
                 case "Transcripts":
                     let page = try await audio.getContextPage(from: interval.start, to: interval.end, limit: 25, before: cursor.audio, query: query)
-                    for row in page.entries {
-                        let reference = try CompanionTranscriptSnapshot.recordingReference(for: row, nativeStoreID: storeID)
+                    let references = try page.entries.map { try CompanionTranscriptSnapshot.recordingReference(for: $0, nativeStoreID: storeID) }
+                    let promoted = try await preferredRevisions?(references) ?? [:]
+                    for (row, reference) in zip(page.entries, references) {
+                        guard promoted[row.id] == nil else { continue }
                         items.append(.init(id: "transcript:\(storeID):\(row.id)", kind: source, timestamp: row.startTime,
-                            title: row.source.displayName + " · " + TranscriptPreparation.label(row), text: row.text, reference: .transcript(reference)))
+                            title: row.source.displayName + " · " + TranscriptPreparation.label(row), text: row.text,
+                            reference: .transcript(reference), transcriptRevision: TranscriptPreparation.revision(row)))
                     }
                     cursor.audio = page.nextCursor; more = page.nextCursor != nil
                     if page.scanIncomplete {
@@ -179,13 +186,17 @@ public actor LiveContextSearchService {
                 case "Speakers":
                     if let speakerPage {
                         let page = try await speakerPage(interval.start, interval.end, cursor.speakers, 25)
+                        let latest = try await preferredRevisions?(page.items.compactMap { $0.firstPassReferences.first }) ?? [:]
                         for presentation in page.items {
+                            if let first = presentation.firstPassReferences.first,
+                               let preferred = latest[first.rowID], preferred.jobID != presentation.jobID { continue }
                             let names = presentation.corrections.compactMap(\.displayName).joined(separator: " ")
-                            let text = presentation.enhancement.enhancedText + "\n" + presentation.enhancement.turns.map { $0.speakerLabel + " " + $0.text }.joined(separator: "\n")
+                            let text = presentation.enhancement.enhancedText + "\n" + presentation.enhancement.turns.map { $0.anonymousDisplayLabel + " " + $0.text }.joined(separator: "\n")
                             if matches(names + " " + text) {
                                 items.append(.init(id: "speaker:\(presentation.nativeStoreID):\(presentation.jobID)", kind: source,
                                     timestamp: presentation.enhancement.sourceIdentity.approximateOrigin.addingTimeInterval(Double(presentation.enhancement.sourceIdentity.startSample) / 16000),
-                                    title: names.isEmpty ? "Speaker labels" : names, text: text, reference: .speaker(presentation)))
+                                    title: names.isEmpty ? "Speaker labels" : names, text: text, reference: .speaker(presentation),
+                                    transcriptRevision: TranscriptPreparation.revision(presentation)))
                             }
                         }
                         cursor.speakers = page.nextCursor; more = page.nextCursor != nil
@@ -261,6 +272,25 @@ public actor LiveContextSearchService {
     }
     public func validateGranted(_ reference: LiveContextReference, context: RetraceCommandContext) async throws {
         _ = try await resolve(reference, access: context)
+        try await checkDisplayedRevisions([reference])
+    }
+
+    private func checkDisplayedRevisions(_ values: [LiveContextReference]) async throws {
+        guard let preferredRevisions else { return }
+        let selected = values.compactMap { reference -> (V23TranscriptReference, String?)? in
+            switch reference {
+            case .transcript(let proof): return (proof, nil)
+            case .speaker(let item): return item.firstPassReferences.first.map { ($0, item.jobID) }
+            default: return nil
+            }
+        }
+        for first in stride(from: 0, to: selected.count, by: 100) {
+            let batch = selected[first..<min(first + 100, selected.count)]
+            let revisions = try await preferredRevisions(batch.map { $0.0 })
+            for (proof, job) in batch {
+                if let current = revisions[proof.rowID], job != current.jobID { throw CompanionError.staleEvidence }
+            }
+        }
     }
     public func transcriptReferencesGranted(_ rows: [AudioTranscription], context: RetraceCommandContext) async throws -> [LiveContextReference] {
         try await context.authorize(.evidenceRead)
@@ -313,6 +343,7 @@ public actor LiveContextSearchService {
         for (index, reference) in references.enumerated() {
             guard try await resolve(reference, access: access) == resolved[index] else { throw CompanionError.staleEvidence }
         }
+        try await checkDisplayedRevisions(references)
         parts += resolved
         let text = parts.joined(separator: "\n\n")
         guard text.utf8.count <= 1_048_576 else { throw CompanionError.capacityExceeded }

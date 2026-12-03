@@ -77,6 +77,16 @@ public struct PreparedTranscriptProjection {
     /// text, labels or paths never establish recording or person identity.
     public static func make(recordings: [AudioTranscription], speakers: [CompanionSpeakerPresentation],
                      interval: DateInterval, recordingReferences: [V23TranscriptReference] = [], maximumTurns: Int = 500) -> Self {
+        let repaired = Dictionary(grouping: speakers.filter {
+            $0.processingStage == .repair && !$0.enhancement.enhancedText.isEmpty && $0.hasMatchingTrackReferences
+        }, by: { $0.firstPassReferences.first?.rowID })
+        let speakers = speakers.filter { item in
+            guard item.processingStage == .quality else { return true }
+            return !(repaired[item.firstPassReferences.first?.rowID] ?? []).contains {
+                $0.enhancement.sourceIdentity == item.enhancement.sourceIdentity &&
+                $0.firstPassReferences == item.firstPassReferences
+            }
+        }
         let bound = max(1, maximumTurns)
         var turns: [PreparedTranscriptTurn] = [], omitted = false
         for presentation in speakers {

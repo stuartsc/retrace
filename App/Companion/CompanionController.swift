@@ -536,6 +536,37 @@ public actor CompanionController {
         let result: CompanionSpeakerPresentation? = try await performLocal { catalog in try await self.presentation(jobID, catalog: catalog) }
         try speakerChanges.check(epoch); return result
     }
+    /// Resolve current saved quality by immutable row, source and store identity.
+    /// Only a revision covering the original recording can supersede its draft.
+    func preferredRevisions(for records: [V23TranscriptReference]) async throws -> [Int64: CompanionSpeakerPresentation] {
+        guard !records.isEmpty else { return [:] }
+        guard records.count <= 100, records.allSatisfy({ $0.nativeStoreID == nativeStoreID }) else {
+            throw CompanionError.invalidPayload
+        }
+        let byID = Dictionary(grouping: records, by: \.rowID)
+        let epoch = speakerChanges.snapshot()
+        let result: [Int64: CompanionSpeakerPresentation] = try await performLocal { catalog in
+            var preferred: [Int64: CompanionSpeakerPresentation] = [:]
+            for id in try await catalog.publishedOwnerIDs(rowIDs: Set(byID.keys)) {
+                guard let candidate = try await self.presentation(id, catalog: catalog),
+                      !candidate.enhancement.enhancedText.isEmpty,
+                      PreparedTranscriptProjection.coversOriginal(candidate) else { continue }
+                for proof in candidate.firstPassReferences where byID[proof.rowID]?.contains(proof) == true {
+                    if let old = preferred[proof.rowID], old.processingStage == .repair || candidate.processingStage != .repair { continue }
+                    preferred[proof.rowID] = candidate
+                }
+            }
+            return preferred
+        }
+        try speakerChanges.check(epoch)
+        return result
+    }
+    func preferredRevisions(for rows: [AudioTranscription]) async throws -> [Int64: CompanionSpeakerPresentation] {
+        let proofs = try rows.filter { $0.source.isNativeCaptureTrack && $0.transcriptionPass == 1 }.map {
+            try CompanionTranscriptSnapshot.recordingReference(for: $0, nativeStoreID: nativeStoreID)
+        }
+        return try await preferredRevisions(for: proofs)
+    }
     public func resolveTurn(_ reference: CompanionTurnReference) async throws -> CompanionTurnPresentation {
         try reference.validate()
         guard reference.nativeStoreID == nativeStoreID else { throw CompanionError.nativeStoreMismatch }
