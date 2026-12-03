@@ -33,29 +33,37 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
         let fixture = try DraftFixture.load()
         // Metadata creates contention for the real worker selector. Only the
         // two fresh sources under measurement need unique, real captured media.
-        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let firstCapture = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 300)
+        let backlogStart = firstCapture.addingTimeInterval(-86_400)
         for i in 0..<500 {
-            let time = base.addingTimeInterval(Double(i) * 15)
+            let time = backlogStart.addingTimeInterval(Double(i) * 15)
             _ = try await queries.insertRawBatch(startTime: time, endTime: time.addingTimeInterval(15),
                 source: i.isMultiple(of: 2) ? .microphone : .system,
                 audioPath: "audio/authored-backlog-\(i).m4a", audioSize: 1)
         }
         let before = try await queries.getPendingAudioSummary()
         XCTAssertEqual(before.pendingCountLowerBound, 500)
+        let governor = OfflineDraftGovernor()
+        let unavailableModel = root.appendingPathComponent("missing-test-model.bin")
+        let unavailableWorker = WhisperCppTranscriptionService(modelPath: unavailableModel.path)
+        do {
+            try await unavailableWorker.initialize()
+            XCTFail("The deliberately absent test model loaded")
+        } catch TranscriptionError.modelLoadFailed { }
+        var observations: [String] = []
         let trace = RawAudioCommitTrace()
         try trace.install(db)
-        let governor = OfflineDraftGovernor()
         // Close the SQLite trace before closing its owning private connection, including on assertion failure.
         do {
             for run in 0..<5 {
-                let origin = base.addingTimeInterval(100_000 + Double(run) * 60)
+                let origin = firstCapture.addingTimeInterval(Double(run) * 60)
                 let order: [AudioSource] = run.isMultiple(of: 2) ? [.microphone, .system] : [.system, .microphone]
                 let identities = Dictionary(uniqueKeysWithValues: order.map { ($0, LiveAudioSampleIdentity(
                     recordingGeneration: UUID(), continuityID: UUID(), startSample: 0, sampleCount: 240_000,
                     sampleRate: 16_000, approximateOrigin: origin)) })
                 let ledgers = try fixture.finalized(identities)
                 let receipts = DraftReceipts()
-                let manager = AudioProcessingManager(transcriptionService: MockTranscriptionService(), transcriptionQueries: queries,
+                let manager = AudioProcessingManager(transcriptionService: unavailableWorker, transcriptionQueries: queries,
                     audioWriter: writer, governor: governor, config: .init(maxBufferDuration: 15), onPersistedBatch: { receipt in
                         await receipts.set(receipt)
                     })
@@ -93,7 +101,7 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
                                 XCTAssertGreaterThanOrEqual(seen, window.completed)
                                 let elapsed = Double(seen - window.completed) / 1_000_000
                                 let upper = Double(seen - window.began) / 1_000_000
-                                print(String(format: "DRAFT_SEARCH_SAMPLE source=%@ run=%d postcommit_ms=%.3f upper_ms=%.3f polls=%d",
+                                observations.append(String(format: "DRAFT_SEARCH_SAMPLE source=%@ run=%d postcommit_ms=%.3f upper_ms=%.3f polls=%d",
                                     source.rawValue, run + 1, elapsed, upper, polls))
                                 XCTAssertLessThan(upper, 2_000, "Upper bound includes the raw SQLite INSERT")
                                 break
@@ -125,6 +133,8 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
         sqlite3_trace_v2(db, 0, nil, nil)
         await adapter.shutdown()
         try await database.close()
+        XCTAssertEqual(observations.count, 10)
+        print(observations.joined(separator: "\n"))
     }
 }
 
