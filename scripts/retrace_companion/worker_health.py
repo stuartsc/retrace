@@ -2,9 +2,11 @@
 
 from contextlib import contextmanager
 import os
+import signal
 import sqlite3
 import subprocess
 import threading
+import time
 
 from audio_worker.readiness import EXIT_CODES, locked_runtime
 from .execution import heartbeat, report_worker_state, stop_and_join, worker_environment
@@ -50,32 +52,35 @@ def check_primary(db, outlook, *, timeout=180):
     if not (runtime / ".retrace-ready").is_file() or not os.access(python, os.X_OK):
         report_worker_state(db, "unavailable", "runtime_missing")
         return False
-    try:
-        process = subprocess.Popen(
-            [
-                str(python),
-                "-sP",
-                "-m",
-                "audio_worker.readiness",
-                "--outlook",
-                str(outlook),
-            ],
-            env=worker_environment(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError:
-        report_worker_state(db, "unavailable", "runtime_missing")
-        return False
-    try:
+    # A service SIGTERM may arrive while Popen is creating the child. Latch
+    # it until we own the process group so every graceful exit can reap it.
+    with _probe_shutdown() as stopping:
         try:
-            status = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            status = EXIT_CODES["fixture_failed"]
-    finally:
-        stop_and_join(process)
+            process = subprocess.Popen(
+                [str(python), "-sP", "-m", "audio_worker.readiness", "--outlook", str(outlook)],
+                env=worker_environment(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            report_worker_state(db, "unavailable", "runtime_missing")
+            return False
+        deadline = time.monotonic() + timeout
+        try:
+            while not stopping.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    status = EXIT_CODES["fixture_failed"]
+                    break
+                try:
+                    status = process.wait(timeout=min(remaining, 0.2))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            stop_and_join(process)
     if status == 0:
         report_worker_state(db, "ready")
         return True
@@ -84,3 +89,18 @@ def check_primary(db, outlook, *, timeout=180):
     )
     report_worker_state(db, "unavailable", reason)
     return False
+
+
+@contextmanager
+def _probe_shutdown():
+    stopping = threading.Event()
+    if threading.current_thread() is not threading.main_thread():
+        yield stopping
+        return
+    previous = signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    try:
+        yield stopping
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if stopping.is_set():
+            raise SystemExit(128 + signal.SIGTERM)

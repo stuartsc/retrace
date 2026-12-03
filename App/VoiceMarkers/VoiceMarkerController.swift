@@ -125,6 +125,7 @@ public actor VoiceMarkerController {
     private let nativeStoreID: @Sendable () async throws -> UUID
     private let makeRecognizer: @Sendable () throws -> any VoiceRecognitionProtocol
     private let underPressure: @Sendable () async -> Bool
+    private let acknowledgementEnabled: @Sendable () -> Bool
     private let playback: RetracePlaybackGate
     private var rules: [KeywordRule] = []
     private var recording = false
@@ -143,13 +144,17 @@ public actor VoiceMarkerController {
     private var ruleSignal: AsyncStream<Void>.Continuation?
     private var state = VoiceMarkerStatus()
     private var matcher = VoicePhraseMatcher(rules: [])
-    private var observationRevisions: [UUID: UUID] = [:]
+    private var observationRevisions: [UUID: (revision: UUID, status: SpokenRecognitionStatus)] = [:]
     private var storeID: UUID?
     private var retryAfter = ContinuousClock.now
 
     public init(markers: TimelineMarkerService, nativeStoreID: @escaping @Sendable () async throws -> UUID,
                 playback: RetracePlaybackGate = .shared,
                 usesSharedPreview: Bool = false,
+                acknowledgementEnabled: @escaping @Sendable () -> Bool = {
+                    (UserDefaults(suiteName: "io.retrace.app") ?? .standard)
+                        .bool(forKey: "voiceMarkersAcknowledgementSoundEnabled")
+                },
                 underPressure: @escaping @Sendable () async -> Bool = { false },
                 makeRecognizer: @escaping @Sendable () throws -> any VoiceRecognitionProtocol = {
                     if #available(macOS 26.0, *) { return NativeStreamingSpeechService() }
@@ -158,6 +163,7 @@ public actor VoiceMarkerController {
         self.markers = markers; self.nativeStoreID = nativeStoreID; self.playback = playback
         self.underPressure = underPressure; self.makeRecognizer = makeRecognizer
         self.usesSharedPreview = usesSharedPreview
+        self.acknowledgementEnabled = acknowledgementEnabled
         input = VoiceMarkerInput(playback: playback)
     }
 
@@ -367,13 +373,13 @@ public actor VoiceMarkerController {
                 startSample: change.startSample, endSample: change.endSample,
                 approximateOrigin: change.source.approximateOrigin, timingPrecision: change.precision)
             let previous = observationRevisions[change.occurrenceID]
-            let command = SpokenObservationCommand(occurrenceID: change.occurrenceID, expectedRevision: previous,
+            let command = SpokenObservationCommand(occurrenceID: change.occurrenceID, expectedRevision: previous?.revision,
                 status: change.status, anchor: anchor, ruleSnapshot: change.rule,
                 matchedPhrase: change.matchedPhrase, explanation: change.explanation)
             let receipt: SpokenMarkerReceipt
             do { receipt = try await markers.applySpokenObservation(command) }
             catch { state.state = .writeFailed; retryAfter = .now.advanced(by: .seconds(30)); throw error }
-            observationRevisions[change.occurrenceID] = receipt.observation.revision
+            observationRevisions[change.occurrenceID] = (receipt.observation.revision, receipt.observation.status)
             guard active?.id == id, !terminal, !receipt.suppressed,
                   receipt.observation.status != .withdrawn else { continue }
             // Notification follows successful commit AND current-state reread.
@@ -382,21 +388,28 @@ public actor VoiceMarkerController {
                 state.lastAcknowledgementMilliseconds = max(0, Date().timeIntervalSince(
                     anchor.approximateOrigin.addingTimeInterval(Double(anchor.endSample) / 16_000)) * 1_000)
                 state.acknowledgedProvisional = receipt.observation.status == .provisional
-                playAcknowledgementIfEnabled()
             } else if state.lastMarkerID == receipt.marker.id {
                 state.acknowledgedProvisional = receipt.observation.status == .provisional
+            }
+            // A provisional chime would suppress the endpoint that settles the marker.
+            if receipt.observation.status == .confirmed && previous?.status != .confirmed {
+                playAcknowledgementIfEnabled()
             }
         }
     }
 
     private func playAcknowledgementIfEnabled() {
-        let preferences = UserDefaults(suiteName: "io.retrace.app") ?? .standard
-        guard preferences.bool(forKey: "voiceMarkersAcknowledgementSoundEnabled") else { return }
+        guard acknowledgementEnabled() else { return }
         chime?.cancel()
         let playback = self.playback
         let lease = playback.acquire()
         chime = Task {
-            await MainActor.run { _ = NSSound(named: NSSound.Name("Pop"))?.play() }
+            await MainActor.run {
+                #if DEBUG
+                if ProcessInfo.processInfo.environment["RETRACE_TEST_NONINTERACTIVE"] == "1" { return }
+                #endif
+                _ = NSSound(named: NSSound.Name("Pop"))?.play()
+            }
             try? await Task.sleep(for: .seconds(1))
             playback.release(lease)
         }

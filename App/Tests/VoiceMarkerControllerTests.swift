@@ -51,7 +51,7 @@ final class VoiceMarkerControllerTests: XCTestCase {
         _ = try await markers.saveKeywordRule(.init(phrase: "purple banana", name: "Remember",
             meaning: "Context", enabled: true), expectedRevision: nil)
         let controller = VoiceMarkerController(markers: markers, nativeStoreID: { storeID },
-            playback: playback, usesSharedPreview: true, makeRecognizer: {
+            playback: playback, usesSharedPreview: true, acknowledgementEnabled: { true }, makeRecognizer: {
                 XCTFail("Shared microphone recognition must not open a second recogniser")
                 throw VoiceRecognitionError.unavailable
             })
@@ -70,8 +70,10 @@ final class VoiceMarkerControllerTests: XCTestCase {
         await controller.receiveSharedPreview(words)
         let provisional = try await markers.listMarkers(.init()).markers
         XCTAssertEqual(provisional.first?.spokenObservation?.status, .provisional)
+        XCTAssertFalse(playback.isSuppressed, "The provisional marker must stay eligible for correction or confirmation")
         await controller.receiveSharedPreview(.finalized(recordingGeneration: identity.recordingGeneration,
             continuityID: identity.continuityID, throughSample: 16_000))
+        XCTAssertTrue(playback.isSuppressed, "Confirmed acknowledgement acquires its playback lease")
         let settled = try await markers.listMarkers(.init()).markers
         XCTAssertEqual(settled.map(\.id), provisional.map(\.id))
         XCTAssertEqual(settled.first?.spokenObservation?.status, .confirmed)

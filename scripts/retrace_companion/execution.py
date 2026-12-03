@@ -3,7 +3,8 @@
 The sender grants 120 seconds at most. Grants more than five seconds away from
 receiver UTC are refused. Expiry is converted once to the receiver's monotonic
 clock, so a later wall-clock change cannot extend inference. A restarted worker
-revokes old grants. No grant means legacy remote-only behaviour.
+revokes old grants. Retain the attempt until the immutable job is acknowledged,
+so delayed publication cannot turn leased work into a legacy remote-only job.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from audio_worker.readiness import EXIT_CODES, REASONS, WorkerFault, locked_runt
 from .contract import CompanionError, digest, shape
 
 MAX_LEASE = 120
+MAX_ACTIVE_GRANTS = 256
 CLOCK_ALLOWANCE = 5
 JOIN_ALLOWANCE = 5
 
@@ -38,6 +40,8 @@ def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS execution_grants(
         job_id TEXT PRIMARY KEY, attempt TEXT NOT NULL, deadline REAL NOT NULL,
         revoked INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS execution_grants_live_deadlines
+        ON execution_grants(deadline) WHERE revoked=0""")
     db.execute(
         "CREATE TABLE IF NOT EXISTS execution_worker(singleton INTEGER PRIMARY KEY, heartbeat REAL NOT NULL)"
     )
@@ -94,24 +98,22 @@ def grant(db, job_id, value):
     try:
         if worker_status(db)["state"] != "ready":
             raise CompanionError("lease_worker_unavailable")
-        db.execute(
-            "DELETE FROM execution_grants WHERE deadline<? AND job_id NOT IN(SELECT id FROM jobs)",
-            (lease_clock(),),
-        )
-        if (
-            db.execute("SELECT count(*) FROM execution_grants").fetchone()[0] >= 256
-            and not db.execute(
-                "SELECT 1 FROM execution_grants WHERE job_id=?", (job_id,)
-            ).fetchone()
-        ):
-            raise CompanionError("execution_capacity")
         current = db.execute(
             "SELECT attempt,deadline,revoked FROM execution_grants WHERE job_id=?",
             (job_id,),
         ).fetchone()
         if current and (current[0] != value["attempt"] or current[2] == 1):
             raise CompanionError("execution_fenced")
-        deadline = lease_clock() + seconds
+        now = lease_clock()
+        already_active = current and current[2] == 0 and current[1] > now
+        if not already_active:
+            active_count = db.execute(
+                "SELECT count(*) FROM execution_grants WHERE revoked=0 AND deadline>?",
+                (now,),
+            ).fetchone()[0]
+            if active_count >= MAX_ACTIVE_GRANTS:
+                raise CompanionError("execution_capacity")
+        deadline = now + seconds
         db.execute(
             "INSERT INTO execution_grants VALUES(?,?,?,0) ON CONFLICT(job_id) DO UPDATE SET deadline=excluded.deadline,revoked=0",
             (job_id, value["attempt"], deadline),
@@ -212,26 +214,29 @@ def supervised(queue, work, outlook):
         raise CompanionError("execution_expired")
     output = queue.root / "execution-results" / (job_id + ".json")
     output.parent.mkdir(mode=0o700, exist_ok=True)
-    process = subprocess.Popen(
-        [
-            str(locked_runtime()[0] / "bin/python"),
-            "-sP",
-            "-m",
-            "retrace_companion.local_job",
-            "--root",
-            str(queue.root),
-            "--job",
-            job_id,
-            "--outlook",
-            str(outlook),
-            "--remote",
-        ],
-        env=worker_environment(),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    try:
+        process = subprocess.Popen(
+            [
+                str(locked_runtime()[0] / "bin/python"),
+                "-sP",
+                "-m",
+                "retrace_companion.local_job",
+                "--root",
+                str(queue.root),
+                "--job",
+                job_id,
+                "--outlook",
+                str(outlook),
+                "--remote",
+            ],
+            env=worker_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as error:
+        raise WorkerFault("runtime_missing") from error
     try:
         while process.poll() is None:
             if not permitted(queue.db, job_id):

@@ -1,5 +1,9 @@
 import hashlib
+import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import time
 import unittest
 from unittest.mock import patch
@@ -140,3 +144,41 @@ class WorkerReadinessTests(unittest.TestCase):
             validate_result(result, job, job_id)
         result["speakerEnrichment"]["source"] = "system"
         validate_result(result, job, job_id)
+
+    def test_worker_termination_reaps_an_inflight_readiness_probe(self):
+        root = Path(self.temp.name)
+        runtime = root / "fixture-runtime"
+        (runtime / "bin").mkdir(parents=True)
+        (runtime / ".retrace-ready").touch()
+        pidfile = root / "probe.pid"
+        executable = runtime / "bin/python"
+        executable.write_text(
+            f"#!{sys.executable}\nimport os,time\nfrom pathlib import Path\n"
+            f"Path({str(pidfile)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n"
+        )
+        executable.chmod(0o700)
+        script = (
+            "from pathlib import Path\nfrom retrace_companion.queue import CompanionQueue\n"
+            "from retrace_companion import worker_health as h\n"
+            f"h.locked_runtime = lambda: (Path({str(runtime)!r}), None)\n"
+            f"q = CompanionQueue(Path({str(root)!r}))\nh.check_primary(q.db, Path('.'))\n"
+        )
+        owner = subprocess.Popen([sys.executable, "-c", script])
+        try:
+            deadline = time.monotonic() + 8
+            while not pidfile.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pidfile.exists())
+            owner.terminate()
+            self.assertEqual(owner.wait(5), 128 + signal.SIGTERM)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), 0)
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+                owner.wait()
+            if pidfile.exists():
+                try:
+                    os.killpg(int(pidfile.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass

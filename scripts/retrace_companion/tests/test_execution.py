@@ -1,6 +1,9 @@
 import sqlite3
+import tempfile
 import time
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from retrace_companion.contract import CompanionError
@@ -12,7 +15,9 @@ from retrace_companion.execution import (
     permitted,
     revoke,
     report_worker_state,
+    supervised,
 )
+from audio_worker.readiness import WorkerFault
 
 
 class ExecutionTests(unittest.TestCase):
@@ -45,6 +50,16 @@ class ExecutionTests(unittest.TestCase):
             patch("retrace_companion.execution.time.time", return_value=0),
         ):
             self.assertFalse(permitted(self.db, self.job))
+
+    def test_removed_ready_runtime_is_a_host_fault(self):
+        grant(self.db, self.job, self.request())
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            queue = SimpleNamespace(db=self.db, root=path)
+            with patch("retrace_companion.execution.locked_runtime", return_value=(path / "removed", None)):
+                with self.assertRaises(WorkerFault) as fault:
+                    supervised(queue, {"jobID": self.job}, path)
+            self.assertEqual(fault.exception.reason, "runtime_missing")
 
     def test_attempt_fencing_and_revoked_attempt_cannot_renew(self):
         grant(self.db, self.job, self.request())
