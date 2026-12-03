@@ -61,6 +61,15 @@ enum CompanionWire {
                 let components = turn.speakerID.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
                 guard components.count == 3 else { throw CompanionError.invalidPayload }
                 try CompanionBounds.digest(components[0])
+                if turn.continuitySpeakerID != nil || turn.continuitySpeakerLabel != nil {
+                    guard components[1] == "cluster", let id = turn.continuitySpeakerID,
+                          let label = turn.continuitySpeakerLabel, label.hasPrefix("Speaker ") else { throw CompanionError.invalidPayload }
+                    try CompanionBounds.digest(id)
+                    let letters = label.utf8.dropFirst("Speaker ".utf8.count)
+                    guard (1...2).contains(letters.count), letters.allSatisfy({ (65...90).contains($0) }) else {
+                        throw CompanionError.invalidPayload
+                    }
+                }
                 if let inferenceID, inferenceID != components[0] { throw CompanionError.invalidPayload }
                 inferenceID = components[0]
                 if components[1] == "cluster" {

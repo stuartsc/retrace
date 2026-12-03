@@ -28,13 +28,16 @@ actor RetraceSpeakerCommands {
                   current.enhancement == item.enhancement, current.corrections == item.corrections,
                   current.firstPassText == item.firstPassText,
                   current.firstPassSourceIdentity == item.firstPassSourceIdentity else { throw RetraceCommandError.revisionConflict }
-            values.append(.object(["jobID": .string(item.jobID), "nativeStoreID": .string(item.nativeStoreID.uuidString),
+            let revision = try TranscriptPreparation.revisionID(item)
+            let metadata = TranscriptPreparation.wireFields(TranscriptPreparation.revision(item), id: revision)
+            values.append(.object(metadata.merging(["jobID": .string(item.jobID), "nativeStoreID": .string(item.nativeStoreID.uuidString),
                 "source": .string(item.enhancement.captureTrack.rawValue),
                 "firstPassText": .string(item.firstPassText), "firstPassSourceIdentity": try .encode(item.firstPassSourceIdentity),
-                "enhancement": try .encode(item.enhancement), "corrections": try .encode(item.corrections),
-                "preparation": .string("Refined transcript"), "sourceReferences": try .encode(item.firstPassReferences),
+                "enhancement": try Self.enhancement(item, revision: revision), "corrections": try .encode(item.corrections),
+                "preparation": .string(item.processingStage == .repair ? "Reviewed transcript" : "Refined transcript"),
+                "sourceReferences": try .encode(item.firstPassReferences),
                 "turnReferences": try .encode(item.turnReferences),
-                "timingPrecision": .string("Full refined text is recording-level; only timed turns have exact source ranges")]))
+                "timingPrecision": .string("Full refined text is recording-level; only timed turns have exact source ranges")]) { current, _ in current }))
         }
         try await context.authorize(.evidenceRead)
         var next: UUID?
@@ -47,6 +50,24 @@ actor RetraceSpeakerCommands {
             "coverage": .string("Retained locally validated enrichment only; speaker coverage is incomplete. Anonymous speakers remain distinct. Suggested names are not confirmed identity. Manual corrections apply only to the exact source; the first-pass transcript is retained separately and can extend beyond the enhanced interval."),
             "transportStarted": .bool(false)])
     }
+    private static func enhancement(_ item: CompanionSpeakerPresentation, revision: String) throws -> RetraceJSON {
+        guard case .object(var object) = try RetraceJSON.encode(item.enhancement),
+              case .array(let turns) = object["turns"], turns.count == item.enhancement.turns.count else {
+            throw RetraceCommandError.unavailable
+        }
+        object["turns"] = .array(try turns.enumerated().map { index, value in
+            guard case .object(var fields) = value else { throw RetraceCommandError.unavailable }
+            let turn = item.enhancement.turns[index]
+            let details = TranscriptPreparation.revision(item, turn: turn)
+            fields.merge(TranscriptPreparation.wireFields(details, id: "\(revision):\(index)")) { _, current in current }
+            if let name = item.corrections.first(where: { $0.speakerID == turn.speakerID })?.displayName {
+                fields["display_name"] = .string(name)
+            }
+            return .object(fields)
+        })
+        return .object(object)
+    }
+
     func correct(_ context: RetraceCommandContext) async throws -> RetraceJSON {
         let input: Correction = try context.decode(keys: ["jobID", "speakerID", "displayName", "personID", "expectedRevision"])
         try await context.authorize(.annotationsWrite)

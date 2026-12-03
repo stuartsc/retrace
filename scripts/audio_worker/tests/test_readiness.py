@@ -92,6 +92,7 @@ class ReadinessTests(unittest.TestCase):
             }
 
         backend = SimpleNamespace(
+            clean_embeddings={"A": (0, 24000, [1.0] + [0.0] * 255)},
             voices=SimpleNamespace(
                 _EMBEDDING_MODEL=lock["embeddingModelID"], _EMBEDDING_DIM=256
             ),

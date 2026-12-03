@@ -26,3 +26,35 @@ class RepairTests(unittest.TestCase):
                 -0.1,
             )
         )
+
+    def test_targeted_disagreement_and_overlap_preserve_critical_words(self):
+        quality = {
+            "text": "Please approve the payment",
+            "unplacedWords": 0,
+            "turns": [],
+        }
+        self.assertTrue(
+            needs_repair(quality, -0.4, preview="Please disapprove the payment")
+        )
+        self.assertFalse(
+            needs_repair(quality, -0.4, preview="Please approve the payment")
+        )
+        self.assertFalse(
+            accept_repair(
+                quality, dict(quality, text="Please prove the payment"), -1.4, -0.2
+            )
+        )
+        self.assertTrue(needs_repair(quality, -0.4, faint=True))
+        quality["turns"] = [
+            {"start": 0, "end": 1.4, "cluster": "A"},
+            {"start": 1.1, "end": 2, "cluster": "B"},
+        ]
+        self.assertTrue(needs_repair(quality, -0.4))
+        self.assertFalse(
+            accept_repair(
+                {"text": "", "turns": []},
+                {"text": "Thank you", "words": []},
+                None,
+                -0.3,
+            )
+        )

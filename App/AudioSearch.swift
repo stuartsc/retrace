@@ -10,13 +10,18 @@ public struct AudioSearchHit: Sendable, Identifiable {
     public let id: String
     let owner: UUID
     public let enrichment: CompanionSpeakerPresentation?
+    public var transcriptRevision: AudioTranscriptRevision? {
+        if let enrichment { return TranscriptPreparation.revision(enrichment) }
+        return TranscriptPreparation.revision(record)
+    }
     public var displayText: String { enrichment?.enhancement.enhancedText ?? record.text }
     public var displayStartTime: Date {
         guard let source = enrichment?.enhancement.sourceIdentity else { return record.startTime }
         return source.approximateOrigin.addingTimeInterval(Double(source.startSample) / Double(source.sampleRate))
     }
     public var preparationLabel: String {
-        enrichment == nil ? TranscriptPreparation.label(record) : "Refined transcript"
+        guard let enrichment else { return TranscriptPreparation.label(record) }
+        return enrichment.processingStage == .repair ? "Reviewed transcript" : "Refined transcript"
     }
 
     init(record: AudioTranscription, owner: UUID, enrichment: CompanionSpeakerPresentation? = nil) throws {

@@ -253,14 +253,19 @@ public struct CompanionSpeakerTurn: Codable, Equatable, Sendable {
     public let speakerID: String
     public let speakerLabel: String
     public let speakerStatus: Status
+    public let continuitySpeakerID: String?
+    public let continuitySpeakerLabel: String?
+    public var anonymousDisplayLabel: String { continuitySpeakerLabel ?? speakerLabel }
     public let candidateName: String?
     public let personID: String?
     public let similarity: Double?
     public init(start: Double, end: Double, text: String, speakerID: String, speakerLabel: String,
-                speakerStatus: Status, candidateName: String? = nil, personID: String? = nil, similarity: Double? = nil) {
+                speakerStatus: Status, candidateName: String? = nil, personID: String? = nil, similarity: Double? = nil,
+                continuitySpeakerID: String? = nil, continuitySpeakerLabel: String? = nil) {
         self.start = start; self.end = end; self.text = text; self.speakerID = speakerID
         self.speakerLabel = speakerLabel; self.speakerStatus = speakerStatus; self.candidateName = candidateName
         self.personID = personID; self.similarity = similarity
+        self.continuitySpeakerID = continuitySpeakerID; self.continuitySpeakerLabel = continuitySpeakerLabel
     }
 }
 public struct CompanionSpeakerEnrichment: Codable, Equatable, Sendable {
@@ -365,6 +370,7 @@ public struct CompanionSpeakerPresentation: Sendable {
     public let firstPassReferences: [V23TranscriptReference]
     /// Matches enhancement.turns by index. A caller still resolves each reference before an action.
     public let turnReferences: [CompanionTurnReference]
+    public let processingStage: CompanionJobRequest.ProcessingStage
     public var hasMatchingTrackReferences: Bool {
         enhancement.captureTrack.isNativeCaptureTrack && !firstPassReferences.isEmpty && firstPassReferences.allSatisfy {
             $0.nativeStoreID == nativeStoreID && $0.source == enhancement.captureTrack
@@ -373,12 +379,14 @@ public struct CompanionSpeakerPresentation: Sendable {
     public init(jobID: String, nativeStoreID: UUID, firstPassText: String, enhancement: CompanionSpeakerEnrichment,
                 corrections: [CompanionSpeakerCorrection], firstPassSourceIdentity: LiveAudioSampleIdentity? = nil,
                 sourceDependencies: NativeSourceDependencies = .unknown,
-                firstPassReferences: [V23TranscriptReference] = [], turnReferences: [CompanionTurnReference] = []) {
+                firstPassReferences: [V23TranscriptReference] = [], turnReferences: [CompanionTurnReference] = [],
+                processingStage: CompanionJobRequest.ProcessingStage = .quality) {
         self.jobID = jobID; self.nativeStoreID = nativeStoreID; self.firstPassText = firstPassText
         self.enhancement = enhancement; self.corrections = corrections
         self.firstPassSourceIdentity = firstPassSourceIdentity ?? enhancement.sourceIdentity
         self.sourceDependencies = sourceDependencies
         self.firstPassReferences = firstPassReferences; self.turnReferences = turnReferences
+        self.processingStage = processingStage
     }
 }
 public struct CompanionSpeakerPage: Sendable {

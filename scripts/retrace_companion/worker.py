@@ -19,6 +19,7 @@ from audio_worker.contract import (
 )
 from audio_worker.outlook_backend import OutlookBackend
 from audio_worker.speakers import align_words
+from audio_worker.speaker_continuity import SpeakerContinuity, scope_for
 
 from .contract import (
     CompanionError,
@@ -76,6 +77,8 @@ class Processor:
         self.audio = None
         self.local_governed = local_governed
         self.threads = threads
+        self.speaker_link = None
+        self.continuity = SpeakerContinuity()
 
     def process(self, job_id, job):
         validate_job(job)
@@ -107,7 +110,7 @@ class Processor:
             encode(
                 {
                     "stage": job.get("processingStage", "quality"),
-                    "recipe": "mlx-large-v3-pyannote-separate-repair-v2",
+                    "recipe": "mlx-large-v3-pyannote-exclusive-voices-v3",
                     "pins": Path(__file__)
                     .parents[1]
                     .joinpath("audio_worker/runtime-pins.json")
@@ -132,15 +135,29 @@ class Processor:
                         threads=self.threads,
                     )
                 prepared = self.audio.transcribe(wav, parsed.sample_count / 16000)
-                from .repair import needs_repair, accept_repair
+                from .repair import needs_repair, accept_repair, overlaps
 
                 score = getattr(self.audio, "last_average_logprob", None)
                 # Keep the second-pass candidate even if the selective retry fails.
+                speaker = job["speaker"]
+                preview = (
+                    speaker["firstPassText"]
+                    if speaker.get("firstPassSourceIdentity", speaker["sourceIdentity"])
+                    == speaker["sourceIdentity"]
+                    else None
+                )
                 if job.get("processingStage") == "repair" and needs_repair(
-                    prepared, score
+                    prepared,
+                    score,
+                    preview=preview,
+                    faint=getattr(self.audio, "last_faint", False),
                 ):
                     quality = dict(prepared)
                     try:
+                        self.audio.permit_repair_gain = (
+                            parsed.source == "system"
+                            and not overlaps(quality.get("turns", []))
+                        )
                         repaired, repaired_score = self.audio.repair(
                             wav, parsed.sample_count / 16000, quality
                         )
@@ -162,9 +179,28 @@ class Processor:
                             prepared = repaired
                     except Exception:
                         prepared = quality
+                observations = {
+                    label: (lo + parsed.start_sample, hi + parsed.start_sample, vector)
+                    for label, (lo, hi, vector) in getattr(
+                        self.audio, "clean_embeddings", {}
+                    ).items()
+                }
+                if self.speaker_link:
+                    mappings = self.speaker_link(observations)
+                else:
+                    mappings = self.continuity.resolve(
+                        scope_for(parsed, self.audio.pins),
+                        parsed.start_sample,
+                        parsed.start_sample + parsed.sample_count,
+                        observations,
+                    )
                 turns = align_words(
-                    prepared.pop("words"), prepared.pop("turns"), job_id=audio_id
+                    prepared.pop("words"),
+                    prepared.pop("turns"),
+                    job_id=audio_id,
+                    continuity=mappings,
                 )
+
                 result = {
                     "jobID": audio_id,
                     "storeID": parsed.store_id,
@@ -248,10 +284,34 @@ def serve_queue(queue, outlook, once):
                         root / "request-archive" / (work["jobID"] + ".json"),
                         encode(work["request"]),
                     )
-                    result = supervised(queue, work, outlook)
+                    from .speaker_handoff import link
+
+                    request = audio_request(work["request"])
+                    native = Job.parse(
+                        request, hashlib.sha256(encode(request)).hexdigest()
+                    )
+                    pins = decode(
+                        Path(__file__)
+                        .parents[1]
+                        .joinpath("audio_worker/runtime-pins.json")
+                        .read_bytes(),
+                        16384,
+                    )
+                    trial = processor.continuity.trial()
+                    with link(
+                        trial,
+                        scope_for(native, pins),
+                        native.start_sample,
+                        native.start_sample + native.sample_count,
+                    ) as descriptor:
+                        result = supervised(queue, work, outlook, speaker_fd=descriptor)
+                    queue.complete(work["jobID"], encode(result))
+                    # Rejected, revoked, crashed and cancelled attempts have no
+                    # effect on the acoustic context used by subsequent jobs.
+                    processor.continuity = trial
                 else:
                     result = processor.process(work["jobID"], work["request"])
-                queue.complete(work["jobID"], encode(result))
+                    queue.complete(work["jobID"], encode(result))
             except WorkerFault as fault:
                 report_worker_state(queue.db, "unavailable", fault.reason)
                 next_check = time.monotonic() + 60

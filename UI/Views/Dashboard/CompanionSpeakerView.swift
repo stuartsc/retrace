@@ -33,7 +33,7 @@ struct CompanionSpeakerView: View {
                                 let correction = presentation.corrections.first { $0.speakerID == turn.speakerID }
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack {
-                                        Text(correction?.displayName ?? turn.speakerLabel).font(.callout.weight(.semibold))
+                                        Text(correction?.displayName ?? turn.anonymousDisplayLabel).font(.callout.weight(.semibold))
                                         Text(correction?.displayName == nil ?
                                             (turn.speakerStatus == .suggested ? "Suggested: \(turn.candidateName ?? "unconfirmed")" : turn.speakerStatus.rawValue.capitalized) : "Manual name")
                                             .font(.caption).foregroundStyle(.secondary)

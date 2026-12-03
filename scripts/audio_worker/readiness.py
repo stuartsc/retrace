@@ -136,7 +136,7 @@ def exercise(backend, lock):
             raise WorkerFault("fixture_failed") from error
     # transcribe() checks for finite 256-dimensional vectors for each actual
     # turn. Requiring a turn prevents empty diarization from passing the probe.
-    if not result["words"] or not result["turns"]:
+    if not result["words"] or not result["turns"] or not backend.clean_embeddings:
         raise WorkerFault("fixture_failed")
 
 

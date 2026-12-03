@@ -83,6 +83,7 @@ def main():
     parser.add_argument("--outlook", type=Path, required=True)
     parser.add_argument("--threads", type=int, choices=range(1, 5), default=1)
     parser.add_argument("--remote", action="store_true")
+    parser.add_argument("--speaker-fd", type=int)
     parser.add_argument("--wait-for-claim", action="store_true")
     args = parser.parse_args()
     if not args.remote:
@@ -134,7 +135,19 @@ def main():
             except WorkerFault as error:
                 raise SystemExit(EXIT_CODES[error.reason]) from None
         processor.audio = ready_backend
-        result = processor.process(args.job, job)
+        if args.speaker_fd is not None:
+            import socket
+            from .speaker_handoff import exchange
+
+            if not args.remote:
+                parser.error("speaker descriptor requires a supervised child")
+            with socket.socket(fileno=args.speaker_fd) as channel:
+                processor.speaker_link = lambda observations: exchange(
+                    channel, observations
+                )
+                result = processor.process(args.job, job)
+        else:
+            result = processor.process(args.job, job)
         destination = args.root / "execution-results"
         destination.mkdir(mode=0o700, exist_ok=True)
         publish_file(destination / (args.job + ".json"), encode(result))

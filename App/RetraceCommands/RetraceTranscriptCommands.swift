@@ -121,14 +121,15 @@ actor RetraceTranscriptCommands {
             String(row.startTime.timeIntervalSince1970), String(row.endTime.timeIntervalSince1970),
             row.qualityFlags, row.audioVariant, row.detectedLanguage]
         let revision = SHA256.hash(data: try JSONEncoder().encode(fields)).map { String(format: "%02x", $0) }.joined()
-        return .object(["selectionID": .string(selectionID.uuidString), "sourceIdentity": .string(sourceIdentity),
+        let metadata = TranscriptPreparation.wireFields(TranscriptPreparation.revision(row), id: try CompanionTranscriptSnapshot.revisionID(for: row))
+        return .object(metadata.merging(["selectionID": .string(selectionID.uuidString), "sourceIdentity": .string(sourceIdentity),
             "transcriptionID": .string(String(row.id)), "text": .string(row.text),
             "start": .number(row.startTime.timeIntervalSince1970 * 1000), "end": .number(row.endTime.timeIntervalSince1970 * 1000),
             "source": .string(row.source.rawValue), "status": .string(row.transcriptStatus),
             "transcriptionPass": .integer(Int64(row.transcriptionPass)), "speakerStatus": .string("unassigned"),
             "preparation": .string(TranscriptPreparation.label(row)), "revision": .string(revision),
             "refinementSource": .string("Use speakers.read for retained refined text and exact speaker references"),
-            "timingPrecision": .string("stored recording or sentence interval; not a proven word/sample alignment")])
+            "timingPrecision": .string("stored recording or sentence interval; not a proven word/sample alignment")]) { current, _ in current })
     }
     private static func same(_ lhs: AudioTranscription, _ rhs: AudioTranscription) -> Bool {
         lhs.id == rhs.id && lhs.sessionID == rhs.sessionID && lhs.text == rhs.text && lhs.startTime == rhs.startTime && lhs.endTime == rhs.endTime &&

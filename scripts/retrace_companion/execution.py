@@ -204,7 +204,7 @@ def worker_environment():
     return env
 
 
-def supervised(queue, work, outlook):
+def supervised(queue, work, outlook, *, speaker_fd=None):
     """Models live in a child so lease expiry can stop even blocked native calls."""
     from .contract import MAX_RESULT, decode
     from .queue import read_private
@@ -228,7 +228,9 @@ def supervised(queue, work, outlook):
                 "--outlook",
                 str(outlook),
                 "--remote",
+                *(["--speaker-fd", str(speaker_fd)] if speaker_fd is not None else []),
             ],
+            pass_fds=(() if speaker_fd is None else (speaker_fd,)),
             env=worker_environment(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

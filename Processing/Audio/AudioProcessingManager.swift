@@ -138,13 +138,8 @@ public actor AudioProcessingManager {
     private(set) var acceptedAudioSampleCountForTesting = 0
     #endif
 
-    /// Trailing words from the last batch (in the overlap zone) — used to deduplicate
-    private var previousBatchTrailingWords: [TranscriptionWord] = []
-
-    /// Duration of the last batch — needed to compute absolute timestamps for trailing words
-    private var previousBatchDuration: TimeInterval = 0
-    private var previousBatchStart: Date?
-    private var previousBatchSource: AudioSource?
+    /// A bounded previous committed hypothesis for each independent native track.
+    private var previousOverlap: [AudioSource: AudioWordOverlap] = [:]
 
     // Batch buffering
     private var bufferManager: AudioBufferManager
@@ -309,8 +304,7 @@ public actor AudioProcessingManager {
         guard !isProcessing, !Task.isCancelled else { return }
         isProcessing = true
         bufferManager = AudioBufferManager(maxBufferDuration: config.maxBufferDuration)
-        previousBatchTrailingWords.removeAll()
-        previousBatchDuration = 0
+        previousOverlap.removeAll()
         let task = Task { await self.ingest(audioStream) }
         ingestionTask = task
         await withTaskCancellationHandler {
@@ -720,6 +714,14 @@ public actor AudioProcessingManager {
             }
             return
         }
+        let nativeRange: LiveAudioSampleIdentity? = {
+            if let id = persistedBatch.rawBatchID, let proof = nativeFirstPassBatches[id],
+               proof.source == batch.source, proof.frameCount * 2 == batch.audioData.count { return proof.range.source }
+            guard !persistedBatch.isSpooledToDisk, !batch.sourceMappingIncomplete, batch.sourceRanges.count == 1,
+                  let range = batch.sourceRanges.first, range.batchStartSample == 0, range.source.isValid,
+                  range.source.sampleCount * 2 == batch.audioData.count else { return nil }
+            return range.source
+        }()
         if try await reuseNativeFirstPass(persistedBatch, decoded: batch) { return }
         guard governor == nil || !(service is MockTranscriptionService) else {
             throw PendingAudioCompletionError.modelUnavailable
@@ -784,46 +786,14 @@ public actor AudioProcessingManager {
                 return
             }
 
-            // Step 2: Merge overlapping words from consecutive batches.
-            // The overlap zone (first 5s of this batch = last 5s of previous batch) may
-            // contain words that were cut by the previous batch. We deduplicate by checking
-            // if a word in the overlap zone already appeared in the previous batch's trailing words.
-            let overlapSeconds = 5.0
-            var mergedWords = Self.wordsOrTextFallback(
-                words: transcription.words,
-                text: transcription.text,
-                duration: batch.duration
-            )
-
-            let consecutiveWindow = previousBatchSource == batch.source && previousBatchStart.map {
-                abs(batch.startTimestamp.timeIntervalSince($0) - (previousBatchDuration - overlapSeconds)) < 0.1
-            } == true
-            if consecutiveWindow && !previousBatchTrailingWords.isEmpty && !mergedWords.isEmpty {
-                // Find words in this batch's overlap zone (first 5 seconds)
-                let overlapEndIdx = mergedWords.firstIndex(where: { $0.start >= overlapSeconds }) ?? mergedWords.count
-
-                if overlapEndIdx > 0 {
-                    // Check each overlap word against previous batch's trailing words
-                    var deduplicatedOverlap: [TranscriptionWord] = []
-                    for word in mergedWords[0..<overlapEndIdx] {
-                        // Convert this batch's relative timestamp to the previous batch's reference frame
-                        // This batch's second 0 = previous batch's second (duration - overlap)
-                        let prevBatchEquivalentTime = (previousBatchDuration - overlapSeconds) + word.start
-
-                        // Check if this word already exists in the previous batch's trailing words
-                        let isDuplicate = previousBatchTrailingWords.contains { prevWord in
-                            abs(prevWord.start - prevBatchEquivalentTime) < 0.3 &&
-                            prevWord.word.lowercased() == word.word.lowercased()
-                        }
-
-                        if !isDuplicate {
-                            // This word was NOT captured by the previous batch — keep it
-                            deduplicatedOverlap.append(word)
-                        }
-                    }
-
-                    // Replace overlap zone with deduplicated version
-                    mergedWords = deduplicatedOverlap + Array(mergedWords[overlapEndIdx...])
+            var mergedWords = Self.wordsOrTextFallback(words: transcription.words, text: transcription.text, duration: batch.duration)
+            if !transcription.words.isEmpty, let nativeRange, let previous = previousOverlap[batch.source] {
+                mergedWords = previous.removingPreviouslySaved(mergedWords, identity: nativeRange, pcm: batch.audioData)
+                if mergedWords.isEmpty {
+                    try await updatePendingOutcome(persistedBatch, text: "", transcriptStatus: decision.status.rawValue,
+                        detectedLanguage: transcription.language, audioVariant: decision.audioVariant.rawValue,
+                        qualityFlags: Self.qualityFlags(decision, appending: ["overlap_already_transcribed"]))
+                    return
                 }
             }
 
@@ -955,14 +925,8 @@ public actor AudioProcessingManager {
                 await callback(syntheticAudio, transcription)
             }
 
-            // Keep timing evidence for overlap deduplication. Live decoding deliberately
-            // remains context-free; contextual prompts are reserved for repair passes.
-            previousBatchDuration = batch.duration
-            previousBatchStart = batch.startTimestamp
-            previousBatchSource = batch.source
-            // Keep words from the last 10 seconds for overlap deduplication
-            previousBatchTrailingWords = transcription.words.filter {
-                $0.start >= (batch.duration - 10.0)
+            previousOverlap[batch.source] = transcription.words.isEmpty ? nil : nativeRange.map {
+                AudioWordOverlap(identity: $0, words: mergedWords)
             }
 
             Log.info("[AudioProcessingManager] Batch transcribed: \(sentences.count) sentences, \(transcription.words.count) words from \(batch.source.rawValue) status=\(decision.status.rawValue) variant=\(decision.audioVariant.rawValue) language=\(transcription.language ?? "unknown") attempts=\(decision.attempts) (\(String(format: "%.1f", batch.duration))s)", category: .processing)

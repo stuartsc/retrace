@@ -35,7 +35,11 @@ def _label(value: Any, maximum: int) -> str:
 
 
 def align_words(
-    words: list[dict[str, Any]], turns: list[dict[str, Any]], *, job_id: str
+    words: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+    *,
+    job_id: str,
+    continuity=None,
 ) -> list[dict[str, Any]]:
     digest(job_id)
     if (
@@ -154,6 +158,8 @@ def align_words(
             "personID": person,
             "similarity": value.get("score"),
         }
+        if cluster and continuity and cluster in continuity:
+            row.update(continuity[cluster])
         if (
             segments
             and all(

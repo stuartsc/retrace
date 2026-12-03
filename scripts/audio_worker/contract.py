@@ -427,7 +427,12 @@ def validate_result(value: Any, job: Job) -> None:
                 "candidateName",
                 "personID",
                 "similarity",
-            },
+            }
+            | (
+                {"continuitySpeakerID", "continuitySpeakerLabel"}
+                if "continuitySpeakerID" in row
+                else set()
+            ),
         )
         start, end = row.get("start"), row.get("end")
         if (
@@ -451,6 +456,16 @@ def validate_result(value: Any, job: Job) -> None:
         cluster = re.fullmatch(
             re.escape(job.identifier) + r":cluster:([A-Za-z0-9_-]{1,64})", speaker_id
         )
+        if "continuitySpeakerID" in row:
+            digest(row["continuitySpeakerID"])
+            if (
+                not cluster
+                or not isinstance(row["continuitySpeakerLabel"], str)
+                or not re.fullmatch(
+                    r"Speaker [A-Z]{1,2}", row["continuitySpeakerLabel"]
+                )
+            ):
+                raise JobError("invalid_speaker_continuity")
         if cluster:
             if label != "Speaker " + cluster.group(1) or status == "overlap":
                 raise JobError("invalid_result_speaker")

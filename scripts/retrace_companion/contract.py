@@ -518,6 +518,7 @@ def validate_result(result, job, job_id):
                     "personID",
                     "similarity",
                 },
+                {"continuitySpeakerID", "continuitySpeakerLabel"},
             )
             if turn["speakerStatus"] not in {
                 "unknown",
@@ -549,6 +550,12 @@ def validate_result(result, job, job_id):
                 raise CompanionError("speaker_identity")
             inference_id = match[1]
             status = turn["speakerStatus"]
+            if "continuitySpeakerID" in turn or "continuitySpeakerLabel" in turn:
+                digest(turn.get("continuitySpeakerID"))
+                if match[2] != "cluster" or not re.fullmatch(
+                    r"Speaker [A-Z]{1,2}", text(turn.get("continuitySpeakerLabel"), 10)
+                ):
+                    raise CompanionError("speaker_identity")
             if match[2] == "cluster":
                 if turn["speakerLabel"] != "Speaker " + match[3] or status == "overlap":
                     raise CompanionError("uncalibrated_name")

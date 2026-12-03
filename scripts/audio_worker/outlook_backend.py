@@ -21,6 +21,7 @@ from typing import Any
 
 from .contract import JobError
 from .runtime import configure_torch_runtime
+from .speaker_continuity import clean_clips, display_letters, unit
 
 
 def _hash(path: Path) -> str:
@@ -185,7 +186,13 @@ class OutlookBackend:
         if samples.ndim != 1 or not np.isfinite(samples).all():
             raise JobError("invalid_repair_pcm")
         rms = float(np.sqrt(np.mean(samples**2)))
-        gain = min(8.0, max(1.0, 0.06 / max(rms, 1e-6)))
+        # With no isolated playback reference in the job, amplification is only
+        # defensible on single-voice system audio. A room microphone can carry echo.
+        gain = (
+            min(8.0, max(1.0, 0.06 / max(rms, 1e-6)))
+            if getattr(self, "permit_repair_gain", False)
+            else 1.0
+        )
         samples = np.clip(samples * gain, -1.0, 1.0)
         started = time.monotonic()
         value = mlx_whisper.transcribe(
@@ -283,28 +290,52 @@ class OutlookBackend:
             matrix.shape != (len(labels), 256) or not np.isfinite(matrix).all()
         ):
             raise JobError("invalid_speaker_embeddings")
-        matches = {
-            label: self.voices.match_embedding(matrix[index], library=self.library)
-            for index, label in enumerate(labels)
-        }
-        letters = {
-            label: chr(65 + index) if index < 26 else "A" + chr(65 + index - 26)
-            for index, label in enumerate(labels)
-        }
-        turns = []
+        # The aggregate supplied by pyannote can fall back to overlapped speech.
+        # It proves model output shape but cannot be used for enrolment matching
+        # or continuity. Extract one separate embedding from clean original PCM.
+        if sample_rate != 16000 or waveform.shape[0] != 1:
+            raise JobError("invalid_speaker_pcm")
+        letters = {label: display_letters(index) for index, label in enumerate(labels)}
+        activity = []
         for segment, _, label in annotation.itertracks(yield_label=True):
-            if (
-                label not in matches
-                or not 0 <= segment.start < segment.end <= duration + 0.1
-            ):
+            if label not in letters or len(activity) >= 4096:
                 raise JobError("invalid_diarization_turn")
-            match = matches[label]
+            activity.append((float(segment.start), float(segment.end), letters[label]))
+        rms = float(waveform.square().mean().sqrt())
+        self.last_faint = 0 < rms < 0.006
+        clips = clean_clips(activity, waveform.shape[-1])
+        self.clean_embeddings = {}
+        matches = {}
+        for cluster, (lo, hi) in clips.items():
+            if hi - lo < self.pipeline._embedding.min_num_samples:
+                continue
+            vector = np.asarray(
+                self.pipeline._embedding(waveform[None, :, lo:hi]), dtype="float32"
+            )
+            if vector.shape != (1, 256):
+                raise JobError("invalid_speaker_embeddings")
+            if not np.isfinite(vector).all() or np.linalg.norm(vector) < 1e-6:
+                continue
+            normalized = unit(vector[0].tolist())
+            self.clean_embeddings[cluster] = (lo, hi, normalized)
+            matches[cluster] = speaker_suggestion(
+                self.voices.match_embedding(
+                    np.asarray(normalized, dtype="float32"), library=self.library
+                )
+            )
+        turns = []
+        for start, end, cluster in activity:
+            if start >= duration:
+                continue
             turns.append(
                 {
-                    "start": float(segment.start),
-                    "end": min(float(segment.end), duration),
-                    "cluster": letters[label],
-                    **speaker_suggestion(match),
+                    "start": start,
+                    "end": min(end, duration),
+                    "cluster": cluster,
+                    **matches.get(
+                        cluster,
+                        {"personID": None, "candidateName": None, "score": None},
+                    ),
                 }
             )
         return {

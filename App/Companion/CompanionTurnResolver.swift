@@ -23,10 +23,10 @@ enum CompanionTurnResolver {
         let status: CompanionTurnSpeakerStatus
         let label: String
         if let name = correction?.displayName { status = .manualName; label = name }
-        else if turn.speakerStatus == .overlap { status = .overlap; label = turn.speakerLabel }
+        else if turn.speakerStatus == .overlap { status = .overlap; label = turn.anonymousDisplayLabel }
         else if turn.speakerStatus == .suggested, let name = turn.candidateName { status = .suggestion; label = "Suggested: " + name }
-        else if turn.speakerID.contains(":cluster:") { status = .anonymous; label = turn.speakerLabel }
-        else { status = .unknown; label = turn.speakerLabel }
+        else if turn.speakerID.contains(":cluster:") { status = .anonymous; label = turn.anonymousDisplayLabel }
+        else { status = .unknown; label = turn.anonymousDisplayLabel }
         return .init(reference: reference, turn: turn, sourceIdentity: selected, displayLabel: label, speakerStatus: status,
             firstPassText: batch.firstPassText, firstPassSourceIdentity: batch.firstPassSourceIdentity,
             firstPassReferences: batch.firstPassReferences, sourceDependencies: batch.sourceDependencies,

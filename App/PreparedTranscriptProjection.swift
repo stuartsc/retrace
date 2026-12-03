@@ -12,13 +12,15 @@ public struct PreparedTranscriptTurn: Identifiable {
     public var id: String { "turn:\(reference.nativeStoreID):\(reference.jobID):\(reference.resultSHA256):\(index)" }
     public var speakerScopeID: String { "\(reference.nativeStoreID):\(reference.jobID):\(turn.speakerID)" }
     public var correction: CompanionSpeakerCorrection? { presentation.corrections.first { $0.speakerID == turn.speakerID } }
-    public var displayLabel: String { correction?.displayName ?? turn.speakerLabel }
+    public var displayLabel: String { correction?.displayName ?? turn.anonymousDisplayLabel }
     public var statusText: String {
         if correction?.displayName != nil { return "Manual name" }
         switch turn.speakerStatus {
         case .suggested: return "Suggested: \(turn.candidateName ?? "unconfirmed identity")"
         case .overlap: return "Overlapping voices"
-        case .unknown: return turn.speakerID.contains(":cluster:") ? "Anonymous · this recording" : "Unassigned"
+        case .unknown:
+            if turn.continuitySpeakerID != nil { return "Anonymous · consecutive recordings" }
+            return turn.speakerID.contains(":cluster:") ? "Anonymous · this recording" : "Unassigned"
         }
     }
 }

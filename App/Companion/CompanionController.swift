@@ -563,7 +563,8 @@ public actor CompanionController {
         }
         return .init(jobID: id, nativeStoreID: nativeStoreID, firstPassText: speaker.firstPassText, enhancement: enhancement,
             corrections: corrections, firstPassSourceIdentity: speaker.firstPassSourceIdentity, sourceDependencies: dependencies,
-            firstPassReferences: speaker.firstPassReferences, turnReferences: references)
+            firstPassReferences: speaker.firstPassReferences, turnReferences: references,
+            processingStage: request.processingStage ?? .quality)
     }
     private struct PageCursor: Codable { let snapshot: String; let offset: Int }
     /// Indexed literal phrase search; each result is revalidated against current native sources.

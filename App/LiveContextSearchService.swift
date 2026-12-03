@@ -386,7 +386,7 @@ public actor LiveContextSearchService {
                   current.firstPassSourceIdentity == expected.firstPassSourceIdentity else { throw CompanionError.staleEvidence }
             let turns = current.enhancement.turns.map { turn -> String in
                 let correction = current.corrections.first { $0.speakerID == turn.speakerID }
-                return "\(correction?.displayName ?? turn.speakerLabel): \(turn.text)"
+                return "\(correction?.displayName ?? turn.anonymousDisplayLabel): \(turn.text)"
             }.joined(separator: "\n")
             return "[Speaker enrichment · source \(current.nativeStoreID) / job \(current.jobID)]\nManual names apply only to this source identity.\n" + current.enhancement.enhancedText + "\nSpeaker turns:\n" + turns + "\nRetained first-pass transcript (full original recording, which may include overlap outside the enhanced interval):\n" + current.firstPassText
         case .speakerTurn(let expected):

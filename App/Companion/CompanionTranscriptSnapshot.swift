@@ -35,6 +35,9 @@ public enum CompanionTranscriptSnapshot {
         row.transcriptStatus == "needs_repair" && !row.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             row.qualityFlags?.split(separator: ",").contains(Substring(AudioPreparationMetadata.nativeFirstPassPending)) == true
     }
+    static func revisionID(for row: AudioTranscription) throws -> String {
+        CompanionWire.digest(try CompanionWire.encode(Fields(row)))
+    }
     public static func reference(for row: AudioTranscription, nativeStoreID: UUID) throws -> V23TranscriptReference {
         guard row.transcriptStatus == "transcribed" || isNativeDraft(row) else { throw CompanionError.invalidPayload }
         return try recordingReference(for: row, nativeStoreID: nativeStoreID)
@@ -46,7 +49,7 @@ public enum CompanionTranscriptSnapshot {
               row.text.utf8.count <= 262_144, row.endTime >= row.startTime else { throw CompanionError.invalidPayload }
         try CompanionBounds.date(row.startTime); try CompanionBounds.date(row.endTime); try CompanionBounds.date(row.createdAt)
         return V23TranscriptReference(nativeStoreID: nativeStoreID, source: row.source, rowID: row.id,
-            snapshotSHA256: CompanionWire.digest(try CompanionWire.encode(Fields(row))))
+            snapshotSHA256: try revisionID(for: row))
     }
     public static func matches(_ reference: V23TranscriptReference, record: AudioTranscription, nativeStoreID: UUID) throws -> Bool {
         // A V23 row has no proven PCM generation column. Reject an invented optional generation.
