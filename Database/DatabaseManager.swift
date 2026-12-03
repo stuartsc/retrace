@@ -2,6 +2,7 @@ import Foundation
 import SQLCipher
 import Shared
 import CryptoKit
+import Darwin
 
 /// Main database manager implementing DatabaseProtocol
 /// Owner: DATABASE agent
@@ -29,6 +30,9 @@ public actor DatabaseManager: DatabaseProtocol {
         forceCloseCheckpointForTesting = enabled
     }
     #endif
+
+    /// Prevent a suspended retry from resuming against a subsequently reopened writer.
+    private var checkpointConnectionGeneration = UUID()
 
     /// Public accessor for the database connection (needed for query classes)
     public func getConnection() -> OpaquePointer? {
@@ -193,6 +197,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         self.db = nil
+        checkpointConnectionGeneration = UUID()
         sourceMutationHooks = nil
         isInitialized = false
         Log.info("[DatabaseManager] Database closed", category: .database)
@@ -2223,44 +2228,62 @@ public actor DatabaseManager: DatabaseProtocol {
     /// Call periodically to prevent WAL file from growing too large.
     /// Includes retry logic for external drives that may have slow I/O.
     public func checkpoint(maxRetries: Int = 3) async throws {
-        guard let db = db else {
-            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
-        }
-
-        let sql = "PRAGMA wal_checkpoint(TRUNCATE);"
-        var lastError: String?
-
+        guard maxRetries > 0 else { throw StorageError.walCheckpointFailed(retries: 0) }
+        let generation = checkpointConnectionGeneration
         for attempt in 1...maxRetries {
-            let checkpointStart = CFAbsoluteTimeGetCurrent()
-
-            var errorMessage: UnsafeMutablePointer<CChar>?
-            let result = sqlite3_exec(db, sql, nil, nil, &errorMessage)
-            let message = errorMessage.map { String(cString: $0) }
-            sqlite3_free(errorMessage)
-
-            if result == SQLITE_OK {
-                let elapsedMs = (CFAbsoluteTimeGetCurrent() - checkpointStart) * 1000
-
-                if elapsedMs > 1000 {
-                    Log.warning("[DatabaseManager] Slow WAL checkpoint: \(String(format: "%.0f", elapsedMs))ms (external drive may be slow)", category: .database)
-                }
-
-                Log.info("[DatabaseManager] WAL checkpoint completed in \(String(format: "%.0f", elapsedMs))ms", category: .database)
-                return
+            try Task.checkCancellation()
+            guard let db, generation == checkpointConnectionGeneration else {
+                throw DatabaseError.connectionFailed(underlying: "Checkpoint connection is no longer open")
             }
-
-            lastError = message ?? "Unknown error"
-            Log.error("[DatabaseManager] WAL checkpoint failed (attempt \(attempt)/\(maxRetries)): \(lastError!)", category: .database)
-
-            // Exponential backoff before retry
+            let start = ContinuousClock.now
+            do {
+                try Self.verifyMainWALTruncation(db)
+                let elapsed = start.duration(to: .now)
+                if elapsed > .seconds(1) {
+                    Log.warning("[DatabaseManager] Slow WAL checkpoint (\(elapsed))", category: .database)
+                }
+                Log.info("[DatabaseManager] WAL checkpoint completed", category: .database)
+                return
+            } catch {
+                Log.warning("[DatabaseManager] WAL checkpoint incomplete (attempt \(attempt)/\(maxRetries)): \(error.localizedDescription)", category: .database)
+            }
             if attempt < maxRetries {
-                try await Task.sleep(for: .nanoseconds(Int64(UInt64(attempt) * 500_000_000)), clock: .continuous) // 500ms, 1s, 1.5s
+                try await Task.sleep(for: .milliseconds(500 * min(attempt, 10)))
             }
         }
-
-        // All retries exhausted
-        Log.critical("[DatabaseManager] WAL checkpoint failed after \(maxRetries) retries", category: .database)
         throw StorageError.walCheckpointFailed(retries: maxRetries)
+    }
+
+    /// SQLITE_OK can include a busy result row, even when every WAL frame was
+    /// copied. Only a completed TRUNCATE and a fresh zero-byte WAL observation
+    /// establish truncation. The writer remains open across these synchronous checks.
+    private static func verifyMainWALTruncation(_ db: OpaquePointer) throws {
+        let sql = "PRAGMA main.wal_checkpoint(TRUNCATE)"
+        let rows = try PipelineSQL.query(db, sql) { statement in
+            guard sqlite3_column_count(statement) == 3,
+                  (0..<3).allSatisfy({ sqlite3_column_type(statement, $0) == SQLITE_INTEGER }) else {
+                throw DatabaseError.queryFailed(query: sql, underlying: "Missing checkpoint counters")
+            }
+            return (busy: sqlite3_column_int64(statement, 0), log: sqlite3_column_int64(statement, 1),
+                    checkpointed: sqlite3_column_int64(statement, 2))
+        }
+        guard rows.count == 1, let row = rows.first else {
+            throw DatabaseError.queryFailed(query: sql, underlying: "Missing checkpoint result")
+        }
+        guard row.busy == 0, row.log == row.checkpointed else {
+            throw DatabaseError.queryFailed(query: sql,
+                underlying: "busy=\(row.busy), log=\(row.log), checkpointed=\(row.checkpointed)")
+        }
+        guard let filename = sqlite3_db_filename(db, "main"), filename.pointee != 0 else {
+            // SQLite reports (0,-1,-1) on an in-memory store. It has no WAL file.
+            guard row.log == -1 else { throw DatabaseError.queryFailed(query: sql, underlying: "Missing main database path") }
+            return
+        }
+        var file = stat()
+        guard row.log >= 0, let walPath = sqlite3_filename_wal(filename),
+              lstat(walPath, &file) == 0, (file.st_mode & S_IFMT) == S_IFREG, file.st_size == 0 else {
+            throw DatabaseError.queryFailed(query: sql, underlying: "Zero-byte WAL could not be verified")
+        }
     }
 
     /// Rebuild database file to reclaim space from deleted records
