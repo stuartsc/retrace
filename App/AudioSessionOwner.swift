@@ -25,7 +25,7 @@ public actor AudioSessionOwner {
         }
     }
     private let store: any AudioSessionSettingsStoreProtocol
-    private let base: AudioCaptureConfig
+    private var base: AudioCaptureConfig
     private let pipeline: Pipeline
     private var configured: AudioSessionSettings?
     private var phase: AudioSessionPhase = .paused
@@ -46,6 +46,16 @@ public actor AudioSessionOwner {
 
     public func initialize() async throws {
         try await serialized { owner in try await owner.loadSettings() }
+    }
+
+    public func meetingAudioConsent() -> Bool { base.hasConsentedToMeetingRecording }
+
+    /// Native Settings only. Serialisation also covers stop, device start and MCP source toggles.
+    func setLocalMeetingConsent(_ granted: Bool, apply: @escaping @Sendable (Bool) async throws -> Void) async throws {
+        try await serialized { owner in
+            try await apply(granted)
+            owner.base = owner.base.withMeetingAudioConsent(granted)
+        }
     }
 
     /// Passive: no device, permission request, model, stream or database initialization.

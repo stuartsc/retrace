@@ -111,6 +111,7 @@ public actor AudioProcessingManager {
     public private(set) var hasPersistedBatchCallbackFailure = false
     public typealias NativeFirstPassProvider = @Sendable (NativeFirstPassBatch) async throws -> NativeFirstPassText?
     private var nativeFirstPassProvider: NativeFirstPassProvider?
+    private var nativeDraftsRequested: @Sendable () -> Bool = { true }
     /// Optimisation metadata only. SQLite and AAC remain the recoverable queue.
     private var nativeFirstPassBatches: [Int64: NativeFirstPassBatch] = [:]
     private var nativeFirstPassOrder: [Int64] = []
@@ -199,9 +200,11 @@ public actor AudioProcessingManager {
     }
 
     @discardableResult
-    public func setNativeFirstPassProvider(_ provider: NativeFirstPassProvider?) -> Bool {
+    public func setNativeFirstPassProvider(when enabled: @escaping @Sendable () -> Bool = { true },
+                                           _ provider: NativeFirstPassProvider?) -> Bool {
         guard !isProcessing else { return false }
         nativeFirstPassProvider = provider
+        nativeDraftsRequested = enabled
         nativeFirstPassBatches.removeAll(); nativeFirstPassOrder.removeAll()
         return true
     }
@@ -442,7 +445,7 @@ public actor AudioProcessingManager {
 
         // Hash only a new, bounded canonical AAC; never await inference here.
         // Registration is independent of the optional voice-marker callback.
-        if nativeFirstPassProvider != nil, let rawBatchID, let path = savedBatchPath,
+        if nativeFirstPassProvider != nil, nativeDraftsRequested(), let rawBatchID, let path = savedBatchPath,
            let fileURL = savedBatchURL, let digest = Self.nativeFileDigest(fileURL),
            let proof = NativeFirstPassBatch(rawBatchID: rawBatchID, relativePath: path,
                encodedSHA256: digest, frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),

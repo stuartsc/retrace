@@ -6,6 +6,11 @@ import Shared
 /// Detects private/incognito browser windows using Accessibility API and fallback methods
 struct PrivateWindowDetector {
 
+    static func protectsBrowserOwner(_ ownerName: String) -> Bool {
+        ["Safari", "Google Chrome", "Chrome", "Brave Browser", "Microsoft Edge",
+         "Firefox", "Arc", "Vivaldi", "Chromium", "Opera", "Dia"].contains { ownerName.contains($0) }
+    }
+
     // MARK: - Detection Methods (SCWindow)
 
     /// Detect if a window is a private/incognito browsing window
@@ -29,13 +34,7 @@ struct PrivateWindowDetector {
         }
 
         // Check if this is a browser that could have private windows
-        let browserOwnerNames = [
-            "Safari", "Google Chrome", "Chrome", "Brave Browser", "Microsoft Edge",
-            "Firefox", "Arc", "Vivaldi", "Chromium", "Opera", "Dia", "Dia Browser"
-        ]
-
-        let isBrowser = browserOwnerNames.contains { ownerName.contains($0) }
-        guard isBrowser else { return false }
+        guard protectsBrowserOwner(ownerName) else { return false }
 
         // Get window title for pattern matching
         guard let windowName = windowInfo[kCGWindowName as String] as? String,

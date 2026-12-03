@@ -118,9 +118,10 @@ public actor ServiceContainer {
         self.storageUsage = StorageUsageService(
             roots: StorageUsageService.roots(native: storageRootURL, includeRelatedLibraries: true), resources: resourceUsage)
         self.storage = StorageManager(storageRoot: storageRootURL)
+        let systemAudioPrivacy = SystemAudioPrivacyGate()
         self.capture = CaptureManager(config: captureConfig,
-            configurationAdmission: ScreenEvidenceAdmissionCoordinator(database: database))
-        self.audioCapture = AudioCaptureManager(config: audioCaptureConfig)
+            configurationAdmission: ScreenEvidenceAdmissionCoordinator(database: database), systemAudioPrivacy: systemAudioPrivacy)
+        self.audioCapture = AudioCaptureManager(config: audioCaptureConfig, systemAudioPrivacy: systemAudioPrivacy)
         self.processing = ProcessingManager(config: processingConfig)
 
         // Audio processing: load model path from config or use default
@@ -218,9 +219,10 @@ public actor ServiceContainer {
         self.storage = StorageManager(storageRoot: testStorageRoot)
         self.storageUsage = StorageUsageService(
             roots: StorageUsageService.roots(native: testStorageRoot, includeRelatedLibraries: false), resources: resourceUsage)
+        let systemAudioPrivacy = SystemAudioPrivacyGate()
         self.capture = CaptureManager(config: captureConfig,
-            configurationAdmission: ScreenEvidenceAdmissionCoordinator(database: database))
-        self.audioCapture = AudioCaptureManager()
+            configurationAdmission: ScreenEvidenceAdmissionCoordinator(database: database), systemAudioPrivacy: systemAudioPrivacy)
+        self.audioCapture = AudioCaptureManager(systemAudioPrivacy: systemAudioPrivacy)
         self.processing = ProcessingManager()
 
         // Use mock transcription service in test mode to avoid loading heavy Whisper model
@@ -309,10 +311,11 @@ public actor ServiceContainer {
             guard let owner = await self?.companionOwner else { return false }
             return await owner.ownsFirstPassRepair(rowID: rowID)
         }
-        // Independent default-off promotion gate. No provider means no proof work.
-        // Never replace the voice-marker persisted-media registration callback.
-        if UserDefaults.standard.bool(forKey: "nativeFirstPassReuseTrialEnabled") {
-            await audioProcessing.setNativeFirstPassProvider { [weak self] batch in
+        // Only an enabled Live preview can publish saved text. A prior explicit opt-out wins.
+        if Self.nativeSavedDraftsEnabled() {
+            await audioProcessing.setNativeFirstPassProvider(when: {
+                UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled")
+            }) { [weak self] batch in
                 guard let owner = await self?.liveTranscriptionOwner else { return nil }
                 return try await owner.firstPass(for: batch)
             }
@@ -853,6 +856,7 @@ public actor ServiceContainer {
         let resource = resourceUsage
         let owner = VoiceMarkerController(markers: marker,
             nativeStoreID: { try await adapter.evidenceStoreID(source: .native) },
+            usesSharedPreview: UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled"),
             underPressure: {
                 let snapshot = await resource.snapshot()
                 return ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical ||
@@ -864,6 +868,7 @@ public actor ServiceContainer {
             markers: marker, nativeStoreID: { try await adapter.evidenceStoreID(source: .native) })
         markerAudioMedia = media
         let installed = await audioProcessing.setPersistedBatchHandler { receipt in
+            guard receipt.source == .microphone else { return }
             if receipt.sourceMappingIncomplete { await owner.markMediaMappingIncomplete() }
             guard !receipt.sourceRanges.isEmpty else { return }
             do { try await media.register(receipt) }
@@ -885,9 +890,11 @@ public actor ServiceContainer {
             let snapshot = await resource.snapshot()
             return ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical ||
                 (snapshot.isCurrent && (snapshot.systemFiveSecondCPUPercent ?? 0) > 85)
+        }, microphoneEvent: { [weak self] event in
+            await self?.voiceMarkerOwner?.receiveSharedPreview(event)
         })
         liveTranscriptionOwner = owner
-        await owner.setNativeFirstPassEnabled(UserDefaults.standard.bool(forKey: "nativeFirstPassReuseTrialEnabled"))
+        await owner.setNativeFirstPassEnabled(Self.nativeSavedDraftsEnabled())
         await owner.setEnabled(UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled"))
         return owner
     }
@@ -896,11 +903,38 @@ public actor ServiceContainer {
         await liveTranscriptionOwner?.snapshot() ?? LiveTranscriptionSnapshot()
     }
 
+    public func liveTranscriptionUpdates() async -> AsyncStream<LiveTranscriptionSnapshot> {
+        let owner = await liveTranscription()
+        return await owner.updates()
+    }
+
+    public func liveTranscriptionDidPaint(_ id: UUID, continuousNanos: UInt64) async {
+        await liveTranscriptionOwner?.didPaint(id, continuousNanos: continuousNanos)
+    }
+
+    public func liveAudioHealth() async -> LiveAudioHealthSnapshot {
+        let runtime = await audioSessionOwner?.snapshot().runtime
+        let saves = await audioProcessing.recordingSaves
+        let preparation = await audioProcessing.preparationStatus
+        let companion = await companionOwner?.status()
+        let notice = companion?.state == .offline ? "Quality worker offline" : companion?.processing?.message
+        return .init(runtime: runtime, microphoneLastSavedAt: saves.dates[.microphone],
+                     systemLastSavedAt: saves.dates[.system], recordingSaveFailures: saves.failures,
+                     workerNotice: notice, pendingBySource: preparation?.pendingBySource ?? [:],
+                     pendingCountsAreLowerBounds: preparation?.hasMorePending == true)
+    }
+
     public func setLiveTranscriptionEnabled(_ enabled: Bool) async {
         guard !markerAccessClosed else { return }
         UserDefaults.standard.set(enabled, forKey: "liveMicrophoneDraftTrialEnabled")
         let owner = await liveTranscription()
+        if enabled { await voiceMarkerOwner?.setSharedPreviewEnabled(true) }
         await owner.setEnabled(enabled)
+        if !enabled { await voiceMarkerOwner?.setSharedPreviewEnabled(false) }
+    }
+
+    static func nativeSavedDraftsEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        (defaults.object(forKey: "nativeFirstPassReuseTrialEnabled") as? Bool) ?? true
     }
 
     /// Explicit user action from Live: Apple speech assets are granted per app, so
@@ -921,10 +955,14 @@ public actor ServiceContainer {
         let store = try await timelineMarkers().audioSessionSettingsStore()
         guard !markerAccessClosed else { throw AudioSessionError.closed }
         if let audioSessionOwner { return audioSessionOwner }
-        let owner = AudioSessionOwner(store: store, baseConfig: audioCaptureConfig, pipeline: pipeline)
+        let savedConsent = UserDefaults.standard.object(forKey: Self.meetingConsentKey) as? Bool
+        let base = audioCaptureConfig.withMeetingAudioConsent(savedConsent ?? audioCaptureConfig.hasConsentedToMeetingRecording)
+        let owner = AudioSessionOwner(store: store, baseConfig: base, pipeline: pipeline)
         audioSessionOwner = owner
         return owner
     }
+
+    static let meetingConsentKey = "recordMeetingAudioWithLocalConsent"
 
     func pauseAudioSession() async throws {
         try await audioSessionOwner?.setRecordingRequested(false)

@@ -2,108 +2,150 @@ import Foundation
 import Processing
 import Shared
 
-/// Capture offers packets synchronously; recognition can never delay the durable writer.
-public final class LiveTranscriptionInput: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: AsyncStream<CapturedAudio>.Continuation?
-    private var dropped = false
-    private var packetSerial: UInt64 = 0
-    private var packetTime: ContinuousClock.Instant?
-    var packetActivity: (serial: UInt64, time: ContinuousClock.Instant?) {
-        lock.lock(); defer { lock.unlock() }; return (packetSerial, packetTime)
-    }
-    public func offer(_ audio: CapturedAudio) {
-        guard audio.source == .microphone else { return }
-        lock.lock(); defer { lock.unlock() }
-        guard let identity = audio.sampleIdentity, identity.isValid,
-              audio.audioData.count <= 32_000, audio.audioData.count == identity.sampleCount * 2 else {
-            dropped = true; let old = continuation; self.continuation = nil; old?.finish(); return
-        }
-        packetSerial &+= 1; packetTime = .now
-        guard let continuation else { return }
-        if case .dropped = continuation.yield(audio) {
-            dropped = true; self.continuation = nil; continuation.finish()
-        }
-    }
-    func install() -> AsyncStream<CapturedAudio> {
-        lock.lock(); defer { lock.unlock() }
-        continuation?.finish(); dropped = false
-        let pair = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(32))
-        continuation = pair.continuation
-        return pair.stream
-    }
-    func stop() { lock.lock(); defer { lock.unlock() }; continuation?.finish(); continuation = nil }
-    var didDrop: Bool { lock.lock(); defer { lock.unlock() }; return dropped }
-}
-
-/// Explicit preview candidate; separately gated exact native reuse can prepare saved text for idle CPU correction.
+/// Owns the independent preview subscriptions. Neither a model operation nor a
+/// downstream marker/search write runs on the durable capture/write callback.
 public actor LiveTranscriptionController {
     public nonisolated let input = LiveTranscriptionInput()
-    private let makeRecognizer: @Sendable () throws -> any VoiceRecognitionProtocol
+    private typealias RecognizerFactory = @Sendable () throws -> any VoiceRecognitionProtocol
+    private let makeRecognizer: RecognizerFactory
+    private let makeSystemRecognizer: RecognizerFactory
+    private let makeWindowedRecognizer: RecognizerFactory
     private let underPressure: @Sendable () async -> Bool
     private let changed: @Sendable () -> Void
+    private let microphoneEvent: (@Sendable (VoiceRecognitionEvent) async -> Void)?
     private let sourceIdleTimeout: Duration
-    private var value = LiveTranscriptionSnapshot()
-    private var recording = false
-    private var terminal = false
-    private var revision = UUID()
-    private var active: (id: UUID, task: Task<Void, Never>, recognizer: any VoiceRecognitionProtocol, started: ContinuousClock.Instant)?
-    private var awaitingPacketAfter: UInt64?
-    private var nativeFirstPassEnabled = false
-    private var coverage = NativeFirstPassCoverage()
-    private var retiring: [UUID: Task<Void, Never>] = [:]
-    private var timer: Task<Void, Never>?
-    private var closing: Task<Void, Never>?
-    private var retryAfter = ContinuousClock.now
-    private var loggedStateKey: String?
-    private var loggedStateAt: TimeInterval?
+    private let retryInterval: Duration
+    private let warmup = LiveSpeechWarmupGate()
     static let stateLogRepeatSeconds: TimeInterval = 600
-    private var loggedFirstUpdate = false
-    private var lastFailure: String?
+
+    private final class Lane {
+        let source: AudioSource
+        let packets: LiveDraftPacketQueue
+        var snapshot: LiveTranscriptionSourceSnapshot
+        var permitted: Bool
+        var revision = UUID()
+        var task: Task<Void, Never>?
+        var retiring: [UUID: Task<Void, Never>] = [:]
+        var recognizer: (any VoiceRecognitionProtocol)?
+        var started = ContinuousClock.now
+        var awaitingPacketAfter: UInt64?
+        var retryAfter = ContinuousClock.now
+        var windowed = false
+        var failure: String?
+        var loggedKey: String?
+        var loggedAt: TimeInterval?
+        var coverage = NativeFirstPassCoverage()
+        var painted = Set<UUID>()
+        var pendingTraces: [UUID: LivePreviewRecognitionTiming] = [:]
+        var seenUtterance = false
+        init(_ source: AudioSource, packets: LiveDraftPacketQueue, permitted: Bool) {
+            self.source = source
+            self.packets = packets
+            self.permitted = permitted
+            self.snapshot = .init(source: source)
+        }
+    }
+    private let mic: Lane
+    private let mac: Lane
+    private var nativeFirstPassEnabled = false
+    private var recording = false
+    private var enabled = false
+    private var terminal = false
+    private var timer: Task<Void, Never>?
+    private var drainingTimers: [UUID: Task<Void, Never>] = [:]
+    private var closing: Task<Void, Never>?
+    private var observation: [UUID: AsyncStream<LiveTranscriptionSnapshot>.Continuation] = [:]
+    private var traces: [LivePreviewTraceReceipt] = []
 
     public init(underPressure: @escaping @Sendable () async -> Bool = { false },
                 sourceIdleTimeout: Duration = .seconds(5),
+                retryInterval: Duration = .seconds(30),
                 changed: @escaping @Sendable () -> Void = {
                     NotificationCenter.default.post(name: .retraceLiveDraftChanged, object: nil)
-                }, makeRecognizer: @escaping @Sendable () throws -> any VoiceRecognitionProtocol = {
+                },
+                microphoneEvent: (@Sendable (VoiceRecognitionEvent) async -> Void)? = nil,
+                makeSystemRecognizer: @escaping @Sendable () throws -> any VoiceRecognitionProtocol = {
+                    if #available(macOS 26.0, *) { return NativeStreamingSpeechService(source: .system) }
+                    throw VoiceRecognitionError.unavailable
+                },
+                makeWindowedRecognizer: (@Sendable () throws -> any VoiceRecognitionProtocol)? = nil,
+                makeRecognizer: @escaping @Sendable () throws -> any VoiceRecognitionProtocol = {
                     if #available(macOS 26.0, *) { return NativeStreamingSpeechService() }
                     throw VoiceRecognitionError.unavailable
                 }) {
-        self.underPressure = underPressure; self.changed = changed; self.makeRecognizer = makeRecognizer
+        self.underPressure = underPressure
+        self.changed = changed
+        self.microphoneEvent = microphoneEvent
+        self.makeRecognizer = makeRecognizer
+        self.makeSystemRecognizer = makeSystemRecognizer
+        self.makeWindowedRecognizer = makeWindowedRecognizer ?? { try LocalWindowedPreviewRecognizer.installed() }
         self.sourceIdleTimeout = max(.milliseconds(20), sourceIdleTimeout)
-    }
-    public func snapshot() -> LiveTranscriptionSnapshot {
-        var current = value
-        let now = Date()
-        current.spans.removeAll {
-            let end = $0.source.approximateOrigin.addingTimeInterval(Double($0.endSample) / 16_000)
-            return now.timeIntervalSince(end) > 30
-        }
-        return current
-    }
-    /// Separate promotion gate, off until native accuracy/asset acceptance.
-    public func setNativeFirstPassEnabled(_ enabled: Bool) {
-        nativeFirstPassEnabled = enabled
-        coverage.reset()
-        value.nativeFirstPassEnabled = enabled
-        notify()
+        self.retryInterval = max(.milliseconds(20), retryInterval)
+        self.mic = Lane(.microphone, packets: input.microphone, permitted: true)
+        self.mac = Lane(.system, packets: input.system, permitted: false)
     }
 
-    /// Invoked by the durable first-pass worker, never the capture/write callback.
-    /// Missing, late, partial or stopped coverage returns nil for CPU fallback.
+    public func snapshot() -> LiveTranscriptionSnapshot {
+        var result = LiveTranscriptionSnapshot()
+        result.enabled = enabled
+        result.nativeFirstPassEnabled = nativeFirstPassEnabled
+        let now = Date()
+        for lane in [mic, mac] {
+            var current = lane.snapshot
+            current.spans.removeAll {
+                let end = $0.source.approximateOrigin.addingTimeInterval(Double($0.endSample) / 16_000)
+                return now.timeIntervalSince(end) > 30 || !lane.packets.mayPublish(
+                    generation: $0.source.recordingGeneration, continuity: $0.source.continuityID)
+            }
+            result.sources[lane.source] = current
+            if lane.source == .microphone {
+                result.state = current.state
+                result.spans = current.spans
+                result.firstUpdateMilliseconds = current.firstUpdateMilliseconds
+            }
+        }
+        return result
+    }
+
+    public func updates() -> AsyncStream<LiveTranscriptionSnapshot> {
+        let id = UUID()
+        let pair = AsyncStream<LiveTranscriptionSnapshot>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        pair.continuation.yield(snapshot())
+        guard !terminal else { pair.continuation.finish(); return pair.stream }
+        observation[id] = pair.continuation
+        pair.continuation.onTermination = { [weak self] _ in Task { await self?.endObservation(id) } }
+        return pair.stream
+    }
+    private func endObservation(_ id: UUID) { observation[id] = nil }
+
+    /// Numeric evidence for tests and diagnostics. No PCM, text or device names.
+    public func measuredTraces() -> [LivePreviewTraceReceipt] { traces }
+
+    public func setNativeFirstPassEnabled(_ enabled: Bool) {
+        nativeFirstPassEnabled = enabled
+        mic.coverage.reset()
+        mac.coverage.reset()
+        publish()
+    }
+
     public func firstPass(for batch: NativeFirstPassBatch) async throws -> NativeFirstPassText? {
         try Task.checkCancellation()
-        guard nativeFirstPassEnabled, value.enabled, recording, !terminal,
-              value.state == .listening, let active else { return nil }
-        if let result = coverage.result(for: batch) { return result }
-        do { try await active.recognizer.requestFinalization(source: batch.range.source,
-            throughSample: batch.range.source.startSample + batch.frameCount) }
-        catch { try Task.checkCancellation(); return nil }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
-        while ContinuousClock.now < deadline {
+        let lane = batch.source == .system ? mac : mic
+        guard nativeFirstPassEnabled, enabled, recording, !terminal, lane.snapshot.state == .listening,
+              lane.packets.mayPublish(generation: batch.range.source.recordingGeneration, continuity: batch.range.source.continuityID),
+              let recognizer = lane.recognizer else { return nil }
+        if let text = lane.coverage.result(for: batch) { return text }
+        let version = lane.revision
+        do {
+            try await recognizer.requestFinalization(source: batch.range.source,
+                throughSample: batch.range.source.startSample + batch.frameCount)
+        } catch { try Task.checkCancellation(); return nil }
+        let until = ContinuousClock.now.advanced(by: .seconds(1))
+        while ContinuousClock.now < until {
             try Task.checkCancellation()
-            guard self.active?.id == active.id, nativeFirstPassEnabled, !terminal, !input.didDrop else { return nil }
-            if let result = coverage.result(for: batch) { return result }
+            guard version == lane.revision, nativeFirstPassEnabled, !terminal, !lane.packets.didDrop,
+                  lane.packets.mayPublish(generation: batch.range.source.recordingGeneration, continuity: batch.range.source.continuityID) else { return nil }
+            if let text = lane.coverage.result(for: batch) { return text }
             try await Task.sleep(for: .milliseconds(20))
         }
         return nil
@@ -111,146 +153,354 @@ public actor LiveTranscriptionController {
 
     public func setEnabled(_ enabled: Bool) async {
         guard !terminal else { return }
-        value.enabled = enabled; revision = UUID(); retryAfter = .now
-        ensureTimer()
-        await reconcile(revision)
+        self.enabled = enabled
+        await configureBoth()
     }
     public func setRecording(_ recording: Bool) async {
-        guard !terminal else { return }
-        self.recording = recording; revision = UUID()
-        ensureTimer()
-        await reconcile(revision)
+        guard !terminal, self.recording != recording else { return }
+        self.recording = recording
+        await configureBoth()
     }
-    private func ensureTimer() {
-        if recording && value.enabled && timer == nil {
+    public func setSystemAudioEnabled(_ permitted: Bool) async { await setPermission(mac, permitted) }
+    public func setMicrophoneEnabled(_ permitted: Bool) async { await setPermission(mic, permitted) }
+
+    private func setPermission(_ lane: Lane, _ permitted: Bool) async {
+        guard !terminal, lane.permitted != permitted else { return }
+        lane.permitted = permitted
+        lane.retryAfter = .now
+        await configure(lane)
+        if lane === mic { await startMacWhenReady() }
+    }
+
+    private func configureBoth() async {
+        // Invalidate both streams before any await so pausing immediately fences stale callbacks.
+        let micToken = invalidate(mic)
+        let macToken = invalidate(mac)
+        if recording && enabled && timer == nil {
             timer = Task { [weak self] in
                 while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(2)) } catch { break }
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
                     await self?.checkConditions()
                 }
             }
+        } else if !recording || !enabled {
+            if let tick = timer {
+                let id = UUID()
+                timer = nil
+                drainingTimers[id] = tick
+                tick.cancel()
+                await tick.value
+                drainingTimers[id] = nil
+            }
         }
+        mic.retryAfter = .now
+        mac.retryAfter = .now
+        await configure(mic, token: micToken)
+        await configure(mac, token: macToken)
     }
-    public func close() async {
-        if let closing { await closing.value; return }
-        terminal = true; revision = UUID(); input.stop(); timer?.cancel()
-        let tick = timer
-        let drain = Task {
-            await self.retire(); await tick?.value
-            self.timer = nil; self.value.spans = []; self.value.state = .stopped; self.notify()
+
+    private func invalidate(_ lane: Lane, watch: Bool = false) -> UUID {
+        let previous = lane.revision
+        lane.revision = UUID()
+        lane.packets.stop(watch: watch)
+        if let task = lane.task {
+            lane.retiring[previous] = task
+            task.cancel()
         }
-        closing = drain; await drain.value
+        lane.task = nil
+        lane.recognizer = nil
+        lane.awaitingPacketAfter = nil
+        lane.windowed = false
+        lane.coverage.reset()
+        lane.pendingTraces.removeAll()
+        lane.painted.removeAll()
+        lane.seenUtterance = false
+        lane.snapshot = .init(source: lane.source, state: .stopped)
+        return lane.revision
     }
-    private func retire() async {
-        coverage.reset()
-        input.stop()
-        if let old = active { active = nil; retiring[old.id] = old.task; old.task.cancel() }
-        let pending = retiring
+
+    private func join(_ lane: Lane) async {
+        let pending = lane.retiring
         for task in pending.values { await task.value }
-        for id in pending.keys { retiring[id] = nil }
+        for id in pending.keys { lane.retiring[id] = nil }
     }
-    private func reconcile(_ token: UUID) async {
-        await retire()
-        guard token == revision, !terminal else { return }
-        value.spans = []; value.firstUpdateMilliseconds = nil
-        guard value.enabled else { value.state = .disabled; notify(); return }
-        guard recording else { value.state = .waitingForMicrophone; notify(); return }
-        let pressured = await underPressure()
-        guard token == revision, !terminal else { return }
-        guard !pressured else { value.state = .resourcePressure; notify(); return }
+
+    private func configure(_ lane: Lane, token: UUID? = nil) async {
+        let version = token ?? invalidate(lane)
+        await join(lane)
+        guard lane.revision == version, !terminal else { return }
+        guard enabled, lane.permitted else { setState(lane, .disabled); return }
+        guard recording else { setState(lane, .waitingForMicrophone); return }
+        lane.packets.watch()
+        let pressure = await underPressure()
+        guard lane.revision == version, !terminal else { return }
+        guard !pressure else { setState(lane, .resourcePressure); return }
+        if lane === mac && mic.permitted && mic.snapshot.state == .preparing {
+            setState(mac, .preparing)
+            return
+        }
+        start(lane, windowed: false)
+    }
+
+    private func startMacWhenReady() async {
+        guard !terminal, recording, enabled, mac.permitted, mac.task == nil,
+              mac.snapshot.state == .preparing, mac.retiring.isEmpty else { return }
+        start(mac, windowed: false)
+    }
+
+    private func start(_ lane: Lane, windowed: Bool) {
+        guard !terminal, recording, enabled, lane.permitted, lane.task == nil else { return }
         do {
-            let recognizer = try makeRecognizer(), id = UUID(), stream = input.install()
-            value.state = .preparing; notify()
-            let task = Task { [weak self] in
+            let recognizer: any VoiceRecognitionProtocol
+            if windowed {
+                recognizer = try makeWindowedRecognizer()
+            } else {
+                recognizer = RollingLiveSpeechRecognizer(warmup: warmup,
+                    makeRecognizer: lane === mic ? makeRecognizer : makeSystemRecognizer)
+            }
+            let version = lane.revision
+            let stream = lane.packets.install()
+            lane.windowed = windowed
+            lane.recognizer = recognizer
+            lane.awaitingPacketAfter = nil
+            lane.started = .now
+            setState(lane, .preparing)
+            let markerSink = lane === mic ? microphoneEvent : nil
+            let source = lane.source
+            lane.task = Task { [weak self] in
+                let relay = markerSink.map { LiveMarkerEventRelay(consume: $0) }
+                var failure: Error?
                 do {
                     try await recognizer.run(input: stream) { [weak self] event in
                         guard let self else { throw CancellationError() }
-                        try await self.receive(event, id: id)
+                        try await self.receive(event, source: source, version: version)
+                        relay?.offer(event)
                     }
-                    await self?.finished(id: id, error: nil)
-                } catch { await self?.finished(id: id, error: error) }
+                } catch { failure = error }
+                await relay?.close(discardPending: failure != nil || Task.isCancelled)
+                await self?.finished(source: source, version: version, error: failure)
             }
-            awaitingPacketAfter = nil
-            active = (id, task, recognizer, .now)
-        } catch { lastFailure = Self.failureKind(error); value.state = .unavailable; retryAfter = .now.advanced(by: .seconds(30)); notify() }
-    }
-    func checkConditions() async {
-        guard !terminal, value.enabled, recording else { return }
-        let activity = input.packetActivity
-        if let active, ContinuousClock.now - max(active.started, activity.time ?? active.started) > sourceIdleTimeout {
-            revision = UUID(); let next = revision
-            awaitingPacketAfter = activity.serial
-            await retire()
-            guard next == revision, !terminal else { return }
-            value.spans = []; value.state = .waitingForMicrophone; notify()
-            return
+        } catch {
+            lane.failure = Self.failureKind(error)
+            lane.retryAfter = .now.advanced(by: retryInterval)
+            setState(lane, windowed ? .windowedUnavailable : .unavailable)
         }
-        if let previous = awaitingPacketAfter, previous == activity.serial { return }
-        let token = revision, pressure = await underPressure()
-        guard token == revision, !terminal else { return }
-        if pressure && active != nil {
-            revision = UUID(); let next = revision
-            await retire()
-            guard next == revision, !terminal else { return }
-            value.spans = []; value.state = .resourcePressure; notify()
-        } else if !pressure, active == nil, ContinuousClock.now >= retryAfter { await reconcile(revision) }
-    }
-    private func receive(_ event: VoiceRecognitionEvent, id: UUID) throws {
-        try Task.checkCancellation()
-        guard !terminal, active?.id == id, !input.didDrop else { throw CancellationError() }
-        if nativeFirstPassEnabled { try coverage.receive(event) }
-        switch event {
-        case .ready: value.state = .listening
-        case .discontinuity: throw VoiceRecognitionError.discontinuity
-        case .finalized: return // Saved publication also requires exact persisted source/media proof.
-        case .update(let update):
-            guard update.source.isValid, update.startSample >= 0, update.endSample > update.startSample,
-                  update.text.utf8.count <= 8_192 else { throw VoiceRecognitionError.invalidInput }
-            if let previous = value.spans.first {
-                guard previous.source.recordingGeneration == update.source.recordingGeneration,
-                      previous.source.continuityID == update.source.continuityID,
-                      previous.source.approximateOrigin == update.source.approximateOrigin else {
-                    throw VoiceRecognitionError.discontinuity
-                }
-            }
-            // A revised native range replaces overlapping preview ranges. No text concatenation dedup heuristics.
-            value.spans.removeAll { $0.startSample < update.endSample && update.startSample < $0.endSample }
-            if !update.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { value.spans.append(update) }
-            value.spans.sort { $0.startSample < $1.startSample }
-            value.spans = Array(value.spans.suffix(16))
-            if value.firstUpdateMilliseconds == nil {
-                let end = update.source.approximateOrigin.addingTimeInterval(Double(update.endSample) / 16_000)
-                value.firstUpdateMilliseconds = max(0, Date().timeIntervalSince(end) * 1_000)
-            }
-        }
-        notify()
-    }
-    private func finished(id: UUID, error: Error?) {
-        guard active?.id == id else { return }
-        active = nil; input.stop(); value.spans = []; coverage.reset()
-        value.state = (error as? VoiceRecognitionError) == .missingAssets ? .missingAssets : .interrupted
-        lastFailure = error.map(Self.failureKind)
-        retryAfter = .now.advanced(by: .seconds(30)); notify()
     }
 
-    /// State, failure kind and latency only; recognised text is never logged.
-    private func notify() {
-        let reason = value.state == .interrupted || value.state == .unavailable ? " reason=\(lastFailure ?? "none")" : ""
-        let key = value.state.rawValue + reason, now = ProcessInfo.processInfo.systemUptime
-        if Self.shouldLogState(value.state, key: key, lastKey: loggedStateKey, lastLogged: loggedStateAt, now: now) {
-            loggedStateKey = key; loggedStateAt = now
-            Log.info("[LiveDraft] state=\(key)", category: .app)
+    private func receive(_ event: VoiceRecognitionEvent, source: AudioSource, version: UUID) async throws {
+        let lane = source == .system ? mac : mic
+        try Task.checkCancellation()
+        guard !terminal, lane.revision == version, lane.task != nil, !lane.packets.didDrop else { throw CancellationError() }
+        switch event {
+        case .update(let value) where !lane.packets.mayPublish(generation: value.source.recordingGeneration, continuity: value.source.continuityID): return
+        case .finalized(let generation, let continuity, _) where !lane.packets.mayPublish(generation: generation, continuity: continuity): return
+        default: break
         }
-        if value.firstUpdateMilliseconds == nil { loggedFirstUpdate = false }
-        if let first = value.firstUpdateMilliseconds, !loggedFirstUpdate {
-            loggedFirstUpdate = true
-            Log.recordLatency("audio.live_draft.first_update_ms", valueMs: first, category: .app, summaryEvery: 1)
+        if nativeFirstPassEnabled && !lane.windowed { try lane.coverage.receive(event) }
+        switch event {
+        case .ready:
+            setState(lane, lane.windowed ? .windowedPreview : .listening)
+            if lane === mic { await startMacWhenReady() }
+        case .discontinuity: throw VoiceRecognitionError.discontinuity
+        case .finalized: return
+        case .update(var update):
+            guard update.source.isValid, update.startSample >= update.source.startSample,
+                  update.endSample > update.startSample, update.text.utf8.count <= 8_192 else {
+                throw VoiceRecognitionError.invalidInput
+            }
+            if let previous = lane.snapshot.spans.first,
+               previous.source.recordingGeneration != update.source.recordingGeneration ||
+               previous.source.continuityID != update.source.continuityID ||
+               previous.source.approximateOrigin != update.source.approximateOrigin { throw VoiceRecognitionError.discontinuity }
+            let overlaps: (VoiceRecognitionUpdate) -> Bool = {
+                $0.startSample < update.endSample && update.startSample < $0.endSample
+            }
+            let prior = lane.snapshot.spans.first(where: overlaps)
+            lane.snapshot.spans.removeAll(where: overlaps)
+            if !update.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let id = prior?.previewTraceID ?? UUID()
+                update.previewTraceID = id
+                update.timing = prior?.timing ?? update.timing
+                if prior == nil {
+                    let run: LivePreviewRunKind = lane.windowed ? .windowedFallback :
+                        (update.afterRollover ? .rollover : (lane.seenUtterance ? .warm : .cold))
+                    if traces.count == 128 { traces.removeFirst() }
+                    traces.append(.init(id: id, source: lane.source, update: update, run: run))
+                    lane.seenUtterance = true
+                }
+                if let timing = update.timing, !lane.painted.contains(id) {
+                    lane.pendingTraces[id] = timing
+                    if lane.snapshot.firstUpdateMilliseconds == nil, let tap = timing.tapContinuousNanos,
+                       timing.partialContinuousNanos >= tap {
+                        lane.snapshot.firstUpdateMilliseconds = Double(timing.partialContinuousNanos - tap) / 1_000_000
+                    }
+                }
+                lane.snapshot.spans.append(update)
+                lane.snapshot.spans.sort { $0.startSample < $1.startSample }
+                lane.snapshot.spans = Array(lane.snapshot.spans.suffix(16))
+            }
+            let retained = Set(lane.snapshot.traceIDs)
+            lane.painted.formIntersection(retained)
+            lane.pendingTraces = lane.pendingTraces.filter { retained.contains($0.key) }
+            publish()
+        }
+    }
+
+    public func didPaint(_ id: UUID, continuousNanos paint: UInt64) {
+        for lane in [mic, mac] {
+            guard !lane.painted.contains(id), lane.snapshot.traceIDs.contains(id),
+                  let index = traces.lastIndex(where: { $0.id == id }),
+                  paint >= (traces[index].timing?.partialContinuousNanos ?? 0) else { continue }
+            traces[index].drawContinuousNanos = paint
+            let run = traces[index].run.rawValue
+            let timing = lane.pendingTraces[id]
+            lane.pendingTraces[id] = nil
+            lane.painted.insert(id)
+            guard let timing else { return }
+            let source = lane.source.rawValue
+            func measure(_ label: String, _ start: UInt64?, _ end: UInt64?) {
+                guard let start, let end, end >= start else { return }
+                Log.recordLatency("audio.live.\(source).\(run).\(label)_ms", valueMs: Double(end - start) / 1_000_000,
+                                  category: .app, summaryEvery: 20)
+            }
+            measure("sample_to_callback", timing.tapContinuousNanos, timing.callbackContinuousNanos)
+            measure("sample_to_append", timing.tapContinuousNanos, timing.appendContinuousNanos)
+            measure("append_to_partial", timing.appendContinuousNanos, timing.partialContinuousNanos)
+            measure("partial_to_draw", timing.partialContinuousNanos, paint)
+            measure("sample_to_draw", timing.tapContinuousNanos, paint)
+            return
+        }
+    }
+
+    private func finished(source: AudioSource, version: UUID, error: Error?) async {
+        let lane = source == .system ? mac : mic
+        guard !terminal, lane.revision == version else { return }
+        let wasWindowed = lane.windowed
+        lane.task = nil
+        lane.recognizer = nil
+        lane.revision = UUID()
+        lane.packets.stop(watch: recording && enabled && lane.permitted)
+        lane.coverage.reset()
+        lane.snapshot.spans = []
+        lane.pendingTraces.removeAll()
+        lane.painted.removeAll()
+        lane.seenUtterance = false
+        lane.failure = error.map(Self.failureKind)
+        lane.retryAfter = .now.advanced(by: retryInterval)
+        if lane === mic, error as? VoiceRecognitionError == .insufficientResources, mac.task != nil, !mac.windowed {
+            // Apple may revoke the microphone's capacity when it is recovering
+            // from a route change while playback still owns a native analyzer.
+            let micToken = lane.revision, macToken = invalidate(mac, watch: true)
+            await join(mac)
+            guard !terminal, lane.revision == micToken, mac.revision == macToken else { return }
+            mac.retryAfter = .now.advanced(by: retryInterval)
+            start(mic, windowed: false)
+            start(mac, windowed: true)
+        } else if lane === mac, !wasWindowed, error as? VoiceRecognitionError == .insufficientResources {
+            start(mac, windowed: true)
+        } else {
+            let reason = error as? VoiceRecognitionError
+            setState(lane, wasWindowed ? .windowedUnavailable : (reason == .missingAssets ? .missingAssets : .interrupted))
+            if reason == .discontinuity || reason == .droppedInput || lane.packets.didDrop {
+                lane.retryAfter = .now
+                waitForNextPacket(lane, after: lane.packets.packetActivity.serial)
+            }
+        }
+        if lane === mic { await startMacWhenReady() }
+    }
+
+    private func waitForNextPacket(_ lane: Lane, after serial: UInt64) {
+        let version = lane.revision
+        let source = lane.source
+        lane.awaitingPacketAfter = serial
+        lane.packets.wakeAfter(serial) { [weak self] in Task { await self?.wake(source, version: version) } }
+    }
+
+    private func wake(_ source: AudioSource, version: UUID) async {
+        let lane = source == .system ? mac : mic
+        guard !terminal, enabled, recording, lane.permitted, lane.task == nil, lane.revision == version,
+              lane.awaitingPacketAfter != nil else { return }
+        lane.awaitingPacketAfter = nil
+        await configure(lane, token: version)
+    }
+
+    func checkConditions() async {
+        guard !terminal, enabled, recording else { return }
+        let pressured = await underPressure()
+        guard !terminal, enabled, recording else { return }
+        for lane in [mic, mac] where lane.permitted {
+            let prior = lane.snapshot.spans.count
+            lane.snapshot.spans.removeAll { span in
+                let end = span.source.approximateOrigin.addingTimeInterval(Double(span.endSample) / 16_000)
+                return Date().timeIntervalSince(end) > 30 || !lane.packets.mayPublish(
+                    generation: span.source.recordingGeneration, continuity: span.source.continuityID)
+            }
+            if prior != lane.snapshot.spans.count { publish() }
+            let activity = lane.packets.packetActivity
+            if lane.task != nil, ContinuousClock.now - max(lane.started, activity.time ?? lane.started) > sourceIdleTimeout {
+                let version = invalidate(lane, watch: true)
+                waitForNextPacket(lane, after: activity.serial)
+                setState(lane, .waitingForMicrophone)
+                await join(lane)
+                guard version == lane.revision else { continue }
+            } else if pressured, lane.task != nil {
+                _ = invalidate(lane)
+                setState(lane, .resourcePressure)
+                await join(lane)
+            } else if !pressured, ContinuousClock.now >= lane.retryAfter,
+                      (lane.task == nil || lane.windowed),
+                      lane.awaitingPacketAfter == nil || lane.awaitingPacketAfter != activity.serial {
+                if lane === mac && mic.permitted && mic.snapshot.state == .preparing { continue }
+                let version = invalidate(lane, watch: true)
+                await configure(lane, token: version)
+            }
+        }
+    }
+
+    public func close() async {
+        if let closing { await closing.value; return }
+        terminal = true
+        _ = invalidate(mic)
+        _ = invalidate(mac)
+        timer?.cancel()
+        let tick = timer
+        let drain = Task {
+            await self.join(self.mic)
+            await self.join(self.mac)
+            await tick?.value
+            for old in self.drainingTimers.values { await old.value }
+            self.drainingTimers.removeAll()
+            self.timer = nil
+            self.publish()
+            for observer in self.observation.values { observer.finish() }
+            self.observation.removeAll()
+            self.traces.removeAll()
+        }
+        closing = drain
+        await drain.value
+    }
+
+    private func setState(_ lane: Lane, _ state: LiveTranscriptionState) {
+        lane.snapshot.state = state
+        let reason = state == .unavailable || state == .interrupted ? " reason=\(lane.failure ?? "none")" : ""
+        let key = state.rawValue + reason
+        let now = ProcessInfo.processInfo.systemUptime
+        if Self.shouldLogState(state, key: key, lastKey: lane.loggedKey, lastLogged: lane.loggedAt, now: now) {
+            lane.loggedKey = key
+            lane.loggedAt = now
+            Log.info("[LiveDraft] source=\(lane.source.rawValue) state=\(key)", category: .app)
+        }
+        publish()
+    }
+
+    private func publish() {
+        if !observation.isEmpty {
+            let current = snapshot()
+            for observer in observation.values { observer.yield(current) }
         }
         changed()
     }
 
-    /// Transient `preparing` is never logged, so 30-second retries into the same
-    /// failure stay quiet until the state or reason changes or ten minutes pass.
     static func shouldLogState(_ state: LiveTranscriptionState, key: String, lastKey: String?,
                                lastLogged: TimeInterval?, now: TimeInterval) -> Bool {
         guard state != .preparing else { return false }
@@ -262,5 +512,29 @@ public actor LiveTranscriptionController {
         if let error = error as? VoiceRecognitionError { return "\(error)" }
         if error is CancellationError { return "cancelled" }
         return String(describing: type(of: error))
+    }
+}
+
+private final class LiveMarkerEventRelay: Sendable {
+    let input: AsyncStream<VoiceRecognitionEvent>.Continuation
+    let task: Task<Void, Never>
+    init(consume: @escaping @Sendable (VoiceRecognitionEvent) async -> Void) {
+        let pair = AsyncStream<VoiceRecognitionEvent>.makeStream(bufferingPolicy: .bufferingOldest(32))
+        input = pair.continuation
+        task = Task {
+            for await event in pair.stream {
+                if Task.isCancelled { break }
+                await consume(event)
+            }
+            await consume(.discontinuity)
+        }
+    }
+    func offer(_ event: VoiceRecognitionEvent) {
+        if case .dropped = input.yield(event) { input.finish(); task.cancel() }
+    }
+    func close(discardPending: Bool) async {
+        input.finish()
+        if discardPending { task.cancel() }
+        await task.value
     }
 }

@@ -22,10 +22,18 @@ public struct VoiceRecognitionUpdate: Sendable, Equatable {
     public let text: String
     public let tokens: [VoiceTimedToken]
     public let isFinal: Bool
+    /// Immutable arrival measurements for the first nonempty revision of a visible utterance.
+    /// Never use a callback wall date as a substitute for an absent hardware timestamp.
+    public var timing: LivePreviewRecognitionTiming?
+    public var previewTraceID: UUID?
+    /// The first newly published range after crossing a native session boundary.
+    public var afterRollover: Bool = false
     public init(source: LiveAudioSampleIdentity, startSample: Int64, endSample: Int64,
-                text: String, tokens: [VoiceTimedToken], isFinal: Bool) {
+                text: String, tokens: [VoiceTimedToken], isFinal: Bool,
+                timing: LivePreviewRecognitionTiming? = nil, previewTraceID: UUID? = nil) {
         self.source = source; self.startSample = startSample; self.endSample = endSample
         self.text = text; self.tokens = tokens; self.isFinal = isFinal
+        self.timing = timing; self.previewTraceID = previewTraceID
     }
 }
 
@@ -78,5 +86,5 @@ public extension VoiceRecognitionProtocol {
 }
 
 public enum VoiceRecognitionError: Error, Sendable, Equatable {
-    case unavailable, missingAssets, invalidInput, discontinuity, droppedInput, alreadyRunning
+    case unavailable, missingAssets, invalidInput, discontinuity, droppedInput, alreadyRunning, insufficientResources
 }

@@ -42,6 +42,9 @@ public struct CapturedAudio: Sendable {
 
     /// Optional native PCM lineage. Older/imported packets do not invent one.
     public let sampleIdentity: LiveAudioSampleIdentity?
+    public let clockAnchor: AudioCaptureClockAnchor?
+    /// Ephemeral native Mac-audio admission; never persisted or minted for imported PCM.
+    public let systemAudioAdmission: NativeMutationFence?
     /// Captured before queue delivery; playback transitions invalidate already queued PCM for triggers.
     public let voiceMarkerPlaybackAdmission: VoiceMarkerPlaybackAdmission?
     public var continuityID: UUID? { sampleIdentity?.continuityID }
@@ -55,7 +58,9 @@ public struct CapturedAudio: Sendable {
         sampleRate: Int = 16000,
         channels: Int = 1,
         sampleIdentity: LiveAudioSampleIdentity? = nil,
-        voiceMarkerPlaybackAdmission: VoiceMarkerPlaybackAdmission? = nil
+        voiceMarkerPlaybackAdmission: VoiceMarkerPlaybackAdmission? = nil,
+        clockAnchor: AudioCaptureClockAnchor? = nil,
+        systemAudioAdmission: NativeMutationFence? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -64,6 +69,8 @@ public struct CapturedAudio: Sendable {
         self.source = source
         self.sampleRate = sampleRate
         self.channels = channels
+        self.systemAudioAdmission = systemAudioAdmission
+        self.clockAnchor = clockAnchor
         self.sampleIdentity = sampleIdentity
         self.voiceMarkerPlaybackAdmission = voiceMarkerPlaybackAdmission
     }
@@ -79,6 +86,8 @@ public struct AudioCaptureStatistics: Sendable {
     public let lastSampleTime: Date?
     public let meetingDetectedCount: Int
     public let autoMuteCount: Int
+    public let droppedPackets: Int
+    public let recentDroppedRanges: [AudioCaptureDroppedRange]
 
     public init(
         microphoneSamplesRecorded: Int,
@@ -88,7 +97,8 @@ public struct AudioCaptureStatistics: Sendable {
         captureStartTime: Date?,
         lastSampleTime: Date?,
         meetingDetectedCount: Int,
-        autoMuteCount: Int
+        autoMuteCount: Int,
+        droppedPackets: Int = 0, recentDroppedRanges: [AudioCaptureDroppedRange] = []
     ) {
         self.microphoneSamplesRecorded = microphoneSamplesRecorded
         self.systemAudioSamplesRecorded = systemAudioSamplesRecorded
@@ -97,6 +107,8 @@ public struct AudioCaptureStatistics: Sendable {
         self.captureStartTime = captureStartTime
         self.lastSampleTime = lastSampleTime
         self.meetingDetectedCount = meetingDetectedCount
+        self.droppedPackets = droppedPackets
+        self.recentDroppedRanges = recentDroppedRanges
         self.autoMuteCount = autoMuteCount
     }
 }

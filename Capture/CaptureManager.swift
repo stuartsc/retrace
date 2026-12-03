@@ -63,6 +63,7 @@ public actor CaptureManager: CaptureProtocol {
 
     private let cgWindowListCapture: any CaptureFrameSource
     private let lifecycleEnvironment: CaptureLifecycleEnvironment
+    private let systemAudioPrivacy: SystemAudioPrivacyGate?
     private let configurationAdmission: (any CaptureConfigurationAdmissionProtocol)?
     private let displayMonitor: DisplayMonitor
     private let displaySwitchMonitor: DisplaySwitchMonitor
@@ -122,7 +123,8 @@ public actor CaptureManager: CaptureProtocol {
     // MARK: - Initialization
 
     public init(config: CaptureConfig = .default,
-                configurationAdmission: (any CaptureConfigurationAdmissionProtocol)? = nil) {
+                configurationAdmission: (any CaptureConfigurationAdmissionProtocol)? = nil,
+                systemAudioPrivacy: SystemAudioPrivacyGate? = nil) {
         let display = DisplayMonitor()
         let monitor = DisplaySwitchMonitor(displayMonitor: DisplayMonitor())
         self.currentConfig = config
@@ -130,6 +132,7 @@ public actor CaptureManager: CaptureProtocol {
         self.displayMonitor = display
         self.displaySwitchMonitor = monitor
         self.lifecycleEnvironment = .live(display: display, monitor: monitor)
+        self.systemAudioPrivacy = systemAudioPrivacy
         self.configurationAdmission = configurationAdmission
         self.deduplicator = FrameDeduplicator()
         self.appInfoProvider = AppInfoProvider()
@@ -138,7 +141,8 @@ public actor CaptureManager: CaptureProtocol {
     init(config: CaptureConfig = .default, metadataProvider: any FrontmostMetadataProviding,
          configurationAdmission: (any CaptureConfigurationAdmissionProtocol)? = nil,
          source: any CaptureFrameSource = CGWindowListCapture(),
-         lifecycleEnvironment: CaptureLifecycleEnvironment? = nil) {
+         lifecycleEnvironment: CaptureLifecycleEnvironment? = nil,
+         systemAudioPrivacy: SystemAudioPrivacyGate? = nil) {
         let display = DisplayMonitor()
         let monitor = DisplaySwitchMonitor(displayMonitor: DisplayMonitor())
         self.currentConfig = config
@@ -146,6 +150,7 @@ public actor CaptureManager: CaptureProtocol {
         self.displayMonitor = display
         self.displaySwitchMonitor = monitor
         self.lifecycleEnvironment = lifecycleEnvironment ?? .live(display: display, monitor: monitor)
+        self.systemAudioPrivacy = systemAudioPrivacy
         self.configurationAdmission = configurationAdmission
         self.deduplicator = FrameDeduplicator()
         self.appInfoProvider = metadataProvider
@@ -240,6 +245,7 @@ public actor CaptureManager: CaptureProtocol {
         // supplied configuration nor advertises a policy it did not apply.
         if operation == .start, _isCapturing { return }
 
+        systemAudioPrivacy?.invalidate()
         var transition: ScreenEvidencePolicyTransition?
         do {
             if let admission = configurationAdmission {
@@ -278,6 +284,7 @@ public actor CaptureManager: CaptureProtocol {
             try Task.checkCancellation()
             if operation == .initialize { configurationAdmissionClosed = false }
             configurationAdmissionActive = true
+            systemAudioPrivacy?.activate(config)
         } catch {
             let operationError = error
             var cleanupErrors: [any Error] = []
@@ -311,6 +318,7 @@ public actor CaptureManager: CaptureProtocol {
     }
 
     private func endConfigurationAdmission() async throws {
+        systemAudioPrivacy?.invalidate()
         configurationAdmissionClosed = true
         configurationAdmissionActive = false
         try await configurationAdmission?.endSession()

@@ -42,6 +42,41 @@ final class VoiceMarkerControllerTests: XCTestCase {
         try await markers.close()
     }
 
+    func testSharedMicPreviewSettlesMarkerAtEndpointOnlyWithAdmittedMicSamples() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storeID = UUID(), playback = RetracePlaybackGate()
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
+        _ = try await markers.saveKeywordRule(.init(phrase: "purple banana", name: "Remember",
+            meaning: "Context", enabled: true), expectedRevision: nil)
+        let controller = VoiceMarkerController(markers: markers, nativeStoreID: { storeID },
+            playback: playback, usesSharedPreview: true, makeRecognizer: {
+                XCTFail("Shared microphone recognition must not open a second recogniser")
+                throw VoiceRecognitionError.unavailable
+            })
+        await controller.start(); await controller.setRecording(true)
+        let packet = sample(source: .microphone, playback: playback)
+        let identity = try XCTUnwrap(packet.sampleIdentity)
+        let words = VoiceRecognitionEvent.update(.init(source: identity, startSample: 0, endSample: 16_000,
+            text: "purple banana", tokens: [.init(text: "purple banana", startSample: 0, endSample: 16_000,
+            hasStartBoundary: true, hasEndBoundary: true)], isFinal: false))
+        await controller.receiveSharedPreview(.ready)
+        controller.input.offer(sample(source: .system, playback: playback))
+        await controller.receiveSharedPreview(words)
+        let unproven = try await markers.listMarkers(.init()).markers
+        XCTAssertTrue(unproven.isEmpty)
+        controller.input.offer(packet)
+        await controller.receiveSharedPreview(words)
+        let provisional = try await markers.listMarkers(.init()).markers
+        XCTAssertEqual(provisional.first?.spokenObservation?.status, .provisional)
+        await controller.receiveSharedPreview(.finalized(recordingGeneration: identity.recordingGeneration,
+            continuityID: identity.continuityID, throughSample: 16_000))
+        let settled = try await markers.listMarkers(.init()).markers
+        XCTAssertEqual(settled.map(\.id), provisional.map(\.id))
+        XCTAssertEqual(settled.first?.spokenObservation?.status, .confirmed)
+        await controller.close(); try await markers.close()
+    }
+
     func testDisabledRulesStartNoRecognizerAndSystemAudioCannotTrigger() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

@@ -28,17 +28,19 @@ Capture/
 │   └── BrowserURLExtractor.swift  # Extract URL from browsers (AX API)
 ├── Audio/
 │   ├── AudioCaptureManager.swift  # Dual-source audio capture coordinator
-│   ├── AudioCaptureSampleClock.swift # Native PTS continuity and exact converted microphone sample offsets
+│   ├── AudioCaptureSampleClock.swift # Native PTS and sleep-aware clock mapping for both tracks, converted sample offsets and bounded queue loss
 │   ├── AudioFormatConverter.swift # Stateful AVAudioConverter resampling and PCM layout conversion
 │   ├── ConsentDialogHelper.swift  # Audio recording consent dialog helpers
 │   ├── MeetingDetector.swift      # Meeting-app detection
 │   ├── MicrophoneAudioCapture.swift # Microphone capture
 │   ├── MicrophoneCaptureHardware.swift # Exact default-input UID, queued native session and owned device observation
-│   └── SystemAudioCapture.swift   # System audio capture
+│   ├── SystemAudioPrivacyGate.swift # Revocable native app/child-process filters and local meeting consent
+│   └── SystemAudioCapture.swift   # Permitted ScreenCaptureKit audio with joined inventory observation
 └── Tests/
     ├── AccessibilityInspectorTest.swift
     ├── AudioCaptureSampleClockTests.swift # Actual native PCM, callback delay, discontinuity and source sample identities
     ├── AudioFormatConverterTests.swift
+    ├── SystemAudioPrivacyTests.swift # Positive native app selection, nested helper/consent revocation and private browser audio
     ├── AudioStreamBufferingPolicyTests.swift
     ├── MicrophoneInputRoutingTests.swift # Default input switching, joined stop/restart and real native PCM continuity
     ├── ActivityContextPrivacyTests.swift

@@ -6,18 +6,28 @@ import SwiftUI
 /// Opening Settings does not start capture or request a system-audio permission.
 struct AudioSessionSettingsView: View {
     private let session: @Sendable () async throws -> AudioSessionOwner
+    private let readMeetingConsent: @Sendable () async -> Bool
+    private let writeMeetingConsent: @Sendable (Bool) async throws -> Void
+    @State private var meetingConsent: Bool?
+    @State private var refreshID = UUID()
     @State private var snapshot: AudioSessionSnapshot?
     @State private var busy = false
     @State private var message: String?
 
     init(coordinator: AppCoordinator) {
         session = { try await coordinator.audioSession() }
+        readMeetingConsent = { await coordinator.meetingAudioConsent() }
+        writeMeetingConsent = { try await coordinator.setMeetingAudioConsent($0) }
     }
 
     #if DEBUG
     /// Native fixture boundary: no AppCoordinator or capture owner is constructed.
-    init(session: @escaping @Sendable () async throws -> AudioSessionOwner) {
+    init(session: @escaping @Sendable () async throws -> AudioSessionOwner,
+         readMeetingConsent: @escaping @Sendable () async -> Bool = { false },
+         writeMeetingConsent: @escaping @Sendable (Bool) async throws -> Void = { _ in throw AudioSessionError.closed }) {
         self.session = session
+        self.readMeetingConsent = readMeetingConsent
+        self.writeMeetingConsent = writeMeetingConsent
     }
     #endif
 
@@ -35,18 +45,27 @@ struct AudioSessionSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Divider()
-            HStack {
-                Text("System audio")
-                Spacer()
-                Text("Unavailable").foregroundStyle(.secondary)
-            }
-            Text("System audio recording is unavailable until application exclusions can be honoured by its capture source.")
+            Toggle("Record Mac audio", isOn: Binding(
+                get: { snapshot?.configured?.systemAudioEnabled ?? false },
+                set: { update(microphone: snapshot?.configured?.microphoneEnabled ?? false, systemAudio: $0) }))
+                .disabled(busy || snapshot?.configured == nil)
+            Text("Records permitted app audio, including calls heard through headphones. An open microphone can still hear sound from room speakers.")
                 .font(.caption).foregroundStyle(.secondary)
-            if snapshot?.configured?.systemAudioEnabled == true {
-                Button("Turn off saved system audio setting") {
-                    update(microphone: snapshot?.configured?.microphoneEnabled ?? false, systemAudio: false)
-                }.disabled(busy)
+            if let status = snapshot?.runtime.systemAudio {
+                Text("Mac audio · \(label(status.state))").font(.caption).foregroundStyle(.secondary)
+                if status.state == .blockedByPolicy {
+                    Text("Your recording exclusions prevent Mac audio capture while an excluded source cannot be isolated.")
+                        .font(.caption).foregroundStyle(Color.retraceWarning)
+                } else if status.state == .permissionDenied {
+                    Button("Open Mac audio permissions", action: SystemSettingsOpener.openScreenRecordingSettings)
+                        .controlSize(.small)
+                }
             }
+            Toggle("Allow Mac audio during meetings", isOn: Binding(
+                get: { meetingConsent ?? false }, set: updateMeetingConsent))
+                .disabled(busy || meetingConsent == nil)
+            Text("Enable when you have permission to record the other side of calls. This also covers headphones when Mac audio is on. Your recording exclusions still apply.")
+                .font(.caption).foregroundStyle(.secondary)
             if busy { ProgressView().controlSize(.small) }
             if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
             if snapshot == nil { Button("Retry") { Task { await refresh() } }.disabled(busy) }
@@ -54,24 +73,30 @@ struct AudioSessionSettingsView: View {
         .padding(18).background(Color.secondary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14))
         .task {
             repeat {
-                await refresh()
+                if !busy { await refresh() }
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
             } while !Task.isCancelled
         }
     }
 
     @MainActor private func refresh() async {
+        let id = UUID()
+        refreshID = id
+        let consent = await readMeetingConsent()
+        guard !Task.isCancelled, id == refreshID else { return }
+        meetingConsent = consent
         do {
             let value = try await session().snapshot()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, id == refreshID else { return }
             snapshot = value
         } catch {
-            if !Task.isCancelled { message = "Audio settings could not be read." }
+            if !Task.isCancelled, id == refreshID { message = "Audio settings could not be read." }
         }
     }
 
     @MainActor private func update(microphone: Bool, systemAudio: Bool) {
         guard !busy, let configured = snapshot?.configured else { return }
+        refreshID = UUID()
         busy = true; message = nil
         Task { @MainActor in
             defer { busy = false }
@@ -80,11 +105,33 @@ struct AudioSessionSettingsView: View {
                     microphoneEnabled: microphone, systemAudioEnabled: systemAudio))
                 await refresh()
                 message = snapshot?.phase == .degraded
-                    ? "Setting saved. Audio is currently degraded; check the source status."
+                    ? "Setting saved. Check each source's capture status."
                     : "Audio setting saved."
+            } catch AudioSessionError.systemAudioPolicyUnavailable {
+                await refresh()
+                message = "Mac audio could not be enabled under the current recording exclusions."
             } catch {
                 await refresh()
                 message = "Audio settings changed or could not be saved. Review the current values and try again."
+            }
+        }
+    }
+
+    @MainActor private func updateMeetingConsent(_ granted: Bool) {
+        guard !busy, meetingConsent != nil else { return }
+        refreshID = UUID()
+        busy = true
+        message = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                try await writeMeetingConsent(granted)
+                await refresh()
+                message = meetingConsent == granted
+                    ? "Meeting audio preference saved." : "Meeting audio preference changed. Check the current setting."
+            } catch {
+                await refresh()
+                message = "Could not apply the meeting audio preference. Check the current setting."
             }
         }
     }
@@ -98,7 +145,7 @@ struct AudioSessionSettingsView: View {
         case .permissionDenied: "Permission required"
         case .unavailable: "Input unavailable"
         case .failed: "Capture failed"
-        case .blockedByPolicy: "Unavailable"
+        case .blockedByPolicy: "Withheld by privacy settings"
         }
     }
     private func label(_ phase: AudioSessionPhase) -> String {

@@ -48,6 +48,7 @@ struct LiveContextWorkspaceView: View {
     @State private var actionTask: Task<Void, Never>?
     @State private var actionID: UUID?
     @State private var showingMarkers = false
+    @State private var showingPreparation = false
 
     init(coordinator: AppCoordinator, isActive: Bool, isRecording: Bool, initialInterval: DateInterval? = nil) {
         self.isActive = isActive
@@ -126,6 +127,103 @@ struct LiveContextWorkspaceView: View {
     private var canPresentEvidence: Bool { isActive && model.presentationReady }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if isActive && model.range != .custom && !search.isSearching {
+                LiveConversationView(model: model.conversation, following: model.followingLive, recording: isRecording)
+            }
+            savedWorkspace
+        }
+        .task(id: "\(isActive):\(model.requestRevision)") {
+            model.setActive(isActive)
+            guard isActive else { return }
+            while !Task.isCancelled {
+                await model.refresh()
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            }
+        }
+        .task(id: showingPreparation && isActive) {
+            guard showingPreparation && isActive else { return }
+            while !Task.isCancelled {
+                await model.refreshPreparationStatus()
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .retraceAudioTextCommitted)) { _ in model.audioTextCommitted() }
+        .task(id: evidenceRequest) { await showSelectedScreen() }
+        .task(id: "\(isActive):\(model.requestRevision)") {
+            guard isActive else { return }
+            while !Task.isCancelled {
+                await companion.refreshStatus()
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            }
+        }
+        .task(id: isActive) {
+            guard isActive else { return }
+            while !Task.isCancelled {
+                await companion.refreshPlayback()
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            }
+        }
+        .task(id: isActive) {
+            guard isActive else { return }
+            while !Task.isCancelled {
+                await voice.refresh()
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+        .task(id: playback.state.request) {
+            guard let request = playback.state.request else { return }
+            while isActive && !Task.isCancelled {
+                guard let row = (model.transcripts + [searchAudio].compactMap { $0 }).first(where: { $0.id == request.id }),
+                      await model.validateForAction([row]) else {
+                    if !Task.isCancelled { playback.stop(reason: .selectionChanged) }
+                    return
+                }
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            }
+        }
+        .onChange(of: isActive) { active in
+            model.setActive(active)
+            if !active { stopPresentation() }
+        }
+        .onChange(of: model.presentationReady) { ready in
+            if ready { companion.adopt(model.speakers, interval: model.interval) }
+            else { stopPresentation(resetSearch: false) }
+        }
+        .onChange(of: search.revision) { _ in
+            dismissCopyPreview()
+            searchAudio = nil
+            selectedSpeaker = nil; showingSpeakers = false
+            playback.stop(reason: .selectionChanged)
+            companion.stopPlayback()
+        }
+        .onChange(of: model.transcriptRevision) { _ in companion.adopt(model.speakers, interval: model.interval) }
+        .onChange(of: companion.savedRevision) { _ in
+            if let current = companion.selectedPresentation { model.replaceSpeaker(current) }
+        }
+        .onChange(of: model.sourceInvalidationRevision) { _ in
+            dismissCopyPreview(); playback.stop(reason: .selectionChanged); companion.hide()
+            selectedSpeaker = nil; showingSpeakers = false
+            presenter.close(model: evidence); completedScreen = nil
+            if canPresentEvidence { companion.adopt(model.speakers, interval: model.interval) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .dataSourceDidChange)) { _ in
+            stopPresentation()
+            model.sourceChanged()
+        }
+        .onDisappear {
+            model.setActive(false)
+            stopPresentation()
+        }
+        .sheet(isPresented: Binding(get: { copyPreview != nil }, set: { if !$0 { dismissCopyPreview() } })) {
+            copyPreviewSheet
+        }
+        .sheet(isPresented: $showingSpeakers) {
+            CompanionSpeakerView(model: companion, selected: selectedSpeaker) { showingSpeakers = false; selectedSpeaker = nil }
+        }
+    }
+
+    private var savedWorkspace: some View {
         ZStack {
             VStack(alignment: .leading, spacing: 12) {
                 controls
@@ -227,90 +325,6 @@ struct LiveContextWorkspaceView: View {
                 .padding(20)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }
-        .task(id: "\(isActive):\(model.requestRevision)") {
-            model.setActive(isActive)
-            guard isActive else { return }
-            while isActive && !Task.isCancelled {
-                await model.refresh()
-                await model.refreshDrafts()
-                guard isActive, !Task.isCancelled else { return }
-                do { try await Task.sleep(for: .seconds(8)) } catch { return }
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .retraceAudioTextCommitted)) { _ in model.audioTextCommitted() }
-        .onReceive(NotificationCenter.default.publisher(for: .retraceLiveDraftChanged)) { _ in model.draftChanged() }
-        .task(id: evidenceRequest) { await showSelectedScreen() }
-        .task(id: "\(isActive):\(model.requestRevision)") {
-            guard isActive else { return }
-            while !Task.isCancelled {
-                await companion.refreshStatus()
-                do { try await Task.sleep(for: .seconds(8)) } catch { return }
-            }
-        }
-        .task(id: isActive) {
-            guard isActive else { return }
-            while !Task.isCancelled {
-                await companion.refreshPlayback()
-                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-            }
-        }
-        .task(id: isActive) {
-            guard isActive else { return }
-            while !Task.isCancelled {
-                await voice.refresh()
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            }
-        }
-        .task(id: playback.state.request) {
-            guard let request = playback.state.request else { return }
-            while isActive && !Task.isCancelled {
-                guard let row = (model.transcripts + [searchAudio].compactMap { $0 }).first(where: { $0.id == request.id }),
-                      await model.validateForAction([row]) else {
-                    if !Task.isCancelled { playback.stop(reason: .selectionChanged) }
-                    return
-                }
-                do { try await Task.sleep(for: .seconds(8)) } catch { return }
-            }
-        }
-        .onChange(of: isActive) { active in
-            model.setActive(active)
-            if !active { stopPresentation() }
-        }
-        .onChange(of: model.presentationReady) { ready in
-            if ready { companion.adopt(model.speakers, interval: model.interval) }
-            else { stopPresentation(resetSearch: false) }
-        }
-        .onChange(of: search.revision) { _ in
-            dismissCopyPreview()
-            searchAudio = nil
-            selectedSpeaker = nil; showingSpeakers = false
-            playback.stop(reason: .selectionChanged)
-            companion.stopPlayback()
-        }
-        .onChange(of: model.transcriptRevision) { _ in companion.adopt(model.speakers, interval: model.interval) }
-        .onChange(of: companion.savedRevision) { _ in
-            if let current = companion.selectedPresentation { model.replaceSpeaker(current) }
-        }
-        .onChange(of: model.sourceInvalidationRevision) { _ in
-            dismissCopyPreview(); playback.stop(reason: .selectionChanged); companion.hide()
-            selectedSpeaker = nil; showingSpeakers = false
-            presenter.close(model: evidence); completedScreen = nil
-            if canPresentEvidence { companion.adopt(model.speakers, interval: model.interval) }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .dataSourceDidChange)) { _ in
-            stopPresentation()
-            model.sourceChanged()
-        }
-        .onDisappear {
-            model.setActive(false)
-            stopPresentation()
-        }
-        .sheet(isPresented: Binding(get: { copyPreview != nil }, set: { if !$0 { dismissCopyPreview() } })) {
-            copyPreviewSheet
-        }
-        .sheet(isPresented: $showingSpeakers) {
-            CompanionSpeakerView(model: companion, selected: selectedSpeaker) { showingSpeakers = false; selectedSpeaker = nil }
         }
     }
 
@@ -544,48 +558,36 @@ struct LiveContextWorkspaceView: View {
                 HStack { Text(message); Button("Retry") { Task { await model.refresh() } } }
                     .font(.caption).foregroundStyle(Color.retraceWarning)
             }
-            if let preparation = model.preparationStatus {
-                Text("Text waiting: \(preparation.pendingCountLowerBound)\(preparation.hasMorePending ? "+" : "") recordings · further review: \(preparation.repairCountLowerBound)\(preparation.hasMoreRepair ? "+" : "")")
-                    .font(.caption).foregroundStyle(.secondary)
-                if let oldest = preparation.oldestPendingAt {
-                    Text("Oldest waiting: \(oldest.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Text("Queue checked \(preparation.observedAt.formatted(date: .omitted, time: .standard))")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            if let progress = companion.processing {
+            DisclosureGroup("Preparation details", isExpanded: $showingPreparation) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(progress.message).font(.caption)
-                    Text(progress.worker == .thisMac ? "Worker: this Mac" : "Worker: other Mac")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    if let oldest = progress.oldestQueuedAt {
-                        Text("Oldest quality job: \(oldest.formatted(date: .abbreviated, time: .shortened))")
+                    if let preparation = model.preparationStatus {
+                        Text("Waiting for text \(preparation.pendingCountLowerBound)\(preparation.hasMorePending ? "+" : "") recordings · further review \(preparation.repairCountLowerBound)\(preparation.hasMoreRepair ? "+" : "")")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let oldest = preparation.oldestPendingAt {
+                            Text("Oldest waiting: \(oldest.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text("Queue checked \(preparation.observedAt.formatted(date: .omitted, time: .standard))")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
+                    if let progress = companion.processing {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(progress.message).font(.caption)
+                            Text(progress.worker == .thisMac ? "Worker: this Mac" : "Worker: other Mac")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            if let oldest = progress.oldestQueuedAt {
+                                Text("Oldest quality job: \(oldest.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if model.preparationStatus == nil {
+                        Text("Saved-text queue unavailable").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Toggle("Fast microphone drafts (trial)", isOn: Binding(get: { model.drafts.enabled }, set: { enabled in
-                Task { await model.setDraftsEnabled(enabled) }
-            })).toggleStyle(.switch).controlSize(.small)
-                .help("On-device microphone preview using installed speech assets. System audio and saved searchable text continue through the recording pipeline.")
-            if model.drafts.enabled && model.followingLive {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(model.drafts.notice).font(.caption).foregroundStyle(.secondary)
-                    if model.drafts.state == .missingAssets {
-                        Button(model.preparingDraftAssets ? "Preparing speech recognition…" : "Prepare speech recognition") {
-                            Task { await model.prepareDraftSpeech() }
-                        }.controlSize(.small).disabled(model.preparingDraftAssets)
-                            .help("Asks macOS for Apple's on-device speech assets for Retrace. They may download if not already on this Mac.")
-                    }
-                    if let message = model.draftAssetMessage { Text(message).font(.caption2).foregroundStyle(.secondary) }
-                    if !model.drafts.text.isEmpty {
-                        Text(model.drafts.text).font(.callout).lineLimit(4)
-                            .accessibilityLabel("Provisional microphone preview: \(model.drafts.text)")
-                    }
-                }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.retraceAccent.opacity(0.08)).cornerRadius(8)
-            }
+            .font(.caption)
             if let notice = model.audioScanNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }
             if let message = model.speakerError { Text(message).font(.caption).foregroundStyle(Color.retraceWarning) }
             if let message = companion.playbackMessage { Text(message).font(.caption).foregroundStyle(Color.retraceWarning) }

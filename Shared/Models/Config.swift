@@ -348,6 +348,13 @@ public struct AudioCaptureConfig: Codable, Sendable {
 
     public static let `default` = AudioCaptureConfig()
 
+    public func withMeetingAudioConsent(_ granted: Bool) -> Self {
+        Self(microphoneEnabled: microphoneEnabled, systemAudioEnabled: systemAudioEnabled,
+             voiceProcessingEnabled: voiceProcessingEnabled, hasConsentedToMeetingRecording: granted,
+             bufferDurationSeconds: bufferDurationSeconds, targetSampleRate: targetSampleRate,
+             targetChannels: targetChannels, meetingAppBundleIDs: meetingAppBundleIDs)
+    }
+
     /// Default meeting app bundle IDs to monitor
     public static let defaultMeetingApps: Set<String> = [
         "us.zoom.xos",                    // Zoom

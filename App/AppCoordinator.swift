@@ -822,6 +822,31 @@ public actor AppCoordinator {
         await services.liveTranscriptionSnapshot()
     }
 
+    public func liveAudioHealth() async -> LiveAudioHealthSnapshot {
+        await services.liveAudioHealth()
+    }
+
+    public func liveTranscriptionUpdates() async -> AsyncStream<LiveTranscriptionSnapshot> {
+        await services.liveTranscriptionUpdates()
+    }
+
+    public func liveTranscriptionDidPaint(_ id: UUID, continuousNanos: UInt64) async {
+        await services.liveTranscriptionDidPaint(id, continuousNanos: continuousNanos)
+    }
+
+    public func meetingAudioConsent() async -> Bool {
+        (try? await audioSession().meetingAudioConsent()) ?? false
+    }
+
+    public func setMeetingAudioConsent(_ granted: Bool) async throws {
+        let owner = try await audioSession()
+        let capture = services.audioCapture
+        try await owner.setLocalMeetingConsent(granted) { value in
+            try await capture.setMeetingAudioConsent(value)
+            UserDefaults.standard.set(value, forKey: ServiceContainer.meetingConsentKey)
+        }
+    }
+
     public func prepareLiveTranscriptionAssets() async throws {
         do {
             try await services.prepareLiveTranscriptionAssets()
@@ -858,7 +883,8 @@ public actor AppCoordinator {
             },
             runtime: { await services.audioCapture.runtimeSnapshot() },
             revokeMarkers: { await services.pauseVoiceMarkers() },
-            setMicrophoneAllowed: { await services.dictation.setMicrophoneAllowed($0) }))
+            setMicrophoneAllowed: { await services.dictation.setMicrophoneAllowed($0) },
+            systemAudioPermitted: { services.audioCapture.supportsPrivateSystemAudio }))
         guard !commandAccessClosed else { throw AudioSessionError.closed }
         try await owner.initialize()
         return owner
@@ -882,7 +908,9 @@ public actor AppCoordinator {
         guard !commandAccessClosed, masterCaptureRequested else { throw CancellationError() }
         await voiceMarkers?.setRecording(config.microphoneEnabled && runtime.microphone.state == .running)
         let draft = await services.liveTranscription()
-        await draft.setRecording(config.microphoneEnabled && runtime.microphone.state == .running)
+        await draft.setMicrophoneEnabled(config.microphoneEnabled && runtime.microphone.isActive)
+        await draft.setSystemAudioEnabled(config.systemAudioEnabled)
+        await draft.setRecording(config.microphoneEnabled || config.systemAudioEnabled)
     }
 
     private func stopOwnedAudioPipeline() async throws {
@@ -2450,15 +2478,36 @@ public actor AppCoordinator {
         let draft = await services.liveTranscription()
         let draftInput = draft.input
         let (audioStream, continuation) = AudioPipelineBufferPolicy.makeStream()
+        let previews = AsyncStream<(epoch: UInt64, audio: CapturedAudio?)>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        let previewTask = Task.detached(priority: .userInitiated) {
+            var echo = RecognitionEchoFilter()
+            var currentEpoch: UInt64 = 0
+            for await event in previews.stream {
+                if currentEpoch != event.epoch { echo.reset(); currentEpoch = event.epoch }
+                guard let packet = event.audio else { continue }
+                let recognition = echo.recognitionPacket(packet)
+                markerInput?.offer(recognition)
+                draftInput.offer(recognition)
+            }
+        }
         let bridgeTask = Task {
+            var epoch: UInt64 = 0
+            var previewActive = false
             for await audio in sourceAudioStream {
                 if Task.isCancelled { break }
-                markerInput?.offer(audio)
-                draftInput.offer(audio)
-                await dictationManager.ingest(audio)
                 continuation.yield(audio)
+                if draftInput.needsPackets || markerInput?.needsPackets == true {
+                    previewActive = true
+                    previews.continuation.yield((epoch, audio))
+                } else if previewActive {
+                    previewActive = false
+                    epoch &+= 1
+                    previews.continuation.yield((epoch, nil))
+                }
+                await dictationManager.ingest(audio)
             }
             continuation.finish()
+            previews.continuation.finish()
         }
         continuation.onTermination = { @Sendable _ in
             bridgeTask.cancel()
@@ -2468,6 +2517,7 @@ public actor AppCoordinator {
         await services.audioProcessing.startProcessing(audioStream: audioStream)
         bridgeTask.cancel()
         await bridgeTask.value
+        await previewTask.value
         await voiceMarkers?.setRecording(false)
         await draft.setRecording(false)
 

@@ -21,7 +21,7 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         let snapshot = await owner.snapshot()
         XCTAssertEqual(snapshot.spans.count, 1)
         XCTAssertTrue(snapshot.spans[0].isFinal)
-        XCTAssertNotNil(snapshot.firstUpdateMilliseconds)
+        XCTAssertNil(snapshot.firstUpdateMilliseconds, "Packets without hardware timing cannot measure first-word latency")
         await owner.close()
         let closed = await owner.snapshot()
         XCTAssertEqual(closed.state, .stopped)
@@ -106,7 +106,7 @@ final class LiveTranscriptionControllerTests: XCTestCase {
     }
 
     func testBoundedInputOverflowTerminatesCoverageInsteadOfJoiningDistantSamples() async {
-        let input = LiveTranscriptionInput()
+        let input = LiveDraftPacketQueue(source: .microphone)
         let stream = input.install()
         for _ in 0..<34 { input.offer(packet()) }
         XCTAssertTrue(input.didDrop)

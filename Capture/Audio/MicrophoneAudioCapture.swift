@@ -8,9 +8,11 @@ import Shared
 /// Uses AVCaptureSession for shared mic access — does NOT block other apps from using the mic
 public actor MicrophoneAudioCapture {
 
+    nonisolated let losses = AudioCaptureLossLog(stage: .sourceQueue)
     private let hardware: any MicrophoneCaptureHardware
     private var delegate: MicAudioDelegate?
     private var selectedInput: MicrophoneInputDevice?
+    private var selectedRouteInSession = false
     private var isRunning = false
     private var generation: UUID?
     private var starting: Task<Void, Error>?
@@ -93,6 +95,8 @@ public actor MicrophoneAudioCapture {
     }
 
     private func beginCapture(generation id: UUID) async throws {
+        selectedRouteInSession = false
+        losses.reset()
         let observation = try await hardware.observeInputChanges()
         do { try checkGeneration(id) }
         catch { await observation.stop(); throw error }
@@ -152,13 +156,14 @@ public actor MicrophoneAudioCapture {
         }
         guard let continuation = audioContinuation else { throw CancellationError() }
         let next = MicAudioDelegate(continuation: continuation, formatConverter: AudioFormatConverter(),
-            recordingGeneration: id)
+            recordingGeneration: id, losses: losses, initialBoundary: selectedRouteInSession ? .routeChanged : .started)
         observation?.events.setInputUID(input.uid)
         delegate = next
         do {
             try await hardware.attach(input, delegate: next)
             try checkGeneration(id)
             selectedInput = input
+            selectedRouteInSession = true
             Log.info("[MicrophoneAudioCapture] Default microphone input connected", category: .capture)
         } catch {
             next.stopAcceptingSamples()
@@ -258,67 +263,36 @@ public actor MicrophoneAudioCapture {
 // MARK: - AVCaptureAudioDataOutput Delegate
 
 final class MicAudioDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private let continuation: AsyncStream<CapturedAudio>.Continuation
-    private let formatConverter: AudioFormatConverter
-    // Callback conversion and background shutdown share this bounded critical section.
+    private let packets: ClockedAudioPacketConverter
     private let stateLock = NSLock()
     private var isFinished = false
     private var acceptsSamples = true
-    private var sampleClock = AudioCaptureSampleClock()
-    private let recordingGeneration: UUID
-    private var reportedConversionFailure = false
+    // Bound before installing the native delegate; the hardware owns the session.
+    weak var clockSession: AVCaptureSession?
 
     init(continuation: AsyncStream<CapturedAudio>.Continuation, formatConverter: AudioFormatConverter,
-         recordingGeneration: UUID = UUID()) {
-        self.continuation = continuation
-        self.formatConverter = formatConverter
-        self.recordingGeneration = recordingGeneration
+         recordingGeneration: UUID = UUID(), losses: AudioCaptureLossLog? = nil,
+         initialBoundary: AudioCaptureBoundary = .started) {
+        packets = ClockedAudioPacketConverter(source: .microphone, generation: recordingGeneration,
+            converter: formatConverter, continuation: continuation, losses: losses)
+        packets.discard(after: initialBoundary)
         super.init()
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        receive(sampleBuffer, receivedAt: Date())
+        let arrival = AudioCaptureClock.nowNanos()
+        let wall = Date()
+        let host = AudioHostObservation.sample(sampleBuffer, clock: clockSession?.synchronizationClock, callback: arrival)
+        receive(sampleBuffer, receivedAt: wall, host: host)
     }
 
-    func receive(_ sampleBuffer: CMSampleBuffer, receivedAt: Date) {
+    func receive(_ sampleBuffer: CMSampleBuffer, receivedAt: Date, host: AudioHostObservation? = nil) {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard !isFinished, acceptsSamples else { return }
-        let packet: AudioNativePacketTiming
-        do { packet = try AudioNativePacketTiming(sampleBuffer) }
-        catch {
-            // Rejected metadata has not entered the converter. Keep only its
-            // already accepted predecessor's tail before ending continuity.
-            if let tail = try? formatConverter.finish() { emit(tail) }
-            resetAfterConversionFailure()
-            return
-        }
-        do {
-            if !sampleClock.isContinuous(packet) {
-                emit(try formatConverter.finish())
-                sampleClock.begin(packet, receivedAt: receivedAt)
-            }
-            let data = try formatConverter.convert(sampleBuffer: sampleBuffer)
-            sampleClock.consumed(packet)
-            emit(data)
-            reportedConversionFailure = false
-        } catch {
-            // A rejected packet is a discontinuity; retain neither filter history nor
-            // its wall-clock anchor. Empty successful output above is normal priming.
-            resetAfterConversionFailure()
-        }
+        packets.receive(sampleBuffer, receivedAt: receivedAt, host: host)
     }
 
-    private func resetAfterConversionFailure() {
-        formatConverter.reset()
-        sampleClock.reset()
-        if !reportedConversionFailure {
-            Log.warning("[MicrophoneAudioCapture] Audio format conversion failed; waiting for a valid buffer", category: .capture)
-            reportedConversionFailure = true
-        }
-    }
-
-    /// Pause admission immediately; already converted samples still drain once.
     func stopAcceptingSamples() {
         stateLock.lock()
         acceptsSamples = false
@@ -330,29 +304,7 @@ final class MicAudioDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         defer { stateLock.unlock() }
         guard !isFinished else { return }
         isFinished = true
-        do {
-            emit(try formatConverter.finish())
-        } catch {
-            Log.warning("[MicrophoneAudioCapture] Could not drain final audio conversion samples", category: .capture)
-        }
-    }
-
-    private func emit(_ data: Data) {
-        let startSample = sampleClock.emittedFrames
-        let frameCount = data.count / MemoryLayout<Int16>.size
-        guard !data.isEmpty, let continuityID = sampleClock.continuityID,
-              let approximateOrigin = sampleClock.wallOrigin,
-              let timestamp = sampleClock.timestampForOutput(frameCount: frameCount) else { return }
-        let duration = Double(data.count) / Double(formatConverter.targetSampleRate * MemoryLayout<Int16>.size)
-        continuation.yield(CapturedAudio(
-            timestamp: timestamp, audioData: data, duration: duration, source: .microphone,
-            sampleRate: formatConverter.targetSampleRate, channels: formatConverter.targetChannels,
-            sampleIdentity: LiveAudioSampleIdentity(recordingGeneration: recordingGeneration,
-                continuityID: continuityID, startSample: startSample, sampleCount: Int64(frameCount),
-                sampleRate: formatConverter.targetSampleRate,
-                approximateOrigin: approximateOrigin),
-            voiceMarkerPlaybackAdmission: RetracePlaybackGate.shared.admission
-        ))
+        packets.finish()
     }
 }
 

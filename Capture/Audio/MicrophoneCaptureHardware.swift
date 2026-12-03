@@ -140,6 +140,7 @@ final class NativeMicrophoneCaptureHardware: MicrophoneCaptureHardware, @uncheck
                 self.output = output
             }
             self.session.addInput(nativeInput)
+            delegate.clockSession = self.session
             self.output?.setSampleBufferDelegate(delegate, queue: self.sampleQueue)
         }
     }

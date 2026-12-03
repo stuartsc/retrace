@@ -117,18 +117,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
     nonisolated static let maximumActionRecordings = 500
     nonisolated static let maximumScreens = 96
 
-    @Published private(set) var drafts = LiveTranscriptionSnapshot()
-    private let readDrafts: @Sendable () async -> LiveTranscriptionSnapshot
-    private let setDraftTrial: @Sendable (Bool) async -> Void
-    private let prepareDraftAssets: @Sendable () async throws -> Void
-    @Published private(set) var preparingDraftAssets = false
-    @Published private(set) var draftAssetMessage: String?
+    let conversation: LiveConversationModel
     private var eventRefreshTask: Task<Void, Never>?
     private var eventRefreshID = UUID()
     private var eventRefreshPending = false
-    private var draftRefreshTask: Task<Void, Never>?
-    private var draftRefreshID = UUID()
-    private var draftRefreshPending = false
 
     @Published private(set) var transcripts: [AudioTranscription] = []
     @Published private(set) var speakers: [CompanionSpeakerPresentation] = []
@@ -216,9 +208,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
          speakerChanges: (@Sendable () async throws -> CompanionController)? = nil,
          referenceRecordings: @escaping @Sendable ([AudioTranscription]) async throws -> [V23TranscriptReference] = { _ in [] },
          recordOlderPage: @escaping @Sendable (Int, Bool) async -> Void = { _, _ in },
-         readDrafts: @escaping @Sendable () async -> LiveTranscriptionSnapshot = { .init() },
-         setDraftTrial: @escaping @Sendable (Bool) async -> Void = { _ in },
-         prepareDraftAssets: @escaping @Sendable () async throws -> Void = {},
+         conversation: LiveConversationModel? = nil,
          readPreparationStatus: @escaping @Sendable () async -> AudioPreparationStatus? = { nil }) {
         self.loadAudio = loadAudio
         self.loadScreens = loadScreens
@@ -227,13 +217,12 @@ final class LiveContextWorkspaceModel: ObservableObject {
         self.speakerChanges = speakerChanges
         self.referenceRecordings = referenceRecordings
         self.recordOlderPage = recordOlderPage
-        self.readDrafts = readDrafts; self.setDraftTrial = setDraftTrial
-        self.prepareDraftAssets = prepareDraftAssets
+        self.conversation = conversation ?? LiveConversationModel()
         self.readPreparationStatus = readPreparationStatus
     }
 
     deinit {
-        eventRefreshTask?.cancel(); draftRefreshTask?.cancel()
+        eventRefreshTask?.cancel()
         task?.cancel()
         if let observationID { observationOwner?.removeInvalidationObserver(observationID) }
         if let speakerObservationID { speakerObservationOwner?.removeSpeakerChangeObserver(speakerObservationID) }
@@ -267,38 +256,20 @@ final class LiveContextWorkspaceModel: ObservableObject {
            }, recordOlderPage: { count, failed in
                try? await coordinator.recordMetricEvent(metricType: .dashboardTranscriptLoadOlder,
                    metadata: "{\"surface\":\"live_scroll\",\"added\":\(count),\"failed\":\(failed)}")
-           }, readDrafts: { await coordinator.liveTranscriptionSnapshot() },
-              setDraftTrial: { await coordinator.setLiveTranscriptionEnabled($0) },
-              prepareDraftAssets: { try await coordinator.prepareLiveTranscriptionAssets() },
+           }, conversation: LiveConversationModel(
+               subscribe: { await coordinator.liveTranscriptionUpdates() },
+               readHealth: { await coordinator.liveAudioHealth() },
+               setEnabled: { await coordinator.setLiveTranscriptionEnabled($0) },
+               prepareAssets: { try await coordinator.prepareLiveTranscriptionAssets() },
+               didPaint: { await coordinator.liveTranscriptionDidPaint($0, continuousNanos: $1) }),
               readPreparationStatus: { await coordinator.audioPreparationStatus() })
     }
 
-    func setDraftsEnabled(_ enabled: Bool) async {
-        await setDraftTrial(enabled)
-        await refreshDrafts()
-    }
-
-    /// Explicit button only: asks Apple for Retrace's own copy of the speech assets.
-    func prepareDraftSpeech() async {
-        guard !preparingDraftAssets else { return }
-        preparingDraftAssets = true; draftAssetMessage = nil
-        defer { preparingDraftAssets = false }
-        do {
-            try await prepareDraftAssets()
-            draftAssetMessage = "Speech recognition ready"
-        } catch {
-            draftAssetMessage = "Could not prepare speech recognition. Saved-audio transcription continues."
-        }
-        await refreshDrafts()
-    }
-
-    func refreshDrafts() async {
+    func refreshPreparationStatus() async {
         guard active, !Task.isCancelled else { return }
         let token = generation
-        let snapshot = await readDrafts()
         let preparation = await readPreparationStatus()
         guard active, generation == token, !Task.isCancelled else { return }
-        drafts = snapshot
         preparationStatus = preparation
     }
 
@@ -320,32 +291,17 @@ final class LiveContextWorkspaceModel: ObservableObject {
         }
     }
 
-    func draftChanged() {
-        guard active else { return }
-        draftRefreshPending = true
-        guard draftRefreshTask == nil else { return }
-        let id = UUID(); draftRefreshID = id
-        draftRefreshTask = Task { [weak self] in
-            guard let self else { return }
-            defer { if self.draftRefreshID == id { self.draftRefreshTask = nil } }
-            while self.active && self.draftRefreshPending && !Task.isCancelled {
-                self.draftRefreshPending = false
-                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-                await self.refreshDrafts()
-            }
-        }
-    }
-
     func setActive(_ value: Bool) {
         guard active != value else { return }
         active = value
         presentationReady = false
         if !value {
-            eventRefreshTask?.cancel(); draftRefreshTask?.cancel()
-            eventRefreshTask = nil; draftRefreshTask = nil
-            eventRefreshID = UUID(); draftRefreshID = UUID()
-            eventRefreshPending = false; draftRefreshPending = false
-            drafts = .init()
+            conversation.setActive(false)
+            eventRefreshTask?.cancel()
+            eventRefreshTask = nil
+            eventRefreshID = UUID()
+            eventRefreshPending = false
+            preparationStatus = nil
             needsResumeValidation = hasPublishedTranscript || !transcripts.isEmpty || !speakers.isEmpty ||
                 selectedExternalAudio != nil || selectedTurn != nil
             if let observationID { observationOwner?.removeInvalidationObserver(observationID) }
@@ -417,7 +373,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
         invalidate(clear: false)
     }
 
-    func sourceChanged() { invalidate(clear: true) }
+    func sourceChanged() {
+        conversation.sourceChanged()
+        invalidate(clear: true)
+    }
 
     /// Historical rows are a presentation snapshot, not lasting permission to
     /// play or copy. Read each exact retained row again at the action boundary.

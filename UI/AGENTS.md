@@ -884,7 +884,7 @@ A non-nil `FrameMetadata.redactionReason` describes pixels masked before storage
 
 Routine validation runs through `scripts/validate_noninteractive.py`; it clears native opt-ins and disables live logging. Native settings and AppKit observation loops explicitly reject the noninteractive profile. Visible/input tests require a separately scheduled session.
 
-`LiveContextWorkspaceModel` coalesces content-free saved-text and draft notifications, retaining the existing bounded fallback refresh. `LiveContextWorkspaceView` exposes the default-off microphone draft trial separately from canonical saved text. Trial previews have no copy/playback/evidence/action authority; system audio remains on the canonical transcription route. Hidden views cancel queued preview/read updates.
+`LiveConversationModel` receives separate microphone and permitted Mac-audio previews directly from the App owner. The conversation remains visible during bounded saved-history reads. Source capture, successful saves, pending text and worker status use a separate visible-only health read. Only the native word field drawing to a visible window reports presentation time. Offscreen rendering, hidden views and snapshot receipt cannot satisfy the latency gate. Saved history retains lazy, newest-first paging and Return to live. Audio settings uses the App-owned policy and revision check when Stuart changes a source. Local meeting consent is a separate control from recording Mac audio.
 
 ### Saved Timeline head repair (13 November)
 

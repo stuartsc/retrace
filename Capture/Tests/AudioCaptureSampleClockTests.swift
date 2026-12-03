@@ -14,7 +14,7 @@ final class AudioCaptureSampleClockTests: XCTestCase {
             Self.packet(rate: 48_000, frames: 23_456, pts: CMTime(value: 1, timescale: 48_000)),
             Self.packet(rate: 48_000, frames: 72_543, pts: CMTime(value: 23_457, timescale: 48_000))
         ]
-        for source in [AudioSource.microphone] {
+        for source in [AudioSource.microphone, .system] {
             let audio = collect(source: source, packets: packets, receiptTimes: [10, 14, 13])
             let chunks = await audio.value
             XCTAssertEqual(chunks.first?.timestamp, Date(timeIntervalSince1970: 10))
@@ -43,7 +43,7 @@ final class AudioCaptureSampleClockTests: XCTestCase {
             Self.packet(rate: 44_100, frames: 22_050, pts: CMTime(seconds: 2.5, preferredTimescale: 44_100)),
             Self.packet(rate: 44_100, frames: 22_050, pts: .zero)
         ]
-        for source in [AudioSource.microphone] {
+        for source in [AudioSource.microphone, .system] {
             let chunks = await collect(source: source, packets: packets, receiptTimes: [10, 14, 20, 30]).value
             let groups = groupsByContinuity(chunks)
             XCTAssertEqual(groups.count, 4)
@@ -61,7 +61,7 @@ final class AudioCaptureSampleClockTests: XCTestCase {
             Self.packet(rate: 48_000, frames: 4_800, pts: .invalid),
             Self.packet(rate: 48_000, frames: 4_800, pts: CMTime(seconds: 42, preferredTimescale: 48_000))
         ]
-        for source in [AudioSource.microphone] {
+        for source in [AudioSource.microphone, .system] {
             let chunks = await collect(source: source, packets: packets, receiptTimes: [20, 123]).value
             XCTAssertEqual(chunks.first?.timestamp, Date(timeIntervalSince1970: 123))
             XCTAssertEqual(chunks.reduce(0) { $0 + $1.audioData.count / 2 }, 1_600)
@@ -77,7 +77,7 @@ final class AudioCaptureSampleClockTests: XCTestCase {
         var accepted = try reference.convert(sampleBuffer: prefix)
         accepted.append(try reference.finish())
         XCTAssertEqual(accepted.count, 3_200)
-        for source in [AudioSource.microphone] {
+        for source in [AudioSource.microphone, .system] {
             let chunks = await collect(source: source, packets: [prefix, invalid, resumed], receiptTimes: [10, 20, 123]).value
             let groups = groupsByContinuity(chunks)
             XCTAssertEqual(groups.count, 2)
@@ -89,6 +89,84 @@ final class AudioCaptureSampleClockTests: XCTestCase {
             XCTAssertEqual(groups.last?.first?.timestamp, Date(timeIntervalSince1970: 123))
             XCTAssertEqual(groups.last?.reduce(0) { $0 + $1.audioData.count }, 3_200)
         }
+    }
+
+    func testBothSourcesMapNativePTSWhileDeliveryJittersAndSleepStartsNewInterval() async throws {
+        let packets = try (0..<3).map { index in
+            try Self.packet(rate: 16_000, frames: 1_600, pts: CMTime(value: Int64(index * 1_600), timescale: 16_000))
+        }
+        for source in [AudioSource.microphone, .system] {
+            let stream = AsyncStream<CapturedAudio>.makeStream()
+            let mic = MicAudioDelegate(continuation: stream.continuation, formatConverter: AudioFormatConverter())
+            let mac = SystemAudioStreamOutput(continuation: stream.continuation, formatConverter: AudioFormatConverter(),
+                                              muteState: SystemAudioMuteState())
+            for index in packets.indices {
+                let native = 10_000_000_000 + UInt64(index) * 100_000_000
+                let skew: UInt64 = index == 2 ? 8_000_000_000 : 1_000_000_000
+                let hostNow = native + (index == 1 ? 50_000_000 : 10_000_000)
+                let obs = AudioHostObservation(callback: hostNow + skew, continuousBefore: hostNow + skew - 100,
+                    continuousAfter: hostNow + skew + 100, hostNow: hostNow, presentationOnHost: native,
+                    sourceRateRelativeToHost: 1)
+                if source == .microphone { mic.receive(packets[index], receivedAt: Date(), host: obs) }
+                else { mac.receive(packets[index], receivedAt: Date(), host: obs) }
+            }
+            if source == .microphone { mic.finish() } else { mac.finish() }
+            stream.continuation.finish()
+            var chunks: [CapturedAudio] = []
+            for await chunk in stream.stream { chunks.append(chunk) }
+            let groups = groupsByContinuity(chunks)
+            XCTAssertEqual(groups.count, 2)
+            let first = try XCTUnwrap(groups.first?.first)
+            XCTAssertEqual(first.clockAnchor?.sampleContinuousNanos, 11_000_000_000)
+            XCTAssertEqual(first.clockAnchor?.callbackContinuousNanos, 11_010_000_000)
+            XCTAssertEqual(first.clockAnchor?.advanced(byFrames: 16, sampleRate: 16_000)?.sampleContinuousNanos, 11_001_000_000)
+            for chunk in try XCTUnwrap(groups.first) {
+                let start = try XCTUnwrap(chunk.sampleIdentity).startSample
+                XCTAssertEqual(chunk.clockAnchor?.sampleContinuousNanos, 11_000_000_000 + UInt64(start) * 62_500)
+            }
+            XCTAssertEqual(groups.last?.first?.clockAnchor?.boundary, .sleepWake)
+            XCTAssertEqual(groups.last?.first?.clockAnchor?.sampleContinuousNanos, 18_200_000_000)
+        }
+    }
+
+    func testNativeHostClockPairMapsThePresentationBeforeCallbackArrival() throws {
+        let host = CMClockGetHostTimeClock()
+        let tenMsAgo = CMTimeSubtract(CMClockGetTime(host), CMTime(value: 1, timescale: 100))
+        let packet = try Self.packet(rate: 16_000, frames: 160, pts: tenMsAgo)
+        let arrival = AudioCaptureClock.nowNanos()
+        let observation = AudioHostObservation.sample(packet, clock: host, callback: arrival)
+        let origin = try XCTUnwrap(observation.sampleNanos)
+        XCTAssertLessThan(origin, arrival)
+        XCTAssertGreaterThanOrEqual(arrival - origin + observation.uncertainty, 10_000_000)
+        XCTAssertNil(AudioHostObservation.sample(packet, clock: nil, callback: arrival).sampleNanos)
+    }
+
+    func testSystemReadFenceRejectsRevokedPCMAndQueuedPreAdmissionSamples() async throws {
+        let channel = AsyncStream<CapturedAudio>.makeStream()
+        let old = NativeMutationFence()
+        let system = SystemAudioStreamOutput(continuation: channel.continuation, formatConverter: AudioFormatConverter(),
+                                             muteState: SystemAudioMuteState(), admission: old)
+        let next = NativeMutationFence()
+        let packets = try (0..<3).map { i in try Self.packet(rate: 16_000, frames: 1_600,
+            pts: CMTime(value: Int64(i * 1_600), timescale: 16_000)) }
+        func receive(_ i: Int, native: UInt64) {
+            let host = AudioHostObservation(callback: native + 1_000_000, continuousBefore: native + 1_000_000,
+                continuousAfter: native + 1_000_000, hostNow: native + 1_000_000, presentationOnHost: native,
+                sourceRateRelativeToHost: 1)
+            system.receive(packets[i], receivedAt: Date(), host: host)
+        }
+        old.invalidate()
+        receive(0, native: 1_000_000_000)
+        system.admit(next, since: 2_000_000_000)
+        receive(1, native: 1_999_000_000)
+        receive(2, native: 2_100_000_000)
+        system.finish()
+        channel.continuation.finish()
+        var result = [CapturedAudio]()
+        for await audio in channel.stream { result.append(audio) }
+        XCTAssertEqual(result.reduce(0) { $0 + $1.audioData.count / 2 }, 1_600)
+        XCTAssertTrue(result.allSatisfy { $0.systemAudioAdmission === next })
+        XCTAssertEqual(result.first?.clockAnchor?.sampleContinuousNanos, 2_100_000_000)
     }
 
     private func collect(source: AudioSource, packets: [CMSampleBuffer], receiptTimes: [Double]) -> Task<[CapturedAudio], Never> {

@@ -9,6 +9,7 @@ import Speech
 @available(macOS 26.0, *)
 public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
     private let localeIdentifier: String
+    private let audioSource: AudioSource
     private var running = false
     private var session: (id: UUID, analyzer: SpeechAnalyzer, identity: VoiceStreamIdentity)?
     private var finalizationTask: Task<Void, Never>?
@@ -48,13 +49,23 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
         await task?.value
         if session?.id == id { session = nil; finalizationTask = nil; requestedThrough = nil }
     }
-    public init(localeIdentifier: String = "en-AU") { self.localeIdentifier = localeIdentifier }
+    public init(localeIdentifier: String = "en-AU", source: AudioSource = .microphone) {
+        self.localeIdentifier = localeIdentifier
+        self.audioSource = source
+    }
+
+    private static func exactLocale(_ identifier: String) async -> Locale? {
+        let requested = Locale(identifier: identifier)
+        return await SpeechTranscriber.supportedLocales.first {
+            $0.identifier(.bcp47).caseInsensitiveCompare(requested.identifier(.bcp47)) == .orderedSame
+        }
+    }
 
     /// Explicit Settings action only. Recognition never initiates a download.
     public static func prepareAssets(localeIdentifier: String = "en-AU") async throws {
         try Task.checkCancellation()
         guard SpeechTranscriber.isAvailable,
-              let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: localeIdentifier)) else {
+              let locale = await exactLocale(localeIdentifier) else {
             throw VoiceRecognitionError.unavailable
         }
         _ = try await AssetInventory.reserve(locale: locale)
@@ -80,7 +91,7 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
         running = true
         defer { running = false }
         guard SpeechTranscriber.isAvailable,
-              let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: localeIdentifier)) else {
+              let locale = await Self.exactLocale(localeIdentifier) else {
             throw VoiceRecognitionError.unavailable
         }
         let transcriber = Self.makeTranscriber(locale)
@@ -95,6 +106,8 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
         let (nativeInput, nativeContinuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingOldest(16))
         let (events, eventContinuation) = AsyncThrowingStream<VoiceRecognitionEvent, Error>.makeStream(bufferingPolicy: .bufferingOldest(64))
         let identity = VoiceStreamIdentity()
+        let timing = LiveSpeechTimingLedger()
+        let audioSource = self.audioSource
         let sessionID = UUID()
         session = (sessionID, analyzer, identity)
         // Finalization is read from the same ordered result consumer below.
@@ -112,7 +125,9 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
                         for try await result in transcriber.results {
                             try Task.checkCancellation()
                             guard let source = identity.get() else { throw VoiceRecognitionError.invalidInput }
-                            let update = try Self.convertResult(result, source: source)
+                            let partialNanos = AudioCaptureClock.nowNanos()
+                            var update = try Self.convertResult(result, source: source)
+                            update.timing = timing.result(startSample: update.startSample, receivedAt: partialNanos)
                             if case .dropped = eventContinuation.yield(.update(update)) {
                                 throw VoiceRecognitionError.droppedInput
                             }
@@ -155,7 +170,7 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
                     var expected: Int64?
                     for await audio in input {
                         try Task.checkCancellation()
-                        guard audio.source == .microphone, let source = audio.sampleIdentity, source.isValid,
+                        guard audio.source == audioSource, let source = audio.sampleIdentity, source.isValid,
                               audio.sampleRate == 16_000, audio.channels == 1,
                               source.sampleCount * 2 == audio.audioData.count else {
                             throw VoiceRecognitionError.invalidInput
@@ -166,15 +181,16 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
                                   original.approximateOrigin == source.approximateOrigin,
                                   expected == source.startSample else { throw VoiceRecognitionError.discontinuity }
                         } else { identity.set(source) }
+                        timing.captured(audio)
                         expected = source.startSample + source.sampleCount
                         identity.setEnd(expected!)
                         for value in try converter.append(audio.audioData, sourceStart: source.startSample) {
-                            if case .dropped = nativeContinuation.yield(value) { throw VoiceRecognitionError.droppedInput }
+                            try Self.submit(value, to: nativeContinuation, timing: timing)
                         }
                     }
                     try Task.checkCancellation()
                     for value in try converter.finish() {
-                        if case .dropped = nativeContinuation.yield(value) { throw VoiceRecognitionError.droppedInput }
+                        try Self.submit(value, to: nativeContinuation, timing: timing)
                     }
                     nativeContinuation.finish()
                 }
@@ -201,7 +217,25 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
             await analyzer.cancelAndFinishNow()
             await joinFinalization(id: sessionID)
             if Task.isCancelled { throw CancellationError() }
+            let nsError = error as NSError
+            if nsError.domain == SFSpeechErrorDomain, nsError.code == SFSpeechError.Code.insufficientResources.rawValue {
+                throw VoiceRecognitionError.insufficientResources
+            }
             throw error
+        }
+    }
+
+    private static func submit(_ input: AnalyzerInput, to output: AsyncStream<AnalyzerInput>.Continuation,
+                               timing: LiveSpeechTimingLedger) throws {
+        guard let start = input.bufferStartTime, start.isNumeric else { throw VoiceRecognitionError.invalidInput }
+        let length = CMTime(value: Int64(input.buffer.frameLength), timescale: CMTimeScale(input.buffer.format.sampleRate))
+        let first = CMTimeConvertScale(start, timescale: 16_000, method: .roundHalfAwayFromZero).value
+        let last = CMTimeConvertScale(CMTimeAdd(start, length), timescale: 16_000, method: .roundHalfAwayFromZero).value
+        timing.appended(first..<last, at: AudioCaptureClock.nowNanos())
+        switch output.yield(input) {
+        case .enqueued: return
+        case .terminated: throw CancellationError()
+        default: throw VoiceRecognitionError.droppedInput
         }
     }
 

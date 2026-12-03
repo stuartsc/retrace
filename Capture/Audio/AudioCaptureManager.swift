@@ -40,7 +40,11 @@ enum AudioStreamForwarding {
 public actor AudioCaptureManager: AudioCaptureProtocol {
 
     // Pipelines
+    private let combinedLosses = AudioCaptureLossLog(stage: .combinedQueue)
     private let microphoneCapture: MicrophoneAudioCapture
+    public nonisolated let supportsPrivateSystemAudio: Bool
+    private let systemAudioPrivacy: SystemAudioPrivacyGate?
+    private var localMeetingConsent: Bool?
     private let systemAudioCapture: SystemAudioCapture
     private let meetingDetector: MeetingDetector
 
@@ -73,10 +77,13 @@ public actor AudioCaptureManager: AudioCaptureProtocol {
     private var microphoneStreamTask: Task<Void, Never>?
     private var systemAudioStreamTask: Task<Void, Never>?
 
-    public init(config: AudioCaptureConfig = .default) {
+    public init(config: AudioCaptureConfig = .default, systemAudioPrivacy: SystemAudioPrivacyGate? = nil) {
+        self.systemAudioPrivacy = systemAudioPrivacy
+        if #available(macOS 14.2, *) { supportsPrivateSystemAudio = systemAudioPrivacy != nil }
+        else { supportsPrivateSystemAudio = false }
         self.config = config
         self.microphoneCapture = MicrophoneAudioCapture(config: config)
-        self.systemAudioCapture = SystemAudioCapture(config: config)
+        self.systemAudioCapture = SystemAudioCapture(config: config, systemAudioPrivacy: systemAudioPrivacy)
         self.meetingDetector = MeetingDetector()
     }
 
@@ -100,7 +107,10 @@ public actor AudioCaptureManager: AudioCaptureProtocol {
 
     private func beginCapture(config: AudioCaptureConfig) async throws {
         guard !sessionOpen else { return }
-        self.config = config
+        self.config = localMeetingConsent.map { config.withMeetingAudioConsent($0) } ?? config
+        combinedLosses.reset()
+        microphoneCapture.losses.reset()
+        systemAudioCapture.losses.reset()
         let token = UUID()
         sessionGeneration = token; sessionOpen = true
         microphoneRuntime = .init(config.microphoneEnabled ? .unavailable : .disabled)
@@ -134,7 +144,9 @@ public actor AudioCaptureManager: AudioCaptureProtocol {
             if config.systemAudioEnabled {
                 // Preflight reads never request OS permission. Establish the mute
                 // before SCStream can emit its first sample; detection is awaited.
-                if CGPreflightScreenCaptureAccess() {
+                if !supportsPrivateSystemAudio {
+                    systemRuntime = .init(.blockedByPolicy)
+                } else if CGPreflightScreenCaptureAccess() {
                     await systemAudioCapture.setMuted(true)
                     await meetingDetector.onStateChange { [weak self] state in
                         Task { await self?.handleMeetingStateChange(state, generation: token) }
@@ -146,18 +158,18 @@ public actor AudioCaptureManager: AudioCaptureProtocol {
                     await updateSystemAudioMuteState(meetingState: currentMeetingState)
                     try checkSession(token)
                     do {
-                        try await systemAudioCapture.startCapture()
+                        try await systemAudioCapture.startCapture(config: self.config)
                         try checkSession(token)
                         let source = await systemAudioCapture.audioStream
                         systemAudioStreamTask = AudioStreamForwarding.start(source) { [weak self] audio in
                             await self?.receiveSystemAudio(audio)
                         }
-                        systemRuntime = .init(await systemAudioCapture.getMuted() ? .mutedForMeeting : .running)
+                        systemRuntime = .init(await systemAudioCapture.runtimeState())
                     } catch is CancellationError { throw CancellationError() }
                     catch {
                         try? await systemAudioCapture.stopCapture()
                         await meetingDetector.stopMonitoring()
-                        systemRuntime = .init(.failed)
+                        systemRuntime = .init(.blockedByPolicy)
                     }
                 } else { systemRuntime = .init(.permissionDenied) }
             }
@@ -206,15 +218,17 @@ public actor AudioCaptureManager: AudioCaptureProtocol {
 
     public func runtimeSnapshot() async -> AudioCaptureRuntime {
         let generation = sessionGeneration
+        var microphone = microphoneRuntime
+        var system = systemRuntime
         if sessionOpen, config.microphoneEnabled, microphoneRuntime.isActive {
             let native = await microphoneCapture.runtimeState()
-            // A pause/restart can occur during the native actor hop. Its newer
-            // categorical state wins over the observation from the old session.
-            if generation == sessionGeneration {
-                return .init(microphone: .init(native, lastSampleAt: microphoneRuntime.lastSampleAt),
-                             systemAudio: systemRuntime)
-            }
+            microphone = .init(native, lastSampleAt: microphoneRuntime.lastSampleAt)
         }
+        if sessionOpen, systemAudioStreamTask != nil {
+            let native = await systemAudioCapture.runtimeState()
+            system = .init(native, lastSampleAt: systemRuntime.lastSampleAt)
+        }
+        if generation == sessionGeneration { return .init(microphone: microphone, systemAudio: system) }
         return AudioCaptureRuntime(microphone: microphoneRuntime, systemAudio: systemRuntime)
     }
 
@@ -240,6 +254,16 @@ public actor AudioCaptureManager: AudioCaptureProtocol {
         }
     }
 
+    /// Called only by the app's local consent control. Rotate the publication
+    /// fence before the first await, including during native start or reconfiguration.
+    public func setMeetingAudioConsent(_ granted: Bool) async throws {
+        localMeetingConsent = granted
+        config = config.withMeetingAudioConsent(granted)
+        systemAudioPrivacy?.setMeetingAudioConsent(granted)
+        guard sessionOpen, config.systemAudioEnabled else { return }
+        await updateSystemAudioMuteState(meetingState: currentMeetingState)
+    }
+
     public func getConfig() async -> AudioCaptureConfig {
         return config
     }
@@ -257,14 +281,22 @@ public actor AudioCaptureManager: AudioCaptureProtocol {
     }
 
     public func getStatistics() async -> AudioCaptureStatistics {
-        return statistics
+        let losses = [microphoneCapture.losses.snapshot(), systemAudioCapture.losses.snapshot(), combinedLosses.snapshot()]
+        let recent = losses.flatMap { $0.recent }.sorted { $0.observedContinuousNanos < $1.observedContinuousNanos }
+        return AudioCaptureStatistics(microphoneSamplesRecorded: statistics.microphoneSamplesRecorded,
+            systemAudioSamplesRecorded: statistics.systemAudioSamplesRecorded,
+            microphoneDurationSeconds: statistics.microphoneDurationSeconds,
+            systemAudioDurationSeconds: statistics.systemAudioDurationSeconds,
+            captureStartTime: statistics.captureStartTime, lastSampleTime: statistics.lastSampleTime,
+            meetingDetectedCount: statistics.meetingDetectedCount, autoMuteCount: statistics.autoMuteCount,
+            droppedPackets: losses.reduce(0) { $0 + $1.droppedPackets }, recentDroppedRanges: Array(recent.suffix(32)))
     }
 
     // MARK: - Private Stream Merging
 
     private func receiveMicrophoneAudio(_ audio: CapturedAudio) {
         microphoneRuntime = .init(.running, lastSampleAt: Date())
-        audioContinuation?.yield(audio)
+        if let result = audioContinuation?.yield(audio) { combinedLosses.record(result) }
 
         // Update statistics
         statistics = AudioCaptureStatistics(
@@ -281,7 +313,7 @@ public actor AudioCaptureManager: AudioCaptureProtocol {
 
     private func receiveSystemAudio(_ audio: CapturedAudio) {
         systemRuntime = .init(.running, lastSampleAt: Date())
-        audioContinuation?.yield(audio)
+        if let result = audioContinuation?.yield(audio) { combinedLosses.record(result) }
 
         // Update statistics
         statistics = AudioCaptureStatistics(

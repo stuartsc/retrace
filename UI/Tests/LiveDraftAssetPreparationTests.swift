@@ -5,10 +5,8 @@ import XCTest
 
 @MainActor
 final class LiveDraftAssetPreparationTests: XCTestCase {
-    private func model(prepare: @escaping @Sendable () async throws -> Void) -> LiveContextWorkspaceModel {
-        LiveContextWorkspaceModel(loadAudio: { _, _, _ in .init(entries: [], nextCursor: nil) },
-            loadScreens: { _ in LiveContextScreenPage(rows: [], hasMore: false) },
-            prepareDraftAssets: prepare)
+    private func model(prepare: @escaping @Sendable () async throws -> Void) -> LiveConversationModel {
+        LiveConversationModel(prepareAssets: prepare)
     }
 
     func testPrepareRunsOnceAndReportsReady() async {
