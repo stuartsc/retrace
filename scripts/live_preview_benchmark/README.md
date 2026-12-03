@@ -48,3 +48,23 @@ python3 scripts/live_preview_benchmark/run_signed.py --inventory-only \
 ```
 
 On 3 December, all 13 SpeechTranscriber configurations and all 10 DictationTranscriber configurations selected en-AU and returned `supported`. Apple defines this state as requiring an asset download. Both locale lists also contained en-AU. The legacy recogniser reported that the service and on-device recognition were available, with permission `notDetermined` for the signed validation identity. Consequently, no alternative met the conditions for submitting the microphone and Mac-audio fixtures. The detailed receipt is `docs/fixtures/live-preview-onset/signed-apple-asset-inventory-20261203.json`. [Apple asset states](https://developer.apple.com/documentation/speech/assetinventory/status) · [Apple speech permission](https://developer.apple.com/documentation/speech/asking-permission-to-use-speech-recognition)
+
+## Comparing a cached MLX model
+
+Use an existing Apple Silicon Python environment with `mlx-whisper` installed
+and a local model snapshot. The script replays the two channels of the authored
+WAV together and measures when a single shared recogniser returns partial
+words. Run it from the repository root and choose a new output filename.
+
+```sh
+python scripts/live_preview_benchmark/mlx_paced_preview.py \
+  --model /absolute/path/to/local/whisper-tiny-mlx/snapshot \
+  --output /tmp/retrace-mlx-paced-report.json
+```
+
+Each utterance has separate times for the first nonempty draft and the first
+correct opening word. Compare these with the settled text and the captured
+wrong guesses. The first inference in the cold run loads the model, and both
+sources subsequently reuse it. The test reads the published audio fixture
+offline. Live window drawing, the app's processing governor, physical input
+and human speakers need their own measurements.

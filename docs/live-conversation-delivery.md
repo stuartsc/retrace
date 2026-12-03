@@ -138,3 +138,21 @@ a disposable bundle with the installed app's signing requirement and
 entitlements. The bundle stayed closed and was removed after verification.
 The signing receipt and the packaging verifier are in
 `docs/fixtures/release-validation/` and `scripts/release_validation/`.
+
+## On-device GPU comparison
+
+The M1 Max already had a tiny MLX Whisper model. In a separate offline
+experiment, a single recogniser received the two authored channels at
+real-time speed and revised its words every 400 ms. It returned the correct
+opening word for all four phrases within 0.44–0.89 seconds on both replays.
+Three of the four opening drafts were wrong on each replay. “Disapprove”
+first appeared as “Disappear”, and “Purple” first appeared as “Table”.
+Both corrected as more sound arrived. The settled text still spelt “Keira”
+as “Kira”. Each channel delivered all 125,113 source frames.
+
+This comparison used a developer Python environment and the cached model.
+It measured recognition callbacks. The current Retrace fallback, its
+governor, window drawing, human speech and system energy need separate
+measurements before switching engines. The complete partials, timings and
+input fingerprints are in
+`docs/fixtures/live-preview-onset/mlx-tiny-paced-20261203.json`.

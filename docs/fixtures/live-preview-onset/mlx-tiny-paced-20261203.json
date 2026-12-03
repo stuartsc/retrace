@@ -1,0 +1,832 @@
+{
+  "schemaVersion": 1,
+  "measuredAt": "2026-12-03T10:31:30+00:00",
+  "scope": "Exploratory offline paced synthetic dual-source decoder callbacks. No capture devices, app, visible words, representative p95 or energy measurement.",
+  "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+  "oracleSHA256": "e6821d01a2fd9d4a4b0463447862438229208ebf8e14bf9f6604190df9d0ad82",
+  "modelSnapshot": "6caf9c55601caafbe6508a8b0d216bdf4783c4e8",
+  "weightsFile": "weights.npz",
+  "weightsSHA256": "0e03a5993d6eea43b07ee2dcc772b0e4cef5bb227257dacc24bf289387d49186",
+  "configSHA256": "aaff20ce8f69beddee3fe0cc1e08f4e92f58586cb9f12ba00a6f73cbfec1cb1c",
+  "hardware": "Apple M1 Max",
+  "machine": "arm64",
+  "osVersion": "26.1",
+  "gpu": "Device(gpu, 0)",
+  "python": "3.11.4",
+  "versions": {
+    "mlx": "0.31.2",
+    "mlx-whisper": "0.4.3",
+    "numpy": "1.26.4"
+  },
+  "nice": 15,
+  "threadLimits": {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1"
+  },
+  "scriptSHA256": "3c07ef887e3ada5ad56a74679cc510f3cb598254d70df30763b674413ce295ae",
+  "sampleRate": 16000,
+  "detectorRMSdBFS": -52,
+  "callbackFrames": 320,
+  "lookbackFrames": 6400,
+  "prefixCadenceFrames": 6400,
+  "endSilenceFrames": 8000,
+  "maximumWindowFrames": 64000,
+  "maxWaitingRequests": 4,
+  "sourceOrder": [
+    "microphone",
+    "system"
+  ],
+  "timings": "Callback times start at synthetic first frame. Oracle onset is subtracted only when scoring. The first request of the process-cold replay loads the model. Both channels share one worker; subsequent requests reuse the model.",
+  "comparison": {
+    "receipt": "signed-local-windowed-20261203.json",
+    "signedSystemOnsetToFirstWordsSeconds": [
+      15.072872166,
+      15.839514041
+    ],
+    "scope": "The signed local fallback uses Retrace's refusal and governor paths. The MLX process scores callbacks after pacing, outside the app."
+  },
+  "scoring": {
+    "correctFirstWord": "First token of a hypothesis matches the first reference token, ignoring case/punctuation and accepting 7/$7 for seven.",
+    "silence": "A trailing partial can be delivered during source silence while its analysed window still contains earlier speech. Pure digital silence is gated.",
+    "missing": "Missing settled words are the reference-token multiset difference after currency normalisation. Every hypothesis is retained.",
+    "visibleDrawsObserved": 0
+  },
+  "uniqueSyntheticUtterances": 4,
+  "importsSeconds": 1.349499,
+  "pairedReplayWallSeconds": 15.643786,
+  "pairedReplayProcessCPUSeconds": 1.366071,
+  "runs": [
+    {
+      "processModelState": "cold",
+      "feed": {
+        "maximumFeedDelaySeconds": 0.038231625003390945,
+        "quietBlocks": {
+          "microphone": 235,
+          "system": 260
+        },
+        "fedFrames": {
+          "microphone": 125113,
+          "system": 125113
+        }
+      },
+      "queue": {},
+      "completedCalls": 21,
+      "events": [
+        {
+          "source": "microphone",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1600,
+            14400
+          ],
+          "audioAllZero": false,
+          "coldModelCall": true,
+          "inferenceSeconds": 0.302716,
+          "callbackSeconds": 1.210284,
+          "text": "Approved."
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1920,
+            14720
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.023361,
+          "callbackSeconds": 1.23371,
+          "text": "Disappear."
+        },
+        {
+          "source": "microphone",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1600,
+            20800
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.030335,
+          "callbackSeconds": 1.33326,
+          "text": "Approve the pain."
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1920,
+            21120
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.034283,
+          "callbackSeconds": 1.367606,
+          "text": "Disapprove the F."
+        },
+        {
+          "source": "microphone",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1600,
+            27200
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.053403,
+          "callbackSeconds": 1.758172,
+          "text": "Approve the payment."
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1920,
+            27520
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.028518,
+          "callbackSeconds": 1.786738,
+          "text": "Disapprove the invoice"
+        },
+        {
+          "source": "microphone",
+          "phrase": 1,
+          "kind": "endpoint",
+          "frames": [
+            1600,
+            33280
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.034126,
+          "callbackSeconds": 2.119091,
+          "text": "Approve the payment."
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1920,
+            33920
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.025533,
+          "callbackSeconds": 2.150247,
+          "text": "Disapprove the invoice"
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "endpoint",
+          "frames": [
+            1920,
+            37440
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.051201,
+          "callbackSeconds": 2.395782,
+          "text": "Disapprove the invoice"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            64000
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.09068,
+          "callbackSeconds": 4.092098,
+          "text": "Table"
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            55360,
+            68160
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.032229,
+          "callbackSeconds": 4.296398,
+          "text": "7"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            70400
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.059156,
+          "callbackSeconds": 4.464841,
+          "text": "Purple banana"
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            55360,
+            74560
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.054312,
+          "callbackSeconds": 4.717913,
+          "text": "$7.00"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            76800
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.055198,
+          "callbackSeconds": 4.86041,
+          "text": "Purple banana"
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            55360,
+            80960
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.032447,
+          "callbackSeconds": 5.093901,
+          "text": "$7 for Kira"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            83200
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.036287,
+          "callbackSeconds": 5.24046,
+          "text": "Purple banana, remember"
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            55360,
+            87360
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.036128,
+          "callbackSeconds": 5.500099,
+          "text": "$7 for Kira"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            89600
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.061195,
+          "callbackSeconds": 5.672203,
+          "text": "Purple banana, remember the curry."
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "endpoint",
+          "frames": [
+            55360,
+            90560
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.037939,
+          "callbackSeconds": 5.710195,
+          "text": "$7 for Kira"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            96000
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.042252,
+          "callbackSeconds": 6.047122,
+          "text": "Purple banana, remember the curia."
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "endpoint",
+          "frames": [
+            51200,
+            101120
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.150953,
+          "callbackSeconds": 6.475726,
+          "text": "Purple banana, remember the courier."
+        }
+      ],
+      "utterances": [
+        {
+          "source": "microphone",
+          "ordinal": 0,
+          "reference": "Approve the payment.",
+          "firstNonemptyText": "Approved.",
+          "firstNonemptyColdModelCall": true,
+          "firstNonemptySeconds": 0.710284,
+          "firstCorrectText": "Approve the pain.",
+          "firstCorrectColdModelCall": false,
+          "firstCorrectSeconds": 0.83326,
+          "wrongFirstWordHypotheses": [
+            "Approved."
+          ],
+          "settledText": "Approve the payment.",
+          "missedSettledWords": []
+        },
+        {
+          "source": "microphone",
+          "ordinal": 1,
+          "reference": "Purple banana, remember the courier.",
+          "firstNonemptyText": "Table",
+          "firstNonemptyColdModelCall": false,
+          "firstNonemptySeconds": 0.486223,
+          "firstCorrectText": "Purple banana",
+          "firstCorrectColdModelCall": false,
+          "firstCorrectSeconds": 0.858966,
+          "wrongFirstWordHypotheses": [
+            "Table"
+          ],
+          "settledText": "Purple banana, remember the courier.",
+          "missedSettledWords": []
+        },
+        {
+          "source": "system",
+          "ordinal": 0,
+          "reference": "Disapprove the invoice.",
+          "firstNonemptyText": "Disappear.",
+          "firstNonemptyColdModelCall": false,
+          "firstNonemptySeconds": 0.73371,
+          "firstCorrectText": "Disapprove the F.",
+          "firstCorrectColdModelCall": false,
+          "firstCorrectSeconds": 0.867606,
+          "wrongFirstWordHypotheses": [
+            "Disappear."
+          ],
+          "settledText": "Disapprove the invoice",
+          "missedSettledWords": []
+        },
+        {
+          "source": "system",
+          "ordinal": 1,
+          "reference": "Seven dollars for Keira.",
+          "firstNonemptyText": "7",
+          "firstNonemptyColdModelCall": false,
+          "firstNonemptySeconds": 0.442773,
+          "firstCorrectText": "7",
+          "firstCorrectColdModelCall": false,
+          "firstCorrectSeconds": 0.442773,
+          "wrongFirstWordHypotheses": [
+            "$7.00"
+          ],
+          "settledText": "$7 for Kira",
+          "missedSettledWords": [
+            "keira"
+          ]
+        }
+      ],
+      "allZeroInputCalls": 0,
+      "nonemptyCallsOnAllZeroInput": 0,
+      "decoderHallucinationExposure": "No all-zero window reached the decoder",
+      "nonemptyUpdatesWithoutAnyLabelledInputSpeech": 0,
+      "nonemptyPartialsDeliveredDuringSourceSilence": 4
+    },
+    {
+      "processModelState": "warm",
+      "feed": {
+        "maximumFeedDelaySeconds": 0.08668933299486525,
+        "quietBlocks": {
+          "microphone": 235,
+          "system": 260
+        },
+        "fedFrames": {
+          "microphone": 125113,
+          "system": 125113
+        }
+      },
+      "queue": {},
+      "completedCalls": 21,
+      "events": [
+        {
+          "source": "microphone",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1600,
+            14400
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.056053,
+          "callbackSeconds": 0.961111,
+          "text": "Approved."
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1920,
+            14720
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.029724,
+          "callbackSeconds": 0.990874,
+          "text": "Disappear."
+        },
+        {
+          "source": "microphone",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1600,
+            20800
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.051039,
+          "callbackSeconds": 1.355613,
+          "text": "Approve the pain."
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1920,
+            21120
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.031529,
+          "callbackSeconds": 1.387191,
+          "text": "Disapprove the F."
+        },
+        {
+          "source": "microphone",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1600,
+            27200
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.042785,
+          "callbackSeconds": 1.744417,
+          "text": "Approve the payment."
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1920,
+            27520
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.033629,
+          "callbackSeconds": 1.778086,
+          "text": "Disapprove the invoice"
+        },
+        {
+          "source": "microphone",
+          "phrase": 1,
+          "kind": "endpoint",
+          "frames": [
+            1600,
+            33280
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.058525,
+          "callbackSeconds": 2.138962,
+          "text": "Approve the payment."
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "partial",
+          "frames": [
+            1920,
+            33920
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.031197,
+          "callbackSeconds": 2.170288,
+          "text": "Disapprove the invoice"
+        },
+        {
+          "source": "system",
+          "phrase": 1,
+          "kind": "endpoint",
+          "frames": [
+            1920,
+            37440
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.058237,
+          "callbackSeconds": 2.400044,
+          "text": "Disapprove the invoice"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            64000
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.039327,
+          "callbackSeconds": 4.043452,
+          "text": "Table"
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            55360,
+            68160
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.028838,
+          "callbackSeconds": 4.293203,
+          "text": "7"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            70400
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.048121,
+          "callbackSeconds": 4.459655,
+          "text": "Purple banana"
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            55360,
+            74560
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.045692,
+          "callbackSeconds": 4.709871,
+          "text": "$7.00"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            76800
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.036385,
+          "callbackSeconds": 4.840835,
+          "text": "Purple banana"
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            55360,
+            80960
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.032137,
+          "callbackSeconds": 5.096625,
+          "text": "$7 for Kira"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            83200
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.069718,
+          "callbackSeconds": 5.274217,
+          "text": "Purple banana, remember"
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            55360,
+            87360
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.058744,
+          "callbackSeconds": 5.523185,
+          "text": "$7 for Kira"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            89600
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.042538,
+          "callbackSeconds": 5.646651,
+          "text": "Purple banana, remember the curry."
+        },
+        {
+          "source": "system",
+          "phrase": 2,
+          "kind": "endpoint",
+          "frames": [
+            55360,
+            90560
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.032471,
+          "callbackSeconds": 5.695001,
+          "text": "$7 for Kira"
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "partial",
+          "frames": [
+            51200,
+            96000
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.084943,
+          "callbackSeconds": 6.09317,
+          "text": "Purple banana, remember the curia."
+        },
+        {
+          "source": "microphone",
+          "phrase": 2,
+          "kind": "endpoint",
+          "frames": [
+            51200,
+            101120
+          ],
+          "audioAllZero": false,
+          "coldModelCall": false,
+          "inferenceSeconds": 0.125588,
+          "callbackSeconds": 6.450148,
+          "text": "Purple banana, remember the courier."
+        }
+      ],
+      "utterances": [
+        {
+          "source": "microphone",
+          "ordinal": 0,
+          "reference": "Approve the payment.",
+          "firstNonemptyText": "Approved.",
+          "firstNonemptyColdModelCall": false,
+          "firstNonemptySeconds": 0.461111,
+          "firstCorrectText": "Approve the pain.",
+          "firstCorrectColdModelCall": false,
+          "firstCorrectSeconds": 0.855613,
+          "wrongFirstWordHypotheses": [
+            "Approved."
+          ],
+          "settledText": "Approve the payment.",
+          "missedSettledWords": []
+        },
+        {
+          "source": "microphone",
+          "ordinal": 1,
+          "reference": "Purple banana, remember the courier.",
+          "firstNonemptyText": "Table",
+          "firstNonemptyColdModelCall": false,
+          "firstNonemptySeconds": 0.437577,
+          "firstCorrectText": "Purple banana",
+          "firstCorrectColdModelCall": false,
+          "firstCorrectSeconds": 0.85378,
+          "wrongFirstWordHypotheses": [
+            "Table"
+          ],
+          "settledText": "Purple banana, remember the courier.",
+          "missedSettledWords": []
+        },
+        {
+          "source": "system",
+          "ordinal": 0,
+          "reference": "Disapprove the invoice.",
+          "firstNonemptyText": "Disappear.",
+          "firstNonemptyColdModelCall": false,
+          "firstNonemptySeconds": 0.490874,
+          "firstCorrectText": "Disapprove the F.",
+          "firstCorrectColdModelCall": false,
+          "firstCorrectSeconds": 0.887191,
+          "wrongFirstWordHypotheses": [
+            "Disappear."
+          ],
+          "settledText": "Disapprove the invoice",
+          "missedSettledWords": []
+        },
+        {
+          "source": "system",
+          "ordinal": 1,
+          "reference": "Seven dollars for Keira.",
+          "firstNonemptyText": "7",
+          "firstNonemptyColdModelCall": false,
+          "firstNonemptySeconds": 0.439578,
+          "firstCorrectText": "7",
+          "firstCorrectColdModelCall": false,
+          "firstCorrectSeconds": 0.439578,
+          "wrongFirstWordHypotheses": [
+            "$7.00"
+          ],
+          "settledText": "$7 for Kira",
+          "missedSettledWords": [
+            "keira"
+          ]
+        }
+      ],
+      "allZeroInputCalls": 0,
+      "nonemptyCallsOnAllZeroInput": 0,
+      "decoderHallucinationExposure": "No all-zero window reached the decoder",
+      "nonemptyUpdatesWithoutAnyLabelledInputSpeech": 0,
+      "nonemptyPartialsDeliveredDuringSourceSilence": 4
+    }
+  ],
+  "retainedRunInvocation": "nice -n 15, macOS sandbox denying network access, existing Outlook arm64 virtual environment, offline local snapshot, one worker, 55 s wall-time limit"
+}
