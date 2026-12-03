@@ -91,6 +91,6 @@ final class RetraceTranscriptCommandTests: XCTestCase {
         try await database.close()
     }
 }
-private extension ServiceContainer {
+extension ServiceContainer {
     func installTranscriptCommandTestAdapter(_ adapter: DataAdapter) { dataAdapter = adapter }
 }

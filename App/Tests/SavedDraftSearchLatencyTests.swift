@@ -1,0 +1,235 @@
+import AVFoundation
+import Database
+import Foundation
+import Processing
+import Shared
+import SQLCipher
+import Storage
+import XCTest
+@testable import App
+
+/// From a committed recording to the same search entry point used by Timeline.
+/// Final recognition events are controlled. AAC, native coverage, SQLite/FTS,
+/// query parsing, revision selection and exact result revalidation are real.
+final class SavedDraftSearchLatencyTests: XCTestCase {
+    func testBothSavedDraftsReachTimelineSearchWith500WaitingAndNoQualityPermit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Retrace-DraftSearch-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let services = ServiceContainer(databasePath: root.appendingPathComponent("test.db").path,
+                                       storageConfig: .init(storageRootPath: root.path))
+        let database = await services.database
+        try await database.initialize()
+        let pointer = await database.getConnection()
+        let db = try XCTUnwrap(pointer)
+        let queries = AudioTranscriptionQueries(db: db)
+        let adapter = DataAdapter(retraceConnection: try await database.makeRecallReadConnection(),
+            retraceConfig: .init(dateFormatter: nil, storageRoot: root.path, source: .native, cutoffDate: nil),
+            retraceImageExtractor: HEVCStorageExtractor(storageRoot: root.path), database: database)
+        try await adapter.initialize()
+        await services.installTranscriptCommandTestAdapter(adapter)
+        let coordinator = AppCoordinator(services: services)
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let fixture = try DraftFixture.load()
+        // Metadata creates contention for the real worker selector. Only the
+        // two fresh sources under measurement need unique, real captured media.
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        for i in 0..<500 {
+            let time = base.addingTimeInterval(Double(i) * 15)
+            _ = try await queries.insertRawBatch(startTime: time, endTime: time.addingTimeInterval(15),
+                source: i.isMultiple(of: 2) ? .microphone : .system,
+                audioPath: "audio/authored-backlog-\(i).m4a", audioSize: 1)
+        }
+        let before = try await queries.getPendingAudioSummary()
+        XCTAssertEqual(before.pendingCountLowerBound, 500)
+        let trace = RawAudioCommitTrace()
+        try trace.install(db)
+        let governor = OfflineDraftGovernor()
+        // Close the SQLite trace before closing its owning private connection, including on assertion failure.
+        do {
+            for run in 0..<5 {
+                let origin = base.addingTimeInterval(100_000 + Double(run) * 60)
+                let order: [AudioSource] = run.isMultiple(of: 2) ? [.microphone, .system] : [.system, .microphone]
+                let identities = Dictionary(uniqueKeysWithValues: order.map { ($0, LiveAudioSampleIdentity(
+                    recordingGeneration: UUID(), continuityID: UUID(), startSample: 0, sampleCount: 240_000,
+                    sampleRate: 16_000, approximateOrigin: origin)) })
+                let ledgers = try fixture.finalized(identities)
+                let receipts = DraftReceipts()
+                let manager = AudioProcessingManager(transcriptionService: MockTranscriptionService(), transcriptionQueries: queries,
+                    audioWriter: writer, governor: governor, config: .init(maxBufferDuration: 15), onPersistedBatch: { receipt in
+                        await receipts.set(receipt)
+                    })
+                let registered = await manager.setNativeFirstPassProvider { proof in ledgers[proof.source]?.result(for: proof) }
+                XCTAssertTrue(registered)
+                let (stream, sink) = AsyncStream<CapturedAudio>.makeStream()
+                let recording = Task { await manager.startProcessing(audioStream: stream) }
+                do {
+                    for source in order {
+                        let identity = try XCTUnwrap(identities[source])
+                        sink.yield(.init(timestamp: origin, audioData: try XCTUnwrap(fixture.data[source]), duration: 15,
+                            source: source, sampleIdentity: identity, systemAudioAdmission: source == .system ? NativeMutationFence() : nil))
+                        let receipt = try await receipts.awaitReceipt(source)
+                        let window = try XCTUnwrap(trace.timing(for: receipt.rawBatchID))
+                        let text = fixture.expectedText(source)
+                        let query = SearchQuery(text: source == .microphone ? "courier" : "Keira",
+                            filters: .init(startDate: origin, endDate: origin.addingTimeInterval(15)), limit: 4)
+                        var polls = 0
+                        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                        while true {
+                            polls += 1
+                            let page = try await coordinator.searchAudio(query: query)
+                            let seen = AudioCaptureClock.nowNanos()
+                            if let hit = page.hits.first(where: { $0.record.id == receipt.rawBatchID }) {
+                                XCTAssertEqual(page.hits.count, 1)
+                                XCTAssertEqual(hit.record.source, source)
+                                XCTAssertEqual(hit.displayText, text)
+                                XCTAssertEqual(hit.transcriptRevision?.provisional, true)
+                                XCTAssertEqual(hit.record.audioPath, receipt.relativePath)
+                                let exact = try await coordinator.resolveAudioSearchHit(hit)
+                                XCTAssertEqual(exact.id, receipt.rawBatchID)
+                                XCTAssertEqual(exact.source, source)
+                                let pcm = try AudioFileDecoder.decodeToPCM(fileURL: root.appendingPathComponent(receipt.relativePath))
+                                XCTAssertEqual(pcm.data.count, 240_000 * 2)
+                                XCTAssertGreaterThanOrEqual(seen, window.completed)
+                                let elapsed = Double(seen - window.completed) / 1_000_000
+                                let upper = Double(seen - window.began) / 1_000_000
+                                print(String(format: "DRAFT_SEARCH_SAMPLE source=%@ run=%d postcommit_ms=%.3f upper_ms=%.3f polls=%d",
+                                    source.rawValue, run + 1, elapsed, upper, polls))
+                                XCTAssertLessThan(upper, 2_000, "Upper bound includes the raw SQLite INSERT")
+                                break
+                            }
+                            guard ContinuousClock.now < deadline else {
+                                XCTFail("No saved \(source.rawValue) draft in Timeline search. \(page.notice ?? "")")
+                                throw DraftTestError.missingHit
+                            }
+                            try await Task.sleep(for: .milliseconds(5))
+                        }
+                    }
+                } catch {
+                    sink.finish(); await manager.stopProcessing(); await recording.value
+                    throw error
+                }
+                sink.finish(); await recording.value
+            }
+            let remaining = try await queries.getPendingAudioSummary()
+            XCTAssertEqual(remaining.pendingCountLowerBound, 500)
+            XCTAssertEqual(remaining.repairCountLowerBound, 10)
+            let requested = await governor.requested
+            XCTAssertGreaterThan(requested, 0)
+        } catch {
+            sqlite3_trace_v2(db, 0, nil, nil)
+            await adapter.shutdown()
+            try await database.close()
+            throw error
+        }
+        sqlite3_trace_v2(db, 0, nil, nil)
+        await adapter.shutdown()
+        try await database.close()
+    }
+}
+
+private enum DraftTestError: Error { case missingHit, missingReceipt }
+
+private struct DraftFixture {
+    struct Oracle: Decodable {
+        struct Utterance: Decodable { let source: AudioSource; let text: String; let onsetFrame, endFrame: Int64 }
+        let frames: Int
+        let fileSHA256: String
+        let utterances: [Utterance]
+    }
+    let data: [AudioSource: Data]
+    let oracle: Oracle
+
+    static func load() throws -> Self {
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("docs/fixtures/live-preview-onset")
+        let oracle = try JSONDecoder().decode(Oracle.self, from: Data(contentsOf: folder.appendingPathComponent("oracle.json")))
+        let url = folder.appendingPathComponent("conversation.wav")
+        XCTAssertEqual(CompanionWire.digest(try Data(contentsOf: url)), oracle.fileSHA256)
+        let audio = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: false)
+        XCTAssertEqual(audio.processingFormat.sampleRate, 16_000)
+        XCTAssertEqual(audio.processingFormat.channelCount, 2)
+        XCTAssertEqual(Int(audio.length), oracle.frames)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: AVAudioFrameCount(oracle.frames)))
+        try audio.read(into: buffer)
+        let channels = try XCTUnwrap(buffer.int16ChannelData)
+        var data = [AudioSource: Data]()
+        for (channel, source) in [AudioSource.microphone, .system].enumerated() {
+            var track = Data(bytes: channels[channel], count: oracle.frames * 2)
+            track.append(Data(repeating: 0, count: (240_000 - oracle.frames) * 2))
+            data[source] = track
+        }
+        return .init(data: data, oracle: oracle)
+    }
+
+    func expectedText(_ source: AudioSource) -> String {
+        oracle.utterances.filter { $0.source == source }.map(\.text).joined(separator: " ")
+    }
+
+    func finalized(_ identities: [AudioSource: LiveAudioSampleIdentity]) throws -> [AudioSource: NativeFirstPassCoverage] {
+        var ledgers = [AudioSource: NativeFirstPassCoverage]()
+        for (source, identity) in identities {
+            var coverage = NativeFirstPassCoverage()
+            for turn in oracle.utterances where turn.source == source {
+                try coverage.receive(.update(.init(source: identity, startSample: turn.onsetFrame, endSample: turn.endFrame,
+                                                   text: turn.text, tokens: [], isFinal: true)))
+            }
+            try coverage.receive(.finalized(recordingGeneration: identity.recordingGeneration, continuityID: identity.continuityID,
+                                            throughSample: identity.sampleCount))
+            ledgers[source] = coverage
+        }
+        return ledgers
+    }
+}
+
+private actor OfflineDraftGovernor: BackgroundProcessingProtocol {
+    var requested = 0
+    func acquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit {
+        requested += 1
+        while true { try Task.checkCancellation(); try await Task.sleep(for: .seconds(1)) }
+    }
+    func release(_ permit: BackgroundProcessingPermit) { XCTFail("No worker permit was granted") }
+}
+private actor DraftReceipts {
+    var values: [AudioSource: PersistedAudioBatchReceipt] = [:]
+    func set(_ value: PersistedAudioBatchReceipt) { values[value.source] = value }
+    func awaitReceipt(_ source: AudioSource) async throws -> PersistedAudioBatchReceipt {
+        for _ in 0..<600 {
+            if let value = values[source] { return value }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        throw DraftTestError.missingReceipt
+    }
+}
+
+private final class RawAudioCommitTrace: @unchecked Sendable {
+    struct Timing { let began: UInt64; let completed: UInt64 }
+    private let lock = NSLock()
+    private var started: UInt64?
+    private var times: [Int64: Timing] = [:]
+    func timing(for id: Int64) -> Timing? { lock.withLock { times[id] } }
+
+    func install(_ db: OpaquePointer) throws {
+        let code = sqlite3_trace_v2(db, UInt32(SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE), { kind, opaque, statement, detail in
+            guard let opaque, let statement else { return 0 }
+            let stmt = OpaquePointer(statement)
+            guard let raw = sqlite3_sql(stmt) else { return 0 }
+            let sql = String(cString: raw)
+            guard sql.hasPrefix("INSERT INTO audio_captures ("), sql.contains("'pending', 'raw'") else { return 0 }
+            let trace = Unmanaged<RawAudioCommitTrace>.fromOpaque(opaque).takeUnretainedValue()
+            // SQLite may trace an FTS trigger using the same outer statement handle.
+            if kind == UInt32(SQLITE_TRACE_STMT) {
+                guard let detail, !String(cString: detail.assumingMemoryBound(to: CChar.self)).hasPrefix("--") else { return 0 }
+                trace.lock.withLock { trace.started = AudioCaptureClock.nowNanos() }
+            } else if let writer = sqlite3_db_handle(stmt), sqlite3_get_autocommit(writer) == 1 {
+                let id = sqlite3_last_insert_rowid(writer)
+                trace.lock.withLock {
+                    if let began = trace.started { trace.times[id] = .init(began: began, completed: AudioCaptureClock.nowNanos()) }
+                    trace.started = nil
+                }
+            }
+            return 0
+        }, Unmanaged.passUnretained(self).toOpaque())
+        if code != SQLITE_OK { throw DraftTestError.missingReceipt }
+    }
+}
