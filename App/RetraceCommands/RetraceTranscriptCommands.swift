@@ -37,7 +37,7 @@ actor RetraceTranscriptCommands {
         } else { nativeCursor = nil }
         let page = try await reader.getContextPage(from: query.from, to: query.to, source: query.source,
             limit: query.limit ?? 20, before: nativeCursor, query: query.query)
-        let quality = try await coordinator.companion().preferredRevisions(for: page.entries)
+        let quality = try await coordinator.savedQuality(for: page.entries)
         var exported: [RetraceJSON] = []
         var pending: [(UUID, Selection)] = []
         var seenQuality = Set<String>()
@@ -121,7 +121,7 @@ actor RetraceTranscriptCommands {
     }
     private func checkedQuality(_ selected: [(UUID, Selection)]) async throws -> [Int64: CompanionSpeakerPresentation] {
         guard !selected.isEmpty else { return [:] }
-        let quality = try await coordinator.companion().preferredRevisions(for: selected.map { $0.1.row })
+        let quality = try await coordinator.savedQuality(for: selected.map { $0.1.row })
         for (_, selection) in selected {
             let current = try quality[selection.row.id].map(TranscriptPreparation.revisionID)
             guard current == selection.qualityRevision else { throw RetraceCommandError.revisionConflict }

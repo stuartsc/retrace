@@ -1011,8 +1011,20 @@ public actor ServiceContainer {
         return owner
     }
 
-    /// Called by the coordinator's coalesced initializer. Neither construction nor settings reads
-    /// activate remote delivery; only restoring an explicit saved configuration does so.
+    /// A fresh native store can serve saved drafts before a speaker library exists.
+    func hasStoredSpeakerHistory() throws -> Bool {
+        let path = URL(fileURLWithPath: storageConfig.expandedStorageRootPath)
+            .appendingPathComponent("context/companion/delivery").path
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            if errno == ENOENT { return false }
+            throw CompanionError.unsafeStorage
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else { throw CompanionError.unsafeStorage }
+        return true
+    }
+
+    /// Only an explicitly saved configuration activates remote delivery.
     func companionOwners(recall: ProgressiveRecallService,
                          policy: @escaping @Sendable () async throws -> Void) async throws
         -> (CompanionController, CompanionSettingsService) {

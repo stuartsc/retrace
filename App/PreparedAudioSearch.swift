@@ -9,6 +9,7 @@ extension AppCoordinator {
         let lower = ranges.count == 1 ? ranges.first?.start : nil
         let upper = ranges.count == 1 ? ranges.first?.end : nil
         do {
+            guard try await hasStoredSpeakerHistory() else { return original }
             let owner = try await companion()
             let enriched = try await owner.searchSpeakerPresentations(query: query.text, from: lower, to: upper,
                 limit: min(100, max(1, query.limit)), matchExpression: match, oldestFirst: query.sortOrder == .oldestFirst)
@@ -71,7 +72,7 @@ extension AppCoordinator {
     public func resolvePreparedAudioSearchHit(_ hit: AudioSearchHit) async throws -> AudioSearchHit {
         guard let expected = hit.enrichment else {
             _ = try await resolveAudioSearchHit(hit)
-            let current = try await companion().preferredRevisions(for: [hit.record])
+            let current = try await savedQuality(for: [hit.record])
             guard current[hit.record.id] == nil else { throw AudioSearchError.changed }
             return hit
         }

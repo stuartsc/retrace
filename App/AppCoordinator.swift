@@ -970,6 +970,20 @@ public actor AppCoordinator {
         try await prepareCompanionOwners().0
     }
 
+    func hasStoredSpeakerHistory() async throws -> Bool {
+        try await services.hasStoredSpeakerHistory()
+    }
+
+    func savedQuality(for rows: [AudioTranscription]) async throws -> [Int64: CompanionSpeakerPresentation] {
+        guard !rows.isEmpty, try await services.hasStoredSpeakerHistory() else { return [:] }
+        return try await companion().preferredRevisions(for: rows)
+    }
+
+    func savedQuality(for references: [V23TranscriptReference]) async throws -> [Int64: CompanionSpeakerPresentation] {
+        guard !references.isEmpty, try await services.hasStoredSpeakerHistory() else { return [:] }
+        return try await companion().preferredRevisions(for: references)
+    }
+
     public func companionTurnPlayback() async throws -> CompanionTurnPlayback {
         guard !commandAccessClosed else { throw CompanionError.closed }
         if let companionTurnPlaybackOwner { return companionTurnPlaybackOwner }
@@ -2593,7 +2607,7 @@ public actor AppCoordinator {
             }, speaker: { try await self.companion().speakerPresentation(jobID: $0) },
             contextRanges: try await contextRanges(),
             turn: { try await self.companion().resolveTurn($0) },
-            preferredRevisions: { try await self.companion().preferredRevisions(for: $0) })
+            preferredRevisions: { try await self.savedQuality(for: $0) })
     }
 
     /// Search for text across all captured frames
