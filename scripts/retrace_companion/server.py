@@ -115,6 +115,23 @@ def make_server(address, root, token, *, connection_seconds=30):
             ):
                 self.reply(401, encode({"reason": "unauthorized"}))
                 return
+            if self.command == "GET" and self.path == "/v1/audio-worker":
+                from .execution import worker_status
+
+                # The listener has already verified/initialised this path. A
+                # two-second dashboard poll only needs one read-only SELECT.
+                try:
+                    uri = (root / "delivery.sqlite").resolve().as_uri() + "?mode=ro"
+                    with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as db:
+                        answer = worker_status(db)
+                except sqlite3.Error:
+                    answer = {
+                        "version": 1,
+                        "state": "unavailable",
+                        "reason": "worker_offline",
+                    }
+                self.reply(200, encode(answer))
+                return
             match = re.fullmatch(
                 r"/v1/(jobs|objects|results|acks|status|grants|revocations)/([0-9a-f]{64})",
                 self.path,

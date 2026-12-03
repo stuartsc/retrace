@@ -20,6 +20,62 @@ public extension CompanionTransport {
     func registerUnpublishedJob(id: String, data: Data) async throws {}
     func processingStatus() async -> CompanionProcessingStatus? { nil }
 }
+
+/// Delivery can work while the speech runtime is broken. This probe reads only a
+/// bounded, categorical health receipt and never opens the outbox or recorded media.
+protocol CompanionWorkerReporting: Sendable {
+    func probeWorker() async throws -> CompanionWorkerReadiness
+    func localWorkerFault() async -> CompanionLocalWorkerFault?
+}
+
+extension CompanionWorkerReporting {
+    func localWorkerFault() async -> CompanionLocalWorkerFault? { nil }
+}
+
+enum CompanionWorkerReadiness: Equatable, Sendable {
+    case ready, checking, workerOffline, unsupported, unauthorised, invalid
+    case unavailable(CompanionLocalWorkerFault)
+
+    static func read(status: Int, data: Data) -> Self {
+        if status == 401 || status == 403 { return .unauthorised }
+        if status == 404 { return .unsupported }
+        struct Receipt: Decodable { let version: Int; let state: String; let reason: String? }
+        guard status == 200, data.count <= 1_024,
+              let value = try? JSONDecoder().decode(Receipt.self, from: data), value.version == 1 else { return .invalid }
+        switch (value.state, value.reason) {
+        case ("ready", nil): return .ready
+        case ("checking", nil): return .checking
+        case ("unavailable", "worker_offline"): return .workerOffline
+        case ("unavailable", let reason?):
+            return CompanionLocalWorkerFault(rawValue: reason).map(Self.unavailable) ?? .invalid
+        default: return .invalid
+        }
+    }
+
+    var notice: String? {
+        switch self {
+        case .ready: return nil
+        case .checking: return "Other Mac is checking its quality worker"
+        case .workerOffline: return "Other Mac quality worker is offline"
+        case .unsupported: return "Other Mac needs a worker update to verify speech processing"
+        case .unauthorised: return "Other Mac rejected the companion credentials"
+        case .invalid: return "Other Mac returned an invalid worker health check"
+        case .unavailable(let fault): return "Other Mac quality worker · " + fault.healthDescription
+        }
+    }
+}
+
+extension CompanionLocalWorkerFault {
+    var healthDescription: String {
+        switch self {
+        case .runtimeMissing: return "speech runtime missing"
+        case .dependencyMismatch: return "dependency mismatch"
+        case .embeddingMismatch: return "speaker model mismatch"
+        case .modelMismatch: return "speech model mismatch"
+        case .fixtureFailed: return "inference check failed"
+        }
+    }
+}
 public struct CompanionMediaObject: Sendable {
     public let sha256: String
     public let data: Data

@@ -227,7 +227,9 @@ def validate_job(job):
     identifier(job["sourceStoreID"])
     timestamp(job["observedAt"])
     kind = job["kind"]
-    if kind not in {"context", "speaker"} or set(job) != {
+    if kind not in {"context", "speaker"} or set(job) - (
+        {"processingStage"} if kind == "speaker" else set()
+    ) != {
         "version",
         "kind",
         "sourceStoreID",
@@ -294,8 +296,11 @@ def validate_speaker(speaker, store):
     shape(
         speaker,
         {"sourceIdentity", "firstPassText", "firstPassReferences", "media"},
-        {"firstPassSourceIdentity"},
+        {"firstPassSourceIdentity", "source"},
     )
+    source = speaker.get("source", "microphone")
+    if source not in ("microphone", "system"):
+        raise CompanionError("invalid_audio_source")
     identity = speaker["sourceIdentity"]
     shape(
         identity,
@@ -345,7 +350,7 @@ def validate_speaker(speaker, store):
             },
             store,
         )
-        if reference["source"] != "microphone" or reference["rowID"] in row_ids:
+        if reference["source"] != source or reference["rowID"] in row_ids:
             raise CompanionError("invalid_first_pass_reference")
         row_ids.add(reference["rowID"])
     media = speaker["media"]
@@ -478,9 +483,12 @@ def validate_result(result, job, job_id):
                 "automaticNamesCalibrated",
                 "modelFingerprint",
             },
+            {"source"},
         )
         if (
-            enrichment["sourceIdentity"] != job["speaker"]["sourceIdentity"]
+            enrichment.get("source", "microphone")
+            != job["speaker"].get("source", "microphone")
+            or enrichment["sourceIdentity"] != job["speaker"]["sourceIdentity"]
             or enrichment["firstPassSHA256"]
             != hashlib.sha256(job["speaker"]["firstPassText"].encode()).hexdigest()
         ):

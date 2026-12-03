@@ -20,7 +20,7 @@ from .contract import (
     publish_result,
     validate_result,
 )
-from .outlook_backend import OutlookBackend
+from .readiness import EXIT_CODES, WorkerFault, probe
 from .speakers import align_words
 
 
@@ -50,7 +50,10 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="retrace-worker-") as temporary:
             wav = Path(temporary) / "window.wav"
             decode_window(job, args.media, wav)
-            backend = OutlookBackend(args.outlook)
+            try:
+                backend = probe(args.outlook)
+            except WorkerFault as error:
+                return EXIT_CODES[error.reason]
             prepared = backend.transcribe(wav, job.sample_count / 16_000)
             segments = align_words(
                 prepared.pop("words"), prepared.pop("turns"), job_id=job.identifier

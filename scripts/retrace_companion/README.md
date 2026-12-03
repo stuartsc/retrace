@@ -98,7 +98,7 @@ that asserts `automaticNamesCalibrated: true`.
 
 ## Manual host commands
 
-Use the already installed primary-Mac Outlook environment. `runtime-pins.json`
+Use the independent per-host [Retrace worker runtime](../audio_worker/README.md#run-explicitly-on-the-primary-host). Set `RETRACE_WORKER_PYTHON` to its printed interpreter path. `runtime-pins.json`
 records the package versions and model snapshot/file hashes observed read-only on
 21 October 2026. Model loading uses verified local paths, `local_files_only=True`,
 `trust_remote_code=False`, and offline environment flags. It never uses Outlook's
@@ -107,13 +107,22 @@ generic embedding selector, which can select a cloud provider.
 ```sh
 # Supply RETRACE_COMPANION_TOKEN securely in the launch environment; do not put
 # the token in a command argument, source file, log, or MCP configuration.
-PYTHONPATH=scripts /Users/stuartbond/outlook/.venv/bin/python -m retrace_companion \
+PYTHONPATH=scripts "$RETRACE_WORKER_PYTHON" -m retrace_companion \
   serve --root /private/retrace-companion
 
 # A separate explicitly owned process performs inference. --once performs one pass.
-PYTHONPATH=scripts /Users/stuartbond/outlook/.venv/bin/python -m retrace_companion \
+PYTHONPATH=scripts "$RETRACE_WORKER_PYTHON" -m retrace_companion \
   worker --root /private/retrace-companion --outlook /Users/stuartbond/outlook
 ```
+
+The candidate's authenticated `GET /v1/audio-worker` returns version 1, a
+state (`checking`, `ready` or `unavailable`), and a categorical reason on
+failure. A missing or stale heartbeat expires after five seconds. Audio
+claims and execution grants require a successful startup inference fixture.
+Context requests use their existing independent path. During contention the
+worker serves the newest fifteen minutes of quality audio first and reserves
+every fourth eligible audio claim for its oldest waiting quality recording.
+Explicit repair requests yield to quality requests.
 
 The deployed instance uses owned LaunchAgents; stopping the worker process
 ends its model work. App shutdown cancels and joins its local HTTP/import work;
@@ -143,9 +152,9 @@ available. A failed context import cannot alter recording or canonical transcrip
 ## Verification
 
 ```sh
-PYTHONPATH=scripts /Users/stuartbond/outlook/.venv/bin/python \
+PYTHONPATH=scripts "$RETRACE_WORKER_PYTHON" \
   -m unittest discover -s scripts/retrace_companion/tests -v
-PYTHONPATH=scripts /Users/stuartbond/outlook/.venv/bin/python \
+PYTHONPATH=scripts "$RETRACE_WORKER_PYTHON" \
   -m unittest discover -s scripts/audio_worker/tests -v
 ruff check scripts/retrace_companion scripts/audio_worker
 ruff format --check scripts/retrace_companion scripts/audio_worker
@@ -233,7 +242,7 @@ The separate authored native smoke is reproducible from the checkout root, after
 other native tests have finished:
 
 ```sh
-/usr/bin/nice -n 15 /Users/stuartbond/outlook/.venv/bin/python \
+/usr/bin/nice -n 15 "$RETRACE_WORKER_PYTHON" \
   docs/fixtures/phased-audio-20261113/smoke_authored_quality.py
 ```
 

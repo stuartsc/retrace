@@ -1,0 +1,632 @@
+{
+  "contextPinsSHA256": "f0a877f189a48b14f28b89d3b7969bb4607b4225ce2c2dc34848335ebd1850e5",
+  "embeddingDimensions": 256,
+  "embeddingModelID": "pyannote/wespeaker-voxceleb-resnet34-LM",
+  "fixture": {
+    "file": "readiness.wav",
+    "frames": 48000,
+    "requiredWords": [
+      "blue",
+      "proposal",
+      "draft"
+    ],
+    "sha256": "219f45e81868debd31b2d248fa6769facdae1f4b069212724421c18ae41ffbed"
+  },
+  "modelPinsSHA256": "a7a4c11d5a47165841b88d2f23bc78155ca878879a733d6f24659edc99ef2b5a",
+  "packages": {
+    "aiohappyeyeballs": {
+      "version": "2.7.1",
+      "wheels": [
+        "9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472"
+      ]
+    },
+    "aiohttp": {
+      "version": "3.14.5",
+      "wheels": [
+        "a2c473a355f9239efcb72c92d5abfd8fcdb0cc78c8e9af607e72ca12dbb36593",
+        "d51db97c96384fbfcaf8f4c65922183a68b94f891c3c10c862ef5f6df2adbb1f",
+        "efc21a454892828368b11c2c780de0ff8bc991f73f6b99c6b66e56205470929b"
+      ]
+    },
+    "aiosignal": {
+      "version": "1.4.0",
+      "wheels": [
+        "053243f8b92b990551949e63930a839ff0cf0b0ebbe0597b0f3fb19e1a0fe82e"
+      ]
+    },
+    "alembic": {
+      "version": "1.20.1",
+      "wheels": [
+        "9970712cfb81ea26c8658d378aaa5b8f6ff9146e5bb111d70497c164016cf598"
+      ]
+    },
+    "asteroid-filterbanks": {
+      "version": "0.4.0",
+      "wheels": [
+        "4932ac8b6acc6e08fb87cbe8ece84215b5a74eee284fe83acf3540a72a02eaf5"
+      ]
+    },
+    "attrs": {
+      "version": "26.1.0",
+      "wheels": [
+        "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"
+      ]
+    },
+    "certifi": {
+      "version": "2026.11.20",
+      "wheels": [
+        "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"
+      ]
+    },
+    "charset-normalizer": {
+      "version": "3.5.3",
+      "wheels": [
+        "01b35bec964b92b89bdf94adf931d2e80a15f1c7b93bf850b4430cca23f7a2a2",
+        "84356c7b7ddf090e3e4692cb99fc820e6189b5f6662ca7e8589f41095cc8efca",
+        "96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132"
+      ]
+    },
+    "cloudpickle": {
+      "version": "3.1.3",
+      "wheels": [
+        "1654f4f18e416447210a63c5c25a135d65a292156aa5fa519dfa4baf7726dddb"
+      ]
+    },
+    "colorlog": {
+      "version": "6.12.0",
+      "wheels": [
+        "30d392604e9110045a2c2aeefc27d7a017abbab63f3a8aee594eac0801df784e"
+      ]
+    },
+    "contourpy": {
+      "version": "1.3.3",
+      "wheels": [
+        "23416f38bfd74d5d28ab8429cc4d63fa67d5068bd711a85edb1c3fb0c3e2f381"
+      ]
+    },
+    "cycler": {
+      "version": "0.12.1",
+      "wheels": [
+        "85cef7cff222d8644161529808465972e51340599459b8ac3ccbac5a854e0d30"
+      ]
+    },
+    "einops": {
+      "version": "0.8.2",
+      "wheels": [
+        "54058201ac7087911181bfec4af6091bb59380360f069276601256a76af08193"
+      ]
+    },
+    "filelock": {
+      "version": "4.3.2",
+      "wheels": [
+        "02a8801bc6b2a80921bf3d7895c63084d53bae2a3c86783adce5ae2b89a1825b"
+      ]
+    },
+    "fonttools": {
+      "version": "4.69.1",
+      "wheels": [
+        "1b7a214d39cd38e9904c4302ef3f3987c72c1a36577d91c04efa718cb61252b2",
+        "20e9dfac71694d9eeae48bb53c877bdf43b914794d69a769940728a1929cc835"
+      ]
+    },
+    "frozenlist": {
+      "version": "1.8.0",
+      "wheels": [
+        "09474e9831bc2b2199fad6da3c14c7b0fbdd377cce9d3d77131be28906cb7d84",
+        "0c18a16eab41e82c295618a77502e17b195883241c563b00f0aa5106fc4eaa0d",
+        "fa47e444b8ba08fffd1c18e8cdb9a75db1b6a27f17507522834ad13ed5922b93"
+      ]
+    },
+    "fsspec": {
+      "version": "2026.9.0",
+      "wheels": [
+        "8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f"
+      ]
+    },
+    "googleapis-common-protos": {
+      "version": "1.76.0",
+      "wheels": [
+        "59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac"
+      ]
+    },
+    "grpcio": {
+      "version": "1.86.0",
+      "wheels": [
+        "9940acd2a95d461ebe1943ed42b80a035069cf5821fa79a743ba1cd82065a240"
+      ]
+    },
+    "hf-xet": {
+      "version": "1.8.0",
+      "wheels": [
+        "3e8934784425781f0f779b91044df441f3a7af4dab47375d7e3aeaecbb8eecb4"
+      ]
+    },
+    "huggingface-hub": {
+      "version": "0.36.2",
+      "wheels": [
+        "48f0c8eac16145dfce371e9d2d7772854a4f591bcb56c9cf548accf531d54270"
+      ]
+    },
+    "idna": {
+      "version": "3.20",
+      "wheels": [
+        "ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c"
+      ]
+    },
+    "jinja2": {
+      "version": "3.1.6",
+      "wheels": [
+        "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67"
+      ]
+    },
+    "joblib": {
+      "version": "1.6.0",
+      "wheels": [
+        "3dbbf9f6e4b592a2357b854608e980fe6390d131d7a82f011a377ef2ebef7aba"
+      ]
+    },
+    "julius": {
+      "version": "0.2.8",
+      "wheels": [
+        "6891235cbc355e629d839f87489bff8ca46e57a0e7cc35abb909c7a2aa538c25"
+      ]
+    },
+    "kiwisolver": {
+      "version": "1.5.1",
+      "wheels": [
+        "b3d78f7bb2b9d9a30345be1474b9aaa8685430b54afb51ba3639b5c6c11e9ed6",
+        "dc1a26b8e53395a01c2c611e58602fa47461f136fba7cd5542e6db6d64be1839"
+      ]
+    },
+    "lightning": {
+      "version": "2.6.6",
+      "wheels": [
+        "2bcbd6ee840071cd076c7dc9953d7ac1040df92f1c5fa76583aae644f037ab85"
+      ]
+    },
+    "lightning-utilities": {
+      "version": "0.15.3",
+      "wheels": [
+        "6c55f1bee70084a1cbeaa41ada96e4b3a0fea5909e844dd335bd80f5a73c5f91"
+      ]
+    },
+    "llvmlite": {
+      "version": "0.50.0",
+      "wheels": [
+        "818b3d4845ac8e126e23cb500867570d0602a42a43e67b14acec31f046e03130"
+      ]
+    },
+    "mako": {
+      "version": "1.4.3",
+      "wheels": [
+        "723296007c870bfd6b3f0c3230dba7198096e5269297ebf5e4eff9e7ffa39d4f"
+      ]
+    },
+    "markdown-it-py": {
+      "version": "4.3.0",
+      "wheels": [
+        "7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa"
+      ]
+    },
+    "markupsafe": {
+      "version": "3.0.4",
+      "wheels": [
+        "7d3391b2188d18737cb2fa147028b1096236eaa7e156446c650a489fa2cadc91"
+      ]
+    },
+    "matplotlib": {
+      "version": "3.11.2",
+      "wheels": [
+        "c27e577ece613ea12a0790e00b4eb80d901c59a3e16cad474f31d8b1529690b9"
+      ]
+    },
+    "mdurl": {
+      "version": "0.1.2",
+      "wheels": [
+        "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8"
+      ]
+    },
+    "mlx": {
+      "version": "0.29.3",
+      "wheels": [
+        "0ffdf1f171c903adeaa688210ba39063059b102f3dcc52a64c2200d95d237f15"
+      ]
+    },
+    "mlx-metal": {
+      "version": "0.29.3",
+      "wheels": [
+        "27b5a4d905202a71e84d9fd559ea0236813f6f960ef494e5cafe9c45df4c9d7c"
+      ]
+    },
+    "mlx-whisper": {
+      "version": "0.4.3",
+      "wheels": [
+        "6b82b6597a994643a3e5496c7bc229a672e5ca308458455bfe276e76ae024489"
+      ]
+    },
+    "more-itertools": {
+      "version": "11.2.1",
+      "wheels": [
+        "35a7377edd1dd6608dcb2cdf534ded55ea32d49448875ad042cd3f879fb1ded0"
+      ]
+    },
+    "mpmath": {
+      "version": "1.3.0",
+      "wheels": [
+        "a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c"
+      ]
+    },
+    "multidict": {
+      "version": "7.2.1",
+      "wheels": [
+        "08ea94663d9e7c25d14d78222f7aee906c472d4837766bec62477c38f6e419dc",
+        "0d852d3d9638f852158d7de7200dd77f7ff8d77fc8f3d396032f3d847883f631",
+        "fd24c4425fdb8e822601335602375c6d0cb020f7a368e1d5842eb7925a9c8748"
+      ]
+    },
+    "narwhals": {
+      "version": "2.30.0",
+      "wheels": [
+        "b46b33de7b34d75af41bfcb1e1c4cebf9f0426e2c5d1a72a88e57adae9ffefba"
+      ]
+    },
+    "networkx": {
+      "version": "3.6.1",
+      "wheels": [
+        "d47fbf302e7d9cbbb9e2555a0d267983d2aa476bac30e90dfbe5669bd57f3762"
+      ]
+    },
+    "numba": {
+      "version": "0.68.1",
+      "wheels": [
+        "fb83f1043e53753503d303036065990ff48fe0ef901e897153f57b2aec12c38d"
+      ]
+    },
+    "numpy": {
+      "version": "2.4.6",
+      "wheels": [
+        "110f8b71aacb688ec69062bb7f6938a0f8acb01b7c1c4beb453c65b6d234584d"
+      ]
+    },
+    "opentelemetry-api": {
+      "version": "1.45.3",
+      "wheels": [
+        "7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf"
+      ]
+    },
+    "opentelemetry-exporter-http-transport": {
+      "version": "0.66b3",
+      "wheels": [
+        "6816f65f30d5ea6e3d89ead9d17a5e3f7553cb45af2e820c42d16a19f6ec59ed"
+      ]
+    },
+    "opentelemetry-exporter-otlp": {
+      "version": "1.45.3",
+      "wheels": [
+        "8d4d4b9e88cabbecf714016fb307067250b0d2ca5b8a06faf297594a016d6c8d"
+      ]
+    },
+    "opentelemetry-exporter-otlp-common": {
+      "version": "0.66b3",
+      "wheels": [
+        "3e0e1880e48b709352b0f902034d8c557ffb3258540f2337fb00e37281fbcac0"
+      ]
+    },
+    "opentelemetry-exporter-otlp-proto-common": {
+      "version": "1.45.3",
+      "wheels": [
+        "6e063da136fe9a1df233eebcb528146c09c887d7e3a17df3c60c68d7d3dca3d3"
+      ]
+    },
+    "opentelemetry-exporter-otlp-proto-grpc": {
+      "version": "1.45.3",
+      "wheels": [
+        "636cc0eea9e89e747e555e47a36f5f32e0ed15d331b7e16df4f4e53a197ad378"
+      ]
+    },
+    "opentelemetry-exporter-otlp-proto-http": {
+      "version": "1.45.3",
+      "wheels": [
+        "47ab5cfa0957f9fb606c02700d32fb7d76c93a95ed2a4ed3acacb477ff5743d6"
+      ]
+    },
+    "opentelemetry-proto": {
+      "version": "1.45.3",
+      "wheels": [
+        "2d73eba02afff4d353d07b6c185762cdbf7af8376dd9a6674296e32a9992e6d2"
+      ]
+    },
+    "opentelemetry-sdk": {
+      "version": "1.45.3",
+      "wheels": [
+        "0d6b4bbcdbc9ef2c1bda5dfcbdd7a57e9a7d2ed36318e31ac7df48bfb46f235d"
+      ]
+    },
+    "opentelemetry-semantic-conventions": {
+      "version": "0.66b3",
+      "wheels": [
+        "49efda5c92de23ea4e4b52307ec920eebbcab5b77a1b036321371f5a6f75f005"
+      ]
+    },
+    "optuna": {
+      "version": "5.1.0",
+      "wheels": [
+        "aba6a73d32e4ccf58c00ea70a60bf5bcece6b34defb024474dddd0962dc070b1"
+      ]
+    },
+    "packaging": {
+      "version": "26.4",
+      "wheels": [
+        "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+      ]
+    },
+    "pandas": {
+      "version": "3.1.2",
+      "wheels": [
+        "2f3e8dfbf4d71b4a149fbe0a3a1b9ce36f37b516da96fb48fe10ed519ab64e9d"
+      ]
+    },
+    "pillow": {
+      "version": "13.0.0",
+      "wheels": [
+        "37290fbef0c73e2d51d594eb78fded7dc7170d1c3ad0a890269e6fd8c8c4e061"
+      ]
+    },
+    "primepy": {
+      "version": "1.3",
+      "wheels": [
+        "5ed443718765be9bf7e2ff4c56cdff71b42140a15b39d054f9d99f0009e2317a"
+      ]
+    },
+    "propcache": {
+      "version": "0.5.4",
+      "wheels": [
+        "3fc24f209c1b7f7f688b66b98293954f5504279760999b58920ee12dd8471c1d",
+        "62c60aec739ed00124573cce1178138fd690c7676352d67a37328c1cf51d7468",
+        "897d1ddf6716e8f47200f7aad9a0efa6cc7586df66c6defa572f9eab379c078e"
+      ]
+    },
+    "protobuf": {
+      "version": "7.36.2",
+      "wheels": [
+        "bdb3a345d48db958e6ce1f18e508beb0cc981d64f24088427549c866cd039f1e",
+        "cbc70b17ee27e28894c7fee8bb04be1abead49e936bc70eb60052531eee2079e"
+      ]
+    },
+    "pyannote-audio": {
+      "version": "4.0.4",
+      "wheels": [
+        "f9f8f597a938789684dd3efa22b427ebb1755d172dab2049ff322bfae9cd528a"
+      ]
+    },
+    "pyannote-core": {
+      "version": "6.1.0",
+      "wheels": [
+        "44208a48a43d540b6a40c0ab07c1cb38c8deacfa3308de2608eb7dffa0e8cb88"
+      ]
+    },
+    "pyannote-database": {
+      "version": "6.3.0",
+      "wheels": [
+        "6b3991dac224a897832fafbc518f06127a6dc0a117eed746a7e573e13625865c"
+      ]
+    },
+    "pyannote-metrics": {
+      "version": "4.3.0",
+      "wheels": [
+        "a3c509323b285d2fb9476a9c76fe2c55cc82c5bf4d3cfe8faeff9e187ba0ead5"
+      ]
+    },
+    "pyannote-pipeline": {
+      "version": "4.1.0",
+      "wheels": [
+        "0f0b303a5b7cea638ce2266f14a2ea539b8bb5441e336539f878cf8d8fb78dd6"
+      ]
+    },
+    "pyannoteai-sdk": {
+      "version": "0.4.0",
+      "wheels": [
+        "36a0175978e0427f27843d690eb4d1e8ec839009ea540516d6dfcdce749cd883"
+      ]
+    },
+    "pygments": {
+      "version": "2.21.0",
+      "wheels": [
+        "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"
+      ]
+    },
+    "pyparsing": {
+      "version": "3.3.3",
+      "wheels": [
+        "ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4"
+      ]
+    },
+    "python-dateutil": {
+      "version": "4.0.0",
+      "wheels": [
+        "a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c"
+      ]
+    },
+    "pytorch-lightning": {
+      "version": "2.6.6",
+      "wheels": [
+        "71f95c7b22f25c4f91cc659e1734bcdc6c69c8b66543f2ed2d78dbe29ce2f167"
+      ]
+    },
+    "pytorch-metric-learning": {
+      "version": "2.9.0",
+      "wheels": [
+        "d51646006dc87168f00cf954785db133a4c5aac81253877248737aa42ef6432a"
+      ]
+    },
+    "pyyaml": {
+      "version": "6.0.3",
+      "wheels": [
+        "652cb6edd41e718550aad172851962662ff2681490a8a711af6a4d288dd96824"
+      ]
+    },
+    "regex": {
+      "version": "2026.12.2",
+      "wheels": [
+        "6c404ba6156adf26e28cba4909387f3830d3b9d41e328e87a63b20fcdc2bd27c",
+        "70bd15ab5eb2eaef0a5a6cd98a80b913cb24a9c1797e3e649a54f71365f4f9f9"
+      ]
+    },
+    "requests": {
+      "version": "2.34.2",
+      "wheels": [
+        "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0"
+      ]
+    },
+    "rich": {
+      "version": "15.0.0",
+      "wheels": [
+        "33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb"
+      ]
+    },
+    "safetensors": {
+      "version": "0.8.0",
+      "wheels": [
+        "c80201d22cbf405b80647a60ada77bba06c8fba2da2743ba1e89cdcc39a81f25"
+      ]
+    },
+    "scikit-learn": {
+      "version": "1.9.1",
+      "wheels": [
+        "b48b2b5b41d9c5fbafef5f37b042f61110df3318ad2a45baf57287ea5b9ba5a2"
+      ]
+    },
+    "scipy": {
+      "version": "1.17.1",
+      "wheels": [
+        "e18f12c6b0bc5a592ed23d3f7b891f68fd7f8241d69b7883769eb5d5dfb52696"
+      ]
+    },
+    "sentence-transformers": {
+      "version": "5.2.0",
+      "wheels": [
+        "aa57180f053687d29b08206766ae7db549be5074f61849def7b17bf0b8025ca2"
+      ]
+    },
+    "setuptools": {
+      "version": "81.0.0",
+      "wheels": [
+        "fdd925d5c5d9f62e4b74b30d6dd7828ce236fd6ed998a08d81de62ce5a6310d6"
+      ]
+    },
+    "sortedcontainers": {
+      "version": "2.4.0",
+      "wheels": [
+        "a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0"
+      ]
+    },
+    "sqlalchemy": {
+      "version": "2.1.9",
+      "wheels": [
+        "449fed5c2caa3b278cc57499d09db001fb3f28dc7f18affc48142aee4dcc0cdf",
+        "ed8ac76df0b6a03a9ac76dadc0d242eb47774d2f27458b35ac6a3597886177ac"
+      ]
+    },
+    "sympy": {
+      "version": "1.14.0",
+      "wheels": [
+        "e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5"
+      ]
+    },
+    "threadpoolctl": {
+      "version": "3.8.0",
+      "wheels": [
+        "f1b49c82704d50f13ffae019c727b0fa4f6791a58f48f06a09c45face1be66da"
+      ]
+    },
+    "tiktoken": {
+      "version": "0.14.0",
+      "wheels": [
+        "cd8ca1305c1c902fe42c486165f2e4808d9997625c98ffb05b9e0366d99d3948"
+      ]
+    },
+    "tokenizers": {
+      "version": "0.22.2",
+      "wheels": [
+        "1e418a55456beedca4621dbab65a318981467a2b188e982a23e117f115ce5001"
+      ]
+    },
+    "torch": {
+      "version": "2.11.0",
+      "wheels": [
+        "7b6a60d48062809f58595509c524b88e6ddec3ebe25833d6462eeab81e5f2ce4"
+      ]
+    },
+    "torch-audiomentations": {
+      "version": "0.12.0",
+      "wheels": [
+        "1b80b91d2016ccf83979622cac8f702072a79b7dcc4c2bee40f00b26433a786b"
+      ]
+    },
+    "torch-pitch-shift": {
+      "version": "1.2.5",
+      "wheels": [
+        "6f8500cbc13f1c98b11cde1805ce5084f82cdd195c285f34287541f168a7c6a7"
+      ]
+    },
+    "torchaudio": {
+      "version": "2.11.0",
+      "wheels": [
+        "492dd64645e9d0bb843e94f1d9a4d1e31426262ffc594fafecc1697df9df5eb9"
+      ]
+    },
+    "torchcodec": {
+      "version": "0.11.1",
+      "wheels": [
+        "47db9696c694c74186c5a861dbf4e5390788355f2586a1fa6af68ad56e6f1ed4"
+      ]
+    },
+    "torchmetrics": {
+      "version": "1.9.0",
+      "wheels": [
+        "bfdcbff3dd1d96b3374bb2496eb39f23c4b28b8a845b6a18c313688e0d2d9ca1"
+      ]
+    },
+    "tqdm": {
+      "version": "4.70.1",
+      "wheels": [
+        "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73"
+      ]
+    },
+    "transformers": {
+      "version": "4.57.6",
+      "wheels": [
+        "4c9e9de11333ddfe5114bc872c9f370509198acf0b87a832a0ab9458e2bd0550"
+      ]
+    },
+    "typing-extensions": {
+      "version": "4.16.0",
+      "wheels": [
+        "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"
+      ]
+    },
+    "tzdata": {
+      "version": "2026.6",
+      "wheels": [
+        "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec"
+      ]
+    },
+    "urllib3": {
+      "version": "2.8.0",
+      "wheels": [
+        "0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3"
+      ]
+    },
+    "yarl": {
+      "version": "1.25.1",
+      "wheels": [
+        "564fdc7085d2245ab84f88882fdb1d6ac0723124bff6ded35bfb1c00f812630d",
+        "681c758b0490f9e96b78e5fa8e8dc6e648e9185bb6eaebe73183c33ea0c445f3",
+        "9d693bf4bf534e9ba3ae2780cfd577f5135629f7b5ac653490859d0b77864865"
+      ]
+    }
+  },
+  "platform": "arm64-darwin",
+  "python": "3.11.16",
+  "version": 1
+}

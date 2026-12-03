@@ -3,79 +3,147 @@ import Darwin
 import Dispatch
 import Shared
 
-/// One explicitly configured child. No listener and no mutation of Outlook's host role.
+public enum CompanionLocalWorkerFault: String, Error, Sendable {
+    case runtimeMissing = "runtime_missing"
+    case dependencyMismatch = "dependency_mismatch"
+    case embeddingMismatch = "embedding_mismatch"
+    case modelMismatch = "model_mismatch"
+    case fixtureFailed = "fixture_failed"
+
+    static func exit(_ code: Int32) -> Self? {
+        switch code {
+        case 20: return .runtimeMissing
+        case 21: return .dependencyMismatch
+        case 22: return .embeddingMismatch
+        case 23: return .modelMismatch
+        case 24: return .fixtureFailed
+        default: return nil
+        }
+    }
+}
+
 public struct CompanionLocalExecutor: Sendable {
-    public let python: URL
+    public let python: URL?
     public let scripts: URL
     public let outlook: URL
     public let governor: any BackgroundProcessingProtocol
-    public init(python: URL, scripts: URL, outlook: URL, governor: any BackgroundProcessingProtocol) {
-        self.python = python; self.scripts = scripts; self.outlook = outlook; self.governor = governor
+    public init(python: URL?, scripts: URL, outlook: URL, governor: any BackgroundProcessingProtocol) {
+        self.python = python
+        self.scripts = scripts
+        self.outlook = outlook
+        self.governor = governor
     }
-    public func execute(root: URL, jobID: String, onAdmitted: @escaping @Sendable () async throws -> Void = {}, admission: @escaping @Sendable () throws -> Void = {}) async throws -> Data {
+
+    public func execute(root: URL, jobID: String, onAdmitted: @escaping @Sendable () async throws -> Void = {},
+                        admission: @escaping @Sendable () throws -> Void = {}) async throws -> Data {
         try CompanionBounds.digest(jobID)
+        guard let python, FileManager.default.isExecutableFile(atPath: python.path) else {
+            throw CompanionLocalWorkerFault.runtimeMissing
+        }
         return try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) {
             let permit = BackgroundProcessingContext.permit!
-            try await onAdmitted()
             try BackgroundProcessingContext.checkCancellation()
             let task = Task.detached(priority: .utility) {
-                let process = Process()
-                process.executableURL = python
-                process.arguments = ["-m", "retrace_companion.local_job", "--root", root.path,
-                    "--job", jobID, "--outlook", outlook.path, "--threads", String(permit.threadCount)]
+                let child = Process()
+                child.executableURL = python
+                child.arguments = ["-sP", "-m", "retrace_companion.local_job", "--root", root.path,
+                    "--job", jobID, "--outlook", outlook.path, "--threads", String(permit.threadCount), "--wait-for-claim"]
                 var environment = ProcessInfo.processInfo.environment
+                environment.removeValue(forKey: "PYTHONHOME")
                 environment["PYTHONPATH"] = scripts.path
-                environment["HF_HUB_OFFLINE"] = "1"; environment["TRANSFORMERS_OFFLINE"] = "1"
-                process.environment = environment
-                process.standardInput = FileHandle.nullDevice
-                process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+                environment["PYTHONNOUSERSITE"] = "1"
+                environment["HF_HUB_OFFLINE"] = "1"
+                environment["TRANSFORMERS_OFFLINE"] = "1"
+                child.environment = environment
+                let commands = Pipe(), status = Pipe()
+                child.standardInput = commands.fileHandleForReading
+                child.standardOutput = status.fileHandleForWriting
+                child.standardError = FileHandle.nullDevice
+                let statusFD = status.fileHandleForReading.fileDescriptor
+                let commandFD = commands.fileHandleForWriting.fileDescriptor
+                guard fcntl(statusFD, F_SETFL, O_NONBLOCK) == 0,
+                      fcntl(commandFD, F_SETNOSIGPIPE, 1) == 0 else { throw CompanionError.unavailable }
                 try admission()
-                try process.run()
-                let childPID = process.processIdentifier
-                guard childPID > 1 else { throw CompanionError.unavailable }
-                var cancelled = false
-                while process.isRunning {
-                    do { try admission() } catch { permit.cancellation.cancel() }
-                    if permit.cancellation.isCancelled || Task.isCancelled {
-                        cancelled = true
-                        // local_job creates its own group before spawning any decoder.
-                        _ = Darwin.kill(-process.processIdentifier, SIGTERM); process.terminate()
-                        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
-                        while process.isRunning && ContinuousClock.now < deadline { await Self.waitForGroupTick() }
-                        if process.isRunning { _ = Darwin.kill(-process.processIdentifier, SIGKILL); _ = Darwin.kill(process.processIdentifier, SIGKILL) }
-                        break
-                    }
-                    try? await Task.sleep(for: .milliseconds(100))
+                do { try child.run() } catch { throw CompanionLocalWorkerFault.runtimeMissing }
+                try? commands.fileHandleForReading.close()
+                try? status.fileHandleForWriting.close()
+                defer {
+                    try? commands.fileHandleForWriting.close()
+                    try? status.fileHandleForReading.close()
                 }
-                process.waitUntilExit()
-                // A decoder may outlive the Python leader; do not release the
-                // governor permit until the owned process group has drained.
-                let group = -childPID
-                if Darwin.kill(group, 0) == 0 {
-                    _ = Darwin.kill(group, SIGTERM)
-                    let grace = ContinuousClock.now.advanced(by: .seconds(1))
-                    while Darwin.kill(group, 0) == 0 && ContinuousClock.now < grace { await Self.waitForGroupTick() }
-                    while Darwin.kill(group, 0) == 0 {
-                        _ = Darwin.kill(group, SIGKILL)
-                        await Self.waitForGroupTick()
+                let pid = child.processIdentifier
+                guard pid > 1 else { throw CompanionError.unavailable }
+                var claimed = false
+                let deadline = ContinuousClock.now.advanced(by: .seconds(180))
+                do {
+                    while child.isRunning {
+                        try admission()
+                        if permit.cancellation.isCancelled || Task.isCancelled { throw CancellationError() }
+                        if !claimed {
+                            if ContinuousClock.now >= deadline { throw CompanionLocalWorkerFault.fixtureFailed }
+                            var signal: UInt8 = 0
+                            let count = Darwin.read(statusFD, &signal, 1)
+                            if count == 1 {
+                                guard signal == 82 else { throw CompanionLocalWorkerFault.fixtureFailed }
+                                try await onAdmitted()
+                                try admission()
+                                guard !permit.cancellation.isCancelled, !Task.isCancelled else { throw CancellationError() }
+                                var go: UInt8 = 71
+                                guard Darwin.write(commandFD, &go, 1) == 1 else { throw CompanionError.unavailable }
+                                claimed = true
+                            } else if count < 0 && errno != EAGAIN && errno != EINTR {
+                                throw CompanionLocalWorkerFault.fixtureFailed
+                            }
+                        }
+                        try await Task.sleep(for: .milliseconds(50))
                     }
+                } catch {
+                    await Self.join(child, pid: pid, stop: true)
+                    throw error
                 }
-                if cancelled { throw CancellationError() }
-                guard process.terminationStatus == 0 else { throw CompanionError.unavailable }
-                let path = root.appendingPathComponent("execution-results/\(jobID).json")
-                let info = try path.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey, .isRegularFileKey])
+                await Self.join(child, pid: pid, stop: false)
+                if let fault = CompanionLocalWorkerFault.exit(child.terminationStatus) { throw fault }
+                guard claimed, child.terminationStatus == 0 else {
+                    if !claimed { throw CompanionLocalWorkerFault.fixtureFailed }
+                    throw CompanionError.unavailable
+                }
+                let result = root.appendingPathComponent("execution-results/\(jobID).json")
+                let info = try result.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey, .isRegularFileKey])
                 guard info.isSymbolicLink != true, info.isRegularFile == true, let size = info.fileSize,
                       size > 0, size <= 2 * 1024 * 1024 else { throw CompanionError.unsafeStorage }
-                return try Data(contentsOf: path)
+                return try Data(contentsOf: result)
             }
             return try await withTaskCancellationHandler { try await task.value }
                 onCancel: { permit.cancellation.cancel(); task.cancel() }
         }
     }
-    private static func waitForGroupTick() async {
+
+    private static func join(_ process: Process, pid: pid_t, stop: Bool) async {
+        if stop && process.isRunning {
+            _ = Darwin.kill(-pid, SIGTERM)
+            process.terminate()
+            let grace = ContinuousClock.now.advanced(by: .seconds(1))
+            while process.isRunning && ContinuousClock.now < grace { await tick() }
+            if process.isRunning {
+                _ = Darwin.kill(-pid, SIGKILL)
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+        process.waitUntilExit()
+        if Darwin.kill(-pid, 0) == 0 {
+            _ = Darwin.kill(-pid, SIGTERM)
+            let grace = ContinuousClock.now.advanced(by: .seconds(1))
+            while Darwin.kill(-pid, 0) == 0 && ContinuousClock.now < grace { await tick() }
+            while Darwin.kill(-pid, 0) == 0 {
+                _ = Darwin.kill(-pid, SIGKILL)
+                await tick()
+            }
+        }
+    }
+
+    private static func tick() async {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(20)) { continuation.resume() }
         }
     }
-
 }

@@ -59,7 +59,7 @@ def audio_request(job):
     return {
         "version": 2,
         "storeID": job["sourceStoreID"],
-        "source": "microphone",
+        "source": source.get("source", "microphone"),
         "recordingGeneration": identity["recordingGeneration"],
         "continuityID": identity["continuityID"],
         "startSample": identity["startSample"],
@@ -107,7 +107,7 @@ class Processor:
             encode(
                 {
                     "stage": job.get("processingStage", "quality"),
-                    "recipe": "mlx-large-v3-pyannote-selective-normalised-v1",
+                    "recipe": "mlx-large-v3-pyannote-separate-repair-v2",
                     "pins": Path(__file__)
                     .parents[1]
                     .joinpath("audio_worker/runtime-pins.json")
@@ -136,7 +136,9 @@ class Processor:
 
                 score = getattr(self.audio, "last_average_logprob", None)
                 # Keep the second-pass candidate even if the selective retry fails.
-                if needs_repair(prepared, score):
+                if job.get("processingStage") == "repair" and needs_repair(
+                    prepared, score
+                ):
                     quality = dict(prepared)
                     try:
                         repaired, repaired_score = self.audio.repair(
@@ -184,6 +186,11 @@ class Processor:
                 validate_audio_result(result, parsed)
                 publish_result(cache, audio_id, result)
         return {
+            **(
+                {"source": job["speaker"]["source"]}
+                if "source" in job["speaker"]
+                else {}
+            ),
             "sourceIdentity": job["speaker"]["sourceIdentity"],
             "firstPassSHA256": hashlib.sha256(
                 job["speaker"]["firstPassText"].encode()
@@ -205,38 +212,59 @@ def run_worker(root, outlook, once=False):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise CompanionError("worker_already_running") from error
+        from .execution import report_worker_state
+        from .worker_health import liveness
+
+        report_worker_state(queue.db, "checking")
         queue.recover_interrupted()
-        processor = Processor(root, outlook)
-        while True:
-            from .execution import heartbeat
-
-            heartbeat(queue.db)
-            work = queue.claim()
-            if work:
-                try:
-                    if work["request"]["kind"] == "speaker":
-                        from .execution import supervised
-
-                        publish_file(
-                            root / "request-archive" / (work["jobID"] + ".json"),
-                            encode(work["request"]),
-                        )
-                        result = supervised(queue, work, outlook)
-                    else:
-                        result = processor.process(work["jobID"], work["request"])
-                    queue.complete(work["jobID"], encode(result))
-                except Exception as error:
-                    # Never expose paths, model diagnostics or captured text through status.
-                    reason = (
-                        str(error)
-                        if isinstance(error, CompanionError)
-                        else type(error).__name__
-                    )
-                    queue.fail(work["jobID"], reason)
-            if once:
-                return
-            if not work:
-                time.sleep(1)
+        with liveness(queue):
+            serve_queue(queue, outlook, once)
     finally:
         os.close(descriptor)
         queue.close()
+
+
+def serve_queue(queue, outlook, once):
+    from audio_worker.readiness import WorkerFault
+    from .execution import report_worker_state
+    from .worker_health import check_primary
+
+    root = queue.root
+    next_check = 0
+    processor = Processor(root, outlook)
+    while True:
+        if time.monotonic() >= next_check:
+            ready = check_primary(queue.db, outlook)
+            # Success is bound to the life of this exclusively locked
+            # worker; each native child still validates its frozen models.
+            next_check = float("inf") if ready else time.monotonic() + 60
+        work = queue.claim()
+        if work:
+            try:
+                if work["request"]["kind"] == "speaker":
+                    from .execution import supervised
+
+                    publish_file(
+                        root / "request-archive" / (work["jobID"] + ".json"),
+                        encode(work["request"]),
+                    )
+                    result = supervised(queue, work, outlook)
+                else:
+                    result = processor.process(work["jobID"], work["request"])
+                queue.complete(work["jobID"], encode(result))
+            except WorkerFault as fault:
+                report_worker_state(queue.db, "unavailable", fault.reason)
+                next_check = time.monotonic() + 60
+                queue.fail(work["jobID"], fault.reason)
+            except Exception as error:
+                # Never expose paths, model diagnostics or captured text through status.
+                reason = (
+                    str(error)
+                    if isinstance(error, CompanionError)
+                    else type(error).__name__
+                )
+                queue.fail(work["jobID"], reason)
+        if once:
+            return
+        if not work:
+            time.sleep(1)

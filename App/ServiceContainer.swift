@@ -917,7 +917,7 @@ public actor ServiceContainer {
         let saves = await audioProcessing.recordingSaves
         let preparation = await audioProcessing.preparationStatus
         let companion = await companionOwner?.status()
-        let notice = companion?.state == .offline ? "Quality worker offline" : companion?.processing?.message
+        let notice = companion?.qualityWorkerNotice ?? companion?.processing?.message
         return .init(runtime: runtime, microphoneLastSavedAt: saves.dates[.microphone],
                      systemLastSavedAt: saves.dates[.system], recordingSaveFailures: saves.failures,
                      workerNotice: notice, pendingBySource: preparation?.pendingBySource ?? [:],

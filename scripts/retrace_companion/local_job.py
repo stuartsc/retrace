@@ -83,10 +83,34 @@ def main():
     parser.add_argument("--outlook", type=Path, required=True)
     parser.add_argument("--threads", type=int, choices=range(1, 5), default=1)
     parser.add_argument("--remote", action="store_true")
+    parser.add_argument("--wait-for-claim", action="store_true")
     args = parser.parse_args()
     if not args.remote:
         os.setsid()
     digest(args.job)
+    if args.wait_for_claim and args.remote:
+        parser.error("the local readiness handshake cannot be used for a remote lease")
+    from audio_worker.readiness import EXIT_CODES, WorkerFault, load_backend, probe
+
+    ready_backend = None
+    if args.wait_for_claim or not args.remote:
+        # Reserve the original stdout pipe for one byte. Native model libraries
+        # may print progress or diagnostics; keep these off the control channel.
+        signal_fd = os.dup(1) if args.wait_for_claim else None
+        try:
+            if signal_fd is not None:
+                os.dup2(2, 1)
+            try:
+                ready_backend = probe(args.outlook, local=True, threads=args.threads)
+            except WorkerFault as error:
+                raise SystemExit(EXIT_CODES[error.reason]) from None
+            if signal_fd is not None:
+                os.write(signal_fd, b"R")
+                if os.read(0, 1) != b"G":
+                    raise SystemExit(2)
+        finally:
+            if signal_fd is not None:
+                os.close(signal_fd)
     with remote_monitor(args.root, args.job) if args.remote else nullcontext():
         # Only a pre-published request in the private receiver layout is accepted.
         data = read_private(
@@ -98,12 +122,19 @@ def main():
         validate_job(job)
         if job["kind"] != "speaker":
             raise ValueError("local_audio_only")
-        result = Processor(
+        processor = Processor(
             args.root,
             args.outlook,
             local_governed=not args.remote,
             threads=args.threads,
-        ).process(args.job, job)
+        )
+        if args.remote:
+            try:
+                ready_backend, _ = load_backend(args.outlook, threads=args.threads)
+            except WorkerFault as error:
+                raise SystemExit(EXIT_CODES[error.reason]) from None
+        processor.audio = ready_backend
+        result = processor.process(args.job, job)
         destination = args.root / "execution-results"
         destination.mkdir(mode=0o700, exist_ok=True)
         publish_file(destination / (args.job + ".json"), encode(result))

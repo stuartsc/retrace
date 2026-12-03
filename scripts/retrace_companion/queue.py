@@ -430,22 +430,80 @@ class CompanionQueue:
         )
 
     def claim(self):
+        from .execution import lease_clock, worker_status
+
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            row = self.db.execute(
-                "SELECT id,payload FROM jobs WHERE state='pending' AND retry_after<=? AND NOT EXISTS(SELECT 1 FROM execution_grants g WHERE g.job_id=jobs.id AND (g.revoked=1 OR g.deadline<=?)) ORDER BY observed DESC,id LIMIT 1",
-                (time.time(), time.monotonic()),
-            ).fetchone()
-            if row:
+            now = time.time()
+            ready = worker_status(self.db)["state"] == "ready"
+            # Metadata only. The active inbox is bounded at publication; archived
+            # payloads and captured strings never leave SQLite during selection.
+            rows = self.db.execute(
+                """
+                SELECT id, observed, EXISTS(SELECT 1 FROM job_objects o WHERE o.job_id=j.id) AS audio,
+                       coalesce(json_extract(CAST(payload AS TEXT), '$.processingStage'), 'quality') AS stage
+                FROM jobs j WHERE state='pending' AND retry_after<=?
+                    AND NOT EXISTS (SELECT 1 FROM execution_grants g WHERE g.job_id=j.id
+                                    AND (g.revoked!=0 OR g.deadline<=?))
+                    AND (? OR NOT EXISTS (SELECT 1 FROM job_objects o WHERE o.job_id=j.id))
+                ORDER BY observed DESC,id""",
+                (now, lease_clock(), ready),
+            ).fetchall()
+            selected = self._next_eligible(rows, now)
+            if selected is None:
+                result = None
+            else:
+                job_id = selected["id"]
+                payload = self.db.execute(
+                    "SELECT payload FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()[0]
+                result = {"jobID": job_id, "request": decode(payload, MAX_JOB)}
                 self.db.execute(
                     "UPDATE jobs SET state='running',attempts=attempts+1 WHERE id=?",
-                    (row[0],),
+                    (job_id,),
                 )
             self.db.execute("COMMIT")
+            return result
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
-        return {"jobID": row[0], "request": decode(row[1], MAX_JOB)} if row else None
+
+    def _next_eligible(self, rows, now):
+        # Within the audio lane, old speech reserves every fourth eligible
+        # claim. Context remains available even if audio readiness failed.
+        audio = [r for r in rows if r["audio"]]
+        contexts = [r for r in rows if not r["audio"]]
+        if not audio:
+            return contexts[0] if contexts else None
+        quality = [r for r in audio if r["stage"] == "quality"]
+        recent_cutoff = (now - 15 * 60) * 1000
+        recent = [r for r in quality if r["observed"] >= recent_cutoff]
+        older = [r for r in quality if r["observed"] < recent_cutoff]
+        row = self.db.execute(
+            "SELECT recent FROM audio_queue_fairness WHERE singleton=1"
+        ).fetchone()
+        streak = row[0] if row else 0
+        if recent and not (older and streak >= 3):
+            candidate = recent[0]
+        elif older:
+            candidate = older[-1]
+        else:
+            candidate = audio[-1]  # Only repair jobs remain.
+        if (
+            contexts
+            and contexts[0]["observed"] > candidate["observed"]
+            and not (older and streak >= 3)
+        ):
+            return contexts[0]
+        streak = (
+            min(3, streak + 1) if recent and older and candidate is recent[0] else 0
+        )
+        self.db.execute(
+            """INSERT INTO audio_queue_fairness VALUES(1,?) ON CONFLICT(singleton)
+            DO UPDATE SET recent=excluded.recent""",
+            (streak,),
+        )
+        return candidate
 
     def request(self, job_id):
         digest(job_id)

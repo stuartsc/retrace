@@ -40,15 +40,20 @@ final class CompanionWorkspaceModel: ObservableObject {
     func refreshStatus() async {
         do {
             let status = try await service().status()
-            processing = status.processing
-            switch status.state {
-            case .unconfigured: title = "Companion not configured"
-            case .offline: title = "Companion offline · \(status.pendingCount) pending"
-            case .ready: title = status.pendingCount == 0 ? "Companion connected" : "Companion · \(status.pendingCount) pending"
-            case .suspended: title = "Companion suspended"
-            case .closed: title = "Companion closed"
-            }
+            applyStatus(status)
         } catch { title = "Companion unavailable"; processing = nil }
+    }
+
+    private func applyStatus(_ status: CompanionControllerStatus) {
+        processing = status.processing
+        switch status.state {
+        case .unconfigured: title = "Companion not configured"
+        case .connecting: title = "Checking companion connection"
+        case .offline: title = "Companion offline · \(status.pendingCount) pending"
+        case .ready: title = status.pendingCount == 0 ? "Companion connected" : "Companion · \(status.pendingCount) pending"
+        case .suspended: title = "Companion suspended"
+        case .closed: title = "Companion closed"
+        }
     }
 
     func playTurn(_ reference: CompanionTurnReference) {
@@ -97,13 +102,7 @@ final class CompanionWorkspaceModel: ObservableObject {
             let status = await owner.status()
             try Task.checkCancellation()
             guard generation == token else { return }
-            switch status.state {
-            case .unconfigured: title = "Companion not configured"
-            case .offline: title = "Companion offline · \(status.pendingCount) pending"
-            case .ready: title = status.pendingCount == 0 ? "Companion connected" : "Companion · \(status.pendingCount) pending"
-            case .suspended: title = "Companion suspended"
-            case .closed: title = "Companion closed"
-            }
+            applyStatus(status)
             // Delivery configuration does not determine whether locally retained
             // speaker evidence is readable. The App-owned catalog applies current
             // source/policy checks without activating a companion connection.

@@ -401,6 +401,10 @@ class CompanionTests(unittest.TestCase):
         }
 
     def finish(self, job_id):
+        from retrace_companion.execution import heartbeat, report_worker_state
+
+        heartbeat(self.queue.db)
+        report_worker_state(self.queue.db, "ready")
         job = self.queue.request(job_id)
         self.assertEqual(self.queue.claim()["jobID"], job_id)
         result = {

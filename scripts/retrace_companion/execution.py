@@ -15,11 +15,23 @@ import subprocess
 import sys
 import time
 
+from audio_worker.readiness import EXIT_CODES, REASONS, WorkerFault, locked_runtime
+
 from .contract import CompanionError, digest, shape
 
 MAX_LEASE = 120
 CLOCK_ALLOWANCE = 5
 JOIN_ALLOWANCE = 5
+
+
+def lease_clock():
+    # Darwin's time.monotonic() wraps mach_absolute_time (excludes sleep).
+    # Both the watchdog and the receiver must expire a grant across sleep.
+    if sys.platform == "darwin":
+        return time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
 
 
 def initialize(db):
@@ -30,11 +42,38 @@ def initialize(db):
         "CREATE TABLE IF NOT EXISTS execution_worker(singleton INTEGER PRIMARY KEY, heartbeat REAL NOT NULL)"
     )
 
+    db.execute("""CREATE TABLE IF NOT EXISTS audio_worker_state(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL, reason TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS audio_queue_fairness(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), recent INTEGER NOT NULL)""")
+
+
+def report_worker_state(db, state, reason=None):
+    if (
+        state not in ("ready", "checking", "unavailable")
+        or (state == "unavailable") != (reason in REASONS)
+        or (state != "unavailable" and reason is not None)
+    ):
+        raise ValueError("invalid_worker_state")
+    db.execute(
+        """INSERT INTO audio_worker_state VALUES(1,?,?) ON CONFLICT(singleton)
+        DO UPDATE SET state=excluded.state,reason=excluded.reason""",
+        (state, reason),
+    )
+
+
+def worker_status(db):
+    row = db.execute("""SELECT s.state,s.reason,w.heartbeat FROM audio_worker_state s
+        JOIN execution_worker w USING(singleton) WHERE s.singleton=1""").fetchone()
+    if not row or not 0 <= lease_clock() - row[2] <= 5:
+        return {"version": 1, "state": "unavailable", "reason": "worker_offline"}
+    return {"version": 1, "state": row[0], "reason": row[1]}
+
 
 def heartbeat(db):
     db.execute(
         "INSERT INTO execution_worker VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET heartbeat=excluded.heartbeat",
-        (time.monotonic(),),
+        (lease_clock(),),
     )
 
 
@@ -51,16 +90,13 @@ def grant(db, job_id, value):
         or abs(time.time() - issued) > CLOCK_ALLOWANCE
     ):
         raise CompanionError("invalid_execution_grant")
-    worker = db.execute(
-        "SELECT heartbeat FROM execution_worker WHERE singleton=1"
-    ).fetchone()
-    if worker is None or not 0 <= time.monotonic() - worker[0] <= 5:
-        raise CompanionError("lease_worker_unavailable")
     db.execute("BEGIN IMMEDIATE")
     try:
+        if worker_status(db)["state"] != "ready":
+            raise CompanionError("lease_worker_unavailable")
         db.execute(
             "DELETE FROM execution_grants WHERE deadline<? AND job_id NOT IN(SELECT id FROM jobs)",
-            (time.monotonic(),),
+            (lease_clock(),),
         )
         if (
             db.execute("SELECT count(*) FROM execution_grants").fetchone()[0] >= 256
@@ -75,7 +111,7 @@ def grant(db, job_id, value):
         ).fetchone()
         if current and (current[0] != value["attempt"] or current[2] == 1):
             raise CompanionError("execution_fenced")
-        deadline = time.monotonic() + seconds
+        deadline = lease_clock() + seconds
         db.execute(
             "INSERT INTO execution_grants VALUES(?,?,?,0) ON CONFLICT(job_id) DO UPDATE SET deadline=excluded.deadline,revoked=0",
             (job_id, value["attempt"], deadline),
@@ -98,7 +134,7 @@ def permitted(db, job_id):
     row = db.execute(
         "SELECT deadline,revoked FROM execution_grants WHERE job_id=?", (job_id,)
     ).fetchone()
-    return row is None or (not row[1] and time.monotonic() < row[0])
+    return row is None or (not row[1] and lease_clock() < row[0])
 
 
 def revoke(db, job_id, attempt):
@@ -151,6 +187,21 @@ def stop_and_join(process):
     process.wait()
 
 
+def worker_environment():
+    from pathlib import Path
+
+    env = os.environ.copy()
+    env.pop("PYTHONHOME", None)
+    env.update(
+        PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+        PYTHONNOUSERSITE="1",
+        HF_HUB_OFFLINE="1",
+        TRANSFORMERS_OFFLINE="1",
+        PYANNOTE_METRICS_ENABLED="0",
+    )
+    return env
+
+
 def supervised(queue, work, outlook):
     """Models live in a child so lease expiry can stop even blocked native calls."""
     from .contract import MAX_RESULT, decode
@@ -163,7 +214,8 @@ def supervised(queue, work, outlook):
     output.parent.mkdir(mode=0o700, exist_ok=True)
     process = subprocess.Popen(
         [
-            sys.executable,
+            str(locked_runtime()[0] / "bin/python"),
+            "-sP",
             "-m",
             "retrace_companion.local_job",
             "--root",
@@ -174,6 +226,7 @@ def supervised(queue, work, outlook):
             str(outlook),
             "--remote",
         ],
+        env=worker_environment(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -181,10 +234,12 @@ def supervised(queue, work, outlook):
     )
     try:
         while process.poll() is None:
-            heartbeat(queue.db)
             if not permitted(queue.db, job_id):
                 raise CompanionError("execution_expired")
             time.sleep(0.1)
+        for reason, status in EXIT_CODES.items():
+            if process.returncode == status:
+                raise WorkerFault(reason)
         if process.returncode != 0 or not permitted(queue.db, job_id):
             raise CompanionError("execution_failed")
         return decode(read_private(output, MAX_RESULT), MAX_RESULT)

@@ -24,12 +24,43 @@ public struct CompanionProcessingStatus: Sendable {
     }
 }
 public struct CompanionControllerStatus: Sendable {
-    public enum State: String, Sendable { case unconfigured, ready, offline, suspended, closed }
+    public enum State: String, Sendable { case unconfigured, connecting, ready, offline, suspended, closed }
     public let state: State
     public let pendingCount: Int
     /// Cancellation cannot retract an object already admitted to the transport.
     public let partialDeliveryPossible: Bool
     public var processing: CompanionProcessingStatus? = nil
+    public var qualityWorkerNotice: String? = nil
+}
+
+struct CompanionWorkerHealth: Sendable {
+    private var receipt: CompanionWorkerReadiness?
+    private var lostContactAt: ContinuousClock.Instant?
+    private var localFault: CompanionLocalWorkerFault?
+
+    mutating func record(_ result: CompanionWorkerReadiness?, localFault: CompanionLocalWorkerFault?,
+                         at now: ContinuousClock.Instant) {
+        self.localFault = localFault
+        receipt = result
+        if result != nil { lostContactAt = nil }
+        else if lostContactAt == nil { lostContactAt = now }
+    }
+
+    func connection(at now: ContinuousClock.Instant) -> CompanionControllerStatus.State {
+        if let lostContactAt { return lostContactAt.duration(to: now) >= .seconds(30) ? .offline : .connecting }
+        return receipt == nil ? .connecting : .ready
+    }
+
+    func notice(at now: ContinuousClock.Instant) -> String? {
+        var notices: [String] = []
+        if let localFault { notices.append("This Mac quality worker · " + localFault.healthDescription) }
+        switch connection(at: now) {
+        case .connecting: notices.append("Checking the other Mac’s connection")
+        case .offline: notices.append("Other Mac unreachable for at least 30 seconds")
+        default: if let remote = receipt?.notice { notices.append(remote) }
+        }
+        return notices.isEmpty ? nil : notices.joined(separator: " / ")
+    }
 }
 
 /// One App-owned companion lifetime. Views and MCP share this owner; no view creates a worker.
@@ -74,6 +105,7 @@ public actor CompanionController {
     private var terminal = false
     private var observer: UUID?
     private var observedRevisions: [UUID: UUID] = [:]
+    private var workerHealth: CompanionWorkerHealth?
     private var cached = CompanionControllerStatus(state: .unconfigured, pendingCount: 0, partialDeliveryPossible: false)
 
     public init(storageRoot: URL, nativeStoreID: UUID, databasePath: String, adapter: DataAdapter,
@@ -123,7 +155,11 @@ public actor CompanionController {
         if signal.invalidated && !terminal {
             return .init(state: .suspended, pendingCount: cached.pendingCount, partialDeliveryPossible: session != nil)
         }
-        return cached
+        guard let workerHealth, session != nil, !terminal else { return cached }
+        let now = ContinuousClock.now
+        return .init(state: workerHealth.connection(at: now), pendingCount: cached.pendingCount,
+                     partialDeliveryPossible: cached.partialDeliveryPossible, processing: cached.processing,
+                     qualityWorkerNotice: workerHealth.notice(at: now))
     }
 
     public nonisolated func checkConfigurationReservation(_ reservation: UUID) throws {
@@ -232,7 +268,17 @@ public actor CompanionController {
         try Task.checkCancellation(); try gate.check(generation)
         signal.reset(); signal.refreshAll()
         cached = .init(state: .ready, pendingCount: 0, partialDeliveryPossible: false)
-        loop = Task { await self.run(generation: generation) }
+        let worker = transport as? any CompanionWorkerReporting
+        workerHealth = worker.map { _ in CompanionWorkerHealth() }
+        loop = Task {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await self.run(generation: generation) }
+                if let worker {
+                    group.addTask { await self.monitorWorker(worker, generation: generation) }
+                }
+                await group.waitForAll()
+            }
+        }
         signal.install(loop)
         await metric("configured", "ready")
     }
@@ -241,6 +287,7 @@ public actor CompanionController {
         // Retain the retiring capability until every waiter has joined cleanup. If close
         // fails, a later retry still owns the service/reader that need to be drained.
         if let session { retiringSession = session; self.session = nil }
+        workerHealth = nil
         if let loop { retiringLoop = loop; self.loop = nil }
         let old = retiringSession, oldLoop = retiringLoop
         oldLoop?.cancel()
@@ -257,6 +304,25 @@ public actor CompanionController {
             retiringSession = nil; retiringLoop = nil; stopping = nil
         } catch { stopping = nil; throw error }
     }
+    /// Keeping this outside the delivery loop lets a failed worker appear in Live
+    /// even when a media read, outbox retry or source revalidation is still running.
+    private func monitorWorker(_ worker: any CompanionWorkerReporting, generation: UUID) async {
+        let clock = ContinuousClock()
+        while !Task.isCancelled, session?.generation == generation {
+            let started = clock.now
+            let value: CompanionWorkerReadiness?
+            do {
+                try gate.check(generation)
+                value = try await worker.probeWorker()
+            } catch is CancellationError { return }
+            catch { value = nil }
+            let local = await worker.localWorkerFault()
+            guard !Task.isCancelled, session?.generation == generation, (try? gate.check(generation)) != nil else { return }
+            workerHealth?.record(value, localFault: local, at: started)
+            do { try await clock.sleep(until: started.advanced(by: .seconds(2))) } catch { return }
+        }
+    }
+
     private func run(generation: UUID) async {
         while !Task.isCancelled {
             guard let session, session.generation == generation else { return }

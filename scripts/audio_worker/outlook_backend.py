@@ -49,8 +49,6 @@ def preflight(
     cache = cache or Path.home() / ".cache/huggingface/hub"
     for name, pin in pins["models"].items():
         root = cache / ("models--" + name.replace("/", "--"))
-        if (root / "refs/main").read_text().strip() != pin["revision"]:
-            raise JobError("model_revision_changed")
         for filename, expected in pin["files"].items():
             if _hash(root / "snapshots" / pin["revision"] / filename) != expected:
                 raise JobError("model_bytes_changed")
@@ -234,7 +232,9 @@ class OutlookBackend:
         ]
         return sum(scores) / len(scores) if scores else None
 
-    def transcribe(self, wav: Path, duration: float) -> dict[str, Any]:
+    def transcribe(
+        self, wav: Path, duration: float, *, deterministic: bool = False
+    ) -> dict[str, Any]:
         import mlx_whisper
         import numpy as np
 
@@ -244,7 +244,8 @@ class OutlookBackend:
         result = mlx_whisper.transcribe(
             str(wav),
             path_or_hf_repo=str(model),
-            language=None,
+            language="en" if deterministic else None,
+            **({"temperature": 0.0} if deterministic else {}),
             task="transcribe",
             verbose=None,
             word_timestamps=True,

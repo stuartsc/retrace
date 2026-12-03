@@ -4,7 +4,15 @@ import unittest
 from unittest.mock import patch
 
 from retrace_companion.contract import CompanionError
-from retrace_companion.execution import grant, heartbeat, initialize, permitted, revoke
+from retrace_companion.execution import (
+    grant,
+    heartbeat,
+    initialize,
+    lease_clock,
+    permitted,
+    revoke,
+    report_worker_state,
+)
 
 
 class ExecutionTests(unittest.TestCase):
@@ -15,6 +23,7 @@ class ExecutionTests(unittest.TestCase):
         self.job = "a" * 64
         self.attempt = "b" * 64
         heartbeat(self.db)
+        report_worker_state(self.db, "ready")
 
     def tearDown(self):
         self.db.close()
@@ -28,11 +37,11 @@ class ExecutionTests(unittest.TestCase):
         }
 
     def test_monotonic_expiry_ignores_wall_clock_jump(self):
-        with patch("retrace_companion.execution.time.monotonic", return_value=50):
+        with patch("retrace_companion.execution.lease_clock", return_value=50):
             heartbeat(self.db)
             grant(self.db, self.job, self.request())
         with (
-            patch("retrace_companion.execution.time.monotonic", return_value=171),
+            patch("retrace_companion.execution.lease_clock", return_value=171),
             patch("retrace_companion.execution.time.time", return_value=0),
         ):
             self.assertFalse(permitted(self.db, self.job))
@@ -139,6 +148,7 @@ class ExecutionQueueTests(unittest.TestCase):
                 job = fixture.job(observed=1_800_000_000_000 + index)
                 identifier = fixture.publish(job)
                 heartbeat(fixture.queue.db)
+                report_worker_state(fixture.queue.db, "ready")
                 grant(
                     fixture.queue.db,
                     identifier,
@@ -193,6 +203,7 @@ class WatchdogProcessTests(unittest.TestCase):
             initialize(db)
             db.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY,state TEXT)")
             heartbeat(db)
+            report_worker_state(db, "ready")
             grant(
                 db,
                 "a" * 64,
@@ -213,7 +224,7 @@ class WatchdogProcessTests(unittest.TestCase):
                 self.assertTrue(select.select([read_fd], [], [], 5)[0])
                 self.assertEqual(os.read(read_fd, 1), b"1")
                 db.execute(
-                    "UPDATE execution_grants SET deadline=?", (time.monotonic() - 1,)
+                    "UPDATE execution_grants SET deadline=?", (lease_clock() - 1,)
                 )
                 self.assertEqual(owner.wait(timeout=5), -signal.SIGKILL)
             finally:
@@ -237,6 +248,7 @@ class WatchdogProcessTests(unittest.TestCase):
             initialize(db)
             db.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY,state TEXT)")
             heartbeat(db)
+            report_worker_state(db, "ready")
             grant(
                 db,
                 "a" * 64,

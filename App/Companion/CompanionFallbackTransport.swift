@@ -10,7 +10,7 @@ protocol CompanionLeaseTransport: CompanionTransport {
 /// Durable remote-first audio routing. A lease is issued before any remote job
 /// publication; local takeover waits for revocation/join or the bounded grant expiry.
 /// Legacy context requests retain their existing remote transport.
-public actor CompanionFallbackTransport: CompanionTransport {
+public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerReporting {
     private struct Assignment: Codable {
         let attempt: String
         var submitted = false
@@ -32,6 +32,10 @@ public actor CompanionFallbackTransport: CompanionTransport {
     private var assignments: [String: Assignment] = [:]
     private var leaseDeadlines: [String: ContinuousClock.Instant] = [:]
     private var unavailableSince: ContinuousClock.Instant?
+    private var remoteWorker: CompanionWorkerReadiness?
+    private var verifiedUntil: ContinuousClock.Instant?
+    private var localFault: CompanionLocalWorkerFault?
+    private var retryLocalAt: ContinuousClock.Instant?
     private var closed = false
     private var ownerLock: Int32?
     private var localWork: (id: String, task: Task<Void, Never>)?
@@ -93,6 +97,34 @@ public actor CompanionFallbackTransport: CompanionTransport {
         assignments[id] = value
     }
     private func failed() { if unavailableSince == nil { unavailableSince = now() }; phase = .waitingForRemote }
+    private var canGrantAudioWork: Bool {
+        guard remote is any CompanionWorkerReporting else { return true }
+        return remoteWorker == .ready && verifiedUntil.map { now() <= $0 } == true
+    }
+
+    func localWorkerFault() async -> CompanionLocalWorkerFault? { localFault }
+    func probeWorker() async throws -> CompanionWorkerReadiness {
+        guard !closed else { throw CompanionError.closed }
+        guard let reporter = remote as? any CompanionWorkerReporting else { return .unsupported }
+        do {
+            let report = try await reporter.probeWorker()
+            try Task.checkCancellation()
+            guard !closed else { throw CompanionError.closed }
+            if report == .ready {
+                if remoteWorker != .ready { unavailableSince = nil }
+                verifiedUntil = now().advanced(by: .seconds(5))
+            } else {
+                verifiedUntil = nil
+                failed()
+            }
+            remoteWorker = report
+            return report
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            if !closed, !Task.isCancelled { remoteWorker = nil; verifiedUntil = nil; failed() }
+            throw error
+        }
+    }
     public func bindCatalogue(_ id: UUID) async throws { try initialize(); catalogueID = id }
     public func registerUnpublishedJob(id: String, data: Data) async throws {
         try initialize(); try CompanionBounds.digest(id)
@@ -137,6 +169,7 @@ public actor CompanionFallbackTransport: CompanionTransport {
         queuedDates[id] = request.observedAt
         var owner = try assignment(id)
         if owner.local { return }
+        guard canGrantAudioWork else { failed(); return }
         do {
             // Persist uncertainty BEFORE the request crosses the network boundary.
             owner.submitted = true; try save(owner, id: id)
@@ -149,6 +182,7 @@ public actor CompanionFallbackTransport: CompanionTransport {
                 let bytes = try spool.read(spool.path("objects", media.sha256, suffix: ".m4a"), limit: 16 * 1024 * 1024)
                 try await remote.publishObject(sha256: media.sha256, data: bytes)
             }
+            guard canGrantAudioWork else { failed(); return }
             // Record uncertainty before the job payload can reach any peer.
             owner.publicationAttempted = true; try save(owner, id: id)
             try await remote.publishJob(id: id, data: data)
@@ -162,9 +196,14 @@ public actor CompanionFallbackTransport: CompanionTransport {
         let owner = try assignment(id)
         if !owner.local {
             do {
+                // A completed result may still be available on a reachable peer
+                // whose worker is being repaired. Never extend its execution lease.
+                guard canGrantAudioWork || (remoteWorker != nil && owner.submitted && owner.publicationAttempted != false)
+                else { throw CompanionError.unavailable }
                 let remoteResult = try await remote.result(id: id)
                 // Admission may have completed while this network read was suspended.
                 if assignments[id]?.local == true { return localResults[id] }
+                guard remoteResult != nil || canGrantAudioWork else { throw CompanionError.unavailable }
                 if let work = localWork, work.id == id { work.task.cancel(); await work.task.value; localWork = nil }
                 if let value = remoteResult { unavailableSince = nil; return value }
                 if owner.legacyRemote == true { return nil }
@@ -181,14 +220,15 @@ public actor CompanionFallbackTransport: CompanionTransport {
                 && owner.provenanceNativeStoreID == spool.nativeStoreID
             guard owner.legacyRemote != true || neverPublished else { return nil }
             guard let since = unavailableSince, since.duration(to: now()) >= .seconds(300) else { return nil }
-            let joined = (try? await remote.revokeExecution(id: id, attempt: owner.attempt)) == true
-            guard neverPublished || joined || (owner.leaseAcknowledged == true && leaseDeadlines[id].map({ now() >= $0 }) == true) else { return nil }
-
+            let expired = owner.leaseAcknowledged == true && leaseDeadlines[id].map { now() >= $0 } == true
+            if !neverPublished, !expired {
+                guard (try? await remote.revokeExecution(id: id, attempt: owner.attempt)) == true else { return nil }
+            }
         }
         let output = path("execution-results", id)
         if FileManager.default.fileExists(atPath: output.path) { return try spool.read(output, limit: 2 * 1024 * 1024) }
         if let value = localResults[id] { return value }
-        guard localWork == nil else { return nil }
+        guard localWork == nil, retryLocalAt.map({ now() >= $0 }) != false else { return nil }
         phase = .waitingForQuiet
         let executorOwner = self
         let evidenceAdmission = CompanionTransportAdmission.current
@@ -198,18 +238,25 @@ public actor CompanionFallbackTransport: CompanionTransport {
                     { try await executorOwner.claimLocal(id) },
                     { if let evidenceAdmission { try evidenceAdmission({}) } })
                 await executorOwner.finishedLocal(id, bytes: bytes)
+            } catch let fault as CompanionLocalWorkerFault {
+                await executorOwner.finishedLocal(id, bytes: nil, fault: fault)
             } catch { await executorOwner.finishedLocal(id, bytes: nil) }
         }
         localWork = (id, task)
         return nil
     }
     private func claimLocal(_ id: String) throws {
-        guard !closed, let since = unavailableSince, since.duration(to: now()) >= .seconds(300) else { throw CancellationError() }
+        guard !closed else { throw CancellationError() }
         var owner = try assignment(id)
+        if !owner.local {
+            guard let since = unavailableSince, since.duration(to: now()) >= .seconds(300) else { throw CancellationError() }
+        }
         owner.local = true; try save(owner, id: id)
+        localFault = nil; retryLocalAt = nil
         phase = .improvingTextAndSpeakers
     }
-    private func finishedLocal(_ id: String, bytes: Data?) {
+    private func finishedLocal(_ id: String, bytes: Data?, fault: CompanionLocalWorkerFault? = nil) {
+        if !closed, let fault { localFault = fault; retryLocalAt = now().advanced(by: .seconds(30)) }
         if !closed, let bytes { localResults[id] = bytes }
         if localWork?.id == id { localWork = nil }
         if bytes == nil { phase = .waitingForQuiet }

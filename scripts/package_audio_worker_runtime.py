@@ -27,7 +27,8 @@ def package(bundle: Path, source: Path) -> dict:
         if folder.is_symlink() or not folder.is_dir():
             raise ValueError("Missing worker source directory")
         for path in sorted(folder.iterdir()):
-            if path.suffix not in (".py", ".json"):
+            fixture = name == "audio_worker" and path.name == "readiness.wav"
+            if path.suffix not in (".py", ".json") and not fixture:
                 continue
             if path.is_symlink() or not path.is_file():
                 raise ValueError("Worker input must be a regular file")

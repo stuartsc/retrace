@@ -40,11 +40,27 @@ must remain available independently of this worker.
 
 ## Run explicitly on the primary host
 
-Use the verified Outlook environment; the pinned package versions intentionally
-reject another interpreter. Place private jobs/media/results in a 0700 directory.
+Each managed Mac uses its own Retrace virtual environment. Supply the locked
+arm64 CPython 3.11.16 interpreter, a wheelhouse containing the locked wheels,
+and the pinned model snapshots already present on that Mac. Provisioning is
+offline and never changes the Outlook environment. The command prints the
+interpreter path selected by the SHA-256 of `runtime-lock.json`.
 
 ```sh
-PYTHONPATH=scripts /Users/stuartbond/outlook/.venv/bin/python -m audio_worker \
+PYTHONPATH=scripts python3 -m audio_worker.prepare_runtime \
+  --python /path/to/python3.11 --wheelhouse /path/to/retrace-wheelhouse
+```
+
+Set `RETRACE_WORKER_PYTHON` to that printed path. A worker must verify all
+dependency versions, model hashes, the voice library's embedding model identity
+and dimensions, then transcribe and diarise the checked-in three-second
+synthetic fixture. The words “blue proposal draft” check the loaded recipe.
+Only a separate held-out corpus can establish speaker naming accuracy.
+Place private jobs, media and results in a directory owned by the account with
+mode 0700.
+
+```sh
+PYTHONPATH=scripts "$RETRACE_WORKER_PYTHON" -m audio_worker \
   --request /private/jobs/<sha256>.job.json \
   --media /private/media --results /private/results
 ```
@@ -56,7 +72,7 @@ Results and logs can contain private text and suggested names; keep them local.
 ## Verification
 
 ```sh
-PYTHONPATH=scripts /Users/stuartbond/outlook/.venv/bin/python \
+PYTHONPATH=scripts "$RETRACE_WORKER_PYTHON" \
   -m unittest discover -s scripts/audio_worker/tests -v
 ruff check scripts/audio_worker
 ruff format --check scripts/audio_worker

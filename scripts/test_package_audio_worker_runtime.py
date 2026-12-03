@@ -15,6 +15,10 @@ class WorkerPackagingTests(unittest.TestCase):
             (source / name / "__init__.py").write_text("")
         (source / "retrace_companion/local_job.py").write_text("# authored fixture\n")
         (source / "audio_worker/runtime-pins.json").write_text("{}\n")
+        (source / "audio_worker/readiness.wav").write_bytes(
+            b"authored packaged fixture"
+        )
+        (source / "audio_worker/private.wav").write_bytes(b"never package other media")
         (source / "audio_worker/tests").mkdir()
         (source / "audio_worker/tests/private.txt").write_text("do not package")
         bundle = root / "Candidate.app"
@@ -25,8 +29,10 @@ class WorkerPackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             source, bundle = self.fixture(Path(temporary).resolve())
             manifest = package(bundle, source)
+            self.assertIn("audio_worker/readiness.wav", manifest)
+            self.assertNotIn("audio_worker/private.wav", manifest)
             target = bundle / "Contents/Resources/AudioWorker"
-            self.assertEqual(len(manifest), 4)
+            self.assertEqual(len(manifest), 5)
             self.assertFalse((target / "audio_worker/tests").exists())
             for path, digest in manifest.items():
                 self.assertEqual(

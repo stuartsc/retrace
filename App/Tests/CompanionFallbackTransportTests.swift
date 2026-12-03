@@ -8,6 +8,53 @@ import XCTest
 /// Real private spool/catalogue and AAC files; the test seam controls only remote
 /// availability, monotonic time and the expensive inference admission boundary.
 final class CompanionFallbackTransportTests: XCTestCase {
+    func testBrokenButReachableWorkerCannotClaimAndLocalFaultIsVisibleBeforeAnyLocalClaim() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let remote = ReportedLeaseRemote(), clock = TestClock(), execution = ExecutionProbe()
+        let transport = fixture.transport(remote: remote, clock: clock) { _, _, _, _ in
+            execution.enter()
+            throw CompanionLocalWorkerFault.dependencyMismatch
+        }
+        try await transport.bindCatalogue(UUID())
+        try await transport.registerUnpublishedJob(id: fixture.id, data: fixture.request)
+        try await fixture.publish(transport)
+        let beforeProof = await remote.grants
+        XCTAssertEqual(beforeProof, 0)
+        let report = try await transport.probeWorker()
+        XCTAssertEqual(report, .unavailable(.embeddingMismatch))
+        _ = try await transport.result(id: fixture.id)
+        clock.advance(299)
+        _ = try await transport.result(id: fixture.id)
+        XCTAssertFalse(execution.entered)
+        clock.advance(1)
+        _ = try await transport.result(id: fixture.id)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await transport.localWorkerFault() == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let fault = await transport.localWorkerFault()
+        XCTAssertEqual(fault, .dependencyMismatch)
+        XCTAssertEqual(try fixture.assignment()["local"] as? Bool, false)
+        let grantsDuringFault = await remote.grants
+        XCTAssertEqual(grantsDuringFault, 0)
+        XCTAssertEqual(try Data(contentsOf: fixture.original), fixture.media)
+
+        await remote.setReady()
+        let authorised = try await transport.probeWorker()
+        XCTAssertEqual(authorised, .ready)
+        _ = try await transport.result(id: fixture.id)
+        let publications = await remote.publications
+        XCTAssertEqual(publications, 1)
+        // A lease cannot be extended using an old positive worker receipt.
+        let grantsWhileReady = await remote.grants
+        clock.advance(6)
+        _ = try await transport.result(id: fixture.id)
+        let grantsAfterExpiry = await remote.grants
+        XCTAssertEqual(grantsAfterExpiry, grantsWhileReady)
+        await transport.close()
+    }
+
     func testNewCataloguePublicationFallsBackWhenRemoteWasOfflineFromStart() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.remove() }
@@ -247,7 +294,7 @@ final class CompanionFallbackTransportTests: XCTestCase {
             try CompanionWire.validate(decoded, request: request, id: id)
             return .init(root: root, native: native, original: original, media: media, request: bytes, result: result, id: id)
         }
-        func transport(remote: LeaseRemote, clock: TestClock, execute: @escaping CompanionFallbackTransport.Execute) -> CompanionFallbackTransport {
+        func transport(remote: any CompanionLeaseTransport, clock: TestClock, execute: @escaping CompanionFallbackTransport.Execute) -> CompanionFallbackTransport {
             CompanionFallbackTransport(remote: remote, root: routing, nativeStoreID: native, execute: execute, now: { clock.now })
         }
         func publish(_ transport: CompanionFallbackTransport) async throws {
@@ -276,6 +323,21 @@ final class CompanionFallbackTransportTests: XCTestCase {
         }
         func remove() { try? FileManager.default.removeItem(at: root) }
     }
+}
+
+private actor ReportedLeaseRemote: CompanionLeaseTransport, CompanionWorkerReporting {
+    private var report = CompanionWorkerReadiness.unavailable(.embeddingMismatch)
+    private(set) var grants = 0
+    private(set) var publications = 0
+    func setReady() { report = .ready }
+    func probeWorker() async throws -> CompanionWorkerReadiness { report }
+    func publishObject(sha256: String, data: Data) {}
+    func publishJob(id: String, data: Data) { publications += 1 }
+    func result(id: String) -> Data? { nil }
+    func acknowledge(id: String, resultSHA256: String) {}
+    func grantExecution(id: String, attempt: String) -> Bool { grants += 1; return true }
+    func revokeExecution(id: String, attempt: String) -> Bool { false }
+    func close() {}
 }
 
 private actor LeaseRemote: CompanionLeaseTransport {

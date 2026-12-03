@@ -2,7 +2,7 @@ import Foundation
 import Shared
 
 /// Explicit private transport with bounded responses and generation-fenced task resume.
-public actor CompanionHTTPTransport: CompanionLeaseTransport {
+public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerReporting {
     public typealias Admission = @Sendable (_ resume: () -> Void) throws -> Void
     private let baseURL: URL
     private let token: String
@@ -60,10 +60,37 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport {
         return value.joined
     }
     public func close() { closed = true; session.invalidateAndCancel() }
-    private func send(_ method: String, resource: String, id: String, body: Data? = nil,
+    func probeWorker() async throws -> CompanionWorkerReadiness {
+        // An idle timeout can be extended by individual response bytes. Keep the
+        // whole health request bounded, including DNS, handshake and receipt.
+        try await withThrowingTaskGroup(of: CompanionWorkerReadiness.self) { group in
+            group.addTask {
+                do {
+                    let (status, bytes) = try await self.send("GET", resource: "audio-worker", id: nil,
+                        maximum: 1_024, accepted: [200, 401, 403, 404])
+                    return .read(status: status, data: bytes)
+                } catch CompanionError.invalidPayload { return .invalid }
+                catch CompanionError.transportRejected { return .invalid }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(1))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw CancellationError() }
+            return first
+        }
+    }
+    private func send(_ method: String, resource: String, id: String?, body: Data? = nil,
                       maximum: Int, accepted: Set<Int>) async throws -> (Int, Data) {
-        guard !closed else { throw CompanionError.closed }; try Task.checkCancellation(); try CompanionBounds.digest(id)
-        let url = baseURL.appendingPathComponent("v1").appendingPathComponent(resource).appendingPathComponent(id)
+        guard !closed else { throw CompanionError.closed }; try Task.checkCancellation()
+        var url = baseURL.appendingPathComponent("v1").appendingPathComponent(resource)
+        if let id {
+            try CompanionBounds.digest(id)
+            url.appendPathComponent(id)
+        } else if method != "GET" || resource != "audio-worker" {
+            throw CompanionError.invalidPayload
+        }
         var request = URLRequest(url: url); request.httpMethod = method; request.httpBody = body
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")

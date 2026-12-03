@@ -214,6 +214,39 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(request("POST", "/v1/jobs/" + job_id, data)[0], 200)
                 self.assertEqual(request("GET", "/v1/results/" + job_id)[0], 202)
                 queue = CompanionQueue(root)
+                from retrace_companion.execution import heartbeat, report_worker_state
+
+                self.assertEqual(
+                    request("GET", "/v1/audio-worker", auth="wrong")[0], 401
+                )
+                self.assertEqual(
+                    request("GET", "/v1/audio-worker"),
+                    (
+                        200,
+                        encode(
+                            {
+                                "version": 1,
+                                "state": "unavailable",
+                                "reason": "worker_offline",
+                            }
+                        ),
+                    ),
+                )
+                heartbeat(queue.db)
+                report_worker_state(queue.db, "unavailable", "dependency_mismatch")
+                self.assertEqual(
+                    request("GET", "/v1/audio-worker"),
+                    (
+                        200,
+                        encode(
+                            {
+                                "version": 1,
+                                "state": "unavailable",
+                                "reason": "dependency_mismatch",
+                            }
+                        ),
+                    ),
+                )
                 self.assertEqual(queue.claim()["jobID"], job_id)
                 result = {
                     "version": 1,
