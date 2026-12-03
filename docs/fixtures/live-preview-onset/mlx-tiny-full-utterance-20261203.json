@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 1,
+  "measuredAt": "2026-12-03T10:23:25+00:00",
+  "experiment": "Exploratory offline MLX Whisper tiny recognition of complete, oracle-trimmed Mac-audio utterances",
+  "acceptance": "Exploratory only. Capture, endpoint detection, scheduling, concurrent streams, queueing, visible rendering, energy and the release p95 were outside this measurement.",
+  "hardware": {
+    "chip": "Apple M1 Max",
+    "machine": "arm64",
+    "memoryBytes": 68719476736,
+    "macOS": "26.1",
+    "build": "25B78",
+    "mlxMetalAvailable": true,
+    "mlxDefaultDevice": "Device(gpu, 0)"
+  },
+  "runtime": {
+    "provenance": "Existing Outlook arm64 Python environment used as a developer comparison. Retrace does not depend on this environment.",
+    "packages": {
+      "python": "3.11.4",
+      "arch": "arm64",
+      "mlx": "0.31.2",
+      "mlx-metal": "0.31.2",
+      "mlx-whisper": "0.4.3",
+      "numpy": "1.26.4",
+      "tiktoken": "0.12.0"
+    },
+    "offline": "Local snapshot path, HF_HUB_OFFLINE, TRANSFORMERS_OFFLINE and an inherited macOS sandbox denying all network access. Only the synthetic fixture supplied audio.",
+    "niceIncrement": 15,
+    "cpuThreadLimits": {
+      "OMP_NUM_THREADS": 1,
+      "OPENBLAS_NUM_THREADS": 1,
+      "VECLIB_MAXIMUM_THREADS": 1
+    },
+    "transcribeModuleSHA256": "21f015e0d56c5e6194d07d86d772730940fff52d8f06d55838ae92ebccc24fbb",
+    "tokenizerSHA256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+    "melFiltersSHA256": "7450ae70723a5ef9d341e3cee628c7cb0177f36ce42c44b7ed2bf3325f0f6d4c"
+  },
+  "model": {
+    "repository": "mlx-community/whisper-tiny-mlx",
+    "snapshot": "6caf9c55601caafbe6508a8b0d216bdf4783c4e8",
+    "configSHA256": "aaff20ce8f69beddee3fe0cc1e08f4e92f58586cb9f12ba00a6f73cbfec1cb1c",
+    "weightsSHA256": "0e03a5993d6eea43b07ee2dcc772b0e4cef5bb227257dacc24bf289387d49186",
+    "weightsBytes": 74418540
+  },
+  "fixture": {
+    "file": "conversation.wav",
+    "sha256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+    "oracleFile": "oracle.json",
+    "oracleSHA256": "e6821d01a2fd9d4a4b0463447862438229208ebf8e14bf9f6604190df9d0ad82",
+    "source": "system",
+    "channelIndex": 1,
+    "sampleRateHz": 16000,
+    "sampleEncoding": "signed little-endian 16-bit PCM",
+    "voice": "Apple Karen synthetic Australian English",
+    "uniqueUtterances": 2,
+    "input": "Full labelled intervals [onsetFrame,endFrame), scaled to contiguous Float32 PCM with 1/32768. Both flanking zero frames, the first and last nonzero frame, stereo file digest, and untrimmed rendering digest were checked."
+  },
+  "method": {
+    "order": "Two fresh sequential Python processes, one per utterance. Each ran four transcriptions of the identical full clip. The first call loaded the model and the three immediate repeats reused it. Filesystem and Metal driver caches were left as found. No oracle text, hints or prior words supplied.",
+    "entryPoint": "mlx_whisper.transcribe(samples, path_or_hf_repo=local_snapshot, language=\"en\", task=\"transcribe\", temperature=0.0, condition_on_previous_text=False, word_timestamps=False, initial_prompt=None, verbose=None)",
+    "timers": "time.perf_counter_ns immediately before transcribe through mlx.core.synchronize after it returns. Imports timed separately. Script-start timing begins inside Python before loading the ML libraries. Process wall time includes startup, all four decodes, serialisation and exit.",
+    "language": "Whisper language code en. The fixture provides the accent."
+  },
+  "results": [
+    {
+      "source": "system",
+      "ordinal": 0,
+      "onsetFrame": 8000,
+      "endFrame": 29658,
+      "inputSeconds": 1.353625,
+      "inputSHA256": "53efbbee5f2b75dde9c2d5a05a095687696cdf31d9817113c34de762697e7c23",
+      "originalRenderedPCMVerified": true,
+      "trimmedZeroTailFrames": 71,
+      "reference": "Disapprove the invoice.",
+      "importsSeconds": 1.529178,
+      "runs": [
+        {
+          "run": "process-cold",
+          "iteration": 0,
+          "decoderSeconds": 0.33806,
+          "text": "Disapprove the invoice",
+          "processScriptStartToResultSeconds": 1.869312
+        },
+        {
+          "run": "warm",
+          "iteration": 1,
+          "decoderSeconds": 0.028742,
+          "text": "Disapprove the invoice"
+        },
+        {
+          "run": "warm",
+          "iteration": 2,
+          "decoderSeconds": 0.0257,
+          "text": "Disapprove the invoice"
+        },
+        {
+          "run": "warm",
+          "iteration": 3,
+          "decoderSeconds": 0.026291,
+          "text": "Disapprove the invoice"
+        }
+      ],
+      "launchedProcessWallSeconds": 2.163344,
+      "warmMedianDecoderSeconds": 0.026291
+    },
+    {
+      "source": "system",
+      "ordinal": 1,
+      "onsetFrame": 61658,
+      "endFrame": 82719,
+      "inputSeconds": 1.316312,
+      "inputSHA256": "b569af581ce725bff635a78c713c8fc3f0c590cd767d18293e924bc74465cf82",
+      "originalRenderedPCMVerified": true,
+      "trimmedZeroTailFrames": 180,
+      "reference": "Seven dollars for Keira.",
+      "importsSeconds": 1.310933,
+      "runs": [
+        {
+          "run": "process-cold",
+          "iteration": 0,
+          "decoderSeconds": 0.260628,
+          "text": "$7 for Kira",
+          "processScriptStartToResultSeconds": 1.572692
+        },
+        {
+          "run": "warm",
+          "iteration": 1,
+          "decoderSeconds": 0.025353,
+          "text": "$7 for Kira"
+        },
+        {
+          "run": "warm",
+          "iteration": 2,
+          "decoderSeconds": 0.025966,
+          "text": "$7 for Kira"
+        },
+        {
+          "run": "warm",
+          "iteration": 3,
+          "decoderSeconds": 0.024932,
+          "text": "$7 for Kira"
+        }
+      ],
+      "launchedProcessWallSeconds": 1.844709,
+      "warmMedianDecoderSeconds": 0.025353
+    }
+  ],
+  "assessment": {
+    "processColdDecoderSeconds": [
+      0.33806,
+      0.260628
+    ],
+    "warmDecoderSecondsRange": [
+      0.024932,
+      0.028742
+    ],
+    "warmDecoderMedianSeconds": 0.025833,
+    "observedOncePerDistinctUtterance": {
+      "negation_disapprove": "1/1 correct",
+      "invoice": "1/1 correct",
+      "amount_seven_dollars": "1/1 correct as $7",
+      "name_Keira": "0/1 correct spelling, returned Kira"
+    },
+    "wordErrors": {
+      "uniqueReferenceWords": 7,
+      "errors": 1,
+      "scoring": "Lowercase, ignore punctuation and expand $7 to seven dollars. Warm repeats do not increase the sample size."
+    },
+    "priorComparison": {
+      "receipt": "signed-local-windowed-20261203.json",
+      "productionMaximumInferenceSeconds": 14.363672,
+      "interpretation": "Short offline decoder durations justify a matched streaming fallback experiment. The signed run used different windows, a different model, active-user admission and real-time sample delivery. These timings cannot establish an end-to-end speedup or production p95."
+    },
+    "promotion": "Withhold promotion. Keira was misspelled. The comparison used two clean synthetic utterances, independently supplied endpoint boundaries, and no competing application workloads."
+  }
+}
