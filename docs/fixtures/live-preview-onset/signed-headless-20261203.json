@@ -1,0 +1,72 @@
+{
+  "appIdentity": "io.retrace.validation.live-preview",
+  "engine": "nativeStreaming",
+  "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+  "localeListedInstalled": true,
+  "localeReservedForIdentity": false,
+  "measuredAt": "2026-12-03T09:38:07Z",
+  "nativeEngineAvailable": true,
+  "nativeModuleStatus": "supported",
+  "os": "Version 26.1 (Build 25B78)",
+  "presentation": "Not observed. Headless benchmark has no window.",
+  "processName": "LivePreviewBenchmark",
+  "releaseLatencyGate": "Requires a separately observed in-window draw and a representative p95 population.",
+  "sampleRate": 16000,
+  "schemaVersion": 1,
+  "signing": {
+    "binarySHA256": "fe78110c8ce90936d09a8554309b99857984e04d163737a4d6a119f8010b6adc",
+    "bundleVerifiedDeepStrict": true,
+    "teamIdentifier": "CC88WZ5SQ7"
+  },
+  "sources": [
+    {
+      "attempt": "notRunExactModuleUnavailable",
+      "expectedUtterances": 2,
+      "fedFrames": 0,
+      "firstWordsObserved": 0,
+      "nonemptyUpdatesObserved": 0,
+      "ready": false,
+      "rows": [
+        {
+          "ordinal": 0,
+          "referenceFirstWord": "approve",
+          "referenceOnsetFrame": 8000,
+          "run": "cold"
+        },
+        {
+          "ordinal": 1,
+          "referenceFirstWord": "purple",
+          "referenceOnsetFrame": 57694,
+          "run": "warm"
+        }
+      ],
+      "source": "microphone",
+      "unmatchedUpdates": 0
+    },
+    {
+      "attempt": "notRunExactModuleUnavailable",
+      "expectedUtterances": 2,
+      "fedFrames": 0,
+      "firstWordsObserved": 0,
+      "nonemptyUpdatesObserved": 0,
+      "ready": false,
+      "rows": [
+        {
+          "ordinal": 0,
+          "referenceFirstWord": "disapprove",
+          "referenceOnsetFrame": 8000,
+          "run": "cold"
+        },
+        {
+          "ordinal": 1,
+          "referenceFirstWord": "seven",
+          "referenceOnsetFrame": 61658,
+          "run": "warm"
+        }
+      ],
+      "source": "system",
+      "unmatchedUpdates": 0
+    }
+  ],
+  "visibleDraws": 0
+}

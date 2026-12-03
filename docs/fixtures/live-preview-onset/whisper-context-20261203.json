@@ -1,0 +1,153 @@
+{
+  "purpose": "Isolated CPU decoding diagnostic on the labelled synthetic fixture; seconds exclude model initialisation, recording and presentation.",
+  "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+  "modelFilename": "ggml-small.bin",
+  "modelSHA256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+  "libwhisperSHA256": "8afb4558cb047ffced1b58e063b13b943c076118fc9ca21baa15e4afeb2ac35a",
+  "settings": {
+    "threads": 2,
+    "useGPU": false,
+    "language": "en",
+    "sampling": "greedy",
+    "sampleRate": 16000,
+    "noContext": true,
+    "noSpeechThreshold": 1.0,
+    "logprobThreshold": -10,
+    "entropyThreshold": 8,
+    "temperatureIncrement": 0.2,
+    "maxInitialTimestamp": 1,
+    "suppressBlank": true,
+    "suppressNonSpeechTokens": false
+  },
+  "order": "Load one model. Use the production full context (0), then 256. No warmup or repeated trials.",
+  "windows": [
+    {
+      "encoderContext": 0,
+      "source": "system",
+      "startFrame": 0,
+      "endFrame": 19200,
+      "seconds": 2.79922,
+      "decoderOutput": "Disapprove the"
+    },
+    {
+      "encoderContext": 0,
+      "source": "system",
+      "startFrame": 19200,
+      "endFrame": 38400,
+      "seconds": 2.73186,
+      "decoderOutput": "invoice."
+    },
+    {
+      "encoderContext": 0,
+      "source": "system",
+      "startFrame": 51200,
+      "endFrame": 76800,
+      "seconds": 2.87817,
+      "decoderOutput": "$7 for kids"
+    },
+    {
+      "encoderContext": 0,
+      "source": "system",
+      "startFrame": 76800,
+      "endFrame": 96000,
+      "seconds": 2.72371,
+      "decoderOutput": "0."
+    },
+    {
+      "encoderContext": 0,
+      "source": "microphone",
+      "startFrame": 0,
+      "endFrame": 19200,
+      "seconds": 2.87684,
+      "decoderOutput": "Approve the payment."
+    },
+    {
+      "encoderContext": 0,
+      "source": "microphone",
+      "startFrame": 19200,
+      "endFrame": 38400,
+      "seconds": 3.15047,
+      "decoderOutput": "[BLANK_AUDIO]"
+    },
+    {
+      "encoderContext": 0,
+      "source": "microphone",
+      "startFrame": 51200,
+      "endFrame": 76800,
+      "seconds": 3.00601,
+      "decoderOutput": "Purple banana, red banana"
+    },
+    {
+      "encoderContext": 0,
+      "source": "microphone",
+      "startFrame": 76800,
+      "endFrame": 96000,
+      "seconds": 3.45299,
+      "decoderOutput": "Remember the Curia."
+    },
+    {
+      "encoderContext": 256,
+      "source": "system",
+      "startFrame": 0,
+      "endFrame": 19200,
+      "seconds": 0.256012,
+      "decoderOutput": "Disapprove the"
+    },
+    {
+      "encoderContext": 256,
+      "source": "system",
+      "startFrame": 19200,
+      "endFrame": 38400,
+      "seconds": 0.494228,
+      "decoderOutput": "voice. [BLANK_AUDIO]"
+    },
+    {
+      "encoderContext": 256,
+      "source": "system",
+      "startFrame": 51200,
+      "endFrame": 76800,
+      "seconds": 0.337029,
+      "decoderOutput": "$7 for key."
+    },
+    {
+      "encoderContext": 256,
+      "source": "system",
+      "startFrame": 76800,
+      "endFrame": 96000,
+      "seconds": 0.248629,
+      "decoderOutput": "0"
+    },
+    {
+      "encoderContext": 256,
+      "source": "microphone",
+      "startFrame": 0,
+      "endFrame": 19200,
+      "seconds": 0.280552,
+      "decoderOutput": "Approve the payment."
+    },
+    {
+      "encoderContext": 256,
+      "source": "microphone",
+      "startFrame": 19200,
+      "endFrame": 38400,
+      "seconds": 0.275912,
+      "decoderOutput": "argument."
+    },
+    {
+      "encoderContext": 256,
+      "source": "microphone",
+      "startFrame": 51200,
+      "endFrame": 76800,
+      "seconds": 7.20237,
+      "decoderOutput": "Purple banana - red."
+    },
+    {
+      "encoderContext": 256,
+      "source": "microphone",
+      "startFrame": 76800,
+      "endFrame": 96000,
+      "seconds": 0.315049,
+      "decoderOutput": "Remember the Kirya."
+    }
+  ]
+}

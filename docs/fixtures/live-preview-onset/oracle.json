@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "sampleRate": 16000,
+  "frames": 125113,
+  "file": "conversation.wav",
+  "fileSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+  "utterances": [
+    {
+      "source": "microphone",
+      "ordinal": 0,
+      "text": "Approve the payment.",
+      "onsetFrame": 8000,
+      "endFrame": 25694,
+      "renderedPCMBytesSHA256": "d71ccfd83c2a0a28ab579d56011b08daad08bcd6ac6e2080a3fe96ca2143b5d7",
+      "removedLeadingZeroFrames": 0
+    },
+    {
+      "source": "microphone",
+      "ordinal": 1,
+      "text": "Purple banana, remember the courier.",
+      "onsetFrame": 57694,
+      "endFrame": 93113,
+      "renderedPCMBytesSHA256": "54b4e5909e9dda330102ee110ff7c1708ed28f848905d84ef29d5e007104ceca",
+      "removedLeadingZeroFrames": 0
+    },
+    {
+      "source": "system",
+      "ordinal": 0,
+      "text": "Disapprove the invoice.",
+      "onsetFrame": 8000,
+      "endFrame": 29658,
+      "renderedPCMBytesSHA256": "2e8936acb9a2d1c9b0274f28beb4bad255fca593565237956af71770e12bc9d4",
+      "removedLeadingZeroFrames": 0
+    },
+    {
+      "source": "system",
+      "ordinal": 1,
+      "text": "Seven dollars for Keira.",
+      "onsetFrame": 61658,
+      "endFrame": 82719,
+      "renderedPCMBytesSHA256": "fbb566a311a0ca03038c7ed1528ad5bc6b7ee0d07ab77b726a6ad0e0fc9738d0",
+      "removedLeadingZeroFrames": 0
+    }
+  ],
+  "oracle": "Sample-exact splice of the first nonzero frame of each separately synthesised clean utterance into digital silence. One synthetic voice, independent of recognition. Channels 0 and 1 represent microphone and permitted Mac audio."
+}
