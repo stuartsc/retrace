@@ -1,0 +1,264 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from uuid import uuid4
+
+from audit import APPLE_EPOCH, AuditError, audit
+
+
+def execute(path, sql, values=()):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(sql, values)
+
+
+class StorageAuditTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.native = str(uuid4())
+        self.generation, self.continuity = str(uuid4()), str(uuid4())
+        self.db = self.root / "retrace.db"
+        self.ctx = self.root / "context/context.db"
+        self.ctx.parent.mkdir()
+        (self.root / "audio").mkdir()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript("""
+                CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);
+                INSERT INTO schema_migrations VALUES(23);
+                CREATE TABLE evidence_store(storeID TEXT PRIMARY KEY, source TEXT, identity TEXT);
+                CREATE TABLE audio_captures(id INTEGER PRIMARY KEY, source TEXT, audio_path TEXT,
+                                            batch_audio_path TEXT, text TEXT, transcript_status TEXT);
+            """)
+            db.execute(
+                "INSERT INTO evidence_store VALUES(?,'native','native')", (self.native,)
+            )
+        with closing(sqlite3.connect(self.ctx)) as ctx, ctx:
+            ctx.executescript("""
+                PRAGMA application_id=1381253976;
+                PRAGMA user_version=5;
+                CREATE TABLE context_metadata(singleton INTEGER PRIMARY KEY,native_store_id TEXT);
+                CREATE TABLE audio_media_manifests(id TEXT PRIMARY KEY,relative_path TEXT UNIQUE,
+                                                  payload_digest BLOB,payload BLOB);
+                CREATE TABLE audio_media_ranges(manifest_id TEXT,ordinal INTEGER,recording_generation TEXT,
+                            continuity_id TEXT,start_sample INTEGER,end_sample INTEGER,approximate_origin REAL,
+                            batch_start_sample INTEGER,PRIMARY KEY(manifest_id,ordinal)) WITHOUT ROWID;
+            """)
+            ctx.execute("INSERT INTO context_metadata VALUES(1,?)", (self.native,))
+
+    def record(self, source, name, data=b"private test input"):
+        path = self.root / "audio" / name
+        path.write_bytes(data)
+        rel = "audio/" + name
+        self.reference(source, rel)
+        return rel
+
+    def reference(self, source, path):
+        execute(
+            self.db,
+            """INSERT INTO audio_captures(source,audio_path,batch_audio_path,text,transcript_status)
+                            VALUES(?,?,?,'do not disclose private words','probable_silence')""",
+            (source, path, path),
+        )
+
+    def add_manifest(self, source, path, start, count, offset=0):
+        mid = str(uuid4())
+        item = {
+            "recordingGeneration": self.generation,
+            "continuityID": self.continuity,
+            "startSample": start,
+            "sampleCount": count,
+            "sampleRate": 16000,
+            "approximateOrigin": 0.0,
+        }
+        payload = json.dumps(
+            {
+                "id": mid,
+                "nativeStoreID": self.native,
+                "source": source,
+                "relativePath": path,
+                "sha256": hashlib.sha256((self.root / path).read_bytes()).hexdigest(),
+                "sampleRate": 16000,
+                "frameCount": count + offset,
+                "sourceRanges": [{"batchStartSample": offset, "source": item}],
+            }
+        ).encode()
+        with closing(sqlite3.connect(self.ctx)) as db, db:
+            db.execute(
+                "INSERT INTO audio_media_manifests VALUES(?,?,?,?)",
+                (mid, path, hashlib.sha256(payload).digest(), payload),
+            )
+            db.execute(
+                "INSERT INTO audio_media_ranges VALUES(?,0,?,?,?,?,?,?)",
+                (
+                    mid,
+                    self.generation,
+                    self.continuity,
+                    start,
+                    start + count,
+                    APPLE_EPOCH,
+                    offset,
+                ),
+            )
+
+    def receipt(self):
+        return {
+            p.relative_to(self.root): (
+                p.stat().st_mtime_ns,
+                p.stat().st_size,
+                hashlib.sha256(p.read_bytes()).digest(),
+            )
+            for p in self.root.rglob("*")
+            if p.is_file()
+        }
+
+    def test_tracks_provenance_overlap_uncovered_references_and_no_mutation(self):
+        first = self.record("microphone", "private-first.m4a", bytes(2048))
+        other = self.record("microphone", "private-second.m4a")
+        last = self.record("microphone", "private-third.m4a")
+        system = self.record("system", "private-system.m4a", bytes(8192))
+        self.reference("microphone", first)
+        self.add_manifest("microphone", first, start=0, count=30, offset=5)
+        self.add_manifest("microphone", other, start=20, count=40)
+        self.add_manifest("microphone", last, start=70, count=5)
+        self.add_manifest("system", system, start=0, count=40)
+        before = self.receipt()
+        report = audit(self.root)
+        mic, mac = (report["tracks"][s] for s in ("microphone", "system"))
+        self.assertEqual(
+            (mic["regularFiles"], mic["multipleCaptureReferences"]), (3, 1)
+        )
+        self.assertEqual(
+            mic["allocatedBytes"],
+            sum((self.root / p).stat().st_blocks * 512 for p in (first, other, last)),
+        )
+        self.assertEqual(
+            (
+                mic["mappedFileFrames"],
+                mic["uncoveredFileFrames"],
+                mic["overlappingSourceCopyFrames"],
+                mic["sourceGapFramesWithinSample"],
+            ),
+            (75, 5, 10, 10),
+        )
+        self.assertEqual(
+            mac["allocatedBytes"], (self.root / system).stat().st_blocks * 512
+        )
+        self.assertEqual(mac["overlappingSourceCopyFrames"], 0)
+        self.assertEqual(report["verifiedBlankEligibleBytes"], 0)
+        self.assertEqual(report["blankEvidence"]["readersDrained"], "unverified")
+        result = json.dumps(report)
+        for value in (
+            "private",
+            self.native,
+            self.continuity,
+            first,
+            "probable_silence",
+        ):
+            self.assertNotIn(value, result)
+        self.assertEqual(before, self.receipt())
+
+    def test_legacy_bytes_even_digital_zero_have_no_preencode_or_reader_proof(self):
+        self.record("microphone", "original.m4a", bytes(4000))
+        self.record("system", "old.aac", bytes(5000))
+        self.ctx.unlink()
+        first = audit(self.root, limit=1)
+        second = audit(self.root, limit=1, before=first["nextMaxRowID"])
+        self.assertFalse(first["manifestStoreAvailable"])
+        self.assertEqual(first["tracks"]["system"]["pathsWithoutManifest"], 1)
+        self.assertEqual(second["tracks"]["microphone"]["pathsWithoutManifest"], 1)
+        self.assertIsNone(second["nextMaxRowID"])
+        self.assertEqual(first["verifiedBlankEligibleBytes"], 0)
+        self.assertEqual(second["verifiedBlankEligibleBytes"], 0)
+        run = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(Path(__file__).with_name("audit.py")),
+                "--snapshot-root",
+                str(self.root),
+                "--limit",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(run.stdout), first)
+
+    def test_cross_track_references_hardlinks_and_symlinks_hold_allocation_apart(self):
+        common = self.record("system", "common.m4a")
+        self.reference("microphone", common)
+        first = self.record("microphone", "one.m4a")
+        os.link(self.root / first, self.root / "audio/two.m4a")
+        self.reference("system", "audio/two.m4a")
+        (self.root / "audio/linked.m4a").symlink_to(self.db)
+        (self.root / "audio/other").symlink_to(
+            self.root / "context", target_is_directory=True
+        )
+        for path in (
+            "audio/linked.m4a",
+            "audio/other/secret.m4a",
+            "audio/missing.m4a",
+            "audio/../context/secret.m4a",
+        ):
+            self.reference("system", path)
+        report = audit(self.root)
+        self.assertEqual(report["unassignedPaths"], 3)
+        self.assertEqual(
+            report["unassignedAllocatedBytes"],
+            sum((self.root / p).stat().st_blocks * 512 for p in (common, first)),
+        )
+        self.assertEqual(report["tracks"]["system"]["missingOrUnsafeFiles"], 3)
+        self.assertEqual(report["invalidPathReferences"], 1)
+        self.assertEqual(report["tracks"]["microphone"]["allocatedBytes"], 0)
+        self.assertEqual(report["tracks"]["system"]["allocatedBytes"], 0)
+
+    def test_wrong_store_invalid_manifest_and_damaged_index_are_never_proof(self):
+        p = self.record("system", "ambiguous.m4a")
+        self.add_manifest("microphone", p, 0, 30)
+        self.assertEqual(audit(self.root)["unassignedPaths"], 1)
+        execute(self.ctx, "UPDATE audio_media_ranges SET start_sample=5")
+        self.assertEqual(audit(self.root)["invalidManifestPaths"], 1)
+        execute(
+            self.ctx, "UPDATE audio_media_manifests SET payload_digest=zeroblob(32)"
+        )
+        self.assertEqual(audit(self.root)["tracks"]["system"]["manifestFiles"], 0)
+        execute(
+            self.ctx, "UPDATE context_metadata SET native_store_id=?", (str(uuid4()),)
+        )
+        with self.assertRaisesRegex(AuditError, "context_store_mismatch"):
+            audit(self.root)
+
+    def test_malformed_empty_schemas_views_and_transaction_sidecars_are_rejected(self):
+        execute(self.ctx, "DROP TABLE audio_media_ranges")
+        execute(self.ctx, "CREATE TABLE audio_media_ranges(manifest_id TEXT)")
+        with self.assertRaisesRegex(AuditError, "unsupported_schema"):
+            audit(self.root)
+        self.ctx.unlink()
+        (self.root / "retrace.db-wal").write_bytes(b"private WAL placeholder")
+        with self.assertRaisesRegex(AuditError, "transaction_sidecars"):
+            audit(self.root)
+        (self.root / "retrace.db-wal").unlink()
+        execute(self.db, "ALTER TABLE audio_captures RENAME TO source_capture")
+        execute(self.db, "CREATE VIEW audio_captures AS SELECT * FROM source_capture")
+        with self.assertRaisesRegex(AuditError, "unsupported_schema"):
+            audit(self.root)
+
+    def test_unrequested_input_and_linked_database_cannot_be_opened(self):
+        tool = Path(__file__).with_name("audit.py")
+        launch = subprocess.run(
+            [sys.executable, "-B", str(tool)], cwd=self.root, capture_output=True
+        )
+        self.assertEqual(launch.returncode, 2)
+        self.ctx.rename(self.root / "private.db")
+        self.ctx.symlink_to(self.root / "private.db")
+        with self.assertRaisesRegex(AuditError, "invalid_snapshot_database"):
+            audit(self.root)

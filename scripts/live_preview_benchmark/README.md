@@ -31,3 +31,20 @@ python3 scripts/live_preview_benchmark/generate_fixture.py "$(mktemp -d)"
 * The fixture has no visible window. The output reports zero observed draws. A visible-word p95 requires a separately observed in-window paint under Retrace's identity. Two utterances per track supply diagnostic examples.
 
 The receipts and labelled WAV are in `docs/fixtures/live-preview-onset/`. The separate `whisper-context-20261203.json` records eight isolated synthetic fragments per encoder setting. It includes the original sample ranges, pinned model and library hashes, decoder settings and native output. Shortening the encoder context changed “invoice” to “voice”, produced “argument” over a previously empty fragment and made one marker fragment take over seven seconds. The production fallback retains the existing decoder settings.
+
+## Retained 3 December run
+
+The signed background executable on the M1 Max reported the exact en-AU timed Apple transcriber as `supported`. The Australian locale also appeared in Apple's installed-locale list. Neither source submitted frames to that unavailable module.
+
+Under forced simultaneous-stream refusal, the production local fallback published both expected Mac-audio first words. “Disapprove” took 15.07 seconds from its labelled onset, and spoken “seven” appeared as “7” after 15.84 seconds. The first inference took 14.36 seconds, including model initialisation. Two quiet windows skipped inference. Of four speech-like windows, three decoded and the newest two displaced one waiting preview during the slow start. Original recordings use a separate writer. The two-second release requirement remains open.
+
+## Australian English asset inventory
+
+Run this headless check to see which speech engines this Mac already has permission and assets to use. It reads each configured module's status and the existing legacy-recogniser authorisation. It submits zero audio frames.
+
+```sh
+python3 scripts/live_preview_benchmark/run_signed.py --inventory-only \
+  --identity 'Developer ID Application: Your signing identity (TEAMID)' --output "$(mktemp -d)"
+```
+
+On 3 December, all 13 SpeechTranscriber configurations and all 10 DictationTranscriber configurations selected en-AU and returned `supported`. Apple defines this state as requiring an asset download. Both locale lists also contained en-AU. The legacy recogniser reported that the service and on-device recognition were available, with permission `notDetermined` for the signed validation identity. Consequently, no alternative met the conditions for submitting the microphone and Mac-audio fixtures. The detailed receipt is `docs/fixtures/live-preview-onset/signed-apple-asset-inventory-20261203.json`. [Apple asset states](https://developer.apple.com/documentation/speech/assetinventory/status) · [Apple speech permission](https://developer.apple.com/documentation/speech/asking-permission-to-use-speech-recognition)

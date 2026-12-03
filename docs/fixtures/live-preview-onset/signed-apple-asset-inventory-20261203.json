@@ -1,0 +1,209 @@
+{
+  "appIdentity": "io.retrace.validation.live-preview",
+  "dictationExactLocaleInInstalledList": true,
+  "dictationExactLocaleSupported": true,
+  "exactLocaleReservedForIdentity": false,
+  "legacy": {
+    "authorization": "notDetermined",
+    "recognizerLocale": "en-AU",
+    "serviceAvailable": true,
+    "supportsOnDeviceRecognition": true
+  },
+  "measuredAt": "2026-12-03T09:44:42Z",
+  "modules": [
+    {
+      "assetStatus": "supported",
+      "configuration": "progressive",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "timeIndexedProgressive",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "transcription",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "transcriptionWithAlternatives",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "timeIndexedTranscriptionWithAlternatives",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-noAttributes",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-fast-noAttributes",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-timed",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-fast-timed",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-confidence",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-fast-confidence",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-timedConfidence",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-fast-timedConfidence",
+      "engine": "SpeechTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "progressiveShort",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "progressiveLong",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "timeIndexedLong",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "short",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "long",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "phrase",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-noAttributes",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-timed",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-confidence",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    },
+    {
+      "assetStatus": "supported",
+      "configuration": "volatile-timedConfidence",
+      "engine": "DictationTranscriber",
+      "selectedLocales": [
+        "en-AU"
+      ]
+    }
+  ],
+  "os": "Version 26.1 (Build 25B78)",
+  "requestedLocale": "en-AU",
+  "signing": {
+    "binarySHA256": "842b4911c60469c127328c74bfb6066d8811a76c5c86d20b20adf72ff7502910",
+    "bundleVerifiedDeepStrict": true,
+    "teamIdentifier": "CC88WZ5SQ7"
+  },
+  "speechExactLocaleInInstalledList": true,
+  "speechExactLocaleSupported": true,
+  "speechTranscriberAvailable": true
+}
