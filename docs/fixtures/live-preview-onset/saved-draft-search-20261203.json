@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "measuredAt": "2026-12-03T10:20:05Z",
+  "gate": "Eligible saved draft searchable in under two seconds after its recording commits.",
+  "outcome": "passed on the private fixture",
+  "host": "Apple M1 Max, macOS 26.1 (25B78), headless debug build",
+  "productionSourceCommit": "d7b713ea37605bdd048a81f726990084211b60a3",
+  "test": "App/Tests/SavedDraftSearchLatencyTests.swift",
+  "testSHA256": "cce11805606d768e265b575bf24470dc42304286a1d41828de44747db034e98e",
+  "reproduce": "python3 scripts/validate_noninteractive.py debug --filter 'SavedDraftSearchLatencyTests|RetraceTranscriptCommandTests'",
+  "fixture": {
+    "authoredAudio": "conversation.wav",
+    "sha256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+    "oracle": "oracle.json",
+    "sampleRateHz": 16000,
+    "authoredFrames": 125113,
+    "savedFramesPerSourceWindow": 240000,
+    "windowsPerSource": 5,
+    "sources": "One authored WAV channel per source, each padded with silence to 15 s. All ten windows used the native AAC writer and decoded to 240,000 valid mono samples.",
+    "recognitionInput": "Labelled final utterances plus sample coverage through the window end entered NativeFirstPassCoverage. Its eligible results entered AudioProcessingManager through the production native first-pass provider.",
+    "backlog": "500 older pending database rows, 250 per track, using synthetic media references. A fresh microphone and Mac-audio pair was saved in each round; the leading source alternated.",
+    "quality": "A real Whisper service failed to load an intentionally missing private model. The ordinary work selector requested background admission, the test governor granted none, and all 500 older rows remained pending. The ten committed native drafts awaited quality repair."
+  },
+  "measurement": {
+    "clock": "mach_continuous_time, converted to nanoseconds",
+    "postCommitStart": "SQLITE_TRACE_PROFILE on the autocommit raw recording INSERT, matched to the native row ID.",
+    "conservativeStart": "SQLITE_TRACE_STMT before the same raw recording INSERT, excluding trigger restarts.",
+    "end": "First normal AppCoordinator.searchAudio return containing the correct native row for the authored source-specific word in its 15-second date range.",
+    "sampling": "The caller polled every 5 ms for a persisted receipt and retried search after misses. This includes polling and native query work. The two-second assertion uses the conservative timing.",
+    "resultChecks": "Each query produced exactly one result with the expected text, source, provisional revision and AAC path. The normal selection resolver revalidated the row before its recording was decoded.",
+    "quantile": "Nearest-rank p95 across five observations per source is the largest observed duration per source."
+  },
+  "sources": [
+    {
+      "source": "microphone",
+      "observed": 5,
+      "missing": 0,
+      "nearestRankP95PostCommitMs": 11.842,
+      "nearestRankP95UpperBoundMs": 12.067,
+      "samples": [
+        {
+          "run": 1,
+          "postCommitMs": 8.449,
+          "upperBoundMs": 8.645,
+          "polls": 1
+        },
+        {
+          "run": 2,
+          "postCommitMs": 11.842,
+          "upperBoundMs": 12.067,
+          "polls": 2
+        },
+        {
+          "run": 3,
+          "postCommitMs": 6.069,
+          "upperBoundMs": 6.323,
+          "polls": 1
+        },
+        {
+          "run": 4,
+          "postCommitMs": 5.786,
+          "upperBoundMs": 5.999,
+          "polls": 1
+        },
+        {
+          "run": 5,
+          "postCommitMs": 10.081,
+          "upperBoundMs": 10.322,
+          "polls": 2
+        }
+      ]
+    },
+    {
+      "source": "system",
+      "observed": 5,
+      "missing": 0,
+      "nearestRankP95PostCommitMs": 12.415,
+      "nearestRankP95UpperBoundMs": 12.628,
+      "samples": [
+        {
+          "run": 1,
+          "postCommitMs": 11.627,
+          "upperBoundMs": 11.836,
+          "polls": 2
+        },
+        {
+          "run": 2,
+          "postCommitMs": 5.629,
+          "upperBoundMs": 5.833,
+          "polls": 1
+        },
+        {
+          "run": 3,
+          "postCommitMs": 10.649,
+          "upperBoundMs": 10.937,
+          "polls": 2
+        },
+        {
+          "run": 4,
+          "postCommitMs": 5.882,
+          "upperBoundMs": 6.085,
+          "polls": 1
+        },
+        {
+          "run": 5,
+          "postCommitMs": 12.415,
+          "upperBoundMs": 12.628,
+          "polls": 2
+        }
+      ]
+    }
+  ],
+  "scope": "Commit to searchable text for a finalised, source-linked draft. Speech recognition, onset to visible caption, physical capture and whole-library search latency require separate measurements."
+}

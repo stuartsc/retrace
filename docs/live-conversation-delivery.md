@@ -115,6 +115,14 @@ requires revision checks. Exact selections in the agent interface use the
 same decision. Saved-draft timing and speech-to-screen timing are measured
 independently.
 
+At `0a03473`, ten eligible drafts all appeared in Timeline search and opened
+the expected 15-second AAC recording with 500 older rows waiting and a broken
+local Whisper worker. Across five recordings per source, p95 from recording
+commit to the first correct search result was 11.842 ms for the microphone
+and 12.415 ms for Mac audio. The fixture supplied final recognition events.
+It exercises the production save, index and search path. The timings are in
+`docs/fixtures/live-preview-onset/saved-draft-search-20261203.json`.
+
 At `350577b` a private recording database can durably hide the five minutes
 preceding a specified click, restore them on cancellation and reject
 intersecting writes after confirmation or restart. A shared-file inventory
