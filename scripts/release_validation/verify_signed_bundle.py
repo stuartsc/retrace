@@ -1,0 +1,346 @@
+"""Verify an optimised Retrace executable in a disposable, never-launched Developer ID bundle.
+
+Provide the full frozen Git commit and the executable hash independently recorded when the
+clean release build completed. The installed app supplies only its public signing identity.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+LIBRARIES = ("libwhisper.1.dylib", "libggml.dylib", "libggml-base.dylib",
+             "libggml-cpu.dylib", "libggml-blas.dylib", "libggml-metal.dylib")
+USAGE = ("NSMicrophoneUsageDescription", "NSScreenCaptureUsageDescription", "NSAppleEventsUsageDescription")
+SYSTEM_PATHS = ("/System/Library/", "/usr/lib/")
+ALLOWED_RPATHS = {"/usr/lib/swift", "@loader_path", "@executable_path/../lib", "@executable_path/../Frameworks"}
+SIGN = "/usr/bin/codesign"
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def run(*args, raw=False):
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+    if result.returncode:
+        raise RuntimeError(f"{Path(args[0]).name}: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout if raw else (result.stdout + result.stderr).decode().strip()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def digest(path):
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def manifest_hash(files):
+    return sha(json.dumps(files, sort_keys=True, separators=(",", ":")).encode())
+
+
+def tree(folder):
+    result = {}
+    for path in sorted(folder.rglob("*")):
+        name = path.relative_to(folder).as_posix()
+        if path.is_symlink():
+            require(not path.readlink().is_absolute() and path.resolve(strict=True).is_relative_to(folder.resolve()),
+                    "Framework symlink escapes its bundle")
+            result[name] = "link:" + str(path.readlink())
+        elif path.is_file():
+            result[name] = digest(path)
+        else:
+            require(path.is_dir(), "Unexpected special file in package inputs")
+    return result
+
+
+def tracked_bytes(repo, commit, name):
+    return run("/usr/bin/git", "-C", repo, "show", f"{commit}:{name}", raw=True)
+
+
+def tracked(repo, commit, name):
+    path = repo / name
+    require(path.is_file() and not path.is_symlink() and digest(path) == sha(tracked_bytes(repo, commit, name)),
+            f"File differs from frozen source: {name}")
+    return path
+
+
+def checked_sources(repo, commit, folders):
+    paths = run("/usr/bin/git", "-C", repo, "ls-tree", "-r", "-z", "--name-only", commit, "--", *folders, raw=True)
+    return [os.fsdecode(name) for name in paths.split(b"\0") if name]
+
+
+def signature(path):
+    summary = run(SIGN, "-d", "--verbose=4", path)
+    def field(key):
+        return next((line.split("=", 1)[1] for line in summary.splitlines() if line.startswith(key + "=")), None)
+    return field("Identifier"), field("TeamIdentifier"), field("Authority"), "(runtime)" in summary
+
+
+def designated_requirement(path):
+    return next(line for line in run(SIGN, "-d", "-r-", path).splitlines() if line.startswith("designated => "))
+
+
+def entitlements(path):
+    body = run(SIGN, "-d", "--entitlements", ":-", path, raw=True)
+    return plistlib.loads(body) if body else {}
+
+
+def paths(exe):
+    commands = run("/usr/bin/otool", "-arch", "arm64", "-l", exe)
+    return re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset", commands)
+
+
+def text_hash(exe):
+    commands = run("/usr/bin/otool", "-arch", "arm64", "-l", exe)
+    section = re.search(r"sectname __text\s+segname __TEXT\s+addr \S+\s+size (0x[0-9a-fA-F]+)\s+offset (\d+)", commands)
+    require(section, "Missing arm64 executable code")
+    size, offset = int(section[1], 16), int(section[2])
+    with exe.open("rb") as fh:
+        fh.seek(offset)
+        data = fh.read(size)
+    require(len(data) == size > 0, "Incomplete arm64 code section")
+    return sha(data)
+
+
+def checked_sparkle(repo, commit, scratch, products, override):
+    locked = json.loads(tracked_bytes(repo, commit, "Package.resolved"))
+    pin = next(x for x in locked["pins"] if x["identity"] == "sparkle")["state"]
+    state = json.loads((scratch / "workspace-state.json").read_text())["object"]["artifacts"]
+    artifact = next(x for x in state if x["packageRef"]["identity"] == "sparkle" and x["targetName"] == "Sparkle")
+    checkout = scratch / "checkouts/Sparkle"
+    require(run("/usr/bin/git", "-C", checkout, "rev-parse", "HEAD") == pin["revision"], "Sparkle revision mismatch")
+    package = tracked_bytes(checkout, pin["revision"], "Package.swift").decode()
+    checksum = re.search(r'let checksum = "([0-9a-f]{64})"', package)[1]
+    require(artifact["source"]["checksum"] == checksum, "SwiftPM Sparkle checksum differs from pinned manifest")
+    cache = Path.home() / "Library/Caches/org.swift.swiftpm/artifacts"
+    candidates = [override] if override else [x for x in cache.iterdir() if x.is_file() and "sparkle" in x.name.lower()]
+    archive = next((x for x in candidates if x and x.is_file() and digest(x) == checksum), None)
+    require(archive, "Provide the existing, checksum-pinned SwiftPM Sparkle archive with --sparkle-archive")
+    xc = Path(artifact["path"]).resolve()
+    require(xc.is_relative_to(scratch.resolve()), "Unexpected SwiftPM artifact path")
+    info = plistlib.loads((xc / "Info.plist").read_bytes())
+    platform = next(x for x in info["AvailableLibraries"] if x["SupportedPlatform"] == "macos" and
+                    "arm64" in x["SupportedArchitectures"])
+    suffix = platform["LibraryIdentifier"] + "/" + platform["LibraryPath"]
+    prefix = xc.name + "/" + suffix + "/"
+    archived = {}
+    with zipfile.ZipFile(archive) as z:
+        for entry in z.infolist():
+            if entry.filename.startswith(prefix) and not entry.is_dir():
+                name = entry.filename[len(prefix):]
+                data = z.read(entry)
+                archived[name] = "link:" + data.decode() if stat.S_ISLNK(entry.external_attr >> 16) else sha(data)
+    actual = tree(products / "Sparkle.framework")
+    require(archived and actual == tree(xc / suffix) == archived, "Sparkle payload differs from pinned archive")
+    return {"version": pin["version"], "revision": pin["revision"], "archiveSHA256": checksum,
+            "treeSHA256": manifest_hash(archived)}
+
+
+def package_workers(repo, commit, app):
+    script = tracked(repo, commit, "scripts/package_audio_worker_runtime.py")
+    run(sys.executable, "-B", script, app)
+    output = app / "Contents/Resources/AudioWorker"
+    expected = {}
+    for name in checked_sources(repo, commit, ["scripts/audio_worker", "scripts/retrace_companion"]):
+        label = Path(name).relative_to("scripts")
+        if len(label.parts) == 2 and (label.suffix in (".py", ".json") or str(label) == "audio_worker/readiness.wav"):
+            expected[str(label)] = sha(tracked_bytes(repo, commit, name))
+    produced = tree(output)
+    metadata = output / "manifest.json"
+    require(produced.pop("manifest.json") == digest(metadata) and produced == expected == json.loads(metadata.read_text()),
+            "Worker package contains missing, modified or untracked files")
+    lock = json.loads((output / "audio_worker/runtime-lock.json").read_text())
+    require(expected["audio_worker/" + lock["fixture"]["file"]] == lock["fixture"]["sha256"] and
+            expected["audio_worker/runtime-pins.json"] == lock["modelPinsSHA256"] and
+            expected["retrace_companion/runtime-pins.json"] == lock["contextPinsSHA256"], "Worker pins or fixture mismatch")
+    return {"verifiedFiles": len(expected), "manifestSHA256": manifest_hash(expected),
+            "runtimeLockSHA256": expected["audio_worker/runtime-lock.json"], "workerExecuted": False}
+
+
+def sign(path, identity, signing_id, permissions, tmp):
+    args = [SIGN, "--force", "--timestamp=none", "--options", "runtime", "--sign", identity, "--identifier", signing_id]
+    if permissions:
+        spec = tmp / "nested-entitlements.plist"
+        spec.write_bytes(plistlib.dumps(permissions))
+        args.extend(["--entitlements", spec])
+    run(*args, path)
+    require(entitlements(path) == permissions, "Signed entitlements changed unexpectedly")
+
+
+def verify_loading(executables, contents):
+    count = 0
+    for path in executables:
+        deps = [line.strip().split(" (")[0] for line in run("/usr/bin/otool", "-arch", "arm64", "-L", path).splitlines()[1:]]
+        require(not set(paths(path)) - ALLOWED_RPATHS, f"Unexpected non-portable runpath in {path.name}")
+        for dep in deps:
+            if dep.startswith(SYSTEM_PATHS):
+                continue
+            require(dep.startswith("@rpath/"), f"Unexpected external library for {path.name}")
+            name = dep[len("@rpath/"):]
+            require(not Path(name).is_absolute() and ".." not in Path(name).parts and any(
+                (folder / name).is_file() and (folder / name).resolve().is_relative_to(contents)
+                for folder in (contents / "Frameworks", contents / "lib", path.parent)), "Unresolved packaged library")
+            count += 1
+    return count
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--source", required=True, type=Path, help="Clean frozen worktree containing the release build")
+    p.add_argument("--scratch", type=Path, default=Path(".build-validation/release"))
+    p.add_argument("--commit", required=True, help="Full independently recorded Git SHA")
+    p.add_argument("--binary-sha256", required=True, help="Independently recorded raw clean-build product hash")
+    p.add_argument("--release-log", required=True, type=Path)
+    p.add_argument("--installed", type=Path, default=Path("/Applications/Retrace.app"))
+    p.add_argument("--sparkle-archive", type=Path)
+    p.add_argument("--output", type=Path, required=True, help="A new receipt file, outside the frozen worktree")
+    a = p.parse_args()
+    repo, expected = a.source.resolve(strict=True), a.commit
+    output = a.output.resolve()
+    require(not output.exists() and not output.is_relative_to(repo) and not output.is_relative_to(Path("/Applications")),
+            "Receipt must be new and outside the frozen worktree and Applications")
+    require(re.fullmatch(r"[a-f0-9]{40}", expected) and re.fullmatch(r"[a-f0-9]{64}", a.binary_sha256),
+            "Expected the full commit and input SHA256")
+    def check_freeze():
+        require(run("/usr/bin/git", "-C", repo, "rev-parse", "HEAD") == expected and not
+                run("/usr/bin/git", "-C", repo, "status", "--porcelain", "--untracked-files=normal"),
+                "Worktree does not match the frozen clean commit")
+    check_freeze()
+    scratch = (repo / a.scratch).resolve(strict=True)
+    products = (scratch / "release").resolve(strict=True)
+    require(products.is_relative_to(scratch) and products.name == "release", "Expected optimised SwiftPM products")
+    logs = a.release_log.read_bytes()
+    require(re.search(rb"Build(?: of product '[^']+')? complete! \([\d.]+s\)\s*$", logs), "Release build did not finish")
+    raw = products / "Retrace"
+    require(digest(raw) == a.binary_sha256 and run("/usr/bin/lipo", "-archs", raw) == "arm64", "Unexpected release executable")
+    raw_code = text_hash(raw)
+    run(SIGN, "--verify", "--deep", "--strict", a.installed)
+    signing_id, team, identity, hardened = signature(a.installed)
+    require(signing_id == "io.retrace.app" and team and identity and identity.startswith("Developer ID Application: ") and hardened,
+            "Installed identity is not a hardened Retrace Developer ID")
+    installed_proof = designated_requirement(a.installed)
+    installed_before = (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist"))
+    info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))
+    perms = plistlib.loads(tracked_bytes(repo, expected, "UI/Retrace.entitlements"))
+    require(all(isinstance(info.get(key), str) and info[key].strip() for key in USAGE) and
+            all(perms.get(k) is True for k in ("com.apple.security.device.audio-input", "com.apple.security.device.screen-recording")),
+            "Missing checked-in capture descriptions or entitlements")
+    require(info["CFBundleIdentifier"] == signing_id and info["CFBundleExecutable"] == "Retrace" and
+            info["CFBundlePackageType"] == "APPL", "Unexpected product configuration")
+    config = tracked_bytes(repo, expected, "project.yml").decode()
+    for field, setting in (("CFBundleVersion", "CURRENT_PROJECT_VERSION"), ("CFBundleShortVersionString", "MARKETING_VERSION")):
+        version = re.search(rf'^\s*{setting}:\s*"([0-9.]+)"\s*$', config, re.M)
+        require(version, f"Missing source version: {setting}")
+        info[field] = version[1]
+    info.update(RetraceSourceCommit=expected, RetraceBuildGitRevision=expected)
+    sparkle = checked_sparkle(repo, expected, scratch, products, a.sparkle_archive)
+    assets = {Path(n).relative_to("UI").as_posix(): sha(tracked_bytes(repo, expected, n))
+              for n in checked_sources(repo, expected, ["UI/Assets.xcassets"])}
+    require(assets and assets == tree(products / "Retrace_Retrace.bundle"), "SwiftPM app resource differs from Git")
+    with tempfile.TemporaryDirectory(prefix="retrace-static-release-") as temporary:
+        tmp = Path(temporary).resolve()
+        app = tmp / "Retrace.app"
+        contents = app / "Contents"
+        mac, resources, frameworks, libs = [contents / n for n in ("MacOS", "Resources", "Frameworks", "lib")]
+        for folder in (mac, resources, frameworks, libs):
+            folder.mkdir(parents=True)
+        (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+        (contents / "PkgInfo").write_bytes(b"APPL????")
+        shutil.copy2(tracked(repo, expected, "AppIcon.icns"), resources / "AppIcon.icns")
+        shutil.copy2(tracked(repo, expected, "Vendors/whisper/LICENSE"), resources / "whisper-LICENSE.txt")
+        shutil.copytree(products / "Retrace_Retrace.bundle", resources / "Retrace_Retrace.bundle")
+        require(tree(resources / "Retrace_Retrace.bundle") == assets, "Resource copy mismatch")
+        workers = package_workers(repo, expected, app)
+        staged = mac / "Retrace"
+        shutil.copy2(raw, staged)
+        require(digest(staged) == a.binary_sha256, "Executable copy changed")
+        edits = []
+        for item in paths(staged):
+            if item not in ALLOWED_RPATHS:
+                require(item == str(repo / "Vendors/whisper/lib") or
+                        (item.startswith("/Applications/Xcode") and ".xctoolchain/usr/lib/swift" in item), "Unknown build runpath")
+                edits.extend(["-delete_rpath", item])
+        if "@executable_path/../Frameworks" not in paths(staged):
+            edits.extend(["-add_rpath", "@executable_path/../Frameworks"])
+        if edits:
+            run("/usr/bin/install_name_tool", *edits, staged)
+        require(set(paths(staged)) == ALLOWED_RPATHS, "Expected self-contained executable runpaths")
+        native = {}
+        scrubbed = {}
+        for name in LIBRARIES:
+            inp, dest = tracked(repo, expected, "Vendors/whisper/lib/" + name), libs / name
+            shutil.copy2(inp, dest)
+            require(digest(dest) == digest(inp), "Whisper copy mismatch")
+            require(run("/usr/bin/lipo", "-archs", inp) == "arm64", "Unexpected vendored architecture")
+            original_paths = paths(dest)
+            stale = [item for item in original_paths if item not in ALLOWED_RPATHS]
+            if stale:
+                require(all(item.startswith("/tmp/whisper.cpp/build/") for item in stale),
+                        "Unexpected vendored library build path")
+                changes = [arg for item in stale for arg in ("-delete_rpath", item)]
+                if "@loader_path" not in original_paths:
+                    changes.extend(["-add_rpath", "@loader_path"])
+                run("/usr/bin/install_name_tool", *changes, dest)
+                scrubbed[name] = len(stale)
+            sign(dest, identity, signature(inp)[0] or name, {}, tmp)
+            require(text_hash(dest) == text_hash(inp), "Native machine code changed")
+            require(signature(dest)[1] == team, "Whisper library team mismatch")
+            native[name] = digest(inp)
+        framework = frameworks / "Sparkle.framework"
+        shutil.copytree(products / "Sparkle.framework", framework, symlinks=True)
+        require(manifest_hash(tree(framework)) == sparkle["treeSHA256"], "Staged Sparkle differs from artifact")
+        version = (framework / "Versions/Current").resolve(strict=True)
+        nested = [version / "Autoupdate", *(version / "XPCServices").glob("*.xpc"), version / "Updater.app", framework]
+        for item in nested:
+            signer_id = signature(item)[0]
+            require(signer_id, "Unsigned nested Sparkle identity")
+            sign(item, identity, signer_id, entitlements(item), tmp)
+            require(signature(item)[1] == team, "Unexpected nested Developer ID team")
+        sign(app, identity, signing_id, perms, tmp)
+        run(SIGN, "--verify", "--deep", "--strict", "--all-architectures", app)
+        require(signature(app) == (signing_id, team, identity, True) and
+                designated_requirement(app) == installed_proof,
+                "Staged and installed designated requirements differ")
+        require(text_hash(staged) == raw_code and digest(raw) == a.binary_sha256, "Optimised machine code changed")
+        require(tree(resources / "Retrace_Retrace.bundle") == assets, "Signed resource changed")
+        nested_code = [version / "Autoupdate", version / "Sparkle", *version.glob("**/Contents/MacOS/*")]
+        links = verify_loading([staged, *(libs / n for n in LIBRARIES), *nested_code], contents)
+        receipt = {"schemaVersion": 1, "observedUTC": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "sourceCommit": expected, "rawReleaseBinarySHA256": a.binary_sha256, "releaseBuildLogSHA256": sha(logs),
+            "packagedBinarySHA256": digest(staged), "arm64TextSectionSHA256": raw_code, "sameMachineCodeAfterPackaging": True,
+            "bundleIdentifier": signing_id, "developerIDTeam": team, "hardenedRuntime": True, "deepStrictAllArchitectures": True,
+            "matchesInstalledDesignatedRequirement": True, "signedEntitlementsMatchSource": True,
+            "entitlementKeys": sorted(perms), "usageDescriptionKeys": list(USAGE), "legacySpeechUsageKey": "NSSpeechRecognitionUsageDescription" in info,
+            "sourcePlistSHA256": sha(tracked_bytes(repo, expected, "UI/Info.plist")), "sourceEntitlementsSHA256": sha(tracked_bytes(repo, expected, "UI/Retrace.entitlements")),
+            "versionFromSource": [info["CFBundleShortVersionString"], info["CFBundleVersion"]], "storeBuildVersionAssigned": False,
+            "permittedRunpaths": sorted(paths(staged)), "nonSystemLoadCommandsResolved": links,
+            "packageResources": {"count": len(assets), "manifestSHA256": manifest_hash(assets),
+                "iconSHA256": digest(resources / "AppIcon.icns"), "whisperLicenseSHA256": digest(resources / "whisper-LICENSE.txt")},
+            "whisperInputSHA256": native, "removedVendorBuildRunpathCounts": scrubbed, "sparkle": sparkle, "worker": workers,
+            "scope": "Static packaging and signing of the real SwiftPM app. TCC grants, notarisation, UI and live device behaviour were not exercised.",
+            "candidateLaunched": False, "installed": False, "runtimePermissionsQueried": False}
+    check_freeze()
+    require(installed_before == (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist")),
+            "Installed executable or plist changed concurrently")
+    receipt.update(disposableBundleRemoved=not app.exists(), installedExecutableAndPlistUnchanged=True)
+    with output.open("x") as fh:
+        json.dump(receipt, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print(f"Verified static bundle and removed it. Receipt: {output}")
+
+
+if __name__ == "__main__":
+    main()
