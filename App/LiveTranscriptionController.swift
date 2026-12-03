@@ -125,6 +125,11 @@ public actor LiveTranscriptionController {
     /// Numeric evidence for tests and diagnostics. No PCM, text or device names.
     public func measuredTraces() -> [LivePreviewTraceReceipt] { traces }
 
+    public func measuredWindowedPreview() async -> LocalWindowedPreviewMetrics? {
+        guard let recognizer = mac.recognizer as? LocalWindowedPreviewRecognizer else { return nil }
+        return await recognizer.metrics
+    }
+
     public func setNativeFirstPassEnabled(_ enabled: Bool) {
         nativeFirstPassEnabled = enabled
         mic.coverage.reset()
