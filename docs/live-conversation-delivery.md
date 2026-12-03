@@ -40,8 +40,8 @@ on-device preview sessions. Native presentation times, capture callback times,
 recogniser appends and partials remain distinct. The Live conversation subscribes
 to partials without waiting for saved recordings or screen history. An onscreen
 text draw acknowledges presentation. Native Mac-audio capture requires its
-permission and exclusion checks to succeed. Each original recording is written
-before the secondary echo-analysis queue receives the packet.
+permission and exclusion checks to succeed. Original PCM enters the recording pipeline
+before it reaches the secondary echo-analysis queue. Saving proceeds asynchronously.
 
 The quality worker has a separate readiness endpoint and an isolated, offline
 runtime. It checks package versions, model and embedding identity and an authored
@@ -65,3 +65,68 @@ utterances and the harness has no onscreen drawing surface. A physical latency
 percentile, speaker-naming calibration, open-speaker/route checks and matched
 M1 Max energy measurements remain outstanding. The installed application is
 still build `2611.13.2`.
+
+## Accuracy, speed and storage receipts
+
+The signed, authored Mac-audio fallback replay at `3a32868` recognised both
+first words, “disapprove” and “seven” (shown as “7”). They arrived after
+15.073 and 15.840 seconds from independently labelled speech onset. The native
+runtime took 10.186 seconds to initialise on this run. Two quiet windows were
+skipped and one waiting preview window was superseded. No screen draw was
+measured. A separate faster run took 3.84 and 6.11 seconds. Neither run met
+the two-second target. Shortening the Whisper encoder context changed “invoice”
+to “voice” and produced “argument” for an empty fragment. The candidate keeps
+its existing decoder configuration. The audio, reference sample positions,
+signed results and comparison are in `docs/fixtures/live-preview-onset/`.
+
+The quality worker now retains anonymous voices across adjacent compatible
+remote jobs using clean single-speaker intervals. Suggestions remain distinct
+from manual names. The laptop's one-job fallback resets its anonymous identities
+between jobs. Critical-word and repetition tests protect repair and overlap
+decisions. The 62 companion and 25 audio-worker Python tests exercise the
+production code with private fixtures. Named-speaker precision and recall still
+require an enrolled, held-out corpus.
+
+Five native storage tests staged a new 24-bit ALAC file, verified retained
+integer samples and mapped a correction two seconds before a cut. Private
+SQLCipher tests showed why a successful SQLite function return can coexist
+with a busy checkpoint. The new check requires the three result values and a
+zero-byte on-disk WAL. The separate read-only historical audit takes an
+explicit offline snapshot. Six tests confirmed its per-source accounting and
+input immutability. Historical V23 AAC alone cannot establish pre-encode
+all-channel digital silence. These checks have erased no user history.
+
+## Integrated playback, search and privacy
+
+The full clean debug run at `3a32868` ran 1,862 tests, skipped 22 and
+exposed two failures. The old recording test rejected every Mac-audio file
+even when it passed the capture policy. Its replacement verifies independent
+Mac recordings and microphone-only spoken markers. Repeated native AAC
+decodes could also vary by one Int16 unit on a few samples. This reproduced
+on the earlier decoder. At `328f416`, exact playback uses one native serial
+decode queue with the original signed 16-bit buffer. Tests still require
+bit-for-bit equality.
+
+A private Timeline fixture with 500 waiting recordings exposed a separate
+search failure. A new library without speaker history tried to initialise
+the companion before showing a saved draft. At `55ae1f1` a genuinely absent
+speaker library permits the native draft to appear. A stored library still
+requires revision checks. Exact selections in the agent interface use the
+same decision. Saved-draft timing and speech-to-screen timing are measured
+independently.
+
+At `350577b` a private recording database can durably hide the five minutes
+preceding a specified click, restore them on cancellation and reject
+intersecting writes after confirmation or restart. A shared-file inventory
+protects neighbouring rows pointing to the same media. It can scan legacy
+metadata and runs after the hold commits. Fifty-eight focused tests passed,
+including real SQLCipher readers, pending audio selection and exact playback.
+The control remains unavailable. Capture pause, open playback, cached results,
+physical deletion, search-index compaction and companion reconciliation
+still need to join before a user can receive an erasure receipt.
+
+The clean optimised product at `3a32868` passed Developer ID verification in
+a disposable bundle with the installed app's signing requirement and
+entitlements. The bundle stayed closed and was removed after verification.
+The signing receipt and the packaging verifier are in
+`docs/fixtures/release-validation/` and `scripts/release_validation/`.
