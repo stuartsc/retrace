@@ -47,6 +47,8 @@ public struct CapturedAudio: Sendable {
     public let systemAudioAdmission: NativeMutationFence?
     /// Captured before queue delivery; playback transitions invalidate already queued PCM for triggers.
     public let voiceMarkerPlaybackAdmission: VoiceMarkerPlaybackAdmission?
+    /// Set only on recognition PCM when it was attributed to permitted Mac playback.
+    public let confirmedPlaybackEcho: Bool
     public var continuityID: UUID? { sampleIdentity?.continuityID }
 
     public init(
@@ -60,7 +62,8 @@ public struct CapturedAudio: Sendable {
         sampleIdentity: LiveAudioSampleIdentity? = nil,
         voiceMarkerPlaybackAdmission: VoiceMarkerPlaybackAdmission? = nil,
         clockAnchor: AudioCaptureClockAnchor? = nil,
-        systemAudioAdmission: NativeMutationFence? = nil
+        systemAudioAdmission: NativeMutationFence? = nil,
+        confirmedPlaybackEcho: Bool = false
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -73,6 +76,7 @@ public struct CapturedAudio: Sendable {
         self.clockAnchor = clockAnchor
         self.sampleIdentity = sampleIdentity
         self.voiceMarkerPlaybackAdmission = voiceMarkerPlaybackAdmission
+        self.confirmedPlaybackEcho = confirmedPlaybackEcho
     }
 }
 

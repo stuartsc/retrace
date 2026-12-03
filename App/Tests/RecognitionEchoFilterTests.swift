@@ -56,7 +56,7 @@ final class RecognitionEchoFilterTests: XCTestCase {
             let input = packet(.microphone, start: start, pcm: echoed(signal, start: start, delay: delay), track: mic)
             let original = input.audioData
             let result = filter.recognitionPacket(input)
-            if result.voiceMarkerPlaybackAdmission?.suppressed == true {
+            if result.confirmedPlaybackEcho {
                 suppressed += 1
                 XCTAssertGreaterThanOrEqual(start, delay)
                 XCTAssertEqual(result.audioData, Data(count: frames * 2))
@@ -92,7 +92,7 @@ final class RecognitionEchoFilterTests: XCTestCase {
             let copy = filter.recognitionPacket(input)
             if echo.contains(where: { abs(Int($0)) > 280 }) {
                 signalPackets += 1
-                if copy.voiceMarkerPlaybackAdmission?.suppressed == true { suppressed += 1 }
+                if copy.confirmedPlaybackEcho { suppressed += 1 }
             }
         }
         XCTAssertGreaterThan(signalPackets, 30)
@@ -120,8 +120,8 @@ final class RecognitionEchoFilterTests: XCTestCase {
             let result = filter.recognitionPacket(input)
             if hasLocalSpeech || pass == 60 {
                 XCTAssertEqual(result.audioData, input.audioData)
-                XCTAssertEqual(result.voiceMarkerPlaybackAdmission?.suppressed, false)
-            } else if pass > 63, result.voiceMarkerPlaybackAdmission?.suppressed == true {
+                XCTAssertFalse(result.confirmedPlaybackEcho)
+            } else if pass > 63, result.confirmedPlaybackEcho {
                 matchedAfterDrift += 1
             }
         }
@@ -144,8 +144,8 @@ final class RecognitionEchoFilterTests: XCTestCase {
             let result = filter.recognitionPacket(audio)
             if step >= 24 {
                 XCTAssertEqual(result.audioData, audio.audioData)
-                XCTAssertEqual(result.voiceMarkerPlaybackAdmission?.suppressed, false)
-            } else if result.voiceMarkerPlaybackAdmission?.suppressed == true { beforeRevoke += 1 }
+                XCTAssertFalse(result.confirmedPlaybackEcho)
+            } else if result.confirmedPlaybackEcho { beforeRevoke += 1 }
         }
         XCTAssertGreaterThan(beforeRevoke, 10)
     }
@@ -164,7 +164,7 @@ final class RecognitionEchoFilterTests: XCTestCase {
                 let input = packet(.microphone, start: start, pcm: echoed(source, start: start, delay: delay), track: mic)
                 let result = filter.recognitionPacket(input)
                 XCTAssertEqual(result.audioData, input.audioData)
-                XCTAssertEqual(result.voiceMarkerPlaybackAdmission?.suppressed, false)
+                XCTAssertFalse(result.confirmedPlaybackEcho)
             }
         }
     }

@@ -248,9 +248,9 @@ enum SystemAudioClients {
     }
 }
 
-/// The native allow-list already excludes new applications. Close its publication
-/// fence immediately when output ownership, the route or a workspace app changes,
-/// then refresh asynchronously. Listener changes are serialised by SystemAudioCapture.
+/// The native allow-list excludes new processes until their audio registration
+/// refreshes the filter. Launching an unrelated app does not interrupt an
+/// admitted call. Audio ownership, route and sleep changes still close the fence.
 final class SystemAudioInventoryObservation: @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.retrace.system-audio-privacy", qos: .userInitiated)
     private let lifetime = NativeMutationFence()
@@ -276,11 +276,9 @@ final class SystemAudioInventoryObservation: @unchecked Sendable {
                 globals.append(selector)
             }
             let center = NSWorkspace.shared.notificationCenter
-            for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
-                         NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification] {
-                let sleep = name == NSWorkspace.willSleepNotification || name == NSWorkspace.didWakeNotification
+            for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification] {
                 notifications.append(center.addObserver(forName: name, object: nil, queue: nil) { _ in
-                    changed(sleep ? .sleepWake : .policyChanged)
+                    changed(.sleepWake)
                 })
             }
         } catch {

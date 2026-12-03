@@ -86,6 +86,8 @@ struct LiveConversationView: View {
                 let preparation = model.snapshot?.sources[source]?.notice ??
                     (model.snapshot?.enabled == false ? "Live preview off" : "Awaiting status")
                 let queue = LiveSourcePresentation.queue(source, health: health)
+                let missed = health?.previewQueueDrops[source] ?? 0
+                let queueDetail = missed > 0 ? "\(queue) · Missed \(missed) preview buffers" : queue
                 let name = LiveSourcePresentation.name(source)
                 GridRow {
                     Text(name).fontWeight(.medium)
@@ -94,12 +96,12 @@ struct LiveConversationView: View {
                         .foregroundStyle(health?.recordingSaveFailures.contains(source) == true ? Color.retraceWarning : Color.primary)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(preparation)
-                        Text(queue).font(.caption2).foregroundStyle(.secondary)
+                        Text(queueDetail).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
                 .font(.caption)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(name). Capture, \(captureText). Last saved, \(saved). Text preparation, \(preparation). \(queue).")
+                .accessibilityLabel("\(name). Capture, \(captureText). Last saved, \(saved). Text preparation, \(preparation). \(queueDetail).")
             }
         }
     }

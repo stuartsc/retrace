@@ -886,7 +886,7 @@ public actor ServiceContainer {
             let closed = LiveTranscriptionController(); await closed.close(); return closed
         }
         let resource = resourceUsage
-        let owner = LiveTranscriptionController(underPressure: {
+        let owner = LiveTranscriptionController(previewGovernor: backgroundProcessing, underPressure: {
             let snapshot = await resource.snapshot()
             return ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical ||
                 (snapshot.isCurrent && (snapshot.systemFiveSecondCPUPercent ?? 0) > 85)

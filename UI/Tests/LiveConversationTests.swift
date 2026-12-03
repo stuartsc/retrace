@@ -45,7 +45,9 @@ final class LiveConversationTests: XCTestCase {
         let (words, writer) = AsyncStream<LiveTranscriptionSnapshot>.makeStream()
         let (healthGate, releaseHealth) = AsyncStream<LiveAudioHealthSnapshot>.makeStream()
         let (historyGate, releaseHistory) = AsyncStream<Bool>.makeStream()
+        let (screenGate, releaseScreens) = AsyncStream<Bool>.makeStream()
         let historyStarted = expectation(description: "history read started")
+        let screensStarted = expectation(description: "screen read started")
         let healthStarted = expectation(description: "health read started")
         let subscribed = expectation(description: "preview subscription started")
         let received = expectation(description: "live words delivered independently")
@@ -59,14 +61,18 @@ final class LiveConversationTests: XCTestCase {
             historyStarted.fulfill()
             for await _ in historyGate { break }
             return .init(entries: [], nextCursor: nil)
-        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, conversation: live)
+        }, loadScreens: { _ in
+            screensStarted.fulfill()
+            for await _ in screenGate { break }
+            return .init(rows: [], hasMore: false)
+        }, conversation: live)
         let observation = live.$snapshot.sink { snapshot in
             if snapshot?.sources[.system]?.spans.first?.text == "Call audio" { received.fulfill() }
         }
         history.setActive(true)
         live.setActive(true)
         let reading = Task { await history.refresh() }
-        await fulfillment(of: [historyStarted, healthStarted, subscribed], timeout: 3)
+        await fulfillment(of: [historyStarted, screensStarted, healthStarted, subscribed], timeout: 3)
         var value = LiveTranscriptionSnapshot()
         value.enabled = true
         value.sources[.system] = .init(source: .system, state: .listening,
@@ -81,6 +87,7 @@ final class LiveConversationTests: XCTestCase {
         writer.finish()
         releaseHealth.finish()
         releaseHistory.finish()
+        releaseScreens.finish()
         await reading.value
         XCTAssertNil(live.snapshot)
         observation.cancel()

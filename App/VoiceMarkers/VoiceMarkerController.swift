@@ -14,6 +14,9 @@ public final class VoiceMarkerInput: @unchecked Sendable {
     private var playbackRevision: UInt64?
     private var proofOnly = false
     private var covered: (identity: LiveAudioSampleIdentity, end: Int64)?
+    private var echoSource: LiveAudioSampleIdentity?
+    private var echoRanges: [Range<Int64>] = []
+    private var echoHistoryFloor: Int64 = 0
     private let playback: RetracePlaybackGate
     init(playback: RetracePlaybackGate) { self.playback = playback }
 
@@ -32,6 +35,21 @@ public final class VoiceMarkerInput: @unchecked Sendable {
         guard let identity = audio.sampleIdentity, identity.isValid,
               audio.audioData.count <= 32_000, audio.audioData.count == identity.sampleCount * 2 else {
             failure = .droppedInput; self.continuation = nil; continuation.finish(); return
+        }
+        if audio.confirmedPlaybackEcho {
+            if echoSource?.recordingGeneration != identity.recordingGeneration ||
+                echoSource?.continuityID != identity.continuityID {
+                echoRanges.removeAll(keepingCapacity: true)
+                echoHistoryFloor = 0
+            }
+            echoSource = identity
+            let end = identity.startSample + identity.sampleCount
+            if let last = echoRanges.last, last.upperBound == identity.startSample {
+                echoRanges[echoRanges.count - 1] = last.lowerBound..<end
+            } else {
+                if echoRanges.count == 64 { echoHistoryFloor = echoRanges.removeFirst().upperBound }
+                echoRanges.append(identity.startSample..<end)
+            }
         }
         if proofOnly {
             let end = identity.startSample + identity.sampleCount
@@ -54,12 +72,23 @@ public final class VoiceMarkerInput: @unchecked Sendable {
         let pair = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(256))
         continuation = pair.continuation; generation = id; failure = nil
         self.proofOnly = proofOnly; covered = nil
+        echoSource = nil; echoHistoryFloor = 0; echoRanges.removeAll(keepingCapacity: true)
         playbackRevision = playback.admission.revision
         return pair.stream
     }
     func stop() {
         lock.lock(); defer { lock.unlock() }
         generation = nil; covered = nil; continuation?.finish(); continuation = nil
+        echoSource = nil; echoRanges.removeAll(keepingCapacity: true)
+    }
+
+    func permitsMarker(source: LiveAudioSampleIdentity, range: Range<Int64>, id: UUID) -> Bool {
+        lock.withLock {
+            guard generation == id, continuation != nil, failure == nil else { return false }
+            guard echoSource?.recordingGeneration == source.recordingGeneration,
+                  echoSource?.continuityID == source.continuityID else { return true }
+            return range.lowerBound >= echoHistoryFloor && !echoRanges.contains { $0.overlaps(range) }
+        }
     }
 
     /// Cover the entire timed hypothesis with microphone packets admitted in one playback epoch.
@@ -331,6 +360,8 @@ public actor VoiceMarkerController {
         for change in changes {
             try Task.checkCancellation()
             guard active?.id == id, !playback.isSuppressed else { throw CancellationError() }
+            guard input.permitsMarker(source: change.source, range: change.startSample..<change.endSample, id: id)
+                    || (change.status == .withdrawn && observationRevisions[change.occurrenceID] != nil) else { continue }
             let anchor = SpokenMarkerAnchor(nativeStoreID: storeID,
                 recordingGeneration: change.source.recordingGeneration, continuityID: change.source.continuityID,
                 startSample: change.startSample, endSample: change.endSample,

@@ -44,6 +44,7 @@ final class VoiceMarkerControllerTests: XCTestCase {
 
     func testSharedMicPreviewSettlesMarkerAtEndpointOnlyWithAdmittedMicSamples() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let storeID = UUID(), playback = RetracePlaybackGate()
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
@@ -75,6 +76,28 @@ final class VoiceMarkerControllerTests: XCTestCase {
         XCTAssertEqual(settled.map(\.id), provisional.map(\.id))
         XCTAssertEqual(settled.first?.spokenObservation?.status, .confirmed)
         await controller.close(); try await markers.close()
+    }
+
+    func testConfirmedEchoVetoesOnlyTheMatchingSamplesWithoutRestartingMarkers() {
+        let playback = RetracePlaybackGate(), id = UUID()
+        let input = VoiceMarkerInput(playback: playback)
+        let generation = UUID(), continuity = UUID(), origin = Date()
+        let stream = input.install(id: id, proofOnly: true)
+        for (index, echo) in [true, true, false].enumerated() {
+            let start = Int64(index) * 320
+            let identity = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
+                startSample: start, sampleCount: 320, sampleRate: 16_000, approximateOrigin: origin)
+            input.offer(.init(timestamp: origin, audioData: Data(count: 640), duration: 0.02,
+                source: .microphone, sampleIdentity: identity, voiceMarkerPlaybackAdmission: playback.admission,
+                confirmedPlaybackEcho: echo))
+            XCTAssertNil(input.state(for: id))
+            XCTAssertEqual(input.permitsMarker(source: identity, range: start..<(start + 320), id: id), !echo)
+            if !echo {
+                XCTAssertFalse(input.permitsMarker(source: identity, range: (start - 1)..<(start + 1), id: id))
+            }
+        }
+        input.stop()
+        withExtendedLifetime(stream) {}
     }
 
     func testDisabledRulesStartNoRecognizerAndSystemAudioCannotTrigger() async throws {

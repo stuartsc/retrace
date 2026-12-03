@@ -57,7 +57,8 @@ public actor LiveTranscriptionController {
     private var observation: [UUID: AsyncStream<LiveTranscriptionSnapshot>.Continuation] = [:]
     private var traces: [LivePreviewTraceReceipt] = []
 
-    public init(underPressure: @escaping @Sendable () async -> Bool = { false },
+    public init(previewGovernor: (any BackgroundProcessingProtocol)? = nil,
+                underPressure: @escaping @Sendable () async -> Bool = { false },
                 sourceIdleTimeout: Duration = .seconds(5),
                 retryInterval: Duration = .seconds(30),
                 changed: @escaping @Sendable () -> Void = {
@@ -78,7 +79,10 @@ public actor LiveTranscriptionController {
         self.microphoneEvent = microphoneEvent
         self.makeRecognizer = makeRecognizer
         self.makeSystemRecognizer = makeSystemRecognizer
-        self.makeWindowedRecognizer = makeWindowedRecognizer ?? { try LocalWindowedPreviewRecognizer.installed() }
+        self.makeWindowedRecognizer = makeWindowedRecognizer ?? {
+            guard let previewGovernor else { throw VoiceRecognitionError.unavailable }
+            return try LocalWindowedPreviewRecognizer.installed(governor: previewGovernor)
+        }
         self.sourceIdleTimeout = max(.milliseconds(20), sourceIdleTimeout)
         self.retryInterval = max(.milliseconds(20), retryInterval)
         self.mic = Lane(.microphone, packets: input.microphone, permitted: true)

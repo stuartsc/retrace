@@ -327,6 +327,7 @@ public actor AppCoordinator {
     private var pipelineStartTime: Date?
     private var totalFramesProcessed = 0
     private var totalErrors = 0
+    private var recognitionBridge: LiveRecognitionPacketBridge?
 
     /// Thread-safe status holder for UI polling without actor hop
     public nonisolated let statusHolder = PipelineStatusHolder()
@@ -823,7 +824,13 @@ public actor AppCoordinator {
     }
 
     public func liveAudioHealth() async -> LiveAudioHealthSnapshot {
-        await services.liveAudioHealth()
+        var health = await services.liveAudioHealth()
+        health.previewQueueDrops = recognitionBridge?.losses.counts ?? [:]
+        return health
+    }
+
+    public func recentPreviewQueueGaps() -> [AudioCaptureDroppedRange] {
+        recognitionBridge?.losses.recent ?? []
     }
 
     public func liveTranscriptionUpdates() async -> AsyncStream<LiveTranscriptionSnapshot> {
@@ -2478,36 +2485,38 @@ public actor AppCoordinator {
         let draft = await services.liveTranscription()
         let draftInput = draft.input
         let (audioStream, continuation) = AudioPipelineBufferPolicy.makeStream()
-        let previews = AsyncStream<(epoch: UInt64, audio: CapturedAudio?)>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        let previews = LiveRecognitionPacketBridge()
+        recognitionBridge = previews
         let previewTask = Task.detached(priority: .userInitiated) {
             var echo = RecognitionEchoFilter()
-            var currentEpoch: UInt64 = 0
-            for await event in previews.stream {
-                if currentEpoch != event.epoch { echo.reset(); currentEpoch = event.epoch }
-                guard let packet = event.audio else { continue }
-                let recognition = echo.recognitionPacket(packet)
-                markerInput?.offer(recognition)
-                draftInput.offer(recognition)
+            for await _ in previews.arrivals {
+                while let event = previews.next() {
+                    switch event {
+                    case .reset: echo.reset()
+                    case .audio(let packet):
+                        let recognition = echo.recognitionPacket(packet)
+                        markerInput?.offer(recognition)
+                        draftInput.offer(recognition)
+                    }
+                }
             }
         }
         let bridgeTask = Task {
-            var epoch: UInt64 = 0
             var previewActive = false
             for await audio in sourceAudioStream {
                 if Task.isCancelled { break }
                 continuation.yield(audio)
                 if draftInput.needsPackets || markerInput?.needsPackets == true {
                     previewActive = true
-                    previews.continuation.yield((epoch, audio))
+                    previews.offer(audio)
                 } else if previewActive {
                     previewActive = false
-                    epoch &+= 1
-                    previews.continuation.yield((epoch, nil))
+                    previews.invalidate()
                 }
                 await dictationManager.ingest(audio)
             }
             continuation.finish()
-            previews.continuation.finish()
+            previews.finish()
         }
         continuation.onTermination = { @Sendable _ in
             bridgeTask.cancel()

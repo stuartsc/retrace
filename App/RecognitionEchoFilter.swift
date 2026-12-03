@@ -106,8 +106,8 @@ struct RecognitionEchoFilter {
             CapturedAudio(id: audio.id, timestamp: audio.timestamp,
                 audioData: Data(count: audio.audioData.count), duration: audio.duration, source: audio.source,
                 sampleRate: audio.sampleRate, channels: audio.channels, sampleIdentity: audio.sampleIdentity,
-                voiceMarkerPlaybackAdmission: .init(revision: audio.voiceMarkerPlaybackAdmission?.revision ?? 0,
-                                                    suppressed: true), clockAnchor: audio.clockAnchor)
+                voiceMarkerPlaybackAdmission: audio.voiceMarkerPlaybackAdmission,
+                clockAnchor: audio.clockAnchor, confirmedPlaybackEcho: true)
         }) ?? audio
     }
 

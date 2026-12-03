@@ -63,7 +63,7 @@ public struct AudioCaptureClockAnchor: Equatable, Sendable {
 }
 
 public enum AudioCaptureLossStage: String, Sendable {
-    case sourceQueue, combinedQueue
+    case sourceQueue, combinedQueue, recognitionQueue
 }
 
 public struct AudioCaptureDroppedRange: Sendable {
