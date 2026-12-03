@@ -171,7 +171,13 @@ final class SpokenMarkerPersistenceTests: XCTestCase {
         await assertError(.invalidInput) { _ = try await self.database.registerAudioManifest(unsafe) }
         let system = AudioMediaManifest(nativeStoreID: nativeID, source: .system, relativePath: "audio/system.m4a",
             sha256: String(repeating: "a", count: 64), frameCount: first.frameCount, sourceRanges: first.sourceRanges)
-        await assertError(.invalidInput) { _ = try await self.database.registerAudioManifest(system) }
+        let savedSystem = try await database.registerAudioManifest(system)
+        XCTAssertEqual(savedSystem, system)
+        let spokenMedia = try await database.audioManifests(intersecting: anchor(), limit: 20)
+        XCTAssertEqual(spokenMedia, [first], "A spoken microphone marker cannot open the matching Mac playback clock")
+        let unknown = AudioMediaManifest(nativeStoreID: nativeID, source: .unknown, relativePath: "audio/unknown.m4a",
+            sha256: first.sha256, frameCount: first.frameCount, sourceRanges: first.sourceRanges)
+        await assertError(.invalidInput) { _ = try await self.database.registerAudioManifest(unknown) }
     }
 
     func testVersionOneContextMigratesAdditivelyWithoutChangingManualMarker() async throws {

@@ -257,8 +257,8 @@ final class CompanionDeliveryDatabaseTests: XCTestCase {
         let found = try await db.searchSpeakers(query: "Authored", from: nil, to: nil, limit: 10)
         XCTAssertEqual(found.jobIDs, [id]) // result has full enhancedText, but no timed turns
         let owners = try await db.repairOwnerRecords(rowID: 1); XCTAssertEqual(owners.map(\.jobID), [id])
-        let published = try await db.publishedSpeakerOwners(rowIDs: [1, 2])
-        XCTAssertEqual(published.map(\.jobID), [id])
+        let publishedOwners = try await db.publishedSpeakerOwners(rowIDs: [1, 2])
+        XCTAssertEqual(publishedOwners.map(\.jobID), [id])
         try await db.transition(jobID: id, stage: .invalidated)
         let hidden = try await db.searchSpeakers(query: "Authored", from: nil, to: nil, limit: 10)
         XCTAssertTrue(hidden.jobIDs.isEmpty)
