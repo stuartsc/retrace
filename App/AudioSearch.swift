@@ -102,7 +102,8 @@ enum AudioSearchReader {
             "AND a.id IN (SELECT rowid FROM audio_captures_fts WHERE audio_captures_fts MATCH ?) " +
             (dateSQL.isEmpty ? "" : "AND (" + dateSQL.joined(separator: " OR ") + ") ") +
             "ORDER BY a.start_time \(ordering),a.id \(ordering) LIMIT ?"
-        let statement = try connection.prepare(sql: sql)
+        guard let db = connection.getConnection() else { throw AudioSearchError.unavailable }
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { connection.finalize(statement) }
         sqlite3_bind_text(statement, 1, match, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         for (index, bound) in bounds.enumerated() { sqlite3_bind_int64(statement, Int32(index + 2), bound) }
@@ -114,7 +115,8 @@ enum AudioSearchReader {
 
     static func resolve(_ hit: AudioSearchHit, connection: DatabaseConnection, owner: UUID) throws -> AudioTranscription {
         guard hit.owner == owner else { throw AudioSearchError.changed }
-        let statement = try connection.prepare(sql: "SELECT \(columns) FROM audio_captures a WHERE a.id=? AND \(visible)")
+        guard let db = connection.getConnection() else { throw AudioSearchError.unavailable }
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: "SELECT \(columns) FROM audio_captures a WHERE a.id=? AND \(visible)")
         defer { connection.finalize(statement) }
         sqlite3_bind_int64(statement, 1, hit.record.id)
         guard let row = try read(statement).first,

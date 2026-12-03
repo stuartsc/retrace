@@ -166,10 +166,7 @@ public actor AudioTranscriptionQueries {
             \(batch.retainedFirstPass == nil ? "" : "AND text = ? AND detected_language IS ?")
             LIMIT 1;
             """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, batch.id)
         sqlite3_bind_text(statement, 2, batch.audioPath, -1, SQLITE_TRANSIENT)
@@ -536,10 +533,7 @@ public actor AudioTranscriptionQueries {
         // its full order so even a large equal-start group needs no temp sort.
         if cursor != nil { sql += " AND start_time <= ? AND (start_time, end_time, id) < (?, ?, ?)" }
         sql += " ORDER BY start_time DESC, end_time DESC, id DESC LIMIT ?"
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, to)
         var parameter: Int32 = 2
@@ -559,10 +553,7 @@ public actor AudioTranscriptionQueries {
         if !query.isEmpty {
             eligibilitySQL += " AND EXISTS (SELECT 1 FROM audio_captures_fts WHERE rowid = audio_captures.id AND audio_captures_fts MATCH ?)"
         }
-        var eligibility: OpaquePointer?
-        guard sqlite3_prepare_v2(db, eligibilitySQL, -1, &eligibility, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let eligibility = try NativeAudioPrivacyRead.prepare(db, sql: eligibilitySQL)
         defer { sqlite3_finalize(eligibility) }
         if !query.isEmpty {
             let literal = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
@@ -609,7 +600,7 @@ public actor AudioTranscriptionQueries {
                 continuation = lastInspected
                 break
             }
-            if let row = try readContextEntry(id: candidate.id) { entries.append(row) }
+            if let row = try readContextEntry(id: candidate.id, within: statement) { entries.append(row) }
         }
         let next = continuation.map {
             AudioContextCursor(readerID: contextReaderID, from: from, to: to, source: source,
@@ -645,10 +636,7 @@ public actor AudioTranscriptionQueries {
             let sql = Self.contextColumns + " WHERE batch_audio_path = ? AND transcription_pass = 1 AND source != 'word'" +
                 " UNION ALL " + Self.contextColumns + " WHERE audio_path = ? AND source IN ('microphone', 'system') AND " + nativeDraft +
                 " ORDER BY start_time,id LIMIT 1025"
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-                throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-            }
+            let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
             defer { sqlite3_finalize(statement) }
             sqlite3_bind_text(statement, 1, batchAudioPath, -1, SQLITE_TRANSIENT)
             sqlite3_bind_text(statement, 2, batchAudioPath, -1, SQLITE_TRANSIENT)
@@ -665,14 +653,11 @@ public actor AudioTranscriptionQueries {
         }
     }
 
-    private func readContextEntry(id: Int64, latestOnly: Bool = true) throws -> AudioTranscription? {
+    private func readContextEntry(id: Int64, latestOnly: Bool = true, within page: OpaquePointer? = nil) throws -> AudioTranscription? {
         try Task.checkCancellation()
         let sql = Self.contextColumns + " WHERE id = ? AND source != 'word'"
             + (latestOnly ? Self.latestBatchPassPredicate(alias: "audio_captures") : " AND transcription_pass = 1")
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, continuing: page)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, id)
         let code = sqlite3_step(statement)
@@ -770,10 +755,7 @@ public actor AudioTranscriptionQueries {
         sql += Self.latestBatchPassPredicate(alias: "audio_captures")
         sql += " ORDER BY start_time DESC LIMIT ? OFFSET ?;"
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_int64(stmt, 1, Schema.dateToTimestamp(startDate))
@@ -857,10 +839,7 @@ public actor AudioTranscriptionQueries {
         sql += Self.latestBatchPassPredicate(alias: "audio_captures")
         sql += " ORDER BY start_time DESC LIMIT ?;"
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, query, -1, SQLITE_TRANSIENT)
@@ -929,10 +908,7 @@ public actor AudioTranscriptionQueries {
         sql += Self.latestBatchPassPredicate(alias: "audio_captures")
         sql += " ORDER BY start_time ASC;"
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, sessionID, -1, SQLITE_TRANSIENT)
@@ -1160,11 +1136,8 @@ public actor AudioTranscriptionQueries {
         func bounded(_ status: String) throws -> (Int, Bool, Date?) {
             try Task.checkCancellation()
             let columns = status == "pending" ? "start_time,source" : "start_time"
-            let sql = "SELECT \(columns) FROM audio_captures INDEXED BY idx_audio_captures_transcript_status WHERE transcript_status = ? ORDER BY start_time ASC LIMIT ?;"
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-                throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-            }
+            let sql = "SELECT \(columns) FROM audio_captures WHERE transcript_status = ? ORDER BY start_time ASC LIMIT ?;"
+            let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, statusIndex: true)
             defer { sqlite3_finalize(statement) }
             sqlite3_bind_text(statement, 1, status, -1, SQLITE_TRANSIENT)
             sqlite3_bind_int(statement, 2, Int32(limit + 1))
@@ -1288,7 +1261,7 @@ public actor AudioTranscriptionQueries {
                    transcript_status = 'needs_repair' AND
                    instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0,
                    text, detected_language
-            FROM audio_captures INDEXED BY idx_audio_captures_transcript_status
+            FROM audio_captures
             WHERE transcript_status = ?
             \(timeRange == nil ? "" : "AND start_time BETWEEN ? AND ?")
             \(excludeLowEnergy ? "AND COALESCE(quality_flags, '') != ?" : "")
@@ -1299,10 +1272,7 @@ public actor AudioTranscriptionQueries {
             ORDER BY start_time \(order), id \(order)
             LIMIT 1;
             """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, statusIndex: true)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_text(statement, 1, status, -1, SQLITE_TRANSIENT)
         if let timeRange {
@@ -1365,10 +1335,7 @@ public actor AudioTranscriptionQueries {
             LIMIT ?;
             """
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_int(stmt, 1, Int32(limit))
@@ -1408,10 +1375,7 @@ public actor AudioTranscriptionQueries {
             AND transcript_status IN ('pending', 'needs_repair');
             """
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         guard sqlite3_step(stmt) == SQLITE_ROW else {
@@ -1507,10 +1471,7 @@ public actor AudioTranscriptionQueries {
             LIMIT ?;
             """
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_int(stmt, 1, Int32(limit))
@@ -1700,10 +1661,7 @@ public actor AudioTranscriptionQueries {
             AND pipeline_version < ?;
             """
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int(stmt, 1, Int32(CURRENT_PIPELINE_VERSION))
 
@@ -1720,10 +1678,7 @@ public actor AudioTranscriptionQueries {
             WHERE batch_audio_path = ? AND source NOT IN ('word');
             """
 
-        var timeStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, timeSql, -1, &timeStmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let timeStmt = try NativeAudioPrivacyRead.prepare(db, sql: timeSql)
         defer { sqlite3_finalize(timeStmt) }
 
         sqlite3_bind_text(timeStmt, 1, forBatchPath, -1, SQLITE_TRANSIENT)
@@ -1744,10 +1699,7 @@ public actor AudioTranscriptionQueries {
             LIMIT 1;
             """
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql, continuing: timeStmt)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, forBatchPath, -1, SQLITE_TRANSIENT)
@@ -1799,10 +1751,7 @@ public actor AudioTranscriptionQueries {
             LIMIT ?;
             """
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_int(stmt, 1, Int32(limit))
@@ -1830,10 +1779,7 @@ public actor AudioTranscriptionQueries {
             AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]');
             """
 
-        var timeStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, timeSql, -1, &timeStmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let timeStmt = try NativeAudioPrivacyRead.prepare(db, sql: timeSql)
         defer { sqlite3_finalize(timeStmt) }
 
         sqlite3_bind_text(timeStmt, 1, forBatchPath, -1, SQLITE_TRANSIENT)
@@ -1862,10 +1808,7 @@ public actor AudioTranscriptionQueries {
         precedingSql += Self.latestBatchPassPredicate(alias: "audio_captures")
         precedingSql += " ORDER BY start_time ASC;"
 
-        var precStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, precedingSql, -1, &precStmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let precStmt = try NativeAudioPrivacyRead.prepare(db, sql: precedingSql, continuing: timeStmt)
         defer { sqlite3_finalize(precStmt) }
 
         sqlite3_bind_text(precStmt, 1, forBatchPath, -1, SQLITE_TRANSIENT)
@@ -1896,10 +1839,7 @@ public actor AudioTranscriptionQueries {
         followingSql += Self.latestBatchPassPredicate(alias: "audio_captures")
         followingSql += " ORDER BY start_time ASC;"
 
-        var folStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, followingSql, -1, &folStmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let folStmt = try NativeAudioPrivacyRead.prepare(db, sql: followingSql, continuing: timeStmt)
         defer { sqlite3_finalize(folStmt) }
 
         sqlite3_bind_text(folStmt, 1, forBatchPath, -1, SQLITE_TRANSIENT)
@@ -1923,10 +1863,7 @@ public actor AudioTranscriptionQueries {
             AND source != 'word';
             """
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_int64(stmt, 1, Schema.dateToTimestamp(startDate))
@@ -1943,10 +1880,7 @@ public actor AudioTranscriptionQueries {
     public func getTranscriptionCount() throws -> Int {
         let sql = "SELECT COUNT(*) FROM audio_captures;"
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         guard sqlite3_step(stmt) == SQLITE_ROW else {

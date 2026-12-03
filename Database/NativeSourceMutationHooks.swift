@@ -20,7 +20,8 @@ final class NativeSourceMutationHooks: @unchecked Sendable {
     private static let sourceTables: Set<String> = [
         "frame", "segment", "screen_observation", "screen_extraction", "screen_deleted",
         "evidence_store", "audio_captures", "segment_comment", "segment_comment_link",
-        "segment_tag", "tag", "doc_segment", "searchranking_content", "frame_media_unavailable"
+        "segment_tag", "tag", "doc_segment", "searchranking_content", "frame_media_unavailable",
+        "retrace_audio_privacy_interval", "retrace_audio_privacy_media"
     ]
 
     init(db: OpaquePointer, onMutation: @escaping Handler) { self.db = db; handler = onMutation }
