@@ -18,6 +18,8 @@ Storage/
 ├── Audio/
 │   ├── AACContainerCompactor.swift        # Strict new-file padding removal; unknown profiles unchanged
 │   ├── AudioFileDecoder.swift
+│   ├── ExactAudioDecoder.swift           # Immutable AAC/24-bit ALAC reads at native sample offsets
+│   ├── AudioMediaReplacementWriter.swift # Exclusive verified 24-bit ALAC staging and retained frame mappings
 │   └── AudioSegmentWriter.swift
 ├── FileManager/
 │   ├── DirectoryManager.swift
@@ -86,3 +88,5 @@ test containers remain off. No historical compaction scan is introduced.
 decoded PCM and seeks, and checks malformed profiles, symlinks and denied staging.
 Component receipts are in `docs/fixtures/repair-20261113-aac`; whole-app integration
 acceptance is separate in `docs/audio-delivery-integration-20261113.md`.
+
+`AudioMediaReplacementTests` uses the authored onset corpus to verify every retained 24-bit integer sample across a mid-file removal and a correction two seconds before the cutoff. The storage primitive stages a new media generation. The privacy owner must separately publish the retained mappings, revoke deleted ranges across overlapping files and retire the originals.
