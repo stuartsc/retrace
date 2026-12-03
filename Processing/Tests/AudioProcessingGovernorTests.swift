@@ -49,6 +49,29 @@ final class AudioProcessingGovernorTests: XCTestCase {
         XCTAssertEqual(threads, [2], "The permit must reach the native transcription boundary")
     }
 
+    func testLastSavedRecordsTheCommitTimeOfEachSourceWhileInferenceWaits() async throws {
+        let queries = try await makeQueries()
+        let service = GovernorTestTranscriber()
+        let manager = makeManager(queries, service, AudioTestGovernor())
+        let (stream, continuation) = AsyncStream<CapturedAudio>.makeStream()
+        let task = Task { await manager.startProcessing(audioStream: stream) }
+        let start = Date()
+        continuation.yield(Self.sample(at: 1_000, duration: 0.25))
+        let micSaved = await eventually { await manager.recordingSaves.dates[.microphone] != nil }
+        XCTAssertTrue(micSaved)
+        let micOnly = await manager.recordingSaves
+        XCTAssertNil(micOnly.dates[.system])
+        continuation.yield(Self.sample(at: 1_000, duration: 0.25, source: .system))
+        continuation.finish()
+        await task.value
+        let saves = await manager.recordingSaves
+        XCTAssertEqual(saves.dates[.microphone], micOnly.dates[.microphone])
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(saves.dates[.system]), start)
+        XCTAssertTrue(saves.failures.isEmpty)
+        let calls = await service.callCount
+        XCTAssertEqual(calls, 0)
+    }
+
     func testCancellationKeepsRawBatchPendingAndRestartProcessesItExactlyOnce() async throws {
         let queries = try await makeQueries()
         let firstService = GovernorTestTranscriber(holdUntilCancelled: true)
@@ -289,11 +312,11 @@ final class AudioProcessingGovernorTests: XCTestCase {
         return await condition()
     }
 
-    private static func sample(at time: TimeInterval, duration: Double) -> CapturedAudio {
+    private static func sample(at time: TimeInterval, duration: Double, source: AudioSource = .microphone) -> CapturedAudio {
         let samples = (0..<Int(16_000 * duration)).map { Int16(sin(Double($0) * 0.08) * 1_000) }
         let data = samples.withUnsafeBytes { Data($0) }
         return CapturedAudio(timestamp: Date(timeIntervalSince1970: time), audioData: data,
-                             duration: duration, source: .microphone, sampleRate: 16_000, channels: 1)
+                             duration: duration, source: source, sampleRate: 16_000, channels: 1)
     }
 }
 

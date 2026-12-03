@@ -93,7 +93,7 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         await stop(run)
     }
 
-    func testMissingCoverageAndSystemSourceUseCPUFallback() async throws {
+    func testMissingCoverageAndLegacyUnmappedSystemSourceUseCPUFallback() async throws {
         for source in [AudioSource.microphone, .system] {
             let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativeReuseProbe()
             let run = await start(cpu: cpu, governor: governor, provider: { batch in
@@ -109,6 +109,26 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
             else { XCTAssertNotNil(observed) }
             await stop(run)
         }
+    }
+
+    func testSavedMacAudioDraftIsSearchableWithItsOwnSourceAndMedia() async throws {
+        let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativeReuseProbe()
+        let run = await start(cpu: cpu, governor: governor, provider: { batch in
+            guard batch.source == .system else { return nil }
+            await probe.receive(batch)
+            return .init(batch: batch, text: "Headphone conversation fixture.")
+        })
+        run.continuation.yield(sample(source: .system, mappedSystem: true))
+        try await wait { ((try? await self.queries.getOldestRepairBatch()) != nil) }
+        let candidate = await probe.batch
+        let proof = try XCTUnwrap(candidate)
+        let rows = try await queries.getContextBatchEntries(batchAudioPath: proof.relativePath)
+        XCTAssertEqual(rows.map(\.source), [.system])
+        let matches = try await queries.searchTranscriptions(query: "Headphone")
+        XCTAssertEqual(matches.map(\.id), [proof.rawBatchID])
+        let calls = await cpu.calls
+        XCTAssertEqual(calls, 0)
+        await stop(run)
     }
 
     func testCancellationDuringNativeWaitKeepsRecordingPendingAndJoined() async throws {
@@ -287,13 +307,13 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         let task = Task { await manager.startProcessing(audioStream: pair.stream) }
         return .init(manager: manager, continuation: pair.continuation, task: task)
     }
-    private func sample(source: AudioSource = .microphone) -> CapturedAudio {
+    private func sample(source: AudioSource = .microphone, mappedSystem: Bool = false) -> CapturedAudio {
         let origin = Date()
         let pcm = (0..<16_000).map { Int16(sin(Double($0) * 0.08) * 4_000) }
         let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
             startSample: 0, sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: origin)
         return .init(timestamp: origin, audioData: pcm.withUnsafeBytes { Data($0) }, duration: 1,
-            source: source, sampleIdentity: source == .microphone ? identity : nil)
+            source: source, sampleIdentity: source == .microphone || mappedSystem ? identity : nil)
     }
     private func stop(_ run: NativeReuseRun) async {
         await run.manager.stopProcessing(); run.continuation.finish(); await run.task.value

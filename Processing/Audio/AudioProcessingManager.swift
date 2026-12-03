@@ -104,6 +104,9 @@ public actor AudioProcessingManager {
     private var nextPreparationStatusRead = ContinuousClock.now
     public private(set) var isTranscribing = false
     public private(set) var hasPersistenceFailure = false
+    /// Wall time of the last canonical file and row committed by this process, per source.
+    /// The capture timestamp can predate the commit when a buffer drains after a pause.
+    public private(set) var recordingSaves: (dates: [AudioSource: Date], failures: Set<AudioSource>) = ([:], [])
     /// Sticky disclosure: canonical recordings survive a failed optional context registration.
     public private(set) var hasPersistedBatchCallbackFailure = false
     public typealias NativeFirstPassProvider = @Sendable (NativeFirstPassBatch) async throws -> NativeFirstPassText?
@@ -420,6 +423,8 @@ public actor AudioProcessingManager {
                             deferForLowEnergy: activity.isProbablySilence
                         )
                         if let rawBatchID {
+                            recordingSaves.dates[batch.source] = Date()
+                            recordingSaves.failures.remove(batch.source)
                             pendingRecord = UntranscribedBatch(id: rawBatchID,
                                 startTime: batch.startTimestamp, endTime: batch.endTimestamp,
                                 source: batch.source, audioPath: batchPath, audioSize: batchSize)
@@ -432,6 +437,8 @@ public actor AudioProcessingManager {
                 Log.error("[AudioProcessingManager] Failed to save raw batch audio: \(error)", category: .processing)
             }
         }
+
+        if rawBatchID == nil { recordingSaves.failures.insert(batch.source) }
 
         // Hash only a new, bounded canonical AAC; never await inference here.
         // Registration is independent of the optional voice-marker callback.
@@ -976,7 +983,7 @@ public actor AudioProcessingManager {
               let proof = nativeFirstPassBatches.removeValue(forKey: pending.id) else { return false }
         nativeFirstPassOrder.removeAll { $0 == pending.id }
         guard let provider = nativeFirstPassProvider, let url = persisted.savedBatchURL,
-              pending.audioPath == proof.relativePath, pending.source == .microphone,
+              pending.audioPath == proof.relativePath, pending.source == proof.source, decoded.source == proof.source,
               decoded.sampleRate == 16_000, decoded.channels == 1,
               decoded.audioData.count == proof.frameCount * 2,
               Self.nativeFileDigest(url) == proof.encodedSHA256 else { return false }

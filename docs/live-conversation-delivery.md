@@ -18,7 +18,7 @@ Baseline on branch `repair/audio-delivery-20261113` at `c19fbbd`, with build
 `2611.13.2` installed:
 
 - The microphone already feeds Apple's in-memory recogniser with partials
-  enabled. The Live view waits for a database-backed preparation read before
+  enabled. The Live view waits for an actor's cached queue status before
   publishing the draft, and its initial visibility waits for history validation.
 - Production audio-session wiring uses the default refusal for Mac audio.
   Both sides of a conversation need independently observable capture, durable

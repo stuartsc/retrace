@@ -8,6 +8,22 @@ final class AudioBufferSourceRangeTests: XCTestCase {
     private let continuity = UUID()
     private let origin = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testInterleavedMacAndMicRetainSeparateRangesThroughOverlap() async throws {
+        let buffer = AudioBufferManager(maxBufferDuration: 6)
+        let mac = UUID()
+        _ = await buffer.addSample(packet(startSample: 0, count: 96_000, continuity: mac, source: .system))
+        _ = await buffer.addSample(packet(startSample: 0, count: 8_000))
+        let second = await buffer.addSample(packet(startSample: 96_000, count: 16_000, continuity: mac, source: .system))
+        let playback = try XCTUnwrap(second)
+        XCTAssertEqual(playback.source, .system)
+        XCTAssertEqual(playback.sourceRanges.map(\.source.continuityID), [mac])
+        XCTAssertEqual(playback.sourceRanges.map(\.source.startSample), [16_000])
+        XCTAssertEqual(playback.sourceRanges.map(\.source.sampleCount), [96_000])
+        let last = await buffer.flush()
+        XCTAssertEqual(last.map(\.source), [.microphone])
+        XCTAssertEqual(last.first?.sourceRanges.first?.source.continuityID, continuity)
+    }
+
     func testContiguousPacketsCoalesceAndFiveSecondOverlapClipsSourceOffsetsExactly() async throws {
         let buffer = AudioBufferManager(maxBufferDuration: 6)
         _ = await buffer.addSample(packet(startSample: 0, count: 48_000))
@@ -128,13 +144,14 @@ final class AudioBufferSourceRangeTests: XCTestCase {
         XCTAssertEqual(recovered.sourceRanges.first?.batchStartSample, 0)
     }
 
-    private func packet(startSample: Int64, count: Int64, continuity: UUID? = nil, generation: UUID? = nil) -> CapturedAudio {
+    private func packet(startSample: Int64, count: Int64, continuity: UUID? = nil, generation: UUID? = nil,
+                        source: AudioSource = .microphone) -> CapturedAudio {
         let identity = LiveAudioSampleIdentity(recordingGeneration: generation ?? self.generation,
             continuityID: continuity ?? self.continuity, startSample: startSample, sampleCount: count,
             sampleRate: 16_000, approximateOrigin: origin)
         return CapturedAudio(timestamp: origin.addingTimeInterval(Double(startSample) / 16_000),
             audioData: Data(count: Int(count) * 2), duration: Double(count) / 16_000,
-            source: .microphone, sampleIdentity: identity)
+            source: source, sampleIdentity: identity)
     }
 }
 

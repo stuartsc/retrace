@@ -23,10 +23,12 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertEqual(empty.pendingCountLowerBound, 0)
         XCTAssertFalse(empty.hasMorePending)
         XCTAssertNil(empty.oldestPendingAt)
+        XCTAssertEqual(empty.pendingBySource, [.microphone: 0, .system: 0])
         for offset in [30.0, 20.0, 10.0] { _ = try await seed(at: now.addingTimeInterval(-offset)) }
         _ = try await seed(at: now.addingTimeInterval(-60), status: "needs_repair")
         _ = try await seed(at: now.addingTimeInterval(-90), status: "transcribed")
         let summary = try await queries.getPendingAudioSummary(limit: 2)
+        XCTAssertEqual(summary.pendingBySource, [.microphone: 2], "A truncated page cannot clear the other source's backlog")
         XCTAssertEqual(summary.pendingCountLowerBound, 2)
         XCTAssertTrue(summary.hasMorePending)
         XCTAssertEqual(summary.oldestPendingAt, now.addingTimeInterval(-30))

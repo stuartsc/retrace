@@ -643,7 +643,7 @@ public actor AudioTranscriptionQueries {
                 "AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0"
             // Separate indexed arms avoid scanning the recording library for an OR over two paths.
             let sql = Self.contextColumns + " WHERE batch_audio_path = ? AND transcription_pass = 1 AND source != 'word'" +
-                " UNION ALL " + Self.contextColumns + " WHERE audio_path = ? AND source = 'microphone' AND " + nativeDraft +
+                " UNION ALL " + Self.contextColumns + " WHERE audio_path = ? AND source IN ('microphone', 'system') AND " + nativeDraft +
                 " ORDER BY start_time,id LIMIT 1025"
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
@@ -1156,9 +1156,11 @@ public actor AudioTranscriptionQueries {
         guard (1...1_000).contains(limit) else {
             throw DatabaseError.queryExecutionFailed("Audio summary limit must be between 1 and 1000")
         }
+        var pendingBySource: [AudioSource: Int] = [:]
         func bounded(_ status: String) throws -> (Int, Bool, Date?) {
             try Task.checkCancellation()
-            let sql = "SELECT start_time FROM audio_captures INDEXED BY idx_audio_captures_transcript_status WHERE transcript_status = ? ORDER BY start_time ASC LIMIT ?;"
+            let columns = status == "pending" ? "start_time,source" : "start_time"
+            let sql = "SELECT \(columns) FROM audio_captures INDEXED BY idx_audio_captures_transcript_status WHERE transcript_status = ? ORDER BY start_time ASC LIMIT ?;"
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
                 throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
@@ -1176,15 +1178,24 @@ public actor AudioTranscriptionQueries {
                     throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
                 }
                 if count == 0 { oldest = Schema.timestampToDate(sqlite3_column_int64(statement, 0)) }
+                if status == "pending", count < limit, let label = sqlite3_column_text(statement, 1),
+                   let source = AudioSource(rawValue: String(cString: label)) {
+                    pendingBySource[source, default: 0] += 1
+                }
                 count += 1
             }
             return (min(count, limit), count > limit, oldest)
         }
         let pending = try bounded("pending")
+        if !pending.1 {
+            for source in [AudioSource.microphone, .system] where pendingBySource[source] == nil {
+                pendingBySource[source] = 0
+            }
+        }
         let repair = try bounded("needs_repair")
         return .init(observedAt: Date(), pendingCountLowerBound: pending.0, hasMorePending: pending.1,
                      oldestPendingAt: pending.2, repairCountLowerBound: repair.0, hasMoreRepair: repair.1,
-                     oldestRepairAt: repair.2)
+                     oldestRepairAt: repair.2, pendingBySource: pendingBySource)
     }
 
     /// First-pass eligibility never expires. Three recent speech-like turns are

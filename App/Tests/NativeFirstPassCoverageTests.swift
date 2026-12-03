@@ -54,11 +54,15 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         XCTAssertEqual(ledger.result(for: try proof(request))?.text, "Second")
     }
 
-    func testProofRejectsUnmappedSystemAndPartialCoverage() throws {
+    func testProofRetainsTrackAndRejectsUnmappedOrPartialCoverage() throws {
         let source = identity()
+        let system = NativeFirstPassBatch(rawBatchID: 1, relativePath: "audio/test.m4a",
+            encodedSHA256: String(repeating: "a", count: 64), frameCount: 16_000, source: .system,
+            sampleRate: 16_000, channels: 1, ranges: [.init(source: source, batchStartSample: 0)], mappingIncomplete: false)
+        XCTAssertEqual(system?.source, .system)
         XCTAssertNil(NativeFirstPassBatch(rawBatchID: 1, relativePath: "audio/test.m4a",
             encodedSHA256: String(repeating: "a", count: 64), frameCount: 16_000, source: .system,
-            sampleRate: 16_000, channels: 1, ranges: [.init(source: source, batchStartSample: 0)], mappingIncomplete: false))
+            sampleRate: 16_000, channels: 1, ranges: [], mappingIncomplete: true))
         XCTAssertNil(NativeFirstPassBatch(rawBatchID: 1, relativePath: "audio/test.m4a",
             encodedSHA256: String(repeating: "a", count: 64), frameCount: 16_001, source: .microphone,
             sampleRate: 16_000, channels: 1, ranges: [.init(source: source, batchStartSample: 0)], mappingIncomplete: false))
