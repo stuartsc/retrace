@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "observedUTC": "2026-12-03T10:35:08+00:00",
+  "branch": "repair/audio-delivery-20261113",
+  "host": "Apple M1 Max / macOS 26.1",
+  "manifestFormat": "SHA-256 of git ls-tree -r -z --full-tree COMMIT, with the Git root tree for retrieving every tracked path.",
+  "cleanDebug": {
+    "commit": "0a034734f52eeada6e973760c5edeb1f074c646c",
+    "tree": "c95b862360d737088d99af4ec66979bfbc352691",
+    "trackedEntries": 1049,
+    "lsTreeSHA256": "69442d9421f03445f1a3e6ce3fba430e0b2977242d29ea7c6d645ec9d22c42c9",
+    "command": "python3 scripts/validate_noninteractive.py debug",
+    "buildSeconds": 333.69,
+    "testsReported": 1867,
+    "skipped": 22,
+    "failures": 0,
+    "elapsedSeconds": 400.162,
+    "logSHA256": "ffcd0d0e354261741e05119d582914154f44bfede05aac21cd8b9751bb64653c"
+  },
+  "cleanOptimised": {
+    "commit": "d7b713ea37605bdd048a81f726990084211b60a3",
+    "tree": "0f80426fd0eb17173b8dd2be245c86c5a7c8d4c1",
+    "trackedEntries": 1049,
+    "lsTreeSHA256": "b6ce7970d7f4e6b44d453310920202f094c0ae57ec320e0d6a1a3ec38075c12d",
+    "command": "python3 scripts/validate_noninteractive.py release",
+    "buildSeconds": 462.35,
+    "rawArm64ExecutableSHA256": "aef821892cafcdb52308820cbced0facc71e6d247ce7f64492cfac560e1ab4ca",
+    "logSHA256": "1590ade7a2d05ece3c42cbc4e43e213cca610caddaba59e1e030d1657ce642ff",
+    "signatureReceipt": "static-signed-d7b713e.json"
+  },
+  "differingPathsBetweenBuildCommits": [
+    "App/Tests/SavedDraftSearchLatencyTests.swift",
+    "docs/live-conversation-delivery.md"
+  ],
+  "pythonTestInterpreter": "3.11.4",
+  "python": {
+    "worker": {
+      "passed": 25,
+      "elapsedSeconds": 4.296,
+      "logSHA256": "4883fb4407e7c20dc9cc925af51d2ca762c723343287c228fe44a8791b08c128"
+    },
+    "companion": {
+      "passed": 62,
+      "elapsedSeconds": 7.637,
+      "logSHA256": "53a750fd366f9c583ebcdf850d91f088a155c29adc50abcc3f7ccb827c4da24d"
+    },
+    "audit": {
+      "passed": 6,
+      "elapsedSeconds": 0.279,
+      "logSHA256": "3a432ed538622fa01c14764f67fb198a4d1a2a3c630c40daa4c8c4f51ae63fee"
+    },
+    "package": {
+      "passed": 3,
+      "elapsedSeconds": 0.011,
+      "logSHA256": "61dad650608d0c1cac41a1ca37208581fc401b7c7b37e8508217a525ecb73303"
+    }
+  },
+  "appleCoverageReplay": {
+    "testsReported": 2,
+    "skipped": 2,
+    "failures": 0,
+    "elapsedSeconds": 0.11,
+    "logSHA256": "5c3e62f8e72c6afc044a4865cb0e3818a7b54218c86767c1e50293b815934188",
+    "audioSubmitted": false,
+    "reason": "The configured timed en-AU module reported supported rather than installed for the XCTest identity."
+  },
+  "measurements": {
+    "savedDraftSearch": "../live-preview-onset/saved-draft-search-20261203.json",
+    "appFallback": "../live-preview-onset/signed-local-windowed-20261203.json",
+    "gpuComparison": "../live-preview-onset/mlx-tiny-paced-20261203.json"
+  },
+  "installedBuildObserved": "2611.13.2",
+  "installedByThisRun": false,
+  "historicalMediaErased": false,
+  "remaining": [
+    "Physical speech onset to visible words below two seconds at p95 for each source",
+    "Held-out Australian English and enrolled-speaker precision and recall",
+    "Open speakers, exclusions, device routes, display tests and matched 60-minute system performance",
+    "Full erasure across open readers, media, search indexes and companion archives"
+  ]
+}

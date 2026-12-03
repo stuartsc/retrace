@@ -1,10 +1,16 @@
 # Updates and changelog
 
-Last updated: 2026-10-22.
+Last updated 3 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
 ## Unreleased
+
+### 2026-12-03 — Live audio and searchable drafts
+
+- Feed permitted Mac audio and microphone audio into the Live conversation, show recording and text preparation separately, and time the path to visible words. Saved drafts stay searchable while the quality worker is offline.
+- Keep exact playback tied to the original track and prefer the latest saved quality revision. The quality worker checks its runtime before taking jobs and preserves anonymous voices across clean turns.
+- Verify the clean debug suite, optimised build and signing. First words on the current Mac-audio fallback exceeded the two-second target. The installed build is 2611.13.2. [Delivery journal and measurements](docs/live-conversation-delivery.md)
 
 ### 2026-11-13 — New-audio storage integration candidate (not installed)
 

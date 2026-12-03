@@ -156,3 +156,21 @@ governor, window drawing, human speech and system energy need separate
 measurements before switching engines. The complete partials, timings and
 input fingerprints are in
 `docs/fixtures/live-preview-onset/mlx-tiny-paced-20261203.json`.
+
+## Final source verification
+
+The clean debug suite at `0a03473` reported 1,867 Swift tests with 22
+skipped and zero failures. All 96 Python tests passed against the same
+source. A separate clean optimised build at `d7b713e` passed Developer ID
+verification. Its application sources and runtime resources match the debug
+run. The two commits differ in one test file and this journal. An explicit
+native speech replay skipped both cases because the timed Australian English
+module was unavailable to XCTest. The locked quality-worker runtime was
+absent on the laptop. Its dependency checks and private fixtures ran
+independently of a production inference run.
+
+The signed application stayed closed. Build `2611.13.2` remains installed,
+and recorded history is intact. The physical latency, speaker-calibration,
+system-load and erasure gates are open. The full source fingerprints, test
+counts, build timings and signed executable digest are in the
+[validation receipt](fixtures/release-validation/validation-20261203.json).
