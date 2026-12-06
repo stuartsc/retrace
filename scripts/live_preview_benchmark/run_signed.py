@@ -110,7 +110,9 @@ def main():
                 run(command, env=env, stdout=subprocess.DEVNULL, timeout=95)
                 receipt = json.loads(generated.read_text())
                 if model_digest and mode_name != "native":
-                    receipt["previewModelSHA256"] = model_digest
+                    receipt["requestedPreviewModelSHA256"] = model_digest
+                    if (receipt.get("windowedDecoder") or {}).get("requestedFileDecoded") is True:
+                        receipt["previewModelSHA256"] = model_digest
             receipt["signing"] = {"teamIdentifier": team, "binarySHA256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                                   "bundleVerifiedDeepStrict": True}
             with report.open("x") as fh:

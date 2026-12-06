@@ -170,8 +170,24 @@ actor Observations {
 }
 
 @main struct Benchmark {
+    struct DecoderReceipt: Encodable {
+        let route: String
+        let state: String
+        let requestedFileDecoded: Bool?
+        let usedConfiguredReplacement: Bool
+
+        init(_ runtime: LivePreviewDecoderRuntime, requested: URL?, throughSettings: Bool) {
+            route = throughSettings ? "audioSettings" : "fixtureOverride"
+            state = runtime.state.rawValue
+            requestedFileDecoded = requested.map {
+                runtime.state == .decoded && runtime.modelURL.resolvingSymlinksInPath() == $0.resolvingSymlinksInPath()
+            }
+            usedConfiguredReplacement = runtime.replacedModelURL != nil
+        }
+    }
+
     struct Receipt: Encodable {
-        let schemaVersion = 2
+        let schemaVersion = 3
         let measuredAt: Date
         let appIdentity: String
         let processName: String
@@ -180,6 +196,7 @@ actor Observations {
         let nativeModuleStatus: String
         let engine: String
         let windowedMetalRequested: Bool
+        let windowedDecoder: DecoderReceipt?
         let localeListedInstalled: Bool
         let localeReservedForIdentity: Bool
         let fixtureSHA256: String
@@ -208,8 +225,10 @@ actor Observations {
             throw FixtureError.invalidInput
         }
         let metal = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_METAL"] == "1"
+        let model = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"].map { URL(fileURLWithPath: $0) }
         // Only this disposable process reads these trial defaults. A replay never changes the installed app.
-        UserDefaults.standard.setVolatileDomain(["livePreviewMetalTrialEnabled": metal], forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain([LivePreviewDecoderSelection.metalTrialKey: metal,
+            LivePreviewDecoderSelection.localModelKey: metal ? (model?.path ?? "") : ""], forName: UserDefaults.argumentDomain)
         let oracleURL = URL(fileURLWithPath: args[0])
         let oracle = try JSONDecoder().decode(Oracle.self, from: Data(contentsOf: oracleURL))
         let pcm = try load(oracle, at: oracleURL.deletingLastPathComponent())
@@ -224,8 +243,10 @@ actor Observations {
         let measuredAt = Date()
         let reports: [TrackReport]
         var workload: PreviewWorkloadReceipt?
+        var decoder: DecoderReceipt?
         if fallback || conversation {
-            (reports, workload) = try await controllerReplay(pcm, oracle: oracle, forcedMacRefusal: fallback)
+            (reports, workload, decoder) = try await controllerReplay(pcm, oracle: oracle, forcedMacRefusal: fallback,
+                                                                      metal: metal, model: model)
         } else { reports = await withTaskGroup(of: TrackReport.self) { group in
             for (channel, track) in tracks.enumerated() {
                 group.addTask {
@@ -245,7 +266,7 @@ actor Observations {
             processName: ProcessInfo.processInfo.processName, os: ProcessInfo.processInfo.operatingSystemVersionString,
             nativeEngineAvailable: SpeechTranscriber.isAvailable, nativeModuleStatus: String(describing: status),
             engine: conversation ? "productionDualSource" : (fallback ? "localWindowedWhisperForcedRefusal" : "nativeStreaming"),
-            windowedMetalRequested: metal,
+            windowedMetalRequested: metal, windowedDecoder: decoder,
             localeListedInstalled: installed,
             localeReservedForIdentity: reserved, fixtureSHA256: oracle.fileSHA256, sampleRate: oracle.sampleRate, sources: reports, workload: workload)
         let encoder = JSONEncoder()
@@ -259,20 +280,20 @@ actor Observations {
         FileHandle.standardOutput.write(Data([0x0a]))
     }
 
-    static func controllerReplay(_ pcm: [Data], oracle: Oracle, forcedMacRefusal: Bool) async throws
-        -> ([TrackReport], PreviewWorkloadReceipt?) {
+    static func controllerReplay(_ pcm: [Data], oracle: Oracle, forcedMacRefusal: Bool, metal: Bool, model: URL?) async throws
+        -> ([TrackReport], PreviewWorkloadReceipt?, DecoderReceipt?) {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         let thermal = ProcessInfo.processInfo.thermalState
         await governor.updateEnvironment(.init(idleSeconds: 0, lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             pressureAllowsProcessing: thermal == .nominal || thermal == .fair))
         let owner: LiveTranscriptionController
-        let model = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"].map { URL(fileURLWithPath: $0) }
+        let fixtureModel = metal ? nil : model
         if forcedMacRefusal {
-            owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: model, sourceIdleTimeout: .seconds(75),
+            owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: fixtureModel, sourceIdleTimeout: .seconds(75),
                 retryInterval: .seconds(120), changed: {}, makeSystemRecognizer: { RefusedNative() })
             await owner.setMicrophoneEnabled(false)
         } else {
-            owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: model, sourceIdleTimeout: .seconds(75),
+            owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: fixtureModel, sourceIdleTimeout: .seconds(75),
                 changed: {})
         }
         var workload: PreviewWorkload?
@@ -286,10 +307,12 @@ actor Observations {
             let sources: [AudioSource] = forcedMacRefusal ? [.system] : [.microphone, .system]
             let reports = try await replayTogether(owner: owner, sources: sources, pcm: pcm,
                                                    oracle: oracle, workload: workload)
+            let runtime = await owner.windowedDecoderStatus()
+            let decoder = runtime.map { DecoderReceipt($0, requested: model, throughSettings: fixtureModel == nil) }
             let load = try await workload?.finish()
             await owner.close()
             await governor.close()
-            return (reports, load)
+            return (reports, load, decoder)
         } catch {
             await workload?.close()
             await owner.close()
