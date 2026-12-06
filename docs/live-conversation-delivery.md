@@ -24,6 +24,16 @@ saved drafts become searchable within two seconds of recording commit.
 
 ## 6 December live preview work
 
+### Searchable local preview excerpts
+
+Audio settings has a separate **Make local preview words searchable (trial)** switch, off by default. With it enabled, Retrace takes one look for words when a microphone or Mac-audio recording is saved. It checks the track, recording generation, sample clock and original audio. It saves the longest continuous excerpt already returned by the local decoder. A later answer can still appear in Live. Missing audio between two excerpts cannot become a searchable phrase.
+
+Search labels the excerpt as a provisional preview. Its link is to the recording as a whole. The original keeps its place in the normal quality queue. The full pass can replace the excerpt, including after restart. Turning the trial off revokes pending excerpt writes while the live recognisers continue.
+
+At `b1ce8f7`, seven private tests passed. With 500 older rows waiting and a deliberately unavailable quality model, both microphone and Mac-audio excerpts appeared in Timeline search and through an existing read grant in MCP. After recovery, processing the original audio replaced both excerpts. Separate cases exercised missing words, overlapping ranges, changed audio, withdrawn permissions, privacy holds and a decoder returning after the save. The fixture uses authored words and real AAC and SQLite. A signed end-to-end recogniser replay and the playback check against the durable media registration are separate checkpoints.
+
+### Live recognition and capture
+
 The signed background baseline on this M1 Max measured 18.96 and 29.42 seconds to the two Mac-audio opening words. Apple's exact Australian English module reported that it needed preparation for the validation identity. In the first simultaneous replay, the microphone occupied the local recogniser for more than 30 seconds and Mac audio lost four opportunities to run. Neither track published either expected opening before its display window expired. All 125,113 authored samples per track survived recording and AAC decoding, with 500 older rows waiting and an independently failed quality model. This reproduced a missing preview while recording stayed healthy.
 
 The fallback now shares one model between both sources and gives a waiting source the next turn. A failed Apple capacity probe preserves the running fallback until capacity changes. CPU recognition skips shader compilation during device discovery. A separate Metal comparison reproduced the original backend's output on eight authored windows, with one shader library shared by two concurrent Metal owners. The default decoder and historical recordings retain their existing format.
