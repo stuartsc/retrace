@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import App
+import Capture
 import Shared
 import CoreGraphics
 import AVFoundation
@@ -1174,6 +1175,11 @@ public class TimelineWindowController: NSObject {
         }
         let captureStartTime = CFAbsoluteTimeGetCurrent()
         let captureTask = Task.detached(priority: .userInitiated) { [screenBounds, screenNumber, timelineWindowID] () -> CGImage? in
+            let captions = CaptionWindowCapture.shared
+            let protection = captions.snapshot()
+            if protection.isProtecting {
+                return await captions.protectedImage(protection, displayID: screenNumber, below: timelineWindowID)
+            }
             // Prefer a below-window capture to avoid including the timeline overlay itself.
             if let timelineWindowID,
                let image = CGWindowListCreateImage(
@@ -1182,11 +1188,12 @@ public class TimelineWindowController: NSObject {
                    timelineWindowID,
                    [.boundsIgnoreFraming]
                ) {
-                return image
+                return captions.isCurrent(protection) ? image : nil
             }
 
             // Fallback to full display capture when below-window capture is unavailable.
-            return CGDisplayCreateImage(screenNumber)
+            let image = CGDisplayCreateImage(screenNumber)
+            return captions.isCurrent(protection) ? image : nil
         }
         let cgImage = await captureTask.value
         let captureElapsedMs = (CFAbsoluteTimeGetCurrent() - captureStartTime) * 1000

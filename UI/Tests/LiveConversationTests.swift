@@ -7,6 +7,41 @@ import XCTest
 
 @MainActor
 final class LiveConversationTests: XCTestCase {
+    func testCaptionsKeepOneDraftStreamWhenDashboardClosesAndClearOnLastClose() async {
+        let (words, writer) = AsyncStream<LiveTranscriptionSnapshot>.makeStream()
+        let subscribed = expectation(description: "one shared stream")
+        subscribed.assertForOverFulfill = true
+        let read = expectation(description: "caption update with Dashboard closed")
+        let live = LiveConversationModel(subscribe: { subscribed.fulfill(); return words })
+        var value = LiveTranscriptionSnapshot()
+        value.enabled = true
+        let observation = live.$snapshot.sink { if $0 == value { read.fulfill() } }
+        live.setActive(true)
+        live.setCaptionsActive(true)
+        live.setActive(false)
+        await fulfillment(of: [subscribed], timeout: 2)
+        writer.yield(value)
+        await fulfillment(of: [read], timeout: 2)
+        XCTAssertEqual(live.snapshot, value)
+        live.setCaptionsActive(false)
+        XCTAssertNil(live.snapshot)
+        writer.finish()
+        observation.cancel()
+    }
+
+    func testFloatingWordsHaveNoAccessibilityOrTooltipCopy() {
+        let identity = identity(at: Date())
+        let canvas = LiveCaptionWordsView(frame: .init(x: 0, y: 0, width: 480, height: 115))
+        canvas.display([LiveConversationLine(source: .microphone,
+            update: update("Private caption fixture", start: 0, tap: 1, identity: identity, id: UUID()))])
+        XCTAssertFalse(canvas.isAccessibilityElement())
+        XCTAssertTrue(canvas.subviews.isEmpty)
+        XCTAssertNil(canvas.toolTip)
+        XCTAssertNil(canvas.accessibilityValue())
+        XCTAssertNil(canvas.accessibilityLabel())
+        XCTAssertTrue(canvas.accessibilityChildren()?.isEmpty ?? true)
+    }
+
     private func update(_ text: String, start: Int64, tap: UInt64?, identity: LiveAudioSampleIdentity,
                         id: UUID) -> VoiceRecognitionUpdate {
         let timing = LivePreviewRecognitionTiming(tapContinuousNanos: tap, callbackContinuousNanos: nil,

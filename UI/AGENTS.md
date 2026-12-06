@@ -1,5 +1,7 @@
 # UI Module - Agent Instructions
 
+`Components/LiveCaptionsPanel.swift` opens an optional, nonactivating panel from Live. It shares the conversation model’s bounded draft stream, keeps it subscribed while the dashboard is hidden, and draws captions in a view with no accessibility text or tooltips. Native window controls and the main transcript retain their own accessibility. Register the panel before attaching words and order it out before releasing its capture protection. A protected recording failure dismisses the panel. Use `LiveConversationTests` for headless visibility, accessibility and subscription coverage. Check actual focus and capture exclusion across displays and Spaces in a scheduled physical run.
+
 You are the **UI** agent responsible for building the SwiftUI interface for Retrace.
 
 The October 21 candidate's Live interval search uses App `LiveContextSearchService`

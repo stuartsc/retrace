@@ -112,7 +112,11 @@ public actor SystemAudioCapture: NSObject {
             await discardNative()
             guard sourceID == generation, let continuation = audioContinuation else { return }
             try policy.fence.withAdmission {}
-            let apps = content.applications.filter { permitted.contains($0.processID) }
+            // This stream delivers audio only and already drops our own sound.
+            // Keep all current and future Retrace windows (including captions)
+            // outside its compositor filter too. With the including-apps
+            // initializer, excepting a window of an omitted app would add it.
+            let apps = content.applications.filter { permitted.contains($0.processID) && $0.processID != getpid() }
             let filter = SCContentFilter(display: display, including: apps, exceptingWindows: [])
             let config = SCStreamConfiguration()
             config.capturesAudio = true

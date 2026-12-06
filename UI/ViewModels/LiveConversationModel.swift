@@ -17,21 +17,26 @@ final class LiveConversationModel: ObservableObject {
     private let setEnabled: @Sendable (Bool) async -> Void
     private let prepareAssets: @Sendable () async throws -> Void
     private let didPaint: @Sendable (UUID, UInt64) async -> Void
+    let recordCaptionAction: @Sendable (String) async -> Void
     private var draftsTask: Task<Void, Never>?
     private var healthTask: Task<Void, Never>?
     private var active = false
+    private var dashboardActive = false
+    private var captionsActive = false
     private var generation = UUID()
 
     init(subscribe: (@Sendable () async -> AsyncStream<LiveTranscriptionSnapshot>)? = nil,
          readHealth: (@Sendable () async -> LiveAudioHealthSnapshot)? = nil,
          setEnabled: @escaping @Sendable (Bool) async -> Void = { _ in },
          prepareAssets: @escaping @Sendable () async throws -> Void = {},
-         didPaint: @escaping @Sendable (UUID, UInt64) async -> Void = { _, _ in }) {
+         didPaint: @escaping @Sendable (UUID, UInt64) async -> Void = { _, _ in },
+         recordCaptionAction: @escaping @Sendable (String) async -> Void = { _ in }) {
         self.subscribe = subscribe
         self.readHealth = readHealth
         self.setEnabled = setEnabled
         self.prepareAssets = prepareAssets
         self.didPaint = didPaint
+        self.recordCaptionAction = recordCaptionAction
     }
 
     deinit {
@@ -40,17 +45,41 @@ final class LiveConversationModel: ObservableObject {
     }
 
     func setActive(_ value: Bool) {
-        guard active != value else { return }
-        active = value
+        guard dashboardActive != value else { return }
+        dashboardActive = value
+        reconcileVisibility()
+    }
+
+    func setCaptionsActive(_ value: Bool) {
+        guard captionsActive != value else { return }
+        captionsActive = value
+        reconcileVisibility()
+    }
+
+    private func stopObservation() {
+        active = false
         generation = UUID()
         draftsTask?.cancel()
         healthTask?.cancel()
+        healthTask = nil
         snapshot = nil
         health = nil
         draftAssetMessage = nil
-        guard active else { return }
-        observeDrafts()
-        guard let readHealth else { return }
+    }
+
+    private func reconcileVisibility() {
+        guard dashboardActive || captionsActive else { stopObservation(); return }
+        if !active {
+            active = true
+            observeDrafts()
+        }
+        guard dashboardActive else {
+            healthTask?.cancel()
+            healthTask = nil
+            health = nil
+            return
+        }
+        guard healthTask == nil, let readHealth else { return }
         let token = generation
         healthTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -64,8 +93,8 @@ final class LiveConversationModel: ObservableObject {
 
     func sourceChanged() {
         guard active else { return }
-        setActive(false)
-        setActive(true)
+        stopObservation()
+        reconcileVisibility()
     }
 
     private func observeDrafts() {

@@ -10,6 +10,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 - Keep local draft words available on each permitted track when Apple speech files or a second stream are unavailable. The two tracks take turns on one local model. Microphone recordings, Mac recordings and later quality transcription retain independent paths.
 - Avoid compiling Metal shaders when CPU Whisper enumerates devices. A GPU recogniser loads its shader library on first use.
+- Add a movable captions panel to Live with the same provisional words as the dashboard. Retrace registers the panel for capture exclusion before drawing text.
 
 ### 2026-12-03 — Live audio and searchable drafts
 

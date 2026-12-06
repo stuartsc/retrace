@@ -20,9 +20,6 @@ public actor CGWindowListCapture {
     private var isActive = false
     private var currentConfig: CaptureConfig?
 
-    /// Track if array-based capture has been tested and found broken
-    /// Once we know it's broken, skip directly to fallback masking
-    private var arrayCaptureBroken = false
     private var isCaptureInFlight = false
     private var configurationGeneration: UInt64 = 0
     private var contextUnavailable = false
@@ -33,7 +30,7 @@ public actor CGWindowListCapture {
     /// Callback when frame is captured
     nonisolated(unsafe) var onFrameCaptured: (@Sendable (CapturedFrame) -> Void)?
 
-    private struct RedactionWindowContext: Sendable {
+    fileprivate struct RedactionWindowContext: Sendable {
         let reason: String
         let appBundleID: String?
         let appName: String?
@@ -45,10 +42,11 @@ public actor CGWindowListCapture {
         let appName: String?
     }
 
-    private struct ExclusionComputationResult: Sendable {
+    struct ExclusionComputationResult: Sendable {
+        let permitted: [CGWindowID: pid_t]
         let excludedWindowIDs: Set<CGWindowID>
         let redactedWindowIDs: Set<CGWindowID>
-        let redactionContextByWindowID: [CGWindowID: RedactionWindowContext]
+        fileprivate let redactionContextByWindowID: [CGWindowID: RedactionWindowContext]
         let redactionWindowOrder: [CGWindowID]
     }
 
@@ -253,16 +251,35 @@ public actor CGWindowListCapture {
     func captureRefusalStatus() -> CaptureRefusalStatus? { refusalTracker.status }
 
     private func captureFilteredPixels(displayID: CGWindowID, config: CaptureConfig) async -> CapturedFrame? {
-        // Compute excluded window IDs for THIS capture (real-time filtering)
-        let exclusionResult = await computeExcludedWindowIDs(config: config, displayID: displayID)
-        let excludedIDs = exclusionResult.excludedWindowIDs
-
-        // Capture the frame using CGWindowList with filtering
-        guard let captureResult = captureWithFiltering(
-            displayID: displayID,
-            excludedWindowIDs: excludedIDs,
-            forceMasking: !exclusionResult.redactedWindowIDs.isEmpty
-        ) else {
+        let captions = CaptionWindowCapture.shared
+        let protection = captions.snapshot()
+        let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+        guard let policy = await computeWindowPolicy(config: config, displayBounds: CGDisplayBounds(displayID),
+                                                      windowList: windows), let windows else { return nil }
+        let excludedIDs = policy.excludedWindowIDs
+        let captureResult: FilteredCaptureResult?
+        let restrictWindows = protection.isProtecting || config.excludePrivateWindows ||
+            !config.excludedAppBundleIDs.isEmpty || !config.redactWindowTitlePatterns.isEmpty ||
+            !config.redactBrowserURLPatterns.isEmpty
+        if restrictWindows {
+            // A later WindowServer/SCK inventory can narrow this list, never expand it.
+            // Even brief background windows opened after classification cannot enter.
+            guard !policy.permitted.isEmpty else { return nil }
+            guard let background = await captions.imageOfPermittedWindows(protection, displayID: displayID,
+                                                                          permitted: policy.permitted) else {
+                if protection.isProtecting, !Task.isCancelled { captions.captureFailed(protection) }
+                return nil
+            }
+            if policy.redactedWindowIDs.isEmpty {
+                captureResult = FilteredCaptureResult(image: background, visibleExcludedWindowIDs: [])
+            } else {
+                captureResult = captureWithMasking(displayID: displayID, excludedWindowIDs: excludedIDs,
+                                                   windowList: windows, filteredBackground: background)
+            }
+        } else {
+            captureResult = CGDisplayCreateImage(displayID).map { FilteredCaptureResult(image: $0, visibleExcludedWindowIDs: []) }
+        }
+        guard captions.isCurrent(protection), let captureResult else {
             Log.warning("[CGWindowListCapture] Failed to capture CGImage for displayID=\(displayID), excludedCount=\(excludedIDs.count)", category: .capture)
             return nil
         }
@@ -283,11 +300,11 @@ public actor CGWindowListCapture {
 
         let visibleRedactedWindowIDs = captureResult
             .visibleExcludedWindowIDs
-            .intersection(exclusionResult.redactedWindowIDs)
+            .intersection(policy.redactedWindowIDs)
         let redactionSummary = summarizeRedaction(
             for: visibleRedactedWindowIDs,
-            contextByWindowID: exclusionResult.redactionContextByWindowID,
-            redactionOrder: exclusionResult.redactionWindowOrder
+            contextByWindowID: policy.redactionContextByWindowID,
+            redactionOrder: policy.redactionWindowOrder
         )
 
         // Create captured frame
@@ -306,12 +323,13 @@ public actor CGWindowListCapture {
         return frame
     }
 
-    /// Compute which window IDs should be excluded based on current config
-    /// Called on EVERY capture to ensure real-time filtering
-    private func computeExcludedWindowIDs(
-        config: CaptureConfig,
-        displayID: CGWindowID
-    ) async -> ExclusionComputationResult {
+    /// Classify the inventory that existed before pixels. Missing or oversized
+    /// inventories carry no permission, and an unknown window owner is never a match.
+    func computeWindowPolicy(config: CaptureConfig, displayBounds: CGRect,
+                             windowList: [[String: Any]]?) async -> ExclusionComputationResult? {
+        guard let windowList, windowList.count <= 4096 else { return nil }
+        var permitted: [CGWindowID: pid_t] = [:]
+        var seenWindowIDs = Set<CGWindowID>()
         var excludedIDs = Set<CGWindowID>()
         var redactedWindowIDs = Set<CGWindowID>()
         var redactionContextByWindowID: [CGWindowID: RedactionWindowContext] = [:]
@@ -321,20 +339,6 @@ public actor CGWindowListCapture {
             case found(String)
             case unavailable
         }
-
-        // Get all on-screen windows
-        guard let windowList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return ExclusionComputationResult(
-                excludedWindowIDs: excludedIDs,
-                redactedWindowIDs: redactedWindowIDs,
-                redactionContextByWindowID: redactionContextByWindowID,
-                redactionWindowOrder: redactionWindowOrder
-            )
-        }
-
         let windowTitlePatterns = normalizedPatterns(config.redactWindowTitlePatterns)
         let browserURLPatterns = normalizedPatterns(config.redactBrowserURLPatterns)
 
@@ -344,28 +348,41 @@ public actor CGWindowListCapture {
         var bundleIDCache: [pid_t: String] = [:]
         var pidsWithoutBundleID = Set<pid_t>()
         var browserURLCache: [String: BrowserURLLookupResult] = [:]
-        let displayBounds = CGDisplayBounds(displayID)
+        let privatePatterns = ["incognito", "private browsing", "inprivate", "(private)"] + config.customPrivateWindowPatterns
 
         for windowInfo in windowList {
-            guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID else { continue }
-            guard shouldConsiderWindowForCapture(windowInfo, displayBounds: displayBounds) else { continue }
+            guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID, windowID > 0,
+                  let ownerPID = windowInfo[kCGWindowOwnerPID as String] as? pid_t, ownerPID > 0,
+                  shouldConsiderWindowForCapture(windowInfo, displayBounds: displayBounds) else { continue }
+            guard seenWindowIDs.insert(windowID).inserted else { return nil }
 
             let ownerName = windowInfo[kCGWindowOwnerName as String] as? String ?? "unknown"
             let windowName = windowInfo[kCGWindowName as String] as? String ?? ""
 
-            var ownerPID: pid_t?
-            var bundleID: String?
-            if let pid = windowInfo[kCGWindowOwnerPID as String] as? pid_t {
-                ownerPID = pid
-                if let cachedBundleID = bundleIDCache[pid] {
-                    bundleID = cachedBundleID
-                } else if !pidsWithoutBundleID.contains(pid), let resolvedBundleID = bundleIDForPID(pid) {
-                    bundleID = resolvedBundleID
-                    bundleIDCache[pid] = resolvedBundleID
+            var bundleID = bundleIDCache[ownerPID]
+            if bundleID == nil, !pidsWithoutBundleID.contains(ownerPID) {
+                if let resolved = bundleIDForPID(ownerPID) {
+                    bundleIDCache[ownerPID] = resolved
+                    bundleID = resolved
                 } else {
-                    pidsWithoutBundleID.insert(pid)
+                    pidsWithoutBundleID.insert(ownerPID)
                 }
             }
+            let browser = bundleID.map(BrowserURLExtractor.isBrowser) ?? PrivateWindowDetector.protectsBrowserOwner(ownerName)
+            let unknownBundle = bundleID == nil && (!config.excludedAppBundleIDs.isEmpty ||
+                hasBrowserURLPatterns || (config.excludePrivateWindows && ownerName == "unknown"))
+            let unknownTitle = hasWindowTitlePatterns && windowInfo[kCGWindowName as String] == nil
+            let privateBrowser = browser && config.excludePrivateWindows && (windowName.isEmpty ||
+                firstMatchingPattern(in: windowName, patterns: privatePatterns) != nil)
+            if unknownBundle || unknownTitle || privateBrowser {
+                excludedIDs.insert(windowID)
+                redactedWindowIDs.insert(windowID)
+                redactionWindowOrder.append(windowID)
+                redactionContextByWindowID[windowID] = .init(reason: "Window withheld by privacy settings",
+                                                            appBundleID: nil, appName: nil)
+                continue
+            }
+            permitted[windowID] = ownerPID
 
             // Check 1: Excluded app bundle IDs (check by bundle ID from PID)
             if let bundleID, config.excludedAppBundleIDs.contains(bundleID) {
@@ -422,7 +439,7 @@ public actor CGWindowListCapture {
             }
 
             // Slow path: query browser URL for this visible browser window.
-            guard let ownerPID, let bundleID, BrowserURLExtractor.isBrowser(bundleID) else {
+            guard let bundleID, browser else {
                 continue
             }
 
@@ -452,40 +469,26 @@ public actor CGWindowListCapture {
                 }
             }
 
-            guard let browserURL,
-                  let matchedPattern = firstMatchingPattern(in: browserURL, patterns: browserURLPatterns) else {
-                continue
-            }
+            let matchedPattern = browserURL.flatMap { firstMatchingPattern(in: $0, patterns: browserURLPatterns) }
+            guard browserURL == nil || matchedPattern != nil else { continue }
 
             excludedIDs.insert(windowID)
             redactedWindowIDs.insert(windowID)
             if redactionContextByWindowID[windowID] == nil {
                 redactionWindowOrder.append(windowID)
                 redactionContextByWindowID[windowID] = RedactionWindowContext(
-                    reason: "Browser URL matches '\(matchedPattern)'",
+                    reason: matchedPattern.map { "Browser URL matches '\($0)'" } ?? "Browser URL unavailable for privacy checks",
                     appBundleID: bundleID,
                     appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                 )
             }
-            Log.info("[Redaction] Redacting window \(windowID) by URL rule '\(matchedPattern)'", category: .capture)
+            Log.info("[Redaction] Browser window withheld by URL policy", category: .capture)
 
-            // Check 2: Private/incognito windows
-            // TODO: Re-enable once private window detection is more reliable
-            // Currently disabled because title-based detection has false positives
-            // (e.g., pages with "private" in the title) and AX-based detection
-            // doesn't reliably detect Chrome/Safari incognito windows
-            // if config.excludePrivateWindows {
-            //     if PrivateWindowDetector.isPrivateWindow(
-            //         windowInfo: windowInfo,
-            //         patterns: config.customPrivateWindowPatterns
-            //     ) {
-            //         excludedIDs.insert(windowID)
-            //         Log.info("[PrivateDetect] EXCLUDING private window: '\(windowName)' from \(ownerName)", category: .capture)
-            //     }
-            // }
         }
 
+        for denied in excludedIDs { permitted.removeValue(forKey: denied) }
         return ExclusionComputationResult(
+            permitted: permitted,
             excludedWindowIDs: excludedIDs,
             redactedWindowIDs: redactedWindowIDs,
             redactionContextByWindowID: redactionContextByWindowID,
@@ -503,9 +506,6 @@ public actor CGWindowListCapture {
         _ windowInfo: [String: Any],
         displayBounds: CGRect
     ) -> Bool {
-        let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
-        guard layer == 0 else { return false }
-
         let alpha = windowInfo[kCGWindowAlpha as String] as? Double ?? 0
         guard alpha > 0 else { return false }
 
@@ -617,146 +617,14 @@ public actor CGWindowListCapture {
         )
     }
 
-    /// Capture with window filtering using CGWindowListCreateImageFromArray
-    private func captureWithFiltering(
-        displayID: CGWindowID,
-        excludedWindowIDs: Set<CGWindowID>,
-        forceMasking: Bool
-    ) -> FilteredCaptureResult? {
-        // If no exclusions, use simple display capture
-        if excludedWindowIDs.isEmpty {
-            guard let image = CGDisplayCreateImage(displayID) else { return nil }
-            return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
-        }
-
-        // Get all on-screen windows
-        guard let windowList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            guard let image = CGDisplayCreateImage(displayID) else { return nil }
-            return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
-        }
-
-        if forceMasking {
-            return captureWithMasking(displayID: displayID, excludedWindowIDs: excludedWindowIDs, windowList: windowList)
-        }
-
-        // Build list of window IDs to include (everything except excluded)
-        // CRITICAL: Only include windows with layer == 0 (normal app windows)
-        // System windows with extreme layer values (e.g., -2147483601) can cause
-        // CGWindowListCreateImageFromArray to return nil
-        var includedWindowIDs: [CGWindowID] = []
-
-        for windowInfo in windowList {
-            guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID else { continue }
-
-            // Filter out system/desktop/overlay windows by checking layer
-            // Layer 0 = normal application windows
-            // Non-zero layers are typically system windows that can break the API
-            let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
-            if layer != 0 {
-                Log.debug("[Filtering] Skipping window \(windowID) with layer \(layer)", category: .capture)
-                continue
-            }
-
-            // Also verify window has valid properties
-            let alpha = windowInfo[kCGWindowAlpha as String] as? Double ?? 0
-            let isOnScreen = windowInfo[kCGWindowIsOnscreen as String] as? Bool ?? false
-            if alpha <= 0 || !isOnScreen {
-                continue
-            }
-
-            if !excludedWindowIDs.contains(windowID) {
-                includedWindowIDs.append(windowID)
-            }
-        }
-
-        // If we filtered everything, capture just desktop
-        if includedWindowIDs.isEmpty {
-            guard let image = CGDisplayCreateImage(displayID) else { return nil }
-            return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
-        }
-
-        let displayBounds = CGDisplayBounds(displayID)
-
-        Log.info("[Filtering] Display bounds: \(displayBounds), displayID: \(displayID)", category: .capture)
-        Log.info("[Filtering] Attempting to capture \(includedWindowIDs.count) windows, excluding \(excludedWindowIDs.count)", category: .capture)
-        Log.info("[Filtering] Included window IDs: \(includedWindowIDs.prefix(10))...", category: .capture)
-        Log.info("[Filtering] Excluded window IDs: \(excludedWindowIDs)", category: .capture)
-
-        // Log details about included windows
-        for windowInfo in windowList {
-            guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID else { continue }
-            if includedWindowIDs.contains(windowID) {
-                let name = windowInfo[kCGWindowName as String] as? String ?? "(no name)"
-                let owner = windowInfo[kCGWindowOwnerName as String] as? String ?? "(no owner)"
-                let layer = windowInfo[kCGWindowLayer as String] as? Int ?? -1
-                let bounds = windowInfo[kCGWindowBounds as String] as? [String: Any]
-                let alpha = windowInfo[kCGWindowAlpha as String] as? Double ?? -1
-                let onScreen = windowInfo[kCGWindowIsOnscreen as String] as? Bool ?? false
-                Log.debug("[Filtering] Including window \(windowID): '\(name)' from \(owner), layer=\(layer), alpha=\(alpha), onScreen=\(onScreen), bounds=\(bounds ?? [:])", category: .capture)
-            }
-        }
-
-        // Create CFArray of window IDs properly - must be CGWindowID (UInt32) wrapped as NSNumber/CFNumber
-        let windowNumbers: [NSNumber] = includedWindowIDs.map { NSNumber(value: $0) }
-        let windowArray: CFArray = windowNumbers as CFArray
-
-        Log.info("[Filtering] Created CFArray with \(CFArrayGetCount(windowArray)) elements", category: .capture)
-
-        // If we already know array capture is broken on this system, skip straight to fallback
-        if arrayCaptureBroken {
-            return captureWithMasking(displayID: displayID, excludedWindowIDs: excludedWindowIDs, windowList: windowList)
-        }
-
-        // Try the array-based capture first
-        if let image = CGImage(
-            windowListFromArrayScreenBounds: displayBounds,
-            windowArray: windowArray,
-            imageOption: [.bestResolution]
-        ) {
-            Log.info("[Filtering] SUCCESS with array capture: \(image.width)x\(image.height)", category: .capture)
-            return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
-        }
-
-        // Array capture failed - run diagnostic ONCE to log which windows fail
-        Log.warning("[Filtering] Array capture failed on macOS, testing individual windows (one-time diagnostic)...", category: .capture)
-        for windowID in includedWindowIDs {
-            let singleArray: CFArray = [NSNumber(value: windowID)] as CFArray
-            if CGImage(
-                windowListFromArrayScreenBounds: displayBounds,
-                windowArray: singleArray,
-                imageOption: [.bestResolution]
-            ) == nil {
-                let info = windowList.first { ($0[kCGWindowNumber as String] as? CGWindowID) == windowID }
-                let name = info?[kCGWindowName as String] as? String ?? "(no name)"
-                let owner = info?[kCGWindowOwnerName as String] as? String ?? "(no owner)"
-                Log.error("[Filtering] Window \(windowID) FAILS individually: '\(name)' from \(owner)", category: .capture)
-            }
-        }
-
-        // Mark as broken so we skip directly to fallback on future captures
-        Log.warning("[Filtering] CGWindowListCreateImageFromArray is broken on this macOS version. Using masking fallback permanently.", category: .capture)
-        arrayCaptureBroken = true
-
-        // FALLBACK: Capture full screen and mask out excluded windows
-        return captureWithMasking(displayID: displayID, excludedWindowIDs: excludedWindowIDs, windowList: windowList)
-    }
-
-    /// Fallback capture method: capture full screen and mask out VISIBLE portions of excluded windows
-    /// This avoids the CGWindowListCreateImageFromArray API which is unreliable on macOS 14+
-    /// Only masks regions that are actually visible (not covered by other windows)
+    /// Preserve masked history presentation on pixels composed exclusively
+    /// from permitted windows. A failed mask never returns its unmasked input.
     private func captureWithMasking(
         displayID: CGWindowID,
         excludedWindowIDs: Set<CGWindowID>,
-        windowList: [[String: Any]]
+        windowList: [[String: Any]],
+        filteredBackground fullScreenImage: CGImage
     ) -> FilteredCaptureResult? {
-        // Capture the full screen first
-        guard let fullScreenImage = CGDisplayCreateImage(displayID) else {
-            Log.error("[Masking] Failed to capture full screen", category: .capture)
-            return nil
-        }
 
         // If nothing to exclude, return the full screen capture
         if excludedWindowIDs.isEmpty {
@@ -779,10 +647,6 @@ public actor CGWindowListCapture {
                   let height = boundsDict["Height"] as? CGFloat else {
                 continue
             }
-
-            // Only consider layer 0 windows (normal app windows)
-            let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
-            guard layer == 0 else { continue }
 
             // Convert to image coordinates and scale
             let rect = CGRect(
@@ -839,7 +703,7 @@ public actor CGWindowListCapture {
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else {
             Log.error("[Masking] Failed to create graphics context", category: .capture)
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
+            return nil
         }
 
         // Draw the full screen image
@@ -860,7 +724,7 @@ public actor CGWindowListCapture {
 
         guard let maskedImage = context.makeImage() else {
             Log.error("[Masking] Failed to create masked image", category: .capture)
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
+            return nil
         }
 
         let visibleExcludedWindowIDs = Set(visibleExcludedRegions.map { $0.windowID })

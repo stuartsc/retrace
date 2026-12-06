@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Capture
 import Shared
 import OSLog
 import IOKit.ps
@@ -697,15 +698,16 @@ public final class FeedbackService {
 
     /// Capture current screen (main display)
     public func captureScreenshot() -> Data? {
-        guard let screen = NSScreen.main else { return nil }
+        guard let screen = NSScreen.main,
+              let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return nil }
 
-        let rect = screen.frame
-        guard let image = CGWindowListCreateImage(
-            rect,
-            .optionOnScreenOnly,
-            kCGNullWindowID,
-            .bestResolution
-        ) else { return nil }
+        let rect = CGDisplayBounds(display)
+        let captions = CaptionWindowCapture.shared
+        let protection = captions.snapshot()
+        let pixels = protection.isProtecting
+            ? captions.protectedImageSync(protection, displayID: display)
+            : CGWindowListCreateImage(rect, .optionOnScreenOnly, kCGNullWindowID, .bestResolution)
+        guard let image = pixels, captions.isCurrent(protection) else { return nil }
 
         let nsImage = NSImage(cgImage: image, size: rect.size)
         guard let tiffData = nsImage.tiffRepresentation,

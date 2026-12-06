@@ -2,6 +2,8 @@
 
 You are responsible for the **Capture** module of Retrace. Your job is to implement screen capture using **CGWindowListCapture**, frame deduplication, app metadata extraction, and local microphone/system audio capture.
 
+`ScreenCapture/CaptionWindowCapture.swift` protects the optional floating captions panel by window ID. The recorder, Timeline live OCR and feedback screenshot read the same registration before and after capture. When a panel or a window privacy rule is active, the recorder admits a bounded WindowServer inventory and sends only the cleared window IDs and owner PIDs to the native compositor. Missing inventory refuses that sample. A later inventory can shrink the permitted set. Masking operates on those filtered pixels. The Mac-audio-only stream also omits the Retrace process from its application allow-list. `Tests/CaptionWindowCaptureTests.swift` exercises opening, closing, missing inventories, background windows appearing after policy checks, ID reuse and failed capture. Physical compositor, display and Spaces checks require a scheduled interactive session.
+
 **Status**: ✅ Screen capture fully implemented using CGWindowListCapture API (legacy, no privacy indicator). Audio capture is implemented for microphone and system audio, with user consent handling and meeting detection.
 
 ## Your Directory

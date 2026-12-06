@@ -261,7 +261,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
                readHealth: { await coordinator.liveAudioHealth() },
                setEnabled: { await coordinator.setLiveTranscriptionEnabled($0) },
                prepareAssets: { try await coordinator.prepareLiveTranscriptionAssets() },
-               didPaint: { await coordinator.liveTranscriptionDidPaint($0, continuousNanos: $1) }),
+               didPaint: { await coordinator.liveTranscriptionDidPaint($0, continuousNanos: $1) },
+               recordCaptionAction: { action in
+                   try? await coordinator.recordMetricEvent(metricType: .liveCaptions, metadata: action)
+               }),
               readPreparationStatus: { await coordinator.audioPreparationStatus() })
     }
 

@@ -4,6 +4,7 @@ import SwiftUI
 
 struct LiveConversationView: View {
     @ObservedObject var model: LiveConversationModel
+    @ObservedObject var captions = LiveCaptionsPanel.shared
     let following: Bool
     let recording: Bool
 
@@ -12,6 +13,13 @@ struct LiveConversationView: View {
             HStack {
                 Label("Live conversation", systemImage: "waveform").font(.headline)
                 Spacer()
+                Button {
+                    if captions.isVisible { captions.close() } else { captions.open(model) }
+                } label: {
+                    Label(captions.isVisible ? "Hide captions" : "Show captions", systemImage: "captions.bubble")
+                }
+                .controlSize(.small)
+                .disabled(!captions.isVisible && (model.snapshot?.enabled != true || !recording))
                 Toggle("Live preview", isOn: Binding(get: { model.snapshot?.enabled == true }, set: { enabled in
                     Task { await model.setDraftsEnabled(enabled) }
                 }))
@@ -30,7 +38,8 @@ struct LiveConversationView: View {
                 Label(notice, systemImage: "waveform.badge.magnifyingglass")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if model.snapshot?.sources.values.contains(where: { $0.state == .missingAssets }) == true {
+            if let notice = captions.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
+            if model.snapshot?.sources.values.contains(where: { $0.speechAssetsNeedPreparation }) == true {
                 Button(model.preparingDraftAssets ? "Preparing speech recognition…" : "Prepare speech recognition") {
                     Task { await model.prepareDraftSpeech() }
                 }

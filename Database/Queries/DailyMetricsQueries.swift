@@ -83,6 +83,7 @@ public enum DailyMetricsQueries {
         case settingsUtilityAction = "settings_utility_action"  // metadata: action identifier
         case dashboardTranscriptExpanded = "dashboard_transcript_expanded"  // metadata: surface identifier
         case dashboardTranscriptLoadOlder = "dashboard_transcript_load_older"  // metadata: surface identifier
+        case liveCaptions = "live_captions" // opened, closed or protection_unavailable
         case dashboardLiveFrameSelected = "dashboard_live_frame_selected"  // metadata: frame/source context
         case dashboardScreenshotAction = "dashboard_screenshot_action"  // metadata: visual-recall action/frame context
         case dashboardFuseIntelAction = "dashboard_fuseintel_action"  // metadata: read-only intel action/connection context
