@@ -1084,7 +1084,7 @@ public actor ServiceContainer {
         -> (CompanionController, CompanionSettingsService) {
         guard !markerAccessClosed, let adapter = dataAdapter else { throw ContextStoreError.closed }
         if let companionOwner, let companionSettingsOwner { return (companionOwner, companionSettingsOwner) }
-        let media = try await markerMedia()
+        let media = try registeredAudioReader()
         let nativeID = try await adapter.evidenceStoreID(source: .native)
         guard !markerAccessClosed else { throw ContextStoreError.closed }
         if let companionOwner, let companionSettingsOwner { return (companionOwner, companionSettingsOwner) }

@@ -446,7 +446,7 @@ private struct TranscriptionRow: View {
                 .help(playLabel)
                 .accessibilityLabel("\(playLabel) at \(Self.timeFormatter.string(from: transcription.startTime))")
 
-                if request.hasAudioPath && !request.requiresVerifiedExcerpt {
+                if request.hasAudioPath {
                     Button { onReveal(request) } label: {
                         Image(systemName: "folder.fill")
                             .font(.system(size: 13))

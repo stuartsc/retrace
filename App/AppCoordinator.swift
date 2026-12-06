@@ -602,6 +602,13 @@ public actor AppCoordinator {
             queries: queries, markers: services.timelineMarkers(), media: services.registeredAudioReader())
     }
 
+    public func verifiedWindowedExcerptFileReference(_ selection: WindowedExcerptAudioSelection) async throws -> VerifiedAudioFileReference {
+        guard !commandAccessClosed, let queries = await getAudioTranscriptionQueries() else { throw MarkerAudioMediaError.unavailable }
+        let media = try await services.registeredAudioReader()
+        return try await WindowedExcerptAudio.withRegisteredMedia(selection, storeID: services.database.activityStoreID(),
+            queries: queries, markers: services.timelineMarkers()) { try await media.verifiedFileReference(for: $0) }
+    }
+
     // MARK: - Dictation
 
     @discardableResult

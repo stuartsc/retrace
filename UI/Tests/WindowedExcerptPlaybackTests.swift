@@ -48,6 +48,80 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
         try await fixture.close()
     }
 
+    func testRevealHandsTheActualFileReferenceToFinderAndRefusesMissingOrReplacedRecordings() async throws {
+        let fixture = try await Fixture.make()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let request = TranscriptAudioRequest(transcription: fixture.row)
+        let cold = await fixture.services.existingVoiceMarkerStatus()
+        XCTAssertNil(cold)
+        let selection = try await TranscriptFinderSelection.resolve(request, coordinator: fixture.coordinator)
+        let afterRead = await fixture.services.existingVoiceMarkerStatus()
+        XCTAssertNil(afterRead, "A Finder click on saved audio must not start the recording observer")
+        let finder = HeadlessFinder()
+        try selection.select { TranscriptFinderSelection.sendNativeReference($0, to: finder) }
+        let native = try XCTUnwrap(finder.files.first)
+        XCTAssertEqual(finder.files.count, 1)
+        XCTAssertTrue(native.isFileReferenceURL(), "The actual Objective-C receiver must retain file identity")
+        XCTAssertEqual(try Data(contentsOf: native as URL), fixture.original)
+
+        let moved = fixture.root.appendingPathComponent("moved.m4a")
+        try FileManager.default.moveItem(at: fixture.url, to: moved)
+        XCTAssertThrowsError(try selection.select { _ in XCTFail("Missing original must prevent Finder selection") })
+        try fixture.replacement.write(to: fixture.url, options: .atomic)
+        XCTAssertEqual(try Data(contentsOf: native as URL), fixture.original,
+                       "An item already handed to Finder follows the original inode across a pathname swap")
+        XCTAssertThrowsError(try selection.select { _ in XCTFail("A replaced registration must not reach Finder") })
+        do { _ = try await TranscriptFinderSelection.resolve(request, coordinator: fixture.coordinator); XCTFail("New click accepted a replacement") }
+        catch { }
+        XCTAssertEqual(finder.files.count, 1)
+        try await fixture.close()
+    }
+
+    func testRevealRetriesOneUnrelatedCaptureAndBoundsRacingSelection() async throws {
+        let fixture = try await Fixture.make()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let queries = await fixture.coordinator.getAudioTranscriptionQueries()
+        let request = TranscriptAudioRequest(transcription: fixture.row)
+        for persistent in [false, true] {
+            var reads = 0, selections = 0
+            do {
+                try await TranscriptFinderSelection.reveal(while: { true }, resolve: {
+                    reads += 1
+                    let selected = try await TranscriptFinderSelection.resolve(request, coordinator: fixture.coordinator)
+                    if persistent || reads == 1 {
+                        let later = fixture.row.endTime.addingTimeInterval(Double(3_000 + reads))
+                        _ = try await queries?.insertRawBatch(startTime: later, endTime: later.addingTimeInterval(1),
+                            source: .microphone, audioPath: "audio/batch_" + UUID().uuidString + ".m4a", audioSize: 100)
+                    }
+                    return selected
+                }, using: { url in XCTAssertTrue(url.isFileReferenceURL()); selections += 1 })
+                XCTAssertFalse(persistent)
+            } catch CompanionError.staleEvidence { XCTAssertTrue(persistent) }
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(selections, persistent ? 0 : 1)
+        }
+        try await fixture.close()
+    }
+
+    func testRevealRechecksPrivacyAndTheVisibleRowAtSelection() async throws {
+        for hide in [false, true] {
+            let fixture = try await Fixture.make()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let request = TranscriptAudioRequest(transcription: fixture.row)
+            let selection = try await TranscriptFinderSelection.resolve(request, coordinator: fixture.coordinator)
+            if hide {
+                _ = try await fixture.database.holdFiveMinutesOfAudio(id: UUID(), clickedAt: fixture.row.endTime)
+            } else {
+                let queries = await fixture.coordinator.getAudioTranscriptionQueries()
+                try await queries?.updateTranscriptionText(id: fixture.row.id, text: "Edited words")
+            }
+            XCTAssertThrowsError(try selection.select { _ in XCTFail("The selected row changed before Finder dispatch") })
+            do { _ = try await TranscriptFinderSelection.resolve(request, coordinator: fixture.coordinator); XCTFail("Stale request was accepted") }
+            catch { }
+            try await fixture.close()
+        }
+    }
+
     func testDurablePrivacyHoldStopsCurrentOutputAndRefusesTheSavedSelection() async throws {
         let fixture = try await Fixture.make()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -145,7 +219,7 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
             let current = try await queries.getContextEntry(id: id)
             let row = try XCTUnwrap(current)
             let url = root.appendingPathComponent(encoded.filePath)
-            let media = try await services.markerMedia()
+            let media = try await services.registeredAudioReader()
             try await media.register(.init(rawBatchID: id, relativePath: encoded.filePath, fileURL: url,
                 fileSize: encoded.fileSize, frameCount: 64_000, sampleRate: 16_000, channels: 1, source: .system,
                 startTimestamp: origin, endTimestamp: end, sourceRanges: [
@@ -169,4 +243,10 @@ private actor PlaybackReadGate {
 
 private extension ServiceContainer {
     func installExcerptPlaybackTestAdapter(_ adapter: DataAdapter) { dataAdapter = adapter }
+}
+
+private final class HeadlessFinder: NSObject {
+    private(set) var files: [NSURL] = []
+    @objc(activateFileViewerSelectingURLs:)
+    func select(_ items: NSArray) { files.append(contentsOf: items.compactMap { $0 as? NSURL }) }
 }

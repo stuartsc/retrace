@@ -1,3 +1,4 @@
+import CoreFoundation
 import CryptoKit
 import Darwin
 import Foundation
@@ -15,6 +16,37 @@ public struct MarkerAudioSelection: Sendable {
     public let anchor: SpokenMarkerAnchor
     /// Int16 little-endian mono, exactly the anchor's original 16 kHz sample range.
     public let pcm: Data
+}
+
+/// Keeps the selected inode alive until Finder receives its native reference.
+/// Swift URL converts file references to paths, so the hand-off uses NSURL.
+public final class VerifiedAudioFileReference: @unchecked Sendable {
+    private let pin: FileHandle
+    private let reference: NSURL
+    private let current: @Sendable (Int32) throws -> Bool
+
+    fileprivate init(pin: FileHandle, reference: NSURL, current: @escaping @Sendable (Int32) throws -> Bool) {
+        self.pin = pin
+        self.reference = reference
+        self.current = current
+    }
+
+    public func withCurrentReference<T>(_ select: (NSURL) throws -> T) throws -> T {
+        try Task.checkCancellation()
+        guard try current(pin.fileDescriptor) else { throw MarkerAudioMediaError.invalidMedia }
+        return try select(reference)
+    }
+}
+
+private struct RegisteredAudioFileVersion: Equatable, Sendable {
+    let device: dev_t, inode: ino_t, size: off_t
+    let changedSeconds, changedNanos, modifiedSeconds, modifiedNanos: Int
+
+    init(_ info: stat) {
+        device = info.st_dev; inode = info.st_ino; size = info.st_size
+        changedSeconds = info.st_ctimespec.tv_sec; changedNanos = info.st_ctimespec.tv_nsec
+        modifiedSeconds = info.st_mtimespec.tv_sec; modifiedNanos = info.st_mtimespec.tv_nsec
+    }
 }
 
 /// Registers original AAC identities only after the recording writer commits.
@@ -119,14 +151,44 @@ public actor MarkerAudioMediaService {
     /// Companion transport and playback share this registered, hash-checked read.
     /// Caller-supplied manifests never confer authority to an arbitrary file.
     public func verifiedBytes(for manifest: AudioMediaManifest) async throws -> Data {
-        guard manifest.nativeStoreID == (try await nativeStoreID()),
-              try await markers.audioManifest(relativePath: manifest.relativePath) == manifest else {
-            throw MarkerAudioMediaError.invalidMedia
-        }
+        try await requireRegistration(manifest)
         let bytes = try Self.readBytes(relativePath: manifest.relativePath, root: root)
         guard Self.hash(bytes) == manifest.sha256 else { throw MarkerAudioMediaError.invalidMedia }
         try Task.checkCancellation()
         return bytes
+    }
+
+    private func requireRegistration(_ manifest: AudioMediaManifest) async throws {
+        guard manifest.nativeStoreID == (try await nativeStoreID()),
+              try await markers.audioManifest(relativePath: manifest.relativePath) == manifest else {
+            throw MarkerAudioMediaError.invalidMedia
+        }
+    }
+
+    /// Hash and pin the very same opened file. The final selection checks both the
+    /// named registration and native file reference against this descriptor version.
+    func verifiedFileReference(for manifest: AudioMediaManifest) async throws -> VerifiedAudioFileReference {
+        try await requireRegistration(manifest)
+        let root = self.root, path = manifest.relativePath
+        return try Self.withFile(relativePath: path, root: root) { fd, before in
+            let bytes = try Self.readBytes(file: fd, before: before)
+            guard Self.hash(bytes) == manifest.sha256 else { throw MarkerAudioMediaError.invalidMedia }
+            let named = root.resolvingSymlinksInPath().standardizedFileURL.appendingPathComponent(path)
+            guard let reference = CFURLCreateFileReferenceURL(nil, named as CFURL, nil)?.takeRetainedValue(),
+                  CFURLIsFileReferenceURL(reference) else { throw MarkerAudioMediaError.invalidMedia }
+            let version = RegisteredAudioFileVersion(before), retained = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+            guard retained >= 0 else { throw MarkerAudioMediaError.unavailable }
+            let native = reference as NSURL
+            let selection = VerifiedAudioFileReference(pin: FileHandle(fileDescriptor: retained, closeOnDealloc: true), reference: native) { pin in
+                var pinned = stat(), resolved = stat()
+                guard fstat(pin, &pinned) == 0, RegisteredAudioFileVersion(pinned) == version,
+                      let actual = CFURLCreateFilePathURL(nil, native as CFURL, nil)?.takeRetainedValue() as URL?,
+                      lstat(actual.path, &resolved) == 0, RegisteredAudioFileVersion(resolved) == version else { return false }
+                return try Self.withFile(relativePath: path, root: root) { _, current in RegisteredAudioFileVersion(current) == version }
+            }
+            try selection.withCurrentReference { _ in }
+            return selection
+        }
     }
 
     /// A descriptor is opened under a directory chain with O_NOFOLLOW at every
@@ -140,6 +202,13 @@ public actor MarkerAudioMediaService {
     }
 
     private static func readBytes(relativePath: String, root: URL, expectedURL: URL? = nil, expectedSize: Int64? = nil) throws -> Data {
+        try withFile(relativePath: relativePath, root: root, expectedURL: expectedURL, expectedSize: expectedSize) {
+            try readBytes(file: $0, before: $1)
+        }
+    }
+
+    private static func withFile<T>(relativePath: String, root: URL, expectedURL: URL? = nil, expectedSize: Int64? = nil,
+                                    _ body: (Int32, stat) throws -> T) throws -> T {
         let components = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard components.count >= 2, components.count <= 8, components.first == "audio",
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }),
@@ -167,6 +236,10 @@ public actor MarkerAudioMediaService {
         guard fstat(file, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
               before.st_size > 0, before.st_size <= 16 * 1_024 * 1_024,
               expectedSize == nil || before.st_size == expectedSize else { throw VoiceRecognitionError.invalidInput }
+        return try body(file, before)
+    }
+
+    private static func readBytes(file: Int32, before: stat) throws -> Data {
         var data = Data()
         data.reserveCapacity(Int(before.st_size))
         var buffer = [UInt8](repeating: 0, count: 65_536)
@@ -182,9 +255,7 @@ public actor MarkerAudioMediaService {
         }
         var after = stat()
         guard count == before.st_size, fstat(file, &after) == 0,
-              before.st_ino == after.st_ino, before.st_size == after.st_size,
-              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
-              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec else { throw VoiceRecognitionError.invalidInput }
+              RegisteredAudioFileVersion(before) == RegisteredAudioFileVersion(after) else { throw VoiceRecognitionError.invalidInput }
         return data
     }
 }

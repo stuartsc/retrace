@@ -46,7 +46,7 @@ enum TranscriptAudioError: Error {
         case .timingUnavailable: return "Audio timing unavailable"
         case .unreadable: return "Unable to play this recording"
         case .unverifiedExcerpt: return "The original recording for this excerpt could not be verified."
-        case .excerptReveal: return "Use Play here to open the verified original recording."
+        case .excerptReveal: return "The original recording must be verified before revealing it in Finder."
         }
     }
 }

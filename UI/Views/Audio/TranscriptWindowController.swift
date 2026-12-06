@@ -4,6 +4,64 @@ import App
 import Database
 import Shared
 
+/// Created only for an explicit Reveal click. Keep the privacy observation and
+/// native reference alive through the synchronous Finder selection.
+enum TranscriptFinderSelection {
+    case legacy(URL)
+    case excerpt(VerifiedAudioFileReference, TranscriptPublicationGuard)
+
+    static func resolve(_ request: TranscriptAudioRequest, coordinator: AppCoordinator) async throws -> Self {
+        guard request.requiresVerifiedExcerpt else {
+            return .legacy(try await TranscriptAudioFileResolver.resolveURL(request: request, storageRoot: coordinator.getAudioStorageDirectory()))
+        }
+        guard let selection = request.excerpt else { throw TranscriptAudioError.unverifiedExcerpt }
+        let publication = try await TranscriptPublicationGuard(owner: coordinator.companion())
+        guard let queries = await coordinator.getAudioTranscriptionQueries(), let row = try await queries.getContextEntry(id: request.id),
+              WindowedExcerptAudioSelection(row) == selection else { throw TranscriptAudioError.unverifiedExcerpt }
+        publication.narrow(recordings: [row], speakers: [])
+        let file = try await coordinator.verifiedWindowedExcerptFileReference(selection)
+        return try publication.withAdmission { .excerpt(file, publication) }
+    }
+
+    @MainActor func select(using open: (NSURL) -> Void) throws {
+        try Task.checkCancellation()
+        switch self {
+        case .legacy(let url): open(url as NSURL)
+        case .excerpt(let file, let publication):
+            try publication.withAdmission { try file.withCurrentReference(open) }
+        }
+    }
+
+    /// Capture can change an unpublished observation during a click. Retry the
+    /// complete checked read once, keeping the visible request and cancellation.
+    @MainActor static func reveal(while current: () -> Bool, resolve: () async throws -> Self, using open: (NSURL) -> Void) async throws {
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            guard current() else { return }
+            do {
+                let selection = try await resolve()
+                guard current() else { return }
+                try selection.select(using: open)
+                return
+            } catch CompanionError.staleEvidence where attempt == 0 { continue }
+        }
+    }
+
+    @MainActor static func openFinder(_ item: NSURL) {
+        if item.isFileReferenceURL() {
+            // The Swift [URL] overlay resolves a native file reference to its
+            // current path. Pass the original NSURL to AppKit without bridging it.
+            sendNativeReference(item, to: NSWorkspace.shared)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([item as URL])
+        }
+    }
+
+    @MainActor static func sendNativeReference(_ item: NSURL, to receiver: NSObject) {
+        _ = receiver.perform(#selector(NSWorkspace.activateFileViewerSelecting(_:)), with: NSArray(object: item))
+    }
+}
+
 /// Floating panel that can become key window above the timeline
 private final class TranscriptPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -439,11 +497,9 @@ public class TranscriptWindowController: NSObject {
         revealTask?.cancel()
         revealTask = Task { [weak self] in
             do {
-                let root = await coordinator.getAudioStorageDirectory()
-                let url = try await TranscriptAudioFileResolver.resolveURL(request: request, storageRoot: root)
-                try Task.checkCancellation()
-                guard self?.isVisible == true, self?.coordinator === coordinator else { return }
-                NSWorkspace.shared.activateFileViewerSelecting([url])
+                try await TranscriptFinderSelection.reveal(while: { self?.isVisible == true && self?.coordinator === coordinator },
+                    resolve: { try await TranscriptFinderSelection.resolve(request, coordinator: coordinator) },
+                    using: TranscriptFinderSelection.openFinder)
             } catch {
                 if !Task.isCancelled { Log.warning("[TranscriptWindowController] Audio reveal unavailable", category: .ui) }
             }
