@@ -1,0 +1,210 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "2099eb432e09444504f4221a8c35950517d8012d",
+  "benchmarkExecutableSHA256": "4f06e7e41a9931707898c32b5f2ef8f53b1c79c503ef96402628b50ecb288b58",
+  "runnerSHA256": "f28d349998c30a6cb17cfa749fe019d167e8aad17c157e2ed836eb283fed977e",
+  "requestedModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+  "fixture": "Two authored Australian-English tracks. No microphone, screen, installed app or user history.",
+  "preparation": "Standalone Swift package built at the source commit above. Each run starts a separately signed private process. Both tracks use the local refusal fallback and the same selected file.",
+  "runs": [
+    {
+      "mode": "stop-at-first-window",
+      "measuredAt": "2026-12-06T12:01:55Z",
+      "signedReplaySHA256": "b100b10819dd93868221590c4914d86d4d68ec428027ca08ae7a220b9829feca",
+      "signatureVerified": true,
+      "actualDecodedModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+      "visibleDraws": 0,
+      "initialPending": 500,
+      "finalPending": 502,
+      "qualityModel": "modelLoadFailed",
+      "tracks": [
+        {
+          "source": "microphone",
+          "fixtureRecordingID": 501,
+          "samplesSaved": 19200,
+          "encodedAudioSHA256": "739d3fed9fdaa6bba739ada9266d42797ac7f95f4416c561e06cfc9d2e5d69f0",
+          "outcome": "confirmedLateWordsBecameSearchable",
+          "verifiedDecodedWaveform": {
+            "otherTrackCosine": -0.06497510088466314,
+            "sourceCosine": 0.998842507036413
+          },
+          "initiallyHadWords": false,
+          "reservedForLateWords": true,
+          "lateNativeReturns": 1,
+          "savedText": "Approve the pain.",
+          "provisional": true,
+          "matchedAuthoredTerm": "approve",
+          "commitToSearchMilliseconds": 267.572833,
+          "matchingReturnToSearchMilliseconds": 9.063166,
+          "firstPartialsSeconds": [
+            0.988567709
+          ],
+          "firstCorrectOpeningSeconds": [
+            0.988567709
+          ],
+          "missingPreviews": 0
+        },
+        {
+          "source": "system",
+          "fixtureRecordingID": 502,
+          "samplesSaved": 19200,
+          "encodedAudioSHA256": "876ace78b6a886601536324ba736c76a5cf96d9cb695afa1ebec54ec27b005bb",
+          "outcome": "confirmedLateWordsBecameSearchable",
+          "verifiedDecodedWaveform": {
+            "otherTrackCosine": -0.06487596581128362,
+            "sourceCosine": 0.997669435089292
+          },
+          "initiallyHadWords": false,
+          "reservedForLateWords": true,
+          "lateNativeReturns": 1,
+          "savedText": "Disapprove the",
+          "provisional": true,
+          "matchedAuthoredTerm": "disapprove",
+          "commitToSearchMilliseconds": 210.7925,
+          "matchingReturnToSearchMilliseconds": 5.827875,
+          "firstPartialsSeconds": [
+            0.9566055
+          ],
+          "firstCorrectOpeningSeconds": [
+            0.9566055
+          ],
+          "missingPreviews": 0
+        }
+      ]
+    },
+    {
+      "mode": "revoke-at-first-window",
+      "measuredAt": "2026-12-06T12:01:59Z",
+      "signedReplaySHA256": "43b0ea42f400e08e665d5a9fc3df96cd868bdd2fb2b15c5532e0d82153721fd3",
+      "signatureVerified": true,
+      "actualDecodedModelSHA256": null,
+      "visibleDraws": 0,
+      "initialPending": 500,
+      "finalPending": 502,
+      "qualityModel": "modelLoadFailed",
+      "tracks": [
+        {
+          "source": "microphone",
+          "fixtureRecordingID": 501,
+          "samplesSaved": 19200,
+          "encodedAudioSHA256": "e74ffbc4ffa05ecce8c1ada0b203cf2483f3b34a92b532b84145988c41c33002",
+          "outcome": "stoppedWithReservedWindowAndEmptySearch",
+          "verifiedDecodedWaveform": {
+            "otherTrackCosine": -0.06497510088466314,
+            "sourceCosine": 0.998842507036413
+          },
+          "initiallyHadWords": false,
+          "reservedForLateWords": true,
+          "lateNativeReturns": 0,
+          "savedText": null,
+          "provisional": false,
+          "matchedAuthoredTerm": null,
+          "commitToSearchMilliseconds": null,
+          "matchingReturnToSearchMilliseconds": null,
+          "firstPartialsSeconds": [
+            null
+          ],
+          "firstCorrectOpeningSeconds": [
+            null
+          ],
+          "missingPreviews": 1
+        },
+        {
+          "source": "system",
+          "fixtureRecordingID": 502,
+          "samplesSaved": 19200,
+          "encodedAudioSHA256": "a119bb3f6dcab2136e9f9fe649978188e8e9ce032a450bfd9e842422b52c85ea",
+          "outcome": "stoppedWithReservedWindowAndEmptySearch",
+          "verifiedDecodedWaveform": {
+            "otherTrackCosine": -0.06487596581128362,
+            "sourceCosine": 0.997669435089292
+          },
+          "initiallyHadWords": false,
+          "reservedForLateWords": true,
+          "lateNativeReturns": 0,
+          "savedText": null,
+          "provisional": false,
+          "matchedAuthoredTerm": null,
+          "commitToSearchMilliseconds": null,
+          "matchingReturnToSearchMilliseconds": null,
+          "firstPartialsSeconds": [
+            null
+          ],
+          "firstCorrectOpeningSeconds": [
+            null
+          ],
+          "missingPreviews": 1
+        }
+      ]
+    },
+    {
+      "mode": "full-recording",
+      "measuredAt": "2026-12-06T12:02:03Z",
+      "signedReplaySHA256": "ba83f986d32e97102511c74cc2ec611fb5be598fb0abfb00c4437e57b5b261e3",
+      "signatureVerified": true,
+      "actualDecodedModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+      "visibleDraws": 0,
+      "initialPending": 500,
+      "finalPending": 502,
+      "qualityModel": "modelLoadFailed",
+      "tracks": [
+        {
+          "source": "microphone",
+          "fixtureRecordingID": 501,
+          "samplesSaved": 240000,
+          "encodedAudioSHA256": "2de0f48d465c8ffa362e9ae20259f24026371103739d8b9281b660d9882181b0",
+          "outcome": "correctSourceSearchAndRecording",
+          "verifiedDecodedWaveform": {
+            "otherTrackCosine": -0.03554169334331154,
+            "sourceCosine": 0.9991202891196703
+          },
+          "initiallyHadWords": true,
+          "reservedForLateWords": false,
+          "lateNativeReturns": 0,
+          "savedText": "Purple banana, red banana Remember the curia.",
+          "provisional": true,
+          "matchedAuthoredTerm": "purple",
+          "commitToSearchMilliseconds": 16.39375,
+          "matchingReturnToSearchMilliseconds": null,
+          "firstPartialsSeconds": [
+            0.93792325,
+            1.326656667
+          ],
+          "firstCorrectOpeningSeconds": [
+            0.93792325,
+            1.326656667
+          ],
+          "missingPreviews": 0
+        },
+        {
+          "source": "system",
+          "fixtureRecordingID": 502,
+          "samplesSaved": 240000,
+          "encodedAudioSHA256": "f545335e3303e57cb4f2fbef45805545d85d473499ef5642b78386946e073760",
+          "outcome": "correctSourceSearchAndRecording",
+          "verifiedDecodedWaveform": {
+            "otherTrackCosine": -0.03509130597972397,
+            "sourceCosine": 0.9984563714805816
+          },
+          "initiallyHadWords": true,
+          "reservedForLateWords": false,
+          "lateNativeReturns": 0,
+          "savedText": "$7 for K- you're a",
+          "provisional": true,
+          "matchedAuthoredTerm": "7",
+          "commitToSearchMilliseconds": 7.093084,
+          "matchingReturnToSearchMilliseconds": null,
+          "firstPartialsSeconds": [
+            0.968489667,
+            1.035222708
+          ],
+          "firstCorrectOpeningSeconds": [
+            0.968489667,
+            1.035222708
+          ],
+          "missingPreviews": 0
+        }
+      ]
+    }
+  ]
+}

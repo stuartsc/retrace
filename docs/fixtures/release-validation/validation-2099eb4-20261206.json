@@ -1,0 +1,237 @@
+{
+  "schemaVersion": 1,
+  "observedUTC": "2026-12-06T12:02:18.955291+00:00",
+  "host": "M1 Max, macOS 26.1",
+  "branch": "repair/audio-delivery-20261113",
+  "source": {
+    "commit": "2099eb432e09444504f4221a8c35950517d8012d",
+    "tree": "ac1c1b8dd0fb76b4deb18891dccb9405f0043cd9",
+    "trackedEntries": 1097,
+    "fullGitLsTreeSHA256": "70031413fd8a431600659edea6fdad55c89b1beec43182af1e9409ae174f3ed2"
+  },
+  "cleanDebugBuild": {
+    "seconds": 336.28,
+    "logSHA256": "25558a144e1349117d518a16fe0e595e84a4fd8b792aa9a61ce6eca11a19c60b"
+  },
+  "fullSuite": {
+    "reported": 1931,
+    "skipped": 24,
+    "failedAssertions": 0,
+    "elapsedSeconds": 374.22,
+    "failedTests": [],
+    "logSHA256": "25558a144e1349117d518a16fe0e595e84a4fd8b792aa9a61ce6eca11a19c60b"
+  },
+  "explicitNativeSpeech": {
+    "reported": 2,
+    "skipped": 2,
+    "failedAssertions": 0,
+    "elapsedSeconds": 0.114,
+    "failedTests": [],
+    "logSHA256": "03155ba886831ea0d47760bdd246110382cc5631cc225d0632f02c285f5330c1"
+  },
+  "nativeCPUWhisper": {
+    "reported": 9,
+    "skipped": 0,
+    "failedAssertions": 0,
+    "elapsedSeconds": 6.022,
+    "failedTests": [],
+    "logSHA256": "ccf826c48fa0791ec5998293b189262534b29dd82a418662e8efa4de66d8bf82",
+    "timeToYieldOnCancellation": [
+      {
+        "language": "automatic",
+        "seconds": 0.038701792,
+        "modelReturnedWordsAfterRecovery": true
+      },
+      {
+        "language": "en",
+        "seconds": 0.063605167,
+        "modelReturnedWordsAfterRecovery": true
+      }
+    ],
+    "modelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+    "authoredWordEvidence": {
+      "timestamps": {
+        "frames": 171707,
+        "fullWordCount": 32,
+        "timedWordCount": 31,
+        "wordTimingCoverage": "partial",
+        "authoredReferenceWords": 32,
+        "wordErrors": {
+          "substitutions": 1,
+          "deletions": 0,
+          "insertions": 0
+        },
+        "authoredWordErrorRate": 0.03125,
+        "maximumWordEndSeconds": 10.54,
+        "wordSpansBeyondAudio": 0,
+        "zeroLengthWordSpans": 0
+      },
+      "context": {
+        "frames": 171707,
+        "fullWordCount": 18,
+        "timedWordCount": 12,
+        "wordTimingCoverage": "partial",
+        "authoredReferenceWords": 32,
+        "wordErrors": {
+          "substitutions": 0,
+          "deletions": 14,
+          "insertions": 0
+        },
+        "authoredWordErrorRate": 0.4375,
+        "maximumWordEndSeconds": 7.56,
+        "wordSpansBeyondAudio": 0,
+        "zeroLengthWordSpans": 0
+      }
+    }
+  },
+  "standaloneBenchmarkTests": {
+    "reported": 4,
+    "skipped": 0,
+    "failedAssertions": 0,
+    "elapsedSeconds": 0.01,
+    "failedTests": [],
+    "logSHA256": "c3b9b0866ac9feaeb4d26689b003147cdbb2238ebb814b4a9c52e809da55acd7"
+  },
+  "cleanOptimisedBuild": {
+    "seconds": 317.64,
+    "logSHA256": "3c36ed49188155c65e9ce4660d3245e70afe3520a59702d53bc634e0c62b155b"
+  },
+  "pythonSuites": {
+    "audio_storage_audit": {
+      "reported": 6,
+      "skipped": 0,
+      "seconds": 0.154,
+      "logSHA256": "9e82c16d5f672fa9123c9e4f10b6ecc06c1666650af013dee58c12e998409c93"
+    },
+    "audio_worker-tests": {
+      "reported": 25,
+      "skipped": 0,
+      "seconds": 2.977,
+      "logSHA256": "d7d59411495c295daf6cb890a5e5d24188b36f90ec9417afe5cd0fa8899cd2c3"
+    },
+    "headless-launcher": {
+      "reported": 2,
+      "skipped": 0,
+      "seconds": 0.002,
+      "logSHA256": "6f283ee6225d2cef4c0127d95456a6f954c45141c92b97dd89016cb1c630e8f4"
+    },
+    "live_context_acceptance": {
+      "reported": 50,
+      "skipped": 0,
+      "seconds": 0.75,
+      "logSHA256": "21ef559bf5a6734425d855e16bd492f8f172cbb77f94dd4f20fd21ff9808dd73"
+    },
+    "live_preview_benchmark": {
+      "reported": 10,
+      "skipped": 0,
+      "seconds": 0.003,
+      "logSHA256": "38eeff1237d74275801617a271eced659e08b1cad8069897d18e659ae40641d8"
+    },
+    "retrace_companion-tests": {
+      "reported": 62,
+      "skipped": 0,
+      "seconds": 6.63,
+      "logSHA256": "3d22abb0aa210b6a878a896564514a1699f85027a0ef4b86775b5472994cac49"
+    },
+    "speech_accuracy": {
+      "reported": 20,
+      "skipped": 0,
+      "seconds": 0.314,
+      "logSHA256": "57af5f12caff8e10451e0f14260ccf311827954ec9d0163d37405b0192627da6"
+    },
+    "worker-packaging": {
+      "reported": 3,
+      "skipped": 0,
+      "seconds": 0.01,
+      "logSHA256": "41cee9cc70f8e2902ff4277cf9577cbdf05c130cf7652490990fd48efa2e4859"
+    }
+  },
+  "signedApp": {
+    "receipt": "static-signed-2099eb4.json",
+    "sha256": "a0436bf1b3842833374f08e587b7caafafa916d63d7cbc46e10b5de90493f149"
+  },
+  "installedVersion": "2611.13.2",
+  "candidateInstalled": false,
+  "visibleAppRun": false,
+  "userHistoryDeleted": false,
+  "signedSearchEvidence": "../live-preview-onset/signed-recording-excerpts-2099eb4-20261206.json",
+  "limits": "The signed replay uses authored speech. Real first paint, physical caption exclusion, automatic naming and matched sustained energy require separate acceptance.",
+  "refinementQueueOnPrivateStore": {
+    "historicalBatches": 800,
+    "unrelatedRawRecordings": 3000,
+    "sqliteSteps": [
+      49154,
+      49547
+    ],
+    "usedExactStatusAndPathIndex": true
+  },
+  "localQualityWorkerCheck": {
+    "sourceCommit": "2099eb432e09444504f4221a8c35950517d8012d",
+    "observedUTC": "2026-12-06T11:40:16.499414+00:00",
+    "fixture": "Empty private queue and locked local quality runtime",
+    "ready": false,
+    "status": {
+      "version": 1,
+      "state": "unavailable",
+      "reason": "runtime_missing"
+    },
+    "seconds": 0.008781,
+    "readyFileFound": false,
+    "interpreterFound": false,
+    "lockSHA256": "3289ec3d4450f58cedadfd8057b6d3257966546b8823f1dcfe7feea024bbdf4b",
+    "jobsSubmitted": 0
+  },
+  "companionWorkerRoute": {
+    "sourceCommit": "2099eb432e09444504f4221a8c35950517d8012d",
+    "observedUTC": "2026-12-06T11:56:51.221859+00:00",
+    "scope": "Read-only request to the documented private worker status route; no credentials or jobs sent.",
+    "curlExit": 28,
+    "httpStatus": null,
+    "seconds": 3.011678,
+    "readinessEstablished": false
+  },
+  "signedSearchEvidenceSHA256": "d292fd9d02bbd282f4bce4ac864eecaf1654eee9d62ecbdd07b625ca3c01b4d3",
+  "configuredSmallModelTimingCheck": {
+    "reported": 1,
+    "skipped": 0,
+    "failedAssertions": 0,
+    "elapsedSeconds": 14.663,
+    "failedTests": [],
+    "logSHA256": "809a16df3b75f2f5c0c9201c07f90f8bff32cd5b3d4e5cb1ee304e9b28b92ce0",
+    "modelSHA256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+    "authoredWordEvidence": {
+      "timestamps": {
+        "frames": 171707,
+        "fullWordCount": 32,
+        "timedWordCount": 32,
+        "wordTimingCoverage": "complete",
+        "authoredReferenceWords": 32,
+        "wordErrors": {
+          "substitutions": 0,
+          "deletions": 0,
+          "insertions": 0
+        },
+        "authoredWordErrorRate": 0.0,
+        "maximumWordEndSeconds": 10.68,
+        "wordSpansBeyondAudio": 0,
+        "zeroLengthWordSpans": 0
+      },
+      "context": {
+        "frames": 171707,
+        "fullWordCount": 32,
+        "timedWordCount": 31,
+        "wordTimingCoverage": "partial",
+        "authoredReferenceWords": 32,
+        "wordErrors": {
+          "substitutions": 0,
+          "deletions": 0,
+          "insertions": 0
+        },
+        "authoredWordErrorRate": 0.0,
+        "maximumWordEndSeconds": 10.68,
+        "wordSpansBeyondAudio": 0,
+        "zeroLengthWordSpans": 0
+      }
+    }
+  }
+}
