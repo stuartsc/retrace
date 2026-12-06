@@ -7,11 +7,13 @@ A local-first screen recording and search application for macOS, inspired by Rew
 
 See [Updates and changelog](CHANGELOG.md) for bug fixes, improvements, validation and release status.
 
-The audio repair branch separates live words, searchable saved drafts and later
-speaker labels. Its 3 December validation covers both audio sources, search
-under backlog and the signed app. The installed build is 2611.13.2. Live words
-still need to meet the two-second target in the app.
-[Current delivery and measurements](docs/live-conversation-delivery.md) · [Earlier phased audio journal](docs/phased-audio-delivery-20261113.md)
+The audio repair branch records the microphone and permitted Mac audio separately.
+Live can show words while full transcription and speaker identification are queued.
+An optional Audio setting makes provisional local Whisper excerpts searchable.
+Signed tests on 6 December exercised both sources with 500 recordings waiting.
+The installed build is 2611.13.2. The two-second target for visible words still
+needs a real-device check.
+[Recording and transcription diagram](docs/live-conversation-delivery.md#how-a-recording-becomes-searchable) · [Measurements and release status](docs/live-conversation-delivery.md) · [Earlier phased audio journal](docs/phased-audio-delivery-20261113.md)
 
 Progressive recall Phase 0/1 is in development on `feature/push-to-dictate`: an opt-in activity timeline, metadata search during OCR backlog, confirmed organisation changes, and exact saved evidence navigation. Activity context starts disabled and can be enabled with **Collect activity context while recording**; master pause still applies. [Validation and remaining Mac/Timely acceptance](docs/progressive-recall-validation.md) are tracked separately from installation and release.
 
@@ -86,7 +88,7 @@ See [AGENTS.md](AGENTS.md) for detailed architecture documentation.
 
 ### Planned for Future Releases
 
-- **Audio transcription**: whisper.cpp (bundled, ready but disabled)
+- **Automatic speaker naming** requires calibration against held-out human speech.
 - **Embeddings**: llama.cpp for semantic search (prepared but not active)
 
 ## Requirements
