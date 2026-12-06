@@ -14,7 +14,7 @@ The audio repair has three separate release decisions. The results on this page 
 |---|---|---|
 | Live conversation | Both permitted tracks can produce words while the quality worker is offline. Live and the optional captions panel share revisions. | Physical first-paint latency, open-speaker double-talk and panel exclusion across displays and Spaces need a supervised run. |
 | Speaker-labelled history | The quality worker can return anonymous turns and suggested names. Stuart can apply and undo a name. | Automatic naming needs held-out human speech with known answers. Durable corrections to transcript wording and opt-in FuseIntel spelling hints still need implementation. |
-| Privacy and storage | Private fixtures exercise the five-minute database hold, exact surviving audio and removal of indexed terms. The existing **Quick Delete** control deletes recent screen-frame rows. | Capture, playback, saved search results, both archives and the erasure receipt need a single end-to-end control. Existing AAC files lack the original per-channel readings needed to prove digital silence. |
+| Privacy and storage | Private fixtures exercise the five-minute database hold, exact surviving audio and removal of indexed terms. The **Remove recent screen history** control deletes recent screen-frame rows. | Capture, playback, saved search results, both archives and the erasure receipt need a single end-to-end control. Existing AAC files lack the original per-channel readings needed to prove digital silence. |
 
 The current target supersedes the November five-second target below. Measure
 speech onset to the first visible words for each source at p95 under two

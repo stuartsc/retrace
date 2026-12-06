@@ -20,6 +20,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ### 2026-12-06 — Private audio erasure checks
 
+- Clarify which screen entries the recent-history control in Privacy settings removes from Timeline. The confirmation explains that Retrace keeps audio, transcripts and original video files.
 - Verify removal of deleted and superseded words from an encrypted recording index, including its physical database pages. The test keeps a neighbouring transcript readable and checks that a busy reader leaves cleanup pending. Historical recordings require a separate audit and approval.
 
 ### 2026-12-03 — Live audio and searchable drafts

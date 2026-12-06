@@ -408,8 +408,8 @@ public struct SettingsView: View {
             searchableText: ["excluded apps", "block app", "privacy", "apps not recorded", "app exclusion"]),
         SettingsSearchEntry(id: "privacy.frameRedaction", tab: .privacy, cardTitle: "Window Redaction", cardIcon: "eye.slash",
             searchableText: ["redaction", "window title", "browser url", "black frames", "privacy rules"]),
-        SettingsSearchEntry(id: "privacy.quickDelete", tab: .privacy, cardTitle: "Quick Delete", cardIcon: "clock.arrow.circlepath",
-            searchableText: ["quick delete", "delete recent", "last 5 minutes", "last hour", "last 24 hours", "erase"]),
+        SettingsSearchEntry(id: "privacy.quickDelete", tab: .privacy, cardTitle: "Remove recent screen history", cardIcon: "clock.arrow.circlepath",
+            searchableText: ["quick delete", "delete recent", "screen frames", "last 5 minutes", "last hour", "last 24 hours", "erase"]),
         SettingsSearchEntry(id: "privacy.permissions", tab: .privacy, cardTitle: "Permissions", cardIcon: "hand.raised",
             searchableText: ["permissions", "screen recording", "accessibility", "grant permission"]),
         // Power
@@ -2691,9 +2691,9 @@ public struct SettingsView: View {
 
     @ViewBuilder
     private var quickDeleteCard: some View {
-        ModernSettingsCard(title: "Quick Delete", icon: "clock.arrow.circlepath") {
+        ModernSettingsCard(title: "Remove recent screen history", icon: "clock.arrow.circlepath") {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Permanently delete recent recordings")
+                Text("Choose a period to remove from Timeline’s screen history.")
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
 
@@ -2743,9 +2743,9 @@ public struct SettingsView: View {
         }
         .alert(item: $quickDeleteConfirmation) { option in
             Alert(
-                title: Text("Delete \(option.displayName)?"),
-                message: Text("This will permanently delete all recordings from the \(option.displayName.lowercased()). This action cannot be undone."),
-                primaryButton: .destructive(Text("Delete")) {
+                title: Text("Remove screen entries from the \(option.displayName)?"),
+                message: Text("This permanently removes the selected entries from Timeline. Retrace keeps the audio recordings, transcripts and original video files."),
+                primaryButton: .destructive(Text("Remove screen entries")) {
                     performQuickDelete(option: option)
                 },
                 secondaryButton: .cancel()
@@ -6406,14 +6406,14 @@ extension SettingsView {
                     if result.deletedFrames > 0 {
                         deleteResult = DeleteResultInfo(
                             success: true,
-                            message: "Deleted \(result.deletedFrames) frames from the \(option.displayName)"
+                            message: "Removed \(result.deletedFrames) screen \(result.deletedFrames == 1 ? "entry" : "entries") from the \(option.displayName)"
                         )
                         // Notify timeline to reload so deleted frames don't appear
                         NotificationCenter.default.post(name: .dataSourceDidChange, object: nil)
                     } else {
                         deleteResult = DeleteResultInfo(
                             success: true,
-                            message: "No recordings found in the \(option.displayName)"
+                            message: "No screen entries found in the \(option.displayName)"
                         )
                     }
 
