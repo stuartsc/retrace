@@ -3,14 +3,38 @@ import Foundation
 /// Process-local authority for one admitted native mutation. Invalidating waits only for
 /// a short synchronous commit, never for file reads, decoding or recognition.
 public final class NativeMutationFence: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = NSCondition()
     private var valid = true
+    private var joinedOperations = 0
     private let expiresAt: Date?
     private let clock: @Sendable () -> Date
     public init(expiresAt: Date? = nil, clock: @escaping @Sendable () -> Date = { Date() }) {
         self.expiresAt = expiresAt; self.clock = clock
     }
-    public func invalidate() { lock.lock(); valid = false; lock.unlock() }
+    public func invalidate() {
+        lock.lock()
+        valid = false
+        while joinedOperations > 0 { lock.wait() }
+        lock.unlock()
+    }
+
+    /// Reserve a synchronous publication without holding the capture callback lock
+    /// over disk I/O. Revocation closes new admissions and joins prior reservations.
+    public func withJoinedAdmission<T>(_ operation: () throws -> T) throws -> T {
+        try lock.withLock {
+            guard valid else { throw CancellationError() }
+            try checkDeadline()
+            try Task.checkCancellation()
+            joinedOperations += 1
+        }
+        defer {
+            lock.withLock {
+                joinedOperations -= 1
+                if joinedOperations == 0 { lock.broadcast() }
+            }
+        }
+        return try operation()
+    }
     /// Checks only the immutable deadline, not mutation authority. Safe to repeat while
     /// admission is already held; it must not recursively acquire the admission lock.
     public func checkDeadline() throws {

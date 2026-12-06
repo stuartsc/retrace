@@ -72,6 +72,42 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
     private var packetTime: ContinuousClock.Instant?
     private var outputAdmission: (UUID, UUID, NativeMutationFence)?
     private var wake: (@Sendable () -> Void)?
+    private var savesWindows = false
+    private var windowStream: (first: LiveAudioSampleIdentity, end: Int64, fence: NativeMutationFence, output: NativeMutationFence?)?
+
+    /// Changing routes, dropping a packet, stopping or replacing the subscription
+    /// synchronously revokes every excerpt borrowed from that contiguous input.
+    private func observeWindowPacket(_ packet: CapturedAudio) {
+        guard savesWindows, let identity = packet.sampleIdentity else { return }
+        if let prior = windowStream, WindowedRecordingExcerpts.sameStream(prior.first, identity),
+           prior.end == identity.startSample, prior.output === packet.systemAudioAdmission {
+            windowStream?.end = identity.startSample + identity.sampleCount
+        } else {
+            windowStream?.fence.invalidate()
+            windowStream = (identity, identity.startSample + identity.sampleCount,
+                            NativeMutationFence(), packet.systemAudioAdmission)
+        }
+    }
+
+    /// Enabling starts proof at the next packet. An in-flight hypothesis from
+    /// before the user's choice has no authority in the new interval.
+    func setSavesWindows(_ enabled: Bool) {
+        lock.withLock {
+            guard savesWindows != enabled else { return }
+            windowStream?.fence.invalidate()
+            windowStream = nil
+            savesWindows = enabled
+        }
+    }
+
+    func windowAdmission(_ update: VoiceRecognitionUpdate, output: NativeMutationFence?) -> NativeMutationFence? {
+        lock.withLock {
+            guard !dropped, let current = windowStream, current.output === output,
+                  WindowedRecordingExcerpts.sameStream(current.first, update.source),
+                  update.startSample >= current.first.startSample, update.endSample <= current.end else { return nil }
+            return current.fence
+        }
+    }
 
     init(source: AudioSource) { self.source = source }
     var packetActivity: (serial: UInt64, time: ContinuousClock.Instant?) {
@@ -95,11 +131,14 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             guard let identity = audio.sampleIdentity, identity.isValid, audio.sampleRate == 16_000, audio.channels == 1,
                   audio.audioData.count <= 32_000, audio.audioData.count == identity.sampleCount * 2 else {
                 dropped = true
+                windowStream?.fence.invalidate()
+                windowStream = nil
                 lookback = .init()
                 continuation?.finish()
                 continuation = nil
                 return nil
             }
+            observeWindowPacket(audio)
             packetSerial &+= 1
             packetTime = .now
             if let fence = audio.systemAudioAdmission {
@@ -113,6 +152,8 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             }
             if case .dropped = continuation.yield(audio) {
                 dropped = true
+                windowStream?.fence.invalidate()
+                windowStream = nil
                 self.continuation = nil
                 continuation.finish()
             }
@@ -132,8 +173,11 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
         }
         if alreadyArrived { callback() }
     }
-    func install() -> AsyncStream<CapturedAudio> {
+    func install(savesWindows: Bool = false) -> AsyncStream<CapturedAudio> {
         lock.withLock {
+            windowStream?.fence.invalidate()
+            windowStream = nil
+            self.savesWindows = savesWindows
             watching = true
             wake = nil
             continuation?.finish()
@@ -141,13 +185,19 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             let pair = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(32))
             // Keep the bounded tail available for a successor if this recogniser
             // refuses before its first callback. Each subscription gets it only once.
-            if let prefix = lookback.packet() { pair.continuation.yield(prefix) }
+            if let prefix = lookback.packet() {
+                observeWindowPacket(prefix)
+                pair.continuation.yield(prefix)
+            }
             continuation = pair.continuation
             return pair.stream
         }
     }
     func stop(watch: Bool = false) {
         lock.withLock {
+            windowStream?.fence.invalidate()
+            windowStream = nil
+            savesWindows = false
             continuation?.finish()
             continuation = nil
             watching = watch

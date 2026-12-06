@@ -1,3 +1,4 @@
+import App
 import Combine
 import Database
 import Foundation
@@ -8,9 +9,11 @@ struct DashboardSavedRecording: Identifiable, Equatable, Sendable {
     let request: TranscriptAudioRequest
     let transcriptStatus: String
     let hasTranscriptText: Bool
+    private let excerptLabel: String?
 
     var id: Int64 { request.id }
     var textStatusLabel: String {
+        if let excerptLabel { return excerptLabel }
         switch transcriptStatus {
         case "pending": return "Text not ready"
         case "needs_repair": return "Text needs another pass"
@@ -20,6 +23,8 @@ struct DashboardSavedRecording: Identifiable, Equatable, Sendable {
     }
 
     init(_ transcription: AudioTranscription) {
+        excerptLabel = AudioPreparationMetadata.isWindowedExcerpt(transcription.qualityFlags)
+            ? TranscriptPreparation.label(transcription) : nil
         request = TranscriptAudioRequest(transcription: transcription)
         transcriptStatus = transcription.transcriptStatus
         hasTranscriptText = !transcription.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

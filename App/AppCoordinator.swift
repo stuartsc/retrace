@@ -823,6 +823,10 @@ public actor AppCoordinator {
         await services.liveTranscriptionSnapshot()
     }
 
+    public func setWindowedSavedExcerptsEnabled(_ enabled: Bool) async {
+        await services.setWindowedSavedExcerptsEnabled(enabled)
+    }
+
     public func reloadWindowedPreviewDecoder() async {
         await services.reloadWindowedPreviewDecoder()
     }

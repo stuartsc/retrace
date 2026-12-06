@@ -10,6 +10,13 @@ import Foundation
 public enum AudioPreparationMetadata {
     /// Native first-pass text has not yet had its raw CPU comparison.
     public static let nativeFirstPassPending = "native_first_pass_pending_v1"
+    /// A few local Whisper windows, with a complete raw pass still outstanding.
+    public static let windowedExcerpt = "windowed_recording_excerpt_v1"
+    /// A completed quality attempt found no readable replacement for the excerpt.
+    public static let reviewedWindowedExcerpt = "windowed_excerpt_without_full_text_v1"
+    public static func isWindowedExcerpt(_ flags: String?) -> Bool {
+        flags == windowedExcerpt || flags == reviewedWindowedExcerpt
+    }
     public static let lowEnergyPending = "pending_low_energy_v1"
     public static let firstPassRepairPending = "first_pass_repair_pending_v1"
     /// Quiet-at-capture recording that waited over 48 hours and was filed as

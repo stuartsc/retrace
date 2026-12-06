@@ -12,6 +12,20 @@ import XCTest
 final class DashboardSavedRecordingsTests: XCTestCase {
     private let base = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testSearchableExcerptHasTheSameLabelInBothRecordingViews() async throws {
+        for (status, flag, label) in [
+            ("pending", AudioPreparationMetadata.windowedExcerpt, "Draft excerpt · full recording pending"),
+            ("needs_repair", AudioPreparationMetadata.windowedExcerpt, "Draft excerpt · full recording in repair"),
+            ("needs_review", AudioPreparationMetadata.reviewedWindowedExcerpt, "Draft excerpt · no full transcript available")
+        ] {
+            let row = AudioTranscription(id: 4, sessionID: nil, text: "Some recovered words", startTime: base,
+                endTime: base.addingTimeInterval(3), source: .system, confidence: nil, createdAt: base,
+                audioPath: "audio/batch_fixture.m4a", transcriptStatus: status, qualityFlags: flag)
+            XCTAssertEqual(DashboardSavedRecording(row).textStatusLabel, label)
+            XCTAssertEqual(TranscriptPresentationPolicy.presentationRows(from: [row]).first?.textPreparationLabel, label)
+        }
+    }
+
     func testLiveFeedShowsPendingSQLiteRecordingWithItsExactMediaRequest() async throws {
         let database = DatabaseManager(databasePath: ":memory:")
         try await database.initialize()

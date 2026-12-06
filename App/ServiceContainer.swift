@@ -40,6 +40,7 @@ public actor ServiceContainer {
     private var markerService: TimelineMarkerService?
     private var voiceMarkerOwner: VoiceMarkerController?
     private var liveTranscriptionOwner: LiveTranscriptionController?
+    private var windowedRecordingExcerpts: WindowedRecordingExcerpts?
     private var audioSessionOwner: AudioSessionOwner?
     private var markerAudioMedia: MarkerAudioMediaService?
     private var markerAudioPlayback: MarkerAudioPlayback?
@@ -318,6 +319,16 @@ public actor ServiceContainer {
             }) { [weak self] batch in
                 guard let owner = await self?.liveTranscriptionOwner else { return nil }
                 return try await owner.firstPass(for: batch)
+            }
+        }
+        if let storeID = try? await database.activityStoreID() {
+            let excerpts = WindowedRecordingExcerpts(storeID: storeID, enabled: Self.windowedSavedExcerptsEnabled())
+            windowedRecordingExcerpts = excerpts
+            await liveTranscriptionOwner?.useSavedWindows(excerpts)
+            await audioProcessing.setWindowedExcerptProvider(when: {
+                excerpts.isEnabled && UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled")
+            }) { recording, pcm in
+                excerpts.take(for: recording, originalPCM: pcm)
             }
         }
         Log.info("✓ Database initialized", category: .app)
@@ -889,7 +900,7 @@ public actor ServiceContainer {
             let closed = LiveTranscriptionController(); await closed.close(); return closed
         }
         let resource = resourceUsage
-        let owner = LiveTranscriptionController(previewGovernor: backgroundProcessing, underPressure: {
+        let owner = LiveTranscriptionController(previewGovernor: backgroundProcessing, savedWindows: windowedRecordingExcerpts, underPressure: {
             let snapshot = await resource.snapshot()
             return ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical ||
                 (snapshot.isCurrent && (snapshot.systemFiveSecondCPUPercent ?? 0) > 85)
@@ -942,6 +953,16 @@ public actor ServiceContainer {
         if enabled { await voiceMarkerOwner?.setSharedPreviewEnabled(true) }
         await owner.setEnabled(enabled)
         if !enabled { await voiceMarkerOwner?.setSharedPreviewEnabled(false) }
+    }
+
+    func setWindowedSavedExcerptsEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) async {
+        defaults.set(enabled, forKey: WindowedRecordingExcerpts.preferenceKey)
+        windowedRecordingExcerpts?.setEnabled(enabled)
+        await liveTranscriptionOwner?.useSavedWindows(windowedRecordingExcerpts)
+    }
+
+    static func windowedSavedExcerptsEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: WindowedRecordingExcerpts.preferenceKey)
     }
 
     static func nativeSavedDraftsEnabled(in defaults: UserDefaults = .standard) -> Bool {

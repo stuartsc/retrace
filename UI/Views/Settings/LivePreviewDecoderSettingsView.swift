@@ -7,6 +7,8 @@ struct LivePreviewDecoderSettingsView: View {
     let coordinator: AppCoordinator
     @AppStorage(LivePreviewDecoderSelection.metalTrialKey, store: .standard) private var metalTrial = false
     @AppStorage(LivePreviewDecoderSelection.localModelKey, store: .standard) private var localModelPath = ""
+    @AppStorage(WindowedRecordingExcerpts.preferenceKey, store: .standard) private var saveExcerpts = false
+    @State private var changingExcerpts = false
     @State private var selection: LivePreviewDecoderSelection?
     @State private var runtime: LivePreviewDecoderRuntime?
     @State private var choosingModel = false
@@ -16,11 +18,23 @@ struct LivePreviewDecoderSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            Toggle("Make local preview words searchable (trial)", isOn: Binding(
+                get: { saveExcerpts }, set: { enabled in
+                    changingExcerpts = true
+                    Task { @MainActor in
+                        await coordinator.setWindowedSavedExcerptsEnabled(enabled)
+                        changingExcerpts = false
+                    }
+                }))
+                .disabled(changingExcerpts)
+            Text("While Live is on, Retrace can save a short draft with each new recording. Search opens the whole recording. Full transcription continues in the background.")
+                .font(.caption).foregroundStyle(.secondary)
             Toggle("Request Metal for local previews (trial)", isOn: Binding(
                 get: { metalTrial }, set: { enabled in
                     metalTrial = enabled
                     applyChange()
                 }))
+                .disabled(applying)
             Text("Live uses Apple Speech when available. These settings apply to the local Whisper fallback.")
                 .font(.caption).foregroundStyle(.secondary)
             if let selection {
@@ -49,13 +63,13 @@ struct LivePreviewDecoderSettingsView: View {
                         Button("Use configured model") { localModelPath = ""; applyChange() }
                     }
                 }
+                .disabled(applying)
                 Text("Choose an existing whisper.cpp GGML file (.bin) for live drafts. Whisper can use CPU if Metal is unavailable.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if applying { ProgressView("Applying to local previews…").controlSize(.small) }
             if let inputError { Text(inputError).font(.caption).foregroundStyle(.secondary) }
         }
-        .disabled(applying)
         .task {
             await refresh()
             while !Task.isCancelled {

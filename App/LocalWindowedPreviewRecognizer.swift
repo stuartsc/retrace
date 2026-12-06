@@ -175,6 +175,9 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     private let governor: any BackgroundProcessingProtocol
     private let windowFrames: Int
     private let admissionTimeout: Duration
+    typealias WindowObserver = @Sendable (VoiceRecognitionUpdate, Data, NativeMutationFence?) -> Void
+    private var windowObserver: WindowObserver?
+    func observeWindows(_ observer: @escaping WindowObserver) { windowObserver = observer }
     private(set) var metrics = LocalWindowedPreviewMetrics()
 
     init(model: LocalWindowedPreviewModel, governor: any BackgroundProcessingProtocol, source: AudioSource,
@@ -333,6 +336,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             metrics.privacyRevoked += 1
             return
         }
+        windowObserver?(update, audible.pcm, audible.first.systemAudioAdmission)
         try await receive(.update(update))
         metrics.submittedResults += 1
     }
@@ -415,7 +419,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             callbackContinuousNanos: anchor?.callbackContinuousNanos, appendContinuousNanos: appended,
             partialContinuousNanos: returned, uncertaintyNanos: anchor?.uncertaintyNanos)
         // This range describes the submitted original media, never token-level
-        // timing, a spoken action or saved coverage.
+        // timing, a spoken action or complete first-pass coverage.
         return .init(source: source, startSample: start, endSample: start + Int64(window.pcm.count / 2),
                      text: text, tokens: [], isFinal: false, timing: timing)
     }

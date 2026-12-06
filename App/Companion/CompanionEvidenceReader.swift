@@ -154,7 +154,8 @@ public actor CompanionEvidenceReader {
                 // its result must never describe unchecked history as complete.
                 incomplete = incomplete || page.scanIncomplete || page.nextCursor != nil
                 for row in page.entries where items.count < 256 {
-                    guard ["transcribed", "needs_repair", "needs_review"].contains(row.transcriptStatus), !row.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    guard !AudioPreparationMetadata.isWindowedExcerpt(row.qualityFlags),
+                          ["transcribed", "needs_repair", "needs_review"].contains(row.transcriptStatus), !row.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                           row.source == .microphone || row.source == .system else { continue }
                     let reference = try CompanionTranscriptSnapshot.reference(for: row, nativeStoreID: nativeStoreID)
                     let identity = "v23:" + reference.snapshotSHA256

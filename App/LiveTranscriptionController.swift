@@ -11,6 +11,7 @@ public actor LiveTranscriptionController {
     private let makeSystemRecognizer: RecognizerFactory
     private let makeWindowedRecognizer: @Sendable (AudioSource) throws -> (any VoiceRecognitionProtocol)?
     private let windowedModel: LocalWindowedPreviewModel
+    private var savedWindows: WindowedRecordingExcerpts?
     private var decoderReload: Task<Void, Never>?
     private var pendingFallback: [AudioSource: (revision: UUID, reason: VoiceRecognitionError)] = [:]
     private let nativeSpeechAssetsInstalled: @Sendable () async -> Bool
@@ -65,6 +66,7 @@ public actor LiveTranscriptionController {
 
     public init(previewGovernor: (any BackgroundProcessingProtocol)? = nil,
                 previewModelURL: URL? = nil,
+                savedWindows: WindowedRecordingExcerpts? = nil,
                 underPressure: @escaping @Sendable () async -> Bool = { false },
                 sourceIdleTimeout: Duration = .seconds(5),
                 retryInterval: Duration = .seconds(30),
@@ -86,6 +88,7 @@ public actor LiveTranscriptionController {
                     if #available(macOS 26.0, *) { return NativeStreamingSpeechService() }
                     throw VoiceRecognitionError.unavailable
                 }) {
+        self.savedWindows = savedWindows
         self.underPressure = underPressure
         self.changed = changed
         self.microphoneEvent = microphoneEvent
@@ -145,6 +148,27 @@ public actor LiveTranscriptionController {
         guard source.isNativeCaptureTrack,
               let recognizer = (source == .microphone ? mic : mac).recognizer as? LocalWindowedPreviewRecognizer else { return nil }
         return await recognizer.metrics
+    }
+
+    func useSavedWindows(_ ledger: WindowedRecordingExcerpts?) async {
+        if savedWindows !== ledger { savedWindows?.setEnabled(false) }
+        savedWindows = ledger
+        let local = [mic, mac].filter { $0.windowed }
+        for lane in local { lane.packets.setSavesWindows(ledger?.isEnabled == true) }
+        guard let ledger else { return }
+        for lane in local {
+            if let recognizer = lane.recognizer as? LocalWindowedPreviewRecognizer {
+                await recognizer.observeWindows(Self.windowObserver(ledger, packets: lane.packets, source: lane.source))
+            }
+        }
+    }
+
+    private static func windowObserver(_ ledger: WindowedRecordingExcerpts, packets: LiveDraftPacketQueue,
+                                       source: AudioSource) -> LocalWindowedPreviewRecognizer.WindowObserver {
+        { value, pcm, output in
+            guard let grant = packets.windowAdmission(value, output: output) else { return }
+            ledger.receive(value, pcm: pcm, source: source, lane: grant, output: output)
+        }
     }
 
     public func setNativeFirstPassEnabled(_ enabled: Bool) {
@@ -269,6 +293,7 @@ public actor LiveTranscriptionController {
         let previous = lane.revision
         lane.revision = UUID()
         lane.packets.stop(watch: watch)
+        savedWindows?.discardWindows(source: lane.source)
         if let task = lane.task {
             lane.retiring[previous] = (task, !lane.windowed)
             task.cancel()
@@ -346,7 +371,9 @@ public actor LiveTranscriptionController {
                     makeRecognizer: lane === mic ? makeRecognizer : makeSystemRecognizer)
             }
             let version = lane.revision
-            let stream = lane.packets.install()
+            let savedWindows = lane.windowed ? self.savedWindows : nil
+            let packets = lane.packets
+            let stream = packets.install(savesWindows: savedWindows?.isEnabled == true)
             lane.recognizer = recognizer
             lane.awaitingPacketAfter = nil
             lane.started = .now
@@ -358,6 +385,9 @@ public actor LiveTranscriptionController {
                 let relay = markerSink.map { LiveMarkerEventRelay(consume: $0) }
                 var failure: Error?
                 do {
+                    if let local = recognizer as? LocalWindowedPreviewRecognizer, let savedWindows {
+                        await local.observeWindows(Self.windowObserver(savedWindows, packets: packets, source: source))
+                    }
                     try await recognizer.run(input: stream) { [weak self] event in
                         guard let self else { throw CancellationError() }
                         try await self.receive(event, source: source, version: version)
@@ -467,6 +497,7 @@ public actor LiveTranscriptionController {
         lane.recognizer = nil
         lane.revision = UUID()
         lane.packets.stop(watch: recording && enabled && lane.permitted)
+        savedWindows?.discardWindows(source: lane.source)
         lane.coverage.reset()
         lane.snapshot.spans = []
         lane.pendingTraces.removeAll()

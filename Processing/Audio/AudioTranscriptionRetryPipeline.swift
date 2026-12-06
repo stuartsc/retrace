@@ -35,7 +35,8 @@ public enum AudioTranscriptionRetryPipeline {
         initialPrompt: String?,
         profile: AudioTranscriptionProfile = .exhaustiveRepair,
         retainedFirstPass: DetailedTranscriptionResult? = nil,
-        retainedFirstPassRequiresRawInference: Bool = false
+        retainedFirstPassRequiresRawInference: Bool = false,
+        compareEnhancedSilence: Bool = false
     ) async throws -> AudioTranscriptionDecision {
         try BackgroundProcessingContext.checkCancellation()
         let activity = AudioSpeechActivityPolicy.evaluate(
@@ -117,7 +118,7 @@ public enum AudioTranscriptionRetryPipeline {
                 if isBetter(decision, than: bestDecision) {
                     bestDecision = decision
                 }
-                if profile != .exhaustiveRepair,
+                if profile != .exhaustiveRepair, !compareEnhancedSilence,
                    activity.isProbablySilence,
                    assessment.status == .probableSilence,
                    bestDecision?.shouldStoreText != true {

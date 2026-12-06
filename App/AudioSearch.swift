@@ -63,7 +63,8 @@ enum AudioSearchReader {
         a.quality_flags,a.transcription_pass
         """
     private static let visible = """
-        a.source IN ('microphone','system') AND a.transcript_status IN ('transcribed','needs_repair','needs_review') AND length(trim(a.text)) > 0
+        a.source IN ('microphone','system') AND (a.transcript_status IN ('transcribed','needs_repair','needs_review')
+        OR (a.transcript_status='pending' AND a.quality_flags='\(AudioPreparationMetadata.windowedExcerpt)')) AND length(trim(a.text)) > 0
         AND (a.batch_audio_path IS NULL OR a.batch_audio_path='' OR a.transcription_pass=(
           SELECT MAX(latest.transcription_pass) FROM audio_captures latest
           WHERE latest.batch_audio_path=a.batch_audio_path AND latest.source=a.source

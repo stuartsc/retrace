@@ -47,6 +47,12 @@ public enum TranscriptPreparation {
         guard let revision = revision(row) else {
             return row.transcriptStatus == "pending" ? "Text pending" : "Audio saved · no readable text"
         }
+        if row.qualityFlags == AudioPreparationMetadata.windowedExcerpt {
+            return row.transcriptStatus == "needs_repair" ? "Draft excerpt · full recording in repair" : "Draft excerpt · full recording pending"
+        }
+        if row.qualityFlags == AudioPreparationMetadata.reviewedWindowedExcerpt {
+            return "Draft excerpt · no full transcript available"
+        }
         switch row.transcriptStatus {
         case "pending", "needs_repair", "needs_review": return "Draft · improving text"
         default:

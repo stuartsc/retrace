@@ -1,10 +1,31 @@
 import Foundation
 import CryptoKit
+import Darwin
 import Shared
 import Database
 import Storage
 
 private enum PendingAudioCompletionError: Error { case staleRow, modelUnavailable }
+
+/// Recheck the same regular file at SQLite commit after decoding and hashing its
+/// bytes. A changed inode, length or nanosecond change time invalidates the read.
+private struct SavedAACVersion: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let changedSeconds: Int
+    let changedNanos: Int
+
+    init?(_ url: URL) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+    }
+}
 
 /// A committed recording plus its original PCM lineage. This receipt does not
 /// itself prove an AAC seek mapping; the context owner verifies the retained file.
@@ -52,6 +73,7 @@ private struct PersistedAudioBatch: Sendable {
     let savedBatchURL: URL?
     let pendingRecord: UntranscribedBatch?
     var hasSpeechPriority = true
+    var windowedExcerpt: WindowedRecordingExcerpt?
 
     var isSpooledToDisk: Bool {
         batch.audioData.isEmpty && savedBatchURL != nil
@@ -73,7 +95,7 @@ private struct PersistedAudioBatch: Sendable {
             savedBatchPath: savedBatchPath,
             savedBatchURL: savedBatchURL,
             pendingRecord: pendingRecord,
-            hasSpeechPriority: hasSpeechPriority
+            hasSpeechPriority: hasSpeechPriority, windowedExcerpt: windowedExcerpt
         )
     }
 }
@@ -111,6 +133,11 @@ public actor AudioProcessingManager {
     public private(set) var hasPersistedBatchCallbackFailure = false
     public typealias NativeFirstPassProvider = @Sendable (NativeFirstPassBatch) async throws -> NativeFirstPassText?
     private var nativeFirstPassProvider: NativeFirstPassProvider?
+    /// Snapshot already decoded windows. Never start a model or wait for a hypothesis here.
+    public typealias WindowedExcerptProvider = @Sendable (NativeFirstPassBatch, Data) -> WindowedRecordingExcerpt?
+    private var windowedExcerptProvider: WindowedExcerptProvider?
+    private var windowedDraftsRequested: @Sendable () -> Bool = { false }
+    private var pendingWindowPublications = Set<Int64>()
     private var nativeDraftsRequested: @Sendable () -> Bool = { true }
     /// Optimisation metadata only. SQLite and AAC remain the recoverable queue.
     private var nativeFirstPassBatches: [Int64: NativeFirstPassBatch] = [:]
@@ -201,6 +228,15 @@ public actor AudioProcessingManager {
         nativeFirstPassProvider = provider
         nativeDraftsRequested = enabled
         nativeFirstPassBatches.removeAll(); nativeFirstPassOrder.removeAll()
+        return true
+    }
+
+    @discardableResult
+    public func setWindowedExcerptProvider(when enabled: @escaping @Sendable () -> Bool = { true },
+                                          _ provider: WindowedExcerptProvider?) -> Bool {
+        guard !isProcessing else { return false }
+        windowedExcerptProvider = provider
+        windowedDraftsRequested = enabled
         return true
     }
 
@@ -353,27 +389,43 @@ public actor AudioProcessingManager {
     }
 
     private func scheduleNativePublication(_ persisted: PersistedAudioBatch) {
-        guard governor != nil, nativeFirstPassProvider != nil,
-              let id = persisted.rawBatchID, nativeFirstPassBatches[id] != nil,
+        guard governor != nil, let id = persisted.rawBatchID,
+              persisted.windowedExcerpt != nil || nativeFirstPassBatches[id] != nil,
               nativePublicationTasks[id] == nil, nativePublicationTasks.count < 64 else { return }
         let predecessor = nativePublicationTail
         // Never retain captured PCM in a deferred publication task.
         let saved = persisted.spooledToDisk()
+        if saved.windowedExcerpt != nil { pendingWindowPublications.insert(id) }
         let task = Task(priority: .utility) {
             if let predecessor { await predecessor.value }
             await BackgroundProcessingContext.$permit.withValue(nil) {
                 do {
                     try Task.checkCancellation()
-                    guard let proof = self.nativeFirstPassBatches[id], let url = saved.savedBatchURL,
+                    guard let proof = saved.windowedExcerpt?.recording ?? self.nativeFirstPassBatches[id],
+                          let url = saved.savedBatchURL,
                           Self.nativeFileDigest(url) == proof.encodedSHA256 else { throw PendingAudioCompletionError.staleRow }
+                    let version = saved.windowedExcerpt == nil ? nil : SavedAACVersion(url)
                     let decoded = try self.loadBatchForTranscription(saved)
-                    _ = try await self.reuseNativeFirstPass(saved, decoded: decoded)
+                    if try await !self.reuseNativeFirstPass(saved, decoded: decoded),
+                       let excerpt = saved.windowedExcerpt, let row = saved.pendingRecord,
+                       let queries = self.transcriptionQueries, self.windowedDraftsRequested(),
+                       decoded.source == proof.source, decoded.sampleRate == proof.range.source.sampleRate,
+                       decoded.channels == 1, decoded.audioData.count == proof.frameCount * 2,
+                       let version, version.size == row.audioSize, Self.nativeFileDigest(url) == proof.encodedSHA256,
+                       try await queries.publishWindowedExcerpt(excerpt, for: row, mediaIsCurrent: {
+                           SavedAACVersion(url) == version
+                       }) {
+                        // Notify local readers. Untimed excerpts never enter the
+                        // completed-first-pass callback used for speaker enrichment.
+                        NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
+                    }
                 } catch is CancellationError {
                     // The canonical pending row remains available after restart.
                 } catch {
                     Log.warning("Native draft publication deferred; saved audio retains CPU fallback", category: .processing)
                 }
             }
+            self.pendingWindowPublications.remove(id)
             self.nativePublicationTasks[id] = nil
             self.nativeFirstPassBatches[id] = nil
             self.nativeFirstPassOrder.removeAll { $0 == id }
@@ -389,6 +441,7 @@ public actor AudioProcessingManager {
         var savedBatchSize: Int64?
         var pendingRecord: UntranscribedBatch?
         var hasSpeechPriority = true
+        var windowedExcerpt: WindowedRecordingExcerpt?
         if let writer = audioWriter {
             do {
                 let (batchPath, batchSize) = try await writer.writeFullBatch(
@@ -439,14 +492,20 @@ public actor AudioProcessingManager {
 
         // Hash only a new, bounded canonical AAC; never await inference here.
         // Registration is independent of the optional voice-marker callback.
-        if nativeFirstPassProvider != nil, nativeDraftsRequested(), let rawBatchID, let path = savedBatchPath,
+        let nativeRequested = nativeFirstPassProvider != nil && nativeDraftsRequested()
+        let windowedRequested = windowedExcerptProvider != nil && windowedDraftsRequested()
+        if nativeRequested || windowedRequested, let rawBatchID, let path = savedBatchPath,
            let fileURL = savedBatchURL, let digest = Self.nativeFileDigest(fileURL),
            let proof = NativeFirstPassBatch(rawBatchID: rawBatchID, relativePath: path,
                encodedSHA256: digest, frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),
                source: batch.source, sampleRate: batch.sampleRate, channels: batch.channels,
                ranges: batch.sourceRanges, mappingIncomplete: batch.sourceMappingIncomplete) {
-            nativeFirstPassBatches[rawBatchID] = proof; nativeFirstPassOrder.append(rawBatchID)
-            while nativeFirstPassOrder.count > 64 { nativeFirstPassBatches[nativeFirstPassOrder.removeFirst()] = nil }
+            if nativeRequested {
+                nativeFirstPassBatches[rawBatchID] = proof; nativeFirstPassOrder.append(rawBatchID)
+                while nativeFirstPassOrder.count > 64 { nativeFirstPassBatches[nativeFirstPassOrder.removeFirst()] = nil }
+            }
+            if windowedRequested, let candidate = windowedExcerptProvider?(proof, batch.audioData),
+               candidate.recording == proof { windowedExcerpt = candidate }
         }
         if let rawBatchID, let path = savedBatchPath, let fileURL = savedBatchURL,
            let fileSize = savedBatchSize, !batch.sourceRanges.isEmpty || batch.sourceMappingIncomplete, let onPersistedBatch {
@@ -468,7 +527,7 @@ public actor AudioProcessingManager {
             savedBatchPath: savedBatchPath,
             savedBatchURL: savedBatchURL,
             pendingRecord: pendingRecord,
-            hasSpeechPriority: hasSpeechPriority
+            hasSpeechPriority: hasSpeechPriority, windowedExcerpt: windowedExcerpt
         )
     }
 
@@ -673,12 +732,15 @@ public actor AudioProcessingManager {
     }
 
     private func cancelLiveTranscriptionQueue() async {
-        let publications = Array(nativePublicationTasks.values)
-        for task in publications { task.cancel() }
+        let publications = nativePublicationTasks
+        for (id, task) in publications where Task.isCancelled || !pendingWindowPublications.contains(id) {
+            task.cancel()
+        }
         let worker = liveTranscriptionWorker
         worker?.cancel()
         admissionTask?.cancel()
-        for task in publications { await task.value }
+        for task in publications.values { await task.value }
+        pendingWindowPublications.removeAll()
         nativePublicationTasks.removeAll()
         nativePublicationTail = nil
         nativeFirstPassBatches.removeAll()
@@ -732,7 +794,8 @@ public actor AudioProcessingManager {
         }
         let savedBatchPath = persistedBatch.savedBatchPath
         let canDeferRepair = governor != nil && persistedBatch.pendingRecord != nil
-        let profile: AudioTranscriptionProfile = canDeferRepair && persistedBatch.pendingRecord?.needsFirstPassRepair != true
+        let profile: AudioTranscriptionProfile = canDeferRepair && persistedBatch.pendingRecord?.needsFirstPassRepair != true &&
+            persistedBatch.pendingRecord?.windowedExcerpt?.rawAttempted != true
             ? .liveFirstPass : .deferredFirstPassRepair
 
         var nativeFirstPassNeedsCPU = false
@@ -756,7 +819,8 @@ public actor AudioProcessingManager {
                 initialPrompt: nil,
                 profile: profile,
                 retainedFirstPass: persistedBatch.pendingRecord?.retainedFirstPass,
-                retainedFirstPassRequiresRawInference: nativeFirstPassNeedsCPU
+                retainedFirstPassRequiresRawInference: nativeFirstPassNeedsCPU,
+                compareEnhancedSilence: persistedBatch.pendingRecord?.windowedExcerpt?.rawAttempted == true
             )
             try BackgroundProcessingContext.checkCancellation()
             let transcription = decision.transcription

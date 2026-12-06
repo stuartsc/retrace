@@ -102,7 +102,22 @@ public actor AudioTranscriptionQueries {
         detectedLanguage: String?, audioVariant: String, qualityFlags: String?,
         cancellation: BackgroundProcessingCancellation? = nil
     ) throws -> Bool {
-        try mutatePendingRawBatch(batch, cancellation: cancellation) {
+        // A failed decode did not examine the full recording. The manager's
+        // ordinary failure backoff retains the exact row and audio for retry.
+        if batch.windowedExcerpt != nil, transcriptStatus == "decode_failed" { return false }
+        return try mutatePendingRawBatch(batch, cancellation: cancellation) {
+            if let excerpt = batch.windowedExcerpt, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // A blank raw attempt can still require normal enhanced repair.
+                // Once quality finishes without words, retain the partial text
+                // for review without retrying it or declaring the whole file silent.
+                let retry = !excerpt.rawAttempted
+                try updateBatchOutcome(id: batch.id, text: excerpt.text,
+                    transcriptStatus: retry ? "needs_repair" : "needs_review", detectedLanguage: nil,
+                    audioVariant: "raw", qualityFlags: retry ? AudioPreparationMetadata.windowedExcerpt
+                        : AudioPreparationMetadata.reviewedWindowedExcerpt)
+                recordPreparationMetric(outcome: retry ? "windowed_excerpt_repair_queued" : "windowed_excerpt_retained", source: batch.source)
+                return
+            }
             try updateBatchOutcome(id: batch.id, text: text, transcriptStatus: transcriptStatus,
                 detectedLanguage: detectedLanguage, audioVariant: audioVariant, qualityFlags: qualityFlags)
             if transcriptStatus == "needs_repair",
@@ -114,6 +129,31 @@ public actor AudioTranscriptionQueries {
             }
         }
     }
+
+    /// Only the original empty pass-one placeholder can become a recording-level
+    /// excerpt. A changed row, newer quality text, privacy erasure or changed store
+    /// wins the race. The FTS triggers run in this same transaction.
+    public func publishWindowedExcerpt(_ excerpt: WindowedRecordingExcerpt, for batch: UntranscribedBatch,
+                                       mediaIsCurrent: @Sendable () -> Bool) throws -> Bool {
+        let proof = excerpt.recording
+        guard proof.rawBatchID == batch.id, proof.relativePath == batch.audioPath, proof.source == batch.source,
+              batch.windowedExcerpt == nil, batch.retainedFirstPass == nil else { return false }
+        return try mutatePendingRawBatch(batch, cancellation: nil, excerpt: excerpt, mediaIsCurrent: mediaIsCurrent) {
+            try PipelineSQL.execute(db, """
+                UPDATE audio_captures SET text=?, quality_flags=?
+                WHERE id=? AND transcript_status='pending' AND text='' AND transcription_pass=1
+                AND batch_audio_path IS NULL AND detected_language IS NULL AND session_id IS NULL
+                AND confidence IS NULL AND audio_variant='raw' AND (quality_flags IS NULL OR quality_flags=?)
+                AND NOT EXISTS (SELECT 1 FROM audio_captures other
+                    WHERE other.batch_audio_path=? AND other.id != audio_captures.id)
+                """, [.text(excerpt.text), .text(AudioPreparationMetadata.windowedExcerpt), .integer(batch.id),
+                      .text(AudioPreparationMetadata.lowEnergyPending), .text(batch.audioPath)])
+            guard sqlite3_changes(db) == 1 else { throw WindowedExcerptConflict.changedRow }
+            recordPreparationMetric(outcome: "windowed_excerpt_saved", source: batch.source)
+        }
+    }
+
+    private enum WindowedExcerptConflict: Error { case changedRow }
 
     private func recordPreparationMetric(outcome: String, source: AudioSource) {
         // Categorical accounting must not prevent durable recording or expose
@@ -127,7 +167,8 @@ public actor AudioTranscriptionQueries {
     }
 
     private func mutatePendingRawBatch(_ batch: UntranscribedBatch,
-        cancellation: BackgroundProcessingCancellation?, operation: () throws -> Void) throws -> Bool {
+        cancellation: BackgroundProcessingCancellation?, excerpt: WindowedRecordingExcerpt? = nil,
+        mediaIsCurrent: () -> Bool = { true }, operation: () throws -> Void) throws -> Bool {
         func checkCancellation() throws {
             try Task.checkCancellation()
             if cancellation?.isCancelled == true { throw CancellationError() }
@@ -146,12 +187,17 @@ public actor AudioTranscriptionQueries {
         var committed = false
         defer { if !committed { try? executeStatement("ROLLBACK;") } }
         guard try pendingRawBatchMatches(batch) else { return false }
-        try operation()
+        if let excerpt, try RecallSQL.nativeStore(db) != excerpt.storeID { return false }
+        do { try operation() } catch WindowedExcerptConflict.changedRow { return false }
         #if DEBUG
         pendingTransactionWillCommitForTesting?()
         #endif
         try checkCancellation()
-        try executeStatement("COMMIT;")
+        if let excerpt {
+            guard mediaIsCurrent() else { return false }
+            try excerpt.withPublicationAdmission { try executeStatement("COMMIT;") }
+        }
+        else { try executeStatement("COMMIT;") }
         committed = true
         return true
     }
@@ -163,7 +209,9 @@ public actor AudioTranscriptionQueries {
             AND transcript_status IN ('pending', 'needs_repair')
             AND (transcript_status = 'needs_repair' AND
                  instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0) = ?
-            \(batch.retainedFirstPass == nil ? "" : "AND text = ? AND detected_language IS ?")
+            AND (CASE WHEN quality_flags = '\(AudioPreparationMetadata.windowedExcerpt)' THEN text END) IS ?
+            \(batch.windowedExcerpt == nil ? "" : "AND transcript_status = ?9")
+            \(batch.retainedFirstPass == nil ? "" : "AND text = ?10 AND detected_language IS ?11")
             LIMIT 1;
             """
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
@@ -175,12 +223,16 @@ public actor AudioTranscriptionQueries {
         sqlite3_bind_int64(statement, 5, batch.endTimeMilliseconds)
         sqlite3_bind_int64(statement, 6, batch.audioSize)
         sqlite3_bind_int(statement, 7, batch.needsFirstPassRepair ? 1 : 0)
+        if let excerpt = batch.windowedExcerpt {
+            sqlite3_bind_text(statement, 8, excerpt.text, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(statement, 9, excerpt.rawAttempted ? "needs_repair" : "pending", -1, SQLITE_TRANSIENT)
+        } else { sqlite3_bind_null(statement, 8) }
         if let retained = batch.retainedFirstPass {
-            sqlite3_bind_text(statement, 8, retained.text, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(statement, 10, retained.text, -1, SQLITE_TRANSIENT)
             if let language = retained.language {
-                sqlite3_bind_text(statement, 9, language, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(statement, 11, language, -1, SQLITE_TRANSIENT)
             } else {
-                sqlite3_bind_null(statement, 9)
+                sqlite3_bind_null(statement, 11)
             }
         }
         let result = sqlite3_step(statement)
@@ -1260,7 +1312,8 @@ public actor AudioTranscriptionQueries {
             SELECT id, start_time, end_time, source, audio_path, audio_size,
                    transcript_status = 'needs_repair' AND
                    instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0,
-                   text, detected_language
+                   text, detected_language, CASE WHEN quality_flags = '\(AudioPreparationMetadata.windowedExcerpt)' THEN text END,
+                   transcript_status='needs_repair'
             FROM audio_captures
             WHERE transcript_status = ?
             \(timeRange == nil ? "" : "AND start_time BETWEEN ? AND ?")
@@ -1309,7 +1362,14 @@ public actor AudioTranscriptionQueries {
             audioPath: String(cString: sqlite3_column_text(statement, 4)),
             audioSize: sqlite3_column_int64(statement, 5),
             startTimeMilliseconds: start, endTimeMilliseconds: end,
-            retainedFirstPass: Self.retainedFirstPass(from: statement))
+            retainedFirstPass: Self.retainedFirstPass(from: statement),
+            windowedExcerpt: Self.windowedExcerpt(from: statement))
+    }
+
+    private static func windowedExcerpt(from statement: OpaquePointer?) -> UntranscribedBatch.Excerpt? {
+        sqlite3_column_text(statement, 9).map {
+            .init(text: String(cString: $0), rawAttempted: sqlite3_column_int(statement, 10) != 0)
+        }
     }
 
     private static func retainedFirstPass(from statement: OpaquePointer?) -> DetailedTranscriptionResult? {
@@ -1326,7 +1386,8 @@ public actor AudioTranscriptionQueries {
             SELECT id, start_time, end_time, source, audio_path, audio_size,
                    transcript_status = 'needs_repair' AND
                    instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0,
-                   text, detected_language
+                   text, detected_language, CASE WHEN quality_flags = '\(AudioPreparationMetadata.windowedExcerpt)' THEN text END,
+                   transcript_status='needs_repair'
             FROM audio_captures
             WHERE audio_path IS NOT NULL
             AND audio_path LIKE '%batch_%'
@@ -1359,7 +1420,8 @@ public actor AudioTranscriptionQueries {
                 audioSize: audioSize,
                 startTimeMilliseconds: sqlite3_column_int64(stmt, 1),
                 endTimeMilliseconds: sqlite3_column_int64(stmt, 2),
-                retainedFirstPass: Self.retainedFirstPass(from: stmt)
+                retainedFirstPass: Self.retainedFirstPass(from: stmt),
+                windowedExcerpt: Self.windowedExcerpt(from: stmt)
             ))
         }
 
@@ -1993,6 +2055,13 @@ public struct UntranscribedBatch: Sendable {
     /// The original raw candidate survives process restart and is ranked alongside
     /// later enhancement results. Empty text is still a completed raw attempt.
     public let retainedFirstPass: DetailedTranscriptionResult?
+    /// Never seeds sentence timing or quality ranking. A full raw decode must
+    /// independently produce its own text before a partial excerpt can be retired.
+    public struct Excerpt: Sendable {
+        public let text: String
+        public let rawAttempted: Bool
+    }
+    public let windowedExcerpt: Excerpt?
     public var needsFirstPassRepair: Bool { retainedFirstPass != nil }
 
     public init(
@@ -2004,7 +2073,8 @@ public struct UntranscribedBatch: Sendable {
         audioSize: Int64,
         startTimeMilliseconds: Int64? = nil,
         endTimeMilliseconds: Int64? = nil,
-        retainedFirstPass: DetailedTranscriptionResult? = nil
+        retainedFirstPass: DetailedTranscriptionResult? = nil,
+        windowedExcerpt: Excerpt? = nil
     ) {
         self.id = id
         self.startTime = startTime
@@ -2015,5 +2085,6 @@ public struct UntranscribedBatch: Sendable {
         self.startTimeMilliseconds = startTimeMilliseconds ?? Schema.dateToTimestamp(startTime)
         self.endTimeMilliseconds = endTimeMilliseconds ?? Schema.dateToTimestamp(endTime)
         self.retainedFirstPass = retainedFirstPass
+        self.windowedExcerpt = windowedExcerpt
     }
 }

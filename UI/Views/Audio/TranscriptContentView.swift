@@ -158,6 +158,9 @@ struct TranscriptPresentationRow: Identifiable {
     var id: Int64 { transcription.id }
 
     var textPreparationLabel: String? {
+        if AudioPreparationMetadata.isWindowedExcerpt(transcription.qualityFlags) {
+            return TranscriptPreparation.label(transcription)
+        }
         switch transcription.transcriptStatus.lowercased() {
         case "pending": return "Text not ready — waiting for background processing"
         case "needs_repair", "needs_review": return transcription.text.isEmpty ? "Text needs another processing pass" : "Draft · improving text"
