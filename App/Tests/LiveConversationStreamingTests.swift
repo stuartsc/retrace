@@ -65,6 +65,127 @@ final class LiveConversationStreamingTests: XCTestCase {
         await owner.close()
     }
 
+    func testPersistentCapacityRefusalKeepsMacWordsAndRetriesAfterMicrophoneReleasesNative() async throws {
+        let attempts = PreviewAttempts(), capacity = PreviewAssetAvailability(), short = PreviewProbe()
+        let owner = LiveTranscriptionController(retryInterval: .milliseconds(20), changed: {}, makeSystemRecognizer: {
+            attempts.increment()
+            if capacity.installed { return PreviewProbe() }
+            return RefusedPreview()
+        }, makeWindowedRecognizer: { short }, makeRecognizer: { PreviewProbe() })
+        await owner.setSystemAudioEnabled(true)
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        try await until { (await owner.snapshot()).sources[.system]?.state == .windowedPreview }
+        let ids = (UUID(), UUID(), Date()), admission = NativeMutationFence()
+        owner.input.offer(packet(.system, 0, 160, ids: ids, admission: admission))
+        try await until { (await owner.snapshot()).sources[.system]?.spans.count == 1 }
+        let before = await owner.snapshot()
+        let trace = try XCTUnwrap(before.sources[.system]?.spans.first?.previewTraceID)
+        for _ in 0..<3 {
+            try await Task.sleep(for: .milliseconds(25))
+            await owner.checkConditions()
+        }
+        owner.input.offer(packet(.system, 160, 160, ids: ids, admission: admission))
+        try await until { (await owner.snapshot()).sources[.system]?.spans.count == 2 }
+        let working = await owner.snapshot(), shortStarts = await short.starts
+        XCTAssertEqual(working.sources[.system]?.spans.first?.previewTraceID, trace)
+        XCTAssertEqual(shortStarts, 1)
+        XCTAssertEqual(attempts.count, 1)
+        capacity.setInstalled()
+        await owner.setMicrophoneEnabled(false)
+        await owner.checkConditions()
+        try await until { (await owner.snapshot()).sources[.system]?.state == .listening }
+        XCTAssertEqual(attempts.count, 2)
+        await owner.close()
+    }
+
+    func testMissingAppleAssetsUseTwoIndependentPreviewsAndWithholdMarkerAndCoverageEvidence() async throws {
+        let mic = PreviewProbe(), mac = PreviewProbe(), markers = PreviewMarkerCount()
+        let owner = LiveTranscriptionController(changed: {}, microphoneEvent: { await markers.observe($0) },
+            makeSystemRecognizer: { RefusedPreview(.missingAssets) }, makeWindowedRecognizer: { mac },
+            makeMicrophoneWindowedRecognizer: { mic }, makeRecognizer: { RefusedPreview(.missingAssets) })
+        await owner.setNativeFirstPassEnabled(true)
+        await owner.setSystemAudioEnabled(true)
+        await owner.setRecording(true)
+        await owner.setEnabled(true)
+        try await until { (await owner.snapshot()).sources.values.allSatisfy { $0.state == .windowedPreview } }
+        let ids = (UUID(), UUID(), Date())
+        let microphone = packet(.microphone, 0, 160, ids: ids)
+        let permitted = NativeMutationFence()
+        owner.input.offer(microphone)
+        owner.input.offer(packet(.system, 0, 160, ids: ids, admission: permitted))
+        try await until { (await owner.snapshot()).sources.values.allSatisfy { $0.spans.count == 1 } }
+        let initial = await owner.snapshot()
+        XCTAssertTrue(initial.sources.values.allSatisfy(\.speechAssetsNeedPreparation))
+        let observations = await owner.measuredTraces()
+        XCTAssertEqual(Set(observations.map(\.source)), [.microphone, .system])
+        XCTAssertTrue(observations.allSatisfy { $0.run == .windowedFallback })
+        let batch = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: 1, relativePath: "audio/fixture.m4a",
+            encodedSHA256: String(repeating: "a", count: 64), frameCount: 160, source: .microphone,
+            sampleRate: 16_000, channels: 1, ranges: [.init(source: try XCTUnwrap(microphone.sampleIdentity), batchStartSample: 0)],
+            mappingIncomplete: false))
+        let reusable = try await owner.firstPass(for: batch)
+        XCTAssertNil(reusable)
+        permitted.invalidate()
+        let revoked = await owner.snapshot()
+        XCTAssertTrue(revoked.sources[.system]?.spans.isEmpty == true)
+        XCTAssertEqual(revoked.text, "microphone")
+        await owner.close()
+        let markerEvents = await markers.recognitionEvents
+        XCTAssertEqual(markerEvents, 0)
+    }
+
+    func testMissingAssetsProbePreservesActivePreviewUntilNativeRecognitionCanResume() async throws {
+        let assets = PreviewAssetAvailability(), attempts = PreviewAttempts(), windowed = PreviewProbe()
+        let owner = LiveTranscriptionController(retryInterval: .milliseconds(20), changed: {},
+            makeMicrophoneWindowedRecognizer: { windowed }, nativeSpeechAssetsInstalled: { assets.installed },
+            makeRecognizer: {
+                attempts.increment()
+                if assets.installed { return PreviewProbe() }
+                return RefusedPreview(.missingAssets)
+            })
+        await owner.setRecording(true)
+        await owner.setEnabled(true)
+        try await until { (await owner.snapshot()).state == .windowedPreview }
+        owner.input.offer(packet(.microphone, 0, 160))
+        try await until { (await owner.snapshot()).spans.count == 1 }
+        let initial = await owner.snapshot()
+        try await Task.sleep(for: .milliseconds(30))
+        await owner.checkConditions()
+        let stillRunning = await owner.snapshot(), starts = await windowed.starts
+        XCTAssertEqual(stillRunning.spans.first?.previewTraceID, initial.spans.first?.previewTraceID)
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(attempts.count, 1)
+        assets.setInstalled()
+        try await Task.sleep(for: .milliseconds(30))
+        await owner.checkConditions()
+        try await until { (await owner.snapshot()).state == .listening }
+        let recovered = await owner.snapshot()
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(recovered.sources[.microphone]?.speechAssetsNeedPreparation, false)
+        await owner.close()
+    }
+
+    func testRestartWaitsForRetiringMacAnalyzerBeforeStartingTheNextMicrophoneAnalyzer() async throws {
+        let mac = HeldNativeShutdown(), micAttempts = PreviewAttempts()
+        let owner = LiveTranscriptionController(changed: {}, makeSystemRecognizer: { mac }, makeRecognizer: {
+            micAttempts.increment()
+            return PreviewProbe()
+        })
+        await owner.setSystemAudioEnabled(true)
+        await owner.setRecording(true)
+        await owner.setEnabled(true)
+        try await until { (await owner.snapshot()).sources.values.allSatisfy { $0.state == .listening } }
+        let restart = Task { await owner.setEnabled(true) }
+        try await until { await mac.retiring }
+        XCTAssertEqual(micAttempts.count, 1, "The old Mac analyser still occupies Apple's streaming capacity")
+        await mac.release()
+        await restart.value
+        try await until { (await owner.snapshot()).sources.values.allSatisfy { $0.state == .listening } }
+        XCTAssertEqual(micAttempts.count, 2)
+        await owner.close()
+    }
+
     func testPaintMeasuresActualPresentationOnceAcrossMultiplePartials() async throws {
         let owner = LiveTranscriptionController(changed: {}, makeRecognizer: { TimedPreviewFixture() })
         await owner.setRecording(true)
@@ -105,6 +226,29 @@ final class LiveConversationStreamingTests: XCTestCase {
         q.stop()
         let end = await iterator.next()
         XCTAssertNil(end)
+    }
+
+    func testFallbackKeepsPrerollWhenTheFirstSubscriberRefusesBeforeAnotherPacket() async throws {
+        let q = LiveDraftPacketQueue(source: .system)
+        let ids = (UUID(), UUID(), Date()), permission = NativeMutationFence()
+        let original = packet(.system, 0, 160, ids: ids, admission: permission)
+        q.watch()
+        q.offer(original)
+        var first = q.install().makeAsyncIterator()
+        let offered = await first.next()
+        XCTAssertEqual(offered?.audioData, original.audioData)
+        q.stop(watch: true)
+        var replacement = q.install().makeAsyncIterator()
+        q.offer(packet(.system, 160, 160, ids: ids, admission: permission))
+        let replayed = await replacement.next(), fresh = await replacement.next()
+        XCTAssertEqual(replayed?.sampleIdentity, original.sampleIdentity)
+        XCTAssertEqual(fresh?.sampleIdentity?.startSample, 160)
+        permission.invalidate()
+        q.stop(watch: true)
+        var revoked = q.install().makeAsyncIterator()
+        q.stop()
+        let end = await revoked.next()
+        XCTAssertNil(end, "A replaced recogniser cannot acquire the revoked Mac-audio prefix")
     }
 
     func testPausedOrReplacedContinuityDoesNotReplayItsEarlierPCM() async throws {
@@ -185,8 +329,43 @@ private final class PreviewAttempts: @unchecked Sendable {
 }
 
 private actor RefusedPreview: VoiceRecognitionProtocol {
+    private let reason: VoiceRecognitionError
+    init(_ reason: VoiceRecognitionError = .insufficientResources) { self.reason = reason }
     func run(input: AsyncStream<CapturedAudio>,
              receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) throws {
-        throw VoiceRecognitionError.insufficientResources
+        throw reason
+    }
+}
+
+private final class PreviewAssetAvailability: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var installed: Bool { lock.withLock { value } }
+    func setInstalled() { lock.withLock { value = true } }
+}
+
+private actor PreviewMarkerCount {
+    private(set) var recognitionEvents = 0
+    func observe(_ event: VoiceRecognitionEvent) {
+        switch event {
+        case .discontinuity: break
+        default: recognitionEvents += 1
+        }
+    }
+}
+
+private actor HeldNativeShutdown: VoiceRecognitionProtocol {
+    private var mayFinish = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    var retiring: Bool { waiter != nil }
+    func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        try await receive(.ready)
+        for await _ in input {}
+        if !mayFinish { await withCheckedContinuation { waiter = $0 } }
+    }
+    func release() {
+        mayFinish = true
+        waiter?.resume()
+        waiter = nil
     }
 }

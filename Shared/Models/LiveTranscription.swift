@@ -58,12 +58,15 @@ public enum LiveTranscriptionState: String, Sendable {
 public struct LiveTranscriptionSourceSnapshot: Sendable, Equatable {
     public let source: AudioSource
     public var state: LiveTranscriptionState
+    /// Apple assets can be missing while the separate local recogniser is producing words.
+    public var speechAssetsNeedPreparation: Bool
     public var spans: [VoiceRecognitionUpdate]
     public var firstUpdateMilliseconds: Double?
     public var traceIDs: [UUID] { spans.compactMap(\.previewTraceID) }
     public init(source: AudioSource, state: LiveTranscriptionState = .disabled, spans: [VoiceRecognitionUpdate] = []) {
         self.source = source
         self.state = state
+        self.speechAssetsNeedPreparation = state == .missingAssets
         self.spans = spans
     }
 
@@ -75,7 +78,7 @@ public struct LiveTranscriptionSourceSnapshot: Sendable, Equatable {
         case .preparing: return "Preparing on-device \(name.lowercased()) recognition"
         case .listening: return "Streaming live words"
         case .windowedPreview: return "Using short local previews while streaming is unavailable"
-        case .windowedUnavailable: return "Mac streaming and short local previews are unavailable"
+        case .windowedUnavailable: return "\(name) streaming and short local previews are unavailable"
         case .missingAssets: return "On-device speech files need preparing"
         case .unavailable: return "Live recognition unavailable"
         case .interrupted: return "Live recognition interrupted"

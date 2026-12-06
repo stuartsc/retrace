@@ -9,7 +9,8 @@ public actor LiveTranscriptionController {
     private typealias RecognizerFactory = @Sendable () throws -> any VoiceRecognitionProtocol
     private let makeRecognizer: RecognizerFactory
     private let makeSystemRecognizer: RecognizerFactory
-    private let makeWindowedRecognizer: RecognizerFactory
+    private let makeWindowedRecognizer: @Sendable (AudioSource) throws -> (any VoiceRecognitionProtocol)?
+    private let nativeSpeechAssetsInstalled: @Sendable () async -> Bool
     private let underPressure: @Sendable () async -> Bool
     private let changed: @Sendable () -> Void
     private let microphoneEvent: (@Sendable (VoiceRecognitionEvent) async -> Void)?
@@ -25,12 +26,14 @@ public actor LiveTranscriptionController {
         var permitted: Bool
         var revision = UUID()
         var task: Task<Void, Never>?
-        var retiring: [UUID: Task<Void, Never>] = [:]
+        var retiring: [UUID: (task: Task<Void, Never>, native: Bool)] = [:]
         var recognizer: (any VoiceRecognitionProtocol)?
         var started = ContinuousClock.now
         var awaitingPacketAfter: UInt64?
         var retryAfter = ContinuousClock.now
-        var windowed = false
+        var fallbackReason: VoiceRecognitionError?
+        var nativePeerAtRefusal: UUID?
+        var windowed: Bool { fallbackReason != nil }
         var failure: String?
         var loggedKey: String?
         var loggedAt: TimeInterval?
@@ -58,6 +61,7 @@ public actor LiveTranscriptionController {
     private var traces: [LivePreviewTraceReceipt] = []
 
     public init(previewGovernor: (any BackgroundProcessingProtocol)? = nil,
+                previewModelURL: URL? = nil,
                 underPressure: @escaping @Sendable () async -> Bool = { false },
                 sourceIdleTimeout: Duration = .seconds(5),
                 retryInterval: Duration = .seconds(30),
@@ -70,6 +74,11 @@ public actor LiveTranscriptionController {
                     throw VoiceRecognitionError.unavailable
                 },
                 makeWindowedRecognizer: (@Sendable () throws -> any VoiceRecognitionProtocol)? = nil,
+                makeMicrophoneWindowedRecognizer: (@Sendable () throws -> any VoiceRecognitionProtocol)? = nil,
+                nativeSpeechAssetsInstalled: @escaping @Sendable () async -> Bool = {
+                    if #available(macOS 26.0, *) { return await NativeStreamingSpeechService.hasInstalledAssets() }
+                    return false
+                },
                 makeRecognizer: @escaping @Sendable () throws -> any VoiceRecognitionProtocol = {
                     if #available(macOS 26.0, *) { return NativeStreamingSpeechService() }
                     throw VoiceRecognitionError.unavailable
@@ -79,9 +88,12 @@ public actor LiveTranscriptionController {
         self.microphoneEvent = microphoneEvent
         self.makeRecognizer = makeRecognizer
         self.makeSystemRecognizer = makeSystemRecognizer
-        self.makeWindowedRecognizer = makeWindowedRecognizer ?? {
-            guard let previewGovernor else { throw VoiceRecognitionError.unavailable }
-            return try LocalWindowedPreviewRecognizer.installed(governor: previewGovernor)
+        let windowedModel = LocalWindowedPreviewModel(modelURL: previewModelURL)
+        self.nativeSpeechAssetsInstalled = nativeSpeechAssetsInstalled
+        self.makeWindowedRecognizer = { source in
+            if let make = source == .microphone ? makeMicrophoneWindowedRecognizer : makeWindowedRecognizer { return try make() }
+            guard let previewGovernor else { return nil }
+            return try LocalWindowedPreviewRecognizer.installed(governor: previewGovernor, source: source, model: windowedModel)
         }
         self.sourceIdleTimeout = max(.milliseconds(20), sourceIdleTimeout)
         self.retryInterval = max(.milliseconds(20), retryInterval)
@@ -125,8 +137,9 @@ public actor LiveTranscriptionController {
     /// Numeric evidence for tests and diagnostics. No PCM, text or device names.
     public func measuredTraces() -> [LivePreviewTraceReceipt] { traces }
 
-    public func measuredWindowedPreview() async -> LocalWindowedPreviewMetrics? {
-        guard let recognizer = mac.recognizer as? LocalWindowedPreviewRecognizer else { return nil }
+    public func measuredWindowedPreview(source: AudioSource = .system) async -> LocalWindowedPreviewMetrics? {
+        guard source.isNativeCaptureTrack,
+              let recognizer = (source == .microphone ? mic : mac).recognizer as? LocalWindowedPreviewRecognizer else { return nil }
         return await recognizer.metrics
     }
 
@@ -204,6 +217,9 @@ public actor LiveTranscriptionController {
         }
         mic.retryAfter = .now
         mac.retryAfter = .now
+        // Apple can refuse the new microphone while the prior Mac analyser is
+        // still releasing its slot. Local Whisper shutdown uses separate resources.
+        await join(mac, nativeOnly: true)
         await configure(mic, token: micToken)
         await configure(mac, token: macToken)
     }
@@ -213,13 +229,14 @@ public actor LiveTranscriptionController {
         lane.revision = UUID()
         lane.packets.stop(watch: watch)
         if let task = lane.task {
-            lane.retiring[previous] = task
+            lane.retiring[previous] = (task, !lane.windowed)
             task.cancel()
         }
         lane.task = nil
         lane.recognizer = nil
         lane.awaitingPacketAfter = nil
-        lane.windowed = false
+        lane.fallbackReason = nil
+        lane.nativePeerAtRefusal = nil
         lane.coverage.reset()
         lane.pendingTraces.removeAll()
         lane.painted.removeAll()
@@ -228,9 +245,9 @@ public actor LiveTranscriptionController {
         return lane.revision
     }
 
-    private func join(_ lane: Lane) async {
-        let pending = lane.retiring
-        for task in pending.values { await task.value }
+    private func join(_ lane: Lane, nativeOnly: Bool = false) async {
+        let pending = lane.retiring.filter { !nativeOnly || $0.value.native }
+        for item in pending.values { await item.task.value }
         for id in pending.keys { lane.retiring[id] = nil }
     }
 
@@ -248,33 +265,46 @@ public actor LiveTranscriptionController {
             setState(mac, .preparing)
             return
         }
-        start(lane, windowed: false)
+        start(lane)
     }
 
     private func startMacWhenReady() async {
         guard !terminal, recording, enabled, mac.permitted, mac.task == nil,
+              !mic.permitted || mic.snapshot.state != .preparing,
               mac.snapshot.state == .preparing, mac.retiring.isEmpty else { return }
-        start(mac, windowed: false)
+        start(mac)
     }
 
-    private func start(_ lane: Lane, windowed: Bool) {
+    private func start(_ lane: Lane, fallback reason: VoiceRecognitionError? = nil) {
         guard !terminal, recording, enabled, lane.permitted, lane.task == nil else { return }
+        lane.fallbackReason = reason
+        lane.nativePeerAtRefusal = nil
+        lane.snapshot.speechAssetsNeedPreparation = reason == .missingAssets
         do {
             let recognizer: any VoiceRecognitionProtocol
-            if windowed {
-                recognizer = try makeWindowedRecognizer()
+            if let reason {
+                guard let local = try makeWindowedRecognizer(lane.source) else {
+                    setState(lane, reason == .missingAssets ? .missingAssets : .windowedUnavailable)
+                    return
+                }
+                recognizer = local
+                if reason == .insufficientResources {
+                    let peer = lane === mic ? mac : mic
+                    if peer.task != nil && !peer.windowed { lane.nativePeerAtRefusal = peer.revision }
+                    lane.retryAfter = .now
+                }
             } else {
                 recognizer = RollingLiveSpeechRecognizer(warmup: warmup,
                     makeRecognizer: lane === mic ? makeRecognizer : makeSystemRecognizer)
             }
             let version = lane.revision
             let stream = lane.packets.install()
-            lane.windowed = windowed
             lane.recognizer = recognizer
             lane.awaitingPacketAfter = nil
             lane.started = .now
             setState(lane, .preparing)
-            let markerSink = lane === mic ? microphoneEvent : nil
+            // Untimed short-window guesses must never settle or trigger a spoken action.
+            let markerSink = lane === mic && !lane.windowed ? microphoneEvent : nil
             let source = lane.source
             lane.task = Task { [weak self] in
                 let relay = markerSink.map { LiveMarkerEventRelay(consume: $0) }
@@ -292,7 +322,7 @@ public actor LiveTranscriptionController {
         } catch {
             lane.failure = Self.failureKind(error)
             lane.retryAfter = .now.advanced(by: retryInterval)
-            setState(lane, windowed ? .windowedUnavailable : .unavailable)
+            setState(lane, lane.windowed ? .windowedUnavailable : .unavailable)
         }
     }
 
@@ -396,20 +426,20 @@ public actor LiveTranscriptionController {
         lane.seenUtterance = false
         lane.failure = error.map(Self.failureKind)
         lane.retryAfter = .now.advanced(by: retryInterval)
-        if lane === mic, error as? VoiceRecognitionError == .insufficientResources, mac.task != nil, !mac.windowed {
+        let reason = error as? VoiceRecognitionError
+        if !wasWindowed, lane === mic, reason == .insufficientResources, mac.task != nil, !mac.windowed {
             // Apple may revoke the microphone's capacity when it is recovering
             // from a route change while playback still owns a native analyzer.
             let micToken = lane.revision, macToken = invalidate(mac, watch: true)
             await join(mac)
             guard !terminal, lane.revision == micToken, mac.revision == macToken else { return }
             mac.retryAfter = .now.advanced(by: retryInterval)
-            start(mic, windowed: false)
-            start(mac, windowed: true)
-        } else if lane === mac, !wasWindowed, error as? VoiceRecognitionError == .insufficientResources {
-            start(mac, windowed: true)
+            start(mic)
+            start(mac, fallback: .insufficientResources)
+        } else if !wasWindowed, let reason, [.insufficientResources, .missingAssets, .unavailable].contains(reason) {
+            start(lane, fallback: reason)
         } else {
-            let reason = error as? VoiceRecognitionError
-            setState(lane, wasWindowed ? .windowedUnavailable : (reason == .missingAssets ? .missingAssets : .interrupted))
+            setState(lane, wasWindowed ? .windowedUnavailable : .interrupted)
             if reason == .discontinuity || reason == .droppedInput || lane.packets.didDrop {
                 lane.retryAfter = .now
                 waitForNextPacket(lane, after: lane.packets.packetActivity.serial)
@@ -437,6 +467,7 @@ public actor LiveTranscriptionController {
         guard !terminal, enabled, recording else { return }
         let pressured = await underPressure()
         guard !terminal, enabled, recording else { return }
+        var installed: Bool?
         for lane in [mic, mac] where lane.permitted {
             let prior = lane.snapshot.spans.count
             lane.snapshot.spans.removeAll { span in
@@ -460,6 +491,23 @@ public actor LiveTranscriptionController {
                       (lane.task == nil || lane.windowed),
                       lane.awaitingPacketAfter == nil || lane.awaitingPacketAfter != activity.serial {
                 if lane === mac && mic.permitted && mic.snapshot.state == .preparing { continue }
+                if lane.task != nil, lane.fallbackReason == .insufficientResources {
+                    // Retrying the same contention every 30 seconds drops words and the
+                    // warmed local model. Retry once the specific native peer has released
+                    // its slot. A route change or explicit preparation also restarts a lane.
+                    let peer = lane === mic ? mac : mic
+                    guard let occupied = lane.nativePeerAtRefusal, peer.revision != occupied,
+                          peer.task == nil || peer.windowed,
+                          !peer.retiring.values.contains(where: { $0.native }) else { continue }
+                }
+                if lane.task != nil, lane.fallbackReason == .missingAssets || lane.fallbackReason == .unavailable {
+                    // Keep transcribing while checking the exact Apple module. An absent
+                    // asset can persist for days; polling must never tear down healthy PCM.
+                    let version = lane.revision
+                    lane.retryAfter = .now.advanced(by: retryInterval)
+                    if installed == nil { installed = await nativeSpeechAssetsInstalled() }
+                    guard installed == true, lane.revision == version, !terminal, recording, enabled, lane.permitted else { continue }
+                }
                 let version = invalidate(lane, watch: true)
                 await configure(lane, token: version)
             }

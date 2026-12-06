@@ -46,6 +46,7 @@ struct LiveDraftLookback {
 
     func packet() -> CapturedAudio? {
         guard let base = packets.indices.contains(first) ? packets[first] : nil, let identity = base.sampleIdentity else { return nil }
+        if base.source == .system, (try? base.systemAudioAdmission?.withAdmission { true }) != true { return nil }
         let kept = min(frames, Self.frameLimit), trimmed = frames - kept
         var pcm = Data(capacity: Int(kept) * 2)
         pcm.append(base.audioData.dropFirst(Int(trimmed) * 2))
@@ -138,8 +139,9 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             continuation?.finish()
             dropped = false
             let pair = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(32))
+            // Keep the bounded tail available for a successor if this recogniser
+            // refuses before its first callback. Each subscription gets it only once.
             if let prefix = lookback.packet() { pair.continuation.yield(prefix) }
-            lookback = .init()
             continuation = pair.continuation
             return pair.stream
         }

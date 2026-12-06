@@ -120,22 +120,169 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
-    private func packet(_ offset: Int64, value: Int16, ids: (UUID, UUID, Date)) -> CapturedAudio {
+    func testBothTracksUseOneServiceUntilTheLastWindowedSessionEnds() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let decoder = RecordingWindowModel()
+        let constructed = expectation(description: "Both tracks construct one native service")
+        constructed.assertForOverFulfill = true
+        let shared = LocalWindowedPreviewModel {
+            constructed.fulfill()
+            return decoder
+        }
+        let mic = LocalWindowedPreviewRecognizer(model: shared, governor: governor,
+                                                  source: .microphone, windowFrames: 16_000)
+        let mac = LocalWindowedPreviewRecognizer(model: shared, governor: governor,
+                                                  source: .system, windowFrames: 16_000)
+        let microphone = AsyncStream<CapturedAudio>.makeStream()
+        let playback = AsyncStream<CapturedAudio>.makeStream()
+        let ready = AsyncStream<AudioSource>.makeStream()
+        let micRun = Task { try await mic.run(input: microphone.stream) { event in
+            if case .ready = event { ready.continuation.yield(.microphone) }
+        } }
+        let macRun = Task { try await mac.run(input: playback.stream) { event in
+            if case .ready = event { ready.continuation.yield(.system) }
+        } }
+        var readyEvents = ready.stream.makeAsyncIterator()
+        let a = await readyEvents.next()
+        let b = await readyEvents.next()
+        XCTAssertEqual(Set([a, b]), Set([.microphone, .system]))
+        ready.continuation.finish()
+        microphone.continuation.yield(packet(0, value: 1_000, ids: (UUID(), UUID(), Date()), source: .microphone))
+        microphone.continuation.finish()
+        try await micRun.value
+        let cleanupsWhileMacIsLive = await decoder.cleanups
+        XCTAssertEqual(cleanupsWhileMacIsLive, 0)
+        playback.continuation.yield(packet(0, value: 5_000, ids: (UUID(), UUID(), Date())))
+        playback.continuation.finish()
+        try await macRun.value
+        let starts = await decoder.windows.map { $0.pcm.withUnsafeBytes { $0.loadUnaligned(as: Int16.self) } }
+        let finalCleanups = await decoder.cleanups
+        XCTAssertEqual(starts, [1_000, 5_000])
+        XCTAssertEqual(finalCleanups, 1)
+        await fulfillment(of: [constructed], timeout: 1)
+        await governor.close()
+    }
+
+    func testRevokedPlaybackAndSourceMismatchNeverReachUnfencedMicrophoneDecoder() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let service = RecordingWindowModel()
+        let source = (UUID(), UUID(), Date())
+        let microphone = LocalWindowedPreviewRecognizer(service: service, governor: governor, source: .microphone)
+        let system = LocalWindowedPreviewRecognizer(service: service, governor: governor, source: .system)
+        let playback = packet(0, value: 5_000, ids: source)
+        fixtureAdmission.invalidate()
+        let misrouted = AsyncStream<CapturedAudio> { $0.yield(playback); $0.finish() }
+        do {
+            try await microphone.run(input: misrouted) { _ in }
+            XCTFail("A system packet cannot be accepted by the microphone fallback")
+        } catch VoiceRecognitionError.invalidInput {}
+        let revoked = AsyncStream<CapturedAudio> { $0.yield(playback); $0.finish() }
+        do {
+            try await system.run(input: revoked) { _ in }
+            XCTFail("Playback requires current system capture admission")
+        } catch is CancellationError {}
+        let windows = await service.windows
+        XCTAssertTrue(windows.isEmpty)
+        await governor.close()
+    }
+
+    func testSlowMicrophoneDoesNotSpendTheMacsExternalGovernorAdmissionBudget() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let entered = AsyncStream<Void>.makeStream()
+        let gate = AsyncStream<Void>.makeStream()
+        let service = RecordingWindowModel {
+            entered.continuation.finish()
+            for await _ in gate.stream { break }
+        }
+        let shared = LocalWindowedPreviewModel { service }
+        let mic = LocalWindowedPreviewRecognizer(model: shared, governor: governor, source: .microphone, windowFrames: 16_000)
+        let mac = LocalWindowedPreviewRecognizer(model: shared, governor: governor, source: .system, windowFrames: 16_000)
+        let microphone = packet(0, value: 1_000, ids: (UUID(), UUID(), Date()), source: .microphone)
+        let playback = packet(0, value: 5_000, ids: (UUID(), UUID(), Date()))
+        let micInput = AsyncStream<CapturedAudio> { $0.yield(microphone); $0.finish() }
+        let macInput = AsyncStream<CapturedAudio> { $0.yield(playback); $0.finish() }
+        let micRun = Task { try await mic.run(input: micInput) { _ in } }
+        for await _ in entered.stream {}
+        let macRun = Task { try await mac.run(input: macInput) { _ in } }
+        await waitUntilQueued(.system, in: shared)
+        try await Task.sleep(for: .milliseconds(220))
+        gate.continuation.finish()
+        try await micRun.value
+        try await macRun.value
+        let micCount = await mic.metrics.submittedResults
+        let macMetrics = await mac.metrics
+        XCTAssertEqual(micCount, 1)
+        XCTAssertEqual(macMetrics.submittedResults, 1)
+        XCTAssertEqual(macMetrics.admissionDeferred, 0)
+        await governor.close()
+    }
+
+    func testWaitingPlaybackCanCancelAndRevocationIsCheckedAgainBeforeAdmission() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let service = RecordingWindowModel()
+        let shared = LocalWindowedPreviewModel { service }
+        let entered = AsyncStream<Void>.makeStream()
+        let gate = AsyncStream<Void>.makeStream()
+        let held = Task { try await shared.withTurn(for: .microphone) {
+            entered.continuation.finish()
+            for await _ in gate.stream { break }
+            return nil
+        } }
+        for await _ in entered.stream {}
+        let cancelled = Task { try await shared.withTurn(for: .system) {
+            XCTFail("A cancelled playback waiter cannot use the model")
+            return nil
+        } }
+        await waitUntilQueued(.system, in: shared)
+        cancelled.cancel()
+        do { _ = try await cancelled.value; XCTFail("Cancelled waiter unexpectedly returned") }
+        catch is CancellationError {}
+
+        let mac = LocalWindowedPreviewRecognizer(model: shared, governor: governor, source: .system, windowFrames: 16_000)
+        let playback = packet(0, value: 5_000, ids: (UUID(), UUID(), Date()))
+        let macInput = AsyncStream<CapturedAudio> { $0.yield(playback); $0.finish() }
+        let macRun = Task { try await mac.run(input: macInput) { _ in } }
+        await waitUntilQueued(.system, in: shared)
+        fixtureAdmission.invalidate()
+        gate.continuation.finish()
+        _ = try await held.value
+        try await macRun.value
+        let metrics = await mac.metrics
+        XCTAssertEqual(metrics.privacyRevoked, 1)
+        XCTAssertEqual(metrics.inferenceStarted, 0)
+        await governor.close()
+    }
+
+    private func waitUntilQueued(_ source: AudioSource, in model: LocalWindowedPreviewModel) async {
+        let until = ContinuousClock.now.advanced(by: .seconds(3))
+        while !(await model.waitingSources.contains(source)), ContinuousClock.now < until {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await model.waitingSources
+        XCTAssertTrue(waiting.contains(source))
+    }
+
+    private func packet(_ offset: Int64, value: Int16, ids: (UUID, UUID, Date), source: AudioSource = .system) -> CapturedAudio {
         let samples = [Int16](repeating: value, count: 16_000)
-        return .init(timestamp: ids.2, audioData: samples.withUnsafeBytes { Data($0) }, duration: 1, source: .system,
+        return .init(timestamp: ids.2, audioData: samples.withUnsafeBytes { Data($0) }, duration: 1, source: source,
             sampleIdentity: .init(recordingGeneration: ids.0, continuityID: ids.1, startSample: offset,
                                   sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: ids.2),
-            systemAudioAdmission: fixtureAdmission)
+            systemAudioAdmission: source == .system ? fixtureAdmission : nil)
     }
 }
 
 private actor RecordingWindowModel: TranscriptionProtocol {
     struct Input: Sendable { let pcm: Data; let threads: Int? }
     var windows: [Input] = []
+    var cleanups = 0
     let firstInference: (@Sendable () async -> Void)?
     init(firstInference: (@Sendable () async -> Void)? = nil) { self.firstInference = firstInference }
     func initialize() {}
-    func cleanup() {}
+    func cleanup() { cleanups += 1 }
     func transcribe(_ audioData: Data) throws -> TranscriptionResult { throw VoiceRecognitionError.invalidInput }
     func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?) async -> DetailedTranscriptionResult {
         windows.append(.init(pcm: pcm, threads: BackgroundProcessingContext.permit?.threadCount))

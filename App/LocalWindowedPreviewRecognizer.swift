@@ -2,7 +2,7 @@ import Foundation
 import Processing
 import Shared
 
-/// Counters for a single Mac-audio fallback session. No words or audio leave the recogniser.
+/// Counters for one source's fallback session. No words or audio leave the recogniser.
 public struct LocalWindowedPreviewMetrics: Encodable, Sendable {
     public fileprivate(set) var quietWindows = 0
     public fileprivate(set) var speechLikeWindows = 0
@@ -17,30 +17,132 @@ public struct LocalWindowedPreviewMetrics: Encodable, Sendable {
     public fileprivate(set) var maximumInferenceMilliseconds: Double?
 }
 
-/// A short local preview used when Apple refuses concurrent analysis. Every
+/// Both fallback lanes borrow one native model while they are active. The last
+/// lane joins cleanup. A new run waits for that cleanup before starting inference.
+actor LocalWindowedPreviewModel {
+    private struct WaitingTurn {
+        let id: UUID
+        let source: AudioSource
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private let makeService: @Sendable () throws -> any TranscriptionProtocol
+    private var service: (any TranscriptionProtocol)?
+    private var subscribers = 0
+    private var retiring: (id: UUID, task: Task<Void, Never>)?
+    private var activeTurn: UUID?
+    private var waiting: [WaitingTurn] = []
+
+    var waitingSources: [AudioSource] { waiting.map(\.source) }
+
+    init(modelURL: URL? = nil, useGPU: Bool = UserDefaults.standard.bool(forKey: "livePreviewMetalTrialEnabled")) {
+        makeService = {
+            let path = modelURL?.path ?? (WhisperConfigLoader.getModelPath() as NSString).expandingTildeInPath
+            guard FileManager.default.isReadableFile(atPath: path) else {
+                throw VoiceRecognitionError.missingAssets
+            }
+            return WhisperCppTranscriptionService(modelPath: path, useGPU: useGPU,
+                modelResidency: .onDemand(idleTimeout: .seconds(15)))
+        }
+    }
+
+    init(makeService: @escaping @Sendable () throws -> any TranscriptionProtocol) {
+        self.makeService = makeService
+    }
+
+    func acquire() async throws -> any TranscriptionProtocol {
+        try Task.checkCancellation()
+        let current = try service ?? makeService()
+        service = current
+        subscribers += 1
+        await retiring?.task.value
+        return current
+    }
+
+    func release() async {
+        precondition(subscribers > 0)
+        subscribers -= 1
+        guard subscribers == 0, let service else { return }
+        self.service = nil
+        let id = UUID()
+        let task = Task { await service.cleanup() }
+        retiring = (id, task)
+        await task.value
+        if retiring?.id == id { retiring = nil }
+    }
+
+    /// A sibling's in-flight preview should not consume the short admission
+    /// budget for external system pressure. Give each source one waiting turn.
+    func withTurn(for source: AudioSource,
+                  decode: @Sendable () async throws -> VoiceRecognitionUpdate?) async throws -> VoiceRecognitionUpdate? {
+        try Task.checkCancellation()
+        let id = UUID()
+        if activeTurn == nil {
+            activeTurn = id
+        } else {
+            let admitted = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if let older = waiting.firstIndex(where: { $0.source == source }) {
+                        waiting.remove(at: older).continuation.resume(returning: false)
+                    }
+                    waiting.append(WaitingTurn(id: id, source: source, continuation: continuation))
+                }
+            } onCancel: {
+                Task { await self.cancelWaitingTurn(id) }
+            }
+            guard admitted else { try Task.checkCancellation(); return nil }
+        }
+        defer { finishTurn(id) }
+        try Task.checkCancellation()
+        return try await decode()
+    }
+
+    private func cancelWaitingTurn(_ id: UUID) {
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        waiting.remove(at: index).continuation.resume(returning: false)
+    }
+
+    private func finishTurn(_ id: UUID) {
+        precondition(activeTurn == id)
+        if waiting.isEmpty {
+            activeTurn = nil
+        } else {
+            let next = waiting.removeFirst()
+            activeTurn = next.id
+            next.continuation.resume(returning: true)
+        }
+    }
+}
+
+/// A short local preview used when Apple's stream is unavailable. Every
 /// expensive window owns a real, time-bounded governor permit. Capture and
 /// durable history keep their separate copies, including quiet or deferred PCM.
 actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
-    private let service: any TranscriptionProtocol
+    private let model: LocalWindowedPreviewModel
+    private let source: AudioSource
     private let governor: any BackgroundProcessingProtocol
     private let windowFrames: Int
     private let admissionTimeout: Duration
     private(set) var metrics = LocalWindowedPreviewMetrics()
 
-    init(service: any TranscriptionProtocol, governor: any BackgroundProcessingProtocol,
+    init(model: LocalWindowedPreviewModel, governor: any BackgroundProcessingProtocol, source: AudioSource,
          windowFrames: Int = 19_200, admissionTimeout: Duration = .milliseconds(200)) {
-        self.service = service
+        self.model = model
         self.governor = governor
+        self.source = source
         self.windowFrames = max(1, min(32_000, windowFrames))
         self.admissionTimeout = admissionTimeout
     }
-    static func installed(governor: any BackgroundProcessingProtocol) throws -> LocalWindowedPreviewRecognizer {
-        let model = WhisperConfigLoader.getModelPath()
-        guard FileManager.default.isReadableFile(atPath: (model as NSString).expandingTildeInPath) else {
-            throw VoiceRecognitionError.missingAssets
-        }
-        return LocalWindowedPreviewRecognizer(service: WhisperCppTranscriptionService(modelPath: model,
-            modelResidency: .onDemand(idleTimeout: .seconds(15))), governor: governor)
+    init(service: any TranscriptionProtocol, governor: any BackgroundProcessingProtocol, source: AudioSource = .system,
+         windowFrames: Int = 19_200, admissionTimeout: Duration = .milliseconds(200)) {
+        self.init(model: LocalWindowedPreviewModel { service }, governor: governor, source: source,
+                  windowFrames: windowFrames, admissionTimeout: admissionTimeout)
+    }
+
+    static func installed(governor: any BackgroundProcessingProtocol, source: AudioSource = .system,
+                          model: LocalWindowedPreviewModel = LocalWindowedPreviewModel()) throws -> LocalWindowedPreviewRecognizer {
+        guard source.isNativeCaptureTrack else { throw VoiceRecognitionError.invalidInput }
+        return LocalWindowedPreviewRecognizer(model: model, governor: governor, source: source)
     }
 
     private struct Position: Sendable {
@@ -57,6 +159,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
     func run(input: AsyncStream<CapturedAudio>,
              receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        let service = try await model.acquire()
         // Whisper cold start can take many seconds. Drain the capture subscription
         // during inference so model latency cannot overflow and invalidate its cursor.
         let work = AsyncThrowingStream<Window, Error>.makeStream(bufferingPolicy: .bufferingNewest(2))
@@ -70,10 +173,11 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         }
         do {
             try await withTaskCancellationHandler {
+                try Task.checkCancellation()
                 try await receive(.ready)
                 for try await window in work.stream {
                     try Task.checkCancellation()
-                    try await process(window, receive: receive)
+                    try await process(window, service: service, receive: receive)
                 }
             } onCancel: {
                 assembly.cancel()
@@ -84,11 +188,11 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             assembly.cancel()
             work.continuation.finish()
             await assembly.value
-            await service.cleanup()
+            await model.release()
             throw error
         }
         await assembly.value
-        await service.cleanup()
+        await model.release()
     }
 
     private func assemble(_ input: AsyncStream<CapturedAudio>,
@@ -99,12 +203,11 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         var priorAdmission: NativeMutationFence?
         for await packet in input {
             try Task.checkCancellation()
-            guard packet.source == .system, packet.sampleRate == 16_000, packet.channels == 1,
+            guard packet.source == self.source, self.source.isNativeCaptureTrack,
+                  packet.sampleRate == 16_000, packet.channels == 1,
                   let source = packet.sampleIdentity, source.isValid,
                   packet.audioData.count == source.sampleCount * 2 else { throw VoiceRecognitionError.invalidInput }
-            guard let fence = packet.systemAudioAdmission, (try? fence.withAdmission { true }) == true else {
-                throw CancellationError()
-            }
+            let fence = try admission(for: packet)
             if let priorAdmission, priorAdmission !== fence { throw VoiceRecognitionError.discontinuity }
             priorAdmission = fence
             if let previous, previous.recordingGeneration != source.recordingGeneration ||
@@ -157,13 +260,38 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         return nil
     }
 
-    private func process(_ audible: Window,
+    private func admission(for packet: CapturedAudio) throws -> NativeMutationFence? {
+        if source == .system {
+            guard let fence = packet.systemAudioAdmission else { throw CancellationError() }
+            try fence.withAdmission {}
+            return fence
+        }
+        guard packet.systemAudioAdmission == nil else { throw VoiceRecognitionError.invalidInput }
+        return nil
+    }
+
+    private func process(_ audible: Window, service: any TranscriptionProtocol,
                          receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
-        guard let fence = audible.first.systemAudioAdmission, (try? fence.withAdmission { true }) == true else {
+        let update = try await model.withTurn(for: source) {
+            try await self.infer(audible, service: service)
+        }
+        try Task.checkCancellation()
+        guard let update else { return }
+        if let fence = audible.first.systemAudioAdmission, (try? fence.withAdmission { true }) != true {
             metrics.privacyRevoked += 1
             return
         }
-        guard let permit = try await acquireForPreview() else { metrics.admissionDeferred += 1; return }
+        try await receive(.update(update))
+        metrics.submittedResults += 1
+    }
+
+    private func infer(_ audible: Window, service: any TranscriptionProtocol) async throws -> VoiceRecognitionUpdate? {
+        let fence: NativeMutationFence?
+        do { fence = try admission(for: audible.first) } catch {
+            metrics.privacyRevoked += 1
+            return nil
+        }
+        guard let permit = try await acquireForPreview() else { metrics.admissionDeferred += 1; return nil }
         metrics.inferenceStarted += 1
         let began = AudioCaptureClock.nowNanos()
         let update: VoiceRecognitionUpdate?
@@ -171,8 +299,8 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             update = try await withTaskCancellationHandler {
                 try await BackgroundProcessingContext.$permit.withValue(permit) {
                     try BackgroundProcessingContext.checkCancellation()
-                    try fence.withAdmission {}
-                    let value = try await self.recognize(audible)
+                    try fence?.withAdmission {}
+                    let value = try await self.recognize(audible, service: service)
                     try BackgroundProcessingContext.checkCancellation()
                     return value
                 }
@@ -180,7 +308,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         } catch {
             await governor.release(permit)
             try Task.checkCancellation()
-            if error is CancellationError { metrics.governorCancelled += 1; return }
+            if error is CancellationError { metrics.governorCancelled += 1; return nil }
             throw error
         }
         await governor.release(permit)
@@ -188,11 +316,8 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         metrics.inferenceCompleted += 1
         let milliseconds = Double(AudioCaptureClock.nowNanos() - began) / 1_000_000
         metrics.maximumInferenceMilliseconds = max(milliseconds, metrics.maximumInferenceMilliseconds ?? 0)
-        guard (try? fence.withAdmission { true }) == true else { metrics.privacyRevoked += 1; return }
-        if let update {
-            try await receive(.update(update))
-            metrics.submittedResults += 1
-        } else { metrics.blankResults += 1 }
+        if update == nil { metrics.blankResults += 1 }
+        return update
     }
 
     private func acquireForPreview() async throws -> BackgroundProcessingPermit? {
@@ -224,7 +349,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         }
     }
 
-    private func recognize(_ window: Window) async throws -> VoiceRecognitionUpdate? {
+    private func recognize(_ window: Window, service: any TranscriptionProtocol) async throws -> VoiceRecognitionUpdate? {
         guard let source = window.first.sampleIdentity else { throw VoiceRecognitionError.invalidInput }
         let appended = AudioCaptureClock.nowNanos()
         let result = try await service.transcribeWithTimestamps(window.pcm, wordLevel: false, initialPrompt: nil, languageHint: "en")

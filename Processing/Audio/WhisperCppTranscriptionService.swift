@@ -77,7 +77,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
 
         isInitialized = true
         Log.info(
-            "[WhisperCppTranscriptionService] Initialized with model: \(expandedPath), backend=\(useGPU ? "gpu" : "cpu")",
+            "[WhisperCppTranscriptionService] Initialized with model: \(expandedPath), requestedBackend=\(useGPU ? "gpu" : "cpu")",
             category: .processing
         )
     }

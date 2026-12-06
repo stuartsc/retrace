@@ -61,6 +61,12 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
         }
     }
 
+    /// Read-only readiness for the timed streaming configuration used by both capture tracks.
+    public static func hasInstalledAssets(localeIdentifier: String = "en-AU") async -> Bool {
+        guard SpeechTranscriber.isAvailable, let locale = await exactLocale(localeIdentifier) else { return false }
+        return await AssetInventory.status(forModules: [makeTranscriber(locale)]) == .installed
+    }
+
     /// Explicit Settings action only. Recognition never initiates a download.
     public static func prepareAssets(localeIdentifier: String = "en-AU") async throws {
         try Task.checkCancellation()

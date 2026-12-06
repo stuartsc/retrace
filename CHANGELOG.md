@@ -8,6 +8,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ### 2026-12-06 — Live conversation on both audio tracks
 
+- Keep local draft words available on each permitted track when Apple speech files or a second stream are unavailable. The two tracks take turns on one local model. Microphone recordings, Mac recordings and later quality transcription retain independent paths.
 - Avoid compiling Metal shaders when CPU Whisper enumerates devices. A GPU recogniser loads its shader library on first use.
 
 ### 2026-12-03 — Live audio and searchable drafts
