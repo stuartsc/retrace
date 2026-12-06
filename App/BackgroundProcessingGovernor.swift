@@ -71,7 +71,9 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
     private var consecutiveFreshOCR = 0
     private var consecutivePreferred = 0
     private var monitor: Task<Void, Never>?
-    private let monitorQueue = DispatchQueue(label: "com.retrace.processing-monitor", qos: .background)
+    // Input and pressure changes can revoke running work. Deliver the observation
+    // promptly even while macOS is deferring background inference.
+    private let monitorQueue = DispatchQueue(label: "com.retrace.processing-monitor", qos: .utility)
     private let monitorDelayInterval: DispatchTimeInterval
     private let monitorDelayCheckpoint: (@Sendable (BackgroundProcessingMonitorDelay.Checkpoint) -> Void)?
     private var scheduler: (any BackgroundActivityScheduling)?
@@ -616,7 +618,7 @@ private final class BackgroundMemoryPressureBridge: @unchecked Sendable {
 
     init() {
         source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical],
-                                                         queue: DispatchQueue(label: "com.retrace.processing-memory", qos: .background))
+                                                         queue: DispatchQueue(label: "com.retrace.processing-memory", qos: .utility))
         source.setEventHandler { [weak self] in
             guard let self else { return }
             let isNormal = self.source.data.contains(.normal)
