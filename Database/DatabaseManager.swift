@@ -2257,7 +2257,7 @@ public actor DatabaseManager: DatabaseProtocol {
     /// SQLITE_OK can include a busy result row, even when every WAL frame was
     /// copied. Only a completed TRUNCATE and a fresh zero-byte WAL observation
     /// establish truncation. The writer remains open across these synchronous checks.
-    private static func verifyMainWALTruncation(_ db: OpaquePointer) throws {
+    static func verifyMainWALTruncation(_ db: OpaquePointer) throws {
         let sql = "PRAGMA main.wal_checkpoint(TRUNCATE)"
         let rows = try PipelineSQL.query(db, sql) { statement in
             guard sqlite3_column_count(statement) == 3,

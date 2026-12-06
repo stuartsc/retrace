@@ -121,6 +121,12 @@ explicit offline snapshot. Six tests confirmed its per-source accounting and
 input immutability. Historical V23 AAC alone cannot establish pre-encode
 all-channel digital silence. These checks have erased no user history.
 
+### Encrypted search-index erasure
+
+A private SQLCipher database exercised the production audio index and its insert, update and delete triggers. An ordinary deletion hid the word from search while its bytes remained in an index segment. With core and FTS5 secure deletion enabled, compaction removed three invented terms from the vocabulary, shadow segments and the original decrypted pages. The neighbouring transcript remained searchable and its bytes remained readable. A reader holding an older snapshot kept cleanup pending. After it released its snapshot, the production checkpoint returned complete and the write-ahead log measured zero bytes using fresh filesystem attributes.
+
+The test covers this database and its index. Media replacement, cached results and erasure on the companion Mac still need end-to-end verification before the product can report that a user's recording was erased. FTS5 documents the index format used when secure deletion runs. [SQLite FTS5 secure deletion](https://www.sqlite.org/fts5.html#the_secure_delete_configuration_option)
+
 ## Integrated playback, search and privacy
 
 The full clean debug run at `3a32868` ran 1,862 tests, skipped 22 and

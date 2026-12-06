@@ -2,6 +2,8 @@
 
 `AudioPrivacyInterval.swift` is the source-only native audio hold. Its optional schema is provisioned on the first explicit hold. A short transaction fixes the click time and fences all native audio until the separate shared-media inventory succeeds. That inventory can scan legacy recording metadata. A cancelled hold restores saved rows. Confirmed intervals persist across restart and reject overlapping or previously linked writes. The native timeline, FTS result reads, exact row selection and pending audio selectors all use the same read scope. A tombstone does not erase the media, FTS shadow tokens, context store, embeddings or companion archives. Keep controls unavailable until capture pause, cached disclosures, file readers and those stores participate. `Tests/AudioPrivacyIntervalTests.swift` covers independent SQLCipher connections, stale snapshots, write rejection, inventory rollback and restart.
 
+The private encrypted fixture in `Tests/AudioFTSErasureTests.swift` exercises the same write-ahead log truncation helper as the recording database. It searches for deleted and superseded random words in the full-text vocabulary, its shadow tables and the decrypted original pages. A held reader must leave cleanup pending, and a surviving neighbouring transcript must still open. It runs against an invented database with a disposable key.
+
 October 19 recovery follow-up: `AudioPreparationMetadata` uses versioned tokens
 in existing `quality_flags`; it adds no schema migration or historical pipeline
 reset. The low-energy token only affects the bounded fresh selector. A marked

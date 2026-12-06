@@ -13,6 +13,10 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 - Add a movable captions panel to Live with the same provisional words as the dashboard. Retrace registers the panel for capture exclusion before drawing text.
 - Exercise both tracks against 500 waiting recordings and a failed quality worker in a signed background replay. [Delivery journal and measurements](docs/live-conversation-delivery.md)
 
+### 2026-12-06 — Private audio erasure checks
+
+- Verify removal of deleted and superseded words from an encrypted recording index, including its physical database pages. The test keeps a neighbouring transcript readable and checks that a busy reader leaves cleanup pending. Historical recordings require a separate audit and approval.
+
 ### 2026-12-03 — Live audio and searchable drafts
 
 - Feed permitted Mac audio and microphone audio into the Live conversation, show recording and text preparation separately, and time the path to visible words. Saved drafts stay searchable while the quality worker is offline.
