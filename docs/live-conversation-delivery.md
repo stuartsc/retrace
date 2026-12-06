@@ -41,6 +41,12 @@ Starting the tiny model during the first recording buffer gave mixed results. In
 
 The laptop's separate quality-worker check returned `runtime_missing` on a disposable recording queue. The worker declined the job before model loading or speaker identification. The exact arm64 Python 3.11.16 interpreter exists, but 40 of the 99 required packages had no compatible payload in the inspected offline caches. Those include Torch, MLX and pyannote.audio. All four pinned model snapshots were present. The two speaker binaries and the two configuration files matched their checksums. The large Whisper weights were present under the expected digest and were not rehashed. Readiness on the companion Mac requires its own check. [Laptop readiness and cache inventory](fixtures/release-validation/laptop-quality-readiness-20261206.json)
 
+### Full build and repeated tests on 6 December
+
+The clean debug build at `f984aba` completed. With a simultaneous optimised build, four test cases produced eight failed assertions among 1,883 tests (24 skipped). Two checks timed out waiting for the governor's real monitor and shutdown callbacks. A deferred-repair test timed out before decoded audio entered inference. A changed-AAC test assumed that the first released work permit meant the CPU had already saved its replacement text. The unchanged debug executable then passed all 1,883 tests with the same 24 skips. A separate 90-second governor observation also completed. These repeats do not identify the cause of every scheduling delay.
+
+The clean optimised build at the same source commit passed deep Developer ID signature verification and matched the installed app's signing requirement and entitlements. The signed bundle remained closed. The two explicit native Apple speech replays skipped before recognition. Neither the signed build nor the authored controller timing establishes physical first paint or working Apple Speech on Stuart's installed app. [Full run, rerun and signing](fixtures/release-validation/validation-f984aba-20261206.json)
+
 Baseline on branch `repair/audio-delivery-20261113` at `c19fbbd`, with build
 `2611.13.2` installed:
 

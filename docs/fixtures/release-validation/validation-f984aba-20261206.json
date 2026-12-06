@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "observedUTC": "2026-12-06T09:33:31.963740+00:00",
+  "branch": "repair/audio-delivery-20261113",
+  "host": "Apple M1 Max, macOS 26.1",
+  "source": {
+    "commit": "f984aba7aabcdbdf03cce5e0124d3190552fd3b3",
+    "tree": "f2e4b60d5b68584594f37beac5b697b8c4880e4a",
+    "trackedFiles": 1065,
+    "lsTreeSHA256": "600e1eebb595dcfebb3213ff23db65dabf612935447c8c76310de59202157c3e"
+  },
+  "cleanDebugBuild": {
+    "seconds": 1128.93,
+    "logSHA256": "910eabd15facbc578984b3582e69ff4abde118e30390645100447b4f4a44934d"
+  },
+  "initialFullSuite": {
+    "tests": 1883,
+    "skipped": 24,
+    "failedAssertions": 8,
+    "failedCases": [
+      "-[ProcessingTests.AudioProcessingFreshnessTests testDeferredRepairPreservesPriorTextAcrossDatabaseReopenCancellationAndWorseResults]",
+      "-[AppTests.BackgroundProcessingGovernorTests testConcurrentCloseJoinsHeldMonitorReadAndFencesReopenUntilRestartIsSafe]",
+      "-[AppTests.BackgroundProcessingGovernorTests testMonitorWaitsForHeldResourceRefreshBeforeRearmingNativeDelay]",
+      "-[ProcessingTests.NativeFirstPassPersistenceTests testChangedAACWhileWaitingCannotAcceptNativeText]"
+    ],
+    "elapsedSeconds": 798.121,
+    "logSHA256": "910eabd15facbc578984b3582e69ff4abde118e30390645100447b4f4a44934d"
+  },
+  "governorAndRepairRepeat": {
+    "tests": 51,
+    "skipped": 1,
+    "failedAssertions": 0,
+    "failedCases": [],
+    "elapsedSeconds": 11.866,
+    "logSHA256": "e245d0bd0f9f07e7c493ef40e6f01fb85c53eb0a9c9d8a00cf74929129494a8e"
+  },
+  "governorLifecycleIsolated": {
+    "tests": 3,
+    "skipped": 0,
+    "failedAssertions": 0,
+    "failedCases": [],
+    "elapsedSeconds": 0.688,
+    "logSHA256": "6d5d089669d473a07dab614e0336cf952aec70cbc4aad1027f885dd214134fee"
+  },
+  "governorNinetySecondObservation": {
+    "tests": 1,
+    "skipped": 0,
+    "failedAssertions": 0,
+    "failedCases": [],
+    "elapsedSeconds": 93.934,
+    "logSHA256": "36c735f5a3e5dee5dbddda89dfab9129d822e6705d19e47ff093784fd9cbc768"
+  },
+  "fullSuiteRepeat": {
+    "tests": 1883,
+    "skipped": 24,
+    "failedAssertions": 0,
+    "failedCases": [],
+    "elapsedSeconds": 427.371,
+    "logSHA256": "7d5af8b1dec76b962ee616d21af3370ebe663e799c681a9f920849f19bc32254"
+  },
+  "cleanOptimisedBuild": {
+    "seconds": 1179.47,
+    "logSHA256": "889da4dd3e89139594d577791edcf83207857aad11846525523645a35e0606e0"
+  },
+  "signing": {
+    "receipt": "static-signed-f984aba.json",
+    "SHA256": "60958dc9d7f5e640984ef15e848a97415ffc91491c0a273fe81bf912f8bf891c",
+    "rawArm64SHA256": "4ebddcd7917dd10c6b35df1e3e8b6959e36f78e5aa2cb65e9d3ce9d5e2bb35cb",
+    "bundleIdentifier": "io.retrace.app"
+  },
+  "signedPreview": "../live-preview-onset/signed-preview-comparison-20261206.json",
+  "benchmarkPackageTests": {
+    "tests": 2,
+    "skipped": 0,
+    "failedAssertions": 0,
+    "failedCases": [],
+    "elapsedSeconds": 0.03,
+    "logSHA256": "0c56c801af21894fbeb7a025f37ba3a6e5ee45fdccccfdbede8306954dc6d9a9"
+  },
+  "pythonWorkerCompanionAuditPackaging": {
+    "passedBySuite": [
+      25,
+      62,
+      6,
+      3
+    ],
+    "logSHA256": "dfae46aafc0606b933595e608cb317320a5e7d19e34712ad906fe06d4e3b9e9a"
+  },
+  "nativeAssetCoverage": {
+    "tests": 2,
+    "skipped": 2,
+    "failedAssertions": 0,
+    "failedCases": [],
+    "elapsedSeconds": 0.449,
+    "logSHA256": "64a56fe41af00cffe3d2473396877383fda2445dc83ba4e43dd963ad14ba7d9a"
+  },
+  "appleSpeechNote": "Both explicit native replay cases skipped before recognition because the configured en-AU module required preparation for the test identity.",
+  "workerReadiness": "runtime_missing",
+  "historicalRecordingsErased": false,
+  "installedBuildObserved": "2611.13.2",
+  "installedOrLaunchedByThisRun": false,
+  "foregroundUITested": false
+}
