@@ -9,6 +9,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 ### 2026-12-06 — Live conversation on both audio tracks
 
 - Add an independent Audio setting to save local preview excerpts for Timeline and MCP search while the original recording waits for its full transcription. Search marks the excerpt as provisional and links it to its recording.
+- Keep late words with their first matching recording across overlapping files. Playback, Reveal in Finder and the full transcription pass verify the original recording. An unavailable file keeps its draft while other recordings can progress.
 - Keep local draft words available on each permitted track when Apple speech files or a second stream are unavailable. The two tracks take turns on one local model. Microphone recordings, Mac recordings and later quality transcription retain independent paths.
 - Avoid compiling Metal shaders when CPU Whisper enumerates devices. A GPU recogniser loads its shader library on first use.
 - Add a movable captions panel to Live with the same provisional words as the dashboard. Retrace registers the panel for capture exclusion before drawing text.
