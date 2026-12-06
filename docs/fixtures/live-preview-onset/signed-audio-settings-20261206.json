@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "09776a1ebb9fbebb7449e6dd95191872197c76f7",
+  "host": "M1 Max, macOS 26.1",
+  "locale": "en-AU",
+  "authoredAudioSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+  "visibleDraws": 0,
+  "meaning": "Times from independently marked acoustic onset to the first correct opening at the live controller. Two synthetic utterances per track per run. The first and third replays used the chosen tiny model. The second deliberately selected a file that is not a model. No personal recording, durable setting change or model download.",
+  "runs": {
+    "settings-tiny-a": {
+      "receiptSHA256": "483db39b1cb4064760125bbef775786b02b9b4d08a4ce88bd467b749313b5584",
+      "measuredAt": "2026-12-06T09:43:22Z",
+      "windowedDecoder": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "requestedModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+      "decodedRequestedModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+      "signedExecutableSHA256": "1c6adad3d203156c8d2da754a44837a1ff403ae548c4fed2a4aecafdc288ac5c",
+      "deepStrictSigned": true,
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 125113,
+          "system": 125113
+        }
+      },
+      "sources": [
+        {
+          "source": "microphone",
+          "attempt": "windowedPreview",
+          "expectedUtterances": 2,
+          "missingPreviews": 0,
+          "openings": [
+            {
+              "word": "approve",
+              "firstCorrectOpeningSeconds": 0.979635625
+            },
+            {
+              "word": "purple",
+              "firstCorrectOpeningSeconds": 1.314641958
+            }
+          ]
+        },
+        {
+          "source": "system",
+          "attempt": "windowedPreview",
+          "expectedUtterances": 2,
+          "missingPreviews": 0,
+          "openings": [
+            {
+              "word": "disapprove",
+              "firstCorrectOpeningSeconds": 0.94058425
+            },
+            {
+              "word": "7",
+              "firstCorrectOpeningSeconds": 1.026603666
+            }
+          ]
+        }
+      ]
+    },
+    "settings-fallback": {
+      "receiptSHA256": "b9477a5e0a4aa1f0f870afd3fcabd7cea7847e36f3ea45c0ee5c15eaf8393baf",
+      "measuredAt": "2026-12-06T09:43:32Z",
+      "windowedDecoder": {
+        "requestedFileDecoded": false,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": true,
+        "state": "decoded"
+      },
+      "requestedModelSHA256": "ae847dd56726fcadd37467ffc52ee92b18ad5ef88b97b230dbc7a578b7aea273",
+      "decodedRequestedModelSHA256": null,
+      "signedExecutableSHA256": "d5d75bf8e2a6adaff2df223478a09aaf482fb58fee59521b9c2311751f42d6cb",
+      "deepStrictSigned": true,
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 125113,
+          "system": 125113
+        }
+      },
+      "sources": [
+        {
+          "source": "microphone",
+          "attempt": "windowedPreview",
+          "expectedUtterances": 2,
+          "missingPreviews": 0,
+          "openings": [
+            {
+              "word": "approve",
+              "firstCorrectOpeningSeconds": 1.294016292
+            },
+            {
+              "word": "purple",
+              "firstCorrectOpeningSeconds": 1.390438334
+            }
+          ]
+        },
+        {
+          "source": "system",
+          "attempt": "windowedPreview",
+          "expectedUtterances": 2,
+          "missingPreviews": 0,
+          "openings": [
+            {
+              "word": "disapprove",
+              "firstCorrectOpeningSeconds": 1.197997792
+            },
+            {
+              "word": "7",
+              "firstCorrectOpeningSeconds": 1.257179709
+            }
+          ]
+        }
+      ]
+    },
+    "settings-tiny-b": {
+      "receiptSHA256": "8726357781bf7d1994d267afe02e3d89f5e66f04e1d6a0228e70247a320d0452",
+      "measuredAt": "2026-12-06T09:43:44Z",
+      "windowedDecoder": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "requestedModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+      "decodedRequestedModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+      "signedExecutableSHA256": "d45d71fa9620ee754832273edc57d13ba3ff815c4be711c51448cbd2a9a65f27",
+      "deepStrictSigned": true,
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 125113,
+          "system": 125113
+        }
+      },
+      "sources": [
+        {
+          "source": "microphone",
+          "attempt": "windowedPreview",
+          "expectedUtterances": 2,
+          "missingPreviews": 0,
+          "openings": [
+            {
+              "word": "approve",
+              "firstCorrectOpeningSeconds": 1.206804125
+            },
+            {
+              "word": "purple",
+              "firstCorrectOpeningSeconds": 1.334440083
+            }
+          ]
+        },
+        {
+          "source": "system",
+          "attempt": "windowedPreview",
+          "expectedUtterances": 2,
+          "missingPreviews": 0,
+          "openings": [
+            {
+              "word": "disapprove",
+              "firstCorrectOpeningSeconds": 1.260523
+            },
+            {
+              "word": "7",
+              "firstCorrectOpeningSeconds": 1.041529583
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
