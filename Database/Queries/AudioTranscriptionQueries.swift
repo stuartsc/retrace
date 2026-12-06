@@ -405,16 +405,117 @@ public actor AudioTranscriptionQueries {
         }
     }
 
+    /// Seek the V17 (status, audio path, start) index for every actual status value,
+    /// including older or unrecognised values. Both MINs use the leading status key.
+    /// This uncorrelated categorical list never walks recordings or reads their text.
+    private static let recordingStatusesSQL = """
+        WITH RECURSIVE statuses(value) AS (
+            SELECT MIN(transcript_status) FROM main.audio_captures
+            UNION ALL
+            SELECT (SELECT MIN(n.transcript_status) FROM main.audio_captures n WHERE n.transcript_status > statuses.value)
+            FROM statuses WHERE value IS NOT NULL
+        )
+        SELECT value FROM statuses WHERE value IS NOT NULL
+        """
+
+    private static func rawOriginalPredicate(path: String) -> String {
+        // The unary + keeps SQLite from selecting all NULL batch paths in the
+        // V14 batch/pass index in preference to an exact status/audio-path seek.
+        "raw.transcript_status IN (\(recordingStatusesSQL)) AND raw.audio_path=\(path)" +
+        " AND +raw.batch_audio_path IS NULL AND +raw.transcription_pass=1 AND raw.source!='word'"
+    }
+
+    /// A canonical batch name encodes the recording start, independently of the
+    /// first spoken word. A legacy name needs an agreeing retained raw start.
+    private static func canonicalRecordingStartSQL(path: String) -> String {
+        """
+        (WITH RECURSIVE components(value) AS (
+            SELECT \(path) UNION ALL SELECT substr(value,instr(value,'/')+1) FROM components WHERE instr(value,'/')>0
+        )
+        SELECT CAST(stamp AS INTEGER) FROM (
+            SELECT substr(value,7,instr(substr(value,7),'_')-1) AS stamp FROM components
+            WHERE instr(value,'/')=0 AND substr(value,1,6)='batch_' AND instr(substr(value,7),'_')>1
+        ) WHERE length(stamp) BETWEEN 1 AND 18 AND stamp NOT GLOB '*[^0-9]*')
+        """
+    }
+
+    /// Higher passes may carry a historical attribution error and never establish origin.
+    private static func originalRecordingSourceSQL(path: String) -> String {
+        """
+        (SELECT CASE WHEN MIN(track)=MAX(track) AND MIN(track) IN ('microphone','system')
+                     AND (MIN(raw_start)=MAX(raw_start) OR (MIN(raw_start) IS NULL AND \(canonicalRecordingStartSQL(path: path)) IS NOT NULL))
+                THEN MIN(track) END FROM (
+            SELECT original.source AS track,NULL AS raw_start FROM audio_captures AS original
+            WHERE original.batch_audio_path=\(path) AND original.transcription_pass=1 AND original.source!='word'
+            UNION ALL
+            SELECT raw.source,raw.start_time FROM audio_captures AS raw WHERE \(rawOriginalPredicate(path: path))
+        ))
+        """
+    }
+
+    public struct RefinementRecording: Equatable, Sendable {
+        public let source: AudioSource
+        public let startTime: Date
+        fileprivate let inputPass: Int
+        fileprivate let rows: [AudioTranscription]
+    }
+
+    /// Keep the exact visible first-pass and input rows until the replacement commits.
+    public func recordingForRefinement(batchAudioPath: String, inputPass: Int) throws -> RefinementRecording? {
+        guard (1...2).contains(inputPass) else { return nil }
+        let sql = Self.contextColumns + " AS original WHERE original.batch_audio_path=?1 AND original.source!='word'" +
+            " UNION ALL " + Self.contextColumns + " AS raw WHERE " + Self.rawOriginalPredicate(path: "?1") +
+            " ORDER BY id LIMIT 1025"
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, batchAudioPath, -1, SQLITE_TRANSIENT)
+        var rows: [AudioTranscription] = []
+        var source: AudioSource?
+        var foundInput = false
+        var textBytes = 0
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Unable to read original recording") }
+            textBytes += Int(sqlite3_column_bytes(statement, 2))
+            guard rows.count < 1024, textBytes <= 262_144 else { return nil }
+            let row = Self.contextEntry(statement)
+            guard row.transcriptionPass <= inputPass else { return nil }
+            if row.transcriptionPass == 1 {
+                guard row.source.isNativeCaptureTrack, source == nil || source == row.source else { return nil }
+                source = row.source
+            }
+            if row.transcriptionPass == inputPass && row.batchAudioPath == batchAudioPath { foundInput = true }
+            rows.append(row)
+        }
+        guard foundInput, let source else { return nil }
+        let rawStarts = Set(rows.filter { $0.batchAudioPath == nil }.map(\.startTime))
+        guard rawStarts.count <= 1 else { return nil }
+        if let start = rawStarts.first { return .init(source: source, startTime: start, inputPass: inputPass, rows: rows) }
+
+        // Use the same canonical-name parser that admits this path to the queue.
+        var timestamp: OpaquePointer?
+        let parse = "SELECT " + Self.canonicalRecordingStartSQL(path: "?1")
+        guard sqlite3_prepare_v2(db, parse, -1, &timestamp, nil) == SQLITE_OK else {
+            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(timestamp) }
+        sqlite3_bind_text(timestamp, 1, batchAudioPath, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(timestamp) == SQLITE_ROW, sqlite3_column_type(timestamp, 0) == SQLITE_INTEGER else { return nil }
+        return .init(source: source, startTime: Schema.timestampToDate(sqlite3_column_int64(timestamp, 0)), inputPass: inputPass, rows: rows)
+    }
+
     /// Insert pass-2 rows for a batch while preserving pass-1 rows for audit/debugging.
     /// Product reads select the latest pass, so old passes are retained but not normally surfaced.
     @discardableResult
     public func replacePass1RecordsForBatch(
         batchAudioPath: String,
-        with transcriptions: [TranscriptionBatchRecord]
+        with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording? = nil,
+        mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> [Int64] {
         try insertVersionedRecordsForBatch(
             batchAudioPath: batchAudioPath,
-            with: transcriptions
+            with: transcriptions, expectedRecording: expectedRecording, mediaIsCurrent: mediaIsCurrent
         )
     }
 
@@ -423,27 +524,31 @@ public actor AudioTranscriptionQueries {
     @discardableResult
     public func replacePass2RecordsForBatch(
         batchAudioPath: String,
-        with transcriptions: [TranscriptionBatchRecord]
+        with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording? = nil,
+        mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> [Int64] {
         try insertVersionedRecordsForBatch(
             batchAudioPath: batchAudioPath,
-            with: transcriptions
+            with: transcriptions, expectedRecording: expectedRecording, mediaIsCurrent: mediaIsCurrent
         )
     }
 
     private func insertVersionedRecordsForBatch(
         batchAudioPath: String,
-        with transcriptions: [TranscriptionBatchRecord]
+        with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording?,
+        mediaIsCurrent: (@Sendable () -> Bool)?
     ) throws -> [Int64] {
         guard !transcriptions.isEmpty else { return [] }
         guard transcriptions.allSatisfy({ $0.batchAudioPath == batchAudioPath }) else {
             throw DatabaseError.queryExecutionFailed("Replacement records must use the target batch audio path")
         }
 
-        try executeStatement("BEGIN TRANSACTION;")
-        var insertedIDs: [Int64] = []
-
-        do {
+        if let expectedRecording, !transcriptions.allSatisfy({
+            $0.source == expectedRecording.source && $0.transcriptionPass == expectedRecording.inputPass + 1
+        }) { return [] }
+        return try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expectedRecording,
+                                         mediaIsCurrent: mediaIsCurrent, stale: []) {
+            var insertedIDs: [Int64] = []
             for transcription in transcriptions {
                 let id = try insertTranscription(
                     sessionID: transcription.sessionID,
@@ -464,8 +569,31 @@ public actor AudioTranscriptionQueries {
                 insertedIDs.append(id)
             }
 
-            try executeStatement("COMMIT;")
             return insertedIDs
+        }
+    }
+
+    /// Compare and commit both successful and unsuccessful outcomes against the
+    /// exact same visible recording rows and file, without yielding the writer.
+    private func withCurrentRefinement<Result>(batchAudioPath: String, recording: RefinementRecording?,
+                                               mediaIsCurrent: (@Sendable () -> Bool)?, stale: Result,
+                                               _ operation: () throws -> Result) throws -> Result {
+        guard let mutex = sqlite3_db_mutex(db) else { throw DatabaseError.queryExecutionFailed("Refinement requires a serialised connection") }
+        sqlite3_mutex_enter(mutex)
+        defer { sqlite3_mutex_leave(mutex) }
+        try executeStatement("BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            if let recording, try recordingForRefinement(batchAudioPath: batchAudioPath, inputPass: recording.inputPass) != recording {
+                try executeStatement("ROLLBACK;")
+                return stale
+            }
+            let result = try operation()
+            if let mediaIsCurrent, !mediaIsCurrent() {
+                try executeStatement("ROLLBACK;")
+                return stale
+            }
+            try executeStatement("COMMIT;")
+            return result
         } catch {
             try? executeStatement("ROLLBACK;")
             throw error
@@ -1527,7 +1655,7 @@ public actor AudioTranscriptionQueries {
             AND batch_audio_path IS NOT NULL
             AND source NOT IN ('word')
             AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
-            AND COALESCE(transcript_status, 'transcribed') = 'transcribed'
+            AND transcript_status = 'transcribed'
             AND NOT EXISTS (
                 SELECT 1 FROM audio_captures AS newer
                 WHERE newer.batch_audio_path = audio_captures.batch_audio_path
@@ -1552,6 +1680,7 @@ public actor AudioTranscriptionQueries {
                     OR lower(text) LIKE '%no sound%'
                 )
             )
+            AND \(Self.originalRecordingSourceSQL(path: "audio_captures.batch_audio_path")) IS NOT NULL
             ORDER BY start_time ASC
             LIMIT ?;
             """
@@ -1580,40 +1709,48 @@ public actor AudioTranscriptionQueries {
         batchAudioPath: String,
         transcriptionPass: Int,
         transcriptStatus: String,
-        qualityFlag: String
+        qualityFlag: String,
+        expectedRecording: RefinementRecording? = nil,
+        mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> Int {
-        let sql = """
-            UPDATE audio_captures
-            SET transcript_status = ?,
-                quality_flags = CASE
-                    WHEN quality_flags IS NULL OR quality_flags = '' THEN ?
-                    WHEN instr(',' || quality_flags || ',', ',' || ? || ',') > 0 THEN quality_flags
-                    ELSE quality_flags || ',' || ?
-                END,
-                pipeline_version = ?
-            WHERE batch_audio_path = ?
-            AND transcription_pass = ?;
-            """
+        func update() throws -> Int {
+            let sql = """
+                UPDATE audio_captures
+                SET transcript_status = ?,
+                    quality_flags = CASE
+                        WHEN quality_flags IS NULL OR quality_flags = '' THEN ?
+                        WHEN instr(',' || quality_flags || ',', ',' || ? || ',') > 0 THEN quality_flags
+                        ELSE quality_flags || ',' || ?
+                    END,
+                    pipeline_version = ?
+                WHERE batch_audio_path = ?
+                AND transcription_pass = ?;
+                """
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            sqlite3_bind_text(stmt, 1, transcriptStatus, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, qualityFlag, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, qualityFlag, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 4, qualityFlag, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 5, Int32(CURRENT_PIPELINE_VERSION))
+            sqlite3_bind_text(stmt, 6, batchAudioPath, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 7, Int32(transcriptionPass))
+
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
+            }
+
+            return Int(sqlite3_changes(db))
         }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_text(stmt, 1, transcriptStatus, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 2, qualityFlag, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 3, qualityFlag, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 4, qualityFlag, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int(stmt, 5, Int32(CURRENT_PIPELINE_VERSION))
-        sqlite3_bind_text(stmt, 6, batchAudioPath, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int(stmt, 7, Int32(transcriptionPass))
-
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
-        }
-
-        return Int(sqlite3_changes(db))
+        guard let expectedRecording else { return try update() }
+        guard expectedRecording.inputPass == transcriptionPass else { return 0 }
+        return try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expectedRecording,
+                                         mediaIsCurrent: mediaIsCurrent, stale: 0, update)
     }
 
     private func deleteRecordsForBatch(batchAudioPath: String, transcriptionPass: Int) throws -> Int {
@@ -1807,7 +1944,7 @@ public actor AudioTranscriptionQueries {
             AND batch_audio_path IS NOT NULL
             AND source NOT IN ('word')
             AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
-            AND COALESCE(transcript_status, 'transcribed') = 'transcribed'
+            AND transcript_status = 'transcribed'
             AND NOT EXISTS (
                 SELECT 1 FROM audio_captures AS newer
                 WHERE newer.batch_audio_path = audio_captures.batch_audio_path
@@ -1832,6 +1969,7 @@ public actor AudioTranscriptionQueries {
                     OR lower(text) LIKE '%no sound%'
                 )
             )
+            AND \(Self.originalRecordingSourceSQL(path: "audio_captures.batch_audio_path")) IS NOT NULL
             ORDER BY start_time ASC
             LIMIT ?;
             """
@@ -2012,7 +2150,7 @@ public struct AudioContextPage: Sendable {
     }
 }
 
-public struct AudioTranscription: Sendable {
+public struct AudioTranscription: Sendable, Equatable {
     public let id: Int64
     public let sessionID: String?
     public let text: String

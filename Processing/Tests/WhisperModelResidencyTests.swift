@@ -70,8 +70,8 @@ final class WhisperModelResidencyTests: XCTestCase {
     }
 
     /// Opt-in real inference on the reviewed, authored (never recorded) fixture.
-    /// The decoder's full text is the oracle for its independently extracted
-    /// timed words, so this regression does not require perfect speech accuracy.
+    /// A complete alignment must cover the full hypothesis. Some models can put
+    /// contextual text outside the recording and must report partial coverage.
     func testTimedWordsCoverReturnedTextOnExplicitAuthoredAudio() async throws {
         let modelPath = try Self.requiredEnvironment("RETRACE_WHISPER_WORD_TEST_MODEL_PATH")
         let (audio, reference) = try await Task.detached(priority: .utility) {
@@ -99,12 +99,19 @@ final class WhisperModelResidencyTests: XCTestCase {
         let result = try await service.transcribeWithTimestamps(
             audio.pcm, wordLevel: true, initialPrompt: nil, languageHint: nil
         )
+        if let expected = ProcessInfo.processInfo.environment["RETRACE_WHISPER_WORD_TEST_TIMESTAMP_COVERAGE"] {
+            XCTAssertEqual(result.wordTimingCoverage, try XCTUnwrap(TranscriptionWordTimingCoverage(rawValue: expected)))
+        }
         try Self.assertTimedWordCoverage(result, audio: audio, reference: reference, pcmHash: pcmHash, entryPoint: "timestamps")
         // The contextual entry point is not part of TranscriptionProtocol. Use
         // the same initialized CPU service, without loading a second model.
         let contextual = try await concreteService.transcribeWithContext(
             audio.pcm, wordLevel: true, initialPrompt: "The blue proposal and the green proposal."
         )
+        if let expected = ProcessInfo.processInfo.environment["RETRACE_WHISPER_WORD_TEST_CONTEXT_COVERAGE"] {
+            let coverage = try XCTUnwrap(TranscriptionWordTimingCoverage(rawValue: expected))
+            XCTAssertEqual(contextual.wordTimingCoverage, coverage)
+        }
         try Self.assertTimedWordCoverage(contextual, audio: audio, reference: reference, pcmHash: pcmHash, entryPoint: "context")
     }
 
@@ -123,6 +130,7 @@ final class WhisperModelResidencyTests: XCTestCase {
         let report: [String: Any] = [
             "fixture_kind": "authored_TTS_not_human_recording",
             "backend": "cpu", "entry_point": entryPoint, "frames": audio.frames, "read_calls": audio.readCalls,
+            "word_timing_coverage": result.wordTimingCoverage.rawValue,
             "pcm_sha256": pcmHash, "reference_words": referenceWords,
             "full_text_words": textWords, "timed_words": timedWords,
             "spans": result.words.map { ["word": $0.word, "start": $0.start, "end": $0.end] as [String: Any] }
@@ -130,18 +138,79 @@ final class WhisperModelResidencyTests: XCTestCase {
         let json = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
         print("WHISPER_TIMED_WORD_REGRESSION " + String(decoding: json, as: UTF8.self))
         fflush(stdout)
-        XCTAssertEqual(timedWords, textWords,
-                       "\(entryPoint): Every decoded lexical word, including each segment tail, needs its own timed-word representation")
+        switch result.wordTimingCoverage {
+        case .complete:
+            XCTAssertEqual(timedWords, textWords, "\(entryPoint): Complete alignment includes every lexical word and segment tail")
+        case .partial:
+            XCTAssertFalse(timedWords.isEmpty)
+            XCTAssertLessThan(timedWords.count, textWords.count)
+            var remaining = textWords[...]
+            for word in timedWords {
+                guard let index = remaining.firstIndex(of: word) else {
+                    return XCTFail("A supported word was missing or reordered in the full recording text")
+                }
+                remaining = remaining[remaining.index(after: index)...]
+            }
+        case .unavailable:
+            XCTFail("The reviewed authored fixture has at least one supported native segment")
+        }
         for word in result.words {
             XCTAssertTrue(word.start.isFinite && word.end.isFinite)
             XCTAssertGreaterThanOrEqual(word.start, 0)
-            XCTAssertGreaterThanOrEqual(word.end, word.start)
-            XCTAssertLessThanOrEqual(word.end, Double(audio.frames) / 16_000 + 0.1)
+            XCTAssertGreaterThan(word.end, word.start)
+            XCTAssertLessThanOrEqual(word.end, Double(audio.frames) / 16_000)
         }
         for (previous, next) in zip(result.words, result.words.dropFirst()) {
             XCTAssertGreaterThanOrEqual(next.start, previous.start)
             XCTAssertGreaterThanOrEqual(next.end, previous.end)
         }
+    }
+
+    func testNativeSegmentKeepsAbsoluteWordEndsPausesAndRepeatWords() throws {
+        typealias Token = WhisperCppTranscriptionService.WordToken
+        let words = try XCTUnwrap(WhisperCppTranscriptionService.timedWords(text: "Yes yes, agreed.", tokens: [
+            Token(text: " Yes", start: 404, end: 430, confidence: 0.9),
+            Token(text: " yes", start: 450, end: 469, confidence: 0.8),
+            Token(text: ",", start: 469, end: 472, confidence: 0.7),
+            Token(text: " agreed", start: 504, end: 561, confidence: 0.6),
+            Token(text: ".", start: 561, end: 561, confidence: 0.5)
+        ], start: 403, end: 575, after: 395, limit: 1_073))
+        XCTAssertEqual(words.map(\.word), ["Yes", "yes,", "agreed."])
+        XCTAssertEqual(words.map(\.start), [4.04, 4.50, 5.04])
+        XCTAssertEqual(words.map(\.end), [4.30, 4.72, 5.61])
+    }
+
+    func testUnsupportedSegmentOrLexicalTokenWithholdsTheWholeAlignment() {
+        typealias Token = WhisperCppTranscriptionService.WordToken
+        let first = Token(text: " The", start: 758, end: 855, confidence: 0.7)
+        func words(_ second: Token, start: Int64 = 756, end: Int64 = 1_073, after: Int64 = 740) -> [TranscriptionWord]? {
+            WhisperCppTranscriptionService.timedWords(text: "The proposal", tokens: [first, second],
+                                                       start: start, end: end, after: after, limit: 1_073)
+        }
+        let local = Token(text: " proposal", start: 855, end: 950, confidence: 0.9)
+        XCTAssertNotNil(words(local))
+        XCTAssertNil(words(local, end: 2_044), "Tokens in the padded portion of a bad segment cannot be located")
+        XCTAssertNil(words(local, after: 760), "An overlapping native segment must not reset absolute time")
+        XCTAssertNil(words(Token(text: " proposal", start: 855, end: 1_200, confidence: 0.9)))
+        XCTAssertNil(words(Token(text: " proposal", start: 870, end: 860, confidence: 0.9)))
+        XCTAssertNil(words(Token(text: " proposal", start: 718, end: 940, confidence: 0.9)))
+        XCTAssertNil(words(Token(text: " proposal", start: 800, end: 940, confidence: 0.9)))
+        XCTAssertNil(words(Token(text: " elsewhere", start: 855, end: 940, confidence: 0.9)))
+    }
+
+    func testZeroSpanWordsLosePlacementAndUnmeasuredConfidenceStaysUnknown() throws {
+        typealias Token = WhisperCppTranscriptionService.WordToken
+        let timed = try XCTUnwrap(WhisperCppTranscriptionService.timedWords(text: "hold the rate", tokens: [
+            Token(text: " hold", start: 3, end: 30, confidence: .nan),
+            Token(text: " the", start: 31, end: 31, confidence: 0.8),
+            Token(text: " rate", start: 38, end: 63, confidence: 1.2)
+        ], start: 0, end: 64, after: 0, limit: 64))
+        XCTAssertEqual(timed.map(\.word), ["hold", "rate"])
+        XCTAssertTrue(timed.allSatisfy { $0.confidence == nil })
+        XCTAssertEqual(TranscriptionWordTimingCoverage.comparing("hold the rate", with: timed), .partial)
+        XCTAssertEqual(TranscriptionWordTimingCoverage.comparing("hold rate", with: timed), .complete)
+        XCTAssertEqual(TranscriptionWordTimingCoverage.comparing("holdrate", with: timed), .partial)
+        XCTAssertEqual(TranscriptionWordTimingCoverage.comparing("hold the rate", with: []), .unavailable)
     }
 
     func testResidentModelStillRequiresExplicitInitialization() async {

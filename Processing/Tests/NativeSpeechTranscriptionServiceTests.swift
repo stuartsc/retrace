@@ -6,6 +6,37 @@ import XCTest
 @testable import Processing
 
 final class NativeSpeechTranscriptionServiceTests: XCTestCase {
+    func testApplePlacementRetainsFullTextWhenNativeWordTimesAreMissingOrUnsupported() throws {
+        guard #available(macOS 26, *) else { throw XCTSkip("Requires the macOS 26 speech attributes") }
+        func word(_ text: String, _ start: Int64, _ end: Int64, confidence: Double? = nil) -> AttributedString {
+            var value = AttributedString(text)
+            value.audioTimeRange = CMTimeRange(start: CMTime(value: start, timescale: 100),
+                                               end: CMTime(value: end, timescale: 100))
+            value.transcriptionConfidence = confidence
+            return value
+        }
+        var transcript = NativeSpeechTranscriptionService.TimedTranscript()
+        transcript.append(word("Yes", 10, 25, confidence: 0.9), wordLevel: true, duration: 2)
+        transcript.append(word(" yes", 27, 40, confidence: .infinity), wordLevel: true, duration: 2)
+        let complete = transcript.result(language: "en", duration: 2)
+        XCTAssertEqual(complete.wordTimingCoverage, .complete)
+        XCTAssertEqual(complete.words.map(\.word), ["Yes", "yes"])
+        XCTAssertNil(complete.words.last?.confidence)
+        transcript.append(AttributedString(" missing"), wordLevel: true, duration: 2)
+        transcript.append(word(" one phrase", 41, 60), wordLevel: true, duration: 2)
+        transcript.append(word(" empty", 75, 75), wordLevel: true, duration: 2)
+        transcript.append(word(" beyond", 150, 201), wordLevel: true, duration: 2)
+        transcript.append(word(" again", 160, 186), wordLevel: true, duration: 2)
+        let partial = transcript.result(language: "en", duration: 2)
+        XCTAssertEqual(partial.text, "Yes yes missing one phrase empty beyond again")
+        XCTAssertEqual(partial.wordTimingCoverage, .partial)
+        XCTAssertEqual(partial.words.map(\.word), ["Yes", "yes", "again"])
+        XCTAssertEqual(partial.words.map(\.end), [0.25, 0.4, 1.86])
+        var unavailable = NativeSpeechTranscriptionService.TimedTranscript()
+        unavailable.append(AttributedString("whole recording"), wordLevel: true, duration: 2)
+        XCTAssertEqual(unavailable.result(language: nil, duration: 2).wordTimingCoverage, .unavailable)
+    }
+
     func testPCMConversionPreservesRealAudioDurationAndEnergy() throws {
         let input = try XCTUnwrap(AVAudioFormat(
             commonFormat: .pcmFormatFloat32, sampleRate: 44_100, channels: 1, interleaved: false

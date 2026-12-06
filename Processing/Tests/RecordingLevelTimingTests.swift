@@ -1,0 +1,328 @@
+import Foundation
+import XCTest
+@testable import Database
+import Shared
+import Storage
+@testable import Processing
+
+final class RecordingLevelTimingTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+    private var root: URL!
+    private var database: DatabaseManager!
+    private var queries: AudioTranscriptionQueries!
+    private var writer: AudioSegmentWriter!
+
+    override func setUp() async throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("recorded-timing-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        database = DatabaseManager(databasePath: root.appendingPathComponent("private.sqlite").path)
+        try await database.initialize()
+        let connection = await database.getConnection()
+        queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        writer = AudioSegmentWriter(storageRoot: root)
+    }
+
+    override func tearDown() async throws {
+        try await database?.close()
+        if let root { try FileManager.default.removeItem(at: root) }
+    }
+
+    func testPartialUnplacedOrOutOfBoundsWordsKeepWholeRecordingWithoutCertainty() throws {
+        let word = TranscriptionWord(word: "Hold", start: 0.001, end: 0.005, confidence: 0.9)
+        let cases: [(String, [TranscriptionWord], TranscriptionWordTimingCoverage)] = [
+            ("Hold hold the invoice.", [word], .partial),
+            ("Hold hold the invoice.", [], .unavailable),
+            ("Hold hold the invoice.", [word], .complete),
+            ("Hold", [.init(word: "Hold", start: 0, end: 18)], .complete),
+            ("disapprove", [.init(word: "dis", start: 0, end: 0.002),
+                            .init(word: "approve", start: 0.002, end: 0.005)], .complete),
+            ("Hold hold", [word, .init(word: "hold", start: 0.001, end: 0.005)], .complete)
+        ]
+        for (text, words, coverage) in cases {
+            let rows = SentenceSegmenter.segment(words: words, fullText: text, fallbackDuration: 0.007,
+                                                 wordTimingCoverage: coverage)
+            XCTAssertEqual(rows.count, 1)
+            let row = try XCTUnwrap(rows.first)
+            XCTAssertEqual(row.text, text)
+            XCTAssertEqual(row.startTime, 0)
+            XCTAssertEqual(row.endTime, 0.007)
+            XCTAssertTrue(row.words.isEmpty)
+            XCTAssertNil(row.confidence)
+        }
+        for duration in [Double.nan, 0] {
+            XCTAssertTrue(SentenceSegmenter.segment(words: [], fullText: "Unplaced text", fallbackDuration: duration).isEmpty)
+        }
+    }
+
+    func testCompleteWordsRetainRealRepeatAndOnlyMeasuredConfidences() throws {
+        let words: [TranscriptionWord] = [
+            .init(word: "Repeat", start: 0.2, end: 0.4),
+            .init(word: "repeat", start: 0.4, end: 0.6),
+            .init(word: "these", start: 0.7, end: 0.85),
+            .init(word: "words.", start: 0.9, end: 1.1),
+            .init(word: "Again.", start: 1.3, end: 1.5, confidence: 0.75)
+        ]
+        let rows = SentenceSegmenter.segment(words: words, fullText: "Repeat repeat these words. Again.", fallbackDuration: 2)
+        XCTAssertEqual(rows.map(\.text), ["Repeat repeat these words.", "Again."])
+        XCTAssertEqual(rows.map(\.startTime), [0.2, 1.3])
+        XCTAssertEqual(rows.map(\.endTime), [1.1, 1.5])
+        XCTAssertEqual(rows.first?.words.count, 4)
+        XCTAssertNil(rows[0].confidence)
+        XCTAssertEqual(rows[1].confidence, 0.75)
+        let mixed = SentenceSegmenter.segment(words: [words[0], words[4]], fullText: "Repeat Again.", fallbackDuration: 2)
+        XCTAssertEqual(mixed.first?.confidence, 0.75)
+    }
+
+    func testFreshSearchUsesOnlyRecordedDurationAndPreservesPartialNativeEvidenceForCallback() async throws {
+        let model = RecordingLevelFixtureModel()
+        let observations = RecordingLevelObservations()
+        let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: queries, audioWriter: writer,
+            config: .init(transcriptionCallback: { _, result in await observations.capture(result) }))
+        let input = Self.signal()
+        await manager.startProcessing(audioStream: AsyncStream { continuation in
+            continuation.yield(.init(timestamp: start, audioData: input, duration: Double(input.count) / 32_000, source: .system))
+            continuation.finish()
+        })
+        let hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(hits.count, 1)
+        let hit = try XCTUnwrap(hits.first)
+        let path = try XCTUnwrap(hit.audioPath)
+        try assertRow(hit, pass: 1, path: path, duration: Double(input.count) / 32_000)
+        let native = await observations.result
+        XCTAssertEqual(native?.wordTimingCoverage, .partial)
+        XCTAssertEqual(native?.words.map(\.word), ["Repeat"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path))
+    }
+
+    func testExplicitBackfillAndBothRefinementsRetainWholeTextOriginalTrackAndExactAAC() async throws {
+        let model = RecordingLevelFixtureModel()
+        let saved = try await writer.writeFullBatch(audioData: Self.signal(), timestamp: start, source: .system)
+        let decoded = try AudioFileDecoder.decodeToPCM(fileURL: root.appendingPathComponent(saved.filePath))
+        _ = try await queries.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(41), source: .system,
+                                             audioPath: saved.filePath, audioSize: saved.fileSize)
+        _ = try await seed(path: "audio/batch_1799999998000_system_prompt.m4a", source: .system, pass: 3,
+                           date: start.addingTimeInterval(-2), text: "Earlier invoice context.")
+        let backfill = AudioBackfillManager(transcriptionService: model, transcriptionQueries: queries,
+                                            audioWriter: writer, storageRoot: root)
+        let raw = await backfill.processAllPendingBatches(maxBatches: 1)
+        XCTAssertEqual(raw.processedCount, 1)
+        var hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(hits.count, 1)
+        try assertRow(try XCTUnwrap(hits.first), pass: 1, path: saved.filePath, duration: decoded.duration)
+
+        let refinement = AudioRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                                                audioWriter: writer, storageRoot: root)
+        let second = await refinement.processAllPendingRefinements(maxBatches: 1)
+        XCTAssertEqual(second.refinedCount, 1)
+        hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(hits.count, 1)
+        try assertRow(try XCTUnwrap(hits.first), pass: 2, path: saved.filePath, duration: decoded.duration)
+
+        let contextual = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                                                          audioWriter: writer, storageRoot: root)
+        let third = await contextual.processAllPendingRefinements(runMode: .manual, maxBatches: 1)
+        XCTAssertEqual(third.refinedCount, 1)
+        hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(hits.count, 1)
+        try assertRow(try XCTUnwrap(hits.first), pass: 3, path: saved.filePath, duration: decoded.duration)
+        let calls = await model.calls
+        XCTAssertTrue(calls.contains { $0.prompt?.contains("Earlier invoice context.") == true })
+        XCTAssertTrue(calls.allSatisfy { $0.bytes == decoded.data.count }, "Neighbouring audio never extends this recording")
+    }
+
+    func testAmbiguousOriginalsDoNotStarveRepairAndMislabelledLaterPassDoesNotChangeOrigin() async throws {
+        for index in 1...8 {
+            let path = "audio/batch_1000_system_conflict\(index).m4a"
+            let early = start.addingTimeInterval(Double(-2 * index))
+            _ = try await seed(path: path, source: .system, pass: 1, date: early)
+            _ = try await seed(path: path, source: .microphone, pass: 1, date: early)
+            if index.isMultiple(of: 2) { _ = try await seed(path: path, source: .microphone, pass: 2, date: early) }
+        }
+        let saved = try await writer.writeFullBatch(audioData: Self.signal(), timestamp: start, source: .system)
+        _ = try await seed(path: saved.filePath, source: .system, pass: 1, date: start)
+        let passTwo = try await queries.getDistinctBatchPathsForRefinement(limit: 1)
+        XCTAssertEqual(passTwo, [saved.filePath])
+        _ = try await seed(path: saved.filePath, source: .microphone, pass: 2, date: start)
+        let passThree = try await queries.getDistinctBatchPathsForContextualRefinement(limit: 1)
+        XCTAssertEqual(passThree, [saved.filePath])
+        let source = try await queries.recordingForRefinement(batchAudioPath: saved.filePath, inputPass: 2)
+        XCTAssertEqual(source?.source, .system)
+        let missing = try await queries.recordingForRefinement(batchAudioPath: "missing", inputPass: 1)
+        XCTAssertNil(missing)
+
+        let model = RecordingLevelFixtureModel()
+        let contextual = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                                                          audioWriter: writer, storageRoot: root)
+        let completed = await contextual.processAllPendingRefinements(runMode: .manual, maxBatches: 1)
+        XCTAssertEqual(completed.refinedCount, 1)
+        let hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(hits.count, 1)
+        XCTAssertEqual(hits.first?.source, .system)
+    }
+
+    func testSourceConflictDuringInferenceRejectsNewPassWithoutRetiringOriginal() async throws {
+        let saved = try await writer.writeFullBatch(audioData: Self.signal(), timestamp: start, source: .system)
+        _ = try await seed(path: saved.filePath, source: .system, pass: 1, date: start)
+        let model = RecordingLevelFixtureModel()
+        let query = try XCTUnwrap(queries)
+        let date = start
+        await model.beforeReturn {
+            _ = try await query.insertTranscription(sessionID: nil, text: "Conflicting historical evidence.", startTime: date,
+                endTime: date.addingTimeInterval(1), source: .microphone, confidence: nil, words: [],
+                audioPath: saved.filePath, batchAudioPath: saved.filePath)
+        }
+        let refinement = AudioRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                                                audioWriter: writer, storageRoot: root)
+        let completed = await refinement.processAllPendingRefinements(maxBatches: 1)
+        XCTAssertEqual(completed.refinedCount, 0)
+        XCTAssertEqual(completed.failedCount, 1)
+        let additions = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertTrue(additions.isEmpty)
+        let retained = try await queries.searchTranscriptions(query: "initial")
+        XCTAssertEqual(retained.first?.transcriptStatus, "transcribed")
+    }
+
+    func testFailureAfterReplacementCannotRetireTheNewRecording() async throws {
+        let query = try XCTUnwrap(queries)
+        let date = start
+        let saved = try await writer.writeFullBatch(audioData: Self.signal(), timestamp: date, source: .system)
+        _ = try await seed(path: saved.filePath, source: .system, pass: 1, date: date)
+        let model = RecordingLevelFixtureModel()
+        await model.beforeReturn {
+            _ = try await query.deletePass1RecordsForBatch(batchAudioPath: saved.filePath)
+            _ = try await query.insertTranscription(sessionID: nil, text: "Replacement remains eligible.", startTime: date,
+                endTime: date.addingTimeInterval(2), source: .system, confidence: nil, words: [],
+                audioPath: saved.filePath, batchAudioPath: saved.filePath)
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let manager = AudioRefinementManager(transcriptionService: model, transcriptionQueries: query,
+                                             audioWriter: writer, storageRoot: root)
+        let result = await manager.processAllPendingRefinements(maxBatches: 1)
+        XCTAssertEqual(result.refinedCount, 0)
+        let eligible = try await query.getDistinctBatchPathsForRefinement(limit: 1)
+        XCTAssertEqual(eligible, [saved.filePath])
+        let retained = try await query.searchTranscriptions(query: "replacement")
+        XCTAssertEqual(retained.first?.transcriptStatus, "transcribed")
+        XCTAssertEqual(retained.first?.transcriptionPass, 1)
+    }
+
+    func testSameTrackRowOrAACReplacementAndPrivacyHoldWinDuringInference() async throws {
+        let query = try XCTUnwrap(queries)
+        let db = try XCTUnwrap(database)
+        for attempt in 0..<3 {
+            let date = start.addingTimeInterval(Double(attempt * 360))
+            let saved = try await writer.writeFullBatch(audioData: Self.signal(), timestamp: date, source: .system)
+            _ = try await seed(path: saved.filePath, source: .system, pass: 1, date: date)
+            let model = RecordingLevelFixtureModel()
+            let hold = UUID()
+            let file = root.appendingPathComponent(saved.filePath)
+            switch attempt {
+            case 0:
+                await model.beforeReturn {
+                    _ = try await query.deletePass1RecordsForBatch(batchAudioPath: saved.filePath)
+                    _ = try await query.insertTranscription(sessionID: nil, text: "Same source replacement.", startTime: date,
+                        endTime: date.addingTimeInterval(2), source: .system, confidence: nil, words: [],
+                        audioPath: saved.filePath, batchAudioPath: saved.filePath)
+                }
+            case 1:
+                let other = try await writer.writeFullBatch(audioData: Self.signal(frequency: 0.16),
+                    timestamp: date.addingTimeInterval(10), source: .system)
+                let replacement = try Data(contentsOf: root.appendingPathComponent(other.filePath))
+                await model.beforeReturn { try replacement.write(to: file, options: .atomic) }
+            default:
+                await model.beforeReturn { _ = try await db.holdFiveMinutesOfAudio(id: hold, clickedAt: date.addingTimeInterval(1)) }
+            }
+            let refinement = AudioRefinementManager(transcriptionService: model, transcriptionQueries: query,
+                                                    audioWriter: writer, storageRoot: root)
+            let completed = await refinement.processAllPendingRefinements(maxBatches: 1)
+            XCTAssertEqual(completed.refinedCount, 0)
+            XCTAssertEqual(completed.failedCount, 1)
+            if attempt == 2 {
+                _ = try await db.cancelAudioPrivacyHold(id: hold)
+                let visible = try await query.getDistinctBatchPathsForRefinement(limit: 1)
+                XCTAssertEqual(visible, [saved.filePath], "The privacy reader remains usable after the hold is released")
+            }
+            let hits = try await query.searchTranscriptions(query: "invoices")
+            XCTAssertTrue(hits.isEmpty)
+            let surviving = try await query.getContextBatchEntries(batchAudioPath: saved.filePath)
+            XCTAssertEqual(surviving.count, 1)
+            XCTAssertEqual(surviving.first?.transcriptStatus, "transcribed")
+            _ = try await query.deletePass1RecordsForBatch(batchAudioPath: saved.filePath)
+        }
+    }
+
+    func testLegacyRecordingUsesAgreeingRawStartAndLeavesUnknownOrConflictingStartsIntact() async throws {
+        let query = try XCTUnwrap(queries)
+        let paths = ["audio/unanchored.m4a", "audio/disputed.m4a", "audio/legacy.m4a"]
+        let saved = try await writer.writeFullBatch(audioData: Self.signal(), timestamp: start, source: .system)
+        let target = root.appendingPathComponent(paths[2])
+        try FileManager.default.moveItem(at: root.appendingPathComponent(saved.filePath), to: target)
+        let decoded = try AudioFileDecoder.decodeToPCM(fileURL: target)
+        for (index, path) in paths.enumerated() {
+            let sentenceStart = start.addingTimeInterval(Double(index) + 0.6)
+            _ = try await seed(path: path, source: .system, pass: 1, date: sentenceStart)
+        }
+        for (index, offset) in [(1, -3.0), (1, -2.0), (2, 0.0)] {
+            let rawStart = start.addingTimeInterval(offset)
+            _ = try await query.insertRawBatch(startTime: rawStart, endTime: rawStart.addingTimeInterval(decoded.duration),
+                source: .system, audioPath: paths[index], audioSize: saved.fileSize)
+        }
+        let candidates = try await query.getDistinctBatchPathsForRefinement(limit: 1)
+        XCTAssertEqual(candidates, [paths[2]])
+        let manager = AudioRefinementManager(transcriptionService: RecordingLevelFixtureModel(), transcriptionQueries: query,
+                                             audioWriter: writer, storageRoot: root)
+        let result = await manager.processAllPendingRefinements(maxBatches: 1)
+        XCTAssertEqual(result.refinedCount, 1)
+        let hits = try await query.searchTranscriptions(query: "invoices")
+        try assertRow(try XCTUnwrap(hits.first), pass: 2, path: paths[2], duration: decoded.duration)
+        for path in paths.prefix(2) {
+            let entries = try await query.getContextBatchEntries(batchAudioPath: path)
+            XCTAssertEqual(entries.first?.transcriptStatus, "transcribed")
+        }
+    }
+
+    private func seed(path: String, source: AudioSource, pass: Int, date: Date,
+                      text: String = "Initial recording words.") async throws -> Int64 {
+        try await queries.insertTranscription(sessionID: nil, text: text, startTime: date,
+            endTime: date.addingTimeInterval(1), source: source, confidence: nil, words: [], audioPath: path,
+            transcriptionPass: pass, batchAudioPath: path)
+    }
+
+    private func assertRow(_ hit: AudioTranscription, pass: Int, path: String, duration: Double,
+                           file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(hit.text, RecordingLevelFixtureModel.text, file: file, line: line)
+        XCTAssertEqual(hit.startTime.timeIntervalSince(start), 0, accuracy: 0.001, file: file, line: line)
+        XCTAssertEqual(hit.endTime.timeIntervalSince(start), duration, accuracy: 0.001, file: file, line: line)
+        XCTAssertEqual(hit.source, .system, file: file, line: line)
+        XCTAssertEqual(hit.transcriptionPass, pass, file: file, line: line)
+        XCTAssertEqual(hit.audioPath, path, file: file, line: line)
+        XCTAssertNil(hit.confidence, file: file, line: line)
+    }
+
+    private static func signal(frequency: Double = 0.09) -> Data {
+        (0..<48_000).map { Int16(6000 * sin(Double($0) * frequency)) }.withUnsafeBytes { Data($0) }
+    }
+}
+
+private actor RecordingLevelObservations {
+    private(set) var result: DetailedTranscriptionResult?
+    func capture(_ value: DetailedTranscriptionResult) { result = value }
+}
+
+private actor RecordingLevelFixtureModel: TranscriptionProtocol {
+    static let text = "Repeat repeat the fourteen invoices for tomorrow's planning meeting."
+    private(set) var calls: [(bytes: Int, prompt: String?)] = []
+    private var onReturn: (@Sendable () async throws -> Void)?
+    func beforeReturn(_ operation: @escaping @Sendable () async throws -> Void) { onReturn = operation }
+    func initialize() async throws {}
+    func cleanup() async {}
+    func transcribe(_ audioData: Data) async throws -> TranscriptionResult { .init(text: Self.text) }
+    func transcribeWithTimestamps(_ audioData: Data, wordLevel: Bool, initialPrompt: String?) async throws -> DetailedTranscriptionResult {
+        calls.append((audioData.count, initialPrompt))
+        let operation = onReturn
+        onReturn = nil
+        try await operation?()
+        return .init(text: Self.text, words: [.init(word: "Repeat", start: 0.1, end: 0.35, confidence: 0.94)],
+                     language: "en", duration: 42, wordTimingCoverage: .partial)
+    }
+}

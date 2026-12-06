@@ -60,16 +60,34 @@ public struct TranscriptionResult: Sendable {
     }
 }
 
+/// How much of the recognised text has supported word locations in the original recording.
+public enum TranscriptionWordTimingCoverage: String, Sendable {
+    case complete
+    case partial
+    case unavailable
+
+    /// Preserves order and repeated words across segment boundaries.
+    public static func comparing(_ text: String, with words: [TranscriptionWord]) -> Self {
+        guard !words.isEmpty else { return .unavailable }
+        let spoken = text.split(whereSeparator: \.isWhitespace)
+        let timed = words.flatMap { $0.word.split(whereSeparator: \.isWhitespace) }
+        return timed.elementsEqual(spoken) ? .complete : .partial
+    }
+}
+
 public struct DetailedTranscriptionResult: Sendable {
     public let text: String
     public let words: [TranscriptionWord]
     public let language: String?
     public let duration: Double?
+    public let wordTimingCoverage: TranscriptionWordTimingCoverage
 
-    public init(text: String, words: [TranscriptionWord], language: String? = nil, duration: Double? = nil) {
+    public init(text: String, words: [TranscriptionWord], language: String? = nil, duration: Double? = nil,
+                wordTimingCoverage: TranscriptionWordTimingCoverage? = nil) {
         self.text = text
         self.words = words
         self.language = language
         self.duration = duration
+        self.wordTimingCoverage = wordTimingCoverage ?? (words.isEmpty ? .unavailable : .complete)
     }
 }

@@ -293,15 +293,7 @@ final class AutomaticAudioSelectionTests: XCTestCase {
                    CASE WHEN n % 2 = 0 THEN 'pending' ELSE 'needs_repair' END FROM sequence;
             """)
         let trace = AutomaticAudioSQLTrace()
-        sqlite3_trace_v2(connection, UInt32(SQLITE_TRACE_PROFILE), { _, context, statement, _ in
-            guard let context, let statement else { return 0 }
-            let pointer = OpaquePointer(statement)
-            guard let expanded = sqlite3_expanded_sql(pointer) else { return 0 }
-            defer { sqlite3_free(expanded) }
-            Unmanaged<AutomaticAudioSQLTrace>.fromOpaque(context).takeUnretainedValue().record(
-                sql: String(cString: expanded), steps: sqlite3_stmt_status(pointer, SQLITE_STMTSTATUS_VM_STEP, 0))
-            return 0
-        }, Unmanaged.passUnretained(trace).toOpaque())
+        beginTracing(trace)
         defer { sqlite3_trace_v2(connection, 0, nil, nil) }
         let newest = try await queries.getRecentPendingBatch(now: now)
         let oldest = try await queries.getOldestUntranscribedBatch()
@@ -317,6 +309,59 @@ final class AutomaticAudioSelectionTests: XCTestCase {
             XCTAssertTrue(plans.contains { $0.contains("idx_audio_captures_transcript_status") })
             XCTAssertFalse(plans.contains { $0.contains("TEMP B-TREE") })
         }
+    }
+
+    func testRefinementOwnershipSeeksExactLegacyRawPathsBeforeQueueLimit() async throws {
+        try exec("""
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<800),
+            passes(p) AS (VALUES(1),(2),(3))
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,audio_path,transcript_status)
+            SELECT 'Authored queue words',n,n+1,'system',p,'folder/legacy-'||n,'folder/legacy-'||n,'transcribed'
+            FROM seq CROSS JOIN passes WHERE p<3 OR n<=795;
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<3000)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status)
+            SELECT '',n+8000,n+8001,'microphone','unrelated-'||n,CASE WHEN n%2=0 THEN 'pending' ELSE 'old-status' END FROM seq;
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status)
+            VALUES('',99000,99100,'microphone','folder/legacy-796','old-status');
+            WITH RECURSIVE seq(n) AS (SELECT 797 UNION ALL SELECT n+1 FROM seq WHERE n<800)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status)
+            SELECT '',n+9000,n+9001,'system','folder/legacy-'||n,'pending' FROM seq;
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status)
+            VALUES('',700,800,'system','folder/old-aac','old-status');
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,audio_path,transcript_status)
+            VALUES('Another original recording',810,815,'system',1,'folder/old-aac','folder/old-aac','transcribed');
+            """)
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+        let early = try await queries.getDistinctBatchPathsForRefinement(limit: 5)
+        let later = try await queries.getDistinctBatchPathsForContextualRefinement(limit: 5)
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        XCTAssertEqual(early, ["folder/old-aac"])
+        XCTAssertEqual(later, (797...800).map { "folder/legacy-\($0)" })
+        let selectors = trace.entries.filter { $0.sql.contains("SELECT DISTINCT batch_audio_path") }
+        XCTAssertEqual(selectors.count, 2)
+        for selector in selectors {
+            let details = try plan(selector.sql)
+            XCTAssertTrue(details.contains { $0.contains("SEARCH raw USING INDEX idx_audio_captures_repair (transcript_status=? AND audio_path=?)") })
+            XCTAssertTrue(details.contains { $0.contains("SEARCH original USING INDEX idx_audio_captures_batch_pass_time") })
+            XCTAssertLessThan(selector.steps, 120_000, "Raw originals must be sought by path without scanning every pending file per candidate")
+            print("REFINEMENT_ORIGIN_VM_STEPS \(selector.steps) PLAN \(details)")
+        }
+        let conflict = try await queries.recordingForRefinement(batchAudioPath: "folder/legacy-796", inputPass: 2)
+        XCTAssertNil(conflict, "A conflicting original with an unexpected status and unrelated clock must still veto publication")
+    }
+
+    private func beginTracing(_ trace: AutomaticAudioSQLTrace) {
+        sqlite3_trace_v2(connection, UInt32(SQLITE_TRACE_PROFILE), { _, context, statement, _ in
+            guard let context, let statement else { return 0 }
+            let pointer = OpaquePointer(statement)
+            guard let expanded = sqlite3_expanded_sql(pointer) else { return 0 }
+            defer { sqlite3_free(expanded) }
+            Unmanaged<AutomaticAudioSQLTrace>.fromOpaque(context).takeUnretainedValue().record(
+                sql: String(cString: expanded), steps: sqlite3_stmt_status(pointer, SQLITE_STMTSTATUS_VM_STEP, 0))
+            return 0
+        }, Unmanaged.passUnretained(trace).toOpaque())
     }
 
     private func seed(at date: Date, status: String = "pending", path: String? = nil) async throws -> Int64 {

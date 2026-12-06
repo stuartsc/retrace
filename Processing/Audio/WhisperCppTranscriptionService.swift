@@ -188,97 +188,48 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
 
         var words: [TranscriptionWord] = []
         var fullText = ""
+        var withheldTiming = false
+        var previousSegmentEnd: Int64 = 0
+        let timestampLimit = Int64(samples.count / 160) // native centiseconds at 16 kHz
+        let endOfText = whisper_token_eot(ctx)
+        for segment in 0..<whisper_full_n_segments(ctx) {
+            guard let nativeText = whisper_full_get_segment_text(ctx, segment) else { continue }
+            let text = String(cString: nativeText)
+            fullText += text
+            guard wordLevel else { continue }
+            let cleaned = Self.stripControlTokens(text)
+            guard !cleaned.isEmpty else { continue }
 
-        // Extract word-level timestamps from tokens within each segment
-        let numSegments = whisper_full_n_segments(ctx)
-        for segmentIdx in 0..<numSegments {
-            guard let segmentText = whisper_full_get_segment_text(ctx, segmentIdx) else {
+            let start = whisper_full_get_segment_t0(ctx, segment)
+            let end = whisper_full_get_segment_t1(ctx, segment)
+            let tokens = (0..<whisper_full_n_tokens(ctx, segment)).compactMap { index -> WordToken? in
+                let data = whisper_full_get_token_data(ctx, segment, index)
+                guard data.id < endOfText, let value = whisper_full_get_token_text(ctx, segment, index) else { return nil }
+                return WordToken(text: String(cString: value), start: data.t0, end: data.t1, confidence: Double(data.p))
+            }
+            guard let timed = Self.timedWords(text: cleaned, tokens: tokens, start: start, end: end,
+                                              after: previousSegmentEnd, limit: timestampLimit) else {
+                // Whisper can place a whole segment in decoder padding. Its text
+                // survives, but individual words from that alignment cannot be placed.
+                withheldTiming = true
                 continue
             }
-            fullText += String(cString: segmentText)
-
-            if wordLevel {
-                // Get tokens for this segment
-                let numTokens = whisper_full_n_tokens(ctx, segmentIdx)
-
-                var currentWord = ""
-                var wordStartTime: Double? = nil
-                var wordEndTime: Double? = nil
-                var lastTokenConfidence: Double? = nil
-
-                for tokenIdx in 0..<numTokens {
-                    let tokenData = whisper_full_get_token_data(ctx, segmentIdx, tokenIdx)
-
-                    // Get token text
-                    guard let tokenTextPtr = whisper_full_get_token_text(ctx, segmentIdx, tokenIdx) else {
-                        continue
-                    }
-                    let tokenText = String(cString: tokenTextPtr)
-
-                    // Get token timestamps (in centiseconds)
-                    let t0 = Double(tokenData.t0) / 100.0
-                    let t1 = Double(tokenData.t1) / 100.0
-
-                    // Skip control tokens entirely ([_BEG_], [_TT_nnn], [BLANK_AUDIO], etc.)
-                    if tokenText.hasPrefix("[") && tokenText.hasSuffix("]") {
-                        continue
-                    }
-
-                    // Word boundary detection: whisper tokens starting with space indicate new word
-                    if tokenText.hasPrefix(" ") || tokenText.hasPrefix("\n") {
-                        // Save previous word if exists
-                        if !currentWord.isEmpty, let startTime = wordStartTime {
-                            let cleanWord = Self.stripControlTokens(currentWord.trimmingCharacters(in: .whitespacesAndNewlines))
-                            if !cleanWord.isEmpty {
-                                words.append(TranscriptionWord(
-                                    word: cleanWord,
-                                    start: startTime,
-                                    end: t0,
-                                    confidence: Double(tokenData.p)
-                                ))
-                            }
-                        }
-                        // Start new word
-                        currentWord = tokenText.trimmingCharacters(in: .whitespaces)
-                        wordStartTime = t0
-                    } else {
-                        // Continue current word
-                        currentWord += tokenText
-                        if wordStartTime == nil {
-                            wordStartTime = t0
-                        }
-                    }
-
-                    wordEndTime = t1
-                    lastTokenConfidence = Double(tokenData.p)
-                }
-
-                // Whisper normally ends a segment with a skipped control token.
-                // Flush the pending word after visiting every token, using the
-                // last lexical token's timing rather than the control token's.
-                if !currentWord.isEmpty, let startTime = wordStartTime, let endTime = wordEndTime {
-                    let cleanWord = Self.stripControlTokens(currentWord.trimmingCharacters(in: .whitespacesAndNewlines))
-                    if !cleanWord.isEmpty {
-                        words.append(TranscriptionWord(
-                            word: cleanWord,
-                            start: startTime,
-                            end: endTime,
-                            confidence: lastTokenConfidence
-                        ))
-                    }
-                }
-            }
+            words.append(contentsOf: timed)
+            previousSegmentEnd = end
         }
 
         // Get detected language
         let langId = whisper_full_lang_id(ctx)
         let language = String(cString: whisper_lang_str(langId))
 
+        let cleaned = Self.stripControlTokens(fullText)
+        let coverage = TranscriptionWordTimingCoverage.comparing(cleaned, with: words)
         return DetailedTranscriptionResult(
-            text: Self.stripControlTokens(fullText),
+            text: cleaned,
             words: words,
             language: language,
-            duration: Double(samples.count) / 16000.0
+            duration: Double(samples.count) / 16000.0,
+            wordTimingCoverage: withheldTiming && coverage == .complete ? .partial : coverage
         )
     }
 
@@ -300,6 +251,52 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     }
 
     // MARK: - Helper Methods
+
+    struct WordToken {
+        let text: String
+        let start, end: Int64
+        let confidence: Double
+    }
+
+    /// Native times are absolute centiseconds within this recording. If any
+    /// lexical token conflicts with its segment, retain the segment as untimed.
+    static func timedWords(text: String, tokens: [WordToken], start: Int64, end: Int64,
+                           after previousSegmentEnd: Int64, limit: Int64) -> [TranscriptionWord]? {
+        guard start >= 0, start >= previousSegmentEnd, end > start, end <= limit else { return nil }
+        var result: [TranscriptionWord] = []
+        var nativeWords: [String] = []
+        var word = ""
+        var wordStart = start
+        var lastStart = start, lastEnd = start
+        var previousWordEnd = start
+        var confidence: Double?
+        func finishWord() -> Bool {
+            guard !word.isEmpty else { return true }
+            nativeWords.append(word)
+            if lastEnd > wordStart, !word.contains(where: \.isWhitespace) {
+                guard wordStart >= previousWordEnd else { return false }
+                result.append(TranscriptionWord(word: word, start: Double(wordStart) / 100,
+                                                end: Double(lastEnd) / 100, confidence: confidence))
+                previousWordEnd = lastEnd
+            }
+            word = ""
+            return true
+        }
+        for token in tokens {
+            if token.text.first?.isWhitespace == true, !finishWord() { return nil }
+            let piece = token.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !piece.isEmpty else { continue }
+            guard token.start >= lastStart, token.end >= token.start, token.end >= lastEnd,
+                  token.end <= end else { return nil }
+            if word.isEmpty { wordStart = token.start }
+            word += piece
+            lastStart = token.start
+            lastEnd = token.end
+            confidence = (0...1).contains(token.confidence) ? token.confidence : nil
+        }
+        guard finishWord(), !nativeWords.isEmpty, nativeWords.joined(separator: " ") == text else { return nil }
+        return result
+    }
 
     /// Strip whisper.cpp control tokens like [_BEG_], [BLANK_AUDIO], [_TT_500], [no audio] etc.
     private static func stripControlTokens(_ text: String) -> String {

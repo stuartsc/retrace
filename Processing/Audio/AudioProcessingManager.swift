@@ -9,7 +9,7 @@ private enum PendingAudioCompletionError: Error { case staleRow, modelUnavailabl
 
 /// Recheck the same regular file at SQLite commit after decoding and hashing its
 /// bytes. A changed inode, length or nanosecond change time invalidates the read.
-private struct SavedAACVersion: Equatable, Sendable {
+struct SavedAACVersion: Equatable, Sendable {
     let device: dev_t
     let inode: ino_t
     let size: off_t
@@ -1043,8 +1043,13 @@ public actor AudioProcessingManager {
                 return
             }
 
-            var mergedWords = Self.wordsOrTextFallback(words: transcription.words, text: transcription.text, duration: batch.duration)
-            if !transcription.words.isEmpty, let nativeRange, let previous = previousOverlap[batch.source] {
+            let recordedDuration = batch.sampleRate > 0 && batch.channels > 0
+                ? Double(batch.audioData.count / 2 / batch.channels) / Double(batch.sampleRate) : nil
+            let fullyTimed = SentenceSegmenter.hasCompleteTiming(transcription.words, text: transcription.text,
+                coverage: transcription.wordTimingCoverage, duration: recordedDuration)
+            var mergedWords = fullyTimed ? transcription.words : []
+            var mergedText = transcription.text
+            if fullyTimed, let nativeRange, let previous = previousOverlap[batch.source] {
                 mergedWords = previous.removingPreviouslySaved(mergedWords, identity: nativeRange, pcm: batch.audioData)
                 if mergedWords.isEmpty {
                     try await updatePendingOutcome(persistedBatch, text: "", transcriptStatus: decision.status.rawValue,
@@ -1052,9 +1057,9 @@ public actor AudioProcessingManager {
                         qualityFlags: Self.qualityFlags(decision, appending: ["overlap_already_transcribed"]))
                     return
                 }
+                if mergedWords.count < transcription.words.count { mergedText = mergedWords.map(\.word).joined(separator: " ") }
             }
 
-            let mergedText = Self.text(from: mergedWords, fallback: transcription.text)
             guard !mergedText.trimmingCharacters(in: .whitespaces).isEmpty else {
                 if persistedBatch.pendingRecord != nil {
                     try await updatePendingOutcome(persistedBatch,
@@ -1072,7 +1077,8 @@ public actor AudioProcessingManager {
             let sentences = SentenceSegmenter.segment(
                 words: mergedWords,
                 fullText: mergedText,
-                fallbackDuration: batch.duration
+                fallbackDuration: recordedDuration,
+                wordTimingCoverage: transcription.wordTimingCoverage
             )
 
             guard !sentences.isEmpty else {
@@ -1183,9 +1189,7 @@ public actor AudioProcessingManager {
                 await callback(syntheticAudio, transcription)
             }
 
-            previousOverlap[batch.source] = transcription.words.isEmpty ? nil : nativeRange.map {
-                AudioWordOverlap(identity: $0, words: mergedWords)
-            }
+            previousOverlap[batch.source] = fullyTimed ? nativeRange.map { AudioWordOverlap(identity: $0, words: mergedWords) } : nil
 
             Log.info("[AudioProcessingManager] Batch transcribed: \(sentences.count) sentences, \(transcription.words.count) words from \(batch.source.rawValue) status=\(decision.status.rawValue) variant=\(decision.audioVariant.rawValue) language=\(transcription.language ?? "unknown") attempts=\(decision.attempts) (\(String(format: "%.1f", batch.duration))s)", category: .processing)
 
@@ -1379,32 +1383,6 @@ public actor AudioProcessingManager {
             + ["variant:\(decision.audioVariant.rawValue)", "language_hint:\(decision.languageHint.rawValue)", "attempts:\(decision.attempts)"]
             + extraFlags
         return flags.isEmpty ? nil : flags.joined(separator: ",")
-    }
-
-    private static func wordsOrTextFallback(
-        words: [TranscriptionWord],
-        text: String,
-        duration: TimeInterval
-    ) -> [TranscriptionWord] {
-        guard words.isEmpty else { return words }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-        return [
-            TranscriptionWord(
-                word: trimmed,
-                start: 0,
-                end: max(duration, 0.01),
-                confidence: nil
-            )
-        ]
-    }
-
-    private static func text(from words: [TranscriptionWord], fallback: String) -> String {
-        let fallbackText = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
-        if words.count == 1, words[0].word == fallbackText {
-            return fallbackText
-        }
-        return words.map(\.word).joined(separator: " ")
     }
 
     private func loadBatchForTranscription(_ persistedBatch: PersistedAudioBatch) throws -> AudioBatch {

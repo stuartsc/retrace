@@ -11,9 +11,9 @@ public struct SentenceSegmenter {
         public let startTime: Double      // Relative to chunk start (seconds)
         public let endTime: Double        // Relative to chunk start (seconds)
         public let words: [TranscriptionWord]
-        public let confidence: Double
+        public let confidence: Double?
 
-        public init(text: String, startTime: Double, endTime: Double, words: [TranscriptionWord], confidence: Double) {
+        public init(text: String, startTime: Double, endTime: Double, words: [TranscriptionWord], confidence: Double?) {
             self.text = text
             self.startTime = startTime
             self.endTime = endTime
@@ -30,27 +30,13 @@ public struct SentenceSegmenter {
     public static func segment(
         words: [TranscriptionWord],
         fullText: String,
-        fallbackDuration: TimeInterval? = nil
+        fallbackDuration: TimeInterval? = nil,
+        wordTimingCoverage: TranscriptionWordTimingCoverage = .complete
     ) -> [Sentence] {
-        guard !words.isEmpty else {
+        guard hasCompleteTiming(words, text: fullText, coverage: wordTimingCoverage, duration: fallbackDuration) else {
             let text = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty, let fallbackDuration else { return [] }
-            let endTime = max(fallbackDuration, 0.01)
-            let fallbackWord = TranscriptionWord(
-                word: text,
-                start: 0,
-                end: endTime,
-                confidence: nil
-            )
-            return [
-                Sentence(
-                    text: text,
-                    startTime: 0,
-                    endTime: endTime,
-                    words: [fallbackWord],
-                    confidence: 0
-                )
-            ]
+            guard !text.isEmpty, let duration = fallbackDuration, duration.isFinite, duration > 0 else { return [] }
+            return [Sentence(text: text, startTime: 0, endTime: duration, words: [], confidence: nil)]
         }
 
         var sentences: [Sentence] = []
@@ -88,21 +74,14 @@ public struct SentenceSegmenter {
                             tooManyWords ||
                             isLastWord
             if shouldEnd {
-                // Calculate average confidence for the sentence
-                let avgConfidence: Double
-                if currentWords.isEmpty {
-                    avgConfidence = 0.0
-                } else {
-                    let sum = currentWords.reduce(0.0) { $0 + ($1.confidence ?? 0) }
-                    avgConfidence = sum / Double(currentWords.count)
-                }
-
+                let probabilities = currentWords.compactMap(\.confidence).filter { (0...1).contains($0) }
+                let confidence = probabilities.isEmpty ? nil : probabilities.reduce(0, +) / Double(probabilities.count)
                 sentences.append(Sentence(
                     text: currentText.trimmingCharacters(in: .whitespaces),
                     startTime: currentWords.first!.start,
                     endTime: currentWords.last!.end,
                     words: currentWords,
-                    confidence: avgConfidence
+                    confidence: confidence
                 ))
 
                 currentWords = []
@@ -110,19 +89,23 @@ public struct SentenceSegmenter {
             }
         }
 
-        // Handle any remaining words (shouldn't happen, but safety check)
-        if !currentWords.isEmpty {
-            let avgConfidence = currentWords.reduce(0.0) { $0 + ($1.confidence ?? 0) } / Double(currentWords.count)
-            sentences.append(Sentence(
-                text: currentText.trimmingCharacters(in: .whitespaces),
-                startTime: currentWords.first!.start,
-                endTime: currentWords.last!.end,
-                words: currentWords,
-                confidence: avgConfidence
-            ))
-        }
-
         return sentences
+    }
+
+    /// A history row can use lexical intervals only when they cover the entire
+    /// hypothesis and belong to the supplied recording. Some providers time just
+    /// part of a hypothesis or return multiple words in one supported native span.
+    static func hasCompleteTiming(_ words: [TranscriptionWord], text: String,
+                                  coverage: TranscriptionWordTimingCoverage, duration: TimeInterval?) -> Bool {
+        guard coverage == .complete, !words.isEmpty else { return false }
+        if let duration, !duration.isFinite || duration <= 0 { return false }
+        var previousEnd = 0.0
+        for word in words {
+            guard word.start.isFinite, word.end.isFinite, word.start >= previousEnd,
+                  word.end > word.start, duration.map({ word.end <= $0 }) ?? true else { return false }
+            previousEnd = word.end
+        }
+        return TranscriptionWordTimingCoverage.comparing(text, with: words) == .complete
     }
 
     /// Check if a word ends with sentence-terminating punctuation

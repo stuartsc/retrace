@@ -271,6 +271,9 @@ final class AudioRepairPolicyTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 70_000)
         let batchPath = "audio/batch_70000000_microphone_test.m4a"
 
+        _ = try await queries.insertTranscription(sessionID: nil, text: "Original pass one.", startTime: start,
+            endTime: start.addingTimeInterval(1), source: .microphone, confidence: nil, words: [], batchAudioPath: batchPath)
+
         _ = try await queries.insertTranscription(
             sessionID: nil,
             text: "candidate",
@@ -345,6 +348,9 @@ final class AudioRepairPolicyTests: XCTestCase {
         ]
 
         for (index, row) in rows.enumerated() {
+            _ = try await queries.insertTranscription(sessionID: nil, text: "Original pass one.",
+                startTime: start.addingTimeInterval(Double(index)), endTime: start.addingTimeInterval(Double(index + 1)),
+                source: .microphone, confidence: nil, words: [], batchAudioPath: row.batchPath)
             _ = try await queries.insertTranscription(
                 sessionID: nil,
                 text: row.text,

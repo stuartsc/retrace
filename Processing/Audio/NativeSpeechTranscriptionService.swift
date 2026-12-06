@@ -93,6 +93,34 @@ public actor NativeSpeechTranscriptionService: TranscriptionProtocol {
         }
     }
 
+    struct TimedTranscript {
+        private var text = ""
+        private var words: [TranscriptionWord] = []
+
+        mutating func append(_ attributed: AttributedString, wordLevel: Bool, duration: Double) {
+            text += String(attributed.characters)
+            guard wordLevel else { return }
+            for run in attributed.runs {
+                guard let range = run.audioTimeRange else { continue }
+                let word = String(attributed[run.range].characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                let start = CMTimeGetSeconds(range.start)
+                let end = CMTimeGetSeconds(CMTimeRangeGetEnd(range))
+                // One attributed interval that covers a whole phrase does not locate each word.
+                guard word.split(whereSeparator: \.isWhitespace).count == 1,
+                      start.isFinite, end.isFinite, start >= (words.last?.end ?? 0),
+                      end > start, end <= duration else { continue }
+                let confidence = run.transcriptionConfidence.flatMap { (0...1).contains($0) ? $0 : nil }
+                words.append(.init(word: word, start: start, end: end, confidence: confidence))
+            }
+        }
+
+        func result(language: String?, duration: Double) -> DetailedTranscriptionResult {
+            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .init(text: cleaned, words: words, language: language, duration: duration,
+                         wordTimingCoverage: .comparing(cleaned, with: words))
+        }
+    }
+
     private static func analyze(
         _ audioData: Data,
         locale: Locale,
@@ -113,32 +141,12 @@ public actor NativeSpeechTranscriptionService: TranscriptionProtocol {
             modules: [transcriber], options: .init(priority: .userInitiated, modelRetention: .whileInUse)
         )
         let results = Task {
-            var text = ""
-            var words: [TranscriptionWord] = []
+            var transcript = TimedTranscript()
             for try await result in transcriber.results {
                 try Task.checkCancellation()
-                guard result.isFinal else { continue }
-                text += String(result.text.characters)
-                if wordLevel {
-                    for run in result.text.runs {
-                        guard let range = run.audioTimeRange else { continue }
-                        let word = String(result.text[run.range].characters)
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        let start = CMTimeGetSeconds(range.start)
-                        let end = CMTimeGetSeconds(CMTimeRangeGetEnd(range))
-                        // Keep Apple's timed spans; do not invent word boundaries or timing.
-                        guard !word.isEmpty, start.isFinite, end.isFinite,
-                              start >= 0, end >= start, end <= duration + 0.1 else { continue }
-                        words.append(TranscriptionWord(
-                            word: word, start: start, end: end, confidence: run.transcriptionConfidence
-                        ))
-                    }
-                }
+                if result.isFinal { transcript.append(result.text, wordLevel: wordLevel, duration: duration) }
             }
-            return DetailedTranscriptionResult(
-                text: text.trimmingCharacters(in: .whitespacesAndNewlines),
-                words: words, language: locale.language.languageCode?.identifier, duration: duration
-            )
+            return transcript.result(language: locale.language.languageCode?.identifier, duration: duration)
         }
         return try await withTaskCancellationHandler {
             do {

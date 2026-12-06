@@ -206,6 +206,11 @@ final class AudioProcessingGovernorTests: XCTestCase {
         let writer = AudioSegmentWriter(storageRoot: root)
         let (path, _) = try await writer.writeFullBatch(audioData: sample.audioData, sampleRate: 16_000,
             channels: 1, timestamp: sample.timestamp, source: .microphone)
+        if pass > 1 {
+            _ = try await queries.insertTranscription(sessionID: nil, text: "Original pass one.", startTime: sample.timestamp,
+                endTime: sample.timestamp.addingTimeInterval(0.25), source: .microphone, confidence: nil, words: [],
+                audioPath: path, batchAudioPath: path)
+        }
         _ = try await queries.insertTranscription(sessionID: nil, text: "The invoice total is twelve dollars.",
             startTime: sample.timestamp, endTime: sample.timestamp.addingTimeInterval(0.25),
             source: .microphone, confidence: 0.9, words: [], audioPath: path, transcriptionPass: pass,

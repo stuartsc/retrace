@@ -219,7 +219,8 @@ public actor AudioBackfillManager {
         let sentences = SentenceSegmenter.segment(
             words: transcription.words,
             fullText: transcription.text,
-            fallbackDuration: decoded.duration
+            fallbackDuration: decoded.duration,
+            wordTimingCoverage: transcription.wordTimingCoverage
         )
 
         guard !sentences.isEmpty else {
