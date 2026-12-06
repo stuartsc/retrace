@@ -1,5 +1,7 @@
 # UI Module - Agent Instructions
 
+The Audio settings card in `Views/Settings/LivePreviewDecoderSettingsView.swift` configures only the local live-preview fallback. Display the requested compute mode and the running model separately. A read of preferences or an available Metal device alone cannot verify which model returned words.
+
 `Components/LiveCaptionsPanel.swift` opens an optional, nonactivating panel from Live. It shares the conversation model’s bounded draft stream, keeps it subscribed while the dashboard is hidden, and draws captions in a view with no accessibility text or tooltips. Native window controls and the main transcript retain their own accessibility. Register the panel before attaching words and order it out before releasing its capture protection. A protected recording failure dismisses the panel. Use `LiveConversationTests` for headless visibility, accessibility and subscription coverage. Check actual focus and capture exclusion across displays and Spaces in a scheduled physical run.
 
 You are the **UI** agent responsible for building the SwiftUI interface for Retrace.

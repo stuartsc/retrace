@@ -3503,6 +3503,9 @@ public struct SettingsView: View {
     private var audioSettings: some View {
         VStack(alignment: .leading, spacing: 20) {
             AudioSessionSettingsView(coordinator: coordinatorWrapper.coordinator)
+            ModernSettingsCard(title: "Live preview decoder", icon: "waveform") {
+                LivePreviewDecoderSettingsView(coordinator: coordinatorWrapper.coordinator)
+            }
             VoiceMarkerRulesView(coordinator: coordinatorWrapper.coordinator)
                 .id(Self.voiceMarkersTargetID)
             CompanionSettingsView(coordinator: coordinatorWrapper.coordinator)

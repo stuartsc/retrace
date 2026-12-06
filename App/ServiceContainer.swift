@@ -906,6 +906,14 @@ public actor ServiceContainer {
         await liveTranscriptionOwner?.snapshot() ?? LiveTranscriptionSnapshot()
     }
 
+    public func reloadWindowedPreviewDecoder() async {
+        await liveTranscriptionOwner?.reloadWindowedPreviewDecoder()
+    }
+
+    public func windowedDecoderStatus() async -> LivePreviewDecoderRuntime? {
+        await liveTranscriptionOwner?.windowedDecoderStatus()
+    }
+
     public func liveTranscriptionUpdates() async -> AsyncStream<LiveTranscriptionSnapshot> {
         let owner = await liveTranscription()
         return await owner.updates()

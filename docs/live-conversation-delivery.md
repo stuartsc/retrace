@@ -22,6 +22,8 @@ The fallback now shares one model between both sources and gives a waiting sourc
 
 The optional floating captions panel subscribes to the dashboard's words. Its window is registered before text is drawn. The recorder checks window exclusions before admitting an image. The optional panel still requires a physical multi-display, Spaces, keyboard-focus and recorded-pixel check.
 
+Audio settings now offer **Request Metal for local previews (trial)**. A user can choose an existing local Whisper model for draft words. Settings distinguishes the configured choice from the model the running decoder actually used. If that file disappears or fails to load, the preview tries the configured speech model once under the same work permit. Changing the preview choice drains affected local sessions. A healthy Apple recogniser on the other track can continue. The trial starts switched off.
+
 ### Signed two-track replay
 
 Each row used one recogniser shared by microphone and permitted Mac audio, 500 waiting SQLite rows and a quality worker with a missing model. The cells measure from acoustic onset to the first recognised words at the production controller. The replay ran at background priority on the M1 Max alongside compilation.

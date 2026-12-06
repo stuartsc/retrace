@@ -26,8 +26,15 @@ actor LocalWindowedPreviewModel {
         let continuation: CheckedContinuation<Bool, Never>
     }
 
-    private let makeService: @Sendable () throws -> any TranscriptionProtocol
-    private var service: (any TranscriptionProtocol)?
+    typealias MakeDecoder = @Sendable (URL, Bool) -> any TranscriptionProtocol
+    private struct Choice {
+        let decoder: any TranscriptionProtocol
+        let status: LivePreviewDecoderRuntime?
+        var useConfigured: (@Sendable () -> Choice)?
+    }
+    private let initialChoice: @Sendable () throws -> Choice
+    private var current: Choice?
+    private(set) var status: LivePreviewDecoderRuntime?
     private var subscribers = 0
     private var retiring: (id: UUID, task: Task<Void, Never>)?
     private var activeTurn: UUID?
@@ -35,37 +42,82 @@ actor LocalWindowedPreviewModel {
 
     var waitingSources: [AudioSource] { waiting.map(\.source) }
 
-    init(modelURL: URL? = nil, useGPU: Bool = UserDefaults.standard.bool(forKey: "livePreviewMetalTrialEnabled")) {
-        makeService = {
-            let path = modelURL?.path ?? (WhisperConfigLoader.getModelPath() as NSString).expandingTildeInPath
-            guard FileManager.default.isReadableFile(atPath: path) else {
-                throw VoiceRecognitionError.missingAssets
+    init(modelURL: URL? = nil, selection: @escaping @Sendable () -> LivePreviewDecoderSelection = { .current() },
+         makeDecoder: @escaping MakeDecoder = { url, metal in
+             WhisperCppTranscriptionService(modelPath: url.path, useGPU: metal,
+                 modelResidency: .onDemand(idleTimeout: .seconds(15)))
+         }) {
+        initialChoice = {
+            // An explicit fixture URL is strict and never falls back to a personal model.
+            if let modelURL {
+                let metal = UserDefaults.standard.bool(forKey: LivePreviewDecoderSelection.metalTrialKey)
+                guard FileManager.default.isReadableFile(atPath: modelURL.path) else { throw VoiceRecognitionError.missingAssets }
+                return Choice(decoder: makeDecoder(modelURL, metal), status: .init(modelURL: modelURL,
+                    requestsMetal: metal, replacedModelURL: nil, state: .selected))
             }
-            return WhisperCppTranscriptionService(modelPath: path, useGPU: useGPU,
-                modelResidency: .onDemand(idleTimeout: .seconds(15)))
+            let choice = selection()
+            guard choice.modelIsReadable else { throw VoiceRecognitionError.missingAssets }
+            let requested = choice.modelURL, metal = choice.requestsMetal
+            var primary = Choice(decoder: makeDecoder(requested, metal), status: .init(modelURL: requested,
+                requestsMetal: metal, replacedModelURL: choice.selectedFileUnavailable ? choice.selectedURL : nil, state: .selected))
+            let configured = choice.configuredURL
+            if requested.standardizedFileURL != configured.standardizedFileURL {
+                primary.useConfigured = {
+                    Choice(decoder: makeDecoder(configured, metal), status: .init(modelURL: configured,
+                        requestsMetal: metal, replacedModelURL: requested, state: .selected))
+                }
+            }
+            return primary
         }
     }
 
     init(makeService: @escaping @Sendable () throws -> any TranscriptionProtocol) {
-        self.makeService = makeService
+        initialChoice = { Choice(decoder: try makeService(), status: nil) }
     }
 
-    func acquire() async throws -> any TranscriptionProtocol {
+    func acquire() async throws {
         try Task.checkCancellation()
-        let current = try service ?? makeService()
-        service = current
+        if current == nil {
+            status = nil
+            let choice = try initialChoice()
+            current = choice
+            status = choice.status
+        }
         subscribers += 1
         await retiring?.task.value
-        return current
+    }
+
+    /// Callers already own the shared turn and a governor permit. A load failure can
+    /// happen after an idle unload. Switch once for both tracks, before any decode.
+    func transcribe(_ pcm: Data, admission: NativeMutationFence?) async throws -> DetailedTranscriptionResult {
+        guard var choice = current else { throw VoiceRecognitionError.missingAssets }
+        while true {
+            try BackgroundProcessingContext.checkCancellation()
+            try admission?.withAdmission {}
+            do {
+                let result = try await choice.decoder.transcribeWithTimestamps(pcm, wordLevel: false, initialPrompt: nil, languageHint: "en")
+                try BackgroundProcessingContext.checkCancellation()
+                status?.state = .decoded
+                return result
+            } catch let error as TranscriptionError {
+                guard case .modelLoadFailed = error else { throw error }
+                try BackgroundProcessingContext.checkCancellation()
+                guard let fallback = choice.useConfigured else { status?.state = .unavailable; throw error }
+                await choice.decoder.cleanup()
+                choice = fallback()
+                current = choice
+                status = choice.status
+            }
+        }
     }
 
     func release() async {
         precondition(subscribers > 0)
         subscribers -= 1
-        guard subscribers == 0, let service else { return }
-        self.service = nil
+        guard subscribers == 0, let choice = current else { return }
+        current = nil
         let id = UUID()
-        let task = Task { await service.cleanup() }
+        let task = Task { await choice.decoder.cleanup() }
         retiring = (id, task)
         await task.value
         if retiring?.id == id { retiring = nil }
@@ -159,7 +211,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
     func run(input: AsyncStream<CapturedAudio>,
              receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
-        let service = try await model.acquire()
+        try await model.acquire()
         // Whisper cold start can take many seconds. Drain the capture subscription
         // during inference so model latency cannot overflow and invalidate its cursor.
         let work = AsyncThrowingStream<Window, Error>.makeStream(bufferingPolicy: .bufferingNewest(2))
@@ -177,7 +229,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 try await receive(.ready)
                 for try await window in work.stream {
                     try Task.checkCancellation()
-                    try await process(window, service: service, receive: receive)
+                    try await process(window, receive: receive)
                 }
             } onCancel: {
                 assembly.cancel()
@@ -270,10 +322,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         return nil
     }
 
-    private func process(_ audible: Window, service: any TranscriptionProtocol,
+    private func process(_ audible: Window,
                          receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
         let update = try await model.withTurn(for: source) {
-            try await self.infer(audible, service: service)
+            try await self.infer(audible)
         }
         try Task.checkCancellation()
         guard let update else { return }
@@ -285,7 +337,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         metrics.submittedResults += 1
     }
 
-    private func infer(_ audible: Window, service: any TranscriptionProtocol) async throws -> VoiceRecognitionUpdate? {
+    private func infer(_ audible: Window) async throws -> VoiceRecognitionUpdate? {
         let fence: NativeMutationFence?
         do { fence = try admission(for: audible.first) } catch {
             metrics.privacyRevoked += 1
@@ -300,7 +352,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 try await BackgroundProcessingContext.$permit.withValue(permit) {
                     try BackgroundProcessingContext.checkCancellation()
                     try fence?.withAdmission {}
-                    let value = try await self.recognize(audible, service: service)
+                    let value = try await self.recognize(audible)
                     try BackgroundProcessingContext.checkCancellation()
                     return value
                 }
@@ -349,10 +401,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         }
     }
 
-    private func recognize(_ window: Window, service: any TranscriptionProtocol) async throws -> VoiceRecognitionUpdate? {
+    private func recognize(_ window: Window) async throws -> VoiceRecognitionUpdate? {
         guard let source = window.first.sampleIdentity else { throw VoiceRecognitionError.invalidInput }
         let appended = AudioCaptureClock.nowNanos()
-        let result = try await service.transcribeWithTimestamps(window.pcm, wordLevel: false, initialPrompt: nil, languageHint: "en")
+        let result = try await model.transcribe(window.pcm, admission: window.first.systemAudioAdmission)
         let returned = AudioCaptureClock.nowNanos()
         try Task.checkCancellation()
         let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)

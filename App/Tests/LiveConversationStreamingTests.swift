@@ -62,6 +62,45 @@ final class LiveConversationStreamingTests: XCTestCase {
         XCTAssertEqual(attempts.count, 1)
         XCTAssertEqual(state.state, .listening)
         XCTAssertEqual(state.sources[.system]?.spans.first?.text, "system")
+        await owner.reloadWindowedPreviewDecoder()
+        try await until { await short.starts == 2 }
+        let updated = await owner.snapshot()
+        let microphoneStarts = await mic.starts
+        XCTAssertEqual(microphoneStarts, 1)
+        XCTAssertEqual(updated.sources[.microphone]?.spans.first?.previewTraceID,
+                       state.sources[.microphone]?.spans.first?.previewTraceID)
+        await owner.close()
+    }
+
+    func testChangingDecoderWaitsForFallbackStopWithoutReprobingAppleOrInterruptingNativePlayback() async throws {
+        let attempts = PreviewAttempts(), fallback = HeldWindowedDecoder(), mac = PreviewProbe()
+        let owner = LiveTranscriptionController(retryInterval: .milliseconds(20), changed: {},
+            makeSystemRecognizer: { mac }, makeMicrophoneWindowedRecognizer: { fallback }, makeRecognizer: {
+                attempts.increment()
+                return RefusedPreview(attempts.count == 1 ? .missingAssets : .insufficientResources)
+            })
+        await owner.setSystemAudioEnabled(true)
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        try await until {
+            let view = await owner.snapshot()
+            return view.sources[.microphone]?.state == .windowedPreview && view.sources[.system]?.state == .listening
+        }
+        let restart = Task { await owner.reloadWindowedPreviewDecoder() }
+        try await until { await fallback.waitingToStop }
+        try await Task.sleep(for: .milliseconds(25))
+        await owner.checkConditions()
+        owner.input.offer(packet(.system, 0, 160))
+        try await until { await owner.snapshot().sources[.system]?.spans.count == 1 }
+        let startsWhileDraining = await fallback.starts
+        XCTAssertEqual(startsWhileDraining, 1)
+        XCTAssertEqual(attempts.count, 1)
+        await fallback.finishFirstStop()
+        await restart.value
+        try await until { await fallback.starts == 2 }
+        let macStarts = await mac.starts
+        XCTAssertEqual(macStarts, 1)
+        XCTAssertEqual(attempts.count, 1)
         await owner.close()
     }
 
@@ -303,6 +342,22 @@ private actor TimedPreviewFixture: VoiceRecognitionProtocol {
                     text: text, tokens: [], isFinal: final, timing: timing)))
             }
         }
+    }
+}
+
+private actor HeldWindowedDecoder: VoiceRecognitionProtocol {
+    private(set) var starts = 0
+    private var stopping: CheckedContinuation<Void, Never>?
+    var waitingToStop: Bool { stopping != nil }
+    func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        starts += 1
+        try await receive(.ready)
+        for await _ in input {}
+        if starts == 1 { await withCheckedContinuation { stopping = $0 } }
+    }
+    func finishFirstStop() {
+        stopping?.resume()
+        stopping = nil
     }
 }
 

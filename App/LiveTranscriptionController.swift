@@ -10,6 +10,9 @@ public actor LiveTranscriptionController {
     private let makeRecognizer: RecognizerFactory
     private let makeSystemRecognizer: RecognizerFactory
     private let makeWindowedRecognizer: @Sendable (AudioSource) throws -> (any VoiceRecognitionProtocol)?
+    private let windowedModel: LocalWindowedPreviewModel
+    private var decoderReload: Task<Void, Never>?
+    private var pendingFallback: [AudioSource: (revision: UUID, reason: VoiceRecognitionError)] = [:]
     private let nativeSpeechAssetsInstalled: @Sendable () async -> Bool
     private let underPressure: @Sendable () async -> Bool
     private let changed: @Sendable () -> Void
@@ -89,6 +92,7 @@ public actor LiveTranscriptionController {
         self.makeRecognizer = makeRecognizer
         self.makeSystemRecognizer = makeSystemRecognizer
         let windowedModel = LocalWindowedPreviewModel(modelURL: previewModelURL)
+        self.windowedModel = windowedModel
         self.nativeSpeechAssetsInstalled = nativeSpeechAssetsInstalled
         self.makeWindowedRecognizer = { source in
             if let make = source == .microphone ? makeMicrophoneWindowedRecognizer : makeWindowedRecognizer { return try make() }
@@ -178,6 +182,43 @@ public actor LiveTranscriptionController {
         self.enabled = enabled
         await configureBoth()
     }
+
+    public func windowedDecoderStatus() async -> LivePreviewDecoderRuntime? {
+        await windowedModel.status
+    }
+
+    public func reloadWindowedPreviewDecoder() async {
+        if let decoderReload { await decoderReload.value; return }
+        guard !terminal, enabled, recording else { return }
+        let lanes = [mic, mac]
+        guard lanes.contains(where: { $0.windowed || $0.retiring.values.contains(where: { !$0.native }) }) else { return }
+        for lane in lanes {
+            guard let reason = lane.fallbackReason else { continue }
+            let revision = invalidate(lane, watch: true)
+            pendingFallback[lane.source] = (revision, reason)
+            setState(lane, .preparing)
+        }
+        let drain = Task { await self.finishDecoderReload() }
+        decoderReload = drain
+        await drain.value
+    }
+
+    private func finishDecoderReload() async {
+        await join(mic, native: false)
+        await join(mac, native: false)
+        let pressured = !terminal && enabled && recording ? await underPressure() : false
+        let pending = pendingFallback
+        pendingFallback.removeAll()
+        decoderReload = nil
+        guard !terminal, enabled, recording else { return }
+        for lane in [mic, mac] {
+            guard let next = pending[lane.source], next.revision == lane.revision,
+                  lane.permitted, lane.task == nil else { continue }
+            if pressured { setState(lane, .resourcePressure); continue }
+            lane.packets.watch()
+            start(lane, fallback: next.reason)
+        }
+    }
     public func setRecording(_ recording: Bool) async {
         guard !terminal, self.recording != recording else { return }
         self.recording = recording
@@ -219,7 +260,7 @@ public actor LiveTranscriptionController {
         mac.retryAfter = .now
         // Apple can refuse the new microphone while the prior Mac analyser is
         // still releasing its slot. Local Whisper shutdown uses separate resources.
-        await join(mac, nativeOnly: true)
+        await join(mac, native: true)
         await configure(mic, token: micToken)
         await configure(mac, token: macToken)
     }
@@ -245,8 +286,8 @@ public actor LiveTranscriptionController {
         return lane.revision
     }
 
-    private func join(_ lane: Lane, nativeOnly: Bool = false) async {
-        let pending = lane.retiring.filter { !nativeOnly || $0.value.native }
+    private func join(_ lane: Lane, native: Bool? = nil) async {
+        let pending = lane.retiring.filter { native == nil || $0.value.native == native }
         for item in pending.values { await item.task.value }
         for id in pending.keys { lane.retiring[id] = nil }
     }
@@ -277,6 +318,13 @@ public actor LiveTranscriptionController {
 
     private func start(_ lane: Lane, fallback reason: VoiceRecognitionError? = nil) {
         guard !terminal, recording, enabled, lane.permitted, lane.task == nil else { return }
+        // Routes and Apple refusals may arrive while old borrowers are unwinding.
+        // Keep only the latest original refusal per lane until the shared decoder is free.
+        if let reason, decoderReload != nil {
+            pendingFallback[lane.source] = (lane.revision, reason)
+            setState(lane, .preparing)
+            return
+        }
         lane.fallbackReason = reason
         lane.nativePeerAtRefusal = nil
         lane.snapshot.speechAssetsNeedPreparation = reason == .missingAssets
@@ -427,7 +475,9 @@ public actor LiveTranscriptionController {
         lane.failure = error.map(Self.failureKind)
         lane.retryAfter = .now.advanced(by: retryInterval)
         let reason = error as? VoiceRecognitionError
-        if !wasWindowed, lane === mic, reason == .insufficientResources, mac.task != nil, !mac.windowed {
+        if decoderReload != nil, !wasWindowed, let reason, [.insufficientResources, .missingAssets, .unavailable].contains(reason) {
+            start(lane, fallback: reason)
+        } else if !wasWindowed, lane === mic, reason == .insufficientResources, mac.task != nil, !mac.windowed {
             // Apple may revoke the microphone's capacity when it is recovering
             // from a route change while playback still owns a native analyzer.
             let micToken = lane.revision, macToken = invalidate(mac, watch: true)
@@ -469,6 +519,7 @@ public actor LiveTranscriptionController {
         guard !terminal, enabled, recording else { return }
         var installed: Bool?
         for lane in [mic, mac] where lane.permitted {
+            if decoderReload != nil, pendingFallback[lane.source]?.revision == lane.revision { continue }
             let prior = lane.snapshot.spans.count
             lane.snapshot.spans.removeAll { span in
                 let end = span.source.approximateOrigin.addingTimeInterval(Double(span.endSample) / 16_000)
@@ -524,6 +575,7 @@ public actor LiveTranscriptionController {
         let drain = Task {
             await self.join(self.mic)
             await self.join(self.mac)
+            await self.decoderReload?.value
             await tick?.value
             for old in self.drainingTimers.values { await old.value }
             self.drainingTimers.removeAll()

@@ -823,6 +823,14 @@ public actor AppCoordinator {
         await services.liveTranscriptionSnapshot()
     }
 
+    public func reloadWindowedPreviewDecoder() async {
+        await services.reloadWindowedPreviewDecoder()
+    }
+
+    public func windowedDecoderStatus() async -> LivePreviewDecoderRuntime? {
+        await services.windowedDecoderStatus()
+    }
+
     public func liveAudioHealth() async -> LiveAudioHealthSnapshot {
         var health = await services.liveAudioHealth()
         health.previewQueueDrops = recognitionBridge?.losses.counts ?? [:]
