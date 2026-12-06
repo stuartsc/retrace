@@ -1,12 +1,14 @@
-"""Offline tests. They never enumerate processes or change Retrace settings."""
+"""Private fixtures and a single self-owned macOS helper. No process inventory or app changes."""
 
 import ctypes
 import json
 import os
 from pathlib import Path
+import select
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -22,6 +24,10 @@ def record(pid=42, start=100, group="retrace", cpu_ns=0):
         "group": group,
         "name": "fixture",
         "cpu_ns": cpu_ns,
+        "cpu_ticks": cpu_ns,
+        "counter_source": cpu.NATIVE_COUNTER,
+        "identity_source": "rusage_start_abstime",
+        "cpu_display_quantum_ns": 0,
         "image_uuid": "c" * 32,
     }
 
@@ -67,6 +73,7 @@ def run(arm="baseline", sequence=1, percentage=10, shared_percentage=0):
             "executable_uuids": ["c" * 32],
             "boot_session_uuid": "11111111-2222-4333-8444-555555555555",
             "clock_implementation": "authored-monotonic-clock",
+            "native_cpu_mach_timebase": {"numer": 1, "denom": 1},
         },
         "samples": samples,
     }
@@ -109,6 +116,7 @@ class CPUAggregationTests(unittest.TestCase):
         for sample in fixture["samples"][151:]:
             sample["records"][0]["start"] = 101
             sample["records"][0]["cpu_ns"] -= 15_000_000_000
+            sample["records"][0]["cpu_ticks"] = sample["records"][0]["cpu_ns"]
         report = cpu.summarize(fixture)
         self.assertIn("process_lifetime_not_fully_observed", report["coverage_issues"])
         self.assertEqual(len(report["transitions"]), 2)
@@ -135,7 +143,7 @@ class CPUAggregationTests(unittest.TestCase):
 
     def test_counter_decrease_and_rebound_excludes_the_unreliable_series(self):
         fixture = run()
-        fixture["samples"][10]["records"][0]["cpu_ns"] = 0
+        fixture["samples"][10]["records"][0].update(cpu_ticks=0, cpu_ns=0)
         report = cpu.summarize(fixture)
         self.assertIn(
             "process_counter_reset_or_identity_changed", report["coverage_issues"]
@@ -157,15 +165,26 @@ class CPUAggregationTests(unittest.TestCase):
 
     def test_counter_reset_only_excludes_the_affected_process(self):
         fixture = run(shared_percentage=3)
-        fixture["samples"][10]["records"][0]["cpu_ns"] = 0
+        fixture["samples"][10]["records"][0].update(cpu_ticks=0, cpu_ns=0)
         report = cpu.summarize(fixture)
         self.assertEqual(report["observed_cpu_seconds"]["retrace"], 0)
         self.assertEqual(report["observed_cpu_seconds"]["shared_audio"], 9)
 
+    def test_fractional_timebase_cannot_hide_raw_tick_regression(self):
+        fixture = run(percentage=0)
+        fixture["metadata"]["native_cpu_mach_timebase"] = {"numer": 1, "denom": 3}
+        fixture["samples"][1]["records"][0]["cpu_ticks"] = 2
+        fixture["samples"][2]["records"][0]["cpu_ticks"] = 1
+        report = cpu.summarize(fixture)
+        self.assertIn(
+            "process_counter_reset_or_identity_changed", report["coverage_issues"]
+        )
+        self.assertEqual(report["stable_inventory_interval_fraction"]["retrace"], 0)
+
     def test_counter_decrease_across_missing_sample_remains_unreliable(self):
         fixture = run()
         fixture["samples"][10]["records"].pop(0)
-        fixture["samples"][11]["records"][0]["cpu_ns"] = 0
+        fixture["samples"][11]["records"][0].update(cpu_ticks=0, cpu_ns=0)
         report = cpu.summarize(fixture)
         self.assertEqual(report["observed_cpu_seconds"]["retrace"], 0)
         self.assertIn(
@@ -212,11 +231,97 @@ class CPUAggregationTests(unittest.TestCase):
 
 
 class CPUComparisonTests(unittest.TestCase):
+    def test_legacy_native_units_are_unknown_but_ps_helpers_remain_readable(self):
+        legacy = run(shared_percentage=3)
+        legacy["schema"] = 2
+        del legacy["metadata"]["native_cpu_mach_timebase"]
+        for sample in legacy["samples"]:
+            for row in sample["records"]:
+                del row["cpu_ticks"]
+                del row["counter_source"]
+            sample["records"][1]["counter_source"] = "proc_pid_rusage"
+            sample["records"][2].update(
+                counter_source="ps_time_centiseconds",
+                identity_source="ps_lstart_utc_seconds",
+                identity_resolution_ns=1_000_000_000,
+                cpu_display_quantum_ns=10_000_000,
+            )
+        report = cpu.summarize(legacy)
+        self.assertEqual(report["source_run_schema"], 2)
+        self.assertIn("legacy_native_cpu_units_unverified", report["coverage_issues"])
+        self.assertIsNone(report["observed_cpu_seconds"]["retrace"])
+        self.assertIsNone(report["retrace_plus_speech_percent"])
+        self.assertEqual(report["one_core_average_percent"]["shared_audio"], 3)
+        self.assertEqual(report["stable_inventory_interval_fraction"]["retrace"], 0)
+        fixtures = matched_runs()
+        fixtures[0] = legacy
+        result = cpu.compare(fixtures, attest())
+        self.assertEqual(result["cpu_status"], "inconclusive")
+        self.assertIn(
+            "legacy_run_lacks_normalized_counter_provenance", result["issues"]
+        )
+        self.assertIsNone(result["conservative_additional_percentage_points"])
+
+    def test_normalized_receipts_require_the_original_ticks_source_and_timebase(self):
+        for missing in ("timebase", "ticks", "source", "legacy_source", "wrong_value"):
+            with self.subTest(missing=missing):
+                fixture = run()
+                row = fixture["samples"][1]["records"][0]
+                if missing == "timebase":
+                    del fixture["metadata"]["native_cpu_mach_timebase"]
+                elif missing == "ticks":
+                    del row["cpu_ticks"]
+                elif missing == "source":
+                    del row["counter_source"]
+                elif missing == "legacy_source":
+                    row["counter_source"] = "proc_pid_rusage"
+                else:
+                    row["cpu_ns"] += 1
+                with self.assertRaises(ValueError):
+                    cpu.summarize(fixture)
+
+    def test_different_host_timebases_cannot_meet_a_matched_gate(self):
+        fixtures = matched_runs()
+        fixtures[1]["metadata"]["native_cpu_mach_timebase"] = {"numer": 125, "denom": 3}
+        for sample in fixtures[1]["samples"]:
+            for row in sample["records"]:
+                row["cpu_ns"] = row["cpu_ticks"] * 125 // 3
+        result = cpu.compare(fixtures, attest())
+        self.assertEqual(result["cpu_status"], "inconclusive")
+        self.assertIn("mismatched_native_cpu_mach_timebase", result["issues"])
+
+    def test_native_and_ps_identity_and_precision_fields_cannot_be_interchanged(self):
+        for change in (
+            {"identity_source": "ps_lstart_utc_seconds"},
+            {"identity_resolution_ns": 1_000_000_000},
+            {"cpu_display_quantum_ns": 10_000_000},
+            {"cpu_display_quantum_ns": False},
+            {"image_uuid": "not-native"},
+        ):
+            with self.subTest(change=change):
+                fixture = run()
+                fixture["samples"][1]["records"][0].update(change)
+                with self.assertRaises(ValueError):
+                    cpu.summarize(fixture)
+        fixture = run()
+        record = fixture["samples"][1]["records"][2]
+        del record["cpu_ticks"], record["image_uuid"]
+        record.update(
+            cpu_ns=1,
+            counter_source="ps_time_centiseconds",
+            identity_source="ps_lstart_utc_seconds",
+            identity_resolution_ns=1_000_000_000,
+            cpu_display_quantum_ns=10_000_000,
+        )
+        with self.assertRaises(ValueError):
+            cpu.summarize(fixture)
+
     def test_quantized_helper_observations_never_establish_acceptance(self):
         fixtures = matched_runs()
         for fixture in fixtures:
             for sample in fixture["samples"]:
                 row = sample["records"][2]
+                del row["cpu_ticks"], row["image_uuid"]
                 row.update(
                     {
                         "identity_source": "ps_lstart_utc_seconds",
@@ -364,6 +469,7 @@ class CPUComparisonTests(unittest.TestCase):
             sample["monotonic_ns"] *= 2
             for row in sample["records"]:
                 row["cpu_ns"] *= 2
+                row["cpu_ticks"] = row["cpu_ns"]
         # A duration mismatch makes acceptance inconclusive, but the observed estimate is weighted.
         fixtures[2]["metadata"]["duration_seconds"] = 600
         result = cpu.compare(fixtures, attest())
@@ -372,6 +478,97 @@ class CPUComparisonTests(unittest.TestCase):
 
 
 class ArtifactAndInventoryTests(unittest.TestCase):
+    def test_kernel_tick_ratios_apply_to_the_sum_and_valid_zero_remains_zero(self):
+        backend = object.__new__(cpu.MacProcesses)
+        backend.lib = Mock()
+        usage = (123_456_789, 12_345_679)
+
+        def read(_pid, _version, destination):
+            out = ctypes.cast(destination, ctypes.POINTER(cpu.RUsageV2)).contents
+            out.user, out.system = usage
+            return 0
+
+        backend.lib.proc_pid_rusage.side_effect = read
+        for numer, denom in [(1, 1), (125, 3)]:
+            backend.timebase = {"numer": numer, "denom": denom}
+            row = backend.native_counter(42)
+            self.assertEqual(row["cpu_ticks"], sum(usage))
+            self.assertEqual(row["cpu_ns"], sum(usage) * numer // denom)
+            self.assertEqual(row["counter_source"], cpu.NATIVE_COUNTER)
+        usage = (0, 0)
+        self.assertEqual(backend.native_counter(42)["cpu_ns"], 0)
+        backend.lib.proc_pid_rusage.side_effect = None
+        backend.lib.proc_pid_rusage.return_value = -1
+        self.assertIsNone(backend.native_counter(42))
+
+    def test_unavailable_and_malformed_mach_timebases_never_default_to_one(self):
+        library = Mock()
+        with patch.object(cpu.ctypes, "CDLL", return_value=library):
+            library.mach_timebase_info.return_value = -1
+            with self.assertRaises(OSError):
+                cpu.read_mach_timebase()
+            library.mach_timebase_info.return_value = 0
+            with self.assertRaises(ValueError):
+                cpu.read_mach_timebase()
+        for value in (
+            None,
+            {"numer": 0, "denom": 3},
+            {"numer": 1, "denom": 0},
+            {"numer": True, "denom": 1},
+            {"numer": 2**32, "denom": 1},
+        ):
+            with self.assertRaises(ValueError):
+                cpu.timebase_ratio(value)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS libproc")
+    def test_native_counter_agrees_with_private_helpers_own_cpu_clock(self):
+        # The pipe pauses the child at both endpoints. Only this test-owned PID is queried.
+        backend = cpu.MacProcesses(sys.executable)
+        program = """import sys, time
+print('ready', flush=True)
+sys.stdin.readline()
+start = time.process_time_ns()
+while time.process_time_ns() - start < 400_000_000:
+    sum(i*i for i in range(1000))
+print(time.process_time_ns() - start, flush=True)
+sys.stdin.readline()
+"""
+        with subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", program],
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as child:
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 10)[0])
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                path = ctypes.create_string_buffer(4096)
+                self.assertGreater(
+                    backend.lib.proc_pidpath(child.pid, path, len(path)), 0
+                )
+                backend.executable = os.fsdecode(path.value)
+
+                def only_child(pids, capacity):
+                    self.assertGreaterEqual(capacity, ctypes.sizeof(ctypes.c_int))
+                    pids[0] = child.pid
+                    return 1
+
+                with patch.object(
+                    backend.lib, "proc_listallpids", side_effect=only_child
+                ):
+                    (before,) = backend.sample()["records"]
+                    child.stdin.write("\n")
+                    child.stdin.flush()
+                    self.assertTrue(select.select([child.stdout], [], [], 10)[0])
+                    elapsed = int(child.stdout.readline())
+                    (after,) = backend.sample()["records"]
+                self.assertEqual(before["start"], after["start"])
+                self.assertAlmostEqual(
+                    after["cpu_ns"] - before["cpu_ns"], elapsed, delta=10_000_000
+                )
+            finally:
+                child.kill()
+
     def test_boot_identity_reads_kernel_uuid_without_a_write_request(self):
         kernel_value = b"ABCDEF01-2345-4678-89AB-CDEF01234567\0"
 

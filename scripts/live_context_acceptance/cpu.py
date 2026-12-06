@@ -20,7 +20,9 @@ import sys
 import time
 import uuid
 
-SCHEMA = 2
+SCHEMA = 3
+LEGACY_SCHEMA = 2
+NATIVE_COUNTER = "proc_pid_rusage_mach_ticks"
 MAX_PIDS = 65_536
 MAX_RECORDS = 256
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
@@ -28,7 +30,6 @@ MAX_PS_PIDS = 32
 MAX_PS_BYTES = 8192
 PS_DEADLINE_NS = 500_000_000
 GROUPS = ("retrace", "speech_helpers", "shared_speech", "shared_audio", "shared_ane")
-SHARED_GROUPS = GROUPS[2:]
 SPEECH_NAMES = {
     "localspeechrecognition",
     "speechrecognitiond",
@@ -161,7 +162,7 @@ def classify(path: str, executable: str) -> str | None:
 
 
 class RUsageV2(ctypes.Structure):
-    # SDK sys/resource.h rusage_info_v2. CPU fields are nanoseconds; start is opaque.
+    # SDK sys/resource.h rusage_info_v2. CPU fields are Mach ticks; start is opaque.
     _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [
         (name, ctypes.c_uint64)
         for name in (
@@ -187,6 +188,31 @@ class RUsageV2(ctypes.Structure):
     ]
 
 
+class MachTimebaseInfo(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+def timebase_ratio(value: object) -> tuple[int, int]:
+    if not isinstance(value, dict):
+        raise ValueError("Missing native CPU Mach timebase.")
+    numer, denom = value.get("numer"), value.get("denom")
+    if any(type(n) is not int or not 1 <= n <= 2**32 - 1 for n in (numer, denom)):
+        raise ValueError("Invalid native CPU Mach timebase.")
+    return numer, denom
+
+
+def read_mach_timebase() -> dict[str, int]:
+    library = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    library.mach_timebase_info.argtypes = [ctypes.POINTER(MachTimebaseInfo)]
+    library.mach_timebase_info.restype = ctypes.c_int
+    info = MachTimebaseInfo()
+    if library.mach_timebase_info(ctypes.byref(info)) != 0:
+        raise OSError("Native CPU Mach timebase is unavailable.")
+    result = {"numer": info.numer, "denom": info.denom}
+    timebase_ratio(result)
+    return result
+
+
 class MacProcesses:
     def __init__(self, executable: str):
         if sys.platform != "darwin":
@@ -194,6 +220,7 @@ class MacProcesses:
                 "Collection requires macOS; reporting and tests are portable."
             )
         self.executable = executable
+        self.timebase = read_mach_timebase()
         self.lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
         self.lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.proc_listallpids.restype = ctypes.c_int
@@ -209,6 +236,21 @@ class MacProcesses:
             ctypes.c_void_p,
         ]
         self.lib.proc_pid_rusage.restype = ctypes.c_int
+
+    def native_counter(self, pid: int) -> dict | None:
+        usage = RUsageV2()
+        if self.lib.proc_pid_rusage(pid, 2, ctypes.byref(usage)) != 0:
+            return None
+        ticks = usage.user + usage.system
+        return {
+            "start": usage.start,
+            "cpu_ticks": ticks,
+            "cpu_ns": ticks * self.timebase["numer"] // self.timebase["denom"],
+            "image_uuid": bytes(usage.ri_uuid).hex(),
+            "identity_source": "rusage_start_abstime",
+            "counter_source": NATIVE_COUNTER,
+            "cpu_display_quantum_ns": 0,
+        }
 
     def sample(self) -> dict:
         began = time.monotonic_ns()
@@ -231,8 +273,8 @@ class MacProcesses:
             group = classify(path, self.executable)
             if group is None:
                 continue
-            usage = RUsageV2()
-            if self.lib.proc_pid_rusage(pid, 2, ctypes.byref(usage)) != 0:
+            counter = self.native_counter(pid)
+            if counter is None:
                 if group != "retrace" and len(fallback) < MAX_PS_PIDS:
                     fallback.append({"pid": pid, "group": group, "path": path})
                 else:
@@ -256,14 +298,9 @@ class MacProcesses:
             records.append(
                 {
                     "pid": pid,
-                    "start": usage.start,
                     "group": group,
                     "name": Path(path).name,
-                    "cpu_ns": usage.user + usage.system,
-                    "image_uuid": bytes(usage.ri_uuid).hex(),
-                    "identity_source": "rusage_start_abstime",
-                    "counter_source": "proc_pid_rusage",
-                    "cpu_display_quantum_ns": 0,
+                    **counter,
                 }
             )
             if len(records) > MAX_RECORDS:
@@ -538,11 +575,18 @@ def write_private_json(directory: int, name: str, value: dict) -> None:
 
 
 def validate_run(run: dict) -> None:
-    if run.get("schema") != SCHEMA or type(run.get("complete")) is not bool:
+    schema = run.get("schema")
+    if (
+        type(schema) is not int
+        or schema not in (LEGACY_SCHEMA, SCHEMA)
+        or type(run.get("complete")) is not bool
+    ):
         raise ValueError("Unsupported or incomplete run envelope.")
     metadata = run.get("metadata", {})
     if not isinstance(metadata, dict):
         raise ValueError("Invalid metadata object.")
+    if schema == SCHEMA:
+        numer, denom = timebase_ratio(metadata.get("native_cpu_mach_timebase"))
     for name in (
         "build_sha256",
         "build_sha256_after",
@@ -611,12 +655,42 @@ def validate_run(run: dict) -> None:
                 raise ValueError("Invalid process record object.")
             pid = integer(record.get("pid"), "PID", 1)
             integer(record.get("start"), "process start", 1)
-            integer(record.get("cpu_ns"), "cumulative CPU")
-            source = record.get("counter_source", "proc_pid_rusage")
-            if source not in ("proc_pid_rusage", "ps_time_centiseconds"):
+            cpu_ns = integer(record.get("cpu_ns"), "cumulative CPU")
+            native_source = NATIVE_COUNTER if schema == SCHEMA else "proc_pid_rusage"
+            source = record.get(
+                "counter_source", None if schema == SCHEMA else native_source
+            )
+            if source not in (native_source, "ps_time_centiseconds"):
                 raise ValueError("Unsupported CPU counter source.")
+            if source == NATIVE_COUNTER:
+                ticks = integer(record.get("cpu_ticks"), "cumulative Mach CPU ticks")
+                if cpu_ns != ticks * numer // denom:
+                    raise ValueError(
+                        "Native CPU value disagrees with the recorded Mach timebase."
+                    )
+                if (
+                    record.get("identity_source") != "rusage_start_abstime"
+                    or "identity_resolution_ns" in record
+                    or integer(
+                        record.get("cpu_display_quantum_ns"), "native CPU quantum"
+                    )
+                    != 0
+                    or not isinstance(record.get("image_uuid"), str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", record["image_uuid"])
+                ):
+                    raise ValueError(
+                        "Invalid native CPU identity or precision metadata."
+                    )
             if source == "ps_time_centiseconds" and (
                 record.get("group") == "retrace"
+                or (
+                    schema == SCHEMA
+                    and (
+                        "cpu_ticks" in record
+                        or "image_uuid" in record
+                        or cpu_ns % 10_000_000
+                    )
+                )
                 or record.get("identity_source") != "ps_lstart_utc_seconds"
                 or record.get("identity_resolution_ns") != 1_000_000_000
                 or record.get("cpu_display_quantum_ns") != 10_000_000
@@ -639,6 +713,7 @@ def summarize(run: dict) -> dict:
     series_groups = {}
     invalid_series = set()
     counter_sources = set()
+    unknown_unit_groups = set()
     display_quanta = dict.fromkeys(GROUPS, 0)
     if not run["complete"]:
         issues.add("collection_incomplete")
@@ -654,6 +729,9 @@ def summarize(run: dict) -> dict:
         for record in sample["records"]:
             source = record.get("counter_source", "proc_pid_rusage")
             counter_sources.add(source)
+            if source == "proc_pid_rusage":
+                unknown_unit_groups.add(record["group"])
+                issues.add("legacy_native_cpu_units_unverified")
             if source == "ps_time_centiseconds":
                 issues.add("coarse_process_birth_identity")
                 issues.add("quantized_helper_cpu_observations")
@@ -664,6 +742,10 @@ def summarize(run: dict) -> dict:
                 record["cpu_ns"] < previous["cpu_ns"]
                 or record["group"] != previous["group"]
                 or source != previous.get("counter_source", "proc_pid_rusage")
+                or (
+                    source == NATIVE_COUNTER
+                    and record["cpu_ticks"] < previous["cpu_ticks"]
+                )
             ):
                 invalid_series.add(identity)
                 issues.add("process_counter_reset_or_identity_changed")
@@ -698,6 +780,9 @@ def summarize(run: dict) -> dict:
             issues.add("process_lifetime_not_fully_observed")
         for identity in left.keys() & right.keys():
             a, b = left[identity], right[identity]
+            if a["group"] in unknown_unit_groups:
+                incomplete_groups.add(a["group"])
+                continue
             if identity in invalid_series:
                 # Once a cumulative counter regresses, neither a low sample nor
                 # its rebound is trustworthy. Exclude the entire process series,
@@ -712,7 +797,15 @@ def summarize(run: dict) -> dict:
     if elapsed < metadata["duration_seconds"] * 0.95:
         issues.add("observation_shorter_than_requested")
     percentages = {group: 100 * value / elapsed_ns for group, value in cpu.items()}
-    app_speech = percentages["retrace"] + percentages["speech_helpers"]
+    cpu_seconds = {key: value / 1e9 for key, value in cpu.items()}
+    for group in unknown_unit_groups:
+        percentages[group] = cpu_seconds[group] = None
+    app_speech = (
+        None
+        if unknown_unit_groups.intersection(GROUPS[:2])
+        else percentages["retrace"] + percentages["speech_helpers"]
+    )
+    inclusive = None if unknown_unit_groups else sum(percentages.values())
     collector_delta = samples[-1]["collector_cpu_ns"] - samples[0]["collector_cpu_ns"]
     if collector_delta < 0:
         issues.add("collector_counter_reset")
@@ -723,13 +816,15 @@ def summarize(run: dict) -> dict:
         issues.add("collector_child_counter_reset")
     return {
         "schema": SCHEMA,
+        "source_run_schema": run["schema"],
         "metadata": metadata,
         "elapsed_seconds": elapsed,
         "observation_start_monotonic_ns": samples[0]["monotonic_ns"]
         - samples[0]["scan_ns"] // 2,
         "observation_end_monotonic_ns": samples[-1]["monotonic_ns"]
         + (samples[-1]["scan_ns"] + 1) // 2,
-        "observed_cpu_seconds": {key: value / 1e9 for key, value in cpu.items()},
+        "observed_cpu_seconds": cpu_seconds,
+        "groups_with_unverified_cpu_units": sorted(unknown_unit_groups),
         "cpu_counter_sources": sorted(counter_sources),
         "cpu_display_quantum_ns_by_group": display_quanta,
         "excluded_cpu_series": [
@@ -744,8 +839,7 @@ def summarize(run: dict) -> dict:
         ],
         "one_core_average_percent": percentages,
         "retrace_plus_speech_percent": app_speech,
-        "including_all_shared_services_percent": app_speech
-        + sum(percentages[g] for g in SHARED_GROUPS),
+        "including_all_shared_services_percent": inclusive,
         "collector_one_core_percent": 100 * max(0, collector_delta) / elapsed_ns,
         "collector_child_one_core_percent": 100 * max(0, child_delta) / elapsed_ns,
         "stable_inventory_interval_fraction": {
@@ -773,6 +867,14 @@ def compare(runs: list[dict], attestation: dict) -> dict:
         key=lambda report: report["metadata"]["sequence"],
     )
     issues = set()
+    if any(report["source_run_schema"] != SCHEMA for report in reports):
+        issues.add("legacy_run_lacks_normalized_counter_provenance")
+    if any(
+        report["metadata"].get("native_cpu_mach_timebase")
+        != reports[0]["metadata"].get("native_cpu_mach_timebase")
+        for report in reports[1:]
+    ):
+        issues.add("mismatched_native_cpu_mach_timebase")
     if [r["metadata"]["sequence"] for r in reports] != [1, 2, 3, 4]:
         issues.add("sequence_is_not_1_2_3_4")
     if [r["metadata"]["arm"] for r in reports] != [
@@ -821,14 +923,19 @@ def compare(runs: list[dict], attestation: dict) -> dict:
             r["elapsed_seconds"] for r in group
         )
 
-    core_delta = weighted(enabled, "retrace_plus_speech_percent") - weighted(
-        baseline, "retrace_plus_speech_percent"
-    )
-    inclusive_delta = weighted(
-        enabled, "including_all_shared_services_percent"
-    ) - weighted(baseline, "including_all_shared_services_percent")
+    def difference(field: str) -> float | None:
+        if any(report[field] is None for report in reports):
+            return None
+        return weighted(enabled, field) - weighted(baseline, field)
+
+    core_delta = difference("retrace_plus_speech_percent")
+    inclusive_delta = difference("including_all_shared_services_percent")
     # A fall in unrelated shared work must not cancel an increase in app/helper work.
-    conservative_delta = max(core_delta, inclusive_delta)
+    conservative_delta = (
+        None
+        if core_delta is None or inclusive_delta is None
+        else max(core_delta, inclusive_delta)
+    )
     status = (
         "inconclusive"
         if issues
@@ -878,6 +985,7 @@ def collect(args: argparse.Namespace) -> int:
         "started_unix_ns_for_identification_only": time.time_ns(),
     }
     backend = MacProcesses(str(executable))
+    metadata["native_cpu_mach_timebase"] = backend.timebase
     directory = private_directory(args.output)
     run = {"schema": SCHEMA, "complete": False, "metadata": metadata, "samples": []}
     try:
