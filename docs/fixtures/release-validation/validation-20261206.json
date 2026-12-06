@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "observedUTC": "2026-12-06T10:16:15.272325+00:00",
+  "host": "Apple M1 Max, macOS 26.1",
+  "branch": "repair/audio-delivery-20261113",
+  "source": {
+    "commit": "09776a1ebb9fbebb7449e6dd95191872197c76f7",
+    "tree": "7c0b1ecfe73d7048cd695aed099fd2427b224495",
+    "trackedFiles": 1077,
+    "lsTreeSHA256": "d5bd61e01da5b72799fd4c3e448f6dd443a11ca21689171d9bf58fccc9e9958c"
+  },
+  "cleanDebugBuild": {
+    "seconds": 649.54,
+    "logSHA256": "20eec497a3e572c5df6e5ccb8fbdcd4e6b6ec4ca53a166a8b3ed75b9bcd148c2"
+  },
+  "fullSuite": {
+    "tests": 1890,
+    "skipped": 24,
+    "failedAssertions": 0,
+    "failedCases": [],
+    "elapsedSeconds": 431.942,
+    "logSHA256": "20eec497a3e572c5df6e5ccb8fbdcd4e6b6ec4ca53a166a8b3ed75b9bcd148c2"
+  },
+  "cleanOptimisedBuild": {
+    "seconds": 778.79,
+    "logSHA256": "b6333664dce868e4929116e64917721e1ca597dcc953201068984e0397c355f5"
+  },
+  "signing": {
+    "receipt": "static-signed-09776a1.json",
+    "SHA256": "0515203a62aaf3318b46a577803b083e7f17c5b2b209716ffda03240d87aca67",
+    "rawArm64SHA256": "4e470e087038693e40c7777a1f8ed21617eb54f002aa22f76973633abc8bd04c",
+    "bundleIdentifier": "io.retrace.app"
+  },
+  "focusedBeforeSourceFreeze": {
+    "governorAndStorageAndQueueTests": {
+      "tests": 70,
+      "skipped": 1,
+      "failedAssertions": 0,
+      "failedCases": [],
+      "elapsedSeconds": 11.776,
+      "logSHA256": "89cfcb7975913bea6cf5fc955e49bdc24321a9cdb5050d6e6b29e10eb8242c90"
+    },
+    "audioSettingsAndDecoderTests": {
+      "tests": 24,
+      "skipped": 0,
+      "failedAssertions": 0,
+      "failedCases": [],
+      "elapsedSeconds": 0.849,
+      "logSHA256": "a0aabf797858f2282d930d88cf5d04403c10b78e37efc97fbb4fea4910a9a35f"
+    },
+    "governorNinetySecondObservation": {
+      "tests": 1,
+      "skipped": 0,
+      "failedAssertions": 0,
+      "failedCases": [],
+      "elapsedSeconds": 93.614,
+      "logSHA256": "65ab4459b118dad7fef399eb55d7aac2ee0320e3417371af120cfef6ddec43d8"
+    },
+    "signedRunnerReceiptTests": {
+      "passedBySuite": [
+        3
+      ],
+      "logSHA256": "921b60a7fd52e978fbb551cacd29df2d6708879400278e1fcc70fceeb0c6f8e0"
+    },
+    "scorerAndWorkerContract": {
+      "passedBySuite": [
+        20,
+        10
+      ],
+      "logSHA256": "5c45352569d2abb6f4e86429ae402f698707bcc793714a0951a6c6a69a7d2ca2"
+    }
+  },
+  "signedFixturePackageTests": {
+    "tests": 2,
+    "skipped": 0,
+    "failedAssertions": 0,
+    "failedCases": [],
+    "elapsedSeconds": 0.003,
+    "logSHA256": "ff26c0047a27562f6090bc082f7adc8669ce8e85a0be4a2a9f8c48e5f1cdb3a6"
+  },
+  "explicitAppleSpeechCoverage": {
+    "tests": 2,
+    "skipped": 2,
+    "failedAssertions": 0,
+    "failedCases": [],
+    "elapsedSeconds": 0.22,
+    "logSHA256": "2f15b530e45f78f95a8cf0573e76131e74b286e55aeffb201477c0742b37e276"
+  },
+  "signedAudioSettingsReplays": "../live-preview-onset/signed-audio-settings-20261206.json",
+  "baselineDebugReleaseAndTiming": "validation-f984aba-20261206.json",
+  "laptopWorkerReadiness": "laptop-quality-readiness-20261206.json",
+  "installedBuildObserved": "2611.13.2",
+  "installedOrLaunchedByThisRun": false,
+  "historicalRecordingsErased": false,
+  "foregroundUITested": false
+}
