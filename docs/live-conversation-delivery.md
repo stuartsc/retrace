@@ -22,6 +22,27 @@ seconds with 500 pending recordings and a failed quality worker. Report missing
 previews and cold, warm, rollover and fallback cases separately. Check eligible
 saved drafts become searchable within two seconds of recording commit.
 
+## How a recording becomes searchable
+
+```mermaid
+flowchart TD
+    M["Microphone"] --> A["Capture samples separately for each track"]
+    S["Permitted Mac audio"] --> A
+    A --> R["Save original AAC and recording entry"]
+    A --> P["On-device live recognition"]
+    P --> L["Dashboard Live and optional captions"]
+    P --> D["Eligible draft matched to the saved recording"]
+    R --> D
+    D --> T["Timeline search and authorised MCP queries"]
+    R --> Q["Queue original audio for full transcription"]
+    Q --> H["Full text and available speaker turns"]
+    H --> T
+    H --> U["Targeted review of uncertain passages"]
+    U --> T
+```
+
+Each full recording covers 15 seconds. The next starts ten seconds later, so words across the join have sound on both sides for transcription. Live receives samples as they arrive. Search can show a saved provisional excerpt while the full pass waits. The recording stays available for playback and later review.
+
 ## 6 December live preview work
 
 ### Searchable local preview excerpts
