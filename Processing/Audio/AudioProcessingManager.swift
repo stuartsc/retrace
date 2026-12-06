@@ -66,6 +66,11 @@ public struct CommittedAudioBatchReceipt: Sendable {
     }
 }
 
+private struct RegisteredWindowedExcerpt: Sendable {
+    let excerpt: WindowedRecordingExcerpt
+    let manifest: AudioMediaManifest
+}
+
 private struct PersistedAudioBatch: Sendable {
     let batch: AudioBatch
     let rawBatchID: Int64?
@@ -73,7 +78,7 @@ private struct PersistedAudioBatch: Sendable {
     let savedBatchURL: URL?
     let pendingRecord: UntranscribedBatch?
     var hasSpeechPriority = true
-    var windowedExcerpt: WindowedRecordingExcerpt?
+    var windowedExcerpt: RegisteredWindowedExcerpt?
 
     var isSpooledToDisk: Bool {
         batch.audioData.isEmpty && savedBatchURL != nil
@@ -104,6 +109,7 @@ private struct PersistedAudioBatch: Sendable {
 /// Accumulates PCM into bounded batches per source before calling whisper.cpp.
 public actor AudioProcessingManager {
     public typealias PersistedBatchHandler = @Sendable (PersistedAudioBatchReceipt) async throws -> Void
+    public typealias PersistedBatchRegistration = @Sendable (PersistedAudioBatchReceipt) async throws -> AudioMediaManifest?
     public typealias CommittedBatchHandler = @Sendable (CommittedAudioBatchReceipt) async throws -> Void
 
     private var transcriptionService: any TranscriptionProtocol
@@ -159,6 +165,7 @@ public actor AudioProcessingManager {
     private static let repairFailureSessionLimit = 3
     private static let repairFailureTableLimit = 256
     private var onPersistedBatch: PersistedBatchHandler?
+    private var registerPersistedBatch: PersistedBatchRegistration?
     private var onCommittedBatch: CommittedBatchHandler?
     public private(set) var hasCommittedBatchCallbackFailure = false
     #if DEBUG
@@ -211,6 +218,15 @@ public actor AudioProcessingManager {
     public func setPersistedBatchHandler(_ handler: PersistedBatchHandler?) -> Bool {
         guard !isProcessing else { return false }
         onPersistedBatch = handler
+        return true
+    }
+
+    /// The existing registration owner returns the immutable manifest it actually
+    /// committed. Observing a raw row alone cannot authorise a saved excerpt.
+    @discardableResult
+    public func setPersistedBatchRegistration(_ register: PersistedBatchRegistration?) -> Bool {
+        guard !isProcessing else { return false }
+        registerPersistedBatch = register
         return true
     }
 
@@ -401,18 +417,18 @@ public actor AudioProcessingManager {
             await BackgroundProcessingContext.$permit.withValue(nil) {
                 do {
                     try Task.checkCancellation()
-                    guard let proof = saved.windowedExcerpt?.recording ?? self.nativeFirstPassBatches[id],
+                    guard let proof = saved.windowedExcerpt?.excerpt.recording ?? self.nativeFirstPassBatches[id],
                           let url = saved.savedBatchURL,
                           Self.nativeFileDigest(url) == proof.encodedSHA256 else { throw PendingAudioCompletionError.staleRow }
                     let version = saved.windowedExcerpt == nil ? nil : SavedAACVersion(url)
                     let decoded = try self.loadBatchForTranscription(saved)
                     if try await !self.reuseNativeFirstPass(saved, decoded: decoded),
-                       let excerpt = saved.windowedExcerpt, let row = saved.pendingRecord,
+                       let publication = saved.windowedExcerpt, let row = saved.pendingRecord,
                        let queries = self.transcriptionQueries, self.windowedDraftsRequested(),
                        decoded.source == proof.source, decoded.sampleRate == proof.range.source.sampleRate,
                        decoded.channels == 1, decoded.audioData.count == proof.frameCount * 2,
                        let version, version.size == row.audioSize, Self.nativeFileDigest(url) == proof.encodedSHA256,
-                       try await queries.publishWindowedExcerpt(excerpt, for: row, mediaIsCurrent: {
+                       try await queries.publishWindowedExcerpt(publication.excerpt, for: row, registeredMedia: publication.manifest, mediaIsCurrent: {
                            SavedAACVersion(url) == version
                        }) {
                         // Notify local readers. Untimed excerpts never enter the
@@ -441,7 +457,7 @@ public actor AudioProcessingManager {
         var savedBatchSize: Int64?
         var pendingRecord: UntranscribedBatch?
         var hasSpeechPriority = true
-        var windowedExcerpt: WindowedRecordingExcerpt?
+        var windowedExcerpt: RegisteredWindowedExcerpt?
         if let writer = audioWriter {
             do {
                 let (batchPath, batchSize) = try await writer.writeFullBatch(
@@ -490,32 +506,39 @@ public actor AudioProcessingManager {
 
         if rawBatchID == nil { recordingSaves.failures.insert(batch.source) }
 
-        // Hash only a new, bounded canonical AAC; never await inference here.
-        // Registration is independent of the optional voice-marker callback.
-        let nativeRequested = nativeFirstPassProvider != nil && nativeDraftsRequested()
-        let windowedRequested = windowedExcerptProvider != nil && windowedDraftsRequested()
-        if nativeRequested || windowedRequested, let rawBatchID, let path = savedBatchPath,
-           let fileURL = savedBatchURL, let digest = Self.nativeFileDigest(fileURL),
-           let proof = NativeFirstPassBatch(rawBatchID: rawBatchID, relativePath: path,
-               encodedSHA256: digest, frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),
-               source: batch.source, sampleRate: batch.sampleRate, channels: batch.channels,
-               ranges: batch.sourceRanges, mappingIncomplete: batch.sourceMappingIncomplete) {
-            if nativeRequested {
-                nativeFirstPassBatches[rawBatchID] = proof; nativeFirstPassOrder.append(rawBatchID)
-                while nativeFirstPassOrder.count > 64 { nativeFirstPassBatches[nativeFirstPassOrder.removeFirst()] = nil }
-            }
-            if windowedRequested, let candidate = windowedExcerptProvider?(proof, batch.audioData),
-               candidate.recording == proof { windowedExcerpt = candidate }
+        func proof(for id: Int64, path: String, sha256: String) -> NativeFirstPassBatch? {
+            NativeFirstPassBatch(rawBatchID: id, relativePath: path, encodedSHA256: sha256,
+                frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),
+                source: batch.source, sampleRate: batch.sampleRate, channels: batch.channels,
+                ranges: batch.sourceRanges, mappingIncomplete: batch.sourceMappingIncomplete)
         }
+        // The existing native reuse trial is independent of media registration.
+        if nativeFirstPassProvider != nil, nativeDraftsRequested(), let rawBatchID, let path = savedBatchPath,
+           let fileURL = savedBatchURL, let digest = Self.nativeFileDigest(fileURL),
+           let native = proof(for: rawBatchID, path: path, sha256: digest) {
+            nativeFirstPassBatches[rawBatchID] = native; nativeFirstPassOrder.append(rawBatchID)
+            while nativeFirstPassOrder.count > 64 { nativeFirstPassBatches[nativeFirstPassOrder.removeFirst()] = nil }
+        }
+
         if let rawBatchID, let path = savedBatchPath, let fileURL = savedBatchURL,
-           let fileSize = savedBatchSize, !batch.sourceRanges.isEmpty || batch.sourceMappingIncomplete, let onPersistedBatch {
+           let fileSize = savedBatchSize, !batch.sourceRanges.isEmpty || batch.sourceMappingIncomplete,
+           onPersistedBatch != nil || registerPersistedBatch != nil {
             let receipt = PersistedAudioBatchReceipt(rawBatchID: rawBatchID, relativePath: path,
                 fileURL: fileURL, fileSize: fileSize, frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),
                 sampleRate: batch.sampleRate, channels: batch.channels, source: batch.source,
                 startTimestamp: batch.startTimestamp, endTimestamp: batch.endTimestamp, sourceRanges: batch.sourceRanges,
                 sourceMappingIncomplete: batch.sourceMappingIncomplete)
-            do { try await onPersistedBatch(receipt) }
-            catch {
+            do {
+                try await onPersistedBatch?(receipt)
+                // This is the digest already computed while registering the final
+                // AAC. A missing/failed registration leaves the original queued.
+                if let manifest = try await registerPersistedBatch?(receipt), windowedDraftsRequested(),
+                   let recorded = proof(for: rawBatchID, path: path, sha256: manifest.sha256),
+                   let candidate = windowedExcerptProvider?(recorded, batch.audioData),
+                   candidate.recording == recorded, candidate.matchesRegisteredMedia(manifest) {
+                    windowedExcerpt = .init(excerpt: candidate, manifest: manifest)
+                }
+            } catch {
                 hasPersistedBatchCallbackFailure = true
                 Log.warning("[AudioProcessingManager] Saved audio context registration failed; recording remains available", category: .processing)
             }

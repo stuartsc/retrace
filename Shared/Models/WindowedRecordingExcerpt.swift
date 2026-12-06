@@ -26,6 +26,15 @@ public struct WindowedRecordingExcerpt: Sendable {
         self.feature = feature
     }
 
+    /// The immutable context registration links this exact store and recording
+    /// path to its AAC bytes and complete converted source interval after restart.
+    public func matchesRegisteredMedia(_ manifest: AudioMediaManifest) -> Bool {
+        manifest.nativeStoreID == storeID && manifest.source == recording.source &&
+            manifest.relativePath == recording.relativePath && manifest.sha256 == recording.encodedSHA256 &&
+            manifest.sampleRate == recording.range.source.sampleRate && manifest.frameCount == recording.frameCount &&
+            manifest.sourceRanges == [recording.range]
+    }
+
     /// Reserve both original grants for commit without blocking ordinary audio callbacks.
     public func withPublicationAdmission<T>(_ operation: () throws -> T) throws -> T {
         try lane.withJoinedAdmission {

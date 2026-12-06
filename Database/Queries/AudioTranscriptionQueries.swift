@@ -134,9 +134,10 @@ public actor AudioTranscriptionQueries {
     /// excerpt. A changed row, newer quality text, privacy erasure or changed store
     /// wins the race. The FTS triggers run in this same transaction.
     public func publishWindowedExcerpt(_ excerpt: WindowedRecordingExcerpt, for batch: UntranscribedBatch,
-                                       mediaIsCurrent: @Sendable () -> Bool) throws -> Bool {
+                                       registeredMedia: AudioMediaManifest, mediaIsCurrent: @Sendable () -> Bool) throws -> Bool {
         let proof = excerpt.recording
-        guard proof.rawBatchID == batch.id, proof.relativePath == batch.audioPath, proof.source == batch.source,
+        guard excerpt.matchesRegisteredMedia(registeredMedia),
+              proof.rawBatchID == batch.id, proof.relativePath == batch.audioPath, proof.source == batch.source,
               batch.windowedExcerpt == nil, batch.retainedFirstPass == nil else { return false }
         return try mutatePendingRawBatch(batch, cancellation: nil, excerpt: excerpt, mediaIsCurrent: mediaIsCurrent) {
             try PipelineSQL.execute(db, """

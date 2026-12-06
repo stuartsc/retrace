@@ -878,11 +878,11 @@ public actor ServiceContainer {
             storageRoot: URL(fileURLWithPath: storageConfig.expandedStorageRootPath, isDirectory: true),
             markers: marker, nativeStoreID: { try await adapter.evidenceStoreID(source: .native) })
         markerAudioMedia = media
-        let installed = await audioProcessing.setPersistedBatchHandler { receipt in
-            guard receipt.source.isNativeCaptureTrack else { return }
+        let installed = await audioProcessing.setPersistedBatchRegistration { receipt in
+            guard receipt.source.isNativeCaptureTrack else { return nil }
             if receipt.sourceMappingIncomplete, receipt.source == .microphone { await owner.markMediaMappingIncomplete() }
-            guard !receipt.sourceRanges.isEmpty else { return }
-            do { try await media.register(receipt) }
+            guard !receipt.sourceRanges.isEmpty else { return nil }
+            do { return try await media.register(receipt) }
             catch {
                 if receipt.source == .microphone { await owner.markMediaMappingIncomplete() }
                 throw error
