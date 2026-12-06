@@ -312,6 +312,7 @@ public actor ServiceContainer {
             guard let owner = await self?.companionOwner else { return false }
             return await owner.ownsFirstPassRepair(rowID: rowID)
         }
+        await audioProcessing.setWindowedQualityReader(windowedQualityReader())
         // Only an enabled Live preview can publish saved text. A prior explicit opt-out wins.
         if Self.nativeSavedDraftsEnabled() {
             await audioProcessing.setNativeFirstPassProvider(when: {
@@ -411,7 +412,7 @@ public actor ServiceContainer {
                     transcriptionService: BackgroundTranscriptionService(service: service, governor: backgroundProcessing),
                     transcriptionQueries: audioTranscriptionQueries,
                     audioWriter: audioWriter,
-                    storageRoot: audioStorageRoot
+                    storageRoot: audioStorageRoot, windowedQualityReader: windowedQualityReader()
                 )
                 Log.info("✓ Audio backfill manager initialized", category: .app)
             }
@@ -714,7 +715,7 @@ public actor ServiceContainer {
                 transcriptionService: BackgroundTranscriptionService(service: realService, governor: backgroundProcessing),
                 transcriptionQueries: audioTranscriptionQueries,
                 audioWriter: audioWriter,
-                storageRoot: audioStorageRoot
+                storageRoot: audioStorageRoot, windowedQualityReader: windowedQualityReader()
             )
             Log.info("[ServiceContainer] Audio backfill manager created after transcription upgrade", category: .app)
         }
@@ -874,10 +875,7 @@ public actor ServiceContainer {
                     (snapshot.isCurrent && (snapshot.systemFiveSecondCPUPercent ?? 0) > 85)
             })
         voiceMarkerOwner = owner
-        let media = MarkerAudioMediaService(
-            storageRoot: URL(fileURLWithPath: storageConfig.expandedStorageRootPath, isDirectory: true),
-            markers: marker, nativeStoreID: { try await adapter.evidenceStoreID(source: .native) })
-        markerAudioMedia = media
+        let media = try registeredAudioReader()
         let installed = await audioProcessing.setPersistedBatchRegistration { receipt in
             guard receipt.source.isNativeCaptureTrack else { return nil }
             if receipt.sourceMappingIncomplete, receipt.source == .microphone { await owner.markMediaMappingIncomplete() }
@@ -1003,6 +1001,33 @@ public actor ServiceContainer {
     /// Cheap status only; unlike voiceMarkers(), this never initializes recognition.
     public func existingVoiceMarkerStatus() async -> VoiceMarkerStatus? {
         await voiceMarkerOwner?.status()
+    }
+
+    /// Looking up saved audio requires only the registered context store. Capture
+    /// owns recognition observers and installs its writer separately.
+    func registeredAudioReader() throws -> MarkerAudioMediaService {
+        guard !markerAccessClosed, let adapter = dataAdapter else { throw ContextStoreError.closed }
+        if let markerAudioMedia { return markerAudioMedia }
+        let media = MarkerAudioMediaService(storageRoot: URL(fileURLWithPath: storageConfig.expandedStorageRootPath, isDirectory: true),
+            markers: try timelineMarkers(), nativeStoreID: { try await adapter.evidenceStoreID(source: .native) })
+        markerAudioMedia = media
+        return media
+    }
+
+    func windowedQualityReader() -> WindowedExcerptQualityReader {
+        WindowedExcerptQualityReader { [weak self] batch in
+            guard let self else { throw MarkerAudioMediaError.unavailable }
+            return try await self.readWindowedQualityAudio(batch)
+        }
+    }
+
+    private func readWindowedQualityAudio(_ batch: UntranscribedBatch) async throws -> (manifest: AudioMediaManifest, bytes: Data) {
+        guard let connection = await database.getConnection() else {
+            throw MarkerAudioMediaError.unavailable
+        }
+        let queries = AudioTranscriptionQueries(db: connection)
+        return try await WindowedExcerptAudio.readQuality(batch, storeID: database.activityStoreID(),
+            queries: queries, markers: timelineMarkers(), media: registeredAudioReader())
     }
 
     public func markerMedia() async throws -> MarkerAudioMediaService {

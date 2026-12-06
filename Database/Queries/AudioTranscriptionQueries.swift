@@ -71,7 +71,8 @@ public actor AudioTranscriptionQueries {
     public func completePendingRawBatch(
         _ batch: UntranscribedBatch,
         with transcriptions: [TranscriptionBatchRecord],
-        cancellation: BackgroundProcessingCancellation? = nil
+        cancellation: BackgroundProcessingCancellation? = nil,
+        verifiedExcerptMedia: UntranscribedBatch.VerifiedMedia? = nil
     ) throws -> Bool {
         guard !transcriptions.isEmpty else { return false }
         guard transcriptions.count <= 1_024, transcriptions.allSatisfy({
@@ -80,7 +81,7 @@ public actor AudioTranscriptionQueries {
         }) else {
             throw DatabaseError.queryExecutionFailed("Pending audio completion must retain its canonical media/source")
         }
-        return try mutatePendingRawBatch(batch, cancellation: cancellation) {
+        return try mutatePendingRawBatch(batch, cancellation: cancellation, verifiedExcerptMedia: verifiedExcerptMedia) {
             for item in transcriptions {
                 _ = try insertTranscription(sessionID: item.sessionID, text: item.text,
                     startTime: item.startTime, endTime: item.endTime, source: item.source,
@@ -100,12 +101,13 @@ public actor AudioTranscriptionQueries {
     public func updatePendingRawBatchOutcome(
         _ batch: UntranscribedBatch, text: String, transcriptStatus: String,
         detectedLanguage: String?, audioVariant: String, qualityFlags: String?,
-        cancellation: BackgroundProcessingCancellation? = nil
+        cancellation: BackgroundProcessingCancellation? = nil,
+        verifiedExcerptMedia: UntranscribedBatch.VerifiedMedia? = nil
     ) throws -> Bool {
         // A failed decode did not examine the full recording. The manager's
         // ordinary failure backoff retains the exact row and audio for retry.
         if batch.windowedExcerpt != nil, transcriptStatus == "decode_failed" { return false }
-        return try mutatePendingRawBatch(batch, cancellation: cancellation) {
+        return try mutatePendingRawBatch(batch, cancellation: cancellation, verifiedExcerptMedia: verifiedExcerptMedia) {
             if let excerpt = batch.windowedExcerpt, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // A blank raw attempt can still require normal enhanced repair.
                 // Once quality finishes without words, retain the partial text
@@ -169,6 +171,7 @@ public actor AudioTranscriptionQueries {
 
     private func mutatePendingRawBatch(_ batch: UntranscribedBatch,
         cancellation: BackgroundProcessingCancellation?, excerpt: WindowedRecordingExcerpt? = nil,
+        verifiedExcerptMedia: UntranscribedBatch.VerifiedMedia? = nil,
         mediaIsCurrent: () -> Bool = { true }, operation: () throws -> Void) throws -> Bool {
         func checkCancellation() throws {
             try Task.checkCancellation()
@@ -189,11 +192,18 @@ public actor AudioTranscriptionQueries {
         defer { if !committed { try? executeStatement("ROLLBACK;") } }
         guard try pendingRawBatchMatches(batch) else { return false }
         if let excerpt, try RecallSQL.nativeStore(db) != excerpt.storeID { return false }
+        if batch.windowedExcerpt != nil {
+            guard let media = verifiedExcerptMedia, media.rowID == batch.id,
+                  media.manifest.relativePath == batch.audioPath, media.manifest.source == batch.source,
+                  try RecallSQL.nativeStore(db) == media.manifest.nativeStoreID,
+                  media.isCurrent() else { return false }
+        }
         do { try operation() } catch WindowedExcerptConflict.changedRow { return false }
         #if DEBUG
         pendingTransactionWillCommitForTesting?()
         #endif
         try checkCancellation()
+        if let media = verifiedExcerptMedia, !media.isCurrent() { return false }
         if let excerpt {
             guard mediaIsCurrent() else { return false }
             try excerpt.withPublicationAdmission { try executeStatement("COMMIT;") }
@@ -1169,14 +1179,14 @@ public actor AudioTranscriptionQueries {
     /// A bounded chronological lane for newly captured speech-like or unclassified
     /// audio. This narrow ordering window is not a first-pass eligibility expiry;
     /// getFirstPassPendingBatch also supplies older and quiet retained recordings.
-    public func getFreshPendingBatch(now: Date = Date()) throws -> UntranscribedBatch? {
+    public func getFreshPendingBatch(now: Date = Date(), excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
         let lower = now.addingTimeInterval(-120).timeIntervalSince1970 * 1_000
         let upper = now.timeIntervalSince1970 * 1_000
         guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
             throw DatabaseError.queryExecutionFailed("Fresh audio selection requires a representable clock")
         }
         return try selectAutomaticBatch(status: "pending", newestFirst: false,
-                                        timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true)
+                                        timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true, excluding: ids)
     }
 
     /// Reads only the first limit + 1 indexed entries per status. It never counts
@@ -1227,20 +1237,21 @@ public actor AudioTranscriptionQueries {
     /// First-pass eligibility never expires. Three recent speech-like turns are
     /// followed by an oldest pending turn in the owner, including quiet recordings.
     /// A hint only changes ordering; it never completes or removes a recording.
-    public func getFirstPassPendingBatch(preferRecent: Bool = true, now: Date = Date()) throws -> UntranscribedBatch? {
+    public func getFirstPassPendingBatch(preferRecent: Bool = true, now: Date = Date(),
+                                         excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
         if preferRecent {
-            if let fresh = try getFreshPendingBatch(now: now) { return fresh }
+            if let fresh = try getFreshPendingBatch(now: now, excluding: ids) { return fresh }
             let lower = now.addingTimeInterval(-24 * 60 * 60).timeIntervalSince1970 * 1_000
             let upper = now.timeIntervalSince1970 * 1_000
             guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
                 throw DatabaseError.queryExecutionFailed("First-pass audio selection requires a representable clock")
             }
             if let recent = try selectAutomaticBatch(status: "pending", newestFirst: true,
-                timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true) {
+                timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true, excluding: ids) {
                 return recent
             }
         }
-        return try selectAutomaticBatch(status: "pending", newestFirst: false)
+        return try selectAutomaticBatch(status: "pending", newestFirst: false, excluding: ids)
     }
 
     /// Heavy repair owns a separate quiet-time admission; first-pass recordings
@@ -1259,15 +1270,15 @@ public actor AudioTranscriptionQueries {
 
     /// Fresh or recent (24 h) speech-like pending audio only. The old `pending_low_energy_v1`
     /// backlog is excluded, so it never blocks repair admission.
-    public func getSpeechPendingBatch(now: Date = Date()) throws -> UntranscribedBatch? {
-        if let fresh = try getFreshPendingBatch(now: now) { return fresh }
+    public func getSpeechPendingBatch(now: Date = Date(), excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
+        if let fresh = try getFreshPendingBatch(now: now, excluding: ids) { return fresh }
         let lower = now.addingTimeInterval(-24 * 60 * 60).timeIntervalSince1970 * 1_000
         let upper = now.timeIntervalSince1970 * 1_000
         guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
             throw DatabaseError.queryExecutionFailed("Speech audio selection requires a representable clock")
         }
         return try selectAutomaticBatch(status: "pending", newestFirst: true,
-            timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true)
+            timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true, excluding: ids)
     }
 
     /// New first-pass recordings get a recent lane without changing manual backfill order.
@@ -1306,8 +1317,11 @@ public actor AudioTranscriptionQueries {
                                      timeRange: (lower: Int64, upper: Int64)? = nil,
                                      excludeLowEnergy: Bool = false,
                                      after: (startTimeMilliseconds: Int64, id: Int64)? = nil,
-                                     before: (startTimeMilliseconds: Int64, id: Int64)? = nil) throws -> UntranscribedBatch? {
+                                     before: (startTimeMilliseconds: Int64, id: Int64)? = nil,
+                                     excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
         try Task.checkCancellation()
+        guard ids.count <= 256 else { throw DatabaseError.queryExecutionFailed("Too many deferred audio rows") }
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         let order = newestFirst ? "DESC" : "ASC"
         let sql = """
             SELECT id, start_time, end_time, source, audio_path, audio_size,
@@ -1321,6 +1335,7 @@ public actor AudioTranscriptionQueries {
             \(excludeLowEnergy ? "AND COALESCE(quality_flags, '') != ?" : "")
             \(after == nil ? "" : "AND start_time >= ? AND (start_time > ? OR id > ?)")
             \(before == nil ? "" : "AND start_time <= ? AND (start_time < ? OR id < ?)")
+            \(ids.isEmpty ? "" : "AND id NOT IN (\(placeholders))")
             AND audio_path IS NOT NULL
             AND audio_path LIKE '%batch_%'
             ORDER BY start_time \(order), id \(order)
@@ -1348,6 +1363,8 @@ public actor AudioTranscriptionQueries {
             sqlite3_bind_int64(statement, index + 1, before.startTimeMilliseconds)
             sqlite3_bind_int64(statement, index + 2, before.id)
         }
+        let firstExcluded = sqlite3_bind_parameter_count(statement) - Int32(ids.count) + 1
+        for (offset, id) in ids.enumerated() { sqlite3_bind_int64(statement, firstExcluded + Int32(offset), id) }
         let result = sqlite3_step(statement)
         try Task.checkCancellation()
         if result == SQLITE_DONE { return nil }
@@ -1382,7 +1399,7 @@ public actor AudioTranscriptionQueries {
 
     /// Get raw batch records that haven't been transcribed yet
     /// These have text="" and a batch audio file path
-    public func getUntranscribedBatches(limit: Int = 50) throws -> [UntranscribedBatch] {
+    public func getUntranscribedBatches(limit: Int = 50, after: (milliseconds: Int64, id: Int64)? = nil) throws -> [UntranscribedBatch] {
         let sql = """
             SELECT id, start_time, end_time, source, audio_path, audio_size,
                    transcript_status = 'needs_repair' AND
@@ -1393,14 +1410,19 @@ public actor AudioTranscriptionQueries {
             WHERE audio_path IS NOT NULL
             AND audio_path LIKE '%batch_%'
             AND transcript_status IN ('pending', 'needs_repair')
-            ORDER BY start_time ASC
+            \(after == nil ? "" : "AND (start_time,id) > (?,?)")
+            ORDER BY start_time ASC, id ASC
             LIMIT ?;
             """
 
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_int(stmt, 1, Int32(limit))
+        if let after {
+            sqlite3_bind_int64(stmt, 1, after.milliseconds)
+            sqlite3_bind_int64(stmt, 2, after.id)
+        }
+        sqlite3_bind_int(stmt, after == nil ? 1 : 3, Int32(limit))
 
         var results: [UntranscribedBatch] = []
 
@@ -2045,6 +2067,18 @@ public struct AudioTranscription: Sendable {
 // MARK: - Untranscribed Batch Model
 
 public struct UntranscribedBatch: Sendable {
+    /// A full pass can supersede a saved excerpt only while its verified original
+    /// still owns the pathname. The final check runs inside the SQLite transaction.
+    public struct VerifiedMedia: Sendable {
+        public let rowID: Int64
+        public let manifest: AudioMediaManifest
+        public let isCurrent: @Sendable () -> Bool
+        public init(rowID: Int64, manifest: AudioMediaManifest, isCurrent: @escaping @Sendable () -> Bool) {
+            self.rowID = rowID
+            self.manifest = manifest
+            self.isCurrent = isCurrent
+        }
+    }
     public let id: Int64
     public let startTime: Date
     public let endTime: Date

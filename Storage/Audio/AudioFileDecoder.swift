@@ -13,6 +13,13 @@ public enum AudioFileDecoder {
         public let duration: TimeInterval
     }
 
+    /// Source-linked quality work decodes the registered bytes and checks the
+    /// native AAC packet table and frame count before exposing PCM to a model.
+    public static func decodeVerified(_ bytes: Data, expectedFrames: Int64) throws -> DecodedAudio {
+        let pcm = try ExactAudioDecoder.decode(aac: bytes, expectedFrames: expectedFrames)
+        return .init(data: pcm, sampleRate: 16_000, duration: Double(expectedFrames) / 16_000)
+    }
+
     /// Decode an M4A file to PCM Int16 data at 16kHz mono
     /// - Parameter fileURL: Path to the M4A file
     /// - Returns: PCM Int16 data, sample rate, and duration

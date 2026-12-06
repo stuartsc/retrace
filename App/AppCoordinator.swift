@@ -599,7 +599,7 @@ public actor AppCoordinator {
             throw MarkerAudioMediaError.unavailable
         }
         return try await WindowedExcerptAudio.read(selection, storeID: services.database.activityStoreID(),
-            queries: queries, markers: services.timelineMarkers(), media: services.markerMedia())
+            queries: queries, markers: services.timelineMarkers(), media: services.registeredAudioReader())
     }
 
     // MARK: - Dictation

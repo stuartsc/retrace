@@ -288,10 +288,18 @@ final class TranscriptAudioPlayback: ObservableObject {
             do {
                 if request.requiresVerifiedExcerpt {
                     guard let selection = request.excerpt, let resolveExcerpt else { throw TranscriptAudioError.unverifiedExcerpt }
-                    let result = try await resolveExcerpt(selection)
-                    try Task.checkCancellation()
-                    guard let self, self.generation == token else { return }
-                    try self.startExcerpt(result, request: request, token: token)
+                    // An unrelated capture may invalidate an unpublished read. Repeat
+                    // every check once. A lost row or an unverified file stays unavailable.
+                    for attempt in 0...1 {
+                        try Task.checkCancellation()
+                        do {
+                            let result = try await resolveExcerpt(selection)
+                            try Task.checkCancellation()
+                            guard let self, self.generation == token else { return }
+                            try self.startExcerpt(result, request: request, token: token)
+                            break
+                        } catch CompanionError.staleEvidence where attempt == 0 { continue }
+                    }
                     return
                 }
                 let clip = try await resolve(request)

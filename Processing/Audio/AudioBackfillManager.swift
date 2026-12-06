@@ -12,7 +12,9 @@ public actor AudioBackfillManager {
     private let transcriptionQueries: AudioTranscriptionQueries
     private let audioWriter: AudioSegmentWriter
     private let storageRoot: URL
+    private let windowedQualityReader: WindowedExcerptQualityReader?
     private var isRunning = false
+    private var resumeAfterUnreadable: (milliseconds: Int64, id: Int64)?
 
     public struct BackfillResult: Sendable {
         public let processedCount: Int
@@ -25,12 +27,14 @@ public actor AudioBackfillManager {
         transcriptionService: any TranscriptionProtocol,
         transcriptionQueries: AudioTranscriptionQueries,
         audioWriter: AudioSegmentWriter,
-        storageRoot: URL
+        storageRoot: URL,
+        windowedQualityReader: WindowedExcerptQualityReader? = nil
     ) {
         self.transcriptionService = transcriptionService
         self.transcriptionQueries = transcriptionQueries
         self.audioWriter = audioWriter
         self.storageRoot = storageRoot
+        self.windowedQualityReader = windowedQualityReader
     }
 
     /// Process all saved batch audio files that haven't been transcribed
@@ -54,6 +58,7 @@ public actor AudioBackfillManager {
         var totalFailed = 0
         var totalSentences = 0
         var attemptedBatches = 0
+        var cursor = resumeAfterUnreadable
 
         // Process in pages of 10 to avoid loading too many at once
         let pageSize = 10
@@ -65,13 +70,22 @@ public actor AudioBackfillManager {
 
             let batches: [UntranscribedBatch]
             do {
-                batches = try await transcriptionQueries.getUntranscribedBatches(limit: fetchLimit)
+                batches = try await transcriptionQueries.getUntranscribedBatches(limit: fetchLimit, after: cursor)
             } catch {
                 Log.error("[AudioBackfill] Failed to query untranscribed batches: \(error)", category: .processing)
                 break
             }
 
-            guard !batches.isEmpty else { break }
+            if batches.isEmpty {
+                // A paced run can start after a previously unreadable original.
+                // Once it reaches the end, give that older original another turn.
+                if cursor != nil, attemptedBatches == 0 {
+                    cursor = nil
+                    resumeAfterUnreadable = nil
+                    continue
+                }
+                break
+            }
 
             Log.info("[AudioBackfill] Processing \(batches.count) batch(es)...", category: .processing)
 
@@ -79,10 +93,14 @@ public actor AudioBackfillManager {
                 if Task.isCancelled { break processingLoop }
                 if let batchLimit, attemptedBatches >= batchLimit { break }
                 attemptedBatches += 1
+                cursor = (batch.startTimeMilliseconds, batch.id)
                 let result = await processSingleBatch(batch)
                 switch result {
                 case .deferred:
                     break processingLoop
+                case .unreadableExcerpt:
+                    totalFailed += 1
+                    resumeAfterUnreadable = cursor
                 case .transcribed(let sentenceCount):
                     totalProcessed += 1
                     totalSentences += sentenceCount
@@ -114,6 +132,7 @@ public actor AudioBackfillManager {
 
     private enum BatchResult {
         case deferred
+        case unreadableExcerpt
         case transcribed(sentenceCount: Int)
         case silence
         case failed
@@ -126,9 +145,25 @@ public actor AudioBackfillManager {
 
         // 2. Decode M4A → PCM
         let decoded: AudioFileDecoder.DecodedAudio
+        var verifiedMedia: UntranscribedBatch.VerifiedMedia?
+        func lostSelection() -> BatchResult {
+            do { try BackgroundProcessingContext.checkCancellation() } catch { return .deferred }
+            if let verifiedMedia, !verifiedMedia.isCurrent() { return .unreadableExcerpt }
+            return .deferred
+        }
         do {
-            decoded = try AudioFileDecoder.decodeToPCM(fileURL: fileURL)
-        } catch {
+            if batch.windowedExcerpt != nil {
+                guard let windowedQualityReader else { return .unreadableExcerpt }
+                let verified = try await windowedQualityReader.decode(batch, at: fileURL)
+                decoded = verified.audio
+                verifiedMedia = verified.media
+            } else { decoded = try AudioFileDecoder.decodeToPCM(fileURL: fileURL) }
+        } catch is CancellationError { return .deferred }
+        catch {
+            if batch.windowedExcerpt != nil {
+                do { try BackgroundProcessingContext.checkCancellation() } catch { return .deferred }
+                return .unreadableExcerpt
+            }
             Log.error("[AudioBackfill] Failed to decode \(batch.audioPath): \(error)", category: .processing)
             do {
                 guard try await transcriptionQueries.updatePendingRawBatchOutcome(batch,
@@ -173,8 +208,8 @@ public actor AudioBackfillManager {
                 detectedLanguage: transcription.language,
                 audioVariant: decision.audioVariant.rawValue,
                 qualityFlags: Self.qualityFlags(decision),
-                    cancellation: BackgroundProcessingContext.permit?.cancellation
-                ) else { return .deferred }
+                    cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: verifiedMedia
+                ) else { return lostSelection() }
             } catch is CancellationError { return .deferred }
             catch { return .failed }
             return .silence
@@ -195,8 +230,8 @@ public actor AudioBackfillManager {
                 detectedLanguage: transcription.language,
                 audioVariant: decision.audioVariant.rawValue,
                 qualityFlags: Self.qualityFlags(decision, appending: ["empty_sentences"]),
-                    cancellation: BackgroundProcessingContext.permit?.cancellation
-                ) else { return .deferred }
+                    cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: verifiedMedia
+                ) else { return lostSelection() }
             } catch is CancellationError { return .deferred }
             catch { return .failed }
             return .silence
@@ -252,8 +287,8 @@ public actor AudioBackfillManager {
                 detectedLanguage: transcription.language,
                 audioVariant: decision.audioVariant.rawValue,
                 qualityFlags: Self.qualityFlags(decision, appending: ["empty_transcription_batch"]),
-                    cancellation: BackgroundProcessingContext.permit?.cancellation
-                ) else { return .deferred }
+                    cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: verifiedMedia
+                ) else { return lostSelection() }
             } catch is CancellationError { return .deferred }
             catch { return .failed }
             return .silence
@@ -262,7 +297,7 @@ public actor AudioBackfillManager {
         do {
             try BackgroundProcessingContext.checkCancellation()
             guard try await transcriptionQueries.completePendingRawBatch(batch, with: transcriptionsBatch,
-                cancellation: BackgroundProcessingContext.permit?.cancellation) else { return .deferred }
+                cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: verifiedMedia) else { return lostSelection() }
         } catch is CancellationError {
             return .deferred
         } catch {

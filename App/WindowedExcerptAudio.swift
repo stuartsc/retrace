@@ -30,11 +30,26 @@ public struct WindowedExcerptAudioSelection: Equatable, Sendable {
 }
 
 enum WindowedExcerptAudio {
+    static func readQuality(_ batch: UntranscribedBatch, storeID: UUID, queries: AudioTranscriptionQueries,
+                            markers: TimelineMarkerService, media: MarkerAudioMediaService) async throws
+        -> (manifest: AudioMediaManifest, bytes: Data) {
+        guard let excerpt = batch.windowedExcerpt, let row = try await queries.getContextEntry(id: batch.id),
+              row.text == excerpt.text, row.audioPath == batch.audioPath, row.source == batch.source,
+              let selection = WindowedExcerptAudioSelection(row) else { throw MarkerAudioMediaError.unavailable }
+        return try await registered(selection, storeID: storeID, queries: queries, markers: markers, media: media)
+    }
+
     /// The context store permanently binds a batch pathname to one manifest. Reading the
     /// currently visible row on each side also fences deletion, review and replacement.
     static func read(_ selection: WindowedExcerptAudioSelection, storeID: UUID,
                      queries: AudioTranscriptionQueries, markers: TimelineMarkerService,
                      media: MarkerAudioMediaService) async throws -> Data {
+        try await registered(selection, storeID: storeID, queries: queries, markers: markers, media: media).bytes
+    }
+
+    static func registered(_ selection: WindowedExcerptAudioSelection, storeID: UUID,
+                           queries: AudioTranscriptionQueries, markers: TimelineMarkerService,
+                           media: MarkerAudioMediaService) async throws -> (manifest: AudioMediaManifest, bytes: Data) {
         func isCurrent() async throws -> Bool {
             guard let row = try await queries.getContextEntry(id: selection.rowID) else { return false }
             return WindowedExcerptAudioSelection(row) == selection
@@ -48,6 +63,6 @@ enum WindowedExcerptAudio {
         let bytes = try await media.verifiedBytes(for: manifest)
         guard try await isCurrent() else { throw MarkerAudioMediaError.unavailable }
         try Task.checkCancellation()
-        return bytes
+        return (manifest, bytes)
     }
 }

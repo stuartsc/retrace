@@ -5,7 +5,7 @@ import Shared
 import Database
 import Storage
 
-private enum PendingAudioCompletionError: Error { case staleRow, modelUnavailable }
+private enum PendingAudioCompletionError: Error { case staleRow, modelUnavailable, unreadableExcerpt(Int64) }
 
 /// Recheck the same regular file at SQLite commit after decoding and hashing its
 /// bytes. A changed inode, length or nanosecond change time invalidates the read.
@@ -24,6 +24,29 @@ private struct SavedAACVersion: Equatable, Sendable {
         size = info.st_size
         changedSeconds = info.st_ctimespec.tv_sec
         changedNanos = info.st_ctimespec.tv_nsec
+    }
+}
+
+/// Both automatic and explicit work use the same original file for tagged excerpts.
+/// The App supplies the durable registration, including its source and digest.
+public struct WindowedExcerptQualityReader: Sendable {
+    public typealias Read = @Sendable (UntranscribedBatch) async throws -> (manifest: AudioMediaManifest, bytes: Data)
+    private let read: Read
+    public init(read: @escaping Read) { self.read = read }
+
+    func decode(_ batch: UntranscribedBatch, at url: URL) async throws
+        -> (audio: AudioFileDecoder.DecodedAudio, media: UntranscribedBatch.VerifiedMedia) {
+        try BackgroundProcessingContext.checkCancellation()
+        guard batch.windowedExcerpt != nil, let before = SavedAACVersion(url) else { throw PendingAudioCompletionError.staleRow }
+        let (manifest, bytes) = try await read(batch)
+        guard manifest.source == batch.source, manifest.relativePath == batch.audioPath,
+              Int64(bytes.count) == batch.audioSize, SavedAACVersion(url) == before else { throw PendingAudioCompletionError.staleRow }
+        let audio = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: manifest.frameCount)
+        try BackgroundProcessingContext.checkCancellation()
+        let media = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: manifest,
+            isCurrent: { SavedAACVersion(url) == before })
+        guard media.isCurrent() else { throw PendingAudioCompletionError.staleRow }
+        return (audio, media)
     }
 }
 
@@ -87,6 +110,7 @@ private struct PersistedAudioBatch: Sendable {
     var hasSpeechPriority = true
     var windowedExcerpt: RegisteredWindowedExcerpt?
     var awaitingWindow: AwaitingWindowedExcerpt?
+    var verifiedQualityMedia: UntranscribedBatch.VerifiedMedia?
 
     var isSpooledToDisk: Bool {
         batch.audioData.isEmpty && savedBatchURL != nil
@@ -123,6 +147,7 @@ public actor AudioProcessingManager {
     private var transcriptionService: any TranscriptionProtocol
     private var transcriptionQueries: AudioTranscriptionQueries?
     private var audioWriter: AudioSegmentWriter?
+    private var windowedQualityReader: WindowedExcerptQualityReader?
     private var isProcessing = false
     private let governor: (any BackgroundProcessingProtocol)?
     private var ingestionTask: Task<Void, Never>?
@@ -173,6 +198,7 @@ public actor AudioProcessingManager {
     private var lastAutomaticTurnWasRepair = false
     /// In-memory only: repair row id -> failure count and next eligible time. Bounded.
     private var repairFailures: [Int64: (attempts: Int, retryAt: Date)] = [:]
+    private var unreadableUntil: [Int64: ContinuousClock.Instant] = [:]
     private var activeRepairRowID: Int64?
     private static let repairFailureBackoff: TimeInterval = 600
     private static let repairFailureSessionLimit = 3
@@ -243,6 +269,10 @@ public actor AudioProcessingManager {
         return true
     }
 
+    public func setWindowedQualityReader(_ reader: WindowedExcerptQualityReader) {
+        windowedQualityReader = reader
+    }
+
     @discardableResult
     public func setCommittedBatchHandler(_ handler: CommittedBatchHandler?) -> Bool {
         guard !isProcessing else { return false }
@@ -282,8 +312,24 @@ public actor AudioProcessingManager {
     }
 
     private func isRepairInBackoff(_ id: Int64, now: Date = Date()) -> Bool {
+        if let deadline = unreadableUntil[id], deadline > .now { return true }
         guard let failure = repairFailures[id] else { return false }
         return failure.retryAt > now
+    }
+
+    private func deferUnreadableExcerpt(_ id: Int64) {
+        let now = ContinuousClock.now
+        unreadableUntil = unreadableUntil.filter { $0.value > now }
+        if unreadableUntil[id] == nil, unreadableUntil.count >= Self.repairFailureTableLimit,
+           let first = unreadableUntil.min(by: { $0.value < $1.value })?.key {
+            unreadableUntil[first] = nil
+        }
+        unreadableUntil[id] = now.advanced(by: .seconds(5))
+    }
+
+    private func deferredMediaIDs() -> [Int64] {
+        let now = ContinuousClock.now
+        return unreadableUntil.compactMap { $0.value > now ? $0.key : nil }
     }
 
     func noteRepairFailure(_ id: Int64, now: Date = Date()) {
@@ -684,21 +730,28 @@ public actor AudioProcessingManager {
             var kind: BackgroundProcessingKind
             var divertedPermit: BackgroundProcessingPermit?
             do {
-                let currentSpeech = try await queries.getFreshPendingBatch()
+                let deferred = deferredMediaIDs()
+                let currentSpeech = try await queries.getFreshPendingBatch(excluding: deferred)
                 if freshArrivalPending, let currentSpeech {
                     fresh = currentSpeech
                 } else {
-                    fresh = try await queries.getFirstPassPendingBatch(preferRecent: consecutiveRecentAutomaticAttempts < 3)
+                    fresh = try await queries.getFirstPassPendingBatch(preferRecent: consecutiveRecentAutomaticAttempts < 3, excluding: deferred)
                 }
                 freshArrivalPending = false
                 if let fresh {
                     kind = currentSpeech?.id == fresh.id ? .freshTranscription : .overdueTranscription
-                } else { kind = .ambientSpeech }
+                } else {
+                    if !deferred.isEmpty, try await nextUnownedRepair(queries) == nil {
+                        try await Task.sleep(for: .seconds(5))
+                        continue
+                    }
+                    kind = .ambientSpeech
+                }
                 if kind == .overdueTranscription, !lastAutomaticTurnWasRepair {
                     // Only the old backlog is waiting (no fresh/recent speech) and the last turn was
                     // overdue: divert to repair, but only if repair can start NOW (idle window open
                     // and every resource gate passes). Otherwise the overdue job keeps its pace.
-                    let speechWaiting = try await queries.getSpeechPendingBatch()
+                    let speechWaiting = try await queries.getSpeechPendingBatch(excluding: deferred)
                     if speechWaiting == nil, try await nextUnownedRepair(queries) != nil,
                        let repairPermit = try await governor.tryAcquire(.ambientSpeech) {
                         divertedPermit = repairPermit
@@ -759,12 +812,13 @@ public actor AudioProcessingManager {
                         let row: UntranscribedBatch
                         if kind.isFirstPass {
                             let preferRecent = consecutiveRecentAutomaticAttempts < 3
+                            let deferred = deferredMediaIDs()
                             let selected = kind == .freshTranscription
-                                ? try await queries.getFreshPendingBatch()
-                                : try await queries.getFirstPassPendingBatch(preferRecent: preferRecent)
+                                ? try await queries.getFreshPendingBatch(excluding: deferred)
+                                : try await queries.getFirstPassPendingBatch(preferRecent: preferRecent, excluding: deferred)
                             guard let firstPass = selected else { return false }
                             if kind == .overdueTranscription,
-                               try await queries.getFreshPendingBatch()?.id == firstPass.id {
+                               try await queries.getFreshPendingBatch(excluding: deferred)?.id == firstPass.id {
                                 return false // New speech gets a fresh admission, not a paced old turn.
                             }
                             row = firstPass
@@ -802,6 +856,8 @@ public actor AudioProcessingManager {
                 } onCancel: { permit.cancellation.cancel() }
             } catch is CancellationError {
                 retryDelay = .milliseconds(100)
+            } catch PendingAudioCompletionError.unreadableExcerpt(let id) {
+                deferUnreadableExcerpt(id)
             } catch {
                 retryDelay = .seconds(5)
                 if let failedRepairID = activeRepairRowID { noteRepairFailure(failedRepairID) }
@@ -849,7 +905,8 @@ public actor AudioProcessingManager {
     }
 
     /// Process a single persisted batch of accumulated audio (~30s)
-    private func processPersistedBatch(_ persistedBatch: PersistedAudioBatch) async throws {
+    private func processPersistedBatch(_ original: PersistedAudioBatch) async throws {
+        var persistedBatch = original
         try BackgroundProcessingContext.checkCancellation()
         let service = transcriptionService
         var fullCompletion: AsyncStream<Void>.Continuation?
@@ -858,13 +915,30 @@ public actor AudioProcessingManager {
         defer { isTranscribing = false }
         let startTime = Date()
         let batch: AudioBatch
-        if let id = persistedBatch.rawBatchID, let proof = nativeFirstPassBatches[id],
+        if persistedBatch.pendingRecord?.windowedExcerpt == nil, let id = persistedBatch.rawBatchID,
+           let proof = nativeFirstPassBatches[id],
            let url = persistedBatch.savedBatchURL, Self.nativeFileDigest(url) != proof.encodedSHA256 {
             nativeFirstPassBatches[id] = nil; nativeFirstPassOrder.removeAll { $0 == id }
         }
         do {
-            batch = try loadBatchForTranscription(persistedBatch)
-        } catch {
+            if let pending = persistedBatch.pendingRecord, pending.windowedExcerpt != nil {
+                guard let windowedQualityReader, let url = persistedBatch.savedBatchURL else {
+                    throw PendingAudioCompletionError.staleRow
+                }
+                let verified = try await windowedQualityReader.decode(pending, at: url)
+                persistedBatch.verifiedQualityMedia = verified.media
+                batch = AudioBatch(audioData: verified.audio.data, source: pending.source,
+                    startTimestamp: pending.startTime, endTimestamp: pending.endTime, duration: verified.audio.duration,
+                    sampleRate: verified.audio.sampleRate, channels: 1)
+            } else { batch = try loadBatchForTranscription(persistedBatch) }
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            // A read failure proves nothing about speech. Preserve tagged text and
+            // let the existing automatic worker defer its next retry.
+            if let row = persistedBatch.pendingRecord, row.windowedExcerpt != nil {
+                try BackgroundProcessingContext.checkCancellation()
+                throw PendingAudioCompletionError.unreadableExcerpt(row.id)
+            }
             Log.error("[AudioProcessingManager] Failed to load queued batch audio: \(error)", category: .processing)
             if persistedBatch.pendingRecord != nil {
                 try await updatePendingOutcome(persistedBatch,
@@ -1072,7 +1146,8 @@ public actor AudioProcessingManager {
             try BackgroundProcessingContext.checkCancellation()
             if let pending = persistedBatch.pendingRecord {
                 guard try await queries.completePendingRawBatch(pending, with: transcriptionsBatch,
-                    cancellation: BackgroundProcessingContext.permit?.cancellation) else {
+                    cancellation: BackgroundProcessingContext.permit?.cancellation,
+                    verifiedExcerptMedia: persistedBatch.verifiedQualityMedia) else {
                     throw PendingAudioCompletionError.staleRow
                 }
             } else {
@@ -1108,6 +1183,10 @@ public actor AudioProcessingManager {
             Log.info("[AudioProcessingManager] Batch transcribed: \(sentences.count) sentences, \(transcription.words.count) words from \(batch.source.rawValue) status=\(decision.status.rawValue) variant=\(decision.audioVariant.rawValue) language=\(transcription.language ?? "unknown") attempts=\(decision.attempts) (\(String(format: "%.1f", batch.duration))s)", category: .processing)
 
         } catch {
+            try BackgroundProcessingContext.checkCancellation()
+            if let media = persistedBatch.verifiedQualityMedia, !media.isCurrent() {
+                throw PendingAudioCompletionError.unreadableExcerpt(media.rowID)
+            }
             throw error
         }
     }
@@ -1122,7 +1201,7 @@ public actor AudioProcessingManager {
     }
 
     private func reuseNativeFirstPass(_ persisted: PersistedAudioBatch, decoded: AudioBatch) async throws -> Bool {
-        guard governor != nil, let pending = persisted.pendingRecord, !pending.needsFirstPassRepair,
+        guard governor != nil, let pending = persisted.pendingRecord, pending.windowedExcerpt == nil, !pending.needsFirstPassRepair,
               let proof = nativeFirstPassBatches.removeValue(forKey: pending.id) else { return false }
         nativeFirstPassOrder.removeAll { $0 == pending.id }
         guard let provider = nativeFirstPassProvider, let url = persisted.savedBatchURL,
@@ -1154,7 +1233,8 @@ public actor AudioProcessingManager {
         guard try await queries.updatePendingRawBatchOutcome(pending, text: text,
             transcriptStatus: transcriptStatus, detectedLanguage: detectedLanguage,
             audioVariant: audioVariant, qualityFlags: qualityFlags,
-            cancellation: BackgroundProcessingContext.permit?.cancellation) else {
+            cancellation: BackgroundProcessingContext.permit?.cancellation,
+            verifiedExcerptMedia: persisted.verifiedQualityMedia) else {
             throw PendingAudioCompletionError.staleRow
         }
         // An uncertain but retained first pass is still evidence. Later repair may improve it.
