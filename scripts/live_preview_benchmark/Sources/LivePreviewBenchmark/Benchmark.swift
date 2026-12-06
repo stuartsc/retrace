@@ -229,11 +229,17 @@ actor Observations {
         let metal = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_METAL"] == "1"
         let model = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"].map { URL(fileURLWithPath: $0) }
         // Only this disposable process reads these trial defaults. A replay never changes the installed app.
+        let requestedExcerpts = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_EXCERPTS"]
+        let excerptMode = requestedExcerpts.flatMap(ExcerptReplayMode.init(rawValue:))
+        guard requestedExcerpts == nil || (conversation && excerptMode != nil) else { throw FixtureError.invalidInput }
         UserDefaults.standard.setVolatileDomain([LivePreviewDecoderSelection.metalTrialKey: metal,
-            LivePreviewDecoderSelection.localModelKey: metal ? (model?.path ?? "") : ""], forName: UserDefaults.argumentDomain)
+            LivePreviewDecoderSelection.localModelKey: metal ? (model?.path ?? "") : "",
+            "liveMicrophoneDraftTrialEnabled": true, WindowedRecordingExcerpts.preferenceKey: excerptMode != nil],
+            forName: UserDefaults.argumentDomain)
         let oracleURL = URL(fileURLWithPath: args[0])
         let oracle = try JSONDecoder().decode(Oracle.self, from: Data(contentsOf: oracleURL))
-        let pcm = try load(oracle, at: oracleURL.deletingLastPathComponent())
+        let original = try load(oracle, at: oracleURL.deletingLastPathComponent())
+        let pcm = try excerptMode?.prepare(original) ?? original
         let tracks: [AudioSource] = [.microphone, .system]
         let locale = Locale(identifier: "en-AU")
         let module = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults],
@@ -248,7 +254,7 @@ actor Observations {
         var decoder: DecoderReceipt?
         if fallback || conversation {
             (reports, workload, decoder) = try await controllerReplay(pcm, oracle: oracle, forcedMacRefusal: fallback,
-                                                                      metal: metal, model: model)
+                                                                      metal: metal, model: model, excerptMode: excerptMode)
         } else { reports = await withTaskGroup(of: TrackReport.self) { group in
             for (channel, track) in tracks.enumerated() {
                 group.addTask {
@@ -267,7 +273,8 @@ actor Observations {
         let receipt = Receipt(measuredAt: measuredAt, appIdentity: Bundle.main.bundleIdentifier ?? "unbundled",
             processName: ProcessInfo.processInfo.processName, os: ProcessInfo.processInfo.operatingSystemVersionString,
             nativeEngineAvailable: SpeechTranscriber.isAvailable, nativeModuleStatus: String(describing: status),
-            engine: conversation ? "productionDualSource" : (fallback ? "localWindowedWhisperForcedRefusal" : "nativeStreaming"),
+            engine: excerptMode != nil ? "dualSourceWindowedExcerptReplay" :
+                (conversation ? "productionDualSource" : (fallback ? "localWindowedWhisperForcedRefusal" : "nativeStreaming")),
             windowedMetalRequested: metal, windowedDecoder: decoder,
             localeListedInstalled: installed,
             localeReservedForIdentity: reserved, fixtureSHA256: oracle.fileSHA256, sampleRate: oracle.sampleRate, sources: reports, workload: workload)
@@ -282,27 +289,37 @@ actor Observations {
         FileHandle.standardOutput.write(Data([0x0a]))
     }
 
-    static func controllerReplay(_ pcm: [Data], oracle: Oracle, forcedMacRefusal: Bool, metal: Bool, model: URL?) async throws
+    static func controllerReplay(_ pcm: [Data], oracle: Oracle, forcedMacRefusal: Bool, metal: Bool, model: URL?,
+                                 excerptMode: ExcerptReplayMode?) async throws
         -> ([TrackReport], PreviewWorkloadReceipt?, DecoderReceipt?) {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         let thermal = ProcessInfo.processInfo.thermalState
         await governor.updateEnvironment(.init(idleSeconds: 0, lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             pressureAllowsProcessing: thermal == .nominal || thermal == .fair))
+        let workload: PreviewWorkload?
+        do {
+            workload = forcedMacRefusal ? nil : try await PreviewWorkload.start(pcm: pcm, governor: governor, excerptMode: excerptMode)
+        } catch {
+            await governor.close()
+            throw error
+        }
         let owner: LiveTranscriptionController
         let fixtureModel = metal ? nil : model
         if forcedMacRefusal {
             owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: fixtureModel, sourceIdleTimeout: .seconds(75),
                 retryInterval: .seconds(120), changed: {}, makeSystemRecognizer: { RefusedNative() })
             await owner.setMicrophoneEnabled(false)
+        } else if let excerpts = workload?.excerpts {
+            // Exercise the actual local decoder even on machines with native speech assets installed.
+            owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: fixtureModel,
+                savedWindows: excerpts.ledger, sourceIdleTimeout: .seconds(75), changed: {},
+                makeSystemRecognizer: { throw VoiceRecognitionError.missingAssets }, nativeSpeechAssetsInstalled: { false },
+                makeRecognizer: { throw VoiceRecognitionError.missingAssets })
         } else {
             owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: fixtureModel, sourceIdleTimeout: .seconds(75),
                 changed: {})
         }
-        var workload: PreviewWorkload?
         do {
-            if !forcedMacRefusal {
-                workload = try await PreviewWorkload.start(pcm: pcm, governor: governor)
-            }
             await owner.setSystemAudioEnabled(true)
             await owner.setRecording(true)
             await owner.setEnabled(true)
@@ -311,7 +328,7 @@ actor Observations {
                                                    oracle: oracle, workload: workload)
             let runtime = await owner.windowedDecoderStatus()
             let decoder = runtime.map { DecoderReceipt($0, requested: model, throughSettings: fixtureModel == nil) }
-            let load = try await workload?.finish()
+            let load = try await workload?.finish(snapshot: await owner.snapshot())
             await owner.close()
             await governor.close()
             return (reports, load, decoder)
@@ -327,8 +344,10 @@ actor Observations {
                                        pcm: [Data], oracle: Oracle, workload: PreviewWorkload?) async throws -> [TrackReport] {
         let clock = ContinuousClock(), began = clock.now, start = AudioCaptureClock.nowNanos()
         let stream = await owner.updates()
+        let frames = pcm[0].count / 2
         let observers = sources.map { source in
-            Observations(source: source, labels: oracle.utterances.filter { $0.source == source.rawValue }, origin: start)
+            Observations(source: source, labels: oracle.utterances.filter { $0.source == source.rawValue && $0.onsetFrame < frames },
+                         origin: start)
         }
         let observation = Task {
             for await snapshot in stream {
@@ -340,7 +359,6 @@ actor Observations {
         }
         let generation = UUID(), continuity = sources.map { _ in UUID() }, wall = Date()
         let authoredPlayback = NativeMutationFence()
-        let frames = oracle.frames
         var frame = 0
         do {
             while frame < frames {
@@ -364,6 +382,7 @@ actor Observations {
             }
             // Ending the authored input lets the normal recording pipeline flush both AAC tails.
             workload?.finishInput()
+            try await workload?.observeSavedExcerpts()
             // A recognition task can still be processing audio after the last input packet.
             // Always retain the slow or missing observations in the result.
             let deadline = clock.now.advanced(by: .seconds(45))

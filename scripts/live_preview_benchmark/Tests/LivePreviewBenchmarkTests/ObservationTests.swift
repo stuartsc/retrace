@@ -4,6 +4,18 @@ import XCTest
 @testable import LivePreviewBenchmark
 
 final class ObservationTests: XCTestCase {
+    func testDecodedSignalMatchesItsAuthoredChannelAndRejectsSilenceAndSwaps() throws {
+        let mic: [Int16] = [1500, -1000, 500, 750, 1000, -800]
+        let mac: [Int16] = [-600, 700, 700, -550, 400, 1000]
+        let similar: [Int16] = [1480, -1010, 505, 754, 990, -785]
+        let original = mic.withUnsafeBytes { Data($0) }, other = mac.withUnsafeBytes { Data($0) }
+        let match = try XCTUnwrap(similar.withUnsafeBufferPointer { ExcerptAudioMatch.compare($0, source: original, other: other) })
+        XCTAssertGreaterThan(match.sourceCosine, 0.99)
+        XCTAssertNil(mac.withUnsafeBufferPointer { ExcerptAudioMatch.compare($0, source: original, other: other) })
+        let silence = [Int16](repeating: 0, count: mic.count)
+        XCTAssertNil(silence.withUnsafeBufferPointer { ExcerptAudioMatch.compare($0, source: original, other: other) })
+    }
+
     func testCorrectionsKeepTheirActualArrivalAndTheSameAcousticOpening() async throws {
         let label = Oracle.Utterance(source: "microphone", ordinal: 0, text: "approve the payment",
                                      onsetFrame: 8_000, endFrame: 48_000)

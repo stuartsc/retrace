@@ -11,6 +11,7 @@ struct PreviewWorkloadReceipt: Encodable {
     let finalPending: Int
     let qualityModelLoad: String
     let recordedFrames: [String: Int64]
+    let savedExcerpts: SavedExcerptReplayReceipt?
 }
 
 /// The pending queue, failing model, AAC writer and preview share the normal governor.
@@ -24,10 +25,14 @@ final class PreviewWorkload {
     private let processing: Task<Void, Never>
     private let initialPending: Int
     private let expectedFrames: [String: Int64]
+    private let referencePCM: [AudioSource: Data]?
+    let excerpts: WindowedExcerptReplay?
+    private var lastCaptureOffer: [AudioSource: UInt64] = [:]
+    private var earlySearch: [AudioSource: ExcerptSearchObservation] = [:]
 
     private init(root: URL, database: DatabaseManager, queries: AudioTranscriptionQueries, files: RecordedFiles,
                  input: AsyncStream<CapturedAudio>.Continuation, processing: Task<Void, Never>, initialPending: Int,
-                 expectedFrames: [String: Int64]) {
+                 expectedFrames: [String: Int64], excerpts: WindowedExcerptReplay?, referencePCM: [AudioSource: Data]?) {
         self.root = root
         self.database = database
         self.queries = queries
@@ -36,14 +41,17 @@ final class PreviewWorkload {
         self.processing = processing
         self.initialPending = initialPending
         self.expectedFrames = expectedFrames
+        self.excerpts = excerpts
+        self.referencePCM = referencePCM
     }
 
-    static func start(pcm: [Data], governor: BackgroundProcessingGovernor) async throws -> PreviewWorkload {
+    static func start(pcm: [Data], governor: BackgroundProcessingGovernor,
+                      excerptMode: ExcerptReplayMode?) async throws -> PreviewWorkload {
         let tracks: [AudioSource] = [.microphone, .system]
-        // The fixture fits in one shutdown-tail recording per source. Longer fixtures
-        // need explicit overlap accounting before decoded counts can be compared.
+        // One complete recording or one shutdown tail per source. The recorder
+        // avoids writing an extra file for a carried overlap with no new input.
         guard pcm.count == tracks.count,
-              pcm.allSatisfy({ !$0.isEmpty && $0.count.isMultiple(of: 2) && $0.count < 15 * 32_000 }) else {
+              pcm.allSatisfy({ !$0.isEmpty && $0.count.isMultiple(of: 2) && $0.count <= 15 * 32_000 }) else {
             throw FixtureError.invalidInput
         }
         let expectedFrames = Dictionary(uniqueKeysWithValues: zip(tracks, pcm).map {
@@ -78,10 +86,22 @@ final class PreviewWorkload {
                 audioWriter: writer, governor: governor, config: .init(maxBufferDuration: 15), onPersistedBatch: { receipt in
                     await files.add(receipt)
                 })
+            var excerpts: WindowedExcerptReplay?
+            if let excerptMode {
+                guard UserDefaults.standard.bool(forKey: WindowedRecordingExcerpts.preferenceKey) else {
+                    throw FixtureError.invalidInput
+                }
+                let replay = try await WindowedExcerptReplay(mode: excerptMode, database: database, storageRoot: root)
+                guard await worker.setWindowedExcerptProvider(when: {
+                    replay.ledger.isEnabled && UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled")
+                }, { recording, pcm in replay.take(recording, originalPCM: pcm) }) else { throw FixtureError.invalidInput }
+                excerpts = replay
+            }
             let (stream, input) = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(128))
             let processing = Task { await worker.startProcessing(audioStream: stream) }
             return PreviewWorkload(root: root, database: database, queries: queries, files: files, input: input,
-                                   processing: processing, initialPending: count, expectedFrames: expectedFrames)
+                                   processing: processing, initialPending: count, expectedFrames: expectedFrames, excerpts: excerpts,
+                                   referencePCM: excerpts == nil ? nil : Dictionary(uniqueKeysWithValues: zip(tracks, pcm)))
         } catch {
             try? await database.close()
             try? FileManager.default.removeItem(at: root)
@@ -90,19 +110,34 @@ final class PreviewWorkload {
     }
 
     func offer(_ packet: CapturedAudio) throws {
+        if excerpts != nil { lastCaptureOffer[packet.source] = AudioCaptureClock.nowNanos() }
         guard case .enqueued = input.yield(packet) else { throw VoiceRecognitionError.droppedInput }
     }
 
     func finishInput() { input.finish() }
 
-    func finish() async throws -> PreviewWorkloadReceipt {
+    /// Observe as soon as both recordings and any reserved excerpt writes have
+    /// drained. Later inference is allowed to finish independently.
+    func observeSavedExcerpts() async throws {
+        guard let excerpts else { return }
+        await processing.value
+        for entry in await files.entries {
+            guard let offer = lastCaptureOffer[entry.source] else { throw FixtureError.invalidInput }
+            earlySearch[entry.source] = try await excerpts.search(entry, queries: queries, lastCaptureOffer: offer)
+        }
+    }
+
+    func finish(snapshot: LiveTranscriptionSnapshot) async throws -> PreviewWorkloadReceipt {
         finishInput()
         await processing.value
         let finalPending = try await queries.getPendingAudioSummary().pendingCountLowerBound
-        let frames = try await files.decodedFrames()
+        let (frames, matches) = try await files.decode(referencePCM: referencePCM)
         guard frames == expectedFrames else { throw FixtureError.incompleteRecording }
+        let savedExcerpts = try await excerpts?.finish(entries: await files.entries, early: earlySearch, decodedAudio: matches,
+            snapshot: snapshot, queries: queries)
         let receipt = PreviewWorkloadReceipt(initialPending: initialPending, finalPending: finalPending,
-                                             qualityModelLoad: "modelLoadFailed", recordedFrames: frames)
+                                             qualityModelLoad: "modelLoadFailed", recordedFrames: frames, savedExcerpts: savedExcerpts)
+        await excerpts?.adapter.shutdown()
         try await database.close()
         try FileManager.default.removeItem(at: root)
         return receipt
@@ -111,6 +146,7 @@ final class PreviewWorkload {
     func close() async {
         finishInput()
         await processing.value
+        await excerpts?.adapter.shutdown()
         try? await database.close()
         try? FileManager.default.removeItem(at: root)
     }
@@ -119,10 +155,11 @@ final class PreviewWorkload {
         var entries: [PersistedAudioBatchReceipt] = []
         func add(_ receipt: PersistedAudioBatchReceipt) { entries.append(receipt) }
 
-        func decodedFrames() throws -> [String: Int64] {
+        func decode(referencePCM: [AudioSource: Data]?) throws -> ([String: Int64], [AudioSource: ExcerptAudioMatch]) {
             var result: [String: Int64] = [:]
+            var matches: [AudioSource: ExcerptAudioMatch] = [:]
             for entry in entries {
-                let file = try AVAudioFile(forReading: entry.fileURL)
+                let file = try AVAudioFile(forReading: entry.fileURL, commonFormat: .pcmFormatInt16, interleaved: false)
                 guard result[entry.source.rawValue] == nil, file.processingFormat.channelCount == 1,
                       file.processingFormat.sampleRate == 16_000, file.length > 0, file.length <= 16_000 * 15,
                       let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
@@ -131,8 +168,17 @@ final class PreviewWorkload {
                 }
                 try file.read(into: buffer)
                 result[entry.source.rawValue] = Int64(buffer.frameLength)
+                if let referencePCM {
+                    guard let channel = buffer.int16ChannelData?[0], let intended = referencePCM[entry.source],
+                          let other = referencePCM[entry.source == .system ? .microphone : .system],
+                          let match = ExcerptAudioMatch.compare(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)),
+                                                               source: intended, other: other) else {
+                        throw FixtureError.incompleteRecording
+                    }
+                    matches[entry.source] = match
+                }
             }
-            return result
+            return (result, matches)
         }
     }
 }

@@ -2,9 +2,11 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,14 +28,90 @@ def snapshot_model(source_path, destination):
             checksum.update(chunk)
     return checksum.hexdigest()
 
+def finite(value):
+    return type(value) in (float, int) and math.isfinite(value)
 
-def checked_receipt(receipt, mode, metal, model_digest):
+
+def check_excerpt_track(track, frames):
+    fields = {"search", "outcome", "decodedAudioMatch", "nonemptyWindowsReturnedAfterLookup", "firstLateWindowMilliseconds"}
+    if not isinstance(track, dict) or track.keys() - fields:
+        raise ValueError("Invalid excerpt result")
+    search, audio = track.get("search"), track.get("decodedAudioMatch")
+    allowed = {"source", "rawRecordingID", "recordedFrames", "encodedSHA256", "actualSearchTerm", "matchedReferenceTerm",
+               "savedText", "passStage", "provisional", "commitToExactSearchLowerMilliseconds", "commitToExactSearchUpperMilliseconds"}
+    if (not isinstance(search, dict) or search.keys() - allowed or search.get("recordedFrames") != frames
+            or type(search.get("rawRecordingID")) is not int or search["rawRecordingID"] <= 0
+            or not re.fullmatch(r"[0-9a-f]{64}", str(search.get("encodedSHA256", "")))):
+        raise ValueError("Invalid recording excerpt identity")
+    if not isinstance(audio, dict) or audio.keys() != {"sourceCosine", "otherTrackCosine"}:
+        raise ValueError("Recording excerpt requires decoded audio confirmation")
+    actual, peer = audio["sourceCosine"], audio["otherTrackCosine"]
+    if not (finite(actual) and finite(peer) and 0.85 <= actual <= 1 + 1e-10 and -1 - 1e-10 <= peer <= 1 + 1e-10
+            and actual - peer >= 0.20):
+        raise ValueError("Decoded recording does not match its authored track")
+    count, first = track.get("nonemptyWindowsReturnedAfterLookup"), track.get("firstLateWindowMilliseconds")
+    if (type(count) is not int or not 0 <= count <= 16
+            or (count == 0 and first is not None) or (count > 0 and not (finite(first) and first > 0))):
+        raise ValueError("Late-window evidence is inconsistent")
+    text, term, reference = search.get("savedText"), search.get("actualSearchTerm"), search.get("matchedReferenceTerm")
+    lower, upper = search.get("commitToExactSearchLowerMilliseconds"), search.get("commitToExactSearchUpperMilliseconds")
+    outcomes = {"correctSourceSearchAndRecording", "savedTextMissingFromIndex", "lateWordsStayedLiveOnly",
+                "noEligibleOrObservedLateWindow"}
+    outcome = track.get("outcome")
+    if outcome not in outcomes:
+        raise ValueError("Unknown excerpt outcome")
+    if outcome in {"correctSourceSearchAndRecording", "savedTextMissingFromIndex"}:
+        if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 16_384 or "\x00" in text
+                or search.get("passStage") != "preview" or search.get("provisional") is not True):
+            raise ValueError("Saved excerpts must be provisional recording text")
+    elif (text is not None or search.get("passStage") is not None or search.get("provisional") is not False
+          or (outcome == "lateWordsStayedLiveOnly") != (count > 0)):
+        raise ValueError("Unsaved excerpt claims unsupported evidence")
+    if outcome == "correctSourceSearchAndRecording":
+        reference_terms = ({"approve", "purple", "banana", "courier"} if search.get("source") == "microphone"
+                           else {"disapprove", "invoice", "seven", "7", "dollars", "keira"})
+        if (not isinstance(term, str) or not term or term not in re.findall(r"[^\W_]+", text.lower())
+                or reference != (term if term in reference_terms else None)
+                or not (finite(lower) and finite(upper) and 0 <= lower <= upper)):
+            raise ValueError("Successful search requires a recognised term and valid timing bounds")
+    elif any(value is not None for value in (term, reference, lower, upper)):
+        raise ValueError("Missing search results cannot have successful search timings")
+    return search
+
+
+def checked_receipt(receipt, mode, metal, model_digest, excerpt_mode=None):
     engines = {"native": "nativeStreaming", "windowed": "localWindowedWhisperForcedRefusal",
                "conversation": "productionDualSource"}
+    expected_engine = "dualSourceWindowedExcerptReplay" if excerpt_mode else engines[mode]
     if (not isinstance(receipt, dict) or {"previewModelSHA256", "requestedPreviewModelSHA256", "signing"} & receipt.keys()
-            or receipt.get("schemaVersion") != 3 or receipt.get("engine") != engines[mode]
+            or receipt.get("schemaVersion") != 3 or receipt.get("engine") != expected_engine
             or receipt.get("windowedMetalRequested") is not metal):
         raise ValueError("Replay receipt does not match the requested controls")
+    workload = receipt.get("workload") or {}
+    if not isinstance(workload, dict):
+        raise ValueError("Invalid recording workload")
+    excerpts = workload.get("savedExcerpts")
+    if excerpt_mode:
+        frames = {"full-recording": 240_000, "stop-at-first-window": 19_200}[excerpt_mode]
+        oracle = json.loads(ORACLE.read_bytes())
+        if (mode != "conversation" or not isinstance(excerpts, dict) or excerpts.get("mode") != excerpt_mode
+                or excerpts.keys() != {"mode", "searchPath", "tracks"}
+                or excerpts["searchPath"] != "Timeline native full-text search and exact selection"
+                or receipt.get("visibleDraws") != 0 or receipt.get("fixtureSHA256") != oracle["fileSHA256"]
+                or receipt.get("sampleRate") != 16_000 or workload.get("initialPending") != 500
+                or workload.get("finalPending") != 502 or workload.get("qualityModelLoad") != "modelLoadFailed"
+                or workload.get("recordedFrames") != {"microphone": frames, "system": frames}):
+            raise ValueError("Recording excerpt controls do not match the workload")
+        tracks = excerpts.get("tracks")
+        if not isinstance(tracks, list) or len(tracks) != 2:
+            raise ValueError("Both recording excerpt results are required")
+        searches = [check_excerpt_track(track, frames) for track in tracks]
+        if ({result.get("source") for result in searches} != {"microphone", "system"}
+                or len({result["rawRecordingID"] for result in searches}) != 2
+                or len({result["encodedSHA256"] for result in searches}) != 2):
+            raise ValueError("Recording excerpt results must identify the two saved sources")
+    elif excerpts is not None:
+        raise ValueError("Unrequested recording excerpt workload")
     decoder = receipt.get("windowedDecoder")
     if decoder is not None:
         route = "fixtureOverride" if model_digest and not metal else "audioSettings"
@@ -59,9 +137,13 @@ def main():
     parser.add_argument("--metal-preview", action="store_true",
                         help="Opt the isolated windowed recogniser into its native Metal trial")
     parser.add_argument("--preview-model", type=Path, help="Existing local GGML file for the fallback comparison")
+    parser.add_argument("--recording-excerpts", choices=("full-recording", "stop-at-first-window"),
+                        help="Exercise one post-save provisional excerpt lookup on each signed, authored conversation track")
     args = parser.parse_args()
     if args.inventory_only and (args.only or args.metal_preview or args.preview_model):
         parser.error("Replay options require --binary")
+    if args.recording_excerpts and (args.inventory_only or args.only != "conversation"):
+        parser.error("Recording excerpt workloads require --binary and --only conversation")
     if args.only == "native" and (args.preview_model or args.metal_preview):
         parser.error("Native Apple recognition does not use a Whisper model or the Metal trial")
     if args.preview_model and not args.preview_model.is_file():
@@ -124,6 +206,8 @@ def main():
                            RETRACE_LIVE_PREVIEW_FIXTURE_METAL="1" if args.metal_preview and mode_name != "native" else "0")
                 if model_digest and mode_name != "native":
                     env["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"] = str(model_snapshot)
+                if args.recording_excerpts:
+                    env["RETRACE_LIVE_PREVIEW_FIXTURE_EXCERPTS"] = args.recording_excerpts
                 command = ["/usr/bin/nice", "-n", "15", str(binary), str(ORACLE)]
                 if mode_name != "native":
                     command.append("--" + mode_name)
@@ -133,7 +217,7 @@ def main():
                     raise SystemExit(f"{mode_name} replay failed to finish") from None
                 receipt = checked_receipt(json.loads(generated.read_bytes()), mode_name,
                                           args.metal_preview and mode_name != "native",
-                                          model_digest if mode_name != "native" else None)
+                                          model_digest if mode_name != "native" else None, args.recording_excerpts)
             receipt["signing"] = {"teamIdentifier": team, "binarySHA256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                                   "bundleVerifiedDeepStrict": True}
             with report.open("x") as fh:

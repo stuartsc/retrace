@@ -39,6 +39,14 @@ python3 scripts/live_preview_benchmark/generate_fixture.py "$(mktemp -d)"
 
 The receipts and labelled WAV are in `docs/fixtures/live-preview-onset/`. The separate `whisper-context-20261203.json` records eight isolated synthetic fragments per encoder setting. It includes the original sample ranges, pinned model and library hashes, decoder settings and native output. Shortening the encoder context changed “invoice” to “voice”, produced “argument” over a previously empty fragment and made one marker fragment take over seven seconds. The production fallback retains the existing decoder settings.
 
+## Searchable recording excerpts
+
+Add `--only conversation --recording-excerpts full-recording` to the signed replay command to verify that both local Whisper streams produce a searchable excerpt. The replay uses an unavailable Apple recogniser, the real shared local decoder, 500 outstanding recordings and a failed quality worker. It pads the pinned WAV with digital silence until both sources reach their first 15-second save. The independent excerpt setting is enabled in the disposable process. The fixture tests one recording on each track.
+
+The recording pipeline takes its snapshot of eligible windows at the ordinary post-insert boundary. The fixture searches the words Whisper actually returned and resolves each matching Timeline selection. It checks the selected media digest, frame count and decoded waveform against the intended and opposite source. The receipt records any matched reference term separately. The lower and upper timing bounds measure from the post-save snapshot and the final capture offer respectively to the first exact search selection. Speech onset to the Live callback has a separate measurement.
+
+In a fresh output directory, use `--only conversation --recording-excerpts stop-at-first-window` to measure words arriving after the initial save. The fixture stops feeding both tracks at 19,200 samples and flushes the recorder while the Live permission stays active. It reports a proven late return only when a nonempty result for this same range has a native return timestamp after the post-save snapshot. It checks the actual late words against the index. A missing observation stays indeterminate. Both workloads use the Mac-audio admission grant for their authored playback.
+
 ## Retained 3 December run
 
 The signed background executable on the M1 Max reported the exact en-AU timed Apple transcriber as `supported`. The Australian locale also appeared in Apple's installed-locale list. Neither source submitted frames to that unavailable module.
