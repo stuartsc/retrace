@@ -1,6 +1,6 @@
 # Live conversation delivery
 
-3 December 2026
+6 December 2026
 
 The first release must show words from the microphone and permitted Mac audio
 while recording continues. A broken quality worker or a long transcription
@@ -13,6 +13,14 @@ speech onset to the first visible words for each source at p95 under two
 seconds with 500 pending recordings and a failed quality worker. Report missing
 previews and cold, warm, rollover and fallback cases separately. Check eligible
 saved drafts become searchable within two seconds of recording commit.
+
+## 6 December live preview work
+
+The signed background baseline on this M1 Max measured 18.96 and 29.42 seconds to the two Mac-audio opening words. Apple's exact Australian English module reported that it needed preparation for the validation identity. In the first simultaneous replay, the microphone occupied the local recogniser for more than 30 seconds and Mac audio lost four opportunities to run. Neither track published either expected opening before its display window expired. All 125,113 authored samples per track survived recording and AAC decoding, with 500 older rows waiting and an independently failed quality model. This reproduced a missing preview while recording stayed healthy.
+
+The fallback now shares one model between both sources and gives a waiting source the next turn. A failed Apple capacity probe preserves the running fallback until capacity changes. CPU recognition skips shader compilation during device discovery. A separate Metal comparison reproduced the original backend's output on eight authored windows, with one shader library shared by two concurrent Metal owners. The default decoder and historical recordings retain their existing format.
+
+The optional floating captions panel subscribes to the dashboard's words. Its window is registered before text is drawn. The recorder checks window exclusions before admitting an image. The optional panel still requires a physical multi-display, Spaces, keyboard-focus and recorded-pixel check.
 
 Baseline on branch `repair/audio-delivery-20261113` at `c19fbbd`, with build
 `2611.13.2` installed:

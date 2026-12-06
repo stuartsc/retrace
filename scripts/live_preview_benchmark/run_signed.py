@@ -17,6 +17,15 @@ ORACLE = ROOT / "docs/fixtures/live-preview-onset/oracle.json"
 def run(args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
+def snapshot_model(source_path, destination):
+    """All replays in this comparison use the exact bytes counted by this digest."""
+    checksum = hashlib.sha256()
+    with source_path.open("rb") as source, destination.open("xb") as snapshot:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            snapshot.write(chunk)
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -25,9 +34,22 @@ def main():
     mode.add_argument("--inventory-only", action="store_true", help="Inspect Apple speech assets and existing permission. No audio is submitted.")
     parser.add_argument("--identity", required=True, help="Code-signing identity available to the current account")
     parser.add_argument("--output", required=True, type=Path, help="Directory for new JSON receipts")
+    parser.add_argument("--only", choices=("native", "windowed", "conversation"),
+                        help="Run one replay instead of all three")
+    parser.add_argument("--metal-preview", action="store_true",
+                        help="Opt the isolated windowed recogniser into its native Metal trial")
+    parser.add_argument("--preview-model", type=Path, help="Existing local GGML file for the fallback comparison")
     args = parser.parse_args()
+    if args.inventory_only and (args.only or args.metal_preview or args.preview_model):
+        parser.error("Replay options require --binary")
+    if args.only == "native" and (args.preview_model or args.metal_preview):
+        parser.error("Native Apple recognition does not use a Whisper model or the Metal trial")
+    if args.preview_model and not args.preview_model.is_file():
+        parser.error("The preview model must be an existing regular file")
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="retrace-preview-fixture-") as tmp:
+        model_snapshot = Path(tmp) / "preview-model.bin"
+        model_digest = snapshot_model(args.preview_model, model_snapshot) if args.preview_model else None
         app = Path(tmp) / "LivePreviewBenchmark.app"
         contents = app / "Contents"
         binary = contents / "MacOS/LivePreviewBenchmark"
@@ -66,7 +88,8 @@ def main():
         run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
         signing = run(["/usr/bin/codesign", "-dv", "--verbose=4", app], capture_output=True, text=True).stderr
         team = next((line.partition("=")[2] for line in signing.splitlines() if line.startswith("TeamIdentifier=")), None)
-        for mode_name in (("inventory",) if args.inventory_only else ("native", "windowed")):
+        modes = ("inventory",) if args.inventory_only else ((args.only,) if args.only else ("native", "windowed", "conversation"))
+        for mode_name in modes:
             report = args.output / f"{mode_name}.json"
             if report.exists():
                 raise FileExistsError(report)
@@ -75,13 +98,19 @@ def main():
                 receipt = json.loads(result.stdout)
             else:
                 generated = Path(tmp) / f"{mode_name}.json"
-                env = {**os.environ, "RETRACE_TEST_DISABLE_FILE_LOGGING": "1",
-                       "RETRACE_LIVE_PREVIEW_FIXTURE_REPORT": str(generated)}
+                env = {key: value for key, value in os.environ.items() if not key.startswith("RETRACE_")}
+                env.update(RETRACE_TEST_DISABLE_FILE_LOGGING="1",
+                           RETRACE_LIVE_PREVIEW_FIXTURE_REPORT=str(generated),
+                           RETRACE_LIVE_PREVIEW_FIXTURE_METAL="1" if args.metal_preview and mode_name != "native" else "0")
+                if model_digest and mode_name != "native":
+                    env["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"] = str(model_snapshot)
                 command = ["/usr/bin/nice", "-n", "15", str(binary), str(ORACLE)]
-                if mode_name == "windowed":
-                    command.append("--windowed")
+                if mode_name != "native":
+                    command.append("--" + mode_name)
                 run(command, env=env, stdout=subprocess.DEVNULL, timeout=95)
                 receipt = json.loads(generated.read_text())
+                if model_digest and mode_name != "native":
+                    receipt["previewModelSHA256"] = model_digest
             receipt["signing"] = {"teamIdentifier": team, "binarySHA256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                                   "bundleVerifiedDeepStrict": True}
             with report.open("x") as fh:

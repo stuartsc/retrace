@@ -23,7 +23,7 @@ struct Oracle: Decodable {
     let utterances: [Utterance]
 }
 
-enum FixtureError: Error { case invalidInput, timedOut }
+enum FixtureError: Error { case invalidInput, timedOut, requiresIsolatedDebugBuild, incompleteRecording }
 func normalized(_ value: String) -> [String] {
     value.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
 }
@@ -50,6 +50,7 @@ struct Row: Encodable {
     let referenceFirstWord: String
     let run: String
     var firstWordsSeconds: Double?
+    var firstCorrectOpeningSeconds: Double?
     var firstRecognisedFrame: Int64?
     var firstWord: String?
     var initialWordAssessment: String?
@@ -76,6 +77,8 @@ actor Observations {
     let labels: [Oracle.Utterance]
     let origin: UInt64
     var report: TrackReport
+    private var lastSpans: [UUID: VoiceRecognitionUpdate] = [:]
+    private var openingByOrdinal: [Int: (trace: UUID?, startSample: Int64)] = [:]
     init(source: AudioSource, labels: [Oracle.Utterance], origin: UInt64) {
         self.origin = origin
         self.labels = labels
@@ -83,16 +86,33 @@ actor Observations {
             rows: labels.map { Row(ordinal: $0.ordinal, referenceOnsetFrame: $0.onsetFrame,
                 referenceFirstWord: $0.words[0], run: $0.ordinal == 0 ? "cold" : "warm") })
     }
-    func observe(_ event: VoiceRecognitionEvent) {
+    /// Snapshots repeat earlier spans whenever another source or a status changes.
+    /// The controller keeps the original trace ID and timing when it revises words.
+    func observe(_ lane: LiveTranscriptionSourceSnapshot, receivedAt: UInt64) {
+        if (lane.state == .windowedPreview || lane.state == .listening), !report.ready {
+            observe(.ready, receivedAt: receivedAt)
+        }
+        for span in lane.spans {
+            guard let id = span.previewTraceID else { continue }
+            if lastSpans[id] != span {
+                observe(.update(span), receivedAt: receivedAt, isRevision: lastSpans[id] != nil)
+                lastSpans[id] = span
+            }
+        }
+    }
+
+    func observe(_ event: VoiceRecognitionEvent, receivedAt: UInt64 = AudioCaptureClock.nowNanos(), isRevision: Bool = false) {
         switch event {
         case .ready:
             report.ready = true
-            report.readySeconds = Double(AudioCaptureClock.nowNanos() - origin) / 1e9
+            if report.readySeconds == nil, receivedAt >= origin {
+                report.readySeconds = Double(receivedAt - origin) / 1e9
+            }
         case .update(let update):
             guard !normalized(update.text).isEmpty else { return }
             report.nonemptyUpdatesObserved += 1
             var matched = false
-            let now = update.timing?.partialContinuousNanos ?? AudioCaptureClock.nowNanos()
+            let now = isRevision ? receivedAt : (update.timing?.partialContinuousNanos ?? receivedAt)
             for (i, truth) in labels.enumerated() {
                 let between: (Int64) -> Bool = { frame in
                     frame >= truth.onsetFrame - 1_600 && frame < truth.endFrame
@@ -112,13 +132,25 @@ actor Observations {
                 else { continue }
                 guard let word else { continue }
                 matched = true
+                let onset = origin + UInt64(truth.onsetFrame) * 62_500
+                guard now >= onset else { continue }
+                let delay = Double(now - onset) / 1e9
+                let assessment = initialWordAssessment(word, reference: truth.words)
                 if report.rows[i].firstWord == nil {
-                    let onset = origin + UInt64(truth.onsetFrame) * 62_500
-                    guard now >= onset else { continue }
-                    report.rows[i].firstWordsSeconds = Double(now - onset) / 1e9
+                    report.rows[i].firstWordsSeconds = delay
                     report.rows[i].firstRecognisedFrame = timed != nil && start >= 0 ? start : nil
                     report.rows[i].firstWord = word
-                    report.rows[i].initialWordAssessment = initialWordAssessment(word, reference: truth.words)
+                    report.rows[i].initialWordAssessment = assessment
+                    openingByOrdinal[truth.ordinal] = (update.previewTraceID, timed?.startSample ?? update.startSample)
+                }
+                // A later window can start halfway through the same utterance. Its first
+                // word cannot correct the opening unless the recogniser links the spans.
+                guard let opening = openingByOrdinal[truth.ordinal],
+                      (opening.trace != nil && opening.trace == update.previewTraceID)
+                        || opening.startSample == (timed?.startSample ?? update.startSample) else { continue }
+                if report.rows[i].firstCorrectOpeningSeconds == nil,
+                   assessment == "correct" || assessment == "sameNumberFormatting" {
+                    report.rows[i].firstCorrectOpeningSeconds = delay
                 }
                 if update.isFinal, report.rows[i].settledFirstWord == nil { report.rows[i].settledFirstWord = word }
             }
@@ -139,7 +171,7 @@ actor Observations {
 
 @main struct Benchmark {
     struct Receipt: Encodable {
-        let schemaVersion = 1
+        let schemaVersion = 2
         let measuredAt: Date
         let appIdentity: String
         let processName: String
@@ -147,6 +179,7 @@ actor Observations {
         let nativeEngineAvailable: Bool
         let nativeModuleStatus: String
         let engine: String
+        let windowedMetalRequested: Bool
         let localeListedInstalled: Bool
         let localeReservedForIdentity: Bool
         let fixtureSHA256: String
@@ -155,15 +188,28 @@ actor Observations {
         let visibleDraws = 0
         let releaseLatencyGate = "Requires a separately observed in-window draw and a representative p95 population."
         let sources: [TrackReport]
+        let workload: PreviewWorkloadReceipt?
     }
 
     static func main() async throws {
+        #if DEBUG
+        guard ProcessInfo.processInfo.environment["RETRACE_TEST_DISABLE_FILE_LOGGING"] == "1" else {
+            throw FixtureError.requiresIsolatedDebugBuild
+        }
+        #else
+        // Release builds of Shared.Logging always persist diagnostics to the live directory.
+        throw FixtureError.requiresIsolatedDebugBuild
+        #endif
         let args = Array(CommandLine.arguments.dropFirst())
         let fallback = args.count == 2 && args.last == "--windowed"
-        guard #available(macOS 26, *), args.count == 1 || fallback else {
-            FileHandle.standardError.write(Data("Usage: RetraceLivePreviewBenchmark /path/to/oracle.json [--windowed]\n".utf8))
+        let conversation = args.count == 2 && args.last == "--conversation"
+        guard #available(macOS 26, *), args.count == 1 || fallback || conversation else {
+            FileHandle.standardError.write(Data("Usage: RetraceLivePreviewBenchmark /path/to/oracle.json [--windowed|--conversation]\n".utf8))
             throw FixtureError.invalidInput
         }
+        let metal = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_METAL"] == "1"
+        // Only this disposable process reads these trial defaults. A replay never changes the installed app.
+        UserDefaults.standard.setVolatileDomain(["livePreviewMetalTrialEnabled": metal], forName: UserDefaults.argumentDomain)
         let oracleURL = URL(fileURLWithPath: args[0])
         let oracle = try JSONDecoder().decode(Oracle.self, from: Data(contentsOf: oracleURL))
         let pcm = try load(oracle, at: oracleURL.deletingLastPathComponent())
@@ -177,12 +223,9 @@ actor Observations {
         let began = ContinuousClock.now, start = AudioCaptureClock.nowNanos()
         let measuredAt = Date()
         let reports: [TrackReport]
-        if fallback {
-            guard ProcessInfo.processInfo.environment["RETRACE_TEST_DISABLE_FILE_LOGGING"] == "1" else {
-                throw FixtureError.invalidInput
-            }
-            let labels = oracle.utterances.filter { $0.source == "system" }
-            reports = [try await windowed(pcm[1], labels: labels)]
+        var workload: PreviewWorkloadReceipt?
+        if fallback || conversation {
+            (reports, workload) = try await controllerReplay(pcm, oracle: oracle, forcedMacRefusal: fallback)
         } else { reports = await withTaskGroup(of: TrackReport.self) { group in
             for (channel, track) in tracks.enumerated() {
                 group.addTask {
@@ -200,9 +243,11 @@ actor Observations {
         } }
         let receipt = Receipt(measuredAt: measuredAt, appIdentity: Bundle.main.bundleIdentifier ?? "unbundled",
             processName: ProcessInfo.processInfo.processName, os: ProcessInfo.processInfo.operatingSystemVersionString,
-            nativeEngineAvailable: SpeechTranscriber.isAvailable, nativeModuleStatus: String(describing: status), engine: fallback ? "localWindowedWhisperForcedRefusal" : "nativeStreaming",
+            nativeEngineAvailable: SpeechTranscriber.isAvailable, nativeModuleStatus: String(describing: status),
+            engine: conversation ? "productionDualSource" : (fallback ? "localWindowedWhisperForcedRefusal" : "nativeStreaming"),
+            windowedMetalRequested: metal,
             localeListedInstalled: installed,
-            localeReservedForIdentity: reserved, fixtureSHA256: oracle.fileSHA256, sampleRate: oracle.sampleRate, sources: reports)
+            localeReservedForIdentity: reserved, fixtureSHA256: oracle.fileSHA256, sampleRate: oracle.sampleRate, sources: reports, workload: workload)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -214,77 +259,124 @@ actor Observations {
         FileHandle.standardOutput.write(Data([0x0a]))
     }
 
-    static func windowed(_ pcm: Data, labels: [Oracle.Utterance]) async throws -> TrackReport {
-        // Run the actual governor in a controlled active-user environment and
-        // the actual fallback selected by the production controller on refusal.
+    static func controllerReplay(_ pcm: [Data], oracle: Oracle, forcedMacRefusal: Bool) async throws
+        -> ([TrackReport], PreviewWorkloadReceipt?) {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         let thermal = ProcessInfo.processInfo.thermalState
         await governor.updateEnvironment(.init(idleSeconds: 0, lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             pressureAllowsProcessing: thermal == .nominal || thermal == .fair))
-        let owner = LiveTranscriptionController(previewGovernor: governor, sourceIdleTimeout: .seconds(75), retryInterval: .seconds(120),
-                                               changed: {}, makeSystemRecognizer: { RefusedNative() })
-        await owner.setMicrophoneEnabled(false)
-        await owner.setSystemAudioEnabled(true)
-        await owner.setRecording(true)
-        await owner.setEnabled(true)
-        let clock = ContinuousClock(), began = clock.now, start = AudioCaptureClock.nowNanos()
-        let observations = Observations(source: .system, labels: labels, origin: start)
-        let stream = await owner.updates()
-        let observation = Task {
-            var seen = Set<UUID>()
-            for await value in stream {
-                guard let lane = value.sources[.system] else { continue }
-                if lane.state == .windowedPreview, !(await observations.report.ready) { await observations.observe(.ready) }
-                for span in lane.spans {
-                    guard let id = span.previewTraceID, seen.insert(id).inserted else { continue }
-                    await observations.observe(.update(span))
-                }
-            }
+        let owner: LiveTranscriptionController
+        let model = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"].map { URL(fileURLWithPath: $0) }
+        if forcedMacRefusal {
+            owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: model, sourceIdleTimeout: .seconds(75),
+                retryInterval: .seconds(120), changed: {}, makeSystemRecognizer: { RefusedNative() })
+            await owner.setMicrophoneEnabled(false)
+        } else {
+            owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: model, sourceIdleTimeout: .seconds(75),
+                changed: {})
         }
-        let generation = UUID(), continuity = UUID(), wall = Date()
-        let authoredPlayback = NativeMutationFence()
-        var frame = 0
+        var workload: PreviewWorkload?
         do {
-            while frame < pcm.count / 2 {
-                let n = min(800, pcm.count / 2 - frame)
-                try await clock.sleep(until: began.advanced(by: .seconds(Double(frame + n) / 16_000)))
-                let id = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: Int64(frame),
-                    sampleCount: Int64(n), sampleRate: 16_000, approximateOrigin: wall)
-                let anchor = AudioCaptureClockAnchor(sampleContinuousNanos: start + UInt64(frame) * 62_500,
-                    callbackContinuousNanos: AudioCaptureClock.nowNanos(), uncertaintyNanos: 0, nativePresentationValue: Int64(frame),
-                    nativePresentationTimescale: 16_000, nativeSampleRate: 16_000, nativeFrameCount: n)
-                owner.input.offer(.init(timestamp: wall.addingTimeInterval(Double(frame)/16_000),
-                    audioData: pcm.subdata(in: frame*2..<(frame+n)*2), duration: Double(n)/16_000, source: .system,
-                    sampleIdentity: id, clockAnchor: anchor, systemAudioAdmission: authoredPlayback))
-                frame += n
+            if !forcedMacRefusal {
+                workload = try await PreviewWorkload.start(pcm: pcm, governor: governor)
             }
-            // Cold vendor initialisation may take many seconds. Continue observing
-            // eventual words; the independently measured latency still includes that wait.
-            let deadline = clock.now.advanced(by: .seconds(45))
-            while clock.now < deadline {
-                let r = await observations.report
-                if r.rows.allSatisfy({ $0.firstWord != nil }), let checks = await owner.measuredWindowedPreview(),
-                   checks.inferenceCompleted == checks.inferenceStarted,
-                   checks.inferenceCompleted + checks.admissionDeferred + checks.supersededPendingWindows ==
-                        checks.speechLikeWindows { break }
-                try await Task.sleep(for: .milliseconds(100))
-            }
-        } catch {
+            await owner.setSystemAudioEnabled(true)
+            await owner.setRecording(true)
+            await owner.setEnabled(true)
+            let sources: [AudioSource] = forcedMacRefusal ? [.system] : [.microphone, .system]
+            let reports = try await replayTogether(owner: owner, sources: sources, pcm: pcm,
+                                                   oracle: oracle, workload: workload)
+            let load = try await workload?.finish()
             await owner.close()
-            await observation.value
+            await governor.close()
+            return (reports, load)
+        } catch {
+            await workload?.close()
+            await owner.close()
             await governor.close()
             throw error
         }
-        let finalState = await owner.snapshot().sources[.system]?.state.rawValue ?? "unknown"
-        let measures = await owner.measuredWindowedPreview()
-        await owner.close()
-        await observation.value
-        await governor.close()
-        var report = await observations.finish(finalState, fed: frame, attempted: true)
-        report.windowedMeasures = measures
-        return report
     }
 
+    private static func replayTogether(owner: LiveTranscriptionController, sources: [AudioSource],
+                                       pcm: [Data], oracle: Oracle, workload: PreviewWorkload?) async throws -> [TrackReport] {
+        let clock = ContinuousClock(), began = clock.now, start = AudioCaptureClock.nowNanos()
+        let stream = await owner.updates()
+        let observers = sources.map { source in
+            Observations(source: source, labels: oracle.utterances.filter { $0.source == source.rawValue }, origin: start)
+        }
+        let observation = Task {
+            for await snapshot in stream {
+                let arrived = AudioCaptureClock.nowNanos()
+                for (i, source) in sources.enumerated() {
+                    if let lane = snapshot.sources[source] { await observers[i].observe(lane, receivedAt: arrived) }
+                }
+            }
+        }
+        let generation = UUID(), continuity = sources.map { _ in UUID() }, wall = Date()
+        let authoredPlayback = NativeMutationFence()
+        let frames = oracle.frames
+        var frame = 0
+        do {
+            while frame < frames {
+                let n = min(800, frames - frame)
+                try await clock.sleep(until: began.advanced(by: .seconds(Double(frame + n) / 16_000)))
+                for (i, source) in sources.enumerated() {
+                    let id = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity[i],
+                        startSample: Int64(frame), sampleCount: Int64(n), sampleRate: 16_000, approximateOrigin: wall)
+                    let anchor = AudioCaptureClockAnchor(sampleContinuousNanos: start + UInt64(frame) * 62_500,
+                        callbackContinuousNanos: AudioCaptureClock.nowNanos(), uncertaintyNanos: 0,
+                        nativePresentationValue: Int64(frame), nativePresentationTimescale: 16_000,
+                        nativeSampleRate: 16_000, nativeFrameCount: n)
+                    let data = pcm[source == .system ? 1 : 0].subdata(in: frame * 2..<(frame+n) * 2)
+                    let packet = CapturedAudio(timestamp: wall.addingTimeInterval(Double(frame) / 16_000),
+                        audioData: data, duration: Double(n) / 16_000, source: source, sampleIdentity: id,
+                        clockAnchor: anchor, systemAudioAdmission: source == .system ? authoredPlayback : nil)
+                    try workload?.offer(packet)
+                    owner.input.offer(packet)
+                }
+                frame += n
+            }
+            // Ending the authored input lets the normal recording pipeline flush both AAC tails.
+            workload?.finishInput()
+            // A recognition task can still be processing audio after the last input packet.
+            // Always retain the slow or missing observations in the result.
+            let deadline = clock.now.advanced(by: .seconds(45))
+            while clock.now < deadline {
+                var drained = true
+                for (i, source) in sources.enumerated() {
+                    let state = await owner.snapshot().sources[source]?.state
+                    if state == .missingAssets || state == .unavailable || state == .windowedUnavailable { continue }
+                    let report = await observers[i].report
+                    if let m = await owner.measuredWindowedPreview(source: source) {
+                        drained = drained && report.rows.allSatisfy { $0.firstWord != nil } &&
+                            m.inferenceCompleted == m.inferenceStarted &&
+                            m.inferenceCompleted + m.admissionDeferred + m.supersededPendingWindows == m.speechLikeWindows
+                    } else {
+                        drained = drained && report.rows.allSatisfy { $0.settledFirstWord != nil }
+                    }
+                }
+                if drained { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        } catch {
+            observation.cancel()
+            await observation.value
+            throw error
+        }
+        let snapshot = await owner.snapshot()
+        observation.cancel()
+        await observation.value
+        var reports: [TrackReport] = []
+        for (i, source) in sources.enumerated() {
+            if let lane = snapshot.sources[source] { await observers[i].observe(lane, receivedAt: AudioCaptureClock.nowNanos()) }
+            let state = snapshot.sources[source]?.state.rawValue ?? "unknown"
+            var report = await observers[i].finish(state, fed: frame, attempted: true)
+            report.windowedMeasures = await owner.measuredWindowedPreview(source: source)
+            reports.append(report)
+        }
+        return reports
+    }
     static func load(_ oracle: Oracle, at directory: URL) throws -> [Data] {
         guard oracle.version == 1, oracle.sampleRate == 16_000, oracle.frames > 0, oracle.frames <= 16_000 * 60,
               oracle.file == "conversation.wav" else { throw FixtureError.invalidInput }

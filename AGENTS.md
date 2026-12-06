@@ -20,7 +20,7 @@ Retrace is a local-first screen recording and search application for macOS, insp
 
 ## Quick Reference
 
-The [live conversation delivery journal](docs/live-conversation-delivery.md#final-source-verification) links the 2 December source snapshot and the 3 December test, build and signing results.
+The [live conversation delivery journal](docs/live-conversation-delivery.md) records the signed preview replays, clean builds and outstanding Mac acceptance checks. The signed two-track replay uses private AAC and SQLite in `scripts/live_preview_benchmark/Sources/LivePreviewBenchmark/PreviewWorkload.swift`. Its observation tests live in `scripts/live_preview_benchmark/Tests/LivePreviewBenchmarkTests/`. The shared native fallback and its Metal device regression are documented in [the Whisper build notes](Vendors/whisper/README.md). Floating captions and capture exclusions are covered in the UI and Capture module guides.
 
 - **Live context and markers (21 October)**: [docs/live-context-markers-plan.md](docs/live-context-markers-plan.md) preserves the recovered plan and execution ledger. Work is isolated in `/Users/stuartbond/backintime-live-context` from the installed V23 recovery source. Root coordinates Shared/App/Database/UI interfaces; workspace, marker, companion and MCP acceptance are recorded separately.
 
