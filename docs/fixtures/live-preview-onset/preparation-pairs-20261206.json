@@ -1,0 +1,247 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-06",
+  "candidate": "Private GPU model preparation when the first fallback source starts",
+  "disposition": "Keep the repair branch unchanged. One matched pair improved, the other regressed.",
+  "baselineCommit": "f984aba7aabcdbdf03cce5e0124d3190552fd3b3",
+  "hardware": "Apple M1 Max, macOS 26.1 (25B78)",
+  "engine": "Retrace Swift dual-source fallback with the bundled whisper.cpp Metal backend, full encoder context",
+  "model": {
+    "family": "Whisper tiny multilingual, FP16 GGML developer conversion",
+    "upstreamSnapshot": "mlx-community/whisper-tiny-mlx@6caf9c55601caafbe6508a8b0d216bdf4783c4e8",
+    "cachedSourceWeightsSHA256": "0e03a5993d6eea43b07ee2dcc772b0e4cef5bb227257dacc24bf289387d49186",
+    "nativeModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+    "bytes": 77694699,
+    "scope": "Cached developer model, privately converted offline. No model download, distribution, or change to product defaults."
+  },
+  "fixture": {
+    "path": "docs/fixtures/live-preview-onset/conversation.wav",
+    "sourceSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+    "sampleRateHz": 16000,
+    "expectedUtterancesPerSource": 2,
+    "measurement": "Synthetic speech onset sample to the first callback with the correct opening word. Warm is the second utterance in the same process. The numeric rendering 7 is accepted for seven."
+  },
+  "method": "Four newly launched signed background fixtures in baseline A, trial A, trial B, baseline B order. The same M1 Max was also running a low-priority optimised build. Disk and OS GPU shader caches were shared across runs. All four bundles passed deep, strict signing checks. The signed validation bundle had no visible window; every run observed zero draws.",
+  "comparison": [
+    {
+      "pair": "A",
+      "variant": "baseline",
+      "utc": "2026-12-06T09:09:39Z",
+      "signedReceiptSHA256": "d05a4c631f10678fa8f8f7fb07896f138db2708df865d9ef071846cba41f3559",
+      "shaderLibrarySeconds": 0.11,
+      "sharedPreparationMilliseconds": null,
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 125113,
+          "system": 125113
+        }
+      },
+      "sources": {
+        "microphone": {
+          "inputFrames": 125113,
+          "missingPreviews": 0,
+          "governorDeferrals": 0,
+          "correctOpeningCallbacks": {
+            "cold": {
+              "word": "approve",
+              "reference": "approve",
+              "secondsFromOnset": 1.445225583
+            },
+            "warm": {
+              "word": "purple",
+              "reference": "purple",
+              "secondsFromOnset": 1.363458833
+            }
+          }
+        },
+        "system": {
+          "inputFrames": 125113,
+          "missingPreviews": 0,
+          "governorDeferrals": 0,
+          "correctOpeningCallbacks": {
+            "cold": {
+              "word": "disapprove",
+              "reference": "disapprove",
+              "secondsFromOnset": 1.379039958
+            },
+            "warm": {
+              "word": "7",
+              "reference": "seven",
+              "secondsFromOnset": 1.279893208
+            }
+          }
+        }
+      }
+    },
+    {
+      "pair": "A",
+      "variant": "trial",
+      "utc": "2026-12-06T09:09:55Z",
+      "signedReceiptSHA256": "1ac2bde204f0b0b42b872f691fbff2a2131c59b489a145b8c32504b895b1907a",
+      "shaderLibrarySeconds": 0.03,
+      "sharedPreparationMilliseconds": 774.286834,
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 125113,
+          "system": 125113
+        }
+      },
+      "sources": {
+        "microphone": {
+          "inputFrames": 125113,
+          "missingPreviews": 0,
+          "governorDeferrals": 0,
+          "correctOpeningCallbacks": {
+            "cold": {
+              "word": "approve",
+              "reference": "approve",
+              "secondsFromOnset": 0.972271333
+            },
+            "warm": {
+              "word": "purple",
+              "reference": "purple",
+              "secondsFromOnset": 1.420497792
+            }
+          }
+        },
+        "system": {
+          "inputFrames": 125113,
+          "missingPreviews": 0,
+          "governorDeferrals": 0,
+          "correctOpeningCallbacks": {
+            "cold": {
+              "word": "disapprove",
+              "reference": "disapprove",
+              "secondsFromOnset": 0.914098333
+            },
+            "warm": {
+              "word": "7",
+              "reference": "seven",
+              "secondsFromOnset": 1.257552125
+            }
+          }
+        }
+      }
+    },
+    {
+      "pair": "B",
+      "variant": "trial",
+      "utc": "2026-12-06T09:10:11Z",
+      "signedReceiptSHA256": "c853447f8fa0f2246da05d8dd5a3f2a5551079c53b8beaf97f98904624d89bc6",
+      "shaderLibrarySeconds": 0.025,
+      "sharedPreparationMilliseconds": 2618.685416,
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 125113,
+          "system": 125113
+        }
+      },
+      "sources": {
+        "microphone": {
+          "inputFrames": 125113,
+          "missingPreviews": 0,
+          "governorDeferrals": 0,
+          "correctOpeningCallbacks": {
+            "cold": {
+              "word": "approve",
+              "reference": "approve",
+              "secondsFromOnset": 2.307780875
+            },
+            "warm": {
+              "word": "purple",
+              "reference": "purple",
+              "secondsFromOnset": 1.508125125
+            }
+          }
+        },
+        "system": {
+          "inputFrames": 125113,
+          "missingPreviews": 0,
+          "governorDeferrals": 0,
+          "correctOpeningCallbacks": {
+            "cold": {
+              "word": "disapprove",
+              "reference": "disapprove",
+              "secondsFromOnset": 2.373191167
+            },
+            "warm": {
+              "word": "7",
+              "reference": "seven",
+              "secondsFromOnset": 1.102515584
+            }
+          }
+        }
+      }
+    },
+    {
+      "pair": "B",
+      "variant": "baseline",
+      "utc": "2026-12-06T09:10:28Z",
+      "signedReceiptSHA256": "1eadd3e2b5db192cfb1e7b993e3fe27a556303a112dc5ddc102ec07c802bc15a",
+      "shaderLibrarySeconds": 0.023,
+      "sharedPreparationMilliseconds": null,
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 125113,
+          "system": 125113
+        }
+      },
+      "sources": {
+        "microphone": {
+          "inputFrames": 125113,
+          "missingPreviews": 0,
+          "governorDeferrals": 0,
+          "correctOpeningCallbacks": {
+            "cold": {
+              "word": "approve",
+              "reference": "approve",
+              "secondsFromOnset": 1.410147833
+            },
+            "warm": {
+              "word": "purple",
+              "reference": "purple",
+              "secondsFromOnset": 1.494744333
+            }
+          }
+        },
+        "system": {
+          "inputFrames": 125113,
+          "missingPreviews": 0,
+          "governorDeferrals": 0,
+          "correctOpeningCallbacks": {
+            "cold": {
+              "word": "disapprove",
+              "reference": "disapprove",
+              "secondsFromOnset": 1.345727917
+            },
+            "warm": {
+              "word": "7",
+              "reference": "seven",
+              "secondsFromOnset": 1.4542395
+            }
+          }
+        }
+      }
+    }
+  ],
+  "limits": "Two first utterances and two later utterances per source for each variant. These observations cannot establish visible paint p95, speaker accuracy, real-device capture or a performance promotion. Model preparation is measured wall time, including scheduling; the cause of the slower second load was not established.",
+  "focusedValidation": {
+    "scope": "Isolated debug XCTest target containing the same App/Tests/LocalWindowedPreviewAdmissionTests.swift source and the production App/Shared/Processing package. A real explicit local tiny model exercised reuse after its temporary symlink was removed and release after idle expiry, without submitted audio. The quiet-source, missing optional permit and joined cancellation regressions used a controlled test model.",
+    "testCount": 11,
+    "failures": 0,
+    "unexpected": 0,
+    "logSHA256": "a711ec53ad58bf142e0f905b26c29e3ff0b1d309f01320ac128fd1e8208935e3"
+  }
+}

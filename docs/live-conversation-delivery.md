@@ -37,6 +37,8 @@ Both tracks decoded to exactly 125,113 saved AAC frames in each run. Each source
 
 The tiny GGML file came from a locally cached MLX snapshot. Two offline conversions produced the same SHA-256. The app keeps its existing default model. The [signed comparison](fixtures/live-preview-onset/signed-preview-comparison-20261206.json) includes each track's recorded sample count, missed openings, timings, backend request and the signed executable fingerprint.
 
+Starting the tiny model during the first recording buffer gave mixed results. In the first pair, the first microphone word improved from 1.45 to 0.97 seconds and Mac audio from 1.38 to 0.91 seconds. In the reverse-order pair, the microphone slowed from 1.41 to 2.31 seconds and Mac audio from 1.35 to 2.37 seconds. Both tracks returned every expected opening and saved every sample in all four runs. The private preloading experiment stays out of the application. [Paired measurements](fixtures/live-preview-onset/preparation-pairs-20261206.json)
+
 The laptop's separate quality-worker check returned `runtime_missing` on a disposable recording queue. The locked Python 3.11.16 environment was absent. The worker declined the job before model loading or speaker identification. This is a local observation. Readiness on the companion Mac requires its own check.
 
 Baseline on branch `repair/audio-delivery-20261113` at `c19fbbd`, with build
