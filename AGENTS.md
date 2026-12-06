@@ -20,6 +20,8 @@ Retrace is a local-first screen recording and search application for macOS, insp
 
 ## Quick Reference
 
+The [live conversation delivery journal](docs/live-conversation-delivery.md#final-source-verification) links the 2 December source snapshot and the 3 December test, build and signing results.
+
 - **Live context and markers (21 October)**: [docs/live-context-markers-plan.md](docs/live-context-markers-plan.md) preserves the recovered plan and execution ledger. Work is isolated in `/Users/stuartbond/backintime-live-context` from the installed V23 recovery source. Root coordinates Shared/App/Database/UI interfaces; workspace, marker, companion and MCP acceptance are recorded separately.
 
 **Live local trial status (22 October, 06:14 Brisbane):** signed **2610.22.5** is installed; final metadata at **4:20 after launch** verifies V23 and advancing frame/audio records. Full54 passed **1,699 tests, 20 explicit skips, zero failures**, a fresh optimized build, responsive54 and pending54b. Actual Load older increased 100→178 recordings without timeout, preserving its anchor and explicit incomplete coverage; a later unchanged page does not prove cursor progress. Installed keyboard, Return, responsive/privacy and pinned-arrival checks pass within scope; Live was left Following live. Original pending54 remains failed with unresolved attribution; its unchanged-binary rerun used longer observation intervals. Voice markers/MCP remain off and companion unconfigured. Broader gates remain in the [Live ledger](docs/live-context-markers-plan.md).

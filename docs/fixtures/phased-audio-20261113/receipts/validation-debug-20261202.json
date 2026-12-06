@@ -1,0 +1,21 @@
+{
+  "sourceManifest": "validation-source-20261202.json",
+  "steps": [
+    {
+      "stage": "debug-clean",
+      "command": [
+        "/usr/bin/nice",
+        "-n",
+        "15",
+        "/usr/bin/swift",
+        "package",
+        "--scratch-path",
+        "/Users/stuartbond/backintime-audio-delivery-20261113/.build-validation/debug",
+        "clean"
+      ],
+      "exitCode": 0,
+      "elapsedSeconds": 7.578732833000686,
+      "logPath": "/tmp/retrace-phased-debug-clean-20261202.log"
+    }
+  ]
+}

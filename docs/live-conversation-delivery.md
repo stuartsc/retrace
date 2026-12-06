@@ -159,6 +159,12 @@ input fingerprints are in
 
 ## Final source verification
 
+On 2 December, the [source manifest](fixtures/phased-audio-20261113/receipts/validation-source-20261202.json)
+recorded the sizes and SHA-256 hashes of 848 files at `c19fbbd`. The
+[debug receipt](fixtures/phased-audio-20261113/receipts/validation-debug-20261202.json)
+records one successful `swift package clean` step. Build and test results
+come from the separate runs on 3 December below.
+
 The clean debug suite at `0a03473` reported 1,867 Swift tests with 22
 skipped and zero failures. All 96 Python tests passed against the same
 source. A separate clean optimised build at `d7b713e` passed Developer ID
