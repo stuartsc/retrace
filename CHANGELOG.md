@@ -1,10 +1,14 @@
 # Updates and changelog
 
-Last updated 3 December 2026.
+Last updated 6 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
 ## Unreleased
+
+### 2026-12-06 — Live conversation on both audio tracks
+
+- Avoid compiling Metal shaders when CPU Whisper enumerates devices. A GPU recogniser loads its shader library on first use.
 
 ### 2026-12-03 — Live audio and searchable drafts
 

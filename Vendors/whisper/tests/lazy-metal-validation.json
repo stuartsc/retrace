@@ -1,0 +1,229 @@
+{
+  "schemaVersion": 1,
+  "observedUTC": "2026-12-06T08:39:00+00:00",
+  "upstreamWhisper": "4979e04f5dcaccb36057e059bbaed8a2f5288315",
+  "nativeArchitecture": "arm64",
+  "minimumMacOS": "13.0",
+  "publicSymbolCount": 169,
+  "oldMetalSHA256": "9e1049b0ce4ed957d7724a3301c40853207b5caab027aa49a69d267e6da53692",
+  "newMetalSHA256": "8eeb9f3ce2933635eaf370b7f845599b42e1dd4c66609bf390af680987a18b95",
+  "unchangedBundledLibrariesSHA256": {
+    "libggml-base.dylib": "86ae45cafc861c92f939bb28215a446a401d2cee63b947eea175f7676db4c650",
+    "libggml-blas.dylib": "b7f54577a21aba5a37b22518f60f9bc3b1f4c9438c1876759330e58fa15bb490",
+    "libggml-cpu.dylib": "f17e57d4d4df1a34a06f3b204ae4c5f762860eee2f7846c56d1d033a2792e10c",
+    "libggml.dylib": "a611b8585b2afd0ea2b72c50968115cd8384075091ca6da34ea2a3fedd07c53f",
+    "libwhisper.1.8.2.dylib": "8afb4558cb047ffced1b58e063b13b943c076118fc9ca21baa15e4afeb2ac35a",
+    "libwhisper.1.dylib": "8afb4558cb047ffced1b58e063b13b943c076118fc9ca21baa15e4afeb2ac35a",
+    "libwhisper.dylib": "8afb4558cb047ffced1b58e063b13b943c076118fc9ca21baa15e4afeb2ac35a"
+  },
+  "verification": {
+    "codesignStrict": "ad hoc staging signature verified",
+    "candidateMetalRunpath": "@loader_path",
+    "dyldVerified": true,
+    "concurrentMetalCheck": "Two separate processes each resolved Metal with ggml_backend_dev_by_name, then created two backends concurrently with ggml_backend_dev_init on that device.",
+    "metalShaderInitialisationsOnEnumeration": 0,
+    "metalShaderInitialisationsForTwoConcurrentGPUContexts": 1
+  },
+  "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+  "modelSHA256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+  "decoder": {
+    "threads": 2,
+    "encoderContext": 0,
+    "greedy": true,
+    "language": "en",
+    "sampleRate": 16000
+  },
+  "windows": [
+    {
+      "backend": "cpu",
+      "source": "microphone",
+      "frames": [
+        0,
+        19200
+      ],
+      "baselineSeconds": 11.1954,
+      "candidateSeconds": 16.093,
+      "identicalText": "Approve the payment."
+    },
+    {
+      "backend": "cpu",
+      "source": "microphone",
+      "frames": [
+        19200,
+        38400
+      ],
+      "baselineSeconds": 13.3589,
+      "candidateSeconds": 18.508,
+      "identicalText": "[BLANK_AUDIO]"
+    },
+    {
+      "backend": "cpu",
+      "source": "microphone",
+      "frames": [
+        51200,
+        76800
+      ],
+      "baselineSeconds": 12.2213,
+      "candidateSeconds": 14.891,
+      "identicalText": "Purple banana, red banana"
+    },
+    {
+      "backend": "cpu",
+      "source": "microphone",
+      "frames": [
+        76800,
+        96000
+      ],
+      "baselineSeconds": 12.2362,
+      "candidateSeconds": 14.953,
+      "identicalText": "Remember the Curia."
+    },
+    {
+      "backend": "cpu",
+      "source": "system",
+      "frames": [
+        0,
+        19200
+      ],
+      "baselineSeconds": 15.5661,
+      "candidateSeconds": 26.3247,
+      "identicalText": "Disapprove the"
+    },
+    {
+      "backend": "cpu",
+      "source": "system",
+      "frames": [
+        19200,
+        38400
+      ],
+      "baselineSeconds": 11.7273,
+      "candidateSeconds": 25.8815,
+      "identicalText": "invoice."
+    },
+    {
+      "backend": "cpu",
+      "source": "system",
+      "frames": [
+        51200,
+        76800
+      ],
+      "baselineSeconds": 12.1286,
+      "candidateSeconds": 18.512,
+      "identicalText": "$7 for kids"
+    },
+    {
+      "backend": "cpu",
+      "source": "system",
+      "frames": [
+        76800,
+        96000
+      ],
+      "baselineSeconds": 11.7209,
+      "candidateSeconds": 17.1747,
+      "identicalText": "0."
+    },
+    {
+      "backend": "metal",
+      "source": "microphone",
+      "frames": [
+        0,
+        19200
+      ],
+      "baselineSeconds": 2.1979,
+      "candidateSeconds": 0.69985,
+      "identicalText": "approve the payment"
+    },
+    {
+      "backend": "metal",
+      "source": "microphone",
+      "frames": [
+        19200,
+        38400
+      ],
+      "baselineSeconds": 0.205003,
+      "candidateSeconds": 0.607291,
+      "identicalText": "[BLANK_AUDIO]"
+    },
+    {
+      "backend": "metal",
+      "source": "microphone",
+      "frames": [
+        51200,
+        76800
+      ],
+      "baselineSeconds": 1.14497,
+      "candidateSeconds": 0.790413,
+      "identicalText": "Purple banana, red banana"
+    },
+    {
+      "backend": "metal",
+      "source": "microphone",
+      "frames": [
+        76800,
+        96000
+      ],
+      "baselineSeconds": 1.56579,
+      "candidateSeconds": 0.742405,
+      "identicalText": "Remember the Curia."
+    },
+    {
+      "backend": "metal",
+      "source": "system",
+      "frames": [
+        0,
+        19200
+      ],
+      "baselineSeconds": 0.981599,
+      "candidateSeconds": 1.2703,
+      "identicalText": "Disapprove the"
+    },
+    {
+      "backend": "metal",
+      "source": "system",
+      "frames": [
+        19200,
+        38400
+      ],
+      "baselineSeconds": 0.1911,
+      "candidateSeconds": 0.768388,
+      "identicalText": "invoice."
+    },
+    {
+      "backend": "metal",
+      "source": "system",
+      "frames": [
+        51200,
+        76800
+      ],
+      "baselineSeconds": 2.1379,
+      "candidateSeconds": 1.06855,
+      "identicalText": "$7 for kids"
+    },
+    {
+      "backend": "metal",
+      "source": "system",
+      "frames": [
+        76800,
+        96000
+      ],
+      "baselineSeconds": 0.650599,
+      "candidateSeconds": 0.458671,
+      "identicalText": "0."
+    }
+  ],
+  "scope": "One full-context run per backend and binary on eight 16 kHz slices of the authored stereo fixture. Model load and decoding were timed separately. OS cache and load differed, with a Swift build in progress during candidate decoding. These times do not measure app delivery, first paint or matched foreground performance.",
+  "modelLoadSeconds": {
+    "cpu": {
+      "before": 1.2104,
+      "candidate": 0.761386
+    },
+    "metal": {
+      "before": 26.4646,
+      "candidate": 1.57571
+    }
+  },
+  "candidateModelShaderInitialisations": {
+    "cpu": 0,
+    "metal": 1
+  }
+}

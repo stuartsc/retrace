@@ -1,0 +1,57 @@
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -484,11 +484,6 @@
+
+             strncpy(dev->props.name, [[dev->mtl_device name] UTF8String], sizeof(dev->props.name) - 1);
+
+-            dev->library = ggml_metal_library_init(dev);
+-            if (!dev->library) {
+-                GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
+-            }
+-
+             // --------------------------------------------------
+
+             // print MTL GPU family:
+@@ -566,7 +561,18 @@
+ }
+
+ ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
+-    return dev->library;
++    if (!dev->mtl_device) {
++        return NULL;
++    }
++
++    // CPU-only Whisper also enumerates this device. Compile only when a Metal
++    // context or encoder actually needs the library, once per shared device.
++    @synchronized (dev->mtl_device) {
++        if (!dev->library) {
++            dev->library = ggml_metal_library_init(dev);
++        }
++        return dev->library;
++    }
+ }
+
+ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total) {
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -108,17 +108,9 @@
+     res->dev = dev;
+     res->lib = ggml_metal_device_get_library(dev);
+     if (res->lib == NULL) {
+-        GGML_LOG_WARN("%s: the device does not have a precompiled Metal library - this is unexpected\n", __func__);
+-        GGML_LOG_WARN("%s: will try to compile it on the fly\n", __func__);
+-
+-        res->lib = ggml_metal_library_init(dev);
+-        if (res->lib == NULL) {
+-            GGML_LOG_ERROR("%s: error: failed to initialize the Metal library\n", __func__);
+-
+-            free(res);
+-
+-            return NULL;
+-        }
++        GGML_LOG_ERROR("%s: error: failed to initialize the Metal library\n", __func__);
++        free(res);
++        return NULL;
+     }
+
+     const struct ggml_metal_device_props * props_dev = ggml_metal_device_get_props(dev);
