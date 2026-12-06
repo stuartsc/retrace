@@ -123,6 +123,12 @@ explicit offline snapshot. Six tests confirmed its per-source accounting and
 input immutability. Historical V23 AAC alone cannot establish pre-encode
 all-channel digital silence. These checks have erased no user history.
 
+### Scoring transcripts and speaker labels
+
+The [offline evaluator](../scripts/speech_accuracy/README.md) reads the same versioned output as the quality worker. It measures full-transcript word error and word error within timed phrases separately. An authored case with four correct words merged into one eight-second row had zero lexical errors and eight time-anchored errors. This preserves the distinction between correct words and usable playback links. Other fixtures check negations, decimals, adjacent voices at the exact sample boundary, unknown speakers and abstentions. Reports separate each input source and physical route. They contain aggregate counts.
+
+Twenty scorer tests and ten worker publication tests passed in the private evaluation. These are software checks. Stuart's 98% naming precision and 75% recall targets still require measured results on independently labelled human speech with previously enrolled speakers, unknown speakers and thresholds fixed before evaluation.
+
 ### Encrypted search-index erasure
 
 A private SQLCipher database exercised the production audio index and its insert, update and delete triggers. An ordinary deletion hid the word from search while its bytes remained in an index segment. With core and FTS5 secure deletion enabled, compaction removed three invented terms from the vocabulary, shadow segments and the original decrypted pages. The neighbouring transcript remained searchable and its bytes remained readable. A reader holding an older snapshot kept cleanup pending. After it released its snapshot, the production checkpoint returned complete and the write-ahead log measured zero bytes using fresh filesystem attributes.

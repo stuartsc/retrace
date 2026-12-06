@@ -70,6 +70,8 @@ regressions live in `NativeAnnotationPersistenceTests` and `NativeAnnotationServ
 
 ---
 
+The [offline speech and speaker evaluator](scripts/speech_accuracy/README.md) reads explicitly supplied worker jobs, results and independently labelled sample ranges. It reports lexical and time-anchored errors, opening words, critical terms, speaker precision, recall, abstentions and incorrect names for unknown voices. Use a held-out human corpus and an independently fixed naming threshold to assess release accuracy.
+
 ## Project Commands
 
 ### Build & Test

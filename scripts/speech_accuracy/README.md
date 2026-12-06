@@ -1,0 +1,84 @@
+# Offline speech and speaker scoring
+
+Score independently annotated microphone and Mac-audio recordings against saved v2 audio-worker results. This Python 3.10+ tool reads an annotation file, requests, results and the checked-in worker contract and model pins. It uses the standard library and prints aggregate JSON.
+
+From the repository root, use the directory containing the original SHA-256-named worker requests and the directory holding their published results.
+
+```sh
+PYTHONPATH=scripts python3 -m speech_accuracy.score \
+  --reference /private/evaluation/reference.json \
+  --jobs /private/evaluation/jobs --results /private/evaluation/results
+```
+
+The worker issues suggestions and anonymous or overlapping speaker labels. The default `names` report therefore records abstentions. To evaluate a proposed automatic-naming rule, choose its threshold on separate calibration recordings, freeze it, then add `--name-threshold <fixed-score>` to the command. This counts worker suggestions with similarity at or above that value in `names`. The `suggestions` report scores every original suggestion. Similarities range from −1 to 1.
+
+## Prepare the reference
+
+One entry covers one immutable worker job of up to 120 seconds. Use the job digest from its filename. All times are half-open, absolute 16 kHz sample intervals on that job’s native source timeline. For example, when `startSample` is 160000, a phrase starting one second into the audio starts at sample 176000. Keep each microphone or system source in its own entry. The scorer verifies the request digest, result identity, model pins and non-overlapping ranges on each native timeline.
+
+```json
+{
+  "version": 1,
+  "referenceKind": "authored",
+  "recordings": [
+    {
+      "jobID": "<64 lowercase hex digits from the request>",
+      "source": "microphone",
+      "route": "wideband_microphone",
+      "phrases": [
+        {
+          "startSample": 176000, "endSample": 220800,
+          "text": "Do not pay Keira Lee 19.",
+          "critical": [{"kind": "entity", "startWord": 3, "endWord": 5}]
+        }
+      ],
+      "turns": [
+        {"startSample": 170400, "endSample": 234400,
+         "kind": "enrolled", "personID": "enrolment-id-1", "clean": true},
+        {"startSample": 240000, "endSample": 276800, "kind": "unknown", "clean": true},
+        {"startSample": 279200, "endSample": 309600, "kind": "overlap", "clean": false}
+      ]
+    }
+  ]
+}
+```
+
+- Use `human-held-out` for independently transcribed human recordings withheld from enrolment and threshold selection. Keep authored runs separate. The report repeats the operator’s corpus label. The acceptance record needs independent evidence of the recording conditions and enrolment and calibration split.
+- Optionally annotate the audio route independently for each job. Choose `wideband_microphone`, `voip`, `narrowband_bluetooth`, `other` for a known different route, or `unreported`. Missing and null route labels map to `unreported`. Use that value when a route changed within the job or its bandwidth is uncertain. The route label comes from the operator’s recording notes.
+- Transcribe **all speech** in each scored job. Annotate short phrases where the words were spoken, up to six seconds each. Use narrow windows around critical terms and repetitions. Silence between phrases is scored. An empty `phrases` list means reviewed silence throughout. A JSON `null` leaves the recording out of word and timing scores and increments `recordings_without_text_reference`.
+- Set critical ranges using zero-based word indices with an exclusive end. The classes are `entity`, `negation`, `numeral` and `other`. The scorer automatically marks common English negations and contractions ending in `n't`, and tokens containing a decimal digit. Mark number words, domain-specific negations and multiword names or identifiers explicitly. An explicit range replaces automatic marks of the same class within it.
+- For each speaker turn, enter the independently known enrolment ID, or label it `unknown` for a known unenrolled voice and `overlap` for simultaneous speakers. Mark recording noise or uncertain boundaries with `clean: false`. Partition simultaneous speech into explicit overlap intervals. Intersecting human turns or phrases are rejected within their own list. Gaps in speaker annotations and an empty `turns` list remain unlabelled.
+- Missing result files count towards the denominators. A missing request, invalid published result or duplicate source window fails the run. Contradictory text in timed rows and the full transcript gives the fixed error `timed_and_full_text_disagree`. Malformed command-line arguments give `invalid_arguments`.
+
+## Read the measurements
+
+The `sources` section groups jobs by the verified microphone or system source. The `routes` section independently groups the same jobs by their annotated audio route. Each recording contributes once to each section. Read each section on its own. Both pool raw counts before division and raw timing errors before computing percentiles. Every rate gives its numerator and denominator. A zero denominator yields `null`.
+
+**Recognition.** `lexical_word_error_rate` gives the standard minimum word edits / reference words for the full published transcript. Each job compares against its own complete reference in source time order, including the words in long merged rows. Both word scores normalise Unicode, case and apostrophes, ignore surrounding punctuation and currency symbols, and preserve numeric signs and separators. Different spellings and spoken versus digit forms can count as errors. Continuous writing such as an unspaced Chinese phrase can form a single orthographic token. Interpret its denominator accordingly.
+
+**Time-anchored words.** `anchored_word_error_rate` gives (substitutions + deletions + insertions) / reference words under a timing constraint. A worker segment must last at most six seconds, intersect exactly one human phrase, and have more than half its duration in that phrase. Within the phrase the scorer performs a minimum-edit word alignment. Ties prefer more exact matches, then a diagonal edit, deletion and insertion in that order. A candidate word can satisfy one reference occurrence. Multiword critical occurrences require consecutive exact words in the same alignment. Each critical recall is matched occurrences / annotated occurrences of its class.
+
+Words outside a qualified segment, including unlocated full-transcript tokens, count as insertions. Missing reference words count as deletions. A moved word can therefore contribute two errors. The worker inserts spaces when joining timed fragments. `retokenised_recordings` counts jobs where the scorer reconciled the fragments against the published spelling. A word split across worker rows stays unlocated. If an omitted fragment makes the lexical boundary ambiguous, `unresolved_tokenisation_recordings` counts the job and all its words stay unlocated. The full-text WER still includes its transcript. The worker’s own unplaced event count can include empty word events.
+
+**Phrase boundaries.** The scorer compares the first and last assigned segment to each human phrase’s start and end. It snaps a seconds-to-samples conversion within one floating-point unit of an integer to that sample. Fractional boundaries round outwards. The report gives absolute error in milliseconds, the number of measured phrases, and nearest-rank p50 and p95. Missing phrases count in `phrases_without_candidate`. Merged worker rows provide phrase-level support. Individual word timing and time to first visible preview require a different source of evidence.
+
+**Speakers.** An eligible enrolled turn is clean, has a known enrolment ID and lasts strictly more than three seconds. Each distinct person ID claimed on an intersecting segment counts once per human turn. A correct identity on a brief segment can therefore count towards prediction recall. The additional supported-turn measure requires every intersecting claim to match the expected ID and their union to cover at least half the turn. This coverage uses worker segment boundaries, which can include pauses between merged words.
+
+| Measure | Numerator | Denominator |
+| --- | --- | --- |
+| Enrolled precision | Correct (turn, person ID) claims | All distinct (turn, person ID) claims on eligible turns |
+| Enrolled recall | Eligible turns receiving their correct ID | All eligible turns, including abstentions and missing results |
+| Unknown false claim rate | Annotated unknown turns touched by any claim | All annotated unknown turns of any length |
+| Open-set precision | Correct (turn, person ID) claims | All distinct (turn, person ID) claims on eligible or unknown turns |
+| Supported-turn precision | Eligible turns with one correct ID covering at least half the turn | Eligible turns with any claim |
+| Supported-turn recall | Eligible turns with one correct ID covering at least half the turn | All eligible turns |
+
+Short or unclean enrolled turns, overlap turns, and samples outside speaker annotations have separate claim counts or sample coverage. The report also shows eligible and unknown turns without any timed output. Read these denominators alongside precision to see abstentions and unscored coverage. Physical speech, representative held-out speakers and an independent threshold choice are needed for release acceptance.
+
+## Verify the scorer
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts python3 -m unittest discover -s scripts/speech_accuracy -v
+```
+
+The tests publish authored requests and results in a temporary directory and exercise the production worker contract and scoring CLI.
