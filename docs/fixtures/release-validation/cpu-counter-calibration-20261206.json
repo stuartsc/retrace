@@ -1,0 +1,16 @@
+{
+  "schema": 3,
+  "purpose": "Real private CPU-bound macOS helper checked independently of Retrace",
+  "method": "Read only its PID; pipe barrier before and after its CPU loop, compare native-counter delta with both process_time_ns and self getrusage",
+  "counter_source": "proc_pid_rusage_mach_ticks",
+  "native_cpu_mach_timebase": {
+    "numer": 125,
+    "denom": 3
+  },
+  "native_delta_mach_ticks": 18002208,
+  "native_delta_nanoseconds": 750092000,
+  "child_process_time_ns": 750015000,
+  "child_getrusage_user_plus_system_ns": 750016000,
+  "largest_absolute_difference_ns": 77000,
+  "passed": true
+}

@@ -50,10 +50,13 @@ samples and marks the run incomplete; it cannot pass comparison.
 Each run is bounded to 1–600 requested seconds, 1–5 second sample intervals,
 65,536 enumerated PIDs and 256 retained processes per sample. Sampling reads
 native `libproc` cumulative user/system CPU counters and process start identity.
-Schema 2 also records the kernel's `kern.bootsessionuuid` and the monotonic clock
-implementation. Collection fails if the boot identity cannot be read; it does
-not estimate boot identity from adjustable wall time. Earlier artifacts without
-that identity cannot establish a matched comparison and must be recollected.
+Schema 3 records the original Mach ticks and the host's timebase. It converts
+ticks to nanoseconds as `ticks × numerator ÷ denominator` and checks that
+conversion when reading the report. The separate `ps` path already measures
+centiseconds. Older native samples lack the timebase, so their native CPU
+percentages are unknown and a comparison involving those runs is inconclusive.
+The kernel boot-session UUID and the monotonic clock identify the observation.
+Collection requires a readable boot identity.
 The original and final executable hashes, Mach-O UUID and each running Retrace
 image UUID prevent a replaced bundle from being mistaken for the loaded build.
 CPU is **100 × CPU seconds / elapsed monotonic seconds**, as a percentage of one
