@@ -327,7 +327,7 @@ public actor ServiceContainer {
             await liveTranscriptionOwner?.useSavedWindows(excerpts)
             await audioProcessing.setWindowedExcerptProvider(when: {
                 excerpts.isEnabled && UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled")
-            }) { recording, pcm in
+            }, late: { excerpts.awaitWindow(for: $0, originalPCM: $1) }) { recording, pcm in
                 excerpts.take(for: recording, originalPCM: pcm)
             }
         }

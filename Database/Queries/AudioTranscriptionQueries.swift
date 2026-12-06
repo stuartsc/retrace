@@ -203,7 +203,7 @@ public actor AudioTranscriptionQueries {
         return true
     }
 
-    private func pendingRawBatchMatches(_ batch: UntranscribedBatch) throws -> Bool {
+    public func pendingRawBatchMatches(_ batch: UntranscribedBatch) throws -> Bool {
         let sql = """
             SELECT 1 FROM audio_captures WHERE id = ? AND audio_path = ? AND source = ?
             AND start_time = ? AND end_time = ? AND audio_size = ?

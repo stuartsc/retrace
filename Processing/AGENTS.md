@@ -196,6 +196,12 @@ authored AAC from the audio-visibility validation. An enabled AAC decode failure
 is a failure, never a skip; native AAC acceptance remains distinct from the WAV
 scheduling regression.
 
+### Searchable local preview excerpts
+
+The independent Audio setting “Make local preview words searchable (trial)” can save a recording-level draft on either native track. At AAC commit, the original PCM must match each entire local decoder window, and the registered store, source, digest and sample ranges must agree. Search uses one contiguous run and labels the full recording as pending. The ordinary raw queue still reads the full original. Window timestamps stay private. Speaker and spoken-marker callbacks receive only their existing inputs.
+
+If the decoder is still working at commit, the first recording that proves the submitted window keeps it across overlapping files. One returned whole window can supply that recording. Each track retains up to 64 fingerprints and eight recording reservations for at most 60 seconds. Reservations hold no PCM and start no inference. A normal stream flush drains that bounded work while live permission holds. Capture stop, opt-out, output revocation, exclusion, edits, deletion, a changed AAC or a completed full pass prevents publication. A full recogniser can proceed immediately while an excerpt is waiting.
+
 ### November 13 phased native first-pass candidate (independently off)
 
 `AudioProcessingManager.setNativeFirstPassProvider` is configured before recording,

@@ -51,3 +51,32 @@ public struct WindowedRecordingExcerpt: Sendable {
         }
     }
 }
+
+/// One already-registered local result may arrive before this recording's grant
+/// expires. Cancellation finishes the waiter and clears its source reservation.
+public struct WindowedExcerptArrival: Sendable {
+    private let stream: AsyncStream<WindowedRecordingExcerpt>
+    private let expiresAt: Date
+    public let cancel: @Sendable () -> Void
+
+    public init(stream: AsyncStream<WindowedRecordingExcerpt>, expiresAt: Date, cancel: @escaping @Sendable () -> Void) {
+        self.stream = stream
+        self.expiresAt = expiresAt
+        self.cancel = cancel
+    }
+
+    public func result() async -> WindowedRecordingExcerpt? {
+        defer { cancel() }
+        guard !Task.isCancelled, expiresAt > Date() else { return nil }
+        return await withTaskGroup(of: WindowedRecordingExcerpt?.self) { group in
+            group.addTask { for await result in stream { return result }; return nil }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(min(60, max(0, expiresAt.timeIntervalSinceNow))), clock: .continuous)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+}

@@ -175,7 +175,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     private let governor: any BackgroundProcessingProtocol
     private let windowFrames: Int
     private let admissionTimeout: Duration
-    typealias WindowObserver = @Sendable (VoiceRecognitionUpdate, Data, NativeMutationFence?) -> Void
+    typealias WindowObserver = @Sendable (LiveAudioSampleIdentity, Range<Int64>, Data, NativeMutationFence?) -> WindowedRecordingExcerpts.Completion?
     private var windowObserver: WindowObserver?
     func observeWindows(_ observer: @escaping WindowObserver) { windowObserver = observer }
     private(set) var metrics = LocalWindowedPreviewMetrics()
@@ -210,6 +210,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         let first: CapturedAudio
         let offset: Int64
         var lookbackStart: Position? = nil
+        var completion: WindowedRecordingExcerpts.Completion?
     }
 
     func run(input: AsyncStream<CapturedAudio>,
@@ -306,12 +307,21 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             return Window(pcm: Data(window.pcm.suffix(keep * 2)), first: start.packet, offset: start.offset)
         }
         metrics.speechLikeWindows += 1
-        let audible: Window
+        var audible: Window
         if var prefix = quietTail {
             prefix.pcm.append(window.pcm)
             audible = prefix
         } else { audible = window }
-        if case .dropped = pending.yield(audible) { metrics.supersededPendingWindows += 1 }
+        if let identity = audible.first.sampleIdentity, let windowObserver {
+            let start = identity.startSample + audible.offset
+            audible.completion = windowObserver(identity, start..<(start + Int64(audible.pcm.count / 2)),
+                                                audible.pcm, audible.first.systemAudioAdmission)
+        }
+        switch pending.yield(audible) {
+        case .dropped(let displaced): displaced.completion?(nil); metrics.supersededPendingWindows += 1
+        case .terminated: audible.completion?(nil)
+        default: break
+        }
         return nil
     }
 
@@ -327,6 +337,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
     private func process(_ audible: Window,
                          receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        defer { audible.completion?(nil) }
         let update = try await model.withTurn(for: source) {
             try await self.infer(audible)
         }
@@ -336,7 +347,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             metrics.privacyRevoked += 1
             return
         }
-        windowObserver?(update, audible.pcm, audible.first.systemAudioAdmission)
+        audible.completion?(update)
         try await receive(.update(update))
         metrics.submittedResults += 1
     }

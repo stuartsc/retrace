@@ -165,9 +165,9 @@ public actor LiveTranscriptionController {
 
     private static func windowObserver(_ ledger: WindowedRecordingExcerpts, packets: LiveDraftPacketQueue,
                                        source: AudioSource) -> LocalWindowedPreviewRecognizer.WindowObserver {
-        { value, pcm, output in
-            guard let grant = packets.windowAdmission(value, output: output) else { return }
-            ledger.receive(value, pcm: pcm, source: source, lane: grant, output: output)
+        { identity, samples, pcm, output in
+            guard let grant = packets.windowAdmission(identity, samples: samples, output: output) else { return nil }
+            return ledger.submit(identity: identity, samples: samples, pcm: pcm, source: source, lane: grant, output: output)
         }
     }
 

@@ -100,11 +100,11 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
         }
     }
 
-    func windowAdmission(_ update: VoiceRecognitionUpdate, output: NativeMutationFence?) -> NativeMutationFence? {
+    func windowAdmission(_ identity: LiveAudioSampleIdentity, samples: Range<Int64>, output: NativeMutationFence?) -> NativeMutationFence? {
         lock.withLock {
             guard !dropped, let current = windowStream, current.output === output,
-                  WindowedRecordingExcerpts.sameStream(current.first, update.source),
-                  update.startSample >= current.first.startSample, update.endSample <= current.end else { return nil }
+                  WindowedRecordingExcerpts.sameStream(current.first, identity),
+                  samples.lowerBound >= current.first.startSample, samples.upperBound <= current.end else { return nil }
             return current.fence
         }
     }
