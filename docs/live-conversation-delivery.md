@@ -22,6 +22,23 @@ The fallback now shares one model between both sources and gives a waiting sourc
 
 The optional floating captions panel subscribes to the dashboard's words. Its window is registered before text is drawn. The recorder checks window exclusions before admitting an image. The optional panel still requires a physical multi-display, Spaces, keyboard-focus and recorded-pixel check.
 
+### Signed two-track replay
+
+Each row used one recogniser shared by microphone and permitted Mac audio, 500 waiting SQLite rows and a quality worker with a missing model. The cells measure from acoustic onset to the first recognised words at the production controller. The replay ran at background priority on the M1 Max alongside compilation.
+
+| Local fallback | Mic “approve” | Mic “purple” | Mac “disapprove” | Mac “seven” | Openings returned |
+|---|---:|---:|---:|---:|---:|
+| Configured small model, CPU | 19.16 s | Missed | Missed | Missed | 1/4 |
+| Configured small model, Metal | 3.16 s | 3.14 s | 3.47 s | 3.56 s | 4/4 |
+| Tiny model, Metal, first run | 2.85 s | 1.59 s | 3.00 s | 1.10 s | 4/4 |
+| Tiny model, Metal, repeat | 1.85 s | 1.63 s | 1.95 s | 1.22 s | 4/4 |
+
+Both tracks decoded to exactly 125,113 saved AAC frames in each run. Each source received inference time on the configured CPU path. Its two completed inferences took 18.41 and 20.45 seconds. Some words reached the controller after their 30-second display window had expired. Both Metal runs with the smaller model preserved the four expected openings, including the negation. Earlier isolated windows misheard “payment” as “pain”. Apple's timed en-AU module required preparation for the signed validation identity. A visible-word percentile, speaker accuracy and sustained energy still require separate measurements.
+
+The tiny GGML file came from a locally cached MLX snapshot. Two offline conversions produced the same SHA-256. The app keeps its existing default model. The [signed comparison](fixtures/live-preview-onset/signed-preview-comparison-20261206.json) includes each track's recorded sample count, missed openings, timings, backend request and the signed executable fingerprint.
+
+The laptop's separate quality-worker check returned `runtime_missing` on a disposable recording queue. The locked Python 3.11.16 environment was absent. The worker declined the job before model loading or speaker identification. This is a local observation. Readiness on the companion Mac requires its own check.
+
 Baseline on branch `repair/audio-delivery-20261113` at `c19fbbd`, with build
 `2611.13.2` installed:
 

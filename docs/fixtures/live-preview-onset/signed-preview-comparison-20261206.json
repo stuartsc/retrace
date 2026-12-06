@@ -1,0 +1,799 @@
+{
+  "fallbackWindowFrames": 19200,
+  "fixture": "Two independently timed synthetic utterances per source on a stereo WAV, 16000 Hz, 125113 frames per source.",
+  "git": {
+    "baselineForcedMac": "20eed9f5f60124ac4ef6da000a21ee531d33865f",
+    "beforeFairTurns": "Intermediate local source with microphone fallback and the old eager Metal library; exact signed executable fingerprint in receipt.",
+    "candidate": "f984aba7aabcdbdf03cce5e0124d3190552fd3b3"
+  },
+  "host": "Apple M1 Max, macOS 26.1",
+  "observation": "Headless controller hypothesis arrival. All candidate runs took place with low-priority validation work on the same Mac. Per-source p95 from two phrases describes only these examples.",
+  "regularModelSHA256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+  "runs": {
+    "baselineForcedMac": {
+      "receipt": {
+        "appIdentity": "io.retrace.validation.live-preview",
+        "engine": "localWindowedWhisperForcedRefusal",
+        "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+        "localeListedInstalled": true,
+        "localeReservedForIdentity": false,
+        "measuredAt": "2026-12-06T08:28:16Z",
+        "nativeEngineAvailable": true,
+        "nativeModuleStatus": "supported",
+        "os": "Version 26.1 (Build 25B78)",
+        "presentation": "Not observed. Headless benchmark has no window.",
+        "processName": "LivePreviewBenchmark",
+        "releaseLatencyGate": "Requires a separately observed in-window draw and a representative p95 population.",
+        "sampleRate": 16000,
+        "schemaVersion": 1,
+        "signing": {
+          "binarySHA256": "8265923fcbd983138883079582002a6f0c320c22a1ca56a83e5f0c0868386c85",
+          "bundleVerifiedDeepStrict": true,
+          "teamIdentifier": "CC88WZ5SQ7"
+        },
+        "sources": [
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 2,
+            "missingPreviews": 0,
+            "nonemptyUpdatesObserved": 2,
+            "p95FirstPartialSeconds": 29.42114,
+            "ready": true,
+            "readySeconds": 0.01661925,
+            "rows": [
+              {
+                "firstWord": "disapprove",
+                "firstWordsSeconds": 18.956012625,
+                "initialWordAssessment": "correct",
+                "ordinal": 0,
+                "referenceFirstWord": "disapprove",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "firstWord": "7",
+                "firstWordsSeconds": 29.42114,
+                "initialWordAssessment": "sameNumberFormatting",
+                "ordinal": 1,
+                "referenceFirstWord": "seven",
+                "referenceOnsetFrame": 61658,
+                "run": "warm"
+              }
+            ],
+            "source": "system",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 3,
+              "inferenceStarted": 3,
+              "maximumInferenceMilliseconds": 18237.890834,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 3,
+              "supersededPendingWindows": 1
+            }
+          }
+        ],
+        "visibleDraws": 0
+      },
+      "receiptSHA256": "31aec41b6bf10e3c4ca5e2f667980fd453cf558f18721f3e01c169b196984d62"
+    },
+    "beforeFairTurns": {
+      "receipt": {
+        "appIdentity": "io.retrace.validation.live-preview",
+        "engine": "productionDualSource",
+        "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+        "localeListedInstalled": true,
+        "localeReservedForIdentity": false,
+        "measuredAt": "2026-12-06T08:35:42Z",
+        "nativeEngineAvailable": true,
+        "nativeModuleStatus": "supported",
+        "os": "Version 26.1 (Build 25B78)",
+        "presentation": "Not observed. Headless benchmark has no window.",
+        "processName": "LivePreviewBenchmark",
+        "releaseLatencyGate": "Requires a separately observed in-window draw and a representative p95 population.",
+        "sampleRate": 16000,
+        "schemaVersion": 2,
+        "signing": {
+          "binarySHA256": "a0a16014a5204d9b23be86ce87bfe07561cedc15dd92f62cda4dc4ea7da9f7e0",
+          "bundleVerifiedDeepStrict": true,
+          "teamIdentifier": "CC88WZ5SQ7"
+        },
+        "sources": [
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 0,
+            "missingPreviews": 2,
+            "nonemptyUpdatesObserved": 0,
+            "ready": true,
+            "readySeconds": 0.159488084,
+            "rows": [
+              {
+                "ordinal": 0,
+                "referenceFirstWord": "approve",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "ordinal": 1,
+                "referenceFirstWord": "purple",
+                "referenceOnsetFrame": 57694,
+                "run": "warm"
+              }
+            ],
+            "source": "microphone",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 1,
+              "inferenceStarted": 2,
+              "maximumInferenceMilliseconds": 30389.20575,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 1,
+              "supersededPendingWindows": 1
+            }
+          },
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 0,
+            "missingPreviews": 2,
+            "nonemptyUpdatesObserved": 0,
+            "ready": true,
+            "readySeconds": 0.255061292,
+            "rows": [
+              {
+                "ordinal": 0,
+                "referenceFirstWord": "disapprove",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "ordinal": 1,
+                "referenceFirstWord": "seven",
+                "referenceOnsetFrame": 61658,
+                "run": "warm"
+              }
+            ],
+            "source": "system",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 4,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 0,
+              "inferenceStarted": 0,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 0,
+              "supersededPendingWindows": 0
+            }
+          }
+        ],
+        "visibleDraws": 0,
+        "windowedMetalRequested": false,
+        "workload": {
+          "finalPending": 502,
+          "initialPending": 500,
+          "qualityModelLoad": "modelLoadFailed",
+          "recordedFrames": {
+            "microphone": 125113,
+            "system": 125113
+          }
+        }
+      },
+      "receiptSHA256": "665d113d2fd2f66cdd49a0071037563544155dfc0874905e143b81b5e781adae"
+    },
+    "configuredCPU": {
+      "receipt": {
+        "appIdentity": "io.retrace.validation.live-preview",
+        "engine": "productionDualSource",
+        "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+        "localeListedInstalled": true,
+        "localeReservedForIdentity": false,
+        "measuredAt": "2026-12-06T08:53:45Z",
+        "nativeEngineAvailable": true,
+        "nativeModuleStatus": "supported",
+        "os": "Version 26.1 (Build 25B78)",
+        "presentation": "Not observed. Headless benchmark has no window.",
+        "processName": "LivePreviewBenchmark",
+        "releaseLatencyGate": "Requires a separately observed in-window draw and a representative p95 population.",
+        "sampleRate": 16000,
+        "schemaVersion": 2,
+        "signing": {
+          "binarySHA256": "403beba6f79e7989bfc703dd4de228983965f8f4a3af73ef65f5dca7fd452176",
+          "bundleVerifiedDeepStrict": true,
+          "teamIdentifier": "CC88WZ5SQ7"
+        },
+        "sources": [
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 1,
+            "missingPreviews": 1,
+            "nonemptyUpdatesObserved": 1,
+            "p95FirstPartialSeconds": 19.15622,
+            "ready": true,
+            "readySeconds": 0.028581542,
+            "rows": [
+              {
+                "firstCorrectOpeningSeconds": 19.15622,
+                "firstWord": "approve",
+                "firstWordsSeconds": 19.15622,
+                "initialWordAssessment": "correct",
+                "ordinal": 0,
+                "referenceFirstWord": "approve",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "ordinal": 1,
+                "referenceFirstWord": "purple",
+                "referenceOnsetFrame": 57694,
+                "run": "warm"
+              }
+            ],
+            "source": "microphone",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 1,
+              "inferenceStarted": 2,
+              "maximumInferenceMilliseconds": 18413.294292,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 1,
+              "supersededPendingWindows": 1
+            }
+          },
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 0,
+            "missingPreviews": 2,
+            "nonemptyUpdatesObserved": 0,
+            "ready": true,
+            "readySeconds": 0.056780833,
+            "rows": [
+              {
+                "ordinal": 0,
+                "referenceFirstWord": "disapprove",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "ordinal": 1,
+                "referenceFirstWord": "seven",
+                "referenceOnsetFrame": 61658,
+                "run": "warm"
+              }
+            ],
+            "source": "system",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 1,
+              "inferenceStarted": 1,
+              "maximumInferenceMilliseconds": 20448.079333,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 1,
+              "supersededPendingWindows": 1
+            }
+          }
+        ],
+        "visibleDraws": 0,
+        "windowedMetalRequested": false,
+        "workload": {
+          "finalPending": 502,
+          "initialPending": 500,
+          "qualityModelLoad": "modelLoadFailed",
+          "recordedFrames": {
+            "microphone": 125113,
+            "system": 125113
+          }
+        }
+      },
+      "receiptSHA256": "a6616e59c48eda5a77f3c691018993349d9a4d32bb0b8303954b988ba370fc0c"
+    },
+    "configuredMetal": {
+      "receipt": {
+        "appIdentity": "io.retrace.validation.live-preview",
+        "engine": "productionDualSource",
+        "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+        "localeListedInstalled": true,
+        "localeReservedForIdentity": false,
+        "measuredAt": "2026-12-06T08:54:48Z",
+        "nativeEngineAvailable": true,
+        "nativeModuleStatus": "supported",
+        "os": "Version 26.1 (Build 25B78)",
+        "presentation": "Not observed. Headless benchmark has no window.",
+        "processName": "LivePreviewBenchmark",
+        "releaseLatencyGate": "Requires a separately observed in-window draw and a representative p95 population.",
+        "sampleRate": 16000,
+        "schemaVersion": 2,
+        "signing": {
+          "binarySHA256": "16164cb49d10b6949a2fd97713add29ff0645bdd5ec1b650beaebc09e6d9e8a9",
+          "bundleVerifiedDeepStrict": true,
+          "teamIdentifier": "CC88WZ5SQ7"
+        },
+        "sources": [
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 2,
+            "missingPreviews": 0,
+            "nonemptyUpdatesObserved": 3,
+            "p95FirstPartialSeconds": 3.1641845,
+            "ready": true,
+            "readySeconds": 0.122630167,
+            "rows": [
+              {
+                "firstCorrectOpeningSeconds": 3.1641845,
+                "firstWord": "approve",
+                "firstWordsSeconds": 3.1641845,
+                "initialWordAssessment": "correct",
+                "ordinal": 0,
+                "referenceFirstWord": "approve",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "firstCorrectOpeningSeconds": 3.135297875,
+                "firstWord": "purple",
+                "firstWordsSeconds": 3.135297875,
+                "initialWordAssessment": "correct",
+                "ordinal": 1,
+                "referenceFirstWord": "purple",
+                "referenceOnsetFrame": 57694,
+                "run": "warm"
+              }
+            ],
+            "source": "microphone",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 1,
+              "governorCancelled": 0,
+              "inferenceCompleted": 4,
+              "inferenceStarted": 4,
+              "maximumInferenceMilliseconds": 2444.118917,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 3,
+              "supersededPendingWindows": 0
+            }
+          },
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 2,
+            "missingPreviews": 0,
+            "nonemptyUpdatesObserved": 4,
+            "p95FirstPartialSeconds": 3.556823459,
+            "ready": true,
+            "readySeconds": 0.206835375,
+            "rows": [
+              {
+                "firstCorrectOpeningSeconds": 3.472572709,
+                "firstWord": "disapprove",
+                "firstWordsSeconds": 3.472572709,
+                "initialWordAssessment": "correct",
+                "ordinal": 0,
+                "referenceFirstWord": "disapprove",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "firstCorrectOpeningSeconds": 3.556823459,
+                "firstWord": "7",
+                "firstWordsSeconds": 3.556823459,
+                "initialWordAssessment": "sameNumberFormatting",
+                "ordinal": 1,
+                "referenceFirstWord": "seven",
+                "referenceOnsetFrame": 61658,
+                "run": "warm"
+              }
+            ],
+            "source": "system",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 4,
+              "inferenceStarted": 4,
+              "maximumInferenceMilliseconds": 661.348917,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 4,
+              "supersededPendingWindows": 0
+            }
+          }
+        ],
+        "visibleDraws": 0,
+        "windowedMetalRequested": true,
+        "workload": {
+          "finalPending": 502,
+          "initialPending": 500,
+          "qualityModelLoad": "modelLoadFailed",
+          "recordedFrames": {
+            "microphone": 125113,
+            "system": 125113
+          }
+        }
+      },
+      "receiptSHA256": "9fea1f1de273ccaac55dd39074dbabfc3d37d5c62bd6786037deef176cffbeef"
+    },
+    "nativeInventory": {
+      "receipt": {
+        "appIdentity": "io.retrace.validation.live-preview",
+        "engine": "nativeStreaming",
+        "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+        "localeListedInstalled": true,
+        "localeReservedForIdentity": false,
+        "measuredAt": "2026-12-06T08:55:08Z",
+        "nativeEngineAvailable": true,
+        "nativeModuleStatus": "supported",
+        "os": "Version 26.1 (Build 25B78)",
+        "presentation": "Not observed. Headless benchmark has no window.",
+        "processName": "LivePreviewBenchmark",
+        "releaseLatencyGate": "Requires a separately observed in-window draw and a representative p95 population.",
+        "sampleRate": 16000,
+        "schemaVersion": 2,
+        "signing": {
+          "binarySHA256": "98dddcaff78eb3aa9adcf75c416ff5f759824acd5026b6e4baa5ad8e517c6be6",
+          "bundleVerifiedDeepStrict": true,
+          "teamIdentifier": "CC88WZ5SQ7"
+        },
+        "sources": [
+          {
+            "attempt": "notRunExactModuleUnavailable",
+            "expectedUtterances": 2,
+            "fedFrames": 0,
+            "firstWordsObserved": 0,
+            "nonemptyUpdatesObserved": 0,
+            "ready": false,
+            "rows": [
+              {
+                "ordinal": 0,
+                "referenceFirstWord": "approve",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "ordinal": 1,
+                "referenceFirstWord": "purple",
+                "referenceOnsetFrame": 57694,
+                "run": "warm"
+              }
+            ],
+            "source": "microphone",
+            "unmatchedUpdates": 0
+          },
+          {
+            "attempt": "notRunExactModuleUnavailable",
+            "expectedUtterances": 2,
+            "fedFrames": 0,
+            "firstWordsObserved": 0,
+            "nonemptyUpdatesObserved": 0,
+            "ready": false,
+            "rows": [
+              {
+                "ordinal": 0,
+                "referenceFirstWord": "disapprove",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "ordinal": 1,
+                "referenceFirstWord": "seven",
+                "referenceOnsetFrame": 61658,
+                "run": "warm"
+              }
+            ],
+            "source": "system",
+            "unmatchedUpdates": 0
+          }
+        ],
+        "visibleDraws": 0,
+        "windowedMetalRequested": false
+      },
+      "receiptSHA256": "ebf13af11e6d9a7fa24a4343f20b5c43589086d59e1bbbfd967d70996fb73a64"
+    },
+    "tinyMetalRun1": {
+      "receipt": {
+        "appIdentity": "io.retrace.validation.live-preview",
+        "engine": "productionDualSource",
+        "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+        "localeListedInstalled": true,
+        "localeReservedForIdentity": false,
+        "measuredAt": "2026-12-06T08:53:30Z",
+        "nativeEngineAvailable": true,
+        "nativeModuleStatus": "supported",
+        "os": "Version 26.1 (Build 25B78)",
+        "presentation": "Not observed. Headless benchmark has no window.",
+        "previewModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+        "processName": "LivePreviewBenchmark",
+        "releaseLatencyGate": "Requires a separately observed in-window draw and a representative p95 population.",
+        "sampleRate": 16000,
+        "schemaVersion": 2,
+        "signing": {
+          "binarySHA256": "b9280eeb6926d6ecd8737588ebc38c8c05134ab12b8fab90bb84727ee3337e57",
+          "bundleVerifiedDeepStrict": true,
+          "teamIdentifier": "CC88WZ5SQ7"
+        },
+        "sources": [
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 2,
+            "missingPreviews": 0,
+            "nonemptyUpdatesObserved": 4,
+            "p95FirstPartialSeconds": 2.851438917,
+            "ready": true,
+            "readySeconds": 0.158809333,
+            "rows": [
+              {
+                "firstCorrectOpeningSeconds": 2.851438917,
+                "firstWord": "approve",
+                "firstWordsSeconds": 2.851438917,
+                "initialWordAssessment": "correct",
+                "ordinal": 0,
+                "referenceFirstWord": "approve",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "firstCorrectOpeningSeconds": 1.589662958,
+                "firstWord": "purple",
+                "firstWordsSeconds": 1.589662958,
+                "initialWordAssessment": "correct",
+                "ordinal": 1,
+                "referenceFirstWord": "purple",
+                "referenceOnsetFrame": 57694,
+                "run": "warm"
+              }
+            ],
+            "source": "microphone",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 4,
+              "inferenceStarted": 4,
+              "maximumInferenceMilliseconds": 2133.977042,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 4,
+              "supersededPendingWindows": 0
+            }
+          },
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 2,
+            "missingPreviews": 0,
+            "nonemptyUpdatesObserved": 4,
+            "p95FirstPartialSeconds": 2.995988083,
+            "ready": true,
+            "readySeconds": 0.378856792,
+            "rows": [
+              {
+                "firstCorrectOpeningSeconds": 2.995988083,
+                "firstWord": "disapprove",
+                "firstWordsSeconds": 2.995988083,
+                "initialWordAssessment": "correct",
+                "ordinal": 0,
+                "referenceFirstWord": "disapprove",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "firstCorrectOpeningSeconds": 1.0977985,
+                "firstWord": "7",
+                "firstWordsSeconds": 1.0977985,
+                "initialWordAssessment": "sameNumberFormatting",
+                "ordinal": 1,
+                "referenceFirstWord": "seven",
+                "referenceOnsetFrame": 61658,
+                "run": "warm"
+              }
+            ],
+            "source": "system",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 4,
+              "inferenceStarted": 4,
+              "maximumInferenceMilliseconds": 144.147375,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 4,
+              "supersededPendingWindows": 0
+            }
+          }
+        ],
+        "visibleDraws": 0,
+        "windowedMetalRequested": true,
+        "workload": {
+          "finalPending": 502,
+          "initialPending": 500,
+          "qualityModelLoad": "modelLoadFailed",
+          "recordedFrames": {
+            "microphone": 125113,
+            "system": 125113
+          }
+        }
+      },
+      "receiptSHA256": "8b1faa7d5ac0ca256004f106f7d0376c2d5fe1eaf2eab04cd1af743b9181135d"
+    },
+    "tinyMetalRun2": {
+      "receipt": {
+        "appIdentity": "io.retrace.validation.live-preview",
+        "engine": "productionDualSource",
+        "fixtureSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+        "localeListedInstalled": true,
+        "localeReservedForIdentity": false,
+        "measuredAt": "2026-12-06T08:55:18Z",
+        "nativeEngineAvailable": true,
+        "nativeModuleStatus": "supported",
+        "os": "Version 26.1 (Build 25B78)",
+        "presentation": "Not observed. Headless benchmark has no window.",
+        "previewModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+        "processName": "LivePreviewBenchmark",
+        "releaseLatencyGate": "Requires a separately observed in-window draw and a representative p95 population.",
+        "sampleRate": 16000,
+        "schemaVersion": 2,
+        "signing": {
+          "binarySHA256": "3d3b47703cad4f8ac9ee6d3e1b029d3bcc6ccd909ff2774f945482bab5ff1efc",
+          "bundleVerifiedDeepStrict": true,
+          "teamIdentifier": "CC88WZ5SQ7"
+        },
+        "sources": [
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 2,
+            "missingPreviews": 0,
+            "nonemptyUpdatesObserved": 4,
+            "p95FirstPartialSeconds": 1.854823625,
+            "ready": true,
+            "readySeconds": 0.083967833,
+            "rows": [
+              {
+                "firstCorrectOpeningSeconds": 1.854823625,
+                "firstWord": "approve",
+                "firstWordsSeconds": 1.854823625,
+                "initialWordAssessment": "correct",
+                "ordinal": 0,
+                "referenceFirstWord": "approve",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "firstCorrectOpeningSeconds": 1.630004541,
+                "firstWord": "purple",
+                "firstWordsSeconds": 1.630004541,
+                "initialWordAssessment": "correct",
+                "ordinal": 1,
+                "referenceFirstWord": "purple",
+                "referenceOnsetFrame": 57694,
+                "run": "warm"
+              }
+            ],
+            "source": "microphone",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 4,
+              "inferenceStarted": 4,
+              "maximumInferenceMilliseconds": 1133.983541,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 4,
+              "supersededPendingWindows": 0
+            }
+          },
+          {
+            "attempt": "windowedPreview",
+            "expectedUtterances": 2,
+            "fedFrames": 125113,
+            "firstWordsObserved": 2,
+            "missingPreviews": 0,
+            "nonemptyUpdatesObserved": 4,
+            "p95FirstPartialSeconds": 1.945529625,
+            "ready": true,
+            "readySeconds": 0.128260458,
+            "rows": [
+              {
+                "firstCorrectOpeningSeconds": 1.945529625,
+                "firstWord": "disapprove",
+                "firstWordsSeconds": 1.945529625,
+                "initialWordAssessment": "correct",
+                "ordinal": 0,
+                "referenceFirstWord": "disapprove",
+                "referenceOnsetFrame": 8000,
+                "run": "cold"
+              },
+              {
+                "firstCorrectOpeningSeconds": 1.21803275,
+                "firstWord": "7",
+                "firstWordsSeconds": 1.21803275,
+                "initialWordAssessment": "sameNumberFormatting",
+                "ordinal": 1,
+                "referenceFirstWord": "seven",
+                "referenceOnsetFrame": 61658,
+                "run": "warm"
+              }
+            ],
+            "source": "system",
+            "unmatchedUpdates": 0,
+            "windowedMeasures": {
+              "admissionDeferred": 0,
+              "blankResults": 0,
+              "governorCancelled": 0,
+              "inferenceCompleted": 4,
+              "inferenceStarted": 4,
+              "maximumInferenceMilliseconds": 248.4135,
+              "privacyRevoked": 0,
+              "quietWindows": 2,
+              "speechLikeWindows": 4,
+              "submittedResults": 4,
+              "supersededPendingWindows": 0
+            }
+          }
+        ],
+        "visibleDraws": 0,
+        "windowedMetalRequested": true,
+        "workload": {
+          "finalPending": 502,
+          "initialPending": 500,
+          "qualityModelLoad": "modelLoadFailed",
+          "recordedFrames": {
+            "microphone": 125113,
+            "system": 125113
+          }
+        }
+      },
+      "receiptSHA256": "ffa71dc9ecd08a7f310a2d92a87923b74341bfbd1fbda4a0b0f6c806a919bb11"
+    }
+  },
+  "schemaVersion": 1
+}
