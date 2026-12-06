@@ -27,6 +27,26 @@ def snapshot_model(source_path, destination):
     return checksum.hexdigest()
 
 
+def checked_receipt(receipt, mode, metal, model_digest):
+    engines = {"native": "nativeStreaming", "windowed": "localWindowedWhisperForcedRefusal",
+               "conversation": "productionDualSource"}
+    if (not isinstance(receipt, dict) or {"previewModelSHA256", "requestedPreviewModelSHA256", "signing"} & receipt.keys()
+            or receipt.get("schemaVersion") != 3 or receipt.get("engine") != engines[mode]
+            or receipt.get("windowedMetalRequested") is not metal):
+        raise ValueError("Replay receipt does not match the requested controls")
+    decoder = receipt.get("windowedDecoder")
+    if decoder is not None:
+        route = "fixtureOverride" if model_digest and not metal else "audioSettings"
+        if (not isinstance(decoder, dict) or mode == "native" or decoder.get("requestsMetal") is not metal or decoder.get("route") != route
+                or decoder.get("state") not in {"selected", "decoded", "unavailable"}):
+            raise ValueError("Decoder receipt does not match the requested controls")
+    if model_digest:
+        receipt["requestedPreviewModelSHA256"] = model_digest
+        if decoder and decoder.get("state") == "decoded" and decoder.get("requestedFileDecoded") is True:
+            receipt["previewModelSHA256"] = model_digest
+    return receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -107,12 +127,13 @@ def main():
                 command = ["/usr/bin/nice", "-n", "15", str(binary), str(ORACLE)]
                 if mode_name != "native":
                     command.append("--" + mode_name)
-                run(command, env=env, stdout=subprocess.DEVNULL, timeout=95)
-                receipt = json.loads(generated.read_text())
-                if model_digest and mode_name != "native":
-                    receipt["requestedPreviewModelSHA256"] = model_digest
-                    if (receipt.get("windowedDecoder") or {}).get("requestedFileDecoded") is True:
-                        receipt["previewModelSHA256"] = model_digest
+                try:
+                    run(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=95)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    raise SystemExit(f"{mode_name} replay failed to finish") from None
+                receipt = checked_receipt(json.loads(generated.read_bytes()), mode_name,
+                                          args.metal_preview and mode_name != "native",
+                                          model_digest if mode_name != "native" else None)
             receipt["signing"] = {"teamIdentifier": team, "binarySHA256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                                   "bundleVerifiedDeepStrict": True}
             with report.open("x") as fh:

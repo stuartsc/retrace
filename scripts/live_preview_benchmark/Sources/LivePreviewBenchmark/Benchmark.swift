@@ -173,16 +173,18 @@ actor Observations {
     struct DecoderReceipt: Encodable {
         let route: String
         let state: String
+        let requestsMetal: Bool
         let requestedFileDecoded: Bool?
-        let usedConfiguredReplacement: Bool
+        let selectedConfiguredReplacement: Bool
 
         init(_ runtime: LivePreviewDecoderRuntime, requested: URL?, throughSettings: Bool) {
             route = throughSettings ? "audioSettings" : "fixtureOverride"
             state = runtime.state.rawValue
+            requestsMetal = runtime.requestsMetal
             requestedFileDecoded = requested.map {
                 runtime.state == .decoded && runtime.modelURL.resolvingSymlinksInPath() == $0.resolvingSymlinksInPath()
             }
-            usedConfiguredReplacement = runtime.replacedModelURL != nil
+            selectedConfiguredReplacement = runtime.replacedModelURL != nil
         }
     }
 
