@@ -1,0 +1,479 @@
+{
+  "schemaVersion": 1,
+  "host": "Apple M1 Max, macOS 26.1",
+  "requiredVisibleLatencyMeasured": false,
+  "authoredWAVSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+  "confirmedTinyModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+  "method": {
+    "identity": "io.retrace.validation.live-preview",
+    "input": "Two separately identified 16 kHz mono tracks from a pinned synthetic stereo WAV. Full run appends digital silence through sample 240000. Early stop feeds only the first 19200 samples of each track.",
+    "capture": "Every offered packet reaches the durable AAC recorder before the Live preview input. The private queue begins with 500 older rows and the separate quality worker fails a real model open. This stage registers the final original file and reopens its persisted context manifest before publication.",
+    "clock": "mach continuous capture/recognition timing. The first visible word on a physical display was not measured. A search timing is bracketed by the last input sample offer and the single post-insert lookup before the first exact native FTS selection.",
+    "playback": "Exact source and selected row, AAC digest and decoded sample count. Cosine of the decoded lossy PCM against its intended source must be at least 0.85 and exceed similarity to the other source by at least 0.20.",
+    "consent": "The file flush permits the same live recogniser to finish. This stage does not revoke capture permission.",
+    "conditions": "Each replay separately signed the same compiled executable and starts the real recogniser cold. Thermal and compilation causality are unmeasured.",
+    "limits": "No capture device, signed Retrace application window, user history, physical audio route or calibrated speaker identities were used. Each track has one recording. This does not exercise adjacent overlapping files.",
+    "sourceVerification": "The four modified modules were compiled from the listed source sets and matched to their object digests. The other product objects came from the stated baseline. Each staged source set and dirty-worktree fingerprint is scoped to its own run."
+  },
+  "stages": [
+    {
+      "stage": "single lookup with persisted media manifest",
+      "source": {
+        "sourceCommit": "933218b194c18bb785f625497a84ef946f9d88b1",
+        "sourceDiffAndUntrackedSHA256": "d89c3799037de761938c552b4988c58de4d0e9d36e44dc43fbe8fb7f0ef3f96e",
+        "changedProductionModules": {
+          "App": {
+            "sourceSetSHA256": "82dcaf55a8ad784ad46d83585f31e187a630cbea0abc2ac31fc56ecfb24331f8",
+            "objectSHA256": "ad411339f9e922bfe2e21583d210da7333854cf6f1a62ef660f962f7327535f6"
+          },
+          "Database": {
+            "sourceSetSHA256": "909ff77414d920c0099071d91d0dec2e3835d161ebe9442eb220d03e6e04f6e0",
+            "objectSHA256": "25b35e987cd5788f3a7859b6baa4bc11b4192c81ce5a5ce29fcc1371558943fb"
+          },
+          "Processing": {
+            "sourceSetSHA256": "e2f05f56070366433bc4f8685fda65acf578dff4cf1c9e6470dc9cdd66abdfbd",
+            "objectSHA256": "9d2143fcd881039938494bb7b7c26ec431c0c9ed3c14ba600631eecf3da048a4"
+          },
+          "Shared": {
+            "sourceSetSHA256": "4811816d837feef159c6217430eee91ec3132225ca53a8ce49399db3bc74dc23",
+            "objectSHA256": "4734e5ad7f68108770b24b0d96ff689b001d2a8bb91f05e18c834fcab94e4b66"
+          }
+        },
+        "benchmarkSources": {
+          "Benchmark.swift": "09fbbb7ccd56c11709aa34ac66b91b6209bc5408e9104478a0d2a5ba97934e91",
+          "PreviewWorkload.swift": "7be03c060b745f13d2d9b3f605ecb9cf3b1554b11f78ac1da2863cc35dc61eef",
+          "WindowedExcerptReplay.swift": "f42848f3b7eac21d4084ee7c3babfe7a2c4f4a25b056bbc27821549600d6cf2c"
+        },
+        "runnerSHA256": "bbb6c76b34606b0972ffa7650e0d18a5da61d549d278942ff99888f4ed5b0384",
+        "unsignedBinarySHA256": "0f1adbbcc5c3ea96d47ce4381ab17058053f068fdd84fb56f5bb304662365f9d",
+        "unmodifiedModuleSourceCommit": "09776a1ebb9fbebb7449e6dd95191872197c76f7"
+      },
+      "runs": [
+        {
+          "id": "excerpt-manifest-first",
+          "observedUTC": "2026-12-06T10:15:59Z",
+          "rawJSONSHA256": "51b3544c85f07a628d3c2e7e223c87e30d79a5183bca00fe9f69c685f1084bab",
+          "signing": {
+            "binarySHA256": "e31a65d324133ad9bc076bb0687281a5f37b9423b3dbab5237a7ab4f4e52f59e",
+            "bundleVerifiedDeepStrict": true,
+            "teamIdentifier": "CC88WZ5SQ7"
+          },
+          "decoder": {
+            "requestedFileDecoded": true,
+            "requestsMetal": true,
+            "route": "audioSettings",
+            "selectedConfiguredReplacement": false,
+            "state": "decoded"
+          },
+          "workload": {
+            "finalPending": 502,
+            "initialPending": 500,
+            "qualityModelLoad": "modelLoadFailed",
+            "recordedFrames": {
+              "microphone": 240000,
+              "system": 240000
+            },
+            "savedExcerpts": {
+              "mode": "full-recording",
+              "searchPath": "Timeline native full-text search and exact selection",
+              "tracks": [
+                {
+                  "decodedAudioMatch": {
+                    "otherTrackCosine": -0.03554169334331154,
+                    "sourceCosine": 0.9991202891196703
+                  },
+                  "nonemptyWindowsReturnedAfterLookup": 0,
+                  "outcome": "correctSourceSearchAndRecording",
+                  "search": {
+                    "actualSearchTerm": "purple",
+                    "commitToExactSearchLowerMilliseconds": 166.403041,
+                    "commitToExactSearchUpperMilliseconds": 319.618125,
+                    "encodedSHA256": "51d36a3ec7d61f84aa4f207649a330d49da1e7eba74bf31ff4717e6089c23e7f",
+                    "lastCaptureOfferToPostCommitLookupMilliseconds": 153.215084,
+                    "matchedReferenceTerm": "purple",
+                    "passStage": "preview",
+                    "provisional": true,
+                    "rawRecordingID": 501,
+                    "recordedFrames": 240000,
+                    "savedText": "Purple banana, red banana Remember the curia.",
+                    "source": "microphone"
+                  }
+                },
+                {
+                  "decodedAudioMatch": {
+                    "otherTrackCosine": -0.03509130597972397,
+                    "sourceCosine": 0.9984563714805816
+                  },
+                  "nonemptyWindowsReturnedAfterLookup": 0,
+                  "outcome": "correctSourceSearchAndRecording",
+                  "search": {
+                    "actualSearchTerm": "7",
+                    "commitToExactSearchLowerMilliseconds": 11.376167,
+                    "commitToExactSearchUpperMilliseconds": 322.203167,
+                    "encodedSHA256": "ecf68207e330112e6dd343fca10ade06ce8d472d3d7099cf9a27c88a6ec769ce",
+                    "lastCaptureOfferToPostCommitLookupMilliseconds": 310.827,
+                    "matchedReferenceTerm": "7",
+                    "passStage": "preview",
+                    "provisional": true,
+                    "rawRecordingID": 502,
+                    "recordedFrames": 240000,
+                    "savedText": "$7 for K- you're a",
+                    "source": "system"
+                  }
+                }
+              ]
+            }
+          },
+          "callbacks": [
+            {
+              "source": "microphone",
+              "framesOffered": 240000,
+              "missed": 0,
+              "initialWords": [
+                {
+                  "ordinal": 0,
+                  "expected": "approve",
+                  "observed": "approve",
+                  "firstNonemptySeconds": 0.946125125,
+                  "correctOpeningSeconds": 0.946125125,
+                  "sameLexicalOpeningOccursInSavedText": false
+                },
+                {
+                  "ordinal": 1,
+                  "expected": "purple",
+                  "observed": "purple",
+                  "firstNonemptySeconds": 1.281403584,
+                  "correctOpeningSeconds": 1.281403584,
+                  "sameLexicalOpeningOccursInSavedText": true
+                }
+              ],
+              "localWindowMetrics": {
+                "admissionDeferred": 0,
+                "blankResults": 0,
+                "governorCancelled": 0,
+                "inferenceCompleted": 4,
+                "inferenceStarted": 4,
+                "maximumInferenceMilliseconds": 224.113292,
+                "privacyRevoked": 0,
+                "quietWindows": 8,
+                "speechLikeWindows": 4,
+                "submittedResults": 4,
+                "supersededPendingWindows": 0
+              }
+            },
+            {
+              "source": "system",
+              "framesOffered": 240000,
+              "missed": 0,
+              "initialWords": [
+                {
+                  "ordinal": 0,
+                  "expected": "disapprove",
+                  "observed": "disapprove",
+                  "firstNonemptySeconds": 0.977758959,
+                  "correctOpeningSeconds": 0.977758959,
+                  "sameLexicalOpeningOccursInSavedText": false
+                },
+                {
+                  "ordinal": 1,
+                  "expected": "seven",
+                  "observed": "7",
+                  "firstNonemptySeconds": 1.003691917,
+                  "correctOpeningSeconds": 1.003691917,
+                  "sameLexicalOpeningOccursInSavedText": true
+                }
+              ],
+              "localWindowMetrics": {
+                "admissionDeferred": 0,
+                "blankResults": 0,
+                "governorCancelled": 0,
+                "inferenceCompleted": 4,
+                "inferenceStarted": 4,
+                "maximumInferenceMilliseconds": 44.645875,
+                "privacyRevoked": 0,
+                "quietWindows": 8,
+                "speechLikeWindows": 4,
+                "submittedResults": 4,
+                "supersededPendingWindows": 0
+              }
+            }
+          ]
+        },
+        {
+          "id": "excerpt-manifest-repeat",
+          "observedUTC": "2026-12-06T10:16:18Z",
+          "rawJSONSHA256": "1aebe961916b4a599c93a5dd42190baa770bd78c34d40a8e46c75f28fb4bd704",
+          "signing": {
+            "binarySHA256": "ccb8f11db861cc8e9c48638cc73bb9bb59a888b18dba8d76dcc2488abb637a2c",
+            "bundleVerifiedDeepStrict": true,
+            "teamIdentifier": "CC88WZ5SQ7"
+          },
+          "decoder": {
+            "requestedFileDecoded": true,
+            "requestsMetal": true,
+            "route": "audioSettings",
+            "selectedConfiguredReplacement": false,
+            "state": "decoded"
+          },
+          "workload": {
+            "finalPending": 502,
+            "initialPending": 500,
+            "qualityModelLoad": "modelLoadFailed",
+            "recordedFrames": {
+              "microphone": 240000,
+              "system": 240000
+            },
+            "savedExcerpts": {
+              "mode": "full-recording",
+              "searchPath": "Timeline native full-text search and exact selection",
+              "tracks": [
+                {
+                  "decodedAudioMatch": {
+                    "otherTrackCosine": -0.03554169334331154,
+                    "sourceCosine": 0.9991202891196703
+                  },
+                  "nonemptyWindowsReturnedAfterLookup": 0,
+                  "outcome": "correctSourceSearchAndRecording",
+                  "search": {
+                    "actualSearchTerm": "purple",
+                    "commitToExactSearchLowerMilliseconds": 80.144166,
+                    "commitToExactSearchUpperMilliseconds": 158.193666,
+                    "encodedSHA256": "941001b137c11288b99e7c85f7f1a1bef97b5097747514c4d9d09a855dcdfc4f",
+                    "lastCaptureOfferToPostCommitLookupMilliseconds": 78.0495,
+                    "matchedReferenceTerm": "purple",
+                    "passStage": "preview",
+                    "provisional": true,
+                    "rawRecordingID": 501,
+                    "recordedFrames": 240000,
+                    "savedText": "Purple banana, red banana Remember the curia.",
+                    "source": "microphone"
+                  }
+                },
+                {
+                  "decodedAudioMatch": {
+                    "otherTrackCosine": -0.03509130597972397,
+                    "sourceCosine": 0.9984563714805816
+                  },
+                  "nonemptyWindowsReturnedAfterLookup": 0,
+                  "outcome": "correctSourceSearchAndRecording",
+                  "search": {
+                    "actualSearchTerm": "7",
+                    "commitToExactSearchLowerMilliseconds": 5.389083,
+                    "commitToExactSearchUpperMilliseconds": 159.165333,
+                    "encodedSHA256": "0c5b187c50f0266cbe9b6ed784934d4d3141986d1e1b369704c4ffd6cc828e49",
+                    "lastCaptureOfferToPostCommitLookupMilliseconds": 153.77625,
+                    "matchedReferenceTerm": "7",
+                    "passStage": "preview",
+                    "provisional": true,
+                    "rawRecordingID": 502,
+                    "recordedFrames": 240000,
+                    "savedText": "$7 for K- you're a",
+                    "source": "system"
+                  }
+                }
+              ]
+            }
+          },
+          "callbacks": [
+            {
+              "source": "microphone",
+              "framesOffered": 240000,
+              "missed": 0,
+              "initialWords": [
+                {
+                  "ordinal": 0,
+                  "expected": "approve",
+                  "observed": "approve",
+                  "firstNonemptySeconds": 0.972349417,
+                  "correctOpeningSeconds": 0.972349417,
+                  "sameLexicalOpeningOccursInSavedText": false
+                },
+                {
+                  "ordinal": 1,
+                  "expected": "purple",
+                  "observed": "purple",
+                  "firstNonemptySeconds": 1.287169209,
+                  "correctOpeningSeconds": 1.287169209,
+                  "sameLexicalOpeningOccursInSavedText": true
+                }
+              ],
+              "localWindowMetrics": {
+                "admissionDeferred": 0,
+                "blankResults": 0,
+                "governorCancelled": 0,
+                "inferenceCompleted": 4,
+                "inferenceStarted": 4,
+                "maximumInferenceMilliseconds": 40.997375,
+                "privacyRevoked": 0,
+                "quietWindows": 8,
+                "speechLikeWindows": 4,
+                "submittedResults": 4,
+                "supersededPendingWindows": 0
+              }
+            },
+            {
+              "source": "system",
+              "framesOffered": 240000,
+              "missed": 0,
+              "initialWords": [
+                {
+                  "ordinal": 0,
+                  "expected": "disapprove",
+                  "observed": "disapprove",
+                  "firstNonemptySeconds": 0.93125275,
+                  "correctOpeningSeconds": 0.93125275,
+                  "sameLexicalOpeningOccursInSavedText": false
+                },
+                {
+                  "ordinal": 1,
+                  "expected": "seven",
+                  "observed": "7",
+                  "firstNonemptySeconds": 1.005807375,
+                  "correctOpeningSeconds": 1.005807375,
+                  "sameLexicalOpeningOccursInSavedText": true
+                }
+              ],
+              "localWindowMetrics": {
+                "admissionDeferred": 0,
+                "blankResults": 0,
+                "governorCancelled": 0,
+                "inferenceCompleted": 4,
+                "inferenceStarted": 4,
+                "maximumInferenceMilliseconds": 217.833292,
+                "privacyRevoked": 0,
+                "quietWindows": 8,
+                "speechLikeWindows": 4,
+                "submittedResults": 4,
+                "supersededPendingWindows": 0
+              }
+            }
+          ]
+        },
+        {
+          "id": "excerpt-manifest-stop",
+          "observedUTC": "2026-12-06T10:16:36Z",
+          "rawJSONSHA256": "3b1d19a14a25a177579ef4d347a4dbf8a70dc95eb47745a0fd501c0939cc9ddd",
+          "signing": {
+            "binarySHA256": "8dcf26b8c4731be99152dd4121394f2b92b672db313683bf6847cff76eccad01",
+            "bundleVerifiedDeepStrict": true,
+            "teamIdentifier": "CC88WZ5SQ7"
+          },
+          "decoder": {
+            "requestedFileDecoded": true,
+            "requestsMetal": true,
+            "route": "audioSettings",
+            "selectedConfiguredReplacement": false,
+            "state": "decoded"
+          },
+          "workload": {
+            "finalPending": 502,
+            "initialPending": 500,
+            "qualityModelLoad": "modelLoadFailed",
+            "recordedFrames": {
+              "microphone": 19200,
+              "system": 19200
+            },
+            "savedExcerpts": {
+              "mode": "stop-at-first-window",
+              "searchPath": "Timeline native full-text search and exact selection",
+              "tracks": [
+                {
+                  "decodedAudioMatch": {
+                    "otherTrackCosine": -0.06497510088466314,
+                    "sourceCosine": 0.998842507036413
+                  },
+                  "firstLateWindowMilliseconds": 179.235208,
+                  "nonemptyWindowsReturnedAfterLookup": 1,
+                  "outcome": "lateWordsStayedLiveOnly",
+                  "search": {
+                    "encodedSHA256": "19e267a342829e01c5d5cfe3fbb19a5af6d13fb414fc23c24da94e436845d99b",
+                    "lastCaptureOfferToPostCommitLookupMilliseconds": 30.967333,
+                    "provisional": false,
+                    "rawRecordingID": 501,
+                    "recordedFrames": 19200,
+                    "source": "microphone"
+                  }
+                },
+                {
+                  "decodedAudioMatch": {
+                    "otherTrackCosine": -0.06487596581128362,
+                    "sourceCosine": 0.997669435089292
+                  },
+                  "firstLateWindowMilliseconds": 202.949667,
+                  "nonemptyWindowsReturnedAfterLookup": 1,
+                  "outcome": "lateWordsStayedLiveOnly",
+                  "search": {
+                    "encodedSHA256": "90a9e71b496b671ba2092e4d455a07c4924da02d4878f020f6b770bafef847e1",
+                    "lastCaptureOfferToPostCommitLookupMilliseconds": 39.008166,
+                    "provisional": false,
+                    "rawRecordingID": 502,
+                    "recordedFrames": 19200,
+                    "source": "system"
+                  }
+                }
+              ]
+            }
+          },
+          "callbacks": [
+            {
+              "source": "microphone",
+              "framesOffered": 19200,
+              "missed": 0,
+              "initialWords": [
+                {
+                  "ordinal": 0,
+                  "expected": "approve",
+                  "observed": "approve",
+                  "firstNonemptySeconds": 0.915333125,
+                  "correctOpeningSeconds": 0.915333125,
+                  "sameLexicalOpeningOccursInSavedText": false
+                }
+              ],
+              "localWindowMetrics": {
+                "admissionDeferred": 0,
+                "blankResults": 0,
+                "governorCancelled": 0,
+                "inferenceCompleted": 1,
+                "inferenceStarted": 1,
+                "maximumInferenceMilliseconds": 194.778041,
+                "privacyRevoked": 0,
+                "quietWindows": 0,
+                "speechLikeWindows": 1,
+                "submittedResults": 1,
+                "supersededPendingWindows": 0
+              }
+            },
+            {
+              "source": "system",
+              "framesOffered": 19200,
+              "missed": 0,
+              "initialWords": [
+                {
+                  "ordinal": 0,
+                  "expected": "disapprove",
+                  "observed": "disapprove",
+                  "firstNonemptySeconds": 0.947223292,
+                  "correctOpeningSeconds": 0.947223292,
+                  "sameLexicalOpeningOccursInSavedText": false
+                }
+              ],
+              "localWindowMetrics": {
+                "admissionDeferred": 0,
+                "blankResults": 0,
+                "governorCancelled": 0,
+                "inferenceCompleted": 1,
+                "inferenceStarted": 1,
+                "maximumInferenceMilliseconds": 31.801167,
+                "privacyRevoked": 0,
+                "quietWindows": 0,
+                "speechLikeWindows": 1,
+                "submittedResults": 1,
+                "supersededPendingWindows": 0
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

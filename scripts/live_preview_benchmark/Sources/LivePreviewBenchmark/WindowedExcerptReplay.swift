@@ -30,6 +30,7 @@ struct ExcerptSearchObservation: Encodable {
     let savedText: String?
     let passStage: String?
     let provisional: Bool
+    let lastCaptureOfferToPostCommitLookupMilliseconds: Double
     let commitToExactSearchLowerMilliseconds: Double?
     let commitToExactSearchUpperMilliseconds: Double?
 }
@@ -87,14 +88,21 @@ final class WindowedExcerptReplay: @unchecked Sendable {
     }
     let ledger: WindowedRecordingExcerpts
     let adapter: DataAdapter
+    let markers: TimelineMarkerService
+    let media: MarkerAudioMediaService
+    private let storeID: UUID
     private let mode: ExcerptReplayMode
     private let lock = NSLock()
     private var observations: [Int64: [Lookup]] = [:]
 
     init(mode: ExcerptReplayMode, database: DatabaseManager, storageRoot: URL) async throws {
         self.mode = mode
-        self.ledger = WindowedRecordingExcerpts(storeID: try await database.activityStoreID(),
+        let id = try await database.activityStoreID()
+        self.storeID = id
+        self.ledger = WindowedRecordingExcerpts(storeID: id,
             enabled: UserDefaults.standard.bool(forKey: WindowedRecordingExcerpts.preferenceKey))
+        self.markers = TimelineMarkerService(storageRoot: storageRoot, nativeStoreID: { id })
+        self.media = MarkerAudioMediaService(storageRoot: storageRoot, markers: markers, nativeStoreID: { id })
         self.adapter = DataAdapter(retraceConnection: try await database.makeRecallReadConnection(),
             retraceConfig: .init(dateFormatter: nil, storageRoot: storageRoot.path, source: .native, cutoffDate: nil),
             retraceImageExtractor: HEVCStorageExtractor(storageRoot: storageRoot.path), database: database)
@@ -122,7 +130,20 @@ final class WindowedExcerptReplay: @unchecked Sendable {
                 lastCaptureOffer: UInt64) async throws -> ExcerptSearchObservation {
         let observed = try lookup(for: entry)
         let recording = observed.recording
-        let digest = SHA256.hash(data: try Data(contentsOf: entry.fileURL)).map { String(format: "%02x", $0) }.joined()
+        guard observed.finished >= lastCaptureOffer else { throw FixtureError.invalidInput }
+        let lookupMilliseconds = Double(observed.finished - lastCaptureOffer) / 1_000_000
+        guard let manifest = try await markers.audioManifest(relativePath: entry.relativePath),
+              manifest.nativeStoreID == storeID, manifest.source == entry.source, manifest.frameCount == entry.frameCount,
+              manifest.sha256 == recording.encodedSHA256, manifest.sourceRanges.count == 1,
+              let mapping = manifest.sourceRanges.first, mapping.batchStartSample == 0,
+              mapping.source.recordingGeneration == recording.range.source.recordingGeneration,
+              mapping.source.continuityID == recording.range.source.continuityID,
+              mapping.source.startSample == recording.range.source.startSample,
+              mapping.source.sampleCount == entry.frameCount, mapping.source.sampleRate == entry.sampleRate else {
+            throw FixtureError.incompleteRecording
+        }
+        let verifiedBytes = try await media.verifiedBytes(for: manifest)
+        let digest = SHA256.hash(data: verifiedBytes).map { String(format: "%02x", $0) }.joined()
         guard let row = try await queries.getContextEntry(id: entry.rawBatchID),
               row.source == entry.source, row.audioPath == entry.relativePath,
               digest == recording.encodedSHA256 else {
@@ -166,7 +187,13 @@ final class WindowedExcerptReplay: @unchecked Sendable {
                      encodedSHA256: recording.encodedSHA256, actualSearchTerm: term,
                      matchedReferenceTerm: term.flatMap { reference.contains($0) ? $0 : nil }, savedText: observed.text,
                      passStage: revision?.stage.rawValue, provisional: revision?.provisional ?? false,
+                     lastCaptureOfferToPostCommitLookupMilliseconds: lookupMilliseconds,
                      commitToExactSearchLowerMilliseconds: lower, commitToExactSearchUpperMilliseconds: upper)
+    }
+
+    func close() async throws {
+        await adapter.shutdown()
+        try await markers.close()
     }
 
     func finish(entries: [PersistedAudioBatchReceipt], early: [AudioSource: ExcerptSearchObservation],

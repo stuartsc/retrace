@@ -38,11 +38,15 @@ def check_excerpt_track(track, frames):
         raise ValueError("Invalid excerpt result")
     search, audio = track.get("search"), track.get("decodedAudioMatch")
     allowed = {"source", "rawRecordingID", "recordedFrames", "encodedSHA256", "actualSearchTerm", "matchedReferenceTerm",
-               "savedText", "passStage", "provisional", "commitToExactSearchLowerMilliseconds", "commitToExactSearchUpperMilliseconds"}
+               "savedText", "passStage", "provisional", "lastCaptureOfferToPostCommitLookupMilliseconds",
+               "commitToExactSearchLowerMilliseconds", "commitToExactSearchUpperMilliseconds"}
     if (not isinstance(search, dict) or search.keys() - allowed or search.get("recordedFrames") != frames
             or type(search.get("rawRecordingID")) is not int or search["rawRecordingID"] <= 0
             or not re.fullmatch(r"[0-9a-f]{64}", str(search.get("encodedSHA256", "")))):
         raise ValueError("Invalid recording excerpt identity")
+    lookup = search.get("lastCaptureOfferToPostCommitLookupMilliseconds")
+    if not finite(lookup) or lookup < 0:
+        raise ValueError("Invalid capture-to-lookup timing")
     if not isinstance(audio, dict) or audio.keys() != {"sourceCosine", "otherTrackCosine"}:
         raise ValueError("Recording excerpt requires decoded audio confirmation")
     actual, peer = audio["sourceCosine"], audio["otherTrackCosine"]
@@ -72,7 +76,8 @@ def check_excerpt_track(track, frames):
                            else {"disapprove", "invoice", "seven", "7", "dollars", "keira"})
         if (not isinstance(term, str) or not term or term not in re.findall(r"[^\W_]+", text.lower())
                 or reference != (term if term in reference_terms else None)
-                or not (finite(lower) and finite(upper) and 0 <= lower <= upper)):
+                or not (finite(lower) and finite(upper) and 0 <= lower <= upper
+                        and math.isclose(upper - lower, lookup, rel_tol=1e-8, abs_tol=1e-5))):
             raise ValueError("Successful search requires a recognised term and valid timing bounds")
     elif any(value is not None for value in (term, reference, lower, upper)):
         raise ValueError("Missing search results cannot have successful search timings")

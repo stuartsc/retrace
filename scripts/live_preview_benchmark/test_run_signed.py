@@ -24,7 +24,8 @@ class ReceiptTests(unittest.TestCase):
     def excerpt_receipt(self):
         frames = 19_200
         tracks = [{"search": {"source": source, "rawRecordingID": index, "recordedFrames": frames,
-                              "encodedSHA256": f"{index:064x}", "provisional": False},
+                              "encodedSHA256": f"{index:064x}", "provisional": False,
+                              "lastCaptureOfferToPostCommitLookupMilliseconds": 13},
                    "outcome": "lateWordsStayedLiveOnly", "nonemptyWindowsReturnedAfterLookup": 1,
                    "firstLateWindowMilliseconds": 20, "decodedAudioMatch": {"sourceCosine": .98, "otherTrackCosine": .1}}
                   for index, source in enumerate(("microphone", "system"), start=501)]

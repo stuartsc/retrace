@@ -82,20 +82,24 @@ final class PreviewWorkload {
                 throw FixtureError.invalidInput
             } catch TranscriptionError.modelLoadFailed { }
             let files = RecordedFiles()
-            let worker = AudioProcessingManager(transcriptionService: broken, transcriptionQueries: queries,
-                audioWriter: writer, governor: governor, config: .init(maxBufferDuration: 15), onPersistedBatch: { receipt in
-                    await files.add(receipt)
-                })
-            var excerpts: WindowedExcerptReplay?
+            let excerpts: WindowedExcerptReplay?
             if let excerptMode {
                 guard UserDefaults.standard.bool(forKey: WindowedRecordingExcerpts.preferenceKey) else {
                     throw FixtureError.invalidInput
                 }
-                let replay = try await WindowedExcerptReplay(mode: excerptMode, database: database, storageRoot: root)
+                excerpts = try await WindowedExcerptReplay(mode: excerptMode, database: database, storageRoot: root)
+            } else { excerpts = nil }
+            let worker = AudioProcessingManager(transcriptionService: broken, transcriptionQueries: queries,
+                audioWriter: writer, governor: governor, config: .init(maxBufferDuration: 15), onPersistedBatch: { receipt in
+                    await files.add(receipt)
+                })
+            if let replay = excerpts {
+                guard await worker.setPersistedBatchRegistration({ try await replay.media.register($0) }) else {
+                    throw FixtureError.invalidInput
+                }
                 guard await worker.setWindowedExcerptProvider(when: {
                     replay.ledger.isEnabled && UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled")
                 }, { recording, pcm in replay.take(recording, originalPCM: pcm) }) else { throw FixtureError.invalidInput }
-                excerpts = replay
             }
             let (stream, input) = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(128))
             let processing = Task { await worker.startProcessing(audioStream: stream) }
@@ -137,7 +141,7 @@ final class PreviewWorkload {
             snapshot: snapshot, queries: queries)
         let receipt = PreviewWorkloadReceipt(initialPending: initialPending, finalPending: finalPending,
                                              qualityModelLoad: "modelLoadFailed", recordedFrames: frames, savedExcerpts: savedExcerpts)
-        await excerpts?.adapter.shutdown()
+        try await excerpts?.close()
         try await database.close()
         try FileManager.default.removeItem(at: root)
         return receipt
@@ -146,7 +150,7 @@ final class PreviewWorkload {
     func close() async {
         finishInput()
         await processing.value
-        await excerpts?.adapter.shutdown()
+        try? await excerpts?.close()
         try? await database.close()
         try? FileManager.default.removeItem(at: root)
     }
