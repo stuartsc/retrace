@@ -48,11 +48,7 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         let results = try await queries.searchTranscriptions(query: "Stuart")
         XCTAssertTrue(results.contains { $0.id == proof.rawBatchID })
         await stop(run)
-        try await database.close()
-        database = DatabaseManager(databasePath: root.appendingPathComponent("private.db").path)
-        try await database.initialize()
-        let connection = await database.getConnection()
-        queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        try await reopenDatabase()
         let pending = try await queries.getOldestRepairBatch()
         XCTAssertEqual(pending?.retainedFirstPass?.text, saved.text)
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(proof.relativePath).path))
@@ -195,7 +191,8 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
     }
 
     func testChangedAACWhileWaitingCannotAcceptNativeText() async throws {
-        let cpu = NativeReuseCPU(), governor = NativeReuseGovernor()
+        let cpuText = "The invoice total is twelve dollars."
+        let cpu = NativeReuseCPU(text: cpuText), governor = NativeReuseGovernor(), probe = NativeReuseProbe()
         let root = try XCTUnwrap(self.root)
         let run = await start(cpu: cpu, governor: governor, provider: { batch in
             let path = root.appendingPathComponent(batch.relativePath)
@@ -203,16 +200,51 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
             defer { try? handle.close() }
             try handle.seekToEnd()
             try handle.write(contentsOf: Data([0]))
+            await probe.receive(batch)
             return .init(batch: batch, text: "Untrusted native text")
         })
-        run.continuation.yield(sample())
-        try await grantAfterPersisted(governor)
+        addTeardownBlock { await self.stop(run) }
+        // A newly started manager probes its empty repair queue. Finish that admission
+        // before recording so its release cannot stand in for a CPU fallback.
+        try await wait { await governor.kinds == [.ambientSpeech] }
+        await governor.grantOne()
         try await wait { await governor.releases == 1 }
-        let calls = await cpu.calls
-        XCTAssertGreaterThan(calls, 0, "A changed media digest invalidates native reuse")
-        let results = try await queries.searchTranscriptions(query: "Untrusted")
-        XCTAssertTrue(results.isEmpty)
+        run.continuation.yield(sample())
+        try await wait { await governor.kinds.count == 2 }
+        let kinds = await governor.kinds, captured = await probe.batch
+        XCTAssertEqual(kinds.last, .freshTranscription)
+        let proof = try XCTUnwrap(captured)
+        let pending = try await queries.getContextEntry(id: proof.rawBatchID)
+        XCTAssertEqual(pending?.transcriptStatus, "pending")
+        XCTAssertEqual(pending?.text, "", "The changed file must invalidate the native draft before CPU admission")
+
+        await governor.grantOne()
+        try await wait {
+            let rows = try? await self.queries.getContextBatchEntries(batchAudioPath: proof.relativePath)
+            return rows?.contains { $0.text == cpuText } == true
+        }
         await stop(run)
+        try await reopenDatabase()
+        let calls = await cpu.calls
+        XCTAssertEqual(calls, 1)
+        let rows = try await queries.getContextBatchEntries(batchAudioPath: proof.relativePath)
+        XCTAssertEqual(rows.map(\.text), [cpuText])
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertEqual(row.source, .microphone)
+        XCTAssertEqual(row.audioPath, proof.relativePath)
+        XCTAssertEqual(row.batchAudioPath, proof.relativePath)
+        XCTAssertEqual(row.transcriptStatus, "transcribed")
+        let matches = try await queries.searchTranscriptions(query: "invoice")
+        XCTAssertEqual(matches.map(\.id), [row.id])
+        let untrusted = try await queries.searchTranscriptions(query: "Untrusted")
+        XCTAssertTrue(untrusted.isEmpty)
+
+        let url = root.appendingPathComponent(proof.relativePath)
+        let bytes = try Data(contentsOf: url)
+        XCTAssertEqual(bytes.last, 0)
+        XCTAssertEqual(SHA256.hash(data: bytes.dropLast()).map { String(format: "%02x", $0) }.joined(),
+                       proof.encodedSHA256, "The saved file still contains the original AAC followed by the fixture byte")
+        XCTAssertEqual(try AudioFileDecoder.decodeToPCM(fileURL: url).data.count, Int(proof.frameCount) * 2)
     }
 
     func testNativeRetainedTextStillGetsRawCPUComparisonAndSurvivesEmptyCorrection() async throws {
@@ -317,6 +349,13 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
     }
     private func stop(_ run: NativeReuseRun) async {
         await run.manager.stopProcessing(); run.continuation.finish(); await run.task.value
+    }
+    private func reopenDatabase() async throws {
+        try await database.close()
+        database = DatabaseManager(databasePath: root.appendingPathComponent("private.db").path)
+        try await database.initialize()
+        let connection = await database.getConnection()
+        queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
     }
     private func grantAfterPersisted(_ governor: NativeReuseGovernor) async throws {
         try await wait { ((try? await self.queries.getUntranscribedBatchCount()) ?? 0) > 0 }

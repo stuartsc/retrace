@@ -245,12 +245,14 @@ final class AudioProcessingFreshnessTests: XCTestCase {
             let media = root.appendingPathComponent(row.audioPath)
             let originalHash = SHA256.hash(data: try Data(contentsOf: media))
 
-            let heldService = FreshnessTestTranscriber(hold: true)
+            let inferenceEntered = expectation(description: "Deferred repair entered the transcriber with decoded audio")
+            let heldService = FreshnessTestTranscriber(hold: true, firstInferenceEntered: inferenceEntered)
             let heldGovernor = FreshnessTestGovernor()
             let held = start(service: heldService, governor: heldGovernor)
             await heldGovernor.grantOne()
-            let repairEntered = await eventually { await heldService.callCount == 1 }
-            XCTAssertTrue(repairEntered)
+            // Decoding and enhancement of the full fixture precede the held inference.
+            // This test measures durable cancellation, not preparation latency.
+            await fulfillment(of: [inferenceEntered], timeout: 20)
             await heldGovernor.cancelCurrent()
             let cancelled = await eventually { await heldGovernor.releaseCount == 1 }
             XCTAssertTrue(cancelled)
@@ -799,6 +801,7 @@ private actor FreshnessTestTranscriber: TranscriptionProtocol {
     private let words: [TranscriptionWord]
     private let texts: [String]
     private let language: String
+    private let firstInferenceEntered: XCTestExpectation?
     private let holdCancellationCleanup: Bool
     private var cancellationCleanupContinuation: CheckedContinuation<Void, Never>?
     private(set) var cancellationCleanupEntered = false
@@ -809,12 +812,13 @@ private actor FreshnessTestTranscriber: TranscriptionProtocol {
     private(set) var nonNilPromptCount = 0
 
     init(hold: Bool = false, failCalls: Set<Int> = [], words: [TranscriptionWord] = [], holdCancellationCleanup: Bool = false,
-         texts: [String] = [], language: String = "en") {
+         texts: [String] = [], language: String = "en", firstInferenceEntered: XCTestExpectation? = nil) {
         self.hold = hold
         self.failCalls = failCalls
         self.words = words
         self.texts = texts
         self.language = language
+        self.firstInferenceEntered = firstInferenceEntered
         self.holdCancellationCleanup = holdCancellationCleanup
     }
     func initialize() { initializationCount += 1 }
@@ -827,6 +831,7 @@ private actor FreshnessTestTranscriber: TranscriptionProtocol {
         observedThreads.append(BackgroundProcessingContext.permit?.threadCount ?? 0)
         XCTAssertFalse(audioData.isEmpty, "The admitted job must decode actual retained authored audio")
         if failCalls.contains(callCount) { throw TranscriptionError.transcriptionFailed }
+        if callCount == 1 { firstInferenceEntered?.fulfill() }
         do {
             while hold {
                 try BackgroundProcessingContext.checkCancellation()
