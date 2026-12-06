@@ -1,0 +1,108 @@
+{
+  "installedBuild": "2611.13.2",
+  "host": {
+    "model": "Apple M1 Max",
+    "logical_cpus": 10,
+    "physical_memory_bytes": 68719476736,
+    "macos": "26.1"
+  },
+  "observedFromUTC": "2026-12-06T10:44:43.446+00:00",
+  "observedToUTC": "2026-12-06T10:45:43.449+00:00",
+  "power": {
+    "power_source": "AC",
+    "low_power_mode": false
+  },
+  "timebase": {
+    "numerator": 125,
+    "denominator": 3
+  },
+  "durationSeconds": 60.00213,
+  "processUserPlusSystemSeconds": 20.898205,
+  "independentMacOSPSSeconds": 20.9,
+  "unconvertedCounterIfMisreadAsSeconds": 0.5015569,
+  "appAveragePercentOfOneCore": 34.829,
+  "appMedianFiveSecondPercentOfOneCore": 13.078,
+  "hostAveragePercentOfAllCores": 36.037,
+  "intervals": [
+    {
+      "seconds": 5.01007,
+      "appPercentOfOneCore": 13.549,
+      "hostPercentOfAllCores": 32.484
+    },
+    {
+      "seconds": 4.99587,
+      "appPercentOfOneCore": 12.247,
+      "hostPercentOfAllCores": 26.621
+    },
+    {
+      "seconds": 5.00407,
+      "appPercentOfOneCore": 12.472,
+      "hostPercentOfAllCores": 27.689
+    },
+    {
+      "seconds": 4.9937,
+      "appPercentOfOneCore": 69.59,
+      "hostPercentOfAllCores": 49.658
+    },
+    {
+      "seconds": 5.00629,
+      "appPercentOfOneCore": 12.847,
+      "hostPercentOfAllCores": 35.834
+    },
+    {
+      "seconds": 4.99507,
+      "appPercentOfOneCore": 12.911,
+      "hostPercentOfAllCores": 33.387
+    },
+    {
+      "seconds": 5.00493,
+      "appPercentOfOneCore": 13.003,
+      "hostPercentOfAllCores": 27.076
+    },
+    {
+      "seconds": 5.00002,
+      "appPercentOfOneCore": 13.152,
+      "hostPercentOfAllCores": 36.303
+    },
+    {
+      "seconds": 4.99999,
+      "appPercentOfOneCore": 12.357,
+      "hostPercentOfAllCores": 27.165
+    },
+    {
+      "seconds": 4.99416,
+      "appPercentOfOneCore": 32.756,
+      "hostPercentOfAllCores": 47.757
+    },
+    {
+      "seconds": 5.00587,
+      "appPercentOfOneCore": 109.376,
+      "hostPercentOfAllCores": 39.131
+    },
+    {
+      "seconds": 4.9921,
+      "appPercentOfOneCore": 103.822,
+      "hostPercentOfAllCores": 49.447
+    }
+  ],
+  "method": "Thirteen paired system and process counter observations on the continuous Mac clock. CPU totals are elapsed CPU time divided by elapsed wall time. One fully occupied logical core is 100% for the app. The host percentage uses all ten cores. macOS ps independently measured the same running process.",
+  "followUpSample": {
+    "sampling_request": {
+      "method": "one /usr/bin/sample of installed Retrace after the 60-second observation",
+      "duration_seconds": 2,
+      "interval_ms": 50,
+      "reason": "final two five-second intervals exceeded one logical CPU"
+    },
+    "listed_leaf_observations": {
+      "waiting kernel/thread entries": 1253,
+      "Whisper/ggml native algebra": 29
+    },
+    "native_domains_present_in_call_graph": {
+      "Whisper_ggml": true,
+      "Apple_Vision_OCR": true,
+      "macOS_capture_or_video_encoding": true
+    },
+    "limit": "The sorted leaf table includes only entries with at least five observations and many waiting threads. ggml numerical kernels have active top-of-stack observations. Domain presence is not a percentage of CPU or proof of the cause of earlier intervals. Sampling occurred after the timed observation."
+  },
+  "acceptance": "This is the installed build during development. One Swift compiler was running at both bookends. Foreground activity was unknown. The sample after the timed observation cannot allocate CPU percentages to individual components. This is a short observation, outside the three matched 60-minute comparisons."
+}
