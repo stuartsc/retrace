@@ -25,7 +25,8 @@ class ReceiptTests(unittest.TestCase):
         frames = 19_200
         tracks = [{"search": {"source": source, "rawRecordingID": index, "recordedFrames": frames,
                               "encodedSHA256": f"{index:064x}", "provisional": False,
-                              "lastCaptureOfferToPostCommitLookupMilliseconds": 13},
+                              "lastCaptureOfferToPostCommitLookupMilliseconds": 13, "rawInsertToPostCommitLookupMilliseconds": 5},
+                   "initialSnapshotHadWords": False, "acceptedLateReservation": False,
                    "outcome": "lateWordsStayedLiveOnly", "nonemptyWindowsReturnedAfterLookup": 1,
                    "firstLateWindowMilliseconds": 20, "decodedAudioMatch": {"sourceCosine": .98, "otherTrackCosine": .1}}
                   for index, source in enumerate(("microphone", "system"), start=501)]
@@ -49,10 +50,10 @@ class ReceiptTests(unittest.TestCase):
     def test_search_is_independent_of_the_other_tracks_genuinely_late_result(self):
         receipt = self.excerpt_receipt()
         row = receipt["workload"]["savedExcerpts"]["tracks"][0]
-        row.update(outcome="correctSourceSearchAndRecording", nonemptyWindowsReturnedAfterLookup=0)
+        row.update(outcome="correctSourceSearchAndRecording", initialSnapshotHadWords=True, nonemptyWindowsReturnedAfterLookup=0)
         del row["firstLateWindowMilliseconds"]
         row["search"].update(savedText="Groove", actualSearchTerm="groove", passStage="preview", provisional=True,
-                             commitToExactSearchLowerMilliseconds=4, commitToExactSearchUpperMilliseconds=17)
+                             commitToExactSearchLowerMilliseconds=4, commitToExactSearchUpperMilliseconds=17, commitToExactSearchMilliseconds=9)
         checked_receipt(receipt, "conversation", True, None, "stop-at-first-window")
         for change in [{"provisional": False}, {"actualSearchTerm": "approve"}, {"matchedReferenceTerm": "groove"},
                        {"commitToExactSearchLowerMilliseconds": float("nan")}, {"commitToExactSearchUpperMilliseconds": 2},
@@ -70,7 +71,7 @@ class ReceiptTests(unittest.TestCase):
     def test_missing_or_misindexed_previews_are_reported_explicitly(self):
         receipt = self.excerpt_receipt()
         saved, missing = receipt["workload"]["savedExcerpts"]["tracks"]
-        saved["outcome"] = "savedTextMissingFromIndex"
+        saved.update(outcome="savedTextMissingFromIndex", initialSnapshotHadWords=True)
         saved["search"].update(savedText="approve", passStage="preview", provisional=True)
         missing.update(outcome="noEligibleOrObservedLateWindow", nonemptyWindowsReturnedAfterLookup=0)
         del missing["firstLateWindowMilliseconds"]
@@ -79,6 +80,42 @@ class ReceiptTests(unittest.TestCase):
             with self.subTest(first_late=value), self.assertRaises(ValueError):
                 saved["firstLateWindowMilliseconds"] = value
                 checked_receipt(receipt, "conversation", True, None, "stop-at-first-window")
+
+    def test_late_search_requires_an_observed_native_return_and_real_commit(self):
+        receipt = self.excerpt_receipt()
+        row = receipt["workload"]["savedExcerpts"]["tracks"][0]
+        row.update(outcome="confirmedLateWordsBecameSearchable", acceptedLateReservation=True,
+                   matchingNativeReturnToExactSearchMilliseconds=2)
+        row["search"].update(savedText="approve", actualSearchTerm="approve", matchedReferenceTerm="approve",
+                             passStage="preview", provisional=True, commitToExactSearchLowerMilliseconds=22,
+                             commitToExactSearchMilliseconds=27, commitToExactSearchUpperMilliseconds=35)
+        checked_receipt(receipt, "conversation", True, None, "stop-at-first-window")
+        for key, value in [("acceptedLateReservation", False), ("matchingNativeReturnToExactSearchMilliseconds", -1),
+                           ("initialSnapshotHadWords", True)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                altered = deepcopy(receipt)
+                altered["workload"]["savedExcerpts"]["tracks"][0][key] = value
+                checked_receipt(altered, "conversation", True, None, "stop-at-first-window")
+        row["search"]["commitToExactSearchMilliseconds"] = 1
+        with self.assertRaises(ValueError):
+            checked_receipt(receipt, "conversation", True, None, "stop-at-first-window")
+
+    def test_stop_requires_an_actual_reservation_and_observed_empty_row(self):
+        receipt = self.excerpt_receipt()
+        report = receipt["workload"]["savedExcerpts"]
+        report["mode"] = "revoke-at-first-window"
+        for row in report["tracks"]:
+            row.update(outcome="stoppedWithReservedWindowAndEmptySearch", acceptedLateReservation=True,
+                       nonemptyWindowsReturnedAfterLookup=0, stopRequestedAfterLookupMilliseconds=1.25,
+                       savedBeforeStopObserved=False)
+            del row["firstLateWindowMilliseconds"]
+        checked_receipt(receipt, "conversation", True, None, "revoke-at-first-window")
+        for key, value in [("savedBeforeStopObserved", True), ("acceptedLateReservation", False),
+                           ("stopRequestedAfterLookupMilliseconds", float("nan"))]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                altered = deepcopy(receipt)
+                altered["workload"]["savedExcerpts"]["tracks"][1][key] = value
+                checked_receipt(altered, "conversation", True, None, "revoke-at-first-window")
 
     def test_stale_harness_or_mismatched_selection_cannot_attest_a_comparison(self):
         for change in [{"schemaVersion": 2}, {"engine": "nativeStreaming"}, {"windowedMetalRequested": False},

@@ -382,11 +382,12 @@ actor Observations {
             }
             // Ending the authored input lets the normal recording pipeline flush both AAC tails.
             workload?.finishInput()
+            try await workload?.stopIfRequested(owner: owner)
             try await workload?.observeSavedExcerpts()
             // A recognition task can still be processing audio after the last input packet.
             // Always retain the slow or missing observations in the result.
             let deadline = clock.now.advanced(by: .seconds(45))
-            while clock.now < deadline {
+            while workload?.excerpts?.mode != .revoke, clock.now < deadline {
                 var drained = true
                 for (i, source) in sources.enumerated() {
                     let state = await owner.snapshot().sources[source]?.state

@@ -1,0 +1,478 @@
+{
+  "schemaVersion": 1,
+  "host": "Apple M1 Max, macOS 26.1",
+  "signedFixtureIdentity": "io.retrace.validation.live-preview",
+  "previousSignedReceipts": [
+    {
+      "filename": "signed-recording-excerpts-20261206.json",
+      "sha256": "336fb3934357fbc5a7bb1e73eebfac4afbce4e6dcf59f8e8023d8e16cb1428a3"
+    },
+    {
+      "filename": "signed-recording-excerpts-manifests-20261206.json",
+      "sha256": "f867c1442738e02166632df7bd64000a8e0880db5a16fc29f9be0950e3cdb5b6"
+    }
+  ],
+  "authoredWAVSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+  "requestedLocalTinyModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+  "method": {
+    "input": "Independent 16 kHz microphone and permitted Mac-audio tracks from the pinned authored stereo file. Each offered packet goes to the ordinary AAC writer before the Live tap. Each case starts a separate signed process; no devices or user history are opened.",
+    "fallback": "The Apple recogniser factory reports unavailable assets so the production bounded fallback runs through ordinary Audio settings, the real local model and the normal processing governor. Metal was requested; physical GPU occupancy was not measured. Each private queue contains 500 older rows before its 2 new recordings and the separate quality model fails to load.",
+    "authorisedCase": "After 19,200 frames per source, finish the recording input and let Live continue. Record the single post-insert lookup, actual reservation and real later recognition outcome.",
+    "stopCase": "After the same 19,200 frames per source, wait for both actual recording decisions, check both rows, then call the Live controller capture stop. Verify both lanes reached waitingForMicrophone, their visible spans cleared, each saved row stayed empty, and reference terms returned no result for that recording. The stop ends the live recognition before the decoder reports a completed result in this run.",
+    "fullCase": "Append silence through 240,000 original frames on each source. Observe the saved excerpt, callback words and exact recording selection independently. Opening words that were visible earlier may be absent from the saved continuous excerpt.",
+    "clock": "Monotonic mach continuous time. commitToExactSearchMilliseconds starts at SQLCipher PROFILE on the completed autocommit INSERT of the specific raw row. matchingNativeReturnToExactSearchMilliseconds starts at the real local Whisper return for a unique matching nonempty result in that row\u2019s source, sample interval, generation and continuity. Both end when the first measured Timeline FTS hit is resolved to its original provisional row. Polling and selection work add observation overhead. No view was drawn.",
+    "media": "Require persisted manifest identity, correct store, generation, continuity and sample range. Reopen verified original AAC, check digest and decoded frame count, then compare decoded waveform against the pinned intended source and opposite source. Minimum cosine 0.85 and margin over the opposite source 0.20.",
+    "scope": "Three cases, each with one recording per track. Statistical p95, physical capture routes, speaker accuracy, word timings and installed UI behaviour remain unmeasured. No 60-second expiry occurred in these signed runs. A separate product regression covers overlap across successive files."
+  },
+  "source": {
+    "sourceCommit": "44b4a8b9c3309113c3a2982baa39358331671709",
+    "sourceDiffAndUntrackedSHA256": "134b18f724f2af3d5df8f38d17dc09ce9c8e4be7e9d60909688a7f29ebe34408",
+    "changedProductionModules": {
+      "App": {
+        "sourceSetSHA256": "de3a30bd24632cf6240b672be5b9db979e63a9eea126d1b8cb10d96ddb6b0320",
+        "objectSHA256": "076ba6a446955ea94a2d45c84a6e6822245f8cd1aa1d9698ec7fb8f5c4843e39"
+      },
+      "Database": {
+        "sourceSetSHA256": "649d5bbc1d1216a50763f16e3bc32c49d74fae2c358fe6c92d80a385654f48f2",
+        "objectSHA256": "0bba8e74159f0b0d5d4f42afb18f03688d3001588010e4c470ce799848b8eaca"
+      },
+      "Processing": {
+        "sourceSetSHA256": "ea761c68fbedde8290ce2ebfea5918efcd216082d4896ff9db691df24b34fbe3",
+        "objectSHA256": "34879d27027ce26740e90a8bcac29a25b5fc843bf0a7862dbd69738efadfc821"
+      },
+      "Shared": {
+        "sourceSetSHA256": "db99d7fa0b83c50ae8236520b2e27c13e88e565c1a8bddd615f96e9b0d860c67",
+        "objectSHA256": "bf7c8634ac5d7d8aa26961c601806d9711b229e5f413707a30677cde30409992"
+      }
+    },
+    "benchmarkSources": {
+      "Benchmark.swift": "6742ceeb8f44666045bc2c17e955dc6c862af6ff3f5f5ada3fa1131efea465a5",
+      "ExcerptCommitClock.swift": "20769abdc9bff5d79109cbb7b468532239d282e2bfa38f844c80cc5168f71a65",
+      "PreviewWorkload.swift": "82bd5dacf92dc66347779815f6f279bab4fd5e55d8c21bb12291f0714fb51490",
+      "WindowedExcerptReplay.swift": "cfdcfd835bdaee0f0e953e366620df69e88c2c8fa00da6c510e26aa9583a5d74"
+    },
+    "runnerSHA256": "84daccb002836c879438239e1a37bdea921f0992c42c31ad4ed7aaa156bce69c",
+    "unsignedBinarySHA256": "e22b7d2d3d929f6a72f61cfd0644b19992d6ac4e1ea9a26ae197cb176042b56a",
+    "unmodifiedModuleSourceCommit": "09776a1ebb9fbebb7449e6dd95191872197c76f7"
+  },
+  "runs": [
+    {
+      "id": "excerpt-late-authorised",
+      "observedUTC": "2026-12-06T10:31:18Z",
+      "rawJSONSHA256": "61eeef2a4fc63cb7141c561bc64a428e551b1bcd649c2ee5083006fda9d9e913",
+      "signing": {
+        "binarySHA256": "d741d64161b00a262f4c0f6ef9273541e56c46a1ec4c30f51239bc9583b6c051",
+        "bundleVerifiedDeepStrict": true,
+        "teamIdentifier": "CC88WZ5SQ7"
+      },
+      "decoder": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 19200,
+          "system": 19200
+        },
+        "savedExcerpts": {
+          "mode": "stop-at-first-window",
+          "searchPath": "Timeline native full-text search and exact selection",
+          "tracks": [
+            {
+              "acceptedLateReservation": true,
+              "decodedAudioMatch": {
+                "otherTrackCosine": -0.06497510088466314,
+                "sourceCosine": 0.998842507036413
+              },
+              "firstLateWindowMilliseconds": 235.596459,
+              "initialSnapshotHadWords": false,
+              "matchingNativeReturnToExactSearchMilliseconds": 8.80975,
+              "nonemptyWindowsReturnedAfterLookup": 1,
+              "outcome": "confirmedLateWordsBecameSearchable",
+              "search": {
+                "actualSearchTerm": "approve",
+                "commitToExactSearchLowerMilliseconds": 244.406209,
+                "commitToExactSearchMilliseconds": 255.544334,
+                "commitToExactSearchUpperMilliseconds": 282.127292,
+                "encodedSHA256": "b38e3f16d7aa343676a411c03094c8fe141b5b272772497918c7d5e1fac38723",
+                "lastCaptureOfferToPostCommitLookupMilliseconds": 37.721083,
+                "matchedReferenceTerm": "approve",
+                "passStage": "preview",
+                "provisional": true,
+                "rawInsertToPostCommitLookupMilliseconds": 11.138125,
+                "rawRecordingID": 501,
+                "recordedFrames": 19200,
+                "savedText": "Approve the pain.",
+                "source": "microphone"
+              }
+            },
+            {
+              "acceptedLateReservation": true,
+              "decodedAudioMatch": {
+                "otherTrackCosine": -0.06487596581128362,
+                "sourceCosine": 0.997669435089292
+              },
+              "firstLateWindowMilliseconds": 250.493,
+              "initialSnapshotHadWords": false,
+              "matchingNativeReturnToExactSearchMilliseconds": 8.095709,
+              "nonemptyWindowsReturnedAfterLookup": 1,
+              "outcome": "confirmedLateWordsBecameSearchable",
+              "search": {
+                "actualSearchTerm": "disapprove",
+                "commitToExactSearchLowerMilliseconds": 258.588709,
+                "commitToExactSearchMilliseconds": 259.857875,
+                "commitToExactSearchUpperMilliseconds": 311.869875,
+                "encodedSHA256": "f206a604f378e103fb958f8fe123c559376b181a44ff16582ed7dac6e5a4d235",
+                "lastCaptureOfferToPostCommitLookupMilliseconds": 53.281166,
+                "matchedReferenceTerm": "disapprove",
+                "passStage": "preview",
+                "provisional": true,
+                "rawInsertToPostCommitLookupMilliseconds": 1.269166,
+                "rawRecordingID": 502,
+                "recordedFrames": 19200,
+                "savedText": "Disapprove the",
+                "source": "system"
+              }
+            }
+          ]
+        }
+      },
+      "liveCallbacks": [
+        {
+          "source": "microphone",
+          "framesOffered": 19200,
+          "finalLiveState": "windowedPreview",
+          "missingPreviews": 0,
+          "initialWords": [
+            {
+              "ordinal": 0,
+              "expected": "approve",
+              "observed": "approve",
+              "firstNonemptySeconds": 0.982866125,
+              "firstCorrectOpeningSeconds": 0.982866125,
+              "sameLexicalOpeningOccursInSavedText": true
+            }
+          ],
+          "windowedMeasures": {
+            "admissionDeferred": 0,
+            "blankResults": 0,
+            "governorCancelled": 0,
+            "inferenceCompleted": 1,
+            "inferenceStarted": 1,
+            "maximumInferenceMilliseconds": 258.608334,
+            "privacyRevoked": 0,
+            "quietWindows": 0,
+            "speechLikeWindows": 1,
+            "submittedResults": 1,
+            "supersededPendingWindows": 0
+          }
+        },
+        {
+          "source": "system",
+          "framesOffered": 19200,
+          "finalLiveState": "windowedPreview",
+          "missingPreviews": 0,
+          "initialWords": [
+            {
+              "ordinal": 0,
+              "expected": "disapprove",
+              "observed": "disapprove",
+              "firstNonemptySeconds": 1.013427291,
+              "firstCorrectOpeningSeconds": 1.013427291,
+              "sameLexicalOpeningOccursInSavedText": true
+            }
+          ],
+          "windowedMeasures": {
+            "admissionDeferred": 0,
+            "blankResults": 0,
+            "governorCancelled": 0,
+            "inferenceCompleted": 1,
+            "inferenceStarted": 1,
+            "maximumInferenceMilliseconds": 30.480375,
+            "privacyRevoked": 0,
+            "quietWindows": 0,
+            "speechLikeWindows": 1,
+            "submittedResults": 1,
+            "supersededPendingWindows": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "excerpt-late-revoked",
+      "observedUTC": "2026-12-06T10:31:21Z",
+      "rawJSONSHA256": "8abb33b3c6f855a539a9495be7fed472e31104cbdb5bfbf4158710fde7afe885",
+      "signing": {
+        "binarySHA256": "2e38313a2cba754882492e1d9befd07345b6c229c0dbb1dad4baec770c7cb652",
+        "bundleVerifiedDeepStrict": true,
+        "teamIdentifier": "CC88WZ5SQ7"
+      },
+      "decoder": {
+        "requestedFileDecoded": false,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "selected"
+      },
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 19200,
+          "system": 19200
+        },
+        "savedExcerpts": {
+          "mode": "revoke-at-first-window",
+          "searchPath": "Timeline native full-text search and exact selection",
+          "tracks": [
+            {
+              "acceptedLateReservation": true,
+              "decodedAudioMatch": {
+                "otherTrackCosine": -0.06497510088466314,
+                "sourceCosine": 0.998842507036413
+              },
+              "initialSnapshotHadWords": false,
+              "nonemptyWindowsReturnedAfterLookup": 0,
+              "outcome": "stoppedWithReservedWindowAndEmptySearch",
+              "savedBeforeStopObserved": false,
+              "search": {
+                "encodedSHA256": "ff6d8ad7b968c4deb7baa5f4a8d462fa5e8b1555bcaea737130285e28dac8c0a",
+                "lastCaptureOfferToPostCommitLookupMilliseconds": 36.7245,
+                "provisional": false,
+                "rawInsertToPostCommitLookupMilliseconds": 11.680333,
+                "rawRecordingID": 501,
+                "recordedFrames": 19200,
+                "source": "microphone"
+              },
+              "stopRequestedAfterLookupMilliseconds": 20.182709
+            },
+            {
+              "acceptedLateReservation": true,
+              "decodedAudioMatch": {
+                "otherTrackCosine": -0.06487596581128362,
+                "sourceCosine": 0.997669435089292
+              },
+              "initialSnapshotHadWords": false,
+              "nonemptyWindowsReturnedAfterLookup": 0,
+              "outcome": "stoppedWithReservedWindowAndEmptySearch",
+              "savedBeforeStopObserved": false,
+              "search": {
+                "encodedSHA256": "3333579e211fe1b0d0842a5d5122dd395f2847dec185b1a18b66902dae400ace",
+                "lastCaptureOfferToPostCommitLookupMilliseconds": 53.450542,
+                "provisional": false,
+                "rawInsertToPostCommitLookupMilliseconds": 1.61725,
+                "rawRecordingID": 502,
+                "recordedFrames": 19200,
+                "source": "system"
+              },
+              "stopRequestedAfterLookupMilliseconds": 3.370792
+            }
+          ]
+        }
+      },
+      "liveCallbacks": [
+        {
+          "source": "microphone",
+          "framesOffered": 19200,
+          "finalLiveState": "waitingForMicrophone",
+          "missingPreviews": 1,
+          "initialWords": [
+            {
+              "ordinal": 0,
+              "expected": "approve",
+              "observed": null,
+              "firstNonemptySeconds": null,
+              "firstCorrectOpeningSeconds": null,
+              "sameLexicalOpeningOccursInSavedText": false
+            }
+          ],
+          "windowedMeasures": null
+        },
+        {
+          "source": "system",
+          "framesOffered": 19200,
+          "finalLiveState": "waitingForMicrophone",
+          "missingPreviews": 1,
+          "initialWords": [
+            {
+              "ordinal": 0,
+              "expected": "disapprove",
+              "observed": null,
+              "firstNonemptySeconds": null,
+              "firstCorrectOpeningSeconds": null,
+              "sameLexicalOpeningOccursInSavedText": false
+            }
+          ],
+          "windowedMeasures": null
+        }
+      ]
+    },
+    {
+      "id": "excerpt-late-full",
+      "observedUTC": "2026-12-06T10:31:24Z",
+      "rawJSONSHA256": "9dfdcb7ecbc4a429d6e59ad2c4ce3b2318f4e11ef7ca1f6fbc14284666622d94",
+      "signing": {
+        "binarySHA256": "4127f43543e5c39efbe16d49a337bbfb3328a7fcfdf8b61f41f6f3a199d441c2",
+        "bundleVerifiedDeepStrict": true,
+        "teamIdentifier": "CC88WZ5SQ7"
+      },
+      "decoder": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "workload": {
+        "finalPending": 502,
+        "initialPending": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "recordedFrames": {
+          "microphone": 240000,
+          "system": 240000
+        },
+        "savedExcerpts": {
+          "mode": "full-recording",
+          "searchPath": "Timeline native full-text search and exact selection",
+          "tracks": [
+            {
+              "acceptedLateReservation": false,
+              "decodedAudioMatch": {
+                "otherTrackCosine": -0.03554169334331154,
+                "sourceCosine": 0.9991202891196703
+              },
+              "initialSnapshotHadWords": true,
+              "nonemptyWindowsReturnedAfterLookup": 0,
+              "outcome": "correctSourceSearchAndRecording",
+              "search": {
+                "actualSearchTerm": "purple",
+                "commitToExactSearchLowerMilliseconds": 11.060083,
+                "commitToExactSearchMilliseconds": 16.544541,
+                "commitToExactSearchUpperMilliseconds": 129.968625,
+                "encodedSHA256": "2277b5865f2ee68246742c8b21a1b06b64c34efccab067ea30a15fa6810ecbdb",
+                "lastCaptureOfferToPostCommitLookupMilliseconds": 118.908542,
+                "matchedReferenceTerm": "purple",
+                "passStage": "preview",
+                "provisional": true,
+                "rawInsertToPostCommitLookupMilliseconds": 5.484458,
+                "rawRecordingID": 501,
+                "recordedFrames": 240000,
+                "savedText": "Purple banana, red banana Remember the curia.",
+                "source": "microphone"
+              }
+            },
+            {
+              "acceptedLateReservation": false,
+              "decodedAudioMatch": {
+                "otherTrackCosine": -0.03509130597972397,
+                "sourceCosine": 0.9984563714805816
+              },
+              "initialSnapshotHadWords": true,
+              "nonemptyWindowsReturnedAfterLookup": 0,
+              "outcome": "correctSourceSearchAndRecording",
+              "search": {
+                "actualSearchTerm": "7",
+                "commitToExactSearchLowerMilliseconds": 4.273083,
+                "commitToExactSearchMilliseconds": 5.324167,
+                "commitToExactSearchUpperMilliseconds": 195.390167,
+                "encodedSHA256": "6507c483b1bef5da446ccd8df91e1605db2a6496ab76eb1fdd2e3d89ca3036de",
+                "lastCaptureOfferToPostCommitLookupMilliseconds": 191.117084,
+                "matchedReferenceTerm": "7",
+                "passStage": "preview",
+                "provisional": true,
+                "rawInsertToPostCommitLookupMilliseconds": 1.051084,
+                "rawRecordingID": 502,
+                "recordedFrames": 240000,
+                "savedText": "$7 for K- you're a",
+                "source": "system"
+              }
+            }
+          ]
+        }
+      },
+      "liveCallbacks": [
+        {
+          "source": "microphone",
+          "framesOffered": 240000,
+          "finalLiveState": "windowedPreview",
+          "missingPreviews": 0,
+          "initialWords": [
+            {
+              "ordinal": 0,
+              "expected": "approve",
+              "observed": "approve",
+              "firstNonemptySeconds": 0.92507225,
+              "firstCorrectOpeningSeconds": 0.92507225,
+              "sameLexicalOpeningOccursInSavedText": false
+            },
+            {
+              "ordinal": 1,
+              "expected": "purple",
+              "observed": "purple",
+              "firstNonemptySeconds": 1.266883834,
+              "firstCorrectOpeningSeconds": 1.266883834,
+              "sameLexicalOpeningOccursInSavedText": true
+            }
+          ],
+          "windowedMeasures": {
+            "admissionDeferred": 0,
+            "blankResults": 0,
+            "governorCancelled": 0,
+            "inferenceCompleted": 4,
+            "inferenceStarted": 4,
+            "maximumInferenceMilliseconds": 57.559375,
+            "privacyRevoked": 0,
+            "quietWindows": 8,
+            "speechLikeWindows": 4,
+            "submittedResults": 4,
+            "supersededPendingWindows": 0
+          }
+        },
+        {
+          "source": "system",
+          "framesOffered": 240000,
+          "finalLiveState": "windowedPreview",
+          "missingPreviews": 0,
+          "initialWords": [
+            {
+              "ordinal": 0,
+              "expected": "disapprove",
+              "observed": "disapprove",
+              "firstNonemptySeconds": 0.891310792,
+              "firstCorrectOpeningSeconds": 0.891310792,
+              "sameLexicalOpeningOccursInSavedText": false
+            },
+            {
+              "ordinal": 1,
+              "expected": "seven",
+              "observed": "7",
+              "firstNonemptySeconds": 1.062298459,
+              "firstCorrectOpeningSeconds": 1.062298459,
+              "sameLexicalOpeningOccursInSavedText": true
+            }
+          ],
+          "windowedMeasures": {
+            "admissionDeferred": 0,
+            "blankResults": 0,
+            "governorCancelled": 0,
+            "inferenceCompleted": 4,
+            "inferenceStarted": 4,
+            "maximumInferenceMilliseconds": 187.136583,
+            "privacyRevoked": 0,
+            "quietWindows": 8,
+            "speechLikeWindows": 4,
+            "submittedResults": 4,
+            "supersededPendingWindows": 0
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -99,10 +99,14 @@ final class PreviewWorkload {
                 }
                 guard await worker.setWindowedExcerptProvider(when: {
                     replay.ledger.isEnabled && UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled")
-                }, { recording, pcm in replay.take(recording, originalPCM: pcm) }) else { throw FixtureError.invalidInput }
+                }, late: { recording, pcm in replay.reserve(recording, originalPCM: pcm) },
+                { recording, pcm in replay.take(recording, originalPCM: pcm) }) else { throw FixtureError.invalidInput }
             }
             let (stream, input) = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(128))
-            let processing = Task { await worker.startProcessing(audioStream: stream) }
+            let processing = Task {
+                await worker.startProcessing(audioStream: stream)
+                await files.finish()
+            }
             return PreviewWorkload(root: root, database: database, queries: queries, files: files, input: input,
                                    processing: processing, initialPending: count, expectedFrames: expectedFrames, excerpts: excerpts,
                                    referencePCM: excerpts == nil ? nil : Dictionary(uniqueKeysWithValues: zip(tracks, pcm)))
@@ -120,14 +124,32 @@ final class PreviewWorkload {
 
     func finishInput() { input.finish() }
 
-    /// Observe as soon as both recordings and any reserved excerpt writes have
-    /// drained. Later inference is allowed to finish independently.
+    func stopIfRequested(owner: LiveTranscriptionController) async throws {
+        try await excerpts?.stopAfterDecisions(owner: owner, queries: queries)
+    }
+
+    /// Query each source independently as soon as its row contains words. An
+    /// empty source gets its final read after the recording worker has joined
+    /// all permitted publication. The other track cannot delay its first hit.
     func observeSavedExcerpts() async throws {
         guard let excerpts else { return }
-        await processing.value
-        for entry in await files.entries {
-            guard let offer = lastCaptureOffer[entry.source] else { throw FixtureError.invalidInput }
-            earlySearch[entry.source] = try await excerpts.search(entry, queries: queries, lastCaptureOffer: offer)
+        try await withThrowingTaskGroup(of: (AudioSource, ExcerptSearchObservation).self) { group in
+            for source in [AudioSource.microphone, .system] {
+                guard let offer = lastCaptureOffer[source] else { throw FixtureError.invalidInput }
+                group.addTask { [files, queries] in
+                    while true {
+                        let (entry, finished) = await files.status(source)
+                        if let entry {
+                            let row = try await queries.getContextEntry(id: entry.rawBatchID)
+                            if finished || row?.text.isEmpty == false {
+                                return (source, try await excerpts.search(entry, queries: queries, lastCaptureOffer: offer))
+                            }
+                        } else if finished { throw FixtureError.incompleteRecording }
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                }
+            }
+            for try await (source, sample) in group { earlySearch[source] = sample }
         }
     }
 
@@ -157,6 +179,11 @@ final class PreviewWorkload {
 
     private actor RecordedFiles {
         var entries: [PersistedAudioBatchReceipt] = []
+        private var joined = false
+        func status(_ source: AudioSource) -> (PersistedAudioBatchReceipt?, Bool) {
+            (entries.first { $0.source == source }, joined)
+        }
+        func finish() { joined = true }
         func add(_ receipt: PersistedAudioBatchReceipt) { entries.append(receipt) }
 
         func decode(referencePCM: [AudioSource: Data]?) throws -> ([String: Int64], [AudioSource: ExcerptAudioMatch]) {

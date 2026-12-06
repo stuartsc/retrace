@@ -9,12 +9,13 @@ import Storage
 enum ExcerptReplayMode: String {
     case fullRecording = "full-recording"
     case earlyStop = "stop-at-first-window"
+    case revoke = "revoke-at-first-window"
 
     func prepare(_ tracks: [Data]) throws -> [Data] {
         let frames = self == .fullRecording ? 240_000 : 19_200
         return try tracks.map { original in
             guard original.count >= 19_200 * 2, original.count <= 240_000 * 2 else { throw FixtureError.invalidInput }
-            if self == .earlyStop { return Data(original.prefix(frames * 2)) }
+            if self != .fullRecording { return Data(original.prefix(frames * 2)) }
             return original + Data(repeating: 0, count: frames * 2 - original.count)
         }
     }
@@ -31,8 +32,19 @@ struct ExcerptSearchObservation: Encodable {
     let passStage: String?
     let provisional: Bool
     let lastCaptureOfferToPostCommitLookupMilliseconds: Double
+    let rawInsertToPostCommitLookupMilliseconds: Double
+    let commitToExactSearchMilliseconds: Double?
     let commitToExactSearchLowerMilliseconds: Double?
     let commitToExactSearchUpperMilliseconds: Double?
+    // These local timestamps support correlation with the actual decoder callback;
+    // absolute monotonic times are deliberately omitted from the exported receipt.
+    var exactSelectionNanos: UInt64? = nil
+    enum CodingKeys: String, CodingKey {
+        case source, rawRecordingID, recordedFrames, encodedSHA256, actualSearchTerm, matchedReferenceTerm
+        case savedText, passStage, provisional, lastCaptureOfferToPostCommitLookupMilliseconds
+        case rawInsertToPostCommitLookupMilliseconds, commitToExactSearchMilliseconds
+        case commitToExactSearchLowerMilliseconds, commitToExactSearchUpperMilliseconds
+    }
 }
 
 struct SavedExcerptReplayReceipt: Encodable {
@@ -42,6 +54,11 @@ struct SavedExcerptReplayReceipt: Encodable {
         let decodedAudioMatch: ExcerptAudioMatch
         let nonemptyWindowsReturnedAfterLookup: Int
         let firstLateWindowMilliseconds: Double?
+        let initialSnapshotHadWords: Bool
+        let acceptedLateReservation: Bool
+        let stopRequestedAfterLookupMilliseconds: Double?
+        let savedBeforeStopObserved: Bool?
+        let matchingNativeReturnToExactSearchMilliseconds: Double?
     }
     let mode: String
     let searchPath = "Timeline native full-text search and exact selection"
@@ -77,9 +94,8 @@ struct ExcerptAudioMatch: Encodable {
     }
 }
 
-/// Collect the real provider's one post-save decision, with neither a new
-/// inference nor a second reservation. Concurrent native window callbacks are
-/// owned by the production ledger. This collector only records its output.
+/// Observe the real provider and its bounded late reservation. The recogniser
+/// and the recording worker both use their ordinary generation and PCM checks.
 final class WindowedExcerptReplay: @unchecked Sendable {
     struct Lookup {
         let recording: NativeFirstPassBatch
@@ -91,9 +107,13 @@ final class WindowedExcerptReplay: @unchecked Sendable {
     let markers: TimelineMarkerService
     let media: MarkerAudioMediaService
     private let storeID: UUID
-    private let mode: ExcerptReplayMode
+    let mode: ExcerptReplayMode
+    private let commitClock: ExcerptCommitClock
     private let lock = NSLock()
     private var observations: [Int64: [Lookup]] = [:]
+    private var lateDecisions: [Int64: Bool] = [:]
+    private var stoppedAt: UInt64?
+    private var savedBeforeStop: [Int64: Bool] = [:]
 
     init(mode: ExcerptReplayMode, database: DatabaseManager, storageRoot: URL) async throws {
         self.mode = mode
@@ -107,6 +127,8 @@ final class WindowedExcerptReplay: @unchecked Sendable {
             retraceConfig: .init(dateFormatter: nil, storageRoot: storageRoot.path, source: .native, cutoffDate: nil),
             retraceImageExtractor: HEVCStorageExtractor(storageRoot: storageRoot.path), database: database)
         try await adapter.initialize()
+        guard let db = await database.getConnection() else { throw FixtureError.invalidInput }
+        self.commitClock = try ExcerptCommitClock(db)
     }
 
     func take(_ recording: NativeFirstPassBatch, originalPCM: Data) -> WindowedRecordingExcerpt? {
@@ -114,6 +136,43 @@ final class WindowedExcerptReplay: @unchecked Sendable {
         let value = Lookup(recording: recording, text: result?.text, finished: AudioCaptureClock.nowNanos())
         lock.withLock { observations[recording.rawBatchID, default: []].append(value) }
         return result
+    }
+
+    func reserve(_ recording: NativeFirstPassBatch, originalPCM: Data) -> WindowedExcerptArrival? {
+        let reservation = ledger.awaitWindow(for: recording, originalPCM: originalPCM)
+        lock.withLock { lateDecisions[recording.rawBatchID] = reservation != nil }
+        return reservation
+    }
+
+    /// Wait for the actual recorder's two decisions before stopping the real
+    /// capture owner. A fast decode may already have published; record that race.
+    func stopAfterDecisions(owner: LiveTranscriptionController, queries: AudioTranscriptionQueries) async throws {
+        guard mode == .revoke else { return }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var ids: [Int64] = []
+        while ids.count != 2 {
+            ids = lock.withLock {
+                observations.compactMap { id, lookups in
+                    lookups.count == 1 && (lookups[0].text != nil || lateDecisions[id] != nil) ? id : nil
+                }
+            }
+            if ids.count == 2 { break }
+            guard ContinuousClock.now < deadline else { throw FixtureError.incompleteRecording }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        var present: [Int64: Bool] = [:]
+        for id in ids {
+            guard let row = try await queries.getContextEntry(id: id) else { throw FixtureError.incompleteRecording }
+            present[id] = !row.text.isEmpty
+        }
+        lock.withLock { savedBeforeStop = present; stoppedAt = AudioCaptureClock.nowNanos() }
+        await owner.setRecording(false)
+        let snapshot = await owner.snapshot()
+        for source in [AudioSource.microphone, .system] {
+            guard let lane = snapshot.sources[source], lane.state == .waitingForMicrophone, lane.spans.isEmpty else {
+                throw FixtureError.invalidInput
+            }
+        }
     }
 
     private func lookup(for entry: PersistedAudioBatchReceipt) throws -> Lookup {
@@ -132,6 +191,8 @@ final class WindowedExcerptReplay: @unchecked Sendable {
         let recording = observed.recording
         guard observed.finished >= lastCaptureOffer else { throw FixtureError.invalidInput }
         let lookupMilliseconds = Double(observed.finished - lastCaptureOffer) / 1_000_000
+        guard let insert = commitClock.insert(for: entry.rawBatchID), lastCaptureOffer <= insert.start,
+              insert.start <= insert.completed, insert.completed <= observed.finished else { throw FixtureError.invalidInput }
         guard let manifest = try await markers.audioManifest(relativePath: entry.relativePath),
               manifest.nativeStoreID == storeID, manifest.source == entry.source, manifest.frameCount == entry.frameCount,
               manifest.sha256 == recording.encodedSHA256, manifest.sourceRanges.count == 1,
@@ -154,20 +215,24 @@ final class WindowedExcerptReplay: @unchecked Sendable {
         let actualWords = normalized(row.text)
         let reference = referenceTerms.filter { actualWords.contains($0) }
         let revision = TranscriptPreparation.revision(row)
-        guard row.text == (observed.text ?? "") else { throw FixtureError.invalidInput }
-        if observed.text != nil {
+        if let initial = observed.text {
+            guard initial == row.text else { throw FixtureError.invalidInput }
+        } else if !row.text.isEmpty {
+            guard lock.withLock({ lateDecisions[entry.rawBatchID] == true }) else { throw FixtureError.invalidInput }
+        }
+        if !row.text.isEmpty {
             guard row.qualityFlags == AudioPreparationMetadata.windowedExcerpt, revision?.stage == .preview,
                   revision?.provisional == true, revision?.speakerStatus == "unassigned",
                   revision?.speakerConfidence == nil, row.confidence == nil else { throw FixtureError.invalidInput }
         } else if revision != nil { throw FixtureError.invalidInput }
-        var tried = Set<String>(), term: String?, lower: Double?, upper: Double?
+        var tried = Set<String>(), term: String?, lower: Double?, upper: Double?, afterCommit: Double?, exactSelection: UInt64?
         // Search the recogniser's own words even when every reference word was
         // misheard. Failure to match the oracle is separate from an FTS miss.
         for token in reference + actualWords where tried.insert(token).inserted {
             let page = try await adapter.searchAudio(query: .init(text: token, filters: .none, limit: 8))
             guard let hit = page.hits.first(where: { $0.record.id == entry.rawBatchID }) else { continue }
             let exact = try await adapter.resolveAudioSearchHit(hit)
-            guard let text = observed.text, hit.displayText == text, row.text == text,
+            guard !row.text.isEmpty, hit.displayText == row.text,
                   exact.id == entry.rawBatchID, exact.audioPath == entry.relativePath, exact.source == entry.source,
                   exact.qualityFlags == AudioPreparationMetadata.windowedExcerpt, exact.confidence == nil,
                   let revision = hit.transcriptRevision, revision.stage == .preview, revision.provisional,
@@ -179,19 +244,24 @@ final class WindowedExcerptReplay: @unchecked Sendable {
             guard lastCaptureOffer <= observed.finished && observed.finished <= finished else { throw FixtureError.invalidInput }
             // The final PCM offer precedes the raw INSERT. The provider inspects
             // the original recording only after that INSERT has committed.
+            exactSelection = finished
+            afterCommit = Double(finished - insert.completed) / 1_000_000
             lower = Double(finished - observed.finished) / 1_000_000
             upper = Double(finished - lastCaptureOffer) / 1_000_000
             break
         }
-        return .init(source: entry.source.rawValue, rawRecordingID: entry.rawBatchID, recordedFrames: entry.frameCount,
+        return ExcerptSearchObservation(source: entry.source.rawValue, rawRecordingID: entry.rawBatchID, recordedFrames: entry.frameCount,
                      encodedSHA256: recording.encodedSHA256, actualSearchTerm: term,
-                     matchedReferenceTerm: term.flatMap { reference.contains($0) ? $0 : nil }, savedText: observed.text,
+                     matchedReferenceTerm: term.flatMap { reference.contains($0) ? $0 : nil }, savedText: row.text.isEmpty ? nil : row.text,
                      passStage: revision?.stage.rawValue, provisional: revision?.provisional ?? false,
                      lastCaptureOfferToPostCommitLookupMilliseconds: lookupMilliseconds,
-                     commitToExactSearchLowerMilliseconds: lower, commitToExactSearchUpperMilliseconds: upper)
+                     rawInsertToPostCommitLookupMilliseconds: Double(observed.finished - insert.completed) / 1_000_000,
+                     commitToExactSearchMilliseconds: afterCommit,
+                     commitToExactSearchLowerMilliseconds: lower, commitToExactSearchUpperMilliseconds: upper, exactSelectionNanos: exactSelection)
     }
 
     func close() async throws {
+        commitClock.close()
         await adapter.shutdown()
         try await markers.close()
     }
@@ -205,29 +275,48 @@ final class WindowedExcerptReplay: @unchecked Sendable {
             let lookup = try lookup(for: entry)
             guard let search = early[entry.source], let audio = decodedAudio[entry.source],
                   let current = try await queries.getContextEntry(id: entry.rawBatchID),
-                  current.text == (lookup.text ?? ""), current.audioPath == entry.relativePath else { throw FixtureError.invalidInput }
+                  current.text == (search.savedText ?? ""), current.audioPath == entry.relativePath else { throw FixtureError.invalidInput }
             let range = lookup.recording.range.source
             let late = (snapshot.sources[entry.source]?.spans ?? []).filter {
                 !$0.text.isEmpty && !$0.isFinal && $0.source.recordingGeneration == range.recordingGeneration &&
                     $0.source.continuityID == range.continuityID && $0.startSample >= range.startSample &&
                     $0.endSample <= range.startSample + range.sampleCount && ($0.timing?.partialContinuousNanos ?? 0) > lookup.finished
             }
-            if lookup.text == nil {
+            if search.savedText == nil {
                 // Query the words actually returned, including a wrong first word.
-                let tokens = Set(late.flatMap { normalized($0.text) })
+                let oracle = entry.source == .microphone ? ["approve", "purple", "courier"] : ["disapprove", "invoice", "7"]
+                let tokens = Set(oracle + late.flatMap { normalized($0.text) })
                 for token in tokens {
                     let page = try await adapter.searchAudio(query: .init(text: token, filters: .none, limit: 8))
                     guard !page.hits.contains(where: { $0.record.id == entry.rawBatchID }) else { throw FixtureError.invalidInput }
                 }
             }
             let firstLate = late.compactMap { $0.timing?.partialContinuousNanos }.min()
+            let controls = lock.withLock { (lateDecisions[entry.rawBatchID] == true, stoppedAt, savedBeforeStop[entry.rawBatchID]) }
+            let matching = late.filter { $0.text == search.savedText }
+            // One late reservation publishes one window. Duplicate text in
+            // separate intervals cannot identify which inference returned it.
+            var nativeToSearch: Double?
+            if lookup.text == nil, matching.count == 1, let returned = matching[0].timing?.partialContinuousNanos,
+               let selected = search.exactSelectionNanos, returned <= selected {
+                nativeToSearch = Double(selected - returned) / 1_000_000
+            }
             let outcome: String
-            if search.actualSearchTerm != nil { outcome = "correctSourceSearchAndRecording" }
-            else if lookup.text != nil { outcome = "savedTextMissingFromIndex" }
+            if search.actualSearchTerm != nil {
+                if controls.1 != nil && controls.2 != true { outcome = "publicationOrderAtStopUnresolved" }
+                else if lookup.text != nil { outcome = "correctSourceSearchAndRecording" }
+                else if nativeToSearch != nil { outcome = "confirmedLateWordsBecameSearchable" }
+                else { outcome = "reservedWordsSearchableWithoutUniqueNativeReturn" }
+            } else if search.savedText != nil { outcome = "savedTextMissingFromIndex" }
+            else if controls.1 != nil && controls.0 { outcome = "stoppedWithReservedWindowAndEmptySearch" }
             else if !late.isEmpty { outcome = "lateWordsStayedLiveOnly" }
             else { outcome = "noEligibleOrObservedLateWindow" }
+            let stopInterval = controls.1.map { Double($0 - lookup.finished) / 1_000_000 }
             tracks.append(.init(search: search, outcome: outcome, decodedAudioMatch: audio, nonemptyWindowsReturnedAfterLookup: late.count,
-                firstLateWindowMilliseconds: firstLate.map { Double($0 - lookup.finished) / 1_000_000 }))
+                firstLateWindowMilliseconds: firstLate.map { Double($0 - lookup.finished) / 1_000_000 },
+                initialSnapshotHadWords: lookup.text != nil, acceptedLateReservation: controls.0,
+                stopRequestedAfterLookupMilliseconds: stopInterval, savedBeforeStopObserved: controls.2,
+                matchingNativeReturnToExactSearchMilliseconds: nativeToSearch))
         }
         return .init(mode: mode.rawValue, tracks: tracks)
     }

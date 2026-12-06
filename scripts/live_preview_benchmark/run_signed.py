@@ -32,20 +32,24 @@ def finite(value):
     return type(value) in (float, int) and math.isfinite(value)
 
 
-def check_excerpt_track(track, frames):
+def check_excerpt_track(track, frames, stopped):
     fields = {"search", "outcome", "decodedAudioMatch", "nonemptyWindowsReturnedAfterLookup", "firstLateWindowMilliseconds"}
+    fields |= {"initialSnapshotHadWords", "acceptedLateReservation", "stopRequestedAfterLookupMilliseconds",
+               "savedBeforeStopObserved", "matchingNativeReturnToExactSearchMilliseconds"}
     if not isinstance(track, dict) or track.keys() - fields:
         raise ValueError("Invalid excerpt result")
     search, audio = track.get("search"), track.get("decodedAudioMatch")
     allowed = {"source", "rawRecordingID", "recordedFrames", "encodedSHA256", "actualSearchTerm", "matchedReferenceTerm",
                "savedText", "passStage", "provisional", "lastCaptureOfferToPostCommitLookupMilliseconds",
+               "rawInsertToPostCommitLookupMilliseconds", "commitToExactSearchMilliseconds",
                "commitToExactSearchLowerMilliseconds", "commitToExactSearchUpperMilliseconds"}
     if (not isinstance(search, dict) or search.keys() - allowed or search.get("recordedFrames") != frames
             or type(search.get("rawRecordingID")) is not int or search["rawRecordingID"] <= 0
             or not re.fullmatch(r"[0-9a-f]{64}", str(search.get("encodedSHA256", "")))):
         raise ValueError("Invalid recording excerpt identity")
     lookup = search.get("lastCaptureOfferToPostCommitLookupMilliseconds")
-    if not finite(lookup) or lookup < 0:
+    post_insert = search.get("rawInsertToPostCommitLookupMilliseconds")
+    if not (finite(lookup) and finite(post_insert) and 0 <= post_insert <= lookup):
         raise ValueError("Invalid capture-to-lookup timing")
     if not isinstance(audio, dict) or audio.keys() != {"sourceCosine", "otherTrackCosine"}:
         raise ValueError("Recording excerpt requires decoded audio confirmation")
@@ -59,27 +63,53 @@ def check_excerpt_track(track, frames):
         raise ValueError("Late-window evidence is inconsistent")
     text, term, reference = search.get("savedText"), search.get("actualSearchTerm"), search.get("matchedReferenceTerm")
     lower, upper = search.get("commitToExactSearchLowerMilliseconds"), search.get("commitToExactSearchUpperMilliseconds")
-    outcomes = {"correctSourceSearchAndRecording", "savedTextMissingFromIndex", "lateWordsStayedLiveOnly",
-                "noEligibleOrObservedLateWindow"}
+    initial, reserved = track.get("initialSnapshotHadWords"), track.get("acceptedLateReservation")
+    stop_time, already_saved = track.get("stopRequestedAfterLookupMilliseconds"), track.get("savedBeforeStopObserved")
+    returned_to_search = track.get("matchingNativeReturnToExactSearchMilliseconds")
+    commit_to_search = search.get("commitToExactSearchMilliseconds")
+    if type(initial) is not bool or type(reserved) is not bool or (initial and reserved):
+        raise ValueError("Inconsistent recording and reservation decisions")
+    if stopped:
+        if not finite(stop_time) or stop_time < 0 or type(already_saved) is not bool:
+            raise ValueError("Capture stop requires both measurement and pre-stop state")
+    elif stop_time is not None or already_saved is not None:
+        raise ValueError("Live capture unexpectedly reports a stop")
+    positives = {"correctSourceSearchAndRecording", "confirmedLateWordsBecameSearchable",
+                 "reservedWordsSearchableWithoutUniqueNativeReturn", "publicationOrderAtStopUnresolved"}
     outcome = track.get("outcome")
-    if outcome not in outcomes:
+    if outcome not in positives | {"savedTextMissingFromIndex", "lateWordsStayedLiveOnly", "noEligibleOrObservedLateWindow",
+                                 "stoppedWithReservedWindowAndEmptySearch"}:
         raise ValueError("Unknown excerpt outcome")
-    if outcome in {"correctSourceSearchAndRecording", "savedTextMissingFromIndex"}:
+    if outcome in positives or outcome == "savedTextMissingFromIndex":
         if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 16_384 or "\x00" in text
-                or search.get("passStage") != "preview" or search.get("provisional") is not True):
+                or search.get("passStage") != "preview" or search.get("provisional") is not True or not (initial or reserved)):
             raise ValueError("Saved excerpts must be provisional recording text")
     elif (text is not None or search.get("passStage") is not None or search.get("provisional") is not False
-          or (outcome == "lateWordsStayedLiveOnly") != (count > 0)):
+          or initial or already_saved is True):
         raise ValueError("Unsaved excerpt claims unsupported evidence")
-    if outcome == "correctSourceSearchAndRecording":
+    if (outcome == "correctSourceSearchAndRecording" and not initial
+            or outcome in {"confirmedLateWordsBecameSearchable", "reservedWordsSearchableWithoutUniqueNativeReturn"} and not reserved
+            or outcome == "lateWordsStayedLiveOnly" and count == 0
+            or outcome == "noEligibleOrObservedLateWindow" and count != 0
+            or outcome == "stoppedWithReservedWindowAndEmptySearch" and not (stopped and reserved and already_saved is False)
+            or outcome == "publicationOrderAtStopUnresolved" and not (stopped and already_saved is False)):
+        raise ValueError("Outcome conflicts with the capture or reservation state")
+    if outcome == "confirmedLateWordsBecameSearchable":
+        if not count or not finite(returned_to_search) or not finite(lower) or not 0 <= returned_to_search <= lower:
+            raise ValueError("Confirmed late publication needs an observed matching decoder return")
+    elif returned_to_search is not None and outcome != "publicationOrderAtStopUnresolved":
+        raise ValueError("Unwitnessed inference return cannot have a search time")
+    if outcome in positives:
         reference_terms = ({"approve", "purple", "banana", "courier"} if search.get("source") == "microphone"
                            else {"disapprove", "invoice", "seven", "7", "dollars", "keira"})
         if (not isinstance(term, str) or not term or term not in re.findall(r"[^\W_]+", text.lower())
                 or reference != (term if term in reference_terms else None)
                 or not (finite(lower) and finite(upper) and 0 <= lower <= upper
-                        and math.isclose(upper - lower, lookup, rel_tol=1e-8, abs_tol=1e-5))):
+                        and math.isclose(upper - lower, lookup, rel_tol=1e-8, abs_tol=1e-5)
+                        and finite(commit_to_search)
+                        and math.isclose(commit_to_search - lower, post_insert, rel_tol=1e-8, abs_tol=1e-5))):
             raise ValueError("Successful search requires a recognised term and valid timing bounds")
-    elif any(value is not None for value in (term, reference, lower, upper)):
+    elif any(value is not None for value in (term, reference, lower, upper, commit_to_search)):
         raise ValueError("Missing search results cannot have successful search timings")
     return search
 
@@ -97,7 +127,7 @@ def checked_receipt(receipt, mode, metal, model_digest, excerpt_mode=None):
         raise ValueError("Invalid recording workload")
     excerpts = workload.get("savedExcerpts")
     if excerpt_mode:
-        frames = {"full-recording": 240_000, "stop-at-first-window": 19_200}[excerpt_mode]
+        frames = {"full-recording": 240_000, "stop-at-first-window": 19_200, "revoke-at-first-window": 19_200}[excerpt_mode]
         oracle = json.loads(ORACLE.read_bytes())
         if (mode != "conversation" or not isinstance(excerpts, dict) or excerpts.get("mode") != excerpt_mode
                 or excerpts.keys() != {"mode", "searchPath", "tracks"}
@@ -110,7 +140,7 @@ def checked_receipt(receipt, mode, metal, model_digest, excerpt_mode=None):
         tracks = excerpts.get("tracks")
         if not isinstance(tracks, list) or len(tracks) != 2:
             raise ValueError("Both recording excerpt results are required")
-        searches = [check_excerpt_track(track, frames) for track in tracks]
+        searches = [check_excerpt_track(track, frames, excerpt_mode == "revoke-at-first-window") for track in tracks]
         if ({result.get("source") for result in searches} != {"microphone", "system"}
                 or len({result["rawRecordingID"] for result in searches}) != 2
                 or len({result["encodedSHA256"] for result in searches}) != 2):
@@ -142,8 +172,8 @@ def main():
     parser.add_argument("--metal-preview", action="store_true",
                         help="Opt the isolated windowed recogniser into its native Metal trial")
     parser.add_argument("--preview-model", type=Path, help="Existing local GGML file for the fallback comparison")
-    parser.add_argument("--recording-excerpts", choices=("full-recording", "stop-at-first-window"),
-                        help="Exercise one post-save provisional excerpt lookup on each signed, authored conversation track")
+    parser.add_argument("--recording-excerpts", choices=("full-recording", "stop-at-first-window", "revoke-at-first-window"),
+                        help="Measure provisional search after a full recording, an authorised tail flush, or explicit capture stop")
     args = parser.parse_args()
     if args.inventory_only and (args.only or args.metal_preview or args.preview_model):
         parser.error("Replay options require --binary")
