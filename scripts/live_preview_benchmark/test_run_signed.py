@@ -117,6 +117,42 @@ class ReceiptTests(unittest.TestCase):
                 altered["workload"]["savedExcerpts"]["tracks"][1][key] = value
                 checked_receipt(altered, "conversation", True, None, "revoke-at-first-window")
 
+    def test_search_after_an_unsettled_stop_keeps_the_order_uncertain(self):
+        receipt = self.excerpt_receipt()
+        report = receipt["workload"]["savedExcerpts"]
+        report["mode"] = "revoke-at-first-window"
+        for row in report["tracks"]:
+            row.update(stopRequestedAfterLookupMilliseconds=1, savedBeforeStopObserved=False,
+                       acceptedLateReservation=True, outcome="stoppedWithReservedWindowAndEmptySearch")
+        row = report["tracks"][0]
+        row.update(outcome="publicationOrderAtStopUnresolved", matchingNativeReturnToExactSearchMilliseconds=2)
+        row["search"].update(savedText="approve", actualSearchTerm="approve", matchedReferenceTerm="approve",
+                             passStage="preview", provisional=True, commitToExactSearchLowerMilliseconds=22,
+                             commitToExactSearchMilliseconds=27, commitToExactSearchUpperMilliseconds=35)
+        checked_receipt(receipt, "conversation", True, None, "revoke-at-first-window")
+        for change in ({"outcome": "confirmedLateWordsBecameSearchable"},
+                       {"matchingNativeReturnToExactSearchMilliseconds": float("nan")},
+                       {"matchingNativeReturnToExactSearchMilliseconds": -1}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                altered = deepcopy(receipt)
+                altered["workload"]["savedExcerpts"]["tracks"][0].update(change)
+                checked_receipt(altered, "conversation", True, None, "revoke-at-first-window")
+
+    def test_matching_native_return_cannot_precede_the_first_observed_return(self):
+        receipt = self.excerpt_receipt()
+        row = receipt["workload"]["savedExcerpts"]["tracks"][0]
+        row.update(outcome="confirmedLateWordsBecameSearchable", acceptedLateReservation=True,
+                   matchingNativeReturnToExactSearchMilliseconds=2)
+        row["search"].update(savedText="approve", actualSearchTerm="approve", matchedReferenceTerm="approve",
+                             passStage="preview", provisional=True, commitToExactSearchLowerMilliseconds=22,
+                             commitToExactSearchMilliseconds=27, commitToExactSearchUpperMilliseconds=35)
+        for count, first in [(1, 3), (1, 21), (2, 21)]:
+            with self.subTest(count=count, first=first), self.assertRaises(ValueError):
+                row.update(nonemptyWindowsReturnedAfterLookup=count, firstLateWindowMilliseconds=first)
+                checked_receipt(receipt, "conversation", True, None, "stop-at-first-window")
+        row.update(nonemptyWindowsReturnedAfterLookup=2, firstLateWindowMilliseconds=3)
+        checked_receipt(receipt, "conversation", True, None, "stop-at-first-window")
+
     def test_stale_harness_or_mismatched_selection_cannot_attest_a_comparison(self):
         for change in [{"schemaVersion": 2}, {"engine": "nativeStreaming"}, {"windowedMetalRequested": False},
                        {"previewModelSHA256": "stale"},

@@ -87,18 +87,34 @@ def check_excerpt_track(track, frames, stopped):
     elif (text is not None or search.get("passStage") is not None or search.get("provisional") is not False
           or initial or already_saved is True):
         raise ValueError("Unsaved excerpt claims unsupported evidence")
-    if (outcome == "correctSourceSearchAndRecording" and not initial
-            or outcome in {"confirmedLateWordsBecameSearchable", "reservedWordsSearchableWithoutUniqueNativeReturn"} and not reserved
-            or outcome == "lateWordsStayedLiveOnly" and count == 0
-            or outcome == "noEligibleOrObservedLateWindow" and count != 0
-            or outcome == "stoppedWithReservedWindowAndEmptySearch" and not (stopped and reserved and already_saved is False)
-            or outcome == "publicationOrderAtStopUnresolved" and not (stopped and already_saved is False)):
-        raise ValueError("Outcome conflicts with the capture or reservation state")
-    if outcome == "confirmedLateWordsBecameSearchable":
-        if not count or not finite(returned_to_search) or not finite(lower) or not 0 <= returned_to_search <= lower:
-            raise ValueError("Confirmed late publication needs an observed matching decoder return")
-    elif returned_to_search is not None and outcome != "publicationOrderAtStopUnresolved":
-        raise ValueError("Unwitnessed inference return cannot have a search time")
+    if term is not None:
+        if stopped and not already_saved:
+            expected = "publicationOrderAtStopUnresolved"
+        elif initial:
+            expected = "correctSourceSearchAndRecording"
+        elif returned_to_search is not None:
+            expected = "confirmedLateWordsBecameSearchable"
+        else:
+            expected = "reservedWordsSearchableWithoutUniqueNativeReturn"
+    elif text is not None:
+        expected = "savedTextMissingFromIndex"
+    elif stopped and reserved:
+        expected = "stoppedWithReservedWindowAndEmptySearch"
+    elif count:
+        expected = "lateWordsStayedLiveOnly"
+    else:
+        expected = "noEligibleOrObservedLateWindow"
+    if outcome != expected:
+        raise ValueError("Outcome conflicts with the recording, stop or search observation")
+    if returned_to_search is not None:
+        if (not reserved or not count or term is None or not finite(lower)
+                or not finite(returned_to_search) or not 0 <= returned_to_search <= lower):
+            raise ValueError("A measured decoder return needs a reserved window and a matching search hit")
+        # Both differences end at the same exact selection. Allow one nanosecond
+        # when comparing the Swift clock values represented in milliseconds.
+        matched_after_lookup = lower - returned_to_search
+        if matched_after_lookup + 0.000001 < first or (count == 1 and abs(matched_after_lookup - first) > 0.000001):
+            raise ValueError("The matching return does not agree with the observed late windows")
     if outcome in positives:
         reference_terms = ({"approve", "purple", "banana", "courier"} if search.get("source") == "microphone"
                            else {"disapprove", "invoice", "seven", "7", "dollars", "keira"})

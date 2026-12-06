@@ -1,9 +1,31 @@
 import Foundation
 import Shared
+import SQLCipher
 import XCTest
 @testable import LivePreviewBenchmark
 
 final class ObservationTests: XCTestCase {
+    func testClosingCommitClockTwicePreservesTheNextTraceOwner() throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+        let writer = try XCTUnwrap(db)
+        let clock = try ExcerptCommitClock(writer)
+        clock.close()
+        var callbacks = 0
+        withUnsafeMutablePointer(to: &callbacks) { counter in
+            XCTAssertEqual(sqlite3_trace_v2(writer, UInt32(SQLITE_TRACE_STMT), { _, context, _, _ in
+                context?.assumingMemoryBound(to: Int.self).pointee += 1
+                return 0
+            }, counter), SQLITE_OK)
+            clock.close()
+            XCTAssertEqual(sqlite3_exec(writer, "SELECT 1", nil, nil, nil), SQLITE_OK)
+            XCTAssertEqual(sqlite3_trace_v2(writer, 0, nil, nil), SQLITE_OK)
+        }
+        XCTAssertEqual(callbacks, 1)
+        XCTAssertEqual(sqlite3_close(writer), SQLITE_OK)
+        clock.close()
+    }
+
     func testDecodedSignalMatchesItsAuthoredChannelAndRejectsSilenceAndSwaps() throws {
         let mic: [Int16] = [1500, -1000, 500, 750, 1000, -800]
         let mac: [Int16] = [-600, 700, 700, -550, 400, 1000]

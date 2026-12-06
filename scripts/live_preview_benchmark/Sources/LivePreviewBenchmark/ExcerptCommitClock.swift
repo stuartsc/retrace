@@ -7,7 +7,8 @@ import SQLCipher
 final class ExcerptCommitClock: @unchecked Sendable {
     struct Insert { let start: UInt64; let completed: UInt64 }
     private let lock = NSLock()
-    private let db: OpaquePointer
+    private let closeLock = NSLock()
+    private var db: OpaquePointer?
     private var start: UInt64?
     private var inserts: [Int64: Insert] = [:]
 
@@ -34,5 +35,13 @@ final class ExcerptCommitClock: @unchecked Sendable {
     }
 
     func insert(for id: Int64) -> Insert? { lock.withLock { inserts[id] } }
-    func close() { sqlite3_trace_v2(db, 0, nil, nil) }
+    func close() {
+        // The fixture may retry cleanup after its SQLite connection has closed.
+        // Trace callbacks can take the data lock while SQLite serialises removal.
+        closeLock.withLock {
+            guard let db else { return }
+            sqlite3_trace_v2(db, 0, nil, nil)
+            self.db = nil
+        }
+    }
 }
