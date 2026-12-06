@@ -153,6 +153,7 @@ public actor AudioProcessingManager {
     private var ingestionTask: Task<Void, Never>?
     private var acceptedCaptureWrite: Task<Void, Never>?
     private var admissionTask: Task<BackgroundProcessingPermit, Error>?
+    private var mediaRetryWait: Task<Void, Error>?
     private var admissionKind: BackgroundProcessingKind?
     private var activeAutomaticPermit: BackgroundProcessingPermit?
     private var activeAutomaticKind: BackgroundProcessingKind?
@@ -209,6 +210,7 @@ public actor AudioProcessingManager {
     public private(set) var hasCommittedBatchCallbackFailure = false
     #if DEBUG
     private(set) var acceptedAudioSampleCountForTesting = 0
+    var waitingToRetryMediaForTesting: Bool { mediaRetryWait != nil }
     #endif
 
     /// A bounded previous committed hypothesis for each independent native track.
@@ -670,6 +672,7 @@ public actor AudioProcessingManager {
 
     private func enqueueLiveTranscription(_ persistedBatch: PersistedAudioBatch) {
         pendingGeneration &+= 1
+        mediaRetryWait?.cancel()
         if governor != nil, persistedBatch.pendingRecord != nil {
             // The legacy SQLite pending row is the queue. No deferred PCM or metadata array.
             if admissionKind == .ambientSpeech ||
@@ -742,7 +745,11 @@ public actor AudioProcessingManager {
                     kind = currentSpeech?.id == fresh.id ? .freshTranscription : .overdueTranscription
                 } else {
                     if !deferred.isEmpty, try await nextUnownedRepair(queries) == nil {
-                        try await Task.sleep(for: .seconds(5))
+                        guard generation == pendingGeneration else { continue }
+                        let wait = Task { try await Task.sleep(for: .seconds(5)) }
+                        mediaRetryWait = wait
+                        await withTaskCancellationHandler { _ = try? await wait.value } onCancel: { wait.cancel() }
+                        mediaRetryWait = nil
                         continue
                     }
                     kind = .ambientSpeech

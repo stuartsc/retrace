@@ -175,6 +175,34 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
         try await fixture.close()
     }
 
+    func testOneUnrelatedCaptureCanRetryTheEntireVerifiedReadButRacingReadsAreBounded() async throws {
+        let fixture = try await Fixture.make()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let row = fixture.row, coordinator = fixture.coordinator, owner = try await coordinator.companion()
+        for alwaysInvalidate in [false, true] {
+            let count = PlaybackReadCount()
+            let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable },
+                resolveExcerpt: { selection in
+                    let observation = TranscriptPublicationGuard(owner: owner)
+                    observation.narrow(recordings: [row], speakers: [])
+                    let bytes = try await coordinator.verifiedWindowedExcerptAudio(selection)
+                    let attempt = await count.increment()
+                    if alwaysInvalidate || attempt == 1 {
+                        owner.sourceChanged(.init(.init(targets: [.audioRow(row.id + 70)])))
+                    }
+                    return VerifiedTranscriptAudio(bytes: bytes, publication: observation)
+                }, isMuted: true)
+            playback.toggle(.init(transcription: row))
+            await playback.preparationTask?.value
+            let attempts = await count.value
+            XCTAssertEqual(attempts, 2)
+            XCTAssertEqual(playback.state.phase, alwaysInvalidate ? .failed : .playing)
+            XCTAssertEqual(playback.excerptPlayer?.data, alwaysInvalidate ? nil : fixture.original)
+            playback.stop(reason: .closed)
+        }
+        try await fixture.close()
+    }
+
     private struct Fixture {
         let root: URL
         let database: DatabaseManager
@@ -239,6 +267,11 @@ private actor PlaybackReadGate {
         await withCheckedContinuation { continuation = $0; reached.fulfill() }
     }
     func release() { continuation?.resume(); continuation = nil }
+}
+
+private actor PlaybackReadCount {
+    private(set) var value = 0
+    func increment() -> Int { value += 1; return value }
 }
 
 private extension ServiceContainer {

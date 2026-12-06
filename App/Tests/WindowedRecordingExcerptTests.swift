@@ -53,6 +53,9 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         let governor = ExcerptGovernor(open: false)
         let manager = AudioProcessingManager(transcriptionService: missing, transcriptionQueries: queries,
             audioWriter: AudioSegmentWriter(storageRoot: root), governor: governor, config: .init(maxBufferDuration: 2))
+        await manager.setWindowedQualityReader(.init { batch in
+            try await WindowedExcerptAudio.readQuality(batch, storeID: storeID, queries: queries, markers: markers, media: media)
+        })
         let registeredMedia = await manager.setPersistedBatchRegistration { try await media.register($0) }
         XCTAssertTrue(registeredMedia)
         let registered = await manager.setWindowedExcerptProvider { proof, original in ledger.take(for: proof, originalPCM: original) }
@@ -449,6 +452,9 @@ final class WindowedRecordingExcerptTests: XCTestCase {
             let model = ExcerptModel(outcome == "uncertain" ? "Kia" : "", language: "und")
             let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: queries,
                 audioWriter: writer, governor: governor)
+            await manager.setWindowedQualityReader(.init { batch in
+                try await WindowedExcerptAudio.readQuality(batch, storeID: storeID, queries: queries, markers: markers, media: mediaStore)
+            })
             let input = AsyncStream<CapturedAudio>.makeStream()
             let task = Task { await manager.startProcessing(audioStream: input.stream) }
             await governor.grant(1)
