@@ -47,7 +47,7 @@ Each full recording covers 15 seconds. The next starts ten seconds later, so wor
 
 ### Searchable local preview excerpts
 
-Audio settings has a separate **Make local preview words searchable (trial)** switch, off by default. With it enabled, Retrace takes one look for words when a microphone or Mac-audio recording is saved. It checks the track, recording generation, sample clock and original audio. It saves the longest continuous excerpt already returned by the local decoder. A later answer can still appear in Live. Missing audio between two excerpts cannot become a searchable phrase.
+Audio settings has a separate **Make local preview words searchable (trial)** switch, off by default. With it enabled, Retrace checks the track, recording generation, sample clock and original audio when a recording is saved. It can publish a continuous excerpt already returned by the local decoder. If recognition is still running, the first recording with matching samples can receive its words for up to 60 seconds. Retrace retains the fingerprints for that check. Missing audio between two excerpts cannot become a searchable phrase.
 
 Search labels the excerpt as a provisional preview. Its link is to the recording as a whole. The original keeps its place in the normal quality queue. The full pass can replace the excerpt, including after restart. Turning the trial off revokes pending excerpt writes while the live recognisers continue.
 
@@ -58,6 +58,8 @@ The signed end-to-end replay exposed a timing limit in this first version. A col
 At `2410035` a searchable excerpt also requires the recorder's durable registration for the exact file, track, original sample range and generation. If registration fails, the original recording stays in the transcription queue. Eight private tests passed. In two signed runs with registered media, both tracks returned a provisional search result. The four upper bounds on time from recording commit to exact selection ranged from 159 to 323 ms. The test also records which words from Live were absent from each saved excerpt. A short recording still missed the one-time lookup on both tracks. [Registered microphone and Mac-audio results](fixtures/live-preview-onset/signed-recording-excerpts-manifests-20261206.json)
 
 At `90bafc3` both the Live and Timeline players open verified in-memory bytes for a saved excerpt. Private AAC and SQLite tests reopened both tracks after restart and rejected same-duration substitutions at the original pathname. Seventeen focused tests passed, including a real privacy hold during muted playback. An earlier development run mixed a newer Swift module interface with an older compiled implementation and crashed before playback. Rebuilding those components together fixed the test executable. Routine validation used no visible window or audible output.
+
+At `12c7ac8`, twelve focused tests passed. The continuous-recording case held a recogniser on both tracks while recordings starting at 0, 10 and 20 seconds were saved. The delayed words appeared once in the first matching recording. Later words appeared in the fourth recording. Other tests revoked permission, let the result expire, edited or deleted the row, replaced its file and completed full transcription first. These use controlled recognition and native recording and search.
 
 ### Live recognition and capture
 
