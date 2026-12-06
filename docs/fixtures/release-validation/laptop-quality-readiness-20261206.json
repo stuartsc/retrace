@@ -1,0 +1,105 @@
+{
+  "scope": "Local Apple Silicon laptop. Read-only worker preflight on a disposable empty queue and a separate offline cache inventory.",
+  "publicStatus": {
+    "reason": "runtime_missing",
+    "state": "unavailable",
+    "version": 1
+  },
+  "workerSourceCommit": "02081d4a4bd3643b26e756d08d24eba68ccf7c32",
+  "workerLockSHA256": "3289ec3d4450f58cedadfd8057b6d3257966546b8823f1dcfe7feea024bbdf4b",
+  "python": "cpython 3.11.16 arm64 darwin",
+  "lockedPackages": 99,
+  "missingCompatibleCachedPackages": {
+    "aiohttp": "3.14.5",
+    "alembic": "1.20.1",
+    "cloudpickle": "3.1.3",
+    "filelock": "4.3.2",
+    "huggingface-hub": "0.36.2",
+    "joblib": "1.6.0",
+    "llvmlite": "0.50.0",
+    "mako": "1.4.3",
+    "markupsafe": "3.0.4",
+    "mlx": "0.29.3",
+    "mlx-metal": "0.29.3",
+    "more-itertools": "11.2.1",
+    "multidict": "7.2.1",
+    "narwhals": "2.30.0",
+    "numba": "0.68.1",
+    "opentelemetry-exporter-http-transport": "0.66b3",
+    "opentelemetry-exporter-otlp": "1.45.3",
+    "opentelemetry-exporter-otlp-common": "0.66b3",
+    "opentelemetry-exporter-otlp-proto-common": "1.45.3",
+    "opentelemetry-exporter-otlp-proto-grpc": "1.45.3",
+    "opentelemetry-exporter-otlp-proto-http": "1.45.3",
+    "opentelemetry-proto": "1.45.3",
+    "opentelemetry-sdk": "1.45.3",
+    "opentelemetry-semantic-conventions": "0.66b3",
+    "optuna": "5.1.0",
+    "pandas": "3.1.2",
+    "pyannote-audio": "4.0.4",
+    "pyannote-core": "6.1.0",
+    "pyannote-database": "6.3.0",
+    "pyannote-metrics": "4.3.0",
+    "pyannote-pipeline": "4.1.0",
+    "pyannoteai-sdk": "0.4.0",
+    "scikit-learn": "1.9.1",
+    "sentence-transformers": "5.2.0",
+    "setuptools": "81.0.0",
+    "threadpoolctl": "3.8.0",
+    "torch": "2.11.0",
+    "torchaudio": "2.11.0",
+    "torchcodec": "0.11.1",
+    "transformers": "4.57.6"
+  },
+  "modelFiles": {
+    "mlx-community/whisper-large-v3-mlx": {
+      "config.json": {
+        "blobFilenameMatchesSHA256": false,
+        "bytes": 269,
+        "contentSHA256Matches": true,
+        "present": true
+      },
+      "weights.npz": {
+        "blobFilenameMatchesSHA256": true,
+        "bytes": 3083520416,
+        "contentSHA256Matches": null,
+        "present": true
+      }
+    },
+    "pyannote/segmentation-3.0": {
+      "pytorch_model.bin": {
+        "blobFilenameMatchesSHA256": true,
+        "bytes": 5905440,
+        "contentSHA256Matches": true,
+        "present": true
+      }
+    },
+    "pyannote/speaker-diarization-3.1": {
+      "config.yaml": {
+        "blobFilenameMatchesSHA256": false,
+        "bytes": 469,
+        "contentSHA256Matches": true,
+        "present": true
+      }
+    },
+    "pyannote/wespeaker-voxceleb-resnet34-LM": {
+      "pytorch_model.bin": {
+        "blobFilenameMatchesSHA256": true,
+        "bytes": 26645418,
+        "contentSHA256Matches": true,
+        "present": true
+      }
+    }
+  },
+  "authoredFixture": {
+    "channels": 1,
+    "frames": 48000,
+    "sampleBytes": 2,
+    "sampleRateHz": 16000,
+    "sha256MatchesLock": true
+  },
+  "productionInferenceRun": false,
+  "companionReadinessMeasured": false,
+  "localRuntimeInstalled": false,
+  "cacheInventorySHA256": "30975be8cfd99da5de6e453459659e697de73d412852677c79aee9d7be8e3107"
+}
