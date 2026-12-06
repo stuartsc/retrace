@@ -106,6 +106,10 @@ The performance acceptance script previously treated native Mach ticks as nanose
 
 ### Full build and repeated tests on 6 December
 
+At `8effe6a` the clean debug build reported 1,917 tests, 24 skips and zero failures. All 178 Python checks and four standalone Swift benchmark tests passed. A separate clean optimised build passed Developer ID and entitlement verification. In the signed two-track replay with 500 waiting recordings, delayed words reached Timeline 236 ms after the microphone recording committed and 249 ms after the Mac-audio recording committed. Explicit stop withheld both pending drafts. The signed application stayed closed. [Build and signing](fixtures/release-validation/validation-8effe6a-20261206.json) · [Signed audio replay](fixtures/live-preview-onset/signed-recording-excerpts-8effe6a-20261206.json)
+
+An extra real-model test found a word-timing defect outside the ordinary suite. With a contextual prompt, the tiny model returned four word ends beyond the 10.73-second authored recording, extending to 18.29 seconds. The configured small model kept its contextual and unprompted words inside that same recording. Native CPU cancellation returned control in 35 and 63 ms in two checks, and the model transcribed again after each cancellation. Timing accuracy and prompt handling need separate checks from cancellation.
+
 The clean debug build of the Audio settings and two-track preview at `09776a1` took 649.54 seconds. The complete Swift suite ran 1,890 tests with 24 skips and zero failures in 431.94 seconds. The separate clean optimised build took 778.79 seconds. Its disposable signed bundle passed deep verification against the installed app's signing identity and entitlements. The two explicit native speech replays again skipped because the exact Australian English speech files required preparation for the test identity. The later searchable-excerpt code has its own results above. [Source, tests and optimised signing](fixtures/release-validation/validation-20261206.json)
 
 The clean debug build at `f984aba` completed. With a simultaneous optimised build, four test cases produced eight failed assertions among 1,883 tests (24 skipped). Two checks timed out waiting for the governor's real monitor and shutdown callbacks. A deferred-repair test timed out before decoded audio entered inference. A changed-AAC test assumed that the first released work permit meant the CPU had already saved its replacement text. The unchanged debug executable then passed all 1,883 tests with the same 24 skips. A separate 90-second governor observation also completed. These repeats do not identify the cause of every scheduling delay.
@@ -132,6 +136,8 @@ Baseline on branch `repair/audio-delivery-20261113` at `c19fbbd`, with build
   acceptance each need their own result.
 
 ## Source and headless verification
+
+At 8:57 pm Brisbane time on 6 December, the configured private route to the companion Mac timed out before returning a worker health response. Its documented SSH route also timed out. The laptop's separate locked quality runtime was absent. The local preview tests ran independently. Speaker labels from either managed worker could not be verified in that session. [Laptop readiness check](fixtures/release-validation/laptop-quality-readiness-20261206.json)
 
 The repair branch now sends microphone and permitted Mac-audio samples to separate
 on-device preview sessions. Native presentation times, capture callback times,
@@ -199,6 +205,8 @@ all-channel digital silence. These checks have erased no user history.
 The [offline evaluator](../scripts/speech_accuracy/README.md) reads the same versioned output as the quality worker. It measures full-transcript word error and word error within timed phrases separately. An authored case with four correct words merged into one eight-second row had zero lexical errors and eight time-anchored errors. This preserves the distinction between correct words and usable playback links. Other fixtures check negations, decimals, adjacent voices at the exact sample boundary, unknown speakers and abstentions. Reports separate each input source and physical route. They contain aggregate counts.
 
 Twenty scorer tests and ten worker publication tests passed in the private evaluation. These are software checks. Stuart's 98% naming precision and 75% recall targets still require measured results on independently labelled human speech with previously enrolled speakers, unknown speakers and thresholds fixed before evaluation.
+
+On 6 December the documented evaluation locations contained four authored onset utterances using the same synthetic voice. The separate names and overlap fixtures also use that voice at two speaking rates. The Outlook adapter files matched their two pinned digests and the five declared model files existed in the four cached snapshots. The documented evaluation locations contained no independently labelled human test set paired with worker requests and results. The speaker-naming precision and recall denominators therefore remain zero for this release. [Scoring inputs](../scripts/speech_accuracy/README.md)
 
 ### Encrypted search-index erasure
 

@@ -1,0 +1,177 @@
+{
+  "schemaVersion": 1,
+  "observedUTC": "2026-12-06T11:17:19.637712+00:00",
+  "host": "M1 Max, macOS 26.1",
+  "branch": "repair/audio-delivery-20261113",
+  "source": {
+    "commit": "8effe6a07a08ebe76ea024cc7dd35a6cfc193fc9",
+    "tree": "c19c2ef93907f91b4c5b2a127ec19832e456fc6f",
+    "trackedEntries": 1093,
+    "fullGitLsTreeSHA256": "3713f0a1539c9a70648baf1a8d486132a732e026b89037560d1549b90b1bfe13"
+  },
+  "cleanDebugBuild": {
+    "seconds": 313.1,
+    "logSHA256": "f25e1831648384e907baff1887a10c8ebd8291265cab4f1a113e381a427a1e0a"
+  },
+  "fullSuite": {
+    "reported": 1917,
+    "skipped": 24,
+    "failedAssertions": 0,
+    "elapsedSeconds": 384.266,
+    "failedTests": [],
+    "logSHA256": "f25e1831648384e907baff1887a10c8ebd8291265cab4f1a113e381a427a1e0a"
+  },
+  "explicitNativeSpeech": {
+    "reported": 2,
+    "skipped": 2,
+    "failedAssertions": 0,
+    "elapsedSeconds": 0.094,
+    "failedTests": [],
+    "logSHA256": "186b2e77fc55321303b7bee3f06b83823884496601a3963cbd9f948645cc95e9"
+  },
+  "nativeCPUWhisper": {
+    "reported": 6,
+    "skipped": 0,
+    "failedAssertions": 4,
+    "elapsedSeconds": 6.74,
+    "failedTests": [
+      "-[ProcessingTests.WhisperModelResidencyTests testTimedWordsCoverReturnedTextOnExplicitAuthoredAudio]"
+    ],
+    "logSHA256": "c0ff12c6b618cf6be4a0892417fdcd7960b208d802aaf89edc25d62315be7930",
+    "timeToYieldOnCancellation": [
+      {
+        "language": "automatic",
+        "seconds": 0.035048709,
+        "modelReturnedWordsAfterRecovery": true
+      },
+      {
+        "language": "en",
+        "seconds": 0.062860208,
+        "modelReturnedWordsAfterRecovery": true
+      }
+    ],
+    "authoredWordEvidence": {
+      "timestamps": {
+        "frames": 171707,
+        "fullWordCount": 32,
+        "timedWordCount": 32,
+        "wordTimingCoverage": null,
+        "maximumWordEndSeconds": 10.54,
+        "wordSpansBeyondAudio": 0
+      },
+      "context": {
+        "frames": 171707,
+        "fullWordCount": 18,
+        "timedWordCount": 18,
+        "wordTimingCoverage": null,
+        "maximumWordEndSeconds": 18.29,
+        "wordSpansBeyondAudio": 4
+      }
+    }
+  },
+  "standaloneBenchmarkTests": {
+    "reported": 4,
+    "skipped": 0,
+    "failedAssertions": 0,
+    "elapsedSeconds": 0.012,
+    "failedTests": [],
+    "logSHA256": "7a7c1585e75c2a10f631ed339575295dc41ddf09bbf3aca15c54012c4676e026"
+  },
+  "cleanOptimisedBuild": {
+    "seconds": 326.53,
+    "logSHA256": "b156a008112eacf2edf8995e98676b69dff46976a567b315218272520ab48888"
+  },
+  "pythonSuites": {
+    "audio_storage_audit": {
+      "reported": 6,
+      "skipped": 0,
+      "seconds": 0.203,
+      "logSHA256": "b097ae9eb5ae4f0665973f22e519f4fef1d880911f39b98f150d715c8ddf3287"
+    },
+    "audio_worker-tests": {
+      "reported": 25,
+      "skipped": 0,
+      "seconds": 2.498,
+      "logSHA256": "e2d99a57470d43aabb68b80b266f751648386b459742224dcc3551bcab41300a"
+    },
+    "headless-launcher": {
+      "reported": 2,
+      "skipped": 0,
+      "seconds": 0.003,
+      "logSHA256": "24adda79e21044fef19cdc7f0606a9cd7770fc9a99c705a8622ee923c13bce5d"
+    },
+    "live_context_acceptance": {
+      "reported": 50,
+      "skipped": 0,
+      "seconds": 0.895,
+      "logSHA256": "8b7d8d0624aa80ffe2bcb0a851b6406c8ccda471eb22d863fdcb3479599d23f9"
+    },
+    "live_preview_benchmark": {
+      "reported": 10,
+      "skipped": 0,
+      "seconds": 0.005,
+      "logSHA256": "8c4b1532288f3c2237a75b4778a19116380135ed2658033225c3d1a1a8446867"
+    },
+    "retrace_companion-tests": {
+      "reported": 62,
+      "skipped": 0,
+      "seconds": 6.572,
+      "logSHA256": "f2d85cd2b8c4bf1b4508c5e33e0b23f5d55d130d85ba5298c8c379136aa0a9a8"
+    },
+    "speech_accuracy": {
+      "reported": 20,
+      "skipped": 0,
+      "seconds": 0.309,
+      "logSHA256": "1657dbb6390447a57622d0b853163ef80ea5b0ea8e436a7176f11f0c18caed04"
+    },
+    "worker-packaging": {
+      "reported": 3,
+      "skipped": 0,
+      "seconds": 0.015,
+      "logSHA256": "8eae2b9341a0dcb125032f79cad90f202e4eb531cdb3380fe7f24c8dd0b7dda6"
+    }
+  },
+  "signedApp": {
+    "receipt": "static-signed-8effe6a.json",
+    "sha256": "31ba555d2a337a55f3d7eaf58ac7494666d57258177f22cee2e06a1ee26ca716"
+  },
+  "installedVersion": "2611.13.2",
+  "candidateInstalled": false,
+  "visibleAppRun": false,
+  "userHistoryDeleted": false,
+  "signedSearchEvidence": "../live-preview-onset/signed-recording-excerpts-8effe6a-20261206.json",
+  "limits": "The signed replay uses authored speech. Real first paint, physical caption exclusion, automatic naming and matched sustained energy require separate acceptance.",
+  "signedSearchEvidenceSHA256": "02267e002d0fd79d6ca2d42fafe5db71b622528c0ad3d442ccd3adc52ec43c03",
+  "configuredSmallModelTimingCheck": {
+    "reported": 1,
+    "skipped": 0,
+    "failedAssertions": 0,
+    "elapsedSeconds": 25.721,
+    "failedTests": [],
+    "logSHA256": "0cd8ad9fbb2124d951d6150d04041d009d626e3c63990c5e88555b54295f3083",
+    "authoredWordEvidence": {
+      "timestamps": {
+        "frames": 171707,
+        "fullWordCount": 32,
+        "timedWordCount": 32,
+        "wordTimingCoverage": null,
+        "maximumWordEndSeconds": 10.68,
+        "wordSpansBeyondAudio": 0
+      },
+      "context": {
+        "frames": 171707,
+        "fullWordCount": 32,
+        "timedWordCount": 32,
+        "wordTimingCoverage": null,
+        "maximumWordEndSeconds": 10.68,
+        "wordSpansBeyondAudio": 0
+      }
+    }
+  },
+  "pythonTestEnvironment": {
+    "interpreter": "3.11.4",
+    "pyyaml": "6.0.3",
+    "initialAttempt": "Python 3.13.6 stopped in the worker unit tests because PyYAML was absent. The existing developer test interpreter has PyYAML. These unit tests do not attest the model worker runtime.",
+    "initialLogSHA256": "71f58f3b5d4b5a5fb1b8aaafa414f109920a3754cfa30fdddd438a6825281227"
+  }
+}
