@@ -1,4 +1,5 @@
 import AVFoundation
+import App
 import Combine
 import Database
 import Foundation
@@ -12,6 +13,8 @@ struct TranscriptAudioRequest: Equatable, Sendable {
     let source: AudioSource
     let audioPath: String?
     let batchAudioPath: String?
+    let requiresVerifiedExcerpt: Bool
+    let excerpt: WindowedExcerptAudioSelection?
 
     init(transcription: AudioTranscription) {
         id = transcription.id
@@ -20,6 +23,8 @@ struct TranscriptAudioRequest: Equatable, Sendable {
         source = transcription.source
         audioPath = transcription.audioPath
         batchAudioPath = transcription.batchAudioPath
+        requiresVerifiedExcerpt = AudioPreparationMetadata.isWindowedExcerpt(transcription.qualityFlags)
+        excerpt = requiresVerifiedExcerpt ? WindowedExcerptAudioSelection(transcription) : nil
     }
 
     var hasAudioPath: Bool { [audioPath, batchAudioPath].contains { !($0 ?? "").isEmpty } }
@@ -33,13 +38,15 @@ struct TranscriptAudioClip: Sendable {
 }
 
 enum TranscriptAudioError: Error {
-    case unavailable, timingUnavailable, unreadable
+    case unavailable, timingUnavailable, unreadable, unverifiedExcerpt, excerptReveal
 
     var message: String {
         switch self {
         case .unavailable: return "Audio file unavailable"
         case .timingUnavailable: return "Audio timing unavailable"
         case .unreadable: return "Unable to play this recording"
+        case .unverifiedExcerpt: return "The original recording for this excerpt could not be verified."
+        case .excerptReveal: return "Use Play here to open the verified original recording."
         }
     }
 }
@@ -47,6 +54,7 @@ enum TranscriptAudioError: Error {
 enum TranscriptAudioFileResolver {
     /// Finder can reveal an existing recording even when its codec or timing is unusable.
     static func resolveURL(request: TranscriptAudioRequest, storageRoot: URL) async throws -> URL {
+        guard !request.requiresVerifiedExcerpt else { throw TranscriptAudioError.excerptReveal }
         for path in [request.audioPath, request.batchAudioPath].compactMap({ $0 }) {
             try Task.checkCancellation()
             if let url = try? validatedURL(path: path, storageRoot: storageRoot) { return url }
@@ -56,6 +64,7 @@ enum TranscriptAudioFileResolver {
 
     /// Nonisolated async work: file checks, symlink resolution and asset loading stay off main.
     static func resolve(request: TranscriptAudioRequest, storageRoot: URL) async throws -> TranscriptAudioClip {
+        guard !request.requiresVerifiedExcerpt else { throw TranscriptAudioError.unverifiedExcerpt }
         var lastError = TranscriptAudioError.unavailable
         var visited = Set<String>()
         for path in [request.audioPath, request.batchAudioPath].compactMap({ $0 }) where visited.insert(path).inserted {
@@ -112,6 +121,41 @@ enum TranscriptAudioFileResolver {
     }
 }
 
+struct VerifiedTranscriptAudio: Sendable {
+    let bytes: Data
+    let publication: TranscriptPublicationGuard
+}
+
+/// A privacy notification can arrive on the database writer. Stop native sound
+/// synchronously there, even when the main actor is busy updating the interface.
+private final class ExcerptAudioOutput: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+    let player: AVAudioPlayer
+    private let lock = NSLock()
+    private var revoked = false
+    private let completed: @Sendable (Bool) -> Void
+
+    init(bytes: Data, muted: Bool, completed: @escaping @Sendable (Bool) -> Void) throws {
+        self.completed = completed
+        player = try AVAudioPlayer(data: bytes, fileTypeHint: AVFileType.m4a.rawValue)
+        super.init()
+        if muted { player.volume = 0 }
+        player.delegate = self
+        guard player.prepareToPlay() else { throw TranscriptAudioError.unreadable }
+    }
+
+    func play() -> Bool { lock.withLock { !revoked && player.play() } }
+    func pause() { lock.withLock { player.pause() } }
+    func revoke() {
+        lock.withLock {
+            revoked = true
+            player.stop()
+        }
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) { completed(flag) }
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) { completed(false) }
+}
+
 /// One player per transcript panel. Every async completion belongs to an exact selection generation.
 @MainActor
 final class TranscriptPlaybackSuppression {
@@ -132,6 +176,7 @@ final class TranscriptPlaybackSuppression {
 
 @MainActor
 final class TranscriptAudioPlayback: ObservableObject {
+    enum Surface { case live, timeline }
     enum Phase { case idle, loading, playing, paused, failed }
     struct State {
         var phase: Phase = .idle
@@ -150,7 +195,11 @@ final class TranscriptAudioPlayback: ObservableObject {
 
     @Published private(set) var state = State()
     private(set) var player: AVPlayer?
+    private var excerptOutput: ExcerptAudioOutput?
+    var excerptPlayer: AVAudioPlayer? { excerptOutput?.player }
+    private var excerptPublication: TranscriptPublicationGuard?
     private let resolve: @Sendable (TranscriptAudioRequest) async throws -> TranscriptAudioClip
+    private let resolveExcerpt: (@Sendable (WindowedExcerptAudioSelection) async throws -> VerifiedTranscriptAudio)?
     private let onEvent: (Event) -> Void
     private let isMuted: Bool
     private let suppression: TranscriptPlaybackSuppression
@@ -160,17 +209,42 @@ final class TranscriptAudioPlayback: ObservableObject {
     private var statusObservation: NSKeyValueObservation?
 
     init(resolve: @escaping @Sendable (TranscriptAudioRequest) async throws -> TranscriptAudioClip,
+         resolveExcerpt: (@Sendable (WindowedExcerptAudioSelection) async throws -> VerifiedTranscriptAudio)? = nil,
          isMuted: Bool = false, playbackGate: RetracePlaybackGate = .shared,
          onEvent: @escaping (Event) -> Void = { _ in }) {
         self.resolve = resolve
+        self.resolveExcerpt = resolveExcerpt
         self.isMuted = isMuted
         self.suppression = TranscriptPlaybackSuppression(gate: playbackGate)
         self.onEvent = onEvent
     }
 
+    convenience init(coordinator: AppCoordinator, surface: Surface, isMuted: Bool = false) {
+        self.init(resolve: { request in
+            if surface == .live {
+                guard let queries = await coordinator.getAudioTranscriptionQueries(),
+                      let current = try await queries.getContextEntry(id: request.id),
+                      TranscriptAudioRequest(transcription: current) == request else { throw TranscriptAudioError.unavailable }
+            }
+            return try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: coordinator.getAudioStorageDirectory())
+        }, resolveExcerpt: { selection in
+            // Start observing before reading the row and keep the same admission through output.
+            let publication = try await TranscriptPublicationGuard(owner: coordinator.companion())
+            guard let queries = await coordinator.getAudioTranscriptionQueries(),
+                  let row = try await queries.getContextEntry(id: selection.rowID),
+                  WindowedExcerptAudioSelection(row) == selection else { throw TranscriptAudioError.unverifiedExcerpt }
+            publication.narrow(recordings: [row], speakers: [])
+            let bytes = try await coordinator.verifiedWindowedExcerptAudio(selection)
+            return try publication.withAdmission { VerifiedTranscriptAudio(bytes: bytes, publication: publication) }
+        }, isMuted: isMuted, onEvent: { event in
+            Task { try? await coordinator.recordMetricEvent(metricType: .audioTranscriptPlayback, metadata: event.metadata) }
+        })
+    }
+
     deinit {
         preparationTask?.cancel()
         player?.pause()
+        excerptOutput?.revoke()
         notifications.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
@@ -179,13 +253,23 @@ final class TranscriptAudioPlayback: ObservableObject {
             switch state.phase {
             case .playing:
                 player?.pause()
+                excerptOutput?.pause()
                 suppression.end()
                 state.phase = .paused
                 record(.paused, request)
                 return
             case .paused:
-                suppression.begin(isMuted: isMuted)
-                player?.play()
+                if let excerptOutput, let excerptPublication {
+                    do {
+                        try excerptPublication.withAdmission {
+                            suppression.begin(isMuted: isMuted)
+                            guard excerptOutput.play() else { throw TranscriptAudioError.unreadable }
+                        }
+                    } catch { fail(request, error: .unverifiedExcerpt); return }
+                } else {
+                    suppression.begin(isMuted: isMuted)
+                    player?.play()
+                }
                 state.phase = .playing
                 record(.resumed, request)
                 return
@@ -200,8 +284,16 @@ final class TranscriptAudioPlayback: ObservableObject {
         let started = ContinuousClock.now
         state = State(phase: .loading, request: request)
         record(.requested, request)
-        preparationTask = Task { [weak self, resolve] in
+        preparationTask = Task { [weak self, resolve, resolveExcerpt] in
             do {
+                if request.requiresVerifiedExcerpt {
+                    guard let selection = request.excerpt, let resolveExcerpt else { throw TranscriptAudioError.unverifiedExcerpt }
+                    let result = try await resolveExcerpt(selection)
+                    try Task.checkCancellation()
+                    guard let self, self.generation == token else { return }
+                    try self.startExcerpt(result, request: request, token: token)
+                    return
+                }
                 let clip = try await resolve(request)
                 try Task.checkCancellation()
                 guard let self, self.generation == token else { return }
@@ -229,8 +321,33 @@ final class TranscriptAudioPlayback: ObservableObject {
                 }
             } catch {
                 guard let self, self.generation == token else { return }
-                self.fail(request, error: error as? TranscriptAudioError ?? .unreadable)
+                self.fail(request, error: error as? TranscriptAudioError ?? (request.requiresVerifiedExcerpt ? .unverifiedExcerpt : .unreadable))
             }
+        }
+    }
+
+    private func startExcerpt(_ recording: VerifiedTranscriptAudio, request: TranscriptAudioRequest, token: UUID) throws {
+        let output = try ExcerptAudioOutput(bytes: recording.bytes, muted: isMuted) { [weak self] success in
+            Task { @MainActor in
+                guard let self, self.generation == token else { return }
+                if success { self.stop(reason: .completed) } else { self.fail(request, error: .unreadable) }
+            }
+        }
+        try recording.publication.withAdmission {
+            recording.publication.observeVisibleInvalidation { [weak self, weak output] _ in
+                output?.revoke()
+                Task { @MainActor in
+                    guard let self, self.generation == token else { return }
+                    self.stop(reason: .selectionChanged)
+                }
+            }
+            excerptPublication = recording.publication
+            excerptOutput = output
+            suppression.begin(isMuted: isMuted)
+            guard output.play() else { throw TranscriptAudioError.unreadable }
+            state = State(phase: .playing, request: request)
+            preparationTask = nil
+            record(.started, request)
         }
     }
 
@@ -286,6 +403,9 @@ final class TranscriptAudioPlayback: ObservableObject {
         notifications.removeAll()
         statusObservation = nil
         player?.pause()
+        excerptOutput?.revoke()
+        excerptOutput = nil
+        excerptPublication = nil
         suppression.end()
         player?.currentItem?.cancelPendingSeeks()
         player?.replaceCurrentItem(with: nil)

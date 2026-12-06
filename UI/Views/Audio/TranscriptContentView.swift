@@ -379,6 +379,7 @@ private struct TranscriptionRow: View {
         if isLoading { return "Cancel audio loading" }
         if isPlaying { return "Pause audio" }
         if isSelected && playback.state.phase == .paused { return "Resume audio" }
+        if request.requiresVerifiedExcerpt { return "Play the verified original recording in Retrace" }
         return request.hasAudioPath ? "Play audio" : "Audio file unavailable"
     }
 
@@ -445,7 +446,7 @@ private struct TranscriptionRow: View {
                 .help(playLabel)
                 .accessibilityLabel("\(playLabel) at \(Self.timeFormatter.string(from: transcription.startTime))")
 
-                if request.hasAudioPath {
+                if request.hasAudioPath && !request.requiresVerifiedExcerpt {
                     Button { onReveal(request) } label: {
                         Image(systemName: "folder.fill")
                             .font(.system(size: 13))

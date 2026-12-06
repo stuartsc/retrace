@@ -152,14 +152,7 @@ public class TranscriptWindowController: NSObject {
             try publication.withAdmission { }
             return page
         }
-        playback = TranscriptAudioPlayback(resolve: { request in
-            let root = await coordinator.getAudioStorageDirectory()
-            return try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: root)
-        }, onEvent: { event in
-            Task {
-                try? await coordinator.recordMetricEvent(metricType: .audioTranscriptPlayback, metadata: event.metadata)
-            }
-        })
+        playback = TranscriptAudioPlayback(coordinator: coordinator, surface: .timeline)
     }
 
     // MARK: - Show/Hide

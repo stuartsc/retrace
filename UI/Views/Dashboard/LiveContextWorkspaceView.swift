@@ -83,18 +83,7 @@ struct LiveContextWorkspaceView: View {
         _evidence = StateObject(wrappedValue: EvidenceViewModel(client: .live(service: {
             try await coordinator.progressiveRecall()
         })))
-        _playback = StateObject(wrappedValue: TranscriptAudioPlayback(resolve: { request in
-            guard let queries = await coordinator.getAudioTranscriptionQueries(),
-                  let current = try await queries.getContextEntry(id: request.id),
-                  TranscriptAudioRequest(transcription: current) == request else {
-                throw TranscriptAudioError.unavailable
-            }
-            try Task.checkCancellation()
-            let root = await coordinator.getAudioStorageDirectory()
-            return try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: root)
-        }, onEvent: { event in
-            Task { try? await coordinator.recordMetricEvent(metricType: .audioTranscriptPlayback, metadata: event.metadata) }
-        }))
+        _playback = StateObject(wrappedValue: TranscriptAudioPlayback(coordinator: coordinator, surface: .live))
     }
 
     /// Native authored fixtures inject the same production view and owners

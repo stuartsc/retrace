@@ -594,6 +594,14 @@ public actor AppCoordinator {
         await services.storage.getStorageDirectory()
     }
 
+    public func verifiedWindowedExcerptAudio(_ selection: WindowedExcerptAudioSelection) async throws -> Data {
+        guard !commandAccessClosed, let queries = await getAudioTranscriptionQueries() else {
+            throw MarkerAudioMediaError.unavailable
+        }
+        return try await WindowedExcerptAudio.read(selection, storeID: services.database.activityStoreID(),
+            queries: queries, markers: services.timelineMarkers(), media: services.markerMedia())
+    }
+
     // MARK: - Dictation
 
     @discardableResult

@@ -1,0 +1,53 @@
+import Database
+import Foundation
+import Shared
+
+/// A saved window is untimed. Its audio action opens the entire original recording.
+public struct WindowedExcerptAudioSelection: Equatable, Sendable {
+    public let rowID: Int64
+    public let source: AudioSource
+    public let path: String
+    private let text: String
+    private let start, end, created: Date
+    private let flag, status: String
+
+    public init?(_ row: AudioTranscription) {
+        guard let flag = row.qualityFlags, AudioPreparationMetadata.isWindowedExcerpt(flag),
+              row.id > 0, row.source.isNativeCaptureTrack, row.transcriptionPass == 1,
+              row.audioVariant == "raw", row.batchAudioPath == nil, let path = row.audioPath,
+              row.confidence == nil, row.sessionID == nil, row.detectedLanguage == nil,
+              !row.text.isEmpty, row.endTime >= row.startTime else { return nil }
+        self.rowID = row.id
+        self.source = row.source
+        self.path = path
+        self.text = row.text
+        self.start = row.startTime
+        self.end = row.endTime
+        self.created = row.createdAt
+        self.flag = flag
+        self.status = row.transcriptStatus
+    }
+}
+
+enum WindowedExcerptAudio {
+    /// The context store permanently binds a batch pathname to one manifest. Reading the
+    /// currently visible row on each side also fences deletion, review and replacement.
+    static func read(_ selection: WindowedExcerptAudioSelection, storeID: UUID,
+                     queries: AudioTranscriptionQueries, markers: TimelineMarkerService,
+                     media: MarkerAudioMediaService) async throws -> Data {
+        func isCurrent() async throws -> Bool {
+            guard let row = try await queries.getContextEntry(id: selection.rowID) else { return false }
+            return WindowedExcerptAudioSelection(row) == selection
+        }
+        guard try await isCurrent(), let manifest = try await markers.audioManifest(relativePath: selection.path),
+              manifest.nativeStoreID == storeID, manifest.relativePath == selection.path,
+              manifest.source == selection.source, manifest.sampleRate == 16_000,
+              manifest.sourceRanges.count == 1, let range = manifest.sourceRanges.first,
+              range.batchStartSample == 0, range.source.isValid,
+              range.source.sampleCount == manifest.frameCount else { throw MarkerAudioMediaError.unavailable }
+        let bytes = try await media.verifiedBytes(for: manifest)
+        guard try await isCurrent() else { throw MarkerAudioMediaError.unavailable }
+        try Task.checkCancellation()
+        return bytes
+    }
+}
