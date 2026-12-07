@@ -290,7 +290,7 @@ private final class VoiceStreamIdentity: @unchecked Sendable {
 /// A single stateful native converter survives all packets in one continuity.
 /// Output offsets use produced frame counts, avoiding packet-rounding drift.
 @available(macOS 26.0, *)
-private final class LiveSpeechPCMConverter {
+final class LiveSpeechPCMConverter {
     private let format: AVAudioFormat
     private let converter: AVAudioConverter
     private var sourceStart: Int64?

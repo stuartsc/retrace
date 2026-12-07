@@ -22,21 +22,29 @@ final class LiveTranscriptionNativeTests: XCTestCase {
         try await validateAuthoredPCM(requireContinuousCoverage: true)
     }
 
-    private func validateAuthoredPCM(requireContinuousCoverage: Bool) async throws {
-        guard #available(macOS 26.0, *), SpeechTranscriber.isAvailable,
-              let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-AU")) else {
-            throw XCTSkip("Native Australian English speech unavailable")
+    func testAuthoredVocabularyUsingProductionSpeech() async throws {
+        try await compareSpelling(engine: .production)
+    }
+
+    func testAuthoredVocabularyUsingDictationWithoutHints() async throws {
+        try await compareSpelling(engine: .dictation)
+    }
+
+    func testAuthoredVocabularyUsingDictationWithHints() async throws {
+        try await compareSpelling(engine: .hintedDictation)
+    }
+
+    private func compareSpelling(engine: SpellingBenchmarkEngine) async throws {
+        guard ProcessInfo.processInfo.environment["RETRACE_SPELLING_COMPARISON"] == "1" else {
+            throw XCTSkip("Authored vocabulary comparison is explicitly enabled")
         }
-        let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults],
-            attributeOptions: [.audioTimeRange, .transcriptionConfidence])
-        let assetStatus = await AssetInventory.status(forModules: [transcriber])
-        guard assetStatus == .installed else {
-            let installed = await SpeechTranscriber.installedLocales.map { $0.identifier(.bcp47) }.sorted()
-            let reserved = await AssetInventory.reservedLocales.map { $0.identifier(.bcp47) }.sorted()
-            throw XCTSkip("Configured native speech assets not installed; this test never downloads them " +
-                "(status=\(assetStatus) installed=\(installed) reserved=\(reserved) " +
-                "bundle=\(Bundle.main.bundleIdentifier ?? "nil") exe=\(ProcessInfo.processInfo.processName))")
-        }
+        try await validateAuthoredPCM(requireContinuousCoverage: false, engine: engine, comparison: true)
+    }
+
+    private func validateAuthoredPCM(requireContinuousCoverage: Bool, engine: SpellingBenchmarkEngine = .production,
+                                    comparison: Bool = false) async throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Requires macOS 26 speech modules") }
+        let recognizer = try await engine.installedRecognizer()
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let fixture = root.appendingPathComponent("Processing/Tests/Fixtures/WhisperTimedWords/authored.wav")
         let bytes = try Data(contentsOf: fixture)
@@ -52,7 +60,6 @@ final class LiveTranscriptionNativeTests: XCTestCase {
         let generation = UUID(), continuity = UUID()
         let (stream, continuation) = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(32))
         let collector = DraftNativeReceipt()
-        let recognizer = NativeStreamingSpeechService()
         let recognition = Task {
             try await recognizer.run(input: stream) { try await collector.receive($0) }
         }
@@ -113,13 +120,15 @@ final class LiveTranscriptionNativeTests: XCTestCase {
             _ = await recognition.result; await deadline.value
             throw error
         }
-        let receipt = await collector.report()
+        let reference = try String(contentsOf: fixture.deletingLastPathComponent().appendingPathComponent("reference.txt"), encoding: .utf8)
+        let receipt = await collector.report(reference)
         // Numeric/categorical output only; do not log recognised content.
         let report = try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys])
-        print("LIVE_DRAFT_NATIVE_AUTHORED " + String(decoding: report, as: UTF8.self))
+        print("LIVE_DRAFT_NATIVE_AUTHORED " + engine.rawValue + " " + String(decoding: report, as: UTF8.self))
         XCTAssertGreaterThan(receipt["updates"] ?? 0, 0)
         XCTAssertGreaterThan(receipt["final_updates"] ?? 0, 0)
         XCTAssertGreaterThanOrEqual(receipt["first_update_seconds"] ?? -1, 0)
+        if comparison { return } // Keep all measured arms, including those that miss promotion thresholds.
         XCTAssertLessThanOrEqual(receipt["first_update_seconds"] ?? .infinity, 5,
             "A paced authored first update must meet the five-second target; a failure blocks promotion")
         XCTAssertEqual(receipt["critical_phrase_preserved"], 1,
@@ -151,9 +160,23 @@ private actor DraftNativeReceipt {
             if update.isFinal { finals += 1; finalElapsed = elapsed; finalText += " " + update.text }
         }
     }
-    func report() -> [String: Double] {
+    func report(_ reference: String) -> [String: Double] {
         let normal = finalText.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
-        return ["updates": Double(updates), "final_updates": Double(finals),
+        let heard = normal.split(separator: " ")
+        let expected = reference.lowercased().split { !$0.isLetter && !$0.isNumber }
+        var row = Array(0...heard.count)
+        for word in expected {
+            var next = [row[0] + 1]
+            for (index, actual) in heard.enumerated() {
+                next.append(min(next[index] + 1, row[index+1] + 1, row[index] + (word == actual ? 0 : 1)))
+            }
+            row = next
+        }
+        let lexical = ["draft", "approve", "payment", "approved", "yesterday", "amount"]
+        return ["word_errors": Double(row.last ?? 0), "reference_words": Double(expected.count),
+            "critical_terms_recalled": Double(lexical.filter { heard.contains(Substring($0)) }.count), "critical_terms": Double(lexical.count),
+            "first_word_preserved": heard.first == expected.first ? 1 : 0,
+            "updates": Double(updates), "final_updates": Double(finals),
             "first_update_seconds": first ?? -1, "last_final_seconds": finalElapsed ?? -1,
             "critical_phrase_preserved": normal.contains("do not approve the payment") ? 1 : 0,
             "final_word_count": Double(normal.split(separator: " ").count), "audio_seconds": 10.7316875]
