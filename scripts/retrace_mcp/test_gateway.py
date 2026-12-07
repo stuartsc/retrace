@@ -341,6 +341,14 @@ class GatewaySocketAdmissionTests(unittest.IsolatedAsyncioTestCase):
         except (OSError, ConnectionError):
             return
 
+    async def assert_closed_while_writing(self, reader):
+        # A TCP close with unread input can reach this client as either EOF or a reset.
+        try:
+            received = await asyncio.wait_for(reader.read(), 0.7)
+        except ConnectionResetError:
+            return
+        self.assertEqual(received, b"")
+
     async def test_idle_sockets_are_bounded_before_headers_and_capacity_recovers(self):
         admitted = [await self.connect() for _ in range(3)]
         rejected, _ = await self.connect()
@@ -365,7 +373,7 @@ class GatewaySocketAdmissionTests(unittest.IsolatedAsyncioTestCase):
             writer.write(self.request())
             await writer.drain()
             self.assertEqual((await self.response(reader))[1], b"ok")
-            self.assertEqual(await asyncio.wait_for(slow.read(), 0.7), b"")
+            await self.assert_closed_while_writing(slow)
             self.assertEqual(self.calls, ["/ok"])
         finally:
             dripping.cancel()
@@ -381,7 +389,7 @@ class GatewaySocketAdmissionTests(unittest.IsolatedAsyncioTestCase):
         await writer.drain()
         dripping = asyncio.create_task(self.drip(writer))
         try:
-            self.assertEqual(await asyncio.wait_for(reader.read(), 0.7), b"")
+            await self.assert_closed_while_writing(reader)
             self.assertEqual(self.calls, ["/first", "/second"])
         finally:
             dripping.cancel()

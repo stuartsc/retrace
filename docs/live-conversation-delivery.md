@@ -40,6 +40,8 @@ The signed first-release reader and its rehearsed November rollback are staged l
 
 The integrated `2612.7.2` candidate passed a separate clean optimised build and a clean debug run of 1,999 Swift tests, with 28 skipped and zero failures. The private update rehearsal exchanged the signed apps, proved that a held or confirmed erasure prevented an unsafe rollback, and reopened the original November fixture after cancelling a hold. Both managed Macs were still on their earlier operational software. [Build and source receipt](fixtures/release-validation/integrated-validation-2612.7.2.json) · [Private app exchange](fixtures/release-validation/integrated-live-2612.7.2-rehearsal.json)
 
+One MCP test on the final build observed a macOS connection reset when it expected an empty read from a closed connection. The same frozen suite passed on repetition. The test now accepts either form of closure within the original deadline and still verifies which request reached the app. Three consecutive complete 31-test gateway runs passed with that assertion. The production gateway and the app binary are identical across this test adjustment.
+
 ## 7 December evening · Installation and quality worker
 
 The signed Live reader is build `2612.7.1` from `5b2083c`. On private APFS, a rehearsal installed it, reopened the fixture history, rolled back to the exact previous bundle and verified the same history. The candidate has been retained on the laptop. At preparation time the installed and running app was still `2611.13.2`. [Signing record](fixtures/release-validation/local-reader-2612.7.1-signing.json) · [Rollback rehearsal](fixtures/release-validation/local-reader-2612.7.1-rehearsal.json)
