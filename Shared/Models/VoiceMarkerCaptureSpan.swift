@@ -20,8 +20,8 @@ public struct QualitySpokenMarker: Sendable {
     public let anchor: SpokenMarkerAnchor
     public let rule: KeywordRule
     public let phrase: String
-    public let manifestID: UUID
-    public init(anchor: SpokenMarkerAnchor, rule: KeywordRule, phrase: String, manifestID: UUID) {
-        self.anchor = anchor; self.rule = rule; self.phrase = phrase; self.manifestID = manifestID
+    public let manifestIDs: [UUID]
+    public init(anchor: SpokenMarkerAnchor, rule: KeywordRule, phrase: String, manifestIDs: [UUID]) {
+        self.anchor = anchor; self.rule = rule; self.phrase = phrase; self.manifestIDs = manifestIDs
     }
 }

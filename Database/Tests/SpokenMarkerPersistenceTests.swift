@@ -226,11 +226,18 @@ final class SpokenMarkerPersistenceTests: XCTestCase {
         func match(_ start: Int64, file: UUID) -> QualitySpokenMarker {
             .init(anchor: .init(nativeStoreID: nativeID, recordingGeneration: generation, continuityID: continuity,
                         startSample: start, endSample: start+8_000, approximateOrigin: origin, timingPrecision: .phraseAligned),
-                  rule: rule, phrase: rule.phrase, manifestID: file)
+                  rule: rule, phrase: rule.phrase, manifestIDs: [file])
         }
         let rejected = try await database.recoverQualityMarker(match(70_000, file: legacy.id))
         let first = try await database.recoverQualityMarker(match(8_000, file: captured.id))
         XCTAssertNil(rejected); XCTAssertNil(first)
+        let left = manifest(start: 80_000, count: 2_999), right = manifest(start: 83_000, count: 20_000)
+        for file in [left, right] {
+            _ = try await database.registerAudioManifest(file, markerCoverage: [.init(source: file.sourceRanges[0].source, rules: [VoiceMarkerRuleStamp(rule)])])
+        }
+        let gap = QualitySpokenMarker(anchor: match(81_000, file: left.id).anchor, rule: rule, phrase: rule.phrase, manifestIDs: [left.id, right.id])
+        let missingSample = try await database.recoverQualityMarker(gap)
+        XCTAssertNil(missingSample)
         try await reopen()
         let second = try await database.recoverQualityMarker(match(40_000, file: captured.id))
         XCTAssertNotNil(second)

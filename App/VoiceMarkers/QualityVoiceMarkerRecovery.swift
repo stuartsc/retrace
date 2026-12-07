@@ -16,8 +16,7 @@ enum QualityVoiceMarkerRecovery {
         guard enhancement.turns.contains(where: { $0.speakerStatus != .overlap && $0.words?.isEmpty == false }) else { return }
         let clock = speaker.sourceIdentity
         let manifests = try await markers.audioManifests(intersecting: .init(nativeStoreID: request.sourceStoreID, source: .microphone, identity: clock), limit: 100)
-        var material: [(manifest: AudioMediaManifest, ranges: [Range<Int64>], spans: [VoiceMarkerCaptureSpan])] = []
-        var stamps = Set<VoiceMarkerRuleStamp>()
+        var evidence = [VoiceMarkerRuleStamp: [Date: [SampleSlice]]]()
         for manifest in manifests {
             let slices = speaker.media.filter { $0.mediaID == CompanionController.mediaID(manifest) && $0.sha256 == manifest.sha256 }
             guard !slices.isEmpty else { continue }
@@ -35,11 +34,22 @@ enum QualityVoiceMarkerRecovery {
                 return mapped ? slice.sourceStartSample..<end : nil
             }
             guard ranges.count == slices.count else { continue }
-            for span in spans { stamps.formUnion(span.rules) }
-            material.append((manifest, ranges.sorted { $0.lowerBound < $1.lowerBound }, spans))
+            for span in spans {
+                let source = span.source
+                guard source.recordingGeneration == clock.recordingGeneration, source.continuityID == clock.continuityID,
+                      CompanionWire.sameWireDate(source.approximateOrigin, clock.approximateOrigin) else { continue }
+                for range in ranges {
+                    let start = max(source.startSample, range.lowerBound)
+                    let end = min(source.startSample + source.sampleCount, range.upperBound)
+                    guard start < end else { continue }
+                    let slice = SampleSlice(range: start..<end, manifest: manifest.id)
+                    for stamp in span.rules { evidence[stamp, default: [:]][source.approximateOrigin, default: []].append(slice) }
+                }
+            }
         }
-        guard !material.isEmpty, !stamps.isEmpty else { return }
-        let rules = try await enabledRules(markers).filter { stamps.contains(VoiceMarkerRuleStamp($0)) }
+        guard !evidence.isEmpty else { return }
+        let sources = evidence.mapValues { $0.mapValues { $0.sorted { $0.range.lowerBound < $1.range.lowerBound } } }
+        let rules = try await enabledRules(markers).filter { sources[VoiceMarkerRuleStamp($0)] != nil }
         guard !rules.isEmpty else { return }
         let phrases = rulePhrases(rules)
         let overlap = overlapIntervals(enhancement.turns)
@@ -64,26 +74,18 @@ enum QualityVoiceMarkerRecovery {
                     guard low >= 0, low < high, high <= clock.sampleCount else { continue }
                     let range = (clock.startSample + low)..<(clock.startSample + high)
                     let stamp = VoiceMarkerRuleStamp(phrase.rule)
-                    for item in material where covered(range, by: item.ranges) {
-                        guard let source = item.spans.first(where: { $0.rules.contains(stamp) &&
-                              $0.source.recordingGeneration == clock.recordingGeneration && $0.source.continuityID == clock.continuityID &&
-                              CompanionWire.sameWireDate($0.source.approximateOrigin, clock.approximateOrigin) })?.source else { continue }
-                        let admitted = item.spans.filter { $0.rules.contains(stamp) && $0.source.recordingGeneration == source.recordingGeneration &&
-                            $0.source.continuityID == source.continuityID && $0.source.approximateOrigin == source.approximateOrigin }
-                            .map { $0.source.startSample..<($0.source.startSample + $0.source.sampleCount) }.sorted { $0.lowerBound < $1.lowerBound }
-                        guard covered(range, by: admitted) else { continue }
-                        let anchor = SpokenMarkerAnchor(nativeStoreID: request.sourceStoreID, recordingGeneration: source.recordingGeneration,
-                            continuityID: source.continuityID, startSample: range.lowerBound, endSample: range.upperBound,
-                            approximateOrigin: source.approximateOrigin, timingPrecision: .phraseAligned)
-                        do {
-                            _ = try await markers.recoverQualityMarker(.init(anchor: anchor, rule: phrase.rule, phrase: phrase.phrase, manifestID: item.manifest.id))
-                        } catch ContextStoreError.markerNotFound {
-                            // A concurrent privacy hold can withhold this marker independently of other admitted turns.
-                            continue
-                        } catch ContextStoreError.confirmedAnchorConflict { continue }
-                        next[phrase.rule.id] = end
-                        break
-                    }
+                    guard let clocks = sources[stamp], clocks.count == 1, let (origin, slices) = clocks.first,
+                          let ids = coveringManifests(range, slices) else { continue }
+                    let anchor = SpokenMarkerAnchor(nativeStoreID: request.sourceStoreID, recordingGeneration: clock.recordingGeneration,
+                        continuityID: clock.continuityID, startSample: range.lowerBound, endSample: range.upperBound,
+                        approximateOrigin: origin, timingPrecision: .phraseAligned)
+                    do {
+                        _ = try await markers.recoverQualityMarker(.init(anchor: anchor, rule: phrase.rule, phrase: phrase.phrase, manifestIDs: ids))
+                    } catch ContextStoreError.markerNotFound {
+                        // A concurrent privacy hold can withhold this marker independently of other admitted turns.
+                        continue
+                    } catch ContextStoreError.confirmedAnchorConflict { continue }
+                    next[phrase.rule.id] = end
                 }
             }
         }
@@ -143,13 +145,22 @@ enum QualityVoiceMarkerRecovery {
         return all.filter(\.enabled)
     }
 
-    private static func covered(_ target: Range<Int64>, by ranges: [Range<Int64>]) -> Bool {
+    private struct SampleSlice {
+        let range: Range<Int64>
+        let manifest: UUID
+    }
+
+    private static func coveringManifests(_ target: Range<Int64>, _ slices: [SampleSlice]) -> [UUID]? {
         var end = target.lowerBound
-        for range in ranges {
+        var used = Set<UUID>()
+        for slice in slices {
+            let range = slice.range
             if range.lowerBound > end { break }
-            end = max(end, range.upperBound)
-            if end >= target.upperBound { return true }
+            guard range.upperBound > end else { continue }
+            used.insert(slice.manifest)
+            end = range.upperBound
+            if end >= target.upperBound { return Array(used) }
         }
-        return false
+        return nil
     }
 }

@@ -56,6 +56,15 @@ final class QualityVoiceMarkerRecoveryTests: XCTestCase {
             startTimestamp: origin, endTimestamp: origin.addingTimeInterval(10), sourceRanges: map)
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { native })
         let manifest = try await media.register(receipt, markerCoverage: proof)
+        let splitSample: Int64 = 10_000 // Between the two words of the 0.5-second occurrence.
+        let tail = identity(splitSample, full.sampleCount - splitSample)
+        let tailMap = [AudioBatchSourceRange(source: tail, batchStartSample: 0)]
+        let tailTime = origin.addingTimeInterval(Double(splitSample) / 16_000)
+        let tailFile = try await source.writeFullBatch(audioData: Data(count: Int(tail.sampleCount * 2)), timestamp: tailTime, source: .microphone)
+        let tailReceipt = PersistedAudioBatchReceipt(rawBatchID: 2, relativePath: tailFile.filePath, fileURL: root.appendingPathComponent(tailFile.filePath),
+            fileSize: tailFile.fileSize, frameCount: tail.sampleCount, sampleRate: 16_000, channels: 1, source: .microphone,
+            startTimestamp: tailTime, endTimestamp: receipt.endTimestamp, sourceRanges: tailMap)
+        let tailManifest = try await media.register(tailReceipt, markerCoverage: controller.input.admittedRecoverySpans(for: tailMap))
         func observation(at first: Double, status: SpokenRecognitionStatus) -> SpokenObservationCommand {
             .init(occurrenceID: UUID(), status: status,
                 anchor: .init(nativeStoreID: native, recordingGeneration: generation, continuityID: continuity,
@@ -71,11 +80,16 @@ final class QualityVoiceMarkerRecoveryTests: XCTestCase {
         await controller.close()
         try await markers.close(); markers = open()
 
-        func report(clock: LiveAudioSampleIdentity, on track: AudioSource = .microphone, shift: Double = 0,
+        func report(clock: LiveAudioSampleIdentity, on track: AudioSource = .microphone, shift: Double = 0, split: Bool = false,
                     stage: CompanionJobRequest.ProcessingStage? = nil, disposition: CompanionRepairDisposition? = nil) throws -> (CompanionJobRequest, CompanionResult) {
+            var slices = [CompanionMediaSlice(sha256: manifest.sha256, byteCount: Int(stored.fileSize), mediaID: CompanionController.mediaID(manifest),
+                offsetSamples: clock.startSample, countSamples: split ? splitSample - clock.startSample : clock.sampleCount, sourceStartSample: clock.startSample)]
+            if split {
+                slices.append(.init(sha256: tailManifest.sha256, byteCount: Int(tailFile.fileSize), mediaID: CompanionController.mediaID(tailManifest),
+                    offsetSamples: 0, countSamples: tail.sampleCount, sourceStartSample: splitSample))
+            }
             var request = CompanionJobRequest(sourceStoreID: native, observedAt: origin, speaker: .init(sourceIdentity: clock,
-                firstPassText: "", media: [.init(sha256: manifest.sha256, byteCount: Int(stored.fileSize), mediaID: CompanionController.mediaID(manifest),
-                    offsetSamples: clock.startSample, countSamples: clock.sampleCount, sourceStartSample: clock.startSample)],
+                firstPassText: "", media: slices,
                 firstPassReferences: [.init(nativeStoreID: native, source: track, rowID: 1, snapshotSHA256: String(repeating: "c", count: 64))],
                 firstPassSourceIdentity: full, source: track))
             request.processingStage = stage
@@ -105,7 +119,7 @@ final class QualityVoiceMarkerRecoveryTests: XCTestCase {
         try await run(report(clock: full, stage: .repair, disposition: .retained), owner: markers)
         let before = try await markers.listMarkers().markers
         XCTAssertEqual(before.map(\.id), [provisional.marker.id])
-        try await run(report(clock: full), owner: markers)
+        try await run(report(clock: full, split: true), owner: markers)
         let visible = try await markers.listMarkers().markers
         XCTAssertEqual(visible.compactMap { $0.spokenObservation?.anchor.startSample }, [144_000, 80_000, 8_000])
         XCTAssertEqual(visible[1].id, provisional.marker.id)

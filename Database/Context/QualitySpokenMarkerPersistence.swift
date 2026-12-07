@@ -47,6 +47,7 @@ extension ContextDatabase {
         try requireInitialized()
         let anchor = match.anchor
         guard anchor.nativeStoreID == nativeStoreID, anchor.source == .microphone, anchor.sampleRate == 16_000, anchor.timingPrecision == .phraseAligned,
+              (1...32).contains(match.manifestIDs.count), Set(match.manifestIDs).count == match.manifestIDs.count,
               anchor.startSample >= 0, anchor.endSample > anchor.startSample, anchor.endSample - anchor.startSample <= 960_000,
               anchor.approximateOrigin.timeIntervalSince1970.isFinite else { throw ContextStoreError.invalidInput }
         return try transaction {
@@ -54,7 +55,7 @@ extension ContextDatabase {
             guard let rule = try readOne(KeywordRule.self, sql: "SELECT payload FROM keyword_rules WHERE id=?",
                                          bindings: [.text(stamp.id.uuidString)]), rule == match.rule, rule.enabled,
                     ([rule.phrase] + rule.aliases).contains(match.phrase) else { return nil }
-            let coverage = try recoveryCaptureSpans(match.manifestID).filter {
+            let coverage = try match.manifestIDs.flatMap { try recoveryCaptureSpans($0) }.filter {
                 let s = $0.source
                 return s.recordingGeneration == anchor.recordingGeneration && s.continuityID == anchor.continuityID &&
                     s.approximateOrigin == anchor.approximateOrigin && s.sampleRate == anchor.sampleRate && $0.rules.contains(stamp)
