@@ -135,10 +135,10 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def testIntegratedPairRequiresItsSpecificSourcePlistAndExecutable(self):
         expected = self.integrated()
-        with patch.object(installer, "INTEGRATED", None):
+        with patch.dict(installer.INTEGRATED_RELEASES, {}, clear=True):
             with self.assertRaisesRegex(ValueError, "verified"):
                 installer.read_receipt(self.receipt_path)
-        with patch.object(installer, "INTEGRATED", expected):
+        with patch.dict(installer.INTEGRATED_RELEASES, {"2612.7.2": expected}):
             self.assertEqual(installer.read_receipt(self.receipt_path)["localBuildVersion"], "2612.7.2")
             for field in ("sourceCommit", "packagedBinarySHA256", "candidateInfoPlistSHA256", "localBuildVersion"):
                 self.receipt_path.write_text(json.dumps(dict(self.receipt, **{field: "wrong"})))
@@ -147,7 +147,7 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def testRealApfsRehearsalNeverSwapsItsSourceBundleOrOpensOtherHistory(self):
         self.requireExchange()
-        with patch.object(installer, "INTEGRATED", self.integrated()):
+        with patch.dict(installer.INTEGRATED_RELEASES, {"2612.7.2": self.integrated()}):
             inode = self.installed.stat().st_ino
             before = installer.database_metadata(self.library)
             try:
@@ -197,7 +197,7 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def testDowngradeKeepsNewReaderAfterHoldAppearsDuringAtomicExchange(self):
         self.requireExchange()
-        with patch.object(installer, "INTEGRATED", self.integrated()):
+        with patch.dict(installer.INTEGRATED_RELEASES, {"2612.7.2": self.integrated()}):
             self.prepare()
             self.change("install")
             real_exchange = installer.exchange

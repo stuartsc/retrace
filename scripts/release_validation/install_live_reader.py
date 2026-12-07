@@ -20,8 +20,12 @@ from verify_signed_bundle import designated_requirement, digest, rename_exclusiv
 
 BASELINE = "b495d4a8904fb221053e02369f80557cd4ca9538"
 READER = "5b2083c1000ffd249ed9f9a6076fab45a105b96f"
-# Final signing receipt supplies (full source commit, packaged executable digest, Info.plist digest).
-INTEGRATED = None
+# Each entry pins the full source commit, packaged executable digest and Info.plist digest.
+INTEGRATED_RELEASES = {
+    "2612.7.2": ("1b4343f87685caeb635072b7c22c8e805d6bcf27",
+                 "20617df97b98e3854a5d34a89af697d895bb0911867397c4f9e5d24a3591c1f3",
+                 "83a0a6270af88238a8cc9a48d21e0f220d46a3c95fe4372810dcdbb30b8c2559"),
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -35,8 +39,8 @@ def read_receipt(path):
     receipt = json.loads(path.read_bytes())
     version = receipt.get("localBuildVersion")
     pinned = (version == "2612.7.1" and receipt.get("sourceCommit") == READER) or (
-        version == "2612.7.2" and INTEGRATED is not None and
-        (receipt.get("sourceCommit"), receipt.get("packagedBinarySHA256"), receipt.get("candidateInfoPlistSHA256")) == INTEGRATED)
+        isinstance(version, str) and version in INTEGRATED_RELEASES and
+        (receipt.get("sourceCommit"), receipt.get("packagedBinarySHA256"), receipt.get("candidateInfoPlistSHA256")) == INTEGRATED_RELEASES[version])
     require(receipt.get("retainedCandidate") is True and receipt.get("installed") is False
             and pinned and receipt.get("installedBuildAtPreparation") == "2611.13.2"
             and receipt.get("developerIDTeam") == TEAM and receipt.get("matchesInstalledDesignatedRequirement") is True

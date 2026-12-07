@@ -1,0 +1,23 @@
+{
+  "actualAppStoppedOrInstalled": false,
+  "actualRecordingLibraryOpened": false,
+  "authoredHistoryPreserved": true,
+  "cancelledHoldAllowedRollback": true,
+  "candidateInfoPlistSHA256": "83a0a6270af88238a8cc9a48d21e0f220d46a3c95fe4372810dcdbb30b8c2559",
+  "fixtureFilesystem": "APFS",
+  "heldAndErasedIntervalsPreventedRollback": true,
+  "localBuildVersion": "2612.7.2",
+  "observedUTC": "2026-12-07T11:00:17Z",
+  "packagedBinarySHA256": "20617df97b98e3854a5d34a89af697d895bb0911867397c4f9e5d24a3591c1f3",
+  "prepared": true,
+  "preparedStatus": {
+    "readerInstalled": false,
+    "changed": false
+  },
+  "priorBuild": "2611.13.2",
+  "privateSignedSwapAndRollback": true,
+  "recoveryAllocatedKiB": 74044,
+  "recoveryDirectoryMode": "0700",
+  "sourceCommit": "1b4343f87685caeb635072b7c22c8e805d6bcf27",
+  "updaterTestsOnPrivateAPFS": 12
+}

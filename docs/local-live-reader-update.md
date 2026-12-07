@@ -1,5 +1,7 @@
 # Local Live conversation update
 
+The integrated candidate `2612.7.2` from `1b4343f` passed a signed APFS install and rollback rehearsal on 7 December. The installer refused to return to November while a fixture privacy hold or confirmed erasure was present. Cancelling the hold permitted rollback to the original signed bundle. The prepared recovery directory used 72.3 MiB. Its status check found the November build still installed. [Integrated rehearsal and preparation](fixtures/release-validation/integrated-live-2612.7.2-rehearsal.json)
+
 On 7 December 2026, the signed Live reader from source `5b2083c` was prepared as local build `2612.7.1` alongside the running November build `2611.13.2`. Preparation took about 69 MiB of disk and completed while recording remained open. The installer keeps both complete signed applications on the same volume. Developer ID, hardened runtime, entitlements and the designated signing requirement matched the installed app. This clean optimised build took 560 seconds. Its executable hash is recorded separately from the previous build of the same source. [Signing receipt](fixtures/release-validation/local-reader-2612.7.1-signing.json)
 
 A private APFS rehearsal installed the actual signed pair, retried installation, restored the previous app and retried rollback. An authored SQLite recording retained its inode, timestamps, bytes and readable text. The old companion catalogue identity query and its V1 schema continued working with the added search tables. All six installer checks passed. A separate HFS+ rehearsal found that filesystem refused directory exchange. Preparation now detects that before a recorder is asked to quit. Installed speech latency, screen permissions and capture continuity still require observations after the live update. [Rehearsal receipt](fixtures/release-validation/local-reader-2612.7.1-rehearsal.json)
@@ -10,7 +12,7 @@ Use the repair checkout and a Python 3.11 or later interpreter. The paths below 
 
 ```sh
 cd /Users/stuartbond/backintime-audio-delivery-20261113
-recovery="$HOME/Library/Application Support/Retrace Candidates/2026-12-07-live-reader"
+recovery="$HOME/Library/Application Support/Retrace Candidates/2026-12-07-integrated-live-2612.7.2-recovery"
 python3 -B scripts/release_validation/install_live_reader.py status --recovery "$recovery"
 ```
 
