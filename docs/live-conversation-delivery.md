@@ -52,11 +52,25 @@ resolved its six-second AAC excerpt. Both screenshots use fictional dialogue.
 [Desktop view](fixtures/live-transcript-reading/conversation-reader.png) ·
 [Narrow view](fixtures/live-transcript-reading/conversation-reader-compact.png)
 
+The clean debug run at `5b2083c` reported 1,955 Swift tests, 24 skipped and
+zero failures. Two additional offscreen checks exercised source changes and
+scrolling across a 620-row history. The clean optimised app passed Developer ID
+signing and entitlement checks in a disposable bundle. Build 2611.13.2 remains
+installed. The laptop's quality-worker check reported a missing runtime before
+claiming any work. Measuring live speech latency and naming accuracy still
+requires a device run. [Reader validation](fixtures/release-validation/conversation-reader-20261207.json)
+· [Signing record](fixtures/release-validation/static-signed-5b2083c.json)
+
 During validation, SwiftPM selected the Command Line Tools 26.1 SDK even with
 Xcode selected. The permission-banner preview then failed to compile because
 the compiler could not find Apple's `PreviewsMacros` plugin. Passing
 `--sdk "$(xcrun --sdk macosx --show-sdk-path)"` resolves the installed Xcode
 SDK explicitly. A standalone SwiftUI preview type-checked with that SDK.
+The relocated build also retained an absolute path to the earlier Sparkle
+dependency cache. Packaging resolved the locked dependency again from the local
+archive and verified all 116 framework files and links, the executable and the
+copied resources. The existing Python 3.11 installation ran the signing check
+after Homebrew Python 3.14 failed to load its XML parser.
 
 ## 7 December · Reading transcription progress (earlier design)
 

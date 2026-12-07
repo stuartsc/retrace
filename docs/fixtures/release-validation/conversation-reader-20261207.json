@@ -1,0 +1,147 @@
+{
+  "observed_utc": "2026-12-07T03:50:28.168859+00:00",
+  "branch": "repair/audio-delivery-20261113",
+  "source": {
+    "commit": "5b2083c1000ffd249ed9f9a6076fab45a105b96f",
+    "tree": "0d6a5c2a432eb66bbe662cd4f04ce379a76d2933",
+    "tracked_entries": 1111,
+    "git_ls_tree_rz_sha256": "3a75efc285de308e364a2ad10aeac4cfdd70e55d9dcd00f70fe1c5f98427baba"
+  },
+  "installed_build": "2611.13.2",
+  "installation_performed": false,
+  "sdk": "Xcode macOS 26.2",
+  "macos": "26.1",
+  "clean_debug_suite": {
+    "reported": 1955,
+    "skipped": 24,
+    "failures": 0,
+    "seconds": 472.743,
+    "log_sha256": "3d28d39f2ecd374613935a16c1a296913eb8e66eacf5cf965bc6ff9c416a2fc8",
+    "build_seconds": 524.8
+  },
+  "clean_optimised_app": {
+    "product": "Retrace",
+    "arch": "arm64",
+    "seconds": 799.92,
+    "log_sha256": "8c390d7a1633e10be9ef23c9d7d21fb3734d3abc70cde837e4e8ca38916e190a",
+    "raw_executable_sha256": "ed99bb3f4a550ab4b5a1f209efa057884458216a7ea74523df8466ca145b2f73",
+    "static_signing_receipt": "static-signed-5b2083c.json",
+    "signature_verified": true
+  },
+  "packaging_input_verification": {
+    "swiftpm_build_artifact_location": "Existing debug dependency cache",
+    "separate_optimised_build_scratch": true,
+    "build_dependency_trees_equal": true,
+    "matched_xcframework_files_and_links": 116,
+    "xcframework_tree_sha256": "1cf1a1f64073d93c36fd1731c74672aff5e17729f6397cbe83bb5e1d2dd563bc",
+    "sparkle_archive_sha256": "995f913935fe903d50b3be5344fc52a638f56b39ef7984bf7a44244786d28638",
+    "resolved_dependencies_for_packaging": true,
+    "registry_network_required": false,
+    "original_optimised_executable_resources_and_framework_match_packaging_copy": true
+  },
+  "authored_native_view": {
+    "tests": {
+      "reported": 3,
+      "skipped": 0,
+      "failures": 0,
+      "seconds": 13.058,
+      "log_sha256": "d607fbd5db2506a8ce925a0b9b9deda8103938376c1653c20c7f2a8d37c1b726"
+    },
+    "additional_offscreen_history_tests": {
+      "reported": 2,
+      "skipped": 0,
+      "failures": 0,
+      "seconds": 4.493,
+      "log_sha256": "7d220f9bc0f470d2982ca5ee539a8fd64a8ccaa3f5036ff6fc87c6e339e5a9f7"
+    },
+    "images": {
+      "desktop": {
+        "path": "docs/fixtures/live-transcript-reading/conversation-reader.png",
+        "pixels": "2080x1560",
+        "sha256": "4b76219c1486c8344fb3b71e84325112199272ed29c048a78c322c8ea3bc5797"
+      },
+      "compact": {
+        "path": "docs/fixtures/live-transcript-reading/conversation-reader-compact.png",
+        "pixels": "1160x1560",
+        "sha256": "f2df3a2ae18c64443289d35f05ee9a519c26f5aadd6f8605dfcd7889e31fbe8e"
+      }
+    },
+    "window_activated": false,
+    "window_ordered": false,
+    "coverage": [
+      "A live draft, corrected words and named speaker occupied the same paragraph",
+      "A native scroll stayed within one point during new arrivals and returned to document start",
+      "Six unpublished speech passages remained readable and were withdrawn after coverage revocation",
+      "Quiet capture, an actual preparation fault, and a rejected history read had separate presentations",
+      "Mark persisted in a private database; a play click resolved only the exact authored six-second AAC recording",
+      "A private 620-row history supported lazy navigation at both widths"
+    ]
+  },
+  "authored_audio_checks": {
+    "tests": {
+      "reported": 3,
+      "skipped": 2,
+      "failures": 0,
+      "seconds": 32.289,
+      "log_sha256": "02e99ba0a44a8984bb96702f4ce9d042f7285cadbddd9a3b801f449e00566a5d"
+    },
+    "apple_asset_status": "unavailable_to_test_identity",
+    "word_timing": [
+      {
+        "backend": "cpu",
+        "entry_point": "timestamps",
+        "fixture": "authored_TTS_not_human_recording",
+        "frames": 171707,
+        "pcm_sha256": "b1295d561ac7a320eec47d9f5e5ccb58ed4e1e20f52dc3119b445f1d88952b41",
+        "word_count": 32,
+        "timed_word_count": 32,
+        "reference_word_count": 32,
+        "exact_transcript": true,
+        "coverage": "complete"
+      },
+      {
+        "backend": "cpu",
+        "entry_point": "context",
+        "fixture": "authored_TTS_not_human_recording",
+        "frames": 171707,
+        "pcm_sha256": "b1295d561ac7a320eec47d9f5e5ccb58ed4e1e20f52dc3119b445f1d88952b41",
+        "word_count": 32,
+        "timed_word_count": 31,
+        "reference_word_count": 32,
+        "exact_transcript": true,
+        "coverage": "partial"
+      }
+    ]
+  },
+  "worker_tests": {
+    "worker_contract": {
+      "reported": 25,
+      "seconds": 8.098,
+      "log_sha256": "82918f1b2520c9ee10e973d0dcf1da8c241f4a274b52ac00ef4a25caf2236f42"
+    },
+    "companion": {
+      "reported": 62,
+      "seconds": 9.076,
+      "log_sha256": "7e2cdbbae87a6be07ebba501f05ec7b396ec90134c4722c2057c7cf7244bf230"
+    },
+    "local_quality_readiness": {
+      "observed_utc": "2026-12-07T03:33:06.153399+00:00",
+      "scope": "Private in-memory queue with worker heartbeat",
+      "ready": false,
+      "status": {
+        "version": 1,
+        "state": "unavailable",
+        "reason": "runtime_missing"
+      },
+      "seconds": 0.000408,
+      "interpreter": false,
+      "readiness_file": false,
+      "submitted_jobs": 0
+    }
+  },
+  "unmeasured": [
+    "End-to-end device speech latency under load",
+    "Automatic naming accuracy on enrolled and unknown human speakers",
+    "Physical pointer use and VoiceOver"
+  ]
+}
