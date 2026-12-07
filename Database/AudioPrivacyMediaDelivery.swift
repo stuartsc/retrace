@@ -49,7 +49,7 @@ extension DatabaseManager {
             """)
     }
 
-    private static func mediaWork(_ db: OpaquePointer, id: UUID, path: String) throws -> AudioPrivacyMediaWork {
+    static func mediaWork(_ db: OpaquePointer, id: UUID, path: String) throws -> AudioPrivacyMediaWork {
         let keys: [PipelineSQL.Value] = [.text(id.uuidString),.text(path)]
         try PipelineSQL.execute(db, "INSERT OR IGNORE INTO retrace_audio_erasure_files(interval_id,path,new_id) VALUES(?,?,?)",
                                 keys + [.text(UUID().uuidString)])

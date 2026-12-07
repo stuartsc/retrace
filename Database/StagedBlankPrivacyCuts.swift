@@ -135,3 +135,90 @@ extension DatabaseManager {
         }
     }
 }
+
+/// Durable proof of the generation created by a single media cut. A nil successor means the cut removed every frame.
+public struct PublishedPrivacySuccessor: Equatable, Sendable {
+    public let path: String
+    public let generation: UUID
+    public let sha: String
+    public let frames: Int64
+}
+
+extension DatabaseManager {
+    /// A cut published before the second request owns its original generation. Apply the later request
+    /// to that exact generation through the ordinary reader-aware, journalled media cutter.
+    public func hasEarlierPublishedStagedCut(_ cuts: StagedBlankPrivacyCuts, works: [AudioPrivacyMediaWork]) throws -> Bool {
+        guard cuts.members.count == 2, works.count == 2, ["published","retired"].contains(works[0].stage),
+              ["reserved","retired"].contains(works[1].stage) else { return false }
+        guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
+        if try PipelineSQL.integers(db, "SELECT count(*) FROM sqlite_schema WHERE name='retrace_shared_staged_cuts'") == [0] { return true }
+        return try PipelineSQL.integers(db, "SELECT count(*) FROM retrace_shared_staged_cuts WHERE interval_id=? AND path=?",
+            [.text(cuts.members[0].id.uuidString), .text(works[0].original)]) == [0]
+    }
+
+    public func publishedPrivacySuccessor(_ interval: UUID, work: AudioPrivacyMediaWork, originalSHA: String,
+                                          requireRetired: Bool = false) throws -> PublishedPrivacySuccessor? {
+        guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
+        let records = try PipelineSQL.query(db, """
+            SELECT f.replacement_path,f.replacement_id,v.sha,v.frames FROM retrace_audio_erasure_files f
+            LEFT JOIN retrace_audio_erasure_playback v ON v.interval_id=f.interval_id AND v.old_path=f.path AND v.new_path=f.replacement_path
+            WHERE f.interval_id=? AND f.path=? AND f.new_id=? AND f.original_sha=? AND f.stage IN ('published','retired')
+              AND (?=0 OR f.stage='retired')
+            """, [.text(interval.uuidString), .text(work.original), .text(work.newID.uuidString), .text(originalSHA), .integer(requireRetired ? 1 : 0)]) {
+                row -> PublishedPrivacySuccessor? in
+                guard let pathBytes = sqlite3_column_text(row,0), let id = sqlite3_column_text(row,1) else { throw AudioPrivacyIntervalError.conflict }
+                let path = String(cString: pathBytes), generation = String(cString: id)
+                if path.isEmpty && generation.isEmpty && sqlite3_column_type(row,2) == SQLITE_NULL { return nil }
+                let expected = (work.original as NSString).deletingLastPathComponent + "/" + work.newID.uuidString.lowercased() + ".m4a"
+                guard path == expected, UUID(uuidString: generation) == work.newID, let digest = sqlite3_column_text(row,2),
+                      sqlite3_column_type(row,3) == SQLITE_INTEGER else { throw AudioPrivacyIntervalError.conflict }
+                let sha = String(cString: digest), frames = sqlite3_column_int64(row,3)
+                try CompanionBounds.digest(sha)
+                guard (1...1_920_000).contains(frames) else { throw AudioPrivacyIntervalError.conflict }
+                return .init(path: path, generation: work.newID, sha: sha, frames: frames)
+            }
+        guard records.count == 1 else { throw AudioPrivacyIntervalError.conflict }
+        return records[0]
+    }
+
+    public func reservePublishedPrivacySuccessor(_ path: String, interval: UUID) throws -> AudioPrivacyMediaWork {
+        guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
+        return try AudioPrivacySQL.transaction(db) {
+            guard try PipelineSQL.integers(db, """
+                SELECT count(*) FROM retrace_audio_privacy_media p JOIN retrace_audio_privacy_interval i ON i.id=p.interval_id
+                WHERE p.interval_id=? AND p.path=? AND i.state='deleted_interval' AND i.media_ready=1
+                """, [.text(interval.uuidString),.text(path)]) == [1] else { throw AudioPrivacyIntervalError.conflict }
+            return try Self.mediaWork(db,id: interval,path: path)
+        }
+    }
+
+    public func finishLaterStagedCut(_ cuts: StagedBlankPrivacyCuts, works: [AudioPrivacyMediaWork], original: AudioMediaManifest,
+                                     earlier: PublishedPrivacySuccessor?, followup: AudioPrivacyMediaWork?, survivor: PublishedPrivacySuccessor?,
+                                     remove: @Sendable () throws -> Void) throws {
+        guard let db = getConnection(), cuts.members.count == 2, works.count == 2 else { throw AudioPrivacyIntervalError.conflict }
+        let first = cuts.members[0], later = cuts.members[1], source = works[0], duplicate = works[1]
+        try AudioPrivacySQL.transaction(db) {
+            guard cuts == (try stagedBlankPrivacyCuts(for: first.id, original: original)),
+                  try publishedPrivacySuccessor(first.id, work: source, originalSHA: original.sha256) == earlier,
+                  (survivor?.frames ?? 0) == original.frameCount - cuts.removedFrames,
+                  (earlier?.frames ?? 0) == original.frameCount - Int64(first.frames.count) else { throw AudioPrivacyIntervalError.conflict }
+            if let followup {
+                guard let earlier, followup.original == earlier.path,
+                      try publishedPrivacySuccessor(later.id, work: followup, originalSHA: earlier.sha, requireRetired: true) == survivor else {
+                    throw AudioPrivacyIntervalError.conflict
+                }
+            } else {
+                guard survivor == earlier, cuts.removedFrames == Int64(first.frames.count) else { throw AudioPrivacyIntervalError.conflict }
+            }
+            try recordErasedSamples(id: later.id, original: original, click: later.click, cut: later.frames, db: db)
+            try retireMappedRecording(first.id, work: source, original: original, unionCoversAll: cuts.removedFrames == original.frameCount, db: db, remove: remove)
+            let result: [PipelineSQL.Value] = [.text(original.sha256), .text(survivor?.path ?? ""), .text(survivor?.generation.uuidString ?? "")]
+            try PipelineSQL.execute(db, """
+                UPDATE retrace_audio_erasure_files SET stage='retired',original_sha=?,replacement_path=?,replacement_id=?
+                WHERE interval_id=? AND path=? AND new_id=? AND (stage='reserved' OR
+                    (stage='retired' AND original_sha=? AND replacement_path=? AND replacement_id=?))
+                """, result + [.text(later.id.uuidString), .text(original.relativePath), .text(duplicate.newID.uuidString)] + result)
+            guard sqlite3_changes(db) == 1 else { throw AudioPrivacyIntervalError.conflict }
+        }
+    }
+}

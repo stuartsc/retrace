@@ -36,6 +36,10 @@ extension MarkerAudioMediaService {
             if member.id == interval { works.append(requested) }
             else { works.append(try await database.reserveStagedBlankErasure(member.id, captureID: capture.id, original: original)) }
         }
+        if try await database.hasEarlierPublishedStagedCut(cuts, works: works) {
+            try await reconcileLaterStagedCut(cuts, works: works, original: original, staging: staging, database: database)
+            return
+        }
         guard let work = works.first else { throw MarkerAudioMediaError.incompleteCoverage }
         try await reconcilePrivacyFile(work, interval: leader.id, click: leader.click, original: original, staging: staging, joint: (cuts, works), database: database)
     }
@@ -97,6 +101,75 @@ extension MarkerAudioMediaService {
         }
         if let joint { try await database.retireStagedPrivacyCuts(joint.0, works: joint.1, original: original, remove: remove) }
         else { try await database.retirePrivacyMedia(interval, work: work, original: original, remove: remove) }
+    }
+
+    /// The first replacement was independently published and can have readers of its own.
+    /// Let the later tombstone retire it as an ordinary recording before releasing the original AAC.
+    private func reconcileLaterStagedCut(_ cuts: StagedBlankPrivacyCuts, works: [AudioPrivacyMediaWork], original: AudioMediaManifest,
+                                         staging: StagedBlankErasure, database: DatabaseManager) async throws {
+        let first = cuts.members[0], later = cuts.members[1]
+        let earlier = try await database.publishedPrivacySuccessor(first.id, work: works[0], originalSHA: original.sha256)
+        let intermediate = try await stagedSuccessor(earlier, original: original, removing: [first.frames])
+        let folder = (original.relativePath as NSString).deletingLastPathComponent
+        let unused = root.appendingPathComponent(folder).appendingPathComponent(works[1].newID.uuidString.lowercased() + ".m4a")
+        var info = stat()
+        guard lstat(unused.path, &info) != 0, errno == ENOENT else { throw MarkerAudioMediaError.invalidMedia }
+
+        var followup: AudioPrivacyMediaWork?
+        var final = earlier
+        if let intermediate {
+            guard let remaining = intermediate.privacySampleMap?.frames(in: (later.click.nanos - 300_000_000_000)..<later.click.nanos,
+                    boot: later.click.boot, frameCount: intermediate.frameCount) else { throw MarkerAudioMediaError.incompleteCoverage }
+            if !remaining.isEmpty {
+                let work = try await database.reservePublishedPrivacySuccessor(intermediate.relativePath, interval: later.id)
+                try await reconcilePrivacyFile(work, interval: later.id, click: later.click, database: database)
+                final = try await database.publishedPrivacySuccessor(later.id, work: work, originalSHA: intermediate.sha256, requireRetired: true)
+                followup = work
+            }
+        }
+        if let surviving = try await stagedSuccessor(final, original: original, removing: cuts.removed) {
+            guard try Self.digest(relativePath: surviving.relativePath, root: root) == surviving.sha256 else { throw MarkerAudioMediaError.invalidMedia }
+        }
+        try await database.finishLaterStagedCut(cuts, works: works, original: original, earlier: earlier, followup: followup, survivor: final) {
+            guard !RetracePlaybackGate.shared.isSuppressed else { throw MarkerAudioMediaError.unavailable }
+            try staging.retireOriginalAliases()
+        }
+    }
+
+    /// Independently match the survivor to the source sample clock, including its original playback anchors.
+    /// The intermediate manifest can remain as an immutable receipt after its authenticated file was retired.
+    private func stagedSuccessor(_ saved: PublishedPrivacySuccessor?, original: AudioMediaManifest,
+                                 removing cuts: [Range<Int64>]) async throws -> AudioMediaManifest? {
+        guard let proof = original.originalZeroCoverage, let originalTiming = original.privacySampleMap,
+              proof.covers(track: original.source, frames: original.frameCount, ranges: original.sourceRanges) else {
+            throw MarkerAudioMediaError.invalidMedia
+        }
+        var kept: [Range<Int64>] = [], cursor: Int64 = 0
+        for cut in cuts {
+            guard cursor <= cut.lowerBound, !cut.isEmpty, cut.upperBound <= original.frameCount else { throw MarkerAudioMediaError.invalidMedia }
+            if cursor < cut.lowerBound { kept.append(cursor..<cut.lowerBound) }
+            cursor = cut.upperBound
+        }
+        if cursor < original.frameCount { kept.append(cursor..<original.frameCount) }
+        guard let saved else {
+            guard kept.isEmpty else { throw MarkerAudioMediaError.incompleteCoverage }
+            return nil
+        }
+        var ranges: [AudioBatchSourceRange] = [], next: Int64 = 0
+        for span in kept {
+            let clock = proof.samples, count = Int64(span.count)
+            ranges.append(.init(source: .init(recordingGeneration: clock.recordingGeneration, continuityID: clock.continuityID,
+                startSample: clock.startSample + span.lowerBound, sampleCount: count, sampleRate: clock.sampleRate,
+                approximateOrigin: clock.approximateOrigin), batchStartSample: next))
+            next += count
+        }
+        guard let manifest = try await markers.audioManifest(relativePath: saved.path), manifest.id == saved.generation,
+              manifest.sha256 == saved.sha, manifest.frameCount == saved.frames, manifest.frameCount == next,
+              manifest.nativeStoreID == original.nativeStoreID, manifest.source == original.source,
+              manifest.sourceRanges == ranges, let timing = originalTiming.retaining(kept), manifest.privacySampleMap == timing else {
+            throw MarkerAudioMediaError.invalidMedia
+        }
+        return manifest
     }
 
     private static func unlinkPrivateOriginal(_ manifest: AudioMediaManifest, root: URL) throws {
