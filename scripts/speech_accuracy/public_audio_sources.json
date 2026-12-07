@@ -1,0 +1,356 @@
+{
+  "edition": "CSTR VCTK 0.92",
+  "attribution": "Junichi Yamagishi, Christophe Veaux and Kirsten MacDonald, University of Edinburgh, 2019",
+  "doi": "https://doi.org/10.7488/ds/2645",
+  "licence": "https://creativecommons.org/licenses/by/4.0/",
+  "publisher_readme": "https://datashare.ed.ac.uk/server/api/core/bitstreams/bb7edd96-5d96-4c0e-8989-1e45597e7b72/content",
+  "vctk_members": {
+    "speaker-info.txt": {
+      "start": 59,
+      "length": 1197,
+      "decompressed": 4028,
+      "sha256": "ee6447edab776828e0c2e726c04a4965c4602c32047b14fac2f5294d18728eee"
+    },
+    "txt/p326/p326_001.txt": {
+      "start": 2304807,
+      "length": 22,
+      "decompressed": 20,
+      "sha256": "b6ad1d6fca38173b7208b6f189f29d558a10f7bd53a115af51ebb09dd755cd9b"
+    },
+    "txt/p326/p326_002.txt": {
+      "start": 2302658,
+      "length": 49,
+      "decompressed": 55,
+      "sha256": "19481b97b98547fd2607a1065ed92b3fb6703d33c926becd8c3da61727e34d3c"
+    },
+    "txt/p326/p326_003.txt": {
+      "start": 2302236,
+      "length": 87,
+      "decompressed": 103,
+      "sha256": "77e8e13dc0804676d926513a1a65983a9013e3ac6a49cd2a647628f49710b084"
+    },
+    "txt/p326/p326_004.txt": {
+      "start": 2297826,
+      "length": 63,
+      "decompressed": 68,
+      "sha256": "6c07f3122d878ee854e8e5c1bbbdd0c702da9e00e31dea05b51dbc01cc1ee1fb"
+    },
+    "txt/p326/p326_005.txt": {
+      "start": 2297677,
+      "length": 85,
+      "decompressed": 104,
+      "sha256": "a902b48490d4862d2d1d2378760292ae29b47df45490af38d013c4684344cb43"
+    },
+    "txt/p326/p326_006.txt": {
+      "start": 2299971,
+      "length": 75,
+      "decompressed": 88,
+      "sha256": "e3613e64600de1aba2be8fb3b18188fd2d6f4098659dcbcab32fba9d8ccfecb3"
+    },
+    "txt/p326/p326_007.txt": {
+      "start": 2300370,
+      "length": 64,
+      "decompressed": 69,
+      "sha256": "70ac8cbb6717a8dbba6fdd71f4b7e6a9bc7941e1ab52ee3023ed65b64fdf6dc9"
+    },
+    "txt/p326/p326_010.txt": {
+      "start": 2297953,
+      "length": 41,
+      "decompressed": 39,
+      "sha256": "57c41df3f8d7b2514b97a29ce675e1f225aaa0c43dc5d9e1750aa43d91eb19cd"
+    },
+    "txt/p326/p326_019.txt": {
+      "start": 2327846,
+      "length": 87,
+      "decompressed": 114,
+      "sha256": "84f6ca48a10ca128fa3dbc8abac5b5fbc3cb238eea70128d6b8687911e266d64"
+    },
+    "txt/p326/p326_025.txt": {
+      "start": 2327606,
+      "length": 56,
+      "decompressed": 58,
+      "sha256": "e981426b52f8907b2945d8f454cbbffd8fbeecaebd3cbc183e2d4fbfb2bc358c"
+    },
+    "txt/p326/p326_035.txt": {
+      "start": 2335915,
+      "length": 19,
+      "decompressed": 19,
+      "sha256": "f3d12e6e2fb771b3cb14a1fbb442c789c6a4e93fda5669e57d0a32ab4b36fa65"
+    },
+    "txt/p374/p374_001.txt": {
+      "start": 1981158,
+      "length": 22,
+      "decompressed": 20,
+      "sha256": "b6ad1d6fca38173b7208b6f189f29d558a10f7bd53a115af51ebb09dd755cd9b"
+    },
+    "txt/p374/p374_002.txt": {
+      "start": 1984021,
+      "length": 49,
+      "decompressed": 55,
+      "sha256": "19481b97b98547fd2607a1065ed92b3fb6703d33c926becd8c3da61727e34d3c"
+    },
+    "txt/p374/p374_003.txt": {
+      "start": 1981480,
+      "length": 87,
+      "decompressed": 103,
+      "sha256": "77e8e13dc0804676d926513a1a65983a9013e3ac6a49cd2a647628f49710b084"
+    },
+    "txt/p374/p374_004.txt": {
+      "start": 1989298,
+      "length": 63,
+      "decompressed": 68,
+      "sha256": "6c07f3122d878ee854e8e5c1bbbdd0c702da9e00e31dea05b51dbc01cc1ee1fb"
+    },
+    "txt/p374/p374_005.txt": {
+      "start": 1986963,
+      "length": 85,
+      "decompressed": 104,
+      "sha256": "a902b48490d4862d2d1d2378760292ae29b47df45490af38d013c4684344cb43"
+    },
+    "txt/p374/p374_006.txt": {
+      "start": 1984134,
+      "length": 75,
+      "decompressed": 88,
+      "sha256": "e3613e64600de1aba2be8fb3b18188fd2d6f4098659dcbcab32fba9d8ccfecb3"
+    },
+    "txt/p374/p374_007.txt": {
+      "start": 1986677,
+      "length": 64,
+      "decompressed": 69,
+      "sha256": "70ac8cbb6717a8dbba6fdd71f4b7e6a9bc7941e1ab52ee3023ed65b64fdf6dc9"
+    },
+    "txt/p374/p374_010.txt": {
+      "start": 1989425,
+      "length": 41,
+      "decompressed": 39,
+      "sha256": "57c41df3f8d7b2514b97a29ce675e1f225aaa0c43dc5d9e1750aa43d91eb19cd"
+    },
+    "txt/p374/p374_019.txt": {
+      "start": 1978638,
+      "length": 91,
+      "decompressed": 119,
+      "sha256": "5a77eb1669e76188dd7734417393446b0985e2b2efcbf429e425229bf9105703"
+    },
+    "txt/p374/p374_025.txt": {
+      "start": 1978793,
+      "length": 37,
+      "decompressed": 35,
+      "sha256": "126c8422e3309fc9c6bdb79aeb5242cd58c120b5d587bdbe3c4b7398b8afe2fd"
+    },
+    "txt/p374/p374_035.txt": {
+      "start": 1966953,
+      "length": 32,
+      "decompressed": 30,
+      "sha256": "214df7eeeb67601797456739af9dd35caff651992fca2f374b72dc6433c43944"
+    },
+    "txt/p374/p374_102.txt": {
+      "start": 1990660,
+      "length": 42,
+      "decompressed": 41,
+      "sha256": "80f62d0ffa2345297455807166a986eaab5066a841be2845fe2640a35a594759"
+    },
+    "wav48_silence_trimmed/p326/p326_001_mic1.flac": {
+      "start": 5976486510,
+      "length": 95076,
+      "decompressed": 95127,
+      "sha256": "df23ee33c59f63b60168210eabcbae7ce2563c42317eeba752cca063f73401a1"
+    },
+    "wav48_silence_trimmed/p326/p326_002_mic1.flac": {
+      "start": 5950129671,
+      "length": 156788,
+      "decompressed": 156818,
+      "sha256": "c3d1c80d505d6df80653c50c9f51e25c66e29998d18dd2f5d14dc5b447191256"
+    },
+    "wav48_silence_trimmed/p326/p326_003_mic1.flac": {
+      "start": 5928113703,
+      "length": 315752,
+      "decompressed": 315726,
+      "sha256": "4291990ab515445652049c681177fa573231a6a185d04538d945ce20c2da1aa3"
+    },
+    "wav48_silence_trimmed/p326/p326_004_mic1.flac": {
+      "start": 5963350692,
+      "length": 223776,
+      "decompressed": 223773,
+      "sha256": "93d15e04a8ee6a085a3b92043b3d2ec5847718db7ab48dbdbc6a4c465c351875"
+    },
+    "wav48_silence_trimmed/p326/p326_005_mic1.flac": {
+      "start": 5942461062,
+      "length": 284069,
+      "decompressed": 284064,
+      "sha256": "60c35747d9b681a7298c225d1cd926e26d27fcfd2008ff07850086ea640cefdf"
+    },
+    "wav48_silence_trimmed/p326/p326_006_mic1.flac": {
+      "start": 6005722324,
+      "length": 256743,
+      "decompressed": 256784,
+      "sha256": "5924d6b828109cfed217f1c5fc6da4c0db34008ccfcd15364c19f7648503b4be"
+    },
+    "wav48_silence_trimmed/p326/p326_007_mic1.flac": {
+      "start": 5984826466,
+      "length": 190395,
+      "decompressed": 190404,
+      "sha256": "6cf55a135d412ca3fee56c8b0b58da14189d16efa15177a30cc8b52b06bb14f4"
+    },
+    "wav48_silence_trimmed/p326/p326_010_mic1.flac": {
+      "start": 5965460851,
+      "length": 128456,
+      "decompressed": 128453,
+      "sha256": "1f0500e3476381f173ae4f84d84e843283b2486bd14725fce86308ab3bddd754"
+    },
+    "wav48_silence_trimmed/p326/p326_019_mic1.flac": {
+      "start": 5992398191,
+      "length": 334764,
+      "decompressed": 334734,
+      "sha256": "4ac09721959e6a8558a259f09860ca6aa66f145fb5f468010b2139decfbbefdc"
+    },
+    "wav48_silence_trimmed/p326/p326_025_mic1.flac": {
+      "start": 5961668865,
+      "length": 173834,
+      "decompressed": 173804,
+      "sha256": "c2848d0055c5f9a9de49488887ee42a8ab3b3326a07635cc2117a6f04280e2d7"
+    },
+    "wav48_silence_trimmed/p326/p326_035_mic1.flac": {
+      "start": 5994302492,
+      "length": 94262,
+      "decompressed": 94354,
+      "sha256": "e64172a9f2003c161235842b2b239c3f879a01247f93b087664a7a1188cec4b5"
+    },
+    "wav48_silence_trimmed/p374/p374_001_mic1.flac": {
+      "start": 5078769547,
+      "length": 98769,
+      "decompressed": 98810,
+      "sha256": "4f8bff77097173a831b599fc9b8b9d3a215399c40c14afd71ecbe9dd73d3f485"
+    },
+    "wav48_silence_trimmed/p374/p374_002_mic1.flac": {
+      "start": 5157049628,
+      "length": 169436,
+      "decompressed": 169462,
+      "sha256": "65e9639be76a87285b2e0404470040464f2ea16c84eb8d5c85f6ed2cab155ae9"
+    },
+    "wav48_silence_trimmed/p374/p374_003_mic1.flac": {
+      "start": 5133309786,
+      "length": 357692,
+      "decompressed": 357658,
+      "sha256": "00e6e5dc91f26e15b1e0f009a53f27dd1f5d011811ad35c84cf5eadd3bec6396"
+    },
+    "wav48_silence_trimmed/p374/p374_004_mic1.flac": {
+      "start": 5140593128,
+      "length": 247809,
+      "decompressed": 247866,
+      "sha256": "f581ec7f23a243e8e1e5f3b16cbf08a936a122f60b63b517c5ecc3a3648efbd9"
+    },
+    "wav48_silence_trimmed/p374/p374_005_mic1.flac": {
+      "start": 5115803389,
+      "length": 348771,
+      "decompressed": 348810,
+      "sha256": "639d80fa9216d38f47c89d4c80f4331ac7d8c5bf570eff83954dbbc592c45dc5"
+    },
+    "wav48_silence_trimmed/p374/p374_006_mic1.flac": {
+      "start": 5091552979,
+      "length": 261683,
+      "decompressed": 261691,
+      "sha256": "d1d28813fc57775dd6c8e8b391142877698c50b26f15b694b3d81b1fc42e75ad"
+    },
+    "wav48_silence_trimmed/p374/p374_007_mic1.flac": {
+      "start": 5067837534,
+      "length": 213121,
+      "decompressed": 213117,
+      "sha256": "2a538e178d817db573b06318181b8f93aae752649ebe6d2612720ae88c69ec95"
+    },
+    "wav48_silence_trimmed/p374/p374_010_mic1.flac": {
+      "start": 5143104164,
+      "length": 131875,
+      "decompressed": 131928,
+      "sha256": "897307bae6ea0f64f98010932b9b3bc1145450f605ed256b4b0f7a398cefe863"
+    },
+    "wav48_silence_trimmed/p374/p374_019_mic1.flac": {
+      "start": 5109542358,
+      "length": 340818,
+      "decompressed": 340793,
+      "sha256": "33c15a0cbe2d22bb30b1246e63c596398e8b7ffadb5424cd0694a8fec9d54d4e"
+    },
+    "wav48_silence_trimmed/p374/p374_025_mic1.flac": {
+      "start": 5145176941,
+      "length": 115762,
+      "decompressed": 115823,
+      "sha256": "c1a7247c20f2685504a95139305a12d0b10e8ecbc93bbcd4b23f23870159cd7b"
+    },
+    "wav48_silence_trimmed/p374/p374_035_mic1.flac": {
+      "start": 5104318028,
+      "length": 102417,
+      "decompressed": 102402,
+      "sha256": "e735ec47b8490c4d608a8074fc951b2eb92bc820267a2f2a244bd0c40874f9ee"
+    },
+    "wav48_silence_trimmed/p374/p374_102_mic1.flac": {
+      "start": 5094971537,
+      "length": 118453,
+      "decompressed": 118470,
+      "sha256": "db31766ffa80507a2c3c77fc5aa3ba1e9cb40f2f86ff484081cdb02659b7c9f6"
+    }
+  },
+  "commons": [
+    {
+      "word": "Australia",
+      "size": 23753,
+      "url": "https://upload.wikimedia.org/wikipedia/commons/0/0e/En-au-Australia.ogg",
+      "sha256": "49670290ea87651138ac1d5e0f2a9a0db5c24ea89be293ee5eb14181ea78fa89",
+      "license": "Public domain",
+      "attribution": "https://commons.wikimedia.org/w/index.php?oldid=1101825337",
+      "contributor_id": "commons-3"
+    },
+    {
+      "word": "Sydney",
+      "size": 36838,
+      "url": "https://upload.wikimedia.org/wikipedia/commons/7/77/En-au-Sydney.ogg",
+      "sha256": "e3a438b05e1acf81bd84d6cde7a87b209b2e580f133fb6c2c11f4624d0307d2c",
+      "license": "CC BY-SA 4.0",
+      "attribution": "https://commons.wikimedia.org/w/index.php?oldid=1229013066",
+      "contributor_id": "commons-2"
+    },
+    {
+      "word": "four",
+      "size": 19344,
+      "url": "https://upload.wikimedia.org/wikipedia/commons/d/d7/En-au-four.ogg",
+      "sha256": "720f7bcfa756bd08adc6732e61b1ab5465128dd15aebfb75e95e701322bfc388",
+      "license": "CC BY-SA 4.0",
+      "attribution": "https://commons.wikimedia.org/w/index.php?oldid=1047948283",
+      "contributor_id": "commons-1"
+    },
+    {
+      "word": "hello",
+      "size": 17737,
+      "url": "https://upload.wikimedia.org/wikipedia/commons/e/e9/En-au-hello.ogg",
+      "sha256": "ddfe95d766634321739de2dfc1bb4bedc3d320c8364c3680fee6e941ff9c42c6",
+      "license": "CC BY-SA 4.0",
+      "attribution": "https://commons.wikimedia.org/w/index.php?oldid=1126221729",
+      "contributor_id": "commons-1"
+    },
+    {
+      "word": "one",
+      "size": 22521,
+      "url": "https://upload.wikimedia.org/wikipedia/commons/b/be/En-au-one.ogg",
+      "sha256": "50c65518ad048e8873ab4cc240168aba3ef89de5d946e10ff4edf99a03f77c63",
+      "license": "CC BY-SA 4.0",
+      "attribution": "https://commons.wikimedia.org/w/index.php?oldid=1124575331",
+      "contributor_id": "commons-1"
+    },
+    {
+      "word": "six",
+      "size": 29608,
+      "url": "https://upload.wikimedia.org/wikipedia/commons/8/8c/En-au-six.ogg",
+      "sha256": "f4ab685ae86c9169644bc62ea41c9ced5cb18a97dbe58ab8b53adc30e7f68064",
+      "license": "CC BY-SA 4.0",
+      "attribution": "https://commons.wikimedia.org/w/index.php?oldid=1117549333",
+      "contributor_id": "commons-1"
+    },
+    {
+      "word": "zero",
+      "size": 15037,
+      "url": "https://upload.wikimedia.org/wikipedia/commons/2/24/En-au-zero.ogg",
+      "sha256": "45f769867e1efa304ed130f0e3bbdc0249039a7a9398c4dea761800ffe3b5ad6",
+      "license": "CC BY-SA 4.0",
+      "attribution": "https://commons.wikimedia.org/w/index.php?oldid=1229069402",
+      "contributor_id": "commons-1"
+    }
+  ]
+}
