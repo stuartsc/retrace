@@ -1,0 +1,312 @@
+{
+  "date_local": "2026-12-07",
+  "timezone": "Australia/Brisbane",
+  "host": "Apple M1 Max",
+  "macos": "26.1",
+  "input": "CSTR VCTK Corpus version 0.92, University of Edinburgh",
+  "dataset_doi": "https://doi.org/10.7488/ds/2645",
+  "input_audio_members": 35,
+  "public_compressed_bytes": 6542614,
+  "evaluator_revision": "2186abf3051e660de420d2afed4c66fd1bfe74d4",
+  "evaluator_sha256": "dbafb7ad0105e2db69bc639efca391828597e1aab5cbcb5065bebd2e4d091ec3",
+  "fixed_thresholds": [
+    0.55,
+    0.65
+  ],
+  "source_identity": "worker_git_commit is the Git commit for the product source; worker_source_sha256 is the SHA-256 of the Python worker file actually loaded by this isolated experiment.",
+  "score_band_definition": "Empirical precision among distinct person claims on eligible enrolled turns and all unknown turns. A cosine score is not a probability.",
+  "route_scope": "Studio and two software encodings of the same held-out public utterances. All four readers are men; two enrolled Australian readers, two unenrolled English readers.",
+  "acceptance": "Production automatic naming remains disabled. Two enrolled and two unknown speakers do not establish deployment accuracy across routes and unknown populations.",
+  "model": "pyannote/wespeaker-voxceleb-resnet34-LM",
+  "model_sha256": "366edf44f4c80889a3eb7a9d7bdf02c4aede3127f7dd15e274dcdb826b143c56",
+  "verified_outlook_matcher_sha256": "2132d1a32e5aad3301cc878a517fce95438f6f3bce4ccefcb2b85aa0bc705127",
+  "runtime_lock_sha256": "b1f63aa1023502223f90d11cb140bbd0ac2638b7ff984ca870dc606a6deb86ad",
+  "split_sha256": "d94f01f8d852a4b26200df1da055536b33de7b85755ac9dbc3890da3d990bf07",
+  "base_manifest_sha256": "f08870945d45b91a171f86baeb7edc5c04522a9c04c0025115fba74e92956670",
+  "primary_library_size": 2,
+  "held_out_unknown_voices": 2,
+  "enrolment_utterances_offered": 6,
+  "enrolment_clean_vectors_used": [
+    3,
+    3
+  ],
+  "profiles_enabled": 0,
+  "corrected": {
+    "worker_git_commit": "dcf51c81ab0909f9a4324fd7b08d2f5bc26f0a43",
+    "worker_source_sha256": "2cce5ec3f29abf43eb7c60b4fda85a816a123d4977a11bbbe25d7dc3e0ed4fca",
+    "native_stdout_sha256": "c75962b923cb83b3d5d13415bd1dad76b34e941d3ae653265409a2d38f7c59a5",
+    "minimum_observed_free_bytes": 31431438336,
+    "cohorts": {
+      "studio": {
+        "held_out_files": 29,
+        "eligible_enrolled_turns": 13,
+        "excluded_enrolled_turns": 4,
+        "unknown_turns": 12,
+        "unknown_turns_over_three_seconds": 9,
+        "eligible_turns_without_timed_output": 0,
+        "unknown_turns_without_timed_output": 0,
+        "max_sample_length_difference_from_studio": 0,
+        "worker_rejected_embeddings": {},
+        "observed_aggregate_issues": {
+          "nonfinite_aggregate_of_expected_shape": 9,
+          "independent_clean_embeddings_returned": 5
+        },
+        "australian_leave_own_voice_out": {
+          "at_0_55": {
+            "numerator": 0,
+            "denominator": 17,
+            "rate": 0.0
+          },
+          "at_0_65": {
+            "numerator": 0,
+            "denominator": 17,
+            "rate": 0.0
+          }
+        },
+        "at_0_55": {
+          "open_set_precision": {
+            "numerator": 13,
+            "denominator": 13,
+            "rate": 1.0
+          },
+          "eligible_enrolled_recall": {
+            "numerator": 13,
+            "denominator": 13,
+            "rate": 1.0
+          },
+          "supported_turn_recall": {
+            "numerator": 13,
+            "denominator": 13,
+            "rate": 1.0
+          },
+          "correct_identity_claims": 13,
+          "correct_identity_missing_on_eligible_enrolled_turns": 0,
+          "wrong_identity_claims_on_eligible_enrolled_turns": 0,
+          "false_identity_claims_on_unknown_turns": 0,
+          "unknown_false_claim_rate": {
+            "numerator": 0,
+            "denominator": 12,
+            "rate": 0.0
+          },
+          "wrong_or_conflicting_enrolled_turns": 0,
+          "observed_short_enrolled_turns_with_claim_outside_gate": 1,
+          "correct_identity_but_insufficient_coverage": 0
+        },
+        "at_0_65": {
+          "open_set_precision": {
+            "numerator": 13,
+            "denominator": 13,
+            "rate": 1.0
+          },
+          "eligible_enrolled_recall": {
+            "numerator": 13,
+            "denominator": 13,
+            "rate": 1.0
+          },
+          "supported_turn_recall": {
+            "numerator": 13,
+            "denominator": 13,
+            "rate": 1.0
+          },
+          "correct_identity_claims": 13,
+          "correct_identity_missing_on_eligible_enrolled_turns": 0,
+          "wrong_identity_claims_on_eligible_enrolled_turns": 0,
+          "false_identity_claims_on_unknown_turns": 0,
+          "unknown_false_claim_rate": {
+            "numerator": 0,
+            "denominator": 12,
+            "rate": 0.0
+          },
+          "wrong_or_conflicting_enrolled_turns": 0,
+          "observed_short_enrolled_turns_with_claim_outside_gate": 1,
+          "correct_identity_but_insufficient_coverage": 0
+        },
+        "score_band_0_55_to_below_0_65": {
+          "correct": 0,
+          "claims": 0,
+          "rate": null
+        }
+      },
+      "simulated_8khz_mulaw": {
+        "held_out_files": 29,
+        "eligible_enrolled_turns": 13,
+        "excluded_enrolled_turns": 4,
+        "unknown_turns": 12,
+        "unknown_turns_over_three_seconds": 9,
+        "eligible_turns_without_timed_output": 0,
+        "unknown_turns_without_timed_output": 0,
+        "max_sample_length_difference_from_studio": 1,
+        "worker_rejected_embeddings": {},
+        "observed_aggregate_issues": {
+          "nonfinite_aggregate_of_expected_shape": 9,
+          "independent_clean_embeddings_returned": 5
+        },
+        "australian_leave_own_voice_out": {
+          "at_0_55": {
+            "numerator": 0,
+            "denominator": 17,
+            "rate": 0.0
+          },
+          "at_0_65": {
+            "numerator": 0,
+            "denominator": 17,
+            "rate": 0.0
+          }
+        },
+        "at_0_55": {
+          "open_set_precision": {
+            "numerator": 12,
+            "denominator": 12,
+            "rate": 1.0
+          },
+          "eligible_enrolled_recall": {
+            "numerator": 12,
+            "denominator": 13,
+            "rate": 0.9230769230769231
+          },
+          "supported_turn_recall": {
+            "numerator": 12,
+            "denominator": 13,
+            "rate": 0.9230769230769231
+          },
+          "correct_identity_claims": 12,
+          "correct_identity_missing_on_eligible_enrolled_turns": 1,
+          "wrong_identity_claims_on_eligible_enrolled_turns": 0,
+          "false_identity_claims_on_unknown_turns": 0,
+          "unknown_false_claim_rate": {
+            "numerator": 0,
+            "denominator": 12,
+            "rate": 0.0
+          },
+          "wrong_or_conflicting_enrolled_turns": 0,
+          "observed_short_enrolled_turns_with_claim_outside_gate": 1,
+          "correct_identity_but_insufficient_coverage": 0
+        },
+        "at_0_65": {
+          "open_set_precision": {
+            "numerator": 3,
+            "denominator": 3,
+            "rate": 1.0
+          },
+          "eligible_enrolled_recall": {
+            "numerator": 3,
+            "denominator": 13,
+            "rate": 0.23076923076923078
+          },
+          "supported_turn_recall": {
+            "numerator": 3,
+            "denominator": 13,
+            "rate": 0.23076923076923078
+          },
+          "correct_identity_claims": 3,
+          "correct_identity_missing_on_eligible_enrolled_turns": 10,
+          "wrong_identity_claims_on_eligible_enrolled_turns": 0,
+          "false_identity_claims_on_unknown_turns": 0,
+          "unknown_false_claim_rate": {
+            "numerator": 0,
+            "denominator": 12,
+            "rate": 0.0
+          },
+          "wrong_or_conflicting_enrolled_turns": 0,
+          "observed_short_enrolled_turns_with_claim_outside_gate": 0,
+          "correct_identity_but_insufficient_coverage": 0
+        },
+        "score_band_0_55_to_below_0_65": {
+          "correct": 9,
+          "claims": 9,
+          "rate": 1.0
+        }
+      },
+      "simulated_16kbps_opus": {
+        "held_out_files": 29,
+        "eligible_enrolled_turns": 13,
+        "excluded_enrolled_turns": 4,
+        "unknown_turns": 12,
+        "unknown_turns_over_three_seconds": 9,
+        "eligible_turns_without_timed_output": 0,
+        "unknown_turns_without_timed_output": 0,
+        "max_sample_length_difference_from_studio": 0,
+        "worker_rejected_embeddings": {},
+        "observed_aggregate_issues": {
+          "nonfinite_aggregate_of_expected_shape": 9,
+          "independent_clean_embeddings_returned": 5
+        },
+        "australian_leave_own_voice_out": {
+          "at_0_55": {
+            "numerator": 0,
+            "denominator": 17,
+            "rate": 0.0
+          },
+          "at_0_65": {
+            "numerator": 0,
+            "denominator": 17,
+            "rate": 0.0
+          }
+        },
+        "at_0_55": {
+          "open_set_precision": {
+            "numerator": 13,
+            "denominator": 13,
+            "rate": 1.0
+          },
+          "eligible_enrolled_recall": {
+            "numerator": 13,
+            "denominator": 13,
+            "rate": 1.0
+          },
+          "supported_turn_recall": {
+            "numerator": 13,
+            "denominator": 13,
+            "rate": 1.0
+          },
+          "correct_identity_claims": 13,
+          "correct_identity_missing_on_eligible_enrolled_turns": 0,
+          "wrong_identity_claims_on_eligible_enrolled_turns": 0,
+          "false_identity_claims_on_unknown_turns": 0,
+          "unknown_false_claim_rate": {
+            "numerator": 0,
+            "denominator": 12,
+            "rate": 0.0
+          },
+          "wrong_or_conflicting_enrolled_turns": 0,
+          "observed_short_enrolled_turns_with_claim_outside_gate": 1,
+          "correct_identity_but_insufficient_coverage": 0
+        },
+        "at_0_65": {
+          "open_set_precision": {
+            "numerator": 12,
+            "denominator": 12,
+            "rate": 1.0
+          },
+          "eligible_enrolled_recall": {
+            "numerator": 12,
+            "denominator": 13,
+            "rate": 0.9230769230769231
+          },
+          "supported_turn_recall": {
+            "numerator": 12,
+            "denominator": 13,
+            "rate": 0.9230769230769231
+          },
+          "correct_identity_claims": 12,
+          "correct_identity_missing_on_eligible_enrolled_turns": 1,
+          "wrong_identity_claims_on_eligible_enrolled_turns": 0,
+          "false_identity_claims_on_unknown_turns": 0,
+          "unknown_false_claim_rate": {
+            "numerator": 0,
+            "denominator": 12,
+            "rate": 0.0
+          },
+          "wrong_or_conflicting_enrolled_turns": 0,
+          "observed_short_enrolled_turns_with_claim_outside_gate": 1,
+          "correct_identity_but_insufficient_coverage": 0
+        },
+        "score_band_0_55_to_below_0_65": {
+          "correct": 1,
+          "claims": 1,
+          "rate": 1.0
+        }
+      }
+    }
+  }
+}
