@@ -1,0 +1,138 @@
+{
+  "observedUTC": "2026-12-07T11:56:51+00:00",
+  "schemaVersion": 1,
+  "branch": "repair/audio-delivery-20261113",
+  "candidateVersion": "2612.7.3",
+  "host": "Apple M1 Max, macOS 26.1",
+  "source": {
+    "commit": "dcf51c81ab0909f9a4324fd7b08d2f5bc26f0a43",
+    "tree": "55a6545536ee838e872c471c49db73dfb3ee6c62",
+    "trackedFiles": 1188,
+    "lsTreeRawNulSHA256": "8c4c2cc868fe4ca8ef1b4b14f59a0ba444c7a3d506eb68f3e499bf0c65decfe5"
+  },
+  "productIdentity": "io.retrace.app",
+  "signedExecutableSHA256": "953ec5a2b43a98a852f320ac484d20cd11b18e93986ce3d42af6b046c05f2f65",
+  "signingReceiptSHA256": "c2ee7aacb20b17f54d47d526d9711aa3b6f650872458669824fc38f7cd21e4f1",
+  "cleanDebug": {
+    "cleanLogSHA256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "buildSeconds": 1451.49,
+    "tests": 2012,
+    "skipped": 28,
+    "failures": 0,
+    "testSeconds": 467.067,
+    "logSHA256": "c1cd10379113e2cb186931471545f83dd078063030525ed4db782063b6dec9c2"
+  },
+  "cleanOptimised": {
+    "cleanLogSHA256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "buildSeconds": 1722.8,
+    "logSHA256": "aa81b802aa978c688eba615ee82236a85d2f21b9f22058dd390d25bc2d20dcc0",
+    "exclusiveProductCompilation": {
+      "fullSourceCommit": "dcf51c81ab0909f9a4324fd7b08d2f5bc26f0a43",
+      "mappedObjects": 107,
+      "verifiedAfterExclusiveStart": 111,
+      "allUsedNativeLeafOutputsRebuilt": true
+    }
+  },
+  "python": {
+    "companion": {
+      "tests": 76,
+      "logSHA256": "0c0471cc0a86eba2cb89dd447d6c2bf81328caa2adb30a30f56a5d0386c55e12"
+    },
+    "worker": {
+      "tests": 27,
+      "logSHA256": "d92323765d7fac4473fea4f27ff02713fae0712bb3032c7f2fa336d3f1c7a6f1"
+    },
+    "gateway": {
+      "tests": 31,
+      "logSHA256": "a41f5517fe07feee83d9ba2dd55fb163d7733dc97e5194e453f14edc6de067fa"
+    },
+    "accuracy": {
+      "tests": 24,
+      "logSHA256": "26e737e4ca8866da7dad7462c51c42a4155112fa1130519ba6179af3eaeec682"
+    },
+    "public-scores": {
+      "tests": 5,
+      "logSHA256": "42323e3a58e86c1b70470246e403250412b1f56fb1288dce101f7b2dd0a82302"
+    },
+    "public-speakers": {
+      "tests": 3,
+      "logSHA256": "56f9c28079fca32b53cc5ed95534ae3a0785e604a55e88945fb90b24644d1a6e"
+    },
+    "packaging": {
+      "tests": 16,
+      "logSHA256": "bb1cfef550a03193c7ef724a6e4da6d91a946d4e32dd3a52bb6b87acc6a65772"
+    },
+    "blank": {
+      "tests": 8,
+      "logSHA256": "4764b05c827804bad21aca790f1d90e7f8ca4f129344a722800547dda74b39ef"
+    },
+    "hardware-checks": {
+      "tests": 57,
+      "logSHA256": "4f25e515bebbdcab85831cd0e6e3c12aaf4236e9eb2f57b5f344fc587f2c1822"
+    }
+  },
+  "stagedCompanionCapsule": {
+    "id": "30a629bd3172a28ece3fe73a60fa601eb89bd4681699778f49fd499e0c1c685e",
+    "fileCount": 26,
+    "manifestSHA256": "30a629bd3172a28ece3fe73a60fa601eb89bd4681699778f49fd499e0c1c685e",
+    "activated": false
+  },
+  "installedBuildAtCheck": "2611.13.2",
+  "installedGitAtCheck": "b495d4a8904fb221053e02369f80557cd4ca9538",
+  "candidateInstalledOrLaunchedOnPersonalLibraryByThisRun": false,
+  "newCompanionStartedOnManagedMac": false,
+  "personalHistoryModifiedByTests": false,
+  "independentAcceptance": {
+    "speechOnsetToPhysicalPaint": "pending",
+    "speakerNamingOnEnrolledHumanRoutes": "Gated. Public studio 13/13; simulated Opus 12/13; simulated narrowband telephone 3/13. Two enrolled public readers and two unknown readers. Physical microphone and real call routes pending.",
+    "roomSpeakersDoubleTalkAndDisplayExclusion": "pending physical session",
+    "pairedThreeHourRunsEachCondition": "pending",
+    "roomToneCodec": "withheld",
+    "historicalErasure": "no candidate authorised"
+  },
+  "pythonTestCount": 247,
+  "lockedWorker": {
+    "exit": 0,
+    "seconds": 127.2,
+    "worker_sources_sha256": "cc60d96e845ad78a86b84470bffe819ea4df60648c5a2136215de8d9cc526d29",
+    "synthetic_fixture": true,
+    "private_library_and_network_denied": true,
+    "scope": "Locked runtime on the laptop. Synthetic inference and voice embeddings completed with no access to the network or private voice library. Cold probe time includes model loading."
+  },
+  "explicitAppleSpeechCoverage": {
+    "apple-coverage": {
+      "requested": 2,
+      "skipped": 2,
+      "reason": "Timed Australian English speech assets unavailable to the test identity",
+      "logSHA256": "16427ef624550e0308919d7197cf8afd82a151e21f160ed7c8d64115d40e1b24"
+    },
+    "vocabulary": {
+      "requested": 3,
+      "skipped": 3,
+      "reason": "Timed Australian English speech assets unavailable to the test identity",
+      "logSHA256": "c567ec47b8c610a4bda408a795a0e4711e837aa59e5700ed27c6882f794e58db"
+    }
+  },
+  "receipts": {
+    "integrated-live-2612.7.3-signing.json": "c2ee7aacb20b17f54d47d526d9711aa3b6f650872458669824fc38f7cd21e4f1",
+    "integrated-live-2612.7.3-rehearsal.json": "d5c476532b7dd506c9ffefa633a37742c43dacaa38e462ff7cb425ce0c753e21",
+    "integrated-live-backlog-2612.7.3.json": "a93de2b0980be52608f6219be38c802790ab91b63f73433192652f3d483b983c",
+    "public-speaker-matching-20261207.json": "eed6188c582c45d64f150e47aecad79a4c5618ce94784cc976123521340d4e7e",
+    "staged-erasure-process-restart-20261207.json": "02be4fefa42765d454e26440b03bb168a9c2b35ae9a1aa60fb2b706bcf7e6c8d",
+    "room-tone-codecs-20261207.json": "883f84daae7c063eeb89407b09058edb318fc07eac45848fb761a56e1e890595"
+  },
+  "privateInstallationRehearsal": {
+    "version": "2612.7.3",
+    "updaterCommit": "c018e7db83755c8b95178ab1842e469e06fbd8ba",
+    "updaterTests": 13,
+    "signedAppExchangedAndRolledBack": true,
+    "liveApplicationChanged": false
+  },
+  "releaseChecks": {
+    "onsetToPhysicalPaintAccepted": false,
+    "companionProductionActivated": false,
+    "speakerAutomaticNamingPromoted": false,
+    "historicalReclamationApproved": false,
+    "physicalTestsScheduledLocal": "2026-12-08 11:15 Australia/Brisbane"
+  }
+}

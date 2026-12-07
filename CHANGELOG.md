@@ -8,6 +8,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ### 2026-12-07 — One conversation in Live
 
+Signed local candidate `2612.7.3` completed separate debug and optimised builds. The Swift suite reported 2,012 tests, 28 skipped and zero failures. The rehearsal installed and rolled back the signed app on private test history. Stuart's laptop was still running `2611.13.2`. [Build and test record](docs/fixtures/release-validation/integrated-validation-2612.7.3.json) · [Installation rehearsal](docs/fixtures/release-validation/integrated-live-2612.7.3-rehearsal.json)
+
 - Read a single transcript. Words and speaker labels update in their paragraph when Retrace can match them to the same audio. Scroll back to read and use Return to live for new speech.
 - Find a phrase, mark a moment or play a passage from the reader. Open Details for recordings awaiting words, exact screen links and transcription progress. [Live conversation journal](docs/live-conversation-delivery.md)
 - Keep recognised words when there is too little clean audio to identify a speaker. In a held-out test, the earlier worker rejected nine of 29 recordings on each of three audio routes. The corrected worker processed all 29 on every route. Narrowband calls still need speaker confirmation. [Speaker evaluation](scripts/speech_accuracy/public_speaker_check.md)
