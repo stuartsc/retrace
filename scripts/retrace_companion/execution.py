@@ -52,6 +52,8 @@ def initialize(db):
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL, reason TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS audio_queue_fairness(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), recent INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS audio_deferred_fairness(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), old_quality INTEGER NOT NULL)""")
 
 
 def report_worker_state(db, state, reason=None):

@@ -132,6 +132,56 @@ final class CompanionDeliveryRecoveryTests: XCTestCase {
         try await service.close(); try await fixture.close()
     }
 
+    func testUncertainQualityQueuesOneRepairAcrossRestartAndKeepsOneSearchableConversation() async throws {
+        for disposition in [CompanionRepairDisposition.accepted, .retained] {
+            let fixture = try await Fixture.make()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let rows = try await fixture.insertRows()
+            let plan = try CompanionBatchPlan(manifest: fixture.manifest, records: rows, nativeStoreID: fixture.native, enrollmentID: UUID())
+            let request = plan.request(window: plan.identity, byteCount: fixture.bytes.count)
+            let transport = RecoveryResultTransport(repair: disposition)
+            let delivery = fixture.root.appendingPathComponent("delivery")
+            func service() -> CompanionEnrichmentService {
+                CompanionEnrichmentService(root: delivery, nativeStoreID: fixture.native, transport: transport,
+                    revalidate: { _ in }, importResult: { _, _, _, _ in })
+            }
+            let first = service()
+            let qualityID = try await first.publish(request, objects: [.init(sha256: fixture.manifest.sha256, data: fixture.bytes)])
+            _ = try await first.synchronize()
+            let staged = delivery.appendingPathComponent("objects/" + fixture.manifest.sha256 + ".m4a")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+            let states = try await first.status()
+            XCTAssertEqual(states.count, 2)
+            let retryID = try XCTUnwrap(states.first { $0.state == .queued }?.jobID)
+            let retry = try await first.request(jobID: retryID)
+            XCTAssertEqual(retry?.speaker, request.speaker)
+            XCTAssertEqual(retry?.repairBaselineSHA256, CompanionWire.digest(Data("Authored refinement".utf8)))
+            let index = CompanionDeliveryDatabase(databasePath: delivery.appendingPathComponent("delivery.db").path,
+                nativeStoreID: fixture.native, readOnly: true)
+            try await index.initialize()
+            let before = try await index.searchSpeakers(query: "refinement", from: nil, to: nil, limit: 10)
+            XCTAssertEqual(before.jobIDs, [qualityID])
+            try await first.close()
+            let reopened = service()
+            _ = try await reopened.synchronize()
+            _ = try await reopened.synchronize()
+            let after = try await reopened.status()
+            XCTAssertEqual(after.count, 2)
+            XCTAssertTrue(after.allSatisfy { $0.state == .acknowledged })
+            let old = try await index.searchSpeakers(query: "refinement", from: nil, to: nil, limit: 10)
+            let updated = try await index.searchSpeakers(query: "resolution", from: nil, to: nil, limit: 10)
+            XCTAssertEqual(old.jobIDs, disposition == .accepted ? [] : [qualityID])
+            XCTAssertEqual(updated.jobIDs, disposition == .accepted ? [retryID] : [])
+            let page = try await index.speakerPage(from: plan.identity.approximateOrigin.addingTimeInterval(-1),
+                to: plan.identity.approximateOrigin.addingTimeInterval(10))
+            XCTAssertEqual(page.records.map(\.jobID), [disposition == .accepted ? retryID : qualityID])
+            let original = try await reopened.retainedResult(jobID: qualityID)
+            XCTAssertEqual(original?.speakerEnrichment?.enhancedText, "Authored refinement")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+            try await index.close(); try await reopened.close(); try await fixture.close()
+        }
+    }
+
     func testLegacyFileMigrationPreservesImportedBytesAndDoesNotRepeatImport() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -229,6 +279,8 @@ private struct RecoveryTransport: CompanionTransport {
 }
 
 private actor RecoveryResultTransport: CompanionTransport {
+    private let repair: CompanionRepairDisposition?
+    init(repair: CompanionRepairDisposition? = nil) { self.repair = repair }
     var requests: [String: Data] = [:]
     func publishObject(sha256: String, data: Data) async throws {}
     func publishJob(id: String, data: Data) async throws { requests[id] = data }
@@ -237,9 +289,17 @@ private actor RecoveryResultTransport: CompanionTransport {
         let request = try CompanionWire.decode(CompanionJobRequest.self, data: bytes, limit: 768 * 1024)
         guard let speaker = request.speaker else { return nil }
         let source = try JSONSerialization.jsonObject(with: CompanionWire.encode(speaker.sourceIdentity))
-        let result: [String: Any] = ["version": 1, "jobID": id, "kind": "speaker", "sourceStoreID": request.sourceStoreID.uuidString,
-            "speakerEnrichment": ["sourceIdentity": source, "firstPassSHA256": CompanionWire.digest(Data(speaker.firstPassText.utf8)),
-                "enhancedText": "Authored refinement", "turns": [], "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "d", count: 64)]]
+        var enrichment: [String: Any] = ["sourceIdentity": source, "firstPassSHA256": CompanionWire.digest(Data(speaker.firstPassText.utf8)),
+            "enhancedText": "Authored refinement", "turns": [], "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "d", count: 64)]
+        if let repair {
+            if request.processingStage == .repair {
+                enrichment["enhancedText"] = "Authored resolution"
+                enrichment["repairDisposition"] = repair.rawValue
+            } else {
+                enrichment["reviewReasons"] = ["faint"]
+            }
+        }
+        let result: [String: Any] = ["version": 1, "jobID": id, "kind": "speaker", "sourceStoreID": request.sourceStoreID.uuidString, "speakerEnrichment": enrichment]
         return try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
     }
     func acknowledge(id: String, resultSHA256: String) async throws {}

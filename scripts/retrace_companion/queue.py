@@ -497,8 +497,13 @@ class CompanionQueue:
             "SELECT recent FROM audio_queue_fairness WHERE singleton=1"
         ).fetchone()
         streak = row[0] if row else 0
+        repairs = [r for r in audio if r["stage"] == "repair"]
+        deferred = self.db.execute("SELECT old_quality FROM audio_deferred_fairness WHERE singleton=1").fetchone()
+        old_streak = deferred[0] if deferred else 0
         if recent and not (older and streak >= 3):
             candidate = recent[0]
+        elif not recent and older and repairs and old_streak >= 3:
+            candidate = repairs[-1]
         elif older:
             candidate = older[-1]
         else:
@@ -517,6 +522,9 @@ class CompanionQueue:
             DO UPDATE SET recent=excluded.recent""",
             (streak,),
         )
+        old_streak = min(3, old_streak + 1) if not recent and older and repairs and candidate is older[-1] else 0
+        self.db.execute("""INSERT INTO audio_deferred_fairness VALUES(1,?) ON CONFLICT(singleton)
+            DO UPDATE SET old_quality=excluded.old_quality""", (old_streak,))
         return candidate
 
     def request(self, job_id):

@@ -79,6 +79,17 @@ class WorkerReadinessTests(unittest.TestCase):
         report_worker_state(self.queue.db, "ready")
         self.assertEqual(self.queue.claim()["jobID"], ids[0])
 
+    def test_repairs_make_progress_during_old_backlog_but_fresh_quality_goes_first(self):
+        now = int(time.time() * 1000)
+        old = [self.pending(now - 9_000_000 + i) for i in range(7)]
+        repair = self.pending(now - 2_000_000, repair=True)
+        report_worker_state(self.queue.db, "ready")
+        self.assertEqual([self.queue.claim()["jobID"] for _ in range(3)], old[:3])
+        fresh = self.pending(now)
+        self.assertEqual(self.queue.claim()["jobID"], fresh)
+        self.assertEqual([self.queue.claim()["jobID"] for _ in range(3)], old[3:6])
+        self.assertEqual(self.queue.claim()["jobID"], repair)
+
     def test_fourth_eligible_claim_is_oldest_and_streak_survives_reopening(self):
         now = int(time.time() * 1000)
         oldest = self.pending(now - 6_000_000)

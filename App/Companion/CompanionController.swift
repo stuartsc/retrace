@@ -630,7 +630,7 @@ public actor CompanionController {
         return .init(jobID: id, nativeStoreID: nativeStoreID, firstPassText: speaker.firstPassText, enhancement: enhancement,
             corrections: corrections, firstPassSourceIdentity: speaker.firstPassSourceIdentity, sourceDependencies: dependencies,
             firstPassReferences: speaker.firstPassReferences, turnReferences: references,
-            processingStage: request.processingStage ?? .quality, wordingRevisions: wording.revisions,
+            processingStage: immutable.publishedStage(for: request), wordingRevisions: wording.revisions,
             turnSamples: wording.samples, wordingSnapshot: wording.snapshot, linkedVoices: voiceLinks, pendingWording: wording.pending)
     }
     private struct PageCursor: Codable { let snapshot: String; let offset: Int }

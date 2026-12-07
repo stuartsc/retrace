@@ -48,6 +48,10 @@ enum CompanionWire {
                   enhanced.sourceIdentity == source.sourceIdentity,
                   enhanced.firstPassSHA256 == digest(Data(source.firstPassText.utf8)),
                   !enhanced.automaticNamesCalibrated, enhanced.turns.count <= 4096 else { throw CompanionError.invalidPayload }
+            let reasons = enhanced.reviewReasons ?? []
+            guard reasons.count <= CompanionReviewReason.allCases.count, Set(reasons).count == reasons.count,
+                  enhanced.repairDisposition == nil || request.processingStage == .repair,
+                  enhanced.repairDisposition != .accepted || request.repairBaselineSHA256 != nil else { throw CompanionError.invalidPayload }
             try CompanionBounds.text(enhanced.enhancedText, max: 128 * 1024, empty: true)
             try CompanionBounds.digest(enhanced.modelFingerprint)
             var previous = -1.0, textBytes = 0

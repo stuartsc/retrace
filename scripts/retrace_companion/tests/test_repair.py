@@ -1,5 +1,5 @@
 import unittest
-from retrace_companion.repair import needs_repair, accept_repair
+from retrace_companion.repair import needs_repair, accept_repair, review_reasons
 
 
 class RepairTests(unittest.TestCase):
@@ -58,3 +58,10 @@ class RepairTests(unittest.TestCase):
                 -0.3,
             )
         )
+
+
+    def test_specific_reasons_and_unchanged_retry(self):
+        ordinary = {"text": "Send it to Stuart.", "words": [{"asrProbability": .22}], "turns": []}
+        self.assertEqual(review_reasons(ordinary, -.4, preview="Send it to Stewart"), ["disagreement", "lowConfidence"])
+        self.assertNotIn("disagreement", review_reasons(ordinary, preview="send it to stuart"))
+        self.assertFalse(accept_repair(ordinary, dict(ordinary), -2, -.1))

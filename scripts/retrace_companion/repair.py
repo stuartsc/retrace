@@ -23,27 +23,45 @@ def overlaps(turns):
     return False
 
 
-def needs_repair(result, average_logprob=None, *, preview=None, faint=False):
-    return (
-        result.get("unplacedWords", 0) > 0
-        or not result.get("text", "").strip()
-        or faint
-        or overlaps(result.get("turns", []))
-        or (
-            preview
-            and _CRITICAL.findall(preview.lower())
-            != _CRITICAL.findall(result.get("text", "").lower())
-        )
-        or (
-            isinstance(average_logprob, (float, int))
-            and math.isfinite(average_logprob)
-            and average_logprob < -1.0
-        )
-    )
+def preview_disagrees(preview, quality):
+    if not preview or not quality:
+        return False
+    if _CRITICAL.findall(preview.lower()) != _CRITICAL.findall(quality.lower()):
+        return True
+    # Compare words only when preview and quality cover exactly the same recording.
+    pattern = r"[\w’']+"
+    return re.findall(pattern, preview.casefold()) != re.findall(pattern, quality.casefold())
+
+
+def review_reasons(result, average_logprob=None, *, preview=None, faint=False):
+    reasons = []
+    if not result.get("text", "").strip():
+        reasons.append("blank")
+    if faint:
+        reasons.append("faint")
+    if result.get("unplacedWords", 0) > 0:
+        reasons.append("unplaced")
+    turns = result.get("turns", [])
+    if overlaps(turns):
+        reasons.append("overlap")
+    if preview_disagrees(preview, result.get("text", "")):
+        reasons.append("disagreement")
+    poor_score = isinstance(average_logprob, (float, int)) and math.isfinite(average_logprob) and average_logprob < -1.0
+    if poor_score or any(word.get("asrProbability", 1) < 0.5 for word in result.get("words", [])):
+        reasons.append("lowConfidence")
+    if any(turn.get("candidateName") for turn in turns):
+        reasons.append("uncertainName")
+    return reasons
+
+
+def needs_repair(result, average_logprob=None, **kwargs):
+    return bool(review_reasons(result, average_logprob, **kwargs))
 
 
 def accept_repair(original, candidate, original_score=None, candidate_score=None):
     before, after = original.get("text", ""), candidate.get("text", "")
+    if (before.strip() == after.strip() and candidate.get("unplacedWords", 0) == original.get("unplacedWords", 0)):
+        return False
     if not after.strip() or candidate.get("unplacedWords", 0) > original.get(
         "unplacedWords", 0
     ):

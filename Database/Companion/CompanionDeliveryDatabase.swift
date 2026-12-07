@@ -82,6 +82,7 @@ public actor CompanionDeliveryDatabase {
             if !readOnly {
                 try execute("PRAGMA journal_mode=WAL"); try execute("PRAGMA synchronous=FULL")
                 try execute("PRAGMA secure_delete=ON")
+                try execute("CREATE TABLE IF NOT EXISTS speaker_refinements(quality_id TEXT PRIMARY KEY, repair_id TEXT NOT NULL UNIQUE, accepted INTEGER NOT NULL DEFAULT 0)")
                 try execute(Self.wordingSchema)
                 try execute(Self.voiceLinkSchema)
                 try execute("CREATE VIRTUAL TABLE IF NOT EXISTS speaker_search USING fts5(job_id UNINDEXED, text, tokenize='unicode61')")
@@ -236,6 +237,7 @@ public actor CompanionDeliveryDatabase {
         let upper: Int64
         if let before { upper = before.maximumSequence } else { upper = try scalar("SELECT COALESCE(MAX(sequence),0) FROM receipts") }
         var predicate = "WHERE j.kind='speaker' AND j.stage IN ('imported','acknowledged') AND j.import_sequence<=? AND j.source_start>=? AND j.source_start<=? AND j.source_end>=?"
+        predicate += try currentSpeakerFilter()
         var bindings: [Binding] = [.integer(upper), .real(from.timeIntervalSince1970 - 60), .real(to.timeIntervalSince1970), .real(from.timeIntervalSince1970)]
         if let before { predicate += " AND (j.source_start,j.id)<(?,?)"; bindings += [.real(before.beforeSourceStart), .text(before.beforeID)] }
         var records = try rows(predicate, bindings, limit: limit + 1, order: "j.source_start DESC,j.id DESC", index: "jobs_speaker_time")
@@ -293,7 +295,7 @@ public actor CompanionDeliveryDatabase {
         let slots = Array(repeating: "?", count: rowIDs.count).joined(separator: ",")
         let records = try rows("""
             WHERE j.kind='speaker' AND j.stage IN ('imported','acknowledged')
-              AND j.id IN (SELECT job_id FROM speaker_repair_owners WHERE row_id IN (\(slots)))
+              AND j.id IN (SELECT job_id FROM speaker_repair_owners WHERE row_id IN (\(slots))) \(try currentSpeakerFilter())
             """, rowIDs.map(Binding.integer), limit: 257, order: "j.sequence DESC")
         guard records.count <= 256 else { throw CompanionError.capacityExceeded }
         return records
@@ -315,7 +317,7 @@ public actor CompanionDeliveryDatabase {
         guard phrase.utf8.count <= 2048 else { throw CompanionError.invalidPayload }
         let lo = from?.timeIntervalSince1970 ?? 0, hi = to?.timeIntervalSince1970 ?? Date.distantFuture.timeIntervalSince1970
         guard lo.isFinite, hi.isFinite, lo <= hi else { throw CompanionError.invalidPayload }
-        let statement = try prepare("SELECT j.id FROM speaker_search s JOIN jobs j ON j.id=s.job_id WHERE speaker_search MATCH ? AND j.stage IN ('imported','acknowledged') AND j.source_start>=? AND j.source_start<? ORDER BY j.source_start \(oldestFirst ? "ASC" : "DESC"),j.id \(oldestFirst ? "ASC" : "DESC") LIMIT ?",
+        let statement = try prepare("SELECT j.id FROM speaker_search s JOIN jobs j ON j.id=s.job_id WHERE speaker_search MATCH ? AND j.stage IN ('imported','acknowledged') \(try currentSpeakerFilter()) AND j.source_start>=? AND j.source_start<? ORDER BY j.source_start \(oldestFirst ? "ASC" : "DESC"),j.id \(oldestFirst ? "ASC" : "DESC") LIMIT ?",
                                     [.text(phrase), .real(lo), .real(hi), .integer(Int64(limit + 1))])
         defer { sqlite3_finalize(statement) }
         var ids: [String] = []
@@ -344,6 +346,47 @@ public actor CompanionDeliveryDatabase {
         try indexSpeakerResult(jobID, result)
         try advance(jobID, .received)
     }
+    /// Replace the active quality job with its deterministic lower-priority retry in one
+    /// transaction. Its object references never drop to zero, even in a full 256-job outbox.
+    public func acknowledgeWithRepair(qualityID: String, payload: Data) throws {
+        try writable()
+        try transaction {
+            guard let original = try record(jobID: qualityID), let data = original.resultPayload,
+                  [.imported, .acknowledged].contains(original.stage) else { throw CompanionError.staleEvidence }
+            let quality = try request(original.requestPayload)
+            let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+            guard quality.kind == .speaker, quality.processingStage != .repair,
+                  let result = try decoder.decode(CompanionResult.self, from: data).speakerEnrichment,
+                  result.reviewReasons?.isEmpty == false else { throw CompanionError.invalidPayload }
+            var expected = quality
+            expected.processingStage = .repair
+            expected.repairBaselineSHA256 = Self.digest(Data(result.enhancedText.utf8))
+            let repair = try request(payload), repairID = Self.digest(payload)
+            guard repair == expected else { throw CompanionError.conflictingPublication }
+            try checkAudioErasure(quality, id: qualityID)
+            try checkAudioErasure(repair, id: repairID)
+            if let existing = try record(jobID: repairID, includeResult: false) {
+                guard existing.stage != .invalidated, existing.requestPayload == payload else { throw CompanionError.staleEvidence }
+            } else {
+                guard original.stage == .imported else { throw CompanionError.conflictingPublication }
+                try insertJob(id: repairID, data: payload, request: repair)
+            }
+            try run("INSERT OR IGNORE INTO speaker_refinements(quality_id,repair_id) VALUES(?,?)", [.text(qualityID), .text(repairID)])
+            guard try scalar("SELECT count(*) FROM speaker_refinements WHERE quality_id=? AND repair_id=?", [.text(qualityID), .text(repairID)]) == 1 else {
+                throw CompanionError.conflictingPublication
+            }
+            try advance(qualityID, .acknowledged)
+        }
+    }
+    /// Older read-only catalogues predate refinement links. A rejected retry and the
+    /// superseded quality text are kept for exact anchors but omitted from default reads.
+    private func currentSpeakerFilter() throws -> String {
+        guard try scalar("SELECT count(*) FROM sqlite_master WHERE name='speaker_refinements'") != 0 else { return "" }
+        return """
+             AND NOT EXISTS(SELECT 1 FROM speaker_refinements f WHERE f.quality_id=j.id AND f.accepted=1)
+             AND NOT EXISTS(SELECT 1 FROM speaker_refinements f WHERE f.repair_id=j.id AND f.accepted=0)
+            """
+    }
     public func transition(jobID: String, stage: CompanionDeliveryStage) throws { try writable(); try transaction { try advance(jobID, stage) } }
     private func advance(_ id: String, _ stage: CompanionDeliveryStage) throws {
         guard let old = try record(jobID: id, includeResult: false) else { throw CompanionError.invalidPayload }
@@ -352,6 +395,15 @@ public actor CompanionDeliveryDatabase {
         if previous >= next { return }
         if [.received, .imported, .acknowledged].contains(stage) {
             guard try scalar("SELECT count(*) FROM results WHERE job_id=?", [.text(id)]) == 1 else { throw CompanionError.invalidPayload }
+        }
+        if stage == .imported, let bytes = try record(jobID: id)?.resultPayload {
+            let request = try request(old.requestPayload)
+            if request.processingStage == .repair {
+                let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+                let result = try decoder.decode(CompanionResult.self, from: bytes)
+                let accepted = result.speakerEnrichment?.publishedStage(for: request) == .repair
+                try run("UPDATE speaker_refinements SET accepted=? WHERE repair_id=?", [.integer(accepted ? 1 : 0), .text(id)])
+            }
         }
         try run("INSERT INTO receipts(job_id,stage) VALUES(?,?)", [.text(id), .text(stage.rawValue)])
         let sequence = try scalar("SELECT last_insert_rowid()")
@@ -984,6 +1036,7 @@ extension CompanionDeliveryDatabase {
                         DELETE FROM publication_groups WHERE EXISTS(SELECT 1 FROM json_each(CAST(receipt AS TEXT),'$.jobIDs') WHERE value=?)
                           OR EXISTS(SELECT 1 FROM json_each(CAST(receipt AS TEXT),'$.coverageJobIDs') WHERE value=?)
                         """,[j,j])
+                    try run("DELETE FROM speaker_refinements WHERE quality_id=? OR repair_id=?", [.text(id), .text(id)])
                     for table in ["speaker_search","speaker_repair_owners","context_refresh","job_objects","results","receipts"] {
                         try run("DELETE FROM "+table+" WHERE job_id=?",[j])
                     }

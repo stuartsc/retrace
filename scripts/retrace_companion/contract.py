@@ -219,7 +219,7 @@ def validate_job(job):
     shape(
         job,
         {"version", "kind", "sourceStoreID", "observedAt"},
-        {"context", "speaker", "processingStage"},
+        {"context", "speaker", "processingStage", "repairBaselineSHA256"},
     )
     if job.get("processingStage", "quality") not in ("quality", "repair"):
         raise CompanionError("invalid_processing_stage")
@@ -228,7 +228,7 @@ def validate_job(job):
     timestamp(job["observedAt"])
     kind = job["kind"]
     if kind not in {"context", "speaker"} or set(job) - (
-        {"processingStage"} if kind == "speaker" else set()
+        {"processingStage", "repairBaselineSHA256"} if kind == "speaker" else set()
     ) != {
         "version",
         "kind",
@@ -237,6 +237,10 @@ def validate_job(job):
         kind,
     }:
         raise CompanionError("invalid_kind")
+    if "repairBaselineSHA256" in job:
+        if job.get("processingStage") != "repair":
+            raise CompanionError("invalid_repair_baseline")
+        digest(job["repairBaselineSHA256"])
     if kind == "speaker":
         validate_speaker(job["speaker"], job["sourceStoreID"])
         return
@@ -483,8 +487,15 @@ def validate_result(result, job, job_id):
                 "automaticNamesCalibrated",
                 "modelFingerprint",
             },
-            {"source"},
+            {"source", "reviewReasons", "repairDisposition"},
         )
+        from audio_worker.contract import valid_review_reasons
+        if "reviewReasons" in enrichment and not valid_review_reasons(enrichment["reviewReasons"]):
+            raise CompanionError("invalid_review_reasons")
+        if "repairDisposition" in enrichment:
+            if (job.get("processingStage") != "repair" or enrichment["repairDisposition"] not in ("accepted", "retained")
+                    or (enrichment["repairDisposition"] == "accepted" and not job.get("repairBaselineSHA256"))):
+                raise CompanionError("invalid_repair_disposition")
         if (
             enrichment.get("source", "microphone")
             != job["speaker"].get("source", "microphone")

@@ -141,6 +141,8 @@ public struct CompanionSpeakerRequest: Codable, Equatable, Sendable {
 public struct CompanionJobRequest: Codable, Equatable, Sendable {
     public enum ProcessingStage: String, Codable, Sendable { case quality, repair }
     public var processingStage: ProcessingStage? = nil
+    /// Binds a retry to the exact quality wording the reader already has.
+    public var repairBaselineSHA256: String? = nil
     public enum Kind: String, Codable, Sendable { case context, speaker }
     public let version: Int
     public let kind: Kind
@@ -157,6 +159,11 @@ public struct CompanionJobRequest: Codable, Equatable, Sendable {
     public func validate() throws {
         guard version == 1 else { throw CompanionError.invalidPayload }
         try CompanionBounds.date(observedAt)
+        if let repairBaselineSHA256 {
+            guard kind == .speaker, processingStage == .repair else { throw CompanionError.invalidPayload }
+            try CompanionBounds.digest(repairBaselineSHA256)
+        }
+        if kind == .context, processingStage != nil { throw CompanionError.invalidPayload }
         switch kind {
         case .context:
             guard let context, speaker == nil, context.evidence.count <= 256,
@@ -299,7 +306,18 @@ extension CompanionSpeakerTurn {
         guard words.map(\.text).joined(separator: " ") == text else { throw CompanionError.invalidPayload }
     }
 }
+public enum CompanionReviewReason: String, Codable, Sendable, CaseIterable {
+    case blank, faint, unplaced, overlap, disagreement, lowConfidence, uncertainName
+}
+public enum CompanionRepairDisposition: String, Codable, Sendable {
+    case accepted, retained
+}
 public struct CompanionSpeakerEnrichment: Codable, Equatable, Sendable {
+    public var reviewReasons: [CompanionReviewReason]? = nil
+    public var repairDisposition: CompanionRepairDisposition? = nil
+    public func publishedStage(for request: CompanionJobRequest) -> CompanionJobRequest.ProcessingStage {
+        request.processingStage == .repair && request.repairBaselineSHA256 != nil && repairDisposition == .accepted ? .repair : .quality
+    }
     public let source: AudioSource?
     public var captureTrack: AudioSource { source ?? .microphone }
     public let sourceIdentity: LiveAudioSampleIdentity

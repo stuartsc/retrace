@@ -93,3 +93,14 @@ class SpeakerHandoffTests(unittest.TestCase):
             self.assertRegex(turns[0]["continuitySpeakerID"], "^[a-f0-9]{64}$")
             self.assertEqual(turns[0]["speakerStatus"], "unknown")
             self.assertNotIn(b"centroid", encode(answer))
+
+            self.assertIn("lowConfidence", answer["speakerEnrichment"]["reviewReasons"])
+            processor.audio.repair = lambda wav, duration, original: (dict(original,
+                text="blue bird", words=[{"text":"blue", "start":0, "end":.3},
+                                        {"text":"bird", "start":.3, "end":.6}]), -.2)
+            retry = dict(job, processingStage="repair", repairBaselineSHA256=hashlib.sha256(b"blue").hexdigest())
+            corrected = processor.process(hashlib.sha256(encode(retry)).hexdigest(), retry)["speakerEnrichment"]
+            self.assertEqual((corrected["repairDisposition"], corrected["enhancedText"]), ("accepted", "blue bird"))
+            divergent = dict(retry, repairBaselineSHA256=hashlib.sha256(b"other").hexdigest())
+            replay = processor.process(hashlib.sha256(encode(divergent)).hexdigest(), divergent)["speakerEnrichment"]
+            self.assertEqual(replay["repairDisposition"], "retained")

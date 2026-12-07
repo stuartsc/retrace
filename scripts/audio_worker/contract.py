@@ -354,6 +354,15 @@ def naming_fingerprint(result: dict) -> str:
     return hashlib.sha256(json.dumps(pins, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
+REVIEW_REASONS = frozenset(("blank", "faint", "unplaced", "overlap", "disagreement", "lowConfidence", "uncertainName"))
+
+
+def valid_review_reasons(reasons):
+    return (isinstance(reasons, list) and len(reasons) <= len(REVIEW_REASONS)
+            and all(isinstance(reason, str) and reason in REVIEW_REASONS for reason in reasons)
+            and len(set(reasons)) == len(reasons))
+
+
 def validate_result(value: Any, job: Job) -> None:
     expected = {
         "jobID": job.identifier,
@@ -398,6 +407,15 @@ def validate_result(value: Any, job: Job) -> None:
     if "voiceLibraryFingerprint" in value:
         digest(value["voiceLibraryFingerprint"])
         required = required | {"voiceLibraryFingerprint"}
+    if "reviewReasons" in value:
+        if not valid_review_reasons(value["reviewReasons"]):
+            raise JobError("invalid_review_reasons")
+        required.add("reviewReasons")
+    if "repairDisposition" in value or "repairBaselineSHA256" in value:
+        if value.get("repairDisposition") not in ("accepted", "retained"):
+            raise JobError("invalid_repair_disposition")
+        digest(value.get("repairBaselineSHA256"))
+        required.update(("repairDisposition", "repairBaselineSHA256"))
     _object(value, required)
     if value["models"] != json.loads(
         Path(__file__).with_name("runtime-pins.json").read_text()

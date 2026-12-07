@@ -102,6 +102,11 @@ class Processor:
         return result
 
     def speaker(self, job):
+        from .repair import accept_repair, overlaps, preview_disagrees, review_reasons
+
+        speaker = job["speaker"]
+        is_repair = job.get("processingStage") == "repair"
+        preview = speaker["firstPassText"] if speaker.get("firstPassSourceIdentity", speaker["sourceIdentity"]) == speaker["sourceIdentity"] else None
         request = audio_request(job)
         data = encode(request)
         audio_id = hashlib.sha256(data).hexdigest()
@@ -111,7 +116,7 @@ class Processor:
             encode(
                 {
                     "stage": job.get("processingStage", "quality"),
-                    "recipe": "mlx-large-v3-pyannote-exclusive-voices-v3",
+                    "recipe": "mlx-large-v3-pyannote-exclusive-voices-v4-review",
                     "pins": Path(__file__)
                     .parents[1]
                     .joinpath("audio_worker/runtime-pins.json")
@@ -136,23 +141,13 @@ class Processor:
                         threads=self.threads,
                     )
                 prepared = self.audio.transcribe(wav, parsed.sample_count / 16000)
-                from .repair import needs_repair, accept_repair, overlaps
-
                 score = getattr(self.audio, "last_average_logprob", None)
-                # Keep the second-pass candidate even if the selective retry fails.
-                speaker = job["speaker"]
-                preview = (
-                    speaker["firstPassText"]
-                    if speaker.get("firstPassSourceIdentity", speaker["sourceIdentity"])
-                    == speaker["sourceIdentity"]
-                    else None
-                )
-                if job.get("processingStage") == "repair" and needs_repair(
-                    prepared,
-                    score,
-                    preview=preview,
-                    faint=getattr(self.audio, "last_faint", False),
-                ):
+                reasons = review_reasons(prepared, score, faint=getattr(self.audio, "last_faint", False))
+                baseline = hashlib.sha256(prepared["text"].encode()).hexdigest()
+                disposition = "retained"
+                # A recovery job already carries the quality worker's decision. Compute
+                # the acoustic alternative independently of preview spelling or names.
+                if is_repair:
                     quality = dict(prepared)
                     try:
                         self.audio.permit_repair_gain = (
@@ -178,6 +173,7 @@ class Processor:
                         )
                         if accept_repair(quality, repaired, score, repaired_score):
                             prepared = repaired
+                            disposition = "accepted"
                     except Exception:
                         prepared = quality
                 observations = {
@@ -219,10 +215,20 @@ class Processor:
                     ).ru_maxrss,
                     **prepared,
                     **parsed.result_identity,
+                    "reviewReasons": reasons,
+                    **({"repairDisposition": disposition, "repairBaselineSHA256": baseline} if is_repair else {}),
                 }
                 validate_audio_result(result, parsed)
                 publish_result(cache, audio_id, result)
+        reasons = list(result["reviewReasons"])
+        if not is_repair and preview_disagrees(preview, result["text"]):
+            reasons.append("disagreement")
+        disposition = result.get("repairDisposition", "retained")
+        if job.get("repairBaselineSHA256") != result.get("repairBaselineSHA256"):
+            disposition = "retained"
         return {
+            "reviewReasons": reasons,
+            **({"repairDisposition": disposition} if is_repair else {}),
             **(
                 {"source": job["speaker"]["source"]}
                 if "source" in job["speaker"]

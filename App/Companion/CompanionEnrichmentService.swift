@@ -292,9 +292,25 @@ public actor CompanionEnrichmentService {
             try await importResult(request, result, record.requestPayload, resultData)
             try Task.checkCancellation(); try await catalog.transition(jobID: id, stage: .imported)
         }
+        var repairPayload: Data?
+        if request.kind == .speaker, request.processingStage != .repair,
+           let enhancement = result.speakerEnrichment, enhancement.reviewReasons?.isEmpty == false {
+            var retry = request
+            retry.processingStage = .repair
+            retry.repairBaselineSHA256 = CompanionWire.digest(Data(enhancement.enhancedText.utf8))
+            try await revalidate(retry); try Task.checkCancellation()
+            let bytes = try CompanionWire.encode(retry), retryID = CompanionWire.digest(bytes)
+            if try await catalog.record(jobID: retryID, includeResult: false) == nil {
+                try await transport.registerUnpublishedJob(id: retryID, data: bytes)
+            }
+            repairPayload = bytes
+        }
         let permit = try await validatedTransmission(request)
         try await CompanionTransportAdmission.$current.withValue(permit) { try await transport.acknowledge(id: id, resultSHA256: CompanionWire.digest(resultData)) }
-        try Task.checkCancellation(); try await catalog.transition(jobID: id, stage: .acknowledged); return true
+        try Task.checkCancellation()
+        if let repairPayload { try await catalog.acknowledgeWithRepair(qualityID: id, payload: repairPayload) }
+        else { try await catalog.transition(jobID: id, stage: .acknowledged) }
+        return true
     }
     private func validatedTransmission(_ request: CompanionJobRequest) async throws -> CompanionHTTPTransport.Admission? {
         let permit = transmissionAdmission(); try await revalidate(request); try Task.checkCancellation(); return permit
