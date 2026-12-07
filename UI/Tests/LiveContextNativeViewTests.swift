@@ -90,12 +90,14 @@ final class LiveContextNativeViewTests: XCTestCase {
         var retained: Fixture?
         do {
             try await database.initialize()
-            let fixture = try await makeFixture(database: database, root: root)
+            let fixture = try await makeFixture(database: database, root: root,
+                pendingAt: Date(timeIntervalSinceNow: -101 * 86_400))
             retained = fixture
             let media = try await makeRecording(root: root, timestamp: fixture.pendingAt.addingTimeInterval(25))
+            // Separate calendar days leave enough collapsed pending runs for a real reading gesture.
             var pendingIDs: [Int64] = []
             for index in 1...100 {
-                let start = fixture.pendingAt.addingTimeInterval(Double(index) * 0.2)
+                let start = fixture.pendingAt.addingTimeInterval(Double(index) * 86_400)
                 let recording = try copyAuthoredRecording(media, root: root)
                 pendingIDs.append(try await fixture.queries.insertRawBatch(startTime: start,
                     endTime: start.addingTimeInterval(3), source: .microphone,
@@ -319,7 +321,12 @@ final class LiveContextNativeViewTests: XCTestCase {
         XCTAssertEqual(hosting.bounds.width, 1_480, accuracy: 1, "The responsive fixture must begin at the actual wide content size")
         XCTAssertEqual(hosting.bounds.height, 760, accuracy: 1)
         let ids = model.transcriptItems.map(\.id)
-        let displayed = ids
+        let displayed = NativeLiveTranscriptGeometry.identities(in: model)
+        let disclosure = try XCTUnwrap(Self.accessibleElements(in: hosting).first {
+            Self.modernAttribute("accessibilityIdentifier", of: $0) as? String == "live-waiting-recordings"
+        })
+        XCTAssertTrue(try Self.accessiblePressAction(disclosure, label: "Expand pending recording history")())
+        try await settle()
         let observer = try XCTUnwrap(Self.nativeDescendants(hosting).compactMap {
             $0 as? LiveContextScrollInteractionObserver.ObserverView
         }.first)
@@ -431,7 +438,7 @@ final class LiveContextNativeViewTests: XCTestCase {
             return nil
         }
         let element = try XCTUnwrap(radio(label), "The compact Live pane must expose its actual \(label) segment")
-        let callbackResult = try accessiblePressAction(element, label: label)()
+        let callbackResult = try Self.accessiblePressAction(element, label: label)()
         let other = label == "Screen" ? "Transcript" : "Screen"
         // SwiftUI may return false after performing the radio action. Re-read
         // current nodes and require the actual mutually exclusive selection.
@@ -459,7 +466,7 @@ final class LiveContextNativeViewTests: XCTestCase {
             }, loadScreens: { interval in
                 try await fixture.screenPage(in: interval)
             }, readEntry: { try await fixture.queries.getContextEntry(id: $0) },
-               loadSpeakers: { interval, cursor in try await fixture.companion.speakerPresentations(from: interval.start, to: interval.end, before: cursor) },
+               loadSpeakers: { interval, cursor in try await fixture.companion.speakerHistory(from: interval.start, to: interval.end, before: cursor) },
                resolveTurn: { try await fixture.companion.resolveTurn($0) }, readSpeaker: { id in
                    await speakerGate.waitIfHeld()
                    return try await fixture.companion.speakerPresentation(jobID: id)
@@ -591,9 +598,9 @@ final class LiveContextNativeViewTests: XCTestCase {
         }
     }
 
-    private func makeFixture(database: DatabaseManager, root: URL) async throws -> Fixture {
-        // Only the clock is current; every captured word, pixel and audio sample is authored.
-        let pendingAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 60)
+    private func makeFixture(database: DatabaseManager, root: URL,
+                             pendingAt: Date = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 60)) async throws -> Fixture {
+        // Every captured word, pixel and audio sample is authored.
         let preparedAt = pendingAt.addingTimeInterval(-90)
         let connection = await database.getConnection()
         let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
@@ -698,7 +705,7 @@ final class LiveContextNativeViewTests: XCTestCase {
         try await database.setSourceMutationObserver { companion.sourceChanged($0) }
         let policy = NativeCaptureState(config: .init(), revision: UUID())
         let search = LiveContextSearchService(database: database, audio: queries, adapter: adapter, recall: recall, markers: markers,
-            captureState: { policy }, speakerPage: { try await companion.speakerPresentations(from: $0, to: $1, before: $2, limit: $3) },
+            captureState: { policy }, speakerPage: { try await companion.speakerHistory(from: $0, to: $1, before: $2, limit: $3) },
             speaker: { try await companion.speakerPresentation(jobID: $0) }, contextRanges: try await companion.contextRanges(),
             turn: { try await companion.resolveTurn($0) })
         let turnPlayback = CompanionTurnPlayback(controller: companion, media: media, gate: RetracePlaybackGate(), mutedForTesting: true)
@@ -727,7 +734,7 @@ final class LiveContextNativeViewTests: XCTestCase {
             await coreScreenGate.waitIfHeld()
             return try await fixture.screenPage(in: interval)
         }, readEntry: { id in await resumeGate.waitIfHeld(); return try await queries.getContextEntry(id: id) },
-           loadSpeakers: { interval, cursor in try await fixture.companion.speakerPresentations(from: interval.start, to: interval.end, before: cursor) },
+           loadSpeakers: { interval, cursor in try await fixture.companion.speakerHistory(from: interval.start, to: interval.end, before: cursor) },
            resolveTurn: { try await fixture.companion.resolveTurn($0) },
            readSpeaker: { try await fixture.companion.speakerPresentation(jobID: $0) }, speakerChanges: { fixture.companion },
            referenceRecordings: { rows in try await fixture.search.transcriptReferences(rows).compactMap {
@@ -832,9 +839,9 @@ final class LiveContextNativeViewTests: XCTestCase {
             $0 as? LiveContextScrollInteractionObserver.ObserverView
         }.first)
         let transcriptScroll = try XCTUnwrap(NativeLiveTranscriptGeometry.scroll(in: hosting,
-            observer: transcriptObserver, expectedIDs: model.transcriptItems.map(\.id)))
+            observer: transcriptObserver, expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
         let renderedRows = try XCTUnwrap(NativeLiveTranscriptGeometry.rows(in: transcriptScroll,
-            expectedIDs: model.transcriptItems.map(\.id)))
+            expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
         XCTAssertFalse(renderedRows.isEmpty)
         XCTAssertLessThanOrEqual(renderedRows.count, model.transcriptItems.count)
         XCTAssertTrue(NativeLiveTranscriptGeometry.isAtNewestEnd(transcriptScroll, tolerance: 1),
@@ -884,7 +891,7 @@ final class LiveContextNativeViewTests: XCTestCase {
             try await Task.sleep(for: .seconds(30))
         }
 
-        let requiredLabels = ["Copy context", "Recording paused", "Voice markers settings", "Transcript", "Audio is saved", "Cedar launch review", "Maya (authored)", "Speaker 2",
+        let requiredLabels = ["Copy context", "Recording paused", "Voice markers settings", "Transcript", "1 saved recording", "Latest saved words", "Cedar launch review", "Maya (authored)", "Speaker 2",
             width >= 900 ? "Screen context" : "Screen"]
         var elements = Self.accessibleElements(in: hosting)
         var labels = elements.map(Self.accessibleText).filter { !$0.isEmpty }
@@ -1011,7 +1018,7 @@ final class LiveContextNativeViewTests: XCTestCase {
             XCTAssertTrue(panel.isKeyWindow)
             XCTAssertTrue(panel.isMainWindow)
             probe.start()
-            let focusTarget = pendingArrival == nil ? "selectable transcript text" : "the pending message Audio is saved. Transcript text is not ready. (no completed transcript exists)"
+            let focusTarget = pendingArrival == nil ? "selectable transcript text" : "the Newest first reading hint inside the transcript (leave recording disclosures closed)"
             print("Native Live input ready: \(name), PID \(ProcessInfo.processInfo.processIdentifier), 90 seconds. Click \(focusTarget) to give it keyboard focus, then press Page Down or End. A new fictional transcript will then arrive privately; wait for the stable-history receipt before clicking Return to live. Wait for the new-arrival-visible receipt, then scroll downward over the transcript with a real wheel gesture and click Return to live again. Use only these controls; do not open Voice markers settings or playback.")
         }, finished: { finished.fulfill() })
         loop.schedule()
@@ -1069,12 +1076,12 @@ final class LiveContextNativeViewTests: XCTestCase {
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let observer = try XCTUnwrap(descendants(hosting).compactMap { $0 as? LiveContextScrollInteractionObserver.ObserverView }.first)
         let scroll = try XCTUnwrap(NativeLiveTranscriptGeometry.scroll(in: hosting,
-            observer: observer, expectedIDs: model.transcriptItems.map(\.id)))
+            observer: observer, expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
         let originalDocument = try XCTUnwrap(scroll.documentView)
         XCTAssertGreaterThan(originalDocument.bounds.height, scroll.contentView.bounds.height)
         model.pauseFollowing()
         let renderedRows = try XCTUnwrap(NativeLiveTranscriptGeometry.rows(in: scroll,
-            expectedIDs: model.transcriptItems.map(\.id)))
+            expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
         let midpoint = renderedRows[renderedRows.count / 2]
         let midpointY = originalDocument.isFlipped ? midpoint.frame.minY : midpoint.frame.maxY - scroll.contentView.bounds.height
         originalDocument.scroll(NSPoint(x: 0, y: max(0, min(midpointY, originalDocument.bounds.height - scroll.contentView.bounds.height))))
@@ -1184,10 +1191,10 @@ final class LiveContextNativeViewTests: XCTestCase {
     private func accessiblePressAction(_ label: String, in root: NSView) throws -> () -> Bool {
         let element = try XCTUnwrap(Self.accessibleButton(label, in: root),
             "The actual native button must exist: \(label)")
-        return try accessiblePressAction(element, label: label)
+        return try Self.accessiblePressAction(element, label: label)
     }
 
-    private func accessiblePressAction(_ element: NSObject, label: String) throws -> () -> Bool {
+    static func accessiblePressAction(_ element: NSObject, label: String) throws -> () -> Bool {
         // SwiftUI virtual nodes implement this documented selector without
         // declaring protocol conformance. NSObject.perform assumes an object
         // return and is invalid for BOOL; validate the runtime ABI first.
@@ -1334,7 +1341,7 @@ final class LiveContextNativeViewTests: XCTestCase {
         print("Native Live completed: \(boundary); \(diagnostics())")
     }
 
-    fileprivate static func accessibleElements(in root: NSObject, includingNativeSubviews: Bool = true) -> [NSObject] {
+    static func accessibleElements(in root: NSObject, includingNativeSubviews: Bool = true) -> [NSObject] {
         var result: [NSObject] = []
         var remaining = [(root, 0)]
         var visited = Set<ObjectIdentifier>()
@@ -1355,11 +1362,11 @@ final class LiveContextNativeViewTests: XCTestCase {
         return result
     }
 
-    private static func nativeDescendants(_ view: NSView) -> [NSView] {
+    static func nativeDescendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(nativeDescendants)
     }
 
-    fileprivate static func accessibleText(_ element: NSObject) -> String {
+    static func accessibleText(_ element: NSObject) -> String {
         let modern = ["accessibilityLabel", "accessibilityTitle", "accessibilityValue", "accessibilityValueDescription"]
             .compactMap { modernAttribute($0, of: element) }
         let legacy = [NSAccessibility.Attribute.title, .description, .value]
@@ -1373,7 +1380,7 @@ final class LiveContextNativeViewTests: XCTestCase {
 
     /// These SDK-declared accessibility getters return objects. Dynamic dispatch
     /// also reaches SwiftUI AX nodes that do not declare protocol conformance.
-    private static func modernAttribute(_ name: String, of element: NSObject) -> Any? {
+    static func modernAttribute(_ name: String, of element: NSObject) -> Any? {
         let selector = NSSelectorFromString(name)
         guard element.responds(to: selector) else { return nil }
         return element.perform(selector)?.takeUnretainedValue()
@@ -1429,7 +1436,7 @@ private final class LiveContextNativeReadCounter: @unchecked Sendable {
 /// rendered production row; neither ordinal table positions nor text estimates
 /// substitute for the source-qualified model IDs.
 @MainActor
-private enum NativeLiveTranscriptGeometry {
+enum NativeLiveTranscriptGeometry {
     struct Row {
         let id: String
         let frame: NSRect
@@ -1438,6 +1445,16 @@ private enum NativeLiveTranscriptGeometry {
         let itemID: String
         let offsetY: CGFloat
         let frame: NSRect
+    }
+
+    /// Expanded rows follow their disclosure in the native document. A collapsed run has no child views.
+    static func identities(in model: LiveContextWorkspaceModel) -> [String] {
+        model.transcriptFeed.rows.flatMap { row -> [String] in
+            switch row {
+            case .item(let item): return [item.id]
+            case .waiting(let run): return [run.id] + run.recordings.map { LiveTranscriptItem.recording($0).id }
+            }
+        }
     }
 
     static func scroll(in root: NSView, observer: NSView, expectedIDs: [String]) -> NSScrollView? {
@@ -1537,7 +1554,7 @@ private final class LiveContextNativeInteractionProbe: NSObject {
     private let viewport: String
     private let pendingArrival: (path: String, size: Int64)?
     // This input flow pins the newest presentation page and never invokes Earlier/Later.
-    private var displayedIDs: [String] { model.transcriptItems.map(\.id) }
+    private var displayedIDs: [String] { NativeLiveTranscriptGeometry.identities(in: model) }
     private weak var scroll: NSScrollView?
     private var monitor: Any?
     private var timer: Timer?
@@ -1898,17 +1915,20 @@ extension LiveContextNativeViewTests {
             try await waitUntil("lazy history first page") { hosting.layoutSubtreeIfNeeded(); return model.presentationReady && !model.isLoading }
             XCTAssertEqual(model.transcripts.count, 100, "Opening Live must not scan the whole library")
             let observer = try XCTUnwrap(Self.nativeDescendants(hosting).compactMap { $0 as? LiveContextScrollInteractionObserver.ObserverView }.first)
-            let scroll = try XCTUnwrap(NativeLiveTranscriptGeometry.scroll(in: hosting, observer: observer, expectedIDs: model.transcriptItems.map(\.id)))
+            let scroll = try XCTUnwrap(NativeLiveTranscriptGeometry.scroll(in: hosting, observer: observer, expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
             let document = try XCTUnwrap(scroll.documentView)
             XCTAssertTrue(NativeLiveTranscriptGeometry.isAtNewestEnd(scroll, tolerance: 1))
             let firstRows = try XCTUnwrap(NativeLiveTranscriptGeometry.renderedRows(in: scroll))
-            XCTAssertEqual(firstRows.first?.id, model.transcriptItems.first?.id)
+            XCTAssertEqual(firstRows.first?.id, model.transcriptFeed.rows.first?.id)
             XCTAssertLessThan(firstRows.count, model.transcriptItems.count, "Only realized rows should have native views")
             var readCounts = [model.transcripts.count]
-            model.pauseFollowing()
-            // Move the real scroll view. Only the production lazy row/footer can request another page.
+            // Send the same reading intent as the native wheel observer, then move the actual
+            // document. Automatic paging is armed by user input so a short collapsed run
+            // cannot drain history just because its footer is already visible.
+            let readingIntent = try XCTUnwrap(observer.onScroll)
             for _ in 0..<20 where model.canLoadOlder {
                 let count = model.transcripts.count
+                readingIntent()
                 let bottom = document.isFlipped ? max(0, document.bounds.maxY - scroll.contentView.bounds.height) : document.bounds.minY
                 document.scroll(NSPoint(x: 0, y: bottom)); scroll.reflectScrolledClipView(scroll.contentView)
                 hosting.layoutSubtreeIfNeeded(); hosting.displayIfNeeded()
@@ -1926,7 +1946,7 @@ extension LiveContextNativeViewTests {
             XCTAssertGreaterThan(try XCTUnwrap(model.transcripts.first).startTime.timeIntervalSince(try XCTUnwrap(model.transcripts.last).startTime), 86_400)
             let rows = try XCTUnwrap(NativeLiveTranscriptGeometry.renderedRows(in: scroll))
             XCTAssertLessThan(rows.count, model.transcripts.count)
-            let pinned = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: model.transcriptItems.map(\.id)))
+            let pinned = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
             let pinnedIDs = model.transcriptItems.map(\.id)
             let arrival = Date()
             let newID = try await fixture.queries.insertTranscription(sessionID: nil, text: "Authored arrival while reading old history",
@@ -1934,7 +1954,7 @@ extension LiveContextNativeViewTests {
             await model.refresh(now: arrival.addingTimeInterval(1))
             hosting.layoutSubtreeIfNeeded()
             XCTAssertEqual(model.transcriptItems.map(\.id), pinnedIDs)
-            let retainedAnchor = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: pinnedIDs))
+            let retainedAnchor = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
             XCTAssertEqual(retainedAnchor.itemID, pinned.itemID)
             XCTAssertEqual(retainedAnchor.offsetY, pinned.offsetY, accuracy: 1)
             XCTAssertTrue(model.hasNewerContent)

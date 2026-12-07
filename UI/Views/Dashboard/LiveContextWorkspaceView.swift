@@ -28,6 +28,8 @@ struct LiveContextWorkspaceView: View {
     @State private var splitRatio: CGFloat = 0.6
     @State private var dragStartRatio: CGFloat?
     @State private var visibleTranscriptID: String?
+    @State private var expandedWaitingRuns: Set<String> = []
+    @State private var requestedOlderRecordings = false
     @State private var selectedRange: LiveContextRange = .history
     @State private var showingSearchDates = false
     @State private var customFrom = Date().addingTimeInterval(-1_800)
@@ -186,7 +188,15 @@ struct LiveContextWorkspaceView: View {
             playback.stop(reason: .selectionChanged)
             companion.stopPlayback()
         }
-        .onChange(of: model.transcriptRevision) { _ in companion.adopt(model.speakers, interval: model.interval) }
+        .onChange(of: model.transcriptRevision) { _ in
+            companion.adopt(model.speakers, interval: model.interval)
+            if !expandedWaitingRuns.isEmpty {
+                expandedWaitingRuns.formIntersection(model.transcriptFeed.rows.compactMap { row in
+                    if case .waiting(let run) = row { return run.id }
+                    return nil
+                })
+            }
+        }
         .onChange(of: companion.savedRevision) { _ in
             if let current = companion.selectedPresentation { model.replaceSpeaker(current) }
         }
@@ -370,14 +380,13 @@ struct LiveContextWorkspaceView: View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 14) {
                 recordingStatus
-                transcriptStatus
                 speakerStatus
                 Spacer(minLength: 0)
                 Label(companion.title, systemImage: "network")
                 voiceSettingsAction
             }
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 10) { recordingStatus; Spacer(minLength: 0); transcriptStatus }
+                HStack(spacing: 10) { recordingStatus; Spacer(minLength: 0); speakerStatus }
                 voiceSettingsAction
             }
         }
@@ -398,25 +407,13 @@ struct LiveContextWorkspaceView: View {
         Button {
             selectedSpeaker = nil; showingSpeakers = true
         } label: {
-            Label(companion.presentations.isEmpty ? "Speakers unassigned" : "Speaker labels (\(companion.presentations.count))",
-                systemImage: "person.crop.circle")
+            Label("Speaker labels", systemImage: "person.crop.circle")
         }.buttonStyle(.plain).help("Review available labels and correct a name for a specific recording")
     }
 
     private var recordingStatus: some View {
         Label(isRecording ? "Recording" : "Recording paused", systemImage: isRecording ? "record.circle" : "pause.circle")
             .foregroundStyle(isRecording ? Color.retraceDanger : Color.secondary)
-    }
-
-    private var transcriptStatus: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "text.bubble")
-            if let date = model.latestTranscriptAt {
-                Text("Latest loaded text")
-                Text(date.formatted(date: .abbreviated, time: .shortened))
-            } else { Text("No saved text loaded") }
-            if model.isLoading { ProgressView().controlSize(.mini) }
-        }
     }
 
     private func divider(availableWidth: CGFloat) -> some View {
@@ -523,69 +520,88 @@ struct LiveContextWorkspaceView: View {
     }
 
     private func transcriptPane(isVisible: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Transcript", systemImage: "waveform").font(.headline)
-                Text("\(model.transcripts.count) loaded").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                if !model.followingLive {
-                    Button {
-                        playback.stop(reason: .selectionChanged)
-                        companion.stopPlayback()
-                        presenter.close(model: evidence)
-                        selectedRange = .history
-                        searchText = ""
-                        model.returnToLive()
-                    } label: {
-                        Label(model.hasNewerContent ? "New content · Return to live" : "Return to live", systemImage: "arrow.up")
-                    }.controlSize(.small)
-                } else {
-                    Text("Following live").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            if let message = model.audioError {
-                HStack { Text(message); Button("Retry") { Task { await model.refresh() } } }
-                    .font(.caption).foregroundStyle(Color.retraceWarning)
-            }
-            DisclosureGroup("Preparation details", isExpanded: $showingPreparation) {
-                VStack(alignment: .leading, spacing: 3) {
-                    if let preparation = model.preparationStatus {
-                        Text("Waiting for text \(preparation.pendingCountLowerBound)\(preparation.hasMorePending ? "+" : "") recordings · further review \(preparation.repairCountLowerBound)\(preparation.hasMoreRepair ? "+" : "")")
+        ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("Transcript", systemImage: "text.alignleft").font(.headline)
+                    Spacer()
+                    if model.followingLive {
+                        Label("Following live", systemImage: "arrow.up.to.line")
                             .font(.caption).foregroundStyle(.secondary)
-                        if let oldest = preparation.oldestPendingAt {
-                            Text("Oldest waiting: \(oldest.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Text("Queue checked \(preparation.observedAt.formatted(date: .omitted, time: .standard))")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    if let progress = companion.processing {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(progress.message).font(.caption)
-                            Text(progress.worker == .thisMac ? "Worker: this Mac" : "Worker: other Mac")
-                                .font(.caption2).foregroundStyle(.secondary)
-                            if let oldest = progress.oldestQueuedAt {
-                                Text("Oldest quality job: \(oldest.formatted(date: .abbreviated, time: .shortened))")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    if model.preparationStatus == nil {
-                        Text("Saved-text queue unavailable").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Button {
+                            playback.stop(reason: .selectionChanged)
+                            companion.stopPlayback()
+                            presenter.close(model: evidence)
+                            selectedRange = .history
+                            searchText = ""
+                            requestedOlderRecordings = false
+                            expandedWaitingRuns.removeAll()
+                            model.returnToLive()
+                        } label: {
+                            Label(model.hasNewerContent ? "New content · Return to live" : "Return to live", systemImage: "arrow.up")
+                        }.controlSize(.small).accessibilityIdentifier("live-return-to-live")
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .font(.caption)
-            if let notice = model.audioScanNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }
-            if let message = model.speakerError { Text(message).font(.caption).foregroundStyle(Color.retraceWarning) }
-            if let message = companion.playbackMessage { Text(message).font(.caption).foregroundStyle(Color.retraceWarning) }
-            ScrollViewReader { proxy in
+                if let target = model.transcriptFeed.latestSavedWords {
+                    let stage = target.isProvisional ? "Draft" : target.stage == .resolved ? "Reviewed" : "Refined"
+                    Button {
+                        guard isVisible, canPresentEvidence else { return }
+                        model.pauseFollowing()
+                        proxy.scrollTo(target.id, anchor: .top)
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Label("Latest saved words", systemImage: "arrow.down.to.line")
+                                .fontWeight(.semibold)
+                            Text("\(Self.recordingDate(target.recordingTime)) · \(stage)")
+                        }.font(.caption)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Color.retraceAccent)
+                    .accessibilityIdentifier("live-latest-saved-words")
+                    .accessibilityHint("Jumps to the newest recording with saved words in this list. Earlier recordings can still be waiting.")
+                    .help("Jump to the newest saved words in the loaded recordings. The time is when they were recorded.")
+                } else if !model.transcriptItems.isEmpty || model.canLoadOlder {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(model.canLoadOlder || transcriptCoverageIncomplete
+                             ? "No saved words in the recordings checked"
+                             : "No saved words in this interval")
+                            .foregroundStyle(.secondary)
+                        if model.canFindEarlierSavedWords || model.isFindingEarlierSavedWords {
+                            Button {
+                                guard isVisible, canPresentEvidence else { return }
+                                model.pauseFollowing()
+                                performAction {
+                                    guard let target = await model.findEarlierSavedWords(), !Task.isCancelled,
+                                          canPresentEvidence, model.transcriptFeed.latestSavedWords?.id == target.id else { return }
+                                    // The newly loaded rows must participate in layout before scrolling.
+                                    await Task.yield()
+                                    if !Task.isCancelled && canPresentEvidence { proxy.scrollTo(target.id, anchor: .top) }
+                                }
+                            } label: {
+                                Label(model.isFindingEarlierSavedWords ? "Checking earlier recordings…" : "Find earlier words", systemImage: "arrow.down")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("live-find-earlier-words")
+                            .disabled(model.isFindingEarlierSavedWords)
+                            .help("Check the next few pages of older recordings for saved words")
+                        }
+                    }
+                    .font(.caption)
+                }
+                preparationDetails
+                if let message = model.audioError {
+                    HStack { Text(message); Button("Retry") { Task { await model.refresh() } } }
+                        .font(.caption).foregroundStyle(Color.retraceWarning)
+                }
+                if let notice = model.audioScanNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }
+                if let message = model.speakerError { Text(message).font(.caption).foregroundStyle(Color.retraceWarning) }
+                if let message = companion.playbackMessage { Text(message).font(.caption).foregroundStyle(Color.retraceWarning) }
                 transcriptList(isVisible: isVisible)
                     .onChange(of: model.followingLive) { following in
                         if following && isVisible && canPresentEvidence { proxy.scrollTo("transcript-top", anchor: .top) }
                     }
                     .onChange(of: isVisible) { visible in
+                        if !visible { requestedOlderRecordings = false }
                         if visible && canPresentEvidence && model.followingLive { proxy.scrollTo("transcript-top", anchor: .top) }
                     }
                     .onChange(of: model.presentationReady) { ready in
@@ -595,14 +611,10 @@ struct LiveContextWorkspaceView: View {
                         if isVisible && canPresentEvidence && model.followingLive { proxy.scrollTo("transcript-top", anchor: .top) }
                     }
                     .overlay {
-                        if model.transcriptItems.isEmpty && !model.isLoading {
-                            VStack(spacing: 9) {
-                                Image(systemName: "waveform").font(.title2).foregroundStyle(.secondary)
-                                Text(model.audioScanIncomplete ? "Checking earlier recordings…" : "No saved audio yet")
-                                    .font(.callout)
-                                Text("Saved recordings appear here before their transcript is ready.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
+                        if model.transcriptItems.isEmpty && !model.isLoading && !model.canLoadOlder {
+                            Text(transcriptCoverageIncomplete ? "Recorded history could only be checked in part" : "No saved audio in this interval")
+                                .font(.callout).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
                         }
                     }
             }
@@ -612,46 +624,95 @@ struct LiveContextWorkspaceView: View {
         .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 12))
     }
 
+    private var preparationDetails: some View {
+        DisclosureGroup("Preparation details", isExpanded: $showingPreparation) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(model.transcripts.count) recordings loaded in this view")
+                if let refined = model.transcriptFeed.latestCompleted {
+                    Text("Latest refined words in this view · \(Self.recordingDate(refined.recordingTime))")
+                } else if model.transcriptFeed.latestDraft != nil {
+                    Text("The loaded words are still drafts.")
+                }
+                if let preparation = model.preparationStatus {
+                    Text("\(preparation.pendingCountLowerBound)\(preparation.hasMorePending ? "+" : "") waiting for text · \(preparation.repairCountLowerBound)\(preparation.hasMoreRepair ? "+" : "") for further review")
+                    if let oldest = preparation.oldestPendingAt {
+                        Text("Oldest waiting · \(Self.recordingDate(oldest))")
+                    }
+                    Text("Queue checked \(preparation.observedAt.formatted(date: .omitted, time: .standard))")
+                        .font(.caption2)
+                } else {
+                    Text("Saved-text queue unavailable")
+                }
+                if let progress = companion.processing {
+                    Text(progress.message)
+                    Text(progress.worker == .thisMac ? "Quality worker on this Mac" : "Quality worker on the other Mac")
+                    if let oldest = progress.oldestQueuedAt {
+                        Text("Oldest quality job · \(Self.recordingDate(oldest))")
+                    }
+                }
+            }
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }.font(.caption)
+    }
+
+    private var transcriptCoverageIncomplete: Bool {
+        model.audioError != nil || model.speakerError != nil || model.audioScanIncomplete ||
+            model.speakerCoverageIncomplete || model.turnsTruncated
+    }
+
     private func transcriptList(isVisible: Bool) -> some View {
         ScrollView(.vertical) {
-            LazyVStack(alignment: .leading, spacing: 8) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 Text("Newest first · scroll down for older recordings")
-                    .font(.caption).foregroundStyle(.secondary).id("transcript-top")
-                ForEach(model.transcriptItems) { item in
-                    Group {
-                        switch item {
-                        case .recording(let row): transcriptRow(row)
-                        case .turn(let turn): speakerTurnRow(turn)
-                        case .original(let original): originalTranscriptRow(original)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.bottom, 6).id("transcript-top")
+                ForEach(model.transcriptFeed.rows) { row in
+                    switch row {
+                    case .item(let item):
+                        VStack(alignment: .leading, spacing: 4) {
+                            if item.id == model.transcriptFeed.latestSavedWords?.id {
+                                Label("Latest saved words", systemImage: "arrow.right")
+                                    .font(.caption2.weight(.semibold)).foregroundStyle(Color.retraceAccent)
+                                    .accessibilityIdentifier("live-latest-saved-words-row")
+                            }
+                            switch item {
+                            case .recording(let recording): transcriptRow(recording)
+                            case .turn(let turn): speakerTurnRow(turn)
+                            case .original(let original): originalTranscriptRow(original)
+                            }
                         }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .background(LiveContextTranscriptRowIdentity(rowID: item.id))
-                    .id(item.id)
-                    .onAppear {
-                        guard isVisible && canPresentEvidence else { return }
-                        Task { await model.loadOlderIfNeeded(near: item.id) }
+                        .modifier(TranscriptListEntry(id: item.id))
+                    case .waiting(let run):
+                        waitingRunHeader(run)
+                            .modifier(TranscriptListEntry(id: run.id))
+                        if expandedWaitingRuns.contains(run.id) {
+                            ForEach(run.recordings, id: \.id) { recording in
+                                transcriptRow(recording)
+                                    .padding(.leading, 16)
+                                    .modifier(TranscriptListEntry(id: LiveTranscriptItem.recording(recording).id))
+                            }
+                        }
                     }
                 }
                 if model.canLoadOlder {
                     HStack(spacing: 8) {
                         if model.isLoading { ProgressView().controlSize(.small) }
-                        Text("Scroll for older recordings").font(.caption).foregroundStyle(.secondary)
+                        Button("Load older recordings") { requestedOlderRecordings = true }
+                            .buttonStyle(.borderless).font(.caption)
                     }
                     .frame(maxWidth: .infinity).padding(8)
-                    .task(id: "\(model.olderPageRevision):\(isVisible && canPresentEvidence):\(model.audioError == nil):\(model.speakerError == nil)") {
-                        guard isVisible && canPresentEvidence else { return }
-                        // Continue empty candidate pages only while this footer
-                        // is visible. Yield between bounded reads, never scan all
-                        // history merely because Live was opened.
-                        do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                    .task(id: requestedOlderRecordings && isVisible && canPresentEvidence) {
+                        guard requestedOlderRecordings, isVisible, canPresentEvidence else { return }
+                        // A collapsed run can leave this footer in view across many
+                        // pages. Read one bounded page per user scroll or click.
                         await model.loadOlderIfNeeded()
+                        if !Task.isCancelled { requestedOlderRecordings = false }
                     }
                 }
                 if model.speakerCoverageIncomplete {
-                    Text("Speaker labels cover available saved enrichment; unmatched recordings remain unassigned.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Speaker labels were checked for part of this history.")
+                        .font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
                 }
                 Color.clear.frame(height: 1).id("transcript-bottom")
             }
@@ -663,7 +724,49 @@ struct LiveContextWorkspaceView: View {
         .background(LiveContextScrollInteractionObserver(
             isActive: { isVisible && canPresentEvidence },
             shouldInitiallyFollow: { isVisible && canPresentEvidence && model.followingLive && !model.transcriptItems.isEmpty },
-            onScroll: { model.pauseFollowing() }))
+            onScroll: {
+                model.pauseFollowing()
+                if model.canLoadOlder { requestedOlderRecordings = true }
+            }))
+    }
+
+    private func waitingRunHeader(_ run: LiveTranscriptFeed.WaitingRun) -> some View {
+        let count = run.recordings.count
+        let expanded = expandedWaitingRuns.contains(run.id)
+        let counts = run.isLikelySilent ? "Likely silence" : [
+            run.waitingCount > 0 ? "\(run.waitingCount) waiting for words" : nil,
+            run.reviewCount > 0 ? "\(run.reviewCount) for review" : nil
+        ].compactMap { $0 }.joined(separator: " · ")
+        let start = Self.recordingDate(run.startTime)
+        let sameDay = Calendar.current.isDate(run.startTime, inSameDayAs: run.endTime)
+        let end = run.endTime.formatted(date: sameDay ? .omitted : .abbreviated, time: .standard)
+        let label = "\(count) saved \(count == 1 ? "recording" : "recordings")"
+        return Button {
+            model.pauseFollowing()
+            if expanded { expandedWaitingRuns.remove(run.id) }
+            else { expandedWaitingRuns.insert(run.id) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2.weight(.semibold)).frame(width: 10)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(label) · \(counts)").font(.caption.weight(.medium))
+                    Text("\(start) – \(end)").font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(label), \(counts), \(start) to \(end)")
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier(run.isLikelySilent ? "live-likely-silence-recordings" : "live-waiting-recordings")
+        .help(expanded ? "Collapse these recordings" : "Show each recording, its preparation state, audio and screens")
+    }
+
+    private static func recordingDate(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .standard)
     }
 
     private func transcriptRow(_ row: AudioTranscription) -> some View {
@@ -672,20 +775,19 @@ struct LiveContextWorkspaceView: View {
         let selectedAudio = playback.state.request == request
         let playing = selectedAudio && playback.state.phase == .playing
         let loading = selectedAudio && playback.state.phase == .loading
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let words = LiveTranscriptFeed.readableWords(row.text)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
                 Button {
-                    playback.stop(reason: .selectionChanged)
-                    companion.stopPlayback()
-                    presenter.close(model: evidence)
-                    model.selectAudio(row)
+                    selectRecording(row, showScreens: false)
                 } label: {
-                    Text(row.startTime.formatted(date: .abbreviated, time: .standard))
-                        .font(.caption.weight(.medium))
-                }.buttonStyle(.plain).foregroundStyle(selected ? Color.retraceAccent : Color.secondary)
-                    .help("Show recorded screens during this audio entry")
+                    Text(Self.recordingDate(row.startTime)).font(.caption)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(selected ? Color.retraceAccent : Color.secondary)
+                .help("Show recorded screens during this audio entry")
+                Text(row.source.displayName).font(.caption.weight(.medium))
                 Spacer(minLength: 0)
-                Text(row.source.displayName).font(.caption).foregroundStyle(.secondary)
                 if request.hasAudioPath {
                     Button {
                         model.pauseFollowing()
@@ -706,57 +808,70 @@ struct LiveContextWorkspaceView: View {
                         if loading { ProgressView().controlSize(.mini) }
                         else { Image(systemName: playing ? "pause.fill" : "play.fill") }
                     }
-                    .buttonStyle(.borderless).frame(width: 24, height: 22)
+                    .buttonStyle(.borderless).frame(width: 22, height: 20)
                     .help(playing ? "Pause this recording" : "Play this exact saved recording")
-                    .accessibilityLabel(playing ? "Pause recording" : "Play recording from \(row.startTime.formatted())")
+                    .accessibilityLabel(playing ? "Pause recording" : "Play recording from \(Self.recordingDate(row.startTime))")
                 }
+                Button { selectRecording(row, showScreens: true) } label: { Image(systemName: "rectangle.on.rectangle") }
+                    .buttonStyle(.borderless).frame(width: 22, height: 20)
+                    .help("Show screens from this recording")
+                    .accessibilityLabel("Screens for recording from \(Self.recordingDate(row.startTime))")
             }
-            if !row.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(row.text).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
+            if let words {
+                Text(words).font(.body).lineSpacing(2).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform.badge.clock")
-                    // Pending-only history needs the same native text responder
-                    // as transcribed history for focused Page Up/Home navigation.
-                    Text("Audio is saved. Transcript text is not ready.")
-                        .textSelection(.enabled)
-                }.font(.callout).foregroundStyle(.secondary)
             }
-            HStack(spacing: 7) {
-                Text(LiveContextPresentation.status(row))
-                Text("· Speaker unassigned")
-                Spacer(minLength: 0)
-                Button {
-                    playback.stop(reason: .selectionChanged)
-                    companion.stopPlayback()
-                    presenter.close(model: evidence)
-                    model.selectAudio(row)
-                    compactPane = "Screen"
-                } label: { Label("Screens", systemImage: "rectangle.on.rectangle") }.buttonStyle(.plain)
-            }.font(.caption2).foregroundStyle(.secondary)
+            Text(Self.recordingState(row, hasWords: words != nil))
+                .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
             if selectedAudio, let message = playback.state.message {
                 Text(message).font(.caption).foregroundStyle(Color.retraceWarning)
             }
         }
-        .padding(12)
-        .background(selected ? Color.retraceAccent.opacity(0.08) : Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? Color.retraceAccent.opacity(0.5) : Color.clear, lineWidth: 1))
+        .background(selected ? Color.retraceAccent.opacity(0.07) : Color.clear)
+    }
+
+    private static func recordingState(_ row: AudioTranscription, hasWords: Bool) -> String {
+        switch row.transcriptStatus {
+        case "probable_silence": return "Likely silence"
+        case "probable_junk": return "Recognition uncertain"
+        case "language_uncertain": return "Language uncertain"
+        case "decode_failed": return "Audio decoding failed"
+        case "refinement_failed": return "Refinement failed"
+        case "refinement_skipped": return "Further review skipped"
+        default:
+            if hasWords { return TranscriptPreparation.label(row) }
+            switch LiveTranscriptFeed.WaitingReason.forRecording(row) {
+            case .waiting: return "Waiting for words"
+            case .review: return "Queued for review"
+            case .likelySilent: return "Likely silence"
+            case nil: return "No readable words"
+            }
+        }
+    }
+
+    private func selectRecording(_ row: AudioTranscription, showScreens: Bool) {
+        guard canPresentEvidence else { return }
+        playback.stop(reason: .selectionChanged)
+        companion.stopPlayback()
+        presenter.close(model: evidence)
+        model.selectAudio(row)
+        if showScreens { compactPane = "Screen" }
     }
 
     private func speakerTurnRow(_ item: LiveTranscriptTurn) -> some View {
         let selected = model.selectedTurn?.reference == item.reference
         let playing = companion.playingTurn == item.reference
         let loading = companion.loadingTurn == item.reference
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
                 Button { selectTurn(item, showScreen: false) } label: {
-                    Text(item.interval.start.formatted(date: .abbreviated, time: .standard)).font(.caption.weight(.medium))
+                    Text(Self.recordingDate(item.interval.start)).font(.caption)
                 }.buttonStyle(.plain).foregroundStyle(selected ? Color.retraceAccent : Color.secondary)
                 Text(item.displayLabel).font(.callout.weight(.semibold))
-                    .help("This speaker identity belongs only to the selected recording's saved inference.")
-                Text(item.presentation.enhancement.captureTrack.displayName).font(.caption).foregroundStyle(.secondary)
+                    .help("Speaker label from this recording")
                 Spacer(minLength: 0)
+                Button("Name") { editSpeaker(item.presentation) }.buttonStyle(.borderless).font(.caption)
+                    .help("Review this speaker’s name")
                 Button {
                     if playing || loading { companion.stopPlayback() }
                     else {
@@ -772,48 +887,38 @@ struct LiveContextWorkspaceView: View {
                 } label: {
                     if loading { ProgressView().controlSize(.mini) }
                     else { Image(systemName: playing ? "stop.fill" : "play.fill") }
-                }.buttonStyle(.borderless).frame(width: 24, height: 22)
+                }.buttonStyle(.borderless).frame(width: 22, height: 20)
                     .accessibilityLabel(playing ? "Stop turn playback" : "Play saved turn by \(item.displayLabel)")
-                    .help("Play the verified source samples for this saved turn. Speech boundaries are model estimates.")
+                    .help("Play the saved audio for this speaker turn")
+                Button { selectTurn(item, showScreen: true) } label: { Image(systemName: "rectangle.on.rectangle") }
+                    .buttonStyle(.borderless).frame(width: 22, height: 20)
+                    .accessibilityLabel("Screens for \(item.displayLabel) at \(Self.recordingDate(item.interval.start))")
+                    .help("Show screens from this speaker turn")
             }
-            Text(item.turn.text).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
+            Text(item.turn.text).font(.body).lineSpacing(2).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 7) {
-                Text(item.statusText)
-                Text("· Saved enhancement")
-                Spacer(minLength: 0)
-                Button("Name") { editSpeaker(item.presentation) }.buttonStyle(.plain)
-                Button { selectTurn(item, showScreen: true) } label: { Label("Screens", systemImage: "rectangle.on.rectangle") }
-                    .buttonStyle(.plain)
-            }.font(.caption2).foregroundStyle(.secondary)
+            Text("\(item.presentation.enhancement.captureTrack.displayName) · \(item.statusText)")
+                .font(.caption2).foregroundStyle(.secondary)
         }
-        .padding(12)
-        .background(selected ? Color.retraceAccent.opacity(0.08) : Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? Color.retraceAccent.opacity(0.5) : Color.clear, lineWidth: 1))
+        .background(selected ? Color.retraceAccent.opacity(0.07) : Color.clear)
     }
 
     private func originalTranscriptRow(_ original: LiveTranscriptOriginal) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             if original.hasDisplayedTurns {
                 DisclosureGroup("Full refined transcript · recording-level timing") {
-                    Text(original.presentation.enhancement.enhancedText).textSelection(.enabled).font(.callout)
+                    Text(original.presentation.enhancement.enhancedText).textSelection(.enabled).font(.body)
                 }
             } else {
                 Text("Refined transcript · recording-level timing").font(.caption).foregroundStyle(.secondary)
-                Text(original.presentation.enhancement.enhancedText).textSelection(.enabled).font(.callout)
+                Text(original.presentation.enhancement.enhancedText).textSelection(.enabled).font(.body)
             }
-            DisclosureGroup {
-                Text("Full original recording. Its text is not aligned to individual enhanced turns and may include an overlapping tail.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(original.presentation.firstPassText).textSelection(.enabled).font(.callout)
-            } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Original first pass · \(original.startedAt.formatted(date: .omitted, time: .standard))").font(.caption.weight(.medium))
-                    Text(original.hasDisplayedTurns ? "Preserved separately from the speaker turns" : "No enhanced turn is shown for this original")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
+            DisclosureGroup("Original first pass · \(Self.recordingDate(original.startedAt))") {
+                Text(original.presentation.firstPassText).textSelection(.enabled).font(.body)
+                Text("Original words cover the full recording, including any overlap.")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
-        }.padding(10).background(Color.secondary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        }.font(.caption)
     }
 
     private func selectTurn(_ item: LiveTranscriptTurn, showScreen: Bool) {
@@ -937,6 +1042,8 @@ struct LiveContextWorkspaceView: View {
     }
 
     private func stopPresentation(resetSearch: Bool = true) {
+        requestedOlderRecordings = false
+        expandedWaitingRuns.removeAll()
         actionTask?.cancel()
         playback.stop(reason: .closed)
         presenter.close(model: evidence)
@@ -1085,5 +1192,21 @@ struct LiveContextWorkspaceView: View {
                 }.keyboardShortcut(.defaultAction).disabled(actionTask != nil)
             }
         }.padding(22).frame(width: 680, height: 520)
+    }
+}
+
+/// Keep the native scroll identity on the same bounds as its destination.
+private struct TranscriptListEntry: ViewModifier {
+    let id: String
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.vertical, 7)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .overlay(alignment: .bottom) { Divider() }
+            .background(LiveContextTranscriptRowIdentity(rowID: id))
+            .id(id)
     }
 }

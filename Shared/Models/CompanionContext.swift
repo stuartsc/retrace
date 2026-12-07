@@ -300,12 +300,25 @@ public struct CompanionResult: Codable, Equatable, Sendable {
 }
 
 public enum CompanionBounds {
+    private static let earliestTimestamp = Date(timeIntervalSince1970: 0)
+    private static let latestTimestamp = Date(timeIntervalSince1970: 253_402_300_000)
+
     public static func text(_ value: String, max: Int, empty: Bool = false) throws {
         guard value.utf8.count <= max, !value.contains("\0"), empty || !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CompanionError.invalidPayload }
     }
     public static func date(_ value: Date) throws {
-        guard value.timeIntervalSince1970.isFinite, value.timeIntervalSince1970 > 0,
-              value.timeIntervalSince1970 < 253_402_300_000 else { throw CompanionError.invalidPayload }
+        guard value.timeIntervalSinceReferenceDate.isFinite, value > earliestTimestamp,
+              value < latestTimestamp else { throw CompanionError.invalidPayload }
+    }
+    /// A local all-history view can start before the earliest representable speaker record.
+    /// Intersect its bounds before passing them to the strict catalogue reader.
+    public static func speakerHistoryInterval(from: Date, to: Date) throws -> ClosedRange<Date>? {
+        guard from.timeIntervalSinceReferenceDate.isFinite, to.timeIntervalSinceReferenceDate.isFinite,
+              from <= to else { throw CompanionError.invalidPayload }
+        guard to > earliestTimestamp, from < latestTimestamp else { return nil }
+        let first = Date(timeIntervalSinceReferenceDate: earliestTimestamp.timeIntervalSinceReferenceDate.nextUp)
+        let last = Date(timeIntervalSinceReferenceDate: latestTimestamp.timeIntervalSinceReferenceDate.nextDown)
+        return max(from, first)...min(to, last)
     }
     public static func digest(_ value: String) throws {
         guard value.utf8.count == 64, value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw CompanionError.invalidPayload }

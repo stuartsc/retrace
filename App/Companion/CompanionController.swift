@@ -621,6 +621,14 @@ public actor CompanionController {
         return page
     }
 
+    public func speakerHistory(from: Date, to: Date, before: String? = nil, limit: Int = 32) async throws -> CompanionSpeakerPage {
+        guard (1...64).contains(limit) else { throw CompanionError.invalidPayload }
+        guard let interval = try CompanionBounds.speakerHistoryInterval(from: from, to: to) else {
+            return .init(items: [], nextCursor: nil, incomplete: false)
+        }
+        return try await speakerPresentations(from: interval.lowerBound, to: interval.upperBound, before: before, limit: limit)
+    }
+
     public func speakerPresentations(from: Date, to: Date, before: String? = nil, limit: Int = 32) async throws -> CompanionSpeakerPage {
         try CompanionBounds.date(from); try CompanionBounds.date(to)
         guard from <= to, (1...64).contains(limit) else { throw CompanionError.invalidPayload }

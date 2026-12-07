@@ -6,6 +6,46 @@ import XCTest
 @testable import App
 
 final class CompanionOfflineSpeakerPagingTests: XCTestCase {
+    func testLiveAllHistoryPagesRetainedTurnsWhileDisconnected() async throws {
+        let fixture = try await Fixture.make()
+        let older = try await fixture.publish(offset: 0, text: "An earlier conversation")
+        let newer = try await fixture.publish(offset: 10, text: "A later conversation")
+        try await fixture.indexAndRemoveLegacyFiles([older.jobID, newer.jobID])
+        try await fixture.owner.configure(nil)
+
+        let to = fixture.time.addingTimeInterval(20)
+        let first = try await fixture.owner.speakerHistory(from: .distantPast, to: to, limit: 1)
+        XCTAssertEqual(first.items.map(\.jobID), [newer.jobID])
+        let next = try XCTUnwrap(first.nextCursor)
+        let second = try await fixture.owner.speakerHistory(from: .distantPast, to: to, before: next, limit: 1)
+        XCTAssertEqual(second.items.map(\.jobID), [older.jobID])
+        XCTAssertNil(second.nextCursor)
+
+        let empty = try await fixture.owner.speakerHistory(from: .distantPast, to: Date(timeIntervalSince1970: 0))
+        XCTAssertTrue(empty.items.isEmpty)
+        XCTAssertFalse(empty.incomplete)
+        do {
+            _ = try await fixture.owner.speakerPresentations(from: .distantPast, to: to)
+            XCTFail("External speaker queries still require valid timestamps")
+        } catch CompanionError.invalidPayload {}
+        try await fixture.close()
+    }
+
+    func testSpeakerHistoryIntersectsTheExactTimestampDomain() throws {
+        let epoch = Date(timeIntervalSince1970: 0)
+        let upper = Date(timeIntervalSince1970: 253_402_300_000)
+        let range = try XCTUnwrap(CompanionBounds.speakerHistoryInterval(from: epoch, to: upper))
+        XCTAssertEqual(range.lowerBound.timeIntervalSinceReferenceDate, epoch.timeIntervalSinceReferenceDate.nextUp)
+        XCTAssertEqual(range.upperBound.timeIntervalSinceReferenceDate, upper.timeIntervalSinceReferenceDate.nextDown)
+        XCTAssertNoThrow(try CompanionBounds.date(range.lowerBound))
+        XCTAssertNoThrow(try CompanionBounds.date(range.upperBound))
+        XCTAssertNil(try CompanionBounds.speakerHistoryInterval(from: upper, to: upper))
+        XCTAssertThrowsError(try CompanionBounds.speakerHistoryInterval(from: upper, to: epoch))
+        XCTAssertThrowsError(try CompanionBounds.speakerHistoryInterval(from: Date(timeIntervalSinceReferenceDate: .infinity), to: upper))
+        let precise = Date(timeIntervalSinceReferenceDate: 0.123456789)
+        XCTAssertEqual(try CompanionBounds.speakerHistoryInterval(from: .distantPast, to: precise)?.upperBound, precise)
+    }
+
     func testDisconnectedCompletedEnrichmentOwnsRepairButQueuedWorkDoesNot() async throws {
         let fixture = try await Fixture.make()
         let completed = try await fixture.publish(offset: 0, text: "Retained completed recording")

@@ -35,6 +35,12 @@ reads validated retained labels even when its transport is unconfigured or offli
 disconnecting does not erase saved corrections or activate a connection.
 
 Live's `LiveTranscriptProjection` orders saved turns and recordings newest first.
+`LiveTranscriptFeed` folds adjacent waiting recordings for display and exposes exact
+row IDs for the latest readable saved words and refined words. Every recording
+remains addressable. Checking for earlier words uses the existing native cursors,
+at most three pages per user action, and obeys the same source and display fences.
+`LiveTranscriptReadingViewTests` exercises the dashboard in a window that is never
+shown. Its optional PNG export uses authored recordings.
 Exact first-pass row proofs collapse repeated batch text into a full-original
 disclosure; pending and unmatched rows stay visible, and time/text similarity never
 links recordings or speakers. Anonymous cluster labels are scoped to their job;

@@ -2630,7 +2630,7 @@ public actor AppCoordinator {
         return LiveContextSearchService(database: services.database, audio: queries, adapter: adapter,
             recall: recall, markers: markers, captureState: { try await self.captureCommandState() },
             speakerPage: { from, to, cursor, limit in
-                try await self.companion().speakerPresentations(from: from, to: to, before: cursor, limit: limit)
+                try await self.companion().speakerHistory(from: from, to: to, before: cursor, limit: limit)
             }, speaker: { try await self.companion().speakerPresentation(jobID: $0) },
             contextRanges: try await contextRanges(),
             turn: { try await self.companion().resolveTurn($0) },

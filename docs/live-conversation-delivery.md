@@ -1,6 +1,6 @@
 # Live conversation delivery
 
-6 December 2026
+7 December 2026
 
 The first release must show words from the microphone and permitted Mac audio
 while recording continues. A broken quality worker or a long transcription
@@ -21,6 +21,25 @@ speech onset to the first visible words for each source at p95 under two
 seconds with 500 pending recordings and a failed quality worker. Report missing
 previews and cold, warm, rollover and fallback cases separately. Check eligible
 saved drafts become searchable within two seconds of recording commit.
+
+## 7 December · Reading transcription progress
+
+The installed dashboard showed a new card for each 15-second recording. A recent
+recording could have saved words even while earlier recordings were still waiting.
+The repair groups consecutive waiting recordings and keeps each one's playback
+and screen actions in the disclosure. The newest saved words and newest refined
+words are computed from readable passages in the presented history. The arrow
+goes to the exact passage and holds the reading position. Likely silence has
+its own expandable line. Opening a group preserves its individual recordings
+through unrelated screen updates. **Return to live**
+resumes following. When the loaded page has no words, **Find earlier words**
+checks up to three older pages per click using the existing cursors.
+
+The all-history view also used the year 1 as its lower bound. The speaker
+catalogue rejected that date before reading its saved turns, which could produce
+an orange refresh warning even with valid local history. Live and local speaker
+search now intersect the requested dates with the catalogue's supported range.
+The external command continues to validate the dates it receives.
 
 ## How a recording becomes searchable
 

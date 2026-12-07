@@ -1,10 +1,16 @@
 # Updates and changelog
 
-Last updated 6 December 2026.
+Last updated 7 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
 ## Unreleased
+
+### 2026-12-07 — Following the conversation in Live
+
+- Group consecutive recordings waiting for words into an expandable line. Quiet stretches have their own **Likely silence** line. Open either to play a particular recording or see its screens.
+- Jump to the latest saved words by recording time. The link identifies a draft, refined passage or reviewed passage. Preparation details show the latest refined words and the outstanding queue. When a page contains only waiting audio, an explicit action checks further back.
+- Repair the all-history date range used by Live and saved speaker search. Retained speaker turns can be read while the companion is disconnected. [Delivery journal](docs/live-conversation-delivery.md)
 
 ### 2026-12-06 — Live conversation on both audio tracks
 

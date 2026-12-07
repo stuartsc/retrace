@@ -124,7 +124,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
 
     @Published private(set) var transcripts: [AudioTranscription] = []
     @Published private(set) var speakers: [CompanionSpeakerPresentation] = []
-    @Published private(set) var transcriptItems: [LiveTranscriptItem] = []
+    @Published private(set) var transcriptFeed = LiveTranscriptFeed()
+    var transcriptItems: [LiveTranscriptItem] { transcriptFeed.items }
+    @Published private(set) var isFindingEarlierSavedWords = false
+    private var earlierWordsTask: Task<LiveTranscriptFeed.SavedWords?, Never>?
     @Published private(set) var turnsTruncated = false
     @Published private(set) var audioScanIncomplete = false
     @Published private(set) var speakerCoverageIncomplete = false
@@ -193,6 +196,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
     var canLoadOlder: Bool {
         nextCursor != nil || speakerCursor != nil
     }
+    var canFindEarlierSavedWords: Bool {
+        active && presentationReady &&
+            ((nextCursor != nil && audioError == nil) || (speakerCursor != nil && speakerError == nil))
+    }
     var selectedInterval: DateInterval? {
         if let selectedTurn { return .init(start: selectedTurn.approximateStart, end: selectedTurn.approximateEnd) }
         return selectedAudio.map { .init(start: $0.startTime, end: max($0.endTime, $0.startTime.addingTimeInterval(0.001))) }
@@ -223,6 +230,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
 
     deinit {
         eventRefreshTask?.cancel()
+        earlierWordsTask?.cancel()
         task?.cancel()
         if let observationID { observationOwner?.removeInvalidationObserver(observationID) }
         if let speakerObservationID { speakerObservationOwner?.removeSpeakerChangeObserver(speakerObservationID) }
@@ -246,7 +254,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
             let reader = try await coordinator.getLiveAudioContextReader()
             return try await reader.getContextEntry(id: id)
         }, loadSpeakers: { interval, cursor in
-            try await coordinator.companion().speakerPresentations(from: interval.start, to: interval.end, before: cursor, limit: 16)
+            try await coordinator.companion().speakerHistory(from: interval.start, to: interval.end, before: cursor, limit: 16)
         }, resolveTurn: { try await coordinator.companion().resolveTurn($0) },
            readSpeaker: { try await coordinator.companion().speakerPresentation(jobID: $0) },
            speakerChanges: { try await coordinator.companion() }, referenceRecordings: { rows in
@@ -401,13 +409,14 @@ final class LiveContextWorkspaceModel: ObservableObject {
         requestRevision &+= 1
         screenReadRevision &+= 1
         task?.cancel()
+        earlierWordsTask?.cancel()
         isLoading = active
         if clear {
             presentationReady = false
             needsResumeValidation = false
             selectedExternalAudio = nil
             transcripts = []; screens = []; nextCursor = nil
-            speakers = []; speakerCursor = nil; transcriptItems = []; selectedTurn = nil
+            speakers = []; speakerCursor = nil; transcriptFeed = LiveTranscriptFeed(); selectedTurn = nil
             hasPublishedTranscript = false
             recordingReferences = []
             audioScanIncomplete = false
@@ -596,6 +605,48 @@ final class LiveContextWorkspaceModel: ObservableObject {
         await refresh(loadOlder: true)
     }
 
+    /// An explicit request follows the same cursors as scrolling. A quiet day
+    /// must never turn opening Live, or asking once, into an archive scan.
+    func findEarlierSavedWords() async -> LiveTranscriptFeed.SavedWords? {
+        guard active, presentationReady, !Task.isCancelled else { return nil }
+        if let words = transcriptFeed.latestSavedWords { return words }
+
+        let owner: Task<LiveTranscriptFeed.SavedWords?, Never>
+        let created: Bool
+        if let earlierWordsTask {
+            owner = earlierWordsTask
+            created = false
+        } else {
+            guard canFindEarlierSavedWords else { return nil }
+            pauseFollowing()
+            let token = generation, epoch = sourceEpoch
+            isFindingEarlierSavedWords = true
+            owner = Task { [weak self] in
+                guard let self else { return nil }
+                defer { self.earlierWordsTask = nil; self.isFindingEarlierSavedWords = false }
+                for _ in 0..<3 {
+                    guard self.canPublish(generation: token, epoch: epoch), self.canFindEarlierSavedWords else { return nil }
+                    let audio = self.nextCursor, speaker = self.speakerCursor
+                    let readingAudio = audio != nil && self.audioError == nil
+                    let readingSpeakers = speaker != nil && self.speakerError == nil
+                    await self.refresh(loadOlder: true)
+                    guard self.canPublish(generation: token, epoch: epoch), self.presentationReady else { return nil }
+                    if let words = self.transcriptFeed.latestSavedWords { return words }
+                    guard !(readingAudio && self.audioError != nil), !(readingSpeakers && self.speakerError != nil),
+                          self.nextCursor != audio || self.speakerCursor != speaker else { return nil }
+                    await Task.yield()
+                }
+                return nil
+            }
+            earlierWordsTask = owner
+            created = true
+        }
+        let token = generation, epoch = sourceEpoch
+        let found = await withTaskCancellationHandler { await owner.value } onCancel: { if created { owner.cancel() } }
+        guard canPublish(generation: token, epoch: epoch), presentationReady, found == transcriptFeed.latestSavedWords else { return nil }
+        return found
+    }
+
     /// Retry only the typed pre-query mutex admission failure. Other failures
     /// retain their category, and owner cancellation interrupts the short waits.
     private nonisolated static func readAudioPage(
@@ -756,11 +807,12 @@ final class LiveContextWorkspaceModel: ObservableObject {
     }
 
     private func projectTranscript() {
-        guard let interval else { transcriptItems = []; return }
+        guard let interval else { transcriptFeed = LiveTranscriptFeed(); return }
         let projection = LiveTranscriptProjection.make(recordings: transcripts, speakers: speakers, interval: interval,
             recordingReferences: recordingReferences,
             maximumTurns: max(500, speakers.reduce(0) { $0 + $1.enhancement.turns.count }))
-        transcriptItems = projection.items; turnsTruncated = projection.truncated
+        transcriptFeed = LiveTranscriptFeed(items: projection.items, previous: transcriptFeed)
+        turnsTruncated = projection.truncated
         hasPublishedTranscript = true
         transcriptRevision &+= 1
     }

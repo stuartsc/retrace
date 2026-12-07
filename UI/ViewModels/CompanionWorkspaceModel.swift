@@ -107,7 +107,7 @@ final class CompanionWorkspaceModel: ObservableObject {
             // speaker evidence is readable. The App-owned catalog applies current
             // source/policy checks without activating a companion connection.
             guard let interval, status.state != .closed else { presentations = []; selectedPresentation = nil; return }
-            let page = try await owner.speakerPresentations(from: interval.start, to: interval.end, limit: 32)
+            let page = try await owner.speakerHistory(from: interval.start, to: interval.end, limit: 32)
             try Task.checkCancellation()
             guard generation == token else { return }
             presentations = page.items

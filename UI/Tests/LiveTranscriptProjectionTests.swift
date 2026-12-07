@@ -65,6 +65,27 @@ final class LiveTranscriptProjectionTests: XCTestCase {
         XCTAssertEqual(projection.items.compactMap(\.original).first?.presentation.firstPassText, original.text)
     }
 
+    func testProgressTargetsVisibleRefinedTurnsOrTheWholeSavedTranscriptWhenThereAreNoTurns() throws {
+        let original = row(1, text: "First pass words", offset: 0)
+        let laterWaiting = row(2, text: "", offset: 8)
+        let interval = DateInterval(start: time, duration: 20)
+        let savedTurns = try speaker(original: original, offsets: [(1, 3), (5, 7)])
+        let turns = LiveTranscriptProjection.make(recordings: [laterWaiting, original], speakers: [savedTurns],
+            interval: interval, recordingReferences: savedTurns.firstPassReferences)
+        let feed = LiveTranscriptFeed(items: turns.items)
+        let newestTurn = try XCTUnwrap(turns.items.compactMap(\.turn).first)
+        XCTAssertEqual(feed.latestSavedWords?.id, newestTurn.id)
+        XCTAssertEqual(feed.latestCompleted?.recordingTime, time.addingTimeInterval(5))
+        XCTAssertNil(feed.latestDraft, "The first-pass disclosure is not a separate visible passage")
+
+        let recordingOnly = try speaker(original: original, offsets: [])
+        let whole = LiveTranscriptProjection.make(recordings: [laterWaiting, original], speakers: [recordingOnly],
+            interval: interval, recordingReferences: recordingOnly.firstPassReferences)
+        let wholeFeed = LiveTranscriptFeed(items: whole.items)
+        XCTAssertEqual(wholeFeed.latestCompleted?.id, try XCTUnwrap(whole.items.compactMap(\.original).first).id)
+        XCTAssertEqual(wholeFeed.latestSavedWords?.stage, .verified)
+    }
+
     func testPartialRefinementKeepsFullOriginalRecordingVisible() throws {
         let original = row(1, text: "Original contains a later sentence", offset: 0)
         let full = try speaker(original: original, offsets: [(0, 2)])
