@@ -908,13 +908,15 @@ public actor AppCoordinator {
                 lastInterval = interval.id
                 if !interval.mediaCoverageReady { _ = try await services.database.prepareAudioPrivacyMedia(id: interval.id) }
                 if interval.state == .deletedInterval {
-                    if !current.remoteReceived, current.verifiedLocalParts.contains(.stagedAudio), current.interval.mediaCoverageReady,
-                       current.remainingMediaPaths == 0, let peer = current.remotePeer, let settings = companionSettingsOwner,
-                       let store = try? await services.database.activityStoreID(),
-                       let cuts = try? await services.database.compactErasedSourceSamples(interval.id),
-                       let whole = try? await services.database.erasedWholeAudioObjects(interval.id),
-                       let receipt = try? await settings.deliverErasure(current, sourceStore: store, ranges:cuts,wholeObjects:whole) {
-                        try await services.database.noteRemoteErasure(id: interval.id, peer: peer, receipt: receipt)
+                    if !current.remoteReceived, let peer = current.remotePeer, let settings = companionSettingsOwner,
+                       let store = try? await services.database.activityStoreID() {
+                        // The first tombstone revokes remote work immediately. Later calls add proved sample cuts.
+                        let cuts = try? await services.database.compactErasedSourceSamples(interval.id)
+                        let whole = try? await services.database.erasedWholeAudioObjects(interval.id)
+                        if let receipt = try? await settings.deliverErasure(current, sourceStore: store, ranges: cuts ?? [],
+                            wholeObjects: whole ?? [], sourceInventoryAvailable: cuts != nil && whole != nil) {
+                            try await services.database.noteRemoteErasure(id: interval.id, peer: peer, receipt: receipt)
+                        }
                     }
                     if !isRunning, !current.transcriptPagesClean {
                         _ = try? await services.database.retireConfirmedAudioText(id: interval.id)

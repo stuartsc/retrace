@@ -70,11 +70,6 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerRep
             let startMilliseconds: Int64
             let endMilliseconds: Int64
         }
-        struct Checkpoint: Decodable { let busy: Int; let log: Int; let checkpointed: Int; let walBytes: Int64 }
-        struct Receipt: Decodable {
-            let version: Int; let intervalID: UUID; let sourceStoreID: UUID; let state: String
-            let commandSHA256: String; let checkpoint: Checkpoint?
-        }
         guard wholeObjects.count<=512, wholeObjects.allSatisfy({ (try? CompanionBounds.digest($0)) != nil }),
               ranges.count<=512, ranges.allSatisfy({ $0.nativeStoreID==store && $0.identity.isValid }) else { throw CompanionError.invalidPayload }
         let cuts=ranges.map { Cut(track:$0.source,generation:$0.identity.recordingGeneration,continuity:$0.identity.continuityID,
@@ -83,10 +78,19 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerRep
         let digest = CompanionWire.digest(body)
         let (_, data) = try await send("POST", resource: "deleted-intervals", id: digest,
                                        body: body, maximum: 4_096, accepted: [200])
+        return try Self.checkedErasureReceipt(data, id: id, store: store, digest: digest, complete: sourceCoverageComplete)
+    }
+
+    static func checkedErasureReceipt(_ data: Data, id: UUID, store: UUID, digest: String, complete: Bool) throws -> AudioErasureRemoteReceipt? {
+        struct Checkpoint: Decodable { let busy: Int; let log: Int; let checkpointed: Int; let walBytes: Int64 }
+        struct Receipt: Decodable {
+            let version: Int; let intervalID: UUID; let sourceStoreID: UUID; let state: String
+            let commandSHA256: String; let checkpoint: Checkpoint?
+        }
         let receipt = try JSONDecoder().decode(Receipt.self, from: data)
         guard receipt.version == 1, receipt.intervalID == id, receipt.sourceStoreID == store,
               receipt.commandSHA256 == digest else { throw CompanionError.transportRejected }
-        if receipt.state == "cleanupPending" { return nil }
+        if receipt.state == "cleanupPending" || (receipt.state == "erased" && !complete) { return nil }
         guard receipt.state == "erased", let check = receipt.checkpoint else { throw CompanionError.transportRejected }
         let result = AudioErasureRemoteReceipt(commandSHA256: digest, replySHA256: CompanionWire.digest(data), busy: check.busy,
                                                log: check.log, checkpointed: check.checkpointed, walBytes: check.walBytes)

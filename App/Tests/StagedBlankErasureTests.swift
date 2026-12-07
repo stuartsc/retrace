@@ -205,4 +205,15 @@ final class StagedBlankErasureTests: XCTestCase {
         let stored = try Data(contentsOf: VerifiedBlankAudioStore(root: root).media(recorded.id))
         XCTAssertTrue(try ExactAudioDecoder.hasDigitalZeroPCM(stored, expectedFrames: 240_000))
     }
+
+    func testProgressiveRemoteTombstoneCannotAcknowledgeBeforeStagingAndSampleInventoryAreVerified() throws {
+        let id = UUID(), store = UUID(), digest = String(repeating: "a", count: 64)
+        let reply = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "intervalID": id.uuidString, "sourceStoreID": store.uuidString,
+            "state": "erased", "commandSHA256": digest, "checkpoint": ["busy": 0, "log": 0, "checkpointed": 0, "walBytes": 0]
+        ])
+        XCTAssertNil(try CompanionHTTPTransport.checkedErasureReceipt(reply, id: id, store: store, digest: digest, complete: false))
+        let receipt = try CompanionHTTPTransport.checkedErasureReceipt(reply, id: id, store: store, digest: digest, complete: true)
+        XCTAssertEqual(receipt?.verified, true)
+    }
 }
