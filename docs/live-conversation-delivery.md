@@ -41,6 +41,18 @@ an orange refresh warning even with valid local history. Live and local speaker
 search now intersect the requested dates with the catalogue's supported range.
 The external command continues to validate the dates it receives.
 
+The offscreen fixture renders the native dashboard with a live microphone draft
+and two fictional saved passages from different sources. It uses a private window
+that never becomes visible or key. The first test run found that AppKit withheld
+SwiftUI's virtual accessibility buttons from that window. Vision read the live,
+draft and refined lines from the rendered pixels. The native fixture then invoked
+the actions attached to the mounted buttons. It confirmed that the arrow brought
+an offscreen passage into view, its position stayed within one point when fresh
+audio arrived, and **Return to live** reached the newest recording. A separate
+check read two pages of retained speaker turns from private SQLite with the
+companion disconnected. Physical mouse, VoiceOver and live first-paint timing
+require a visible session. [Native dashboard preview](fixtures/live-transcript-reading/live-transcript-reading.png)
+
 ## How a recording becomes searchable
 
 ```mermaid

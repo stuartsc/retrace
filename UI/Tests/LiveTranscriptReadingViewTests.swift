@@ -3,6 +3,7 @@ import AppKit
 import Database
 import Shared
 import SwiftUI
+import Vision
 import XCTest
 @testable import Retrace
 
@@ -56,10 +57,15 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         await model.refresh()
 
         _ = NSApplication.shared
-        let controller = NSHostingController(rootView: view.frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(12).background(Color.retraceBackground).environment(\.colorScheme, .dark))
-        let window = NSWindow(contentRect: .init(origin: .zero, size: size),
-                              styleMask: [.borderless], backing: .buffered, defer: true)
+        let content = view.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(12).background(Color.retraceBackground).environment(\.colorScheme, .dark)
+        #if DEBUG
+        let controller = NSHostingController(rootView: content.environment(\.observesTranscriptControlActions, true))
+        #else
+        let controller = NSHostingController(rootView: content)
+        #endif
+        let window = HiddenTranscriptWindow(contentRect: .init(origin: .zero, size: size),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentViewController = controller
@@ -78,19 +84,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         }
 
         typealias AX = LiveContextNativeViewTests
-        func elements(_ id: String) -> [NSObject] {
-            AX.accessibleElements(in: host).filter {
-                (AX.modernAttribute("accessibilityIdentifier", of: $0) as? String) == id
-            }
-        }
-        func group() -> NSObject? {
-            elements("live-waiting-recordings").first { AX.accessibleText($0).contains("3 saved recordings") }
-        }
-        func read(_ object: NSObject?) -> String { object.map(AX.accessibleText) ?? "" }
-        func press(_ object: NSObject?, called label: String) throws {
-            let object = try XCTUnwrap(object, label)
-            XCTAssertTrue(try AX.accessiblePressAction(object, label: label)(), label)
-        }
+        let surface = ReadingSurface(host: host)
         func settle(_ description: String, until predicate: () -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             repeat {
@@ -105,32 +99,44 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         }
 
         try await settle("Collapsed waiting run and latest saved words must be present") {
-            model.presentationReady && read(group()).contains("Collapsed") &&
-                !elements("live-latest-saved-words").isEmpty && !elements("live-latest-saved-words-row").isEmpty
+            model.presentationReady && AX.accessibleElements(in: host).contains {
+                AX.accessibleText($0).contains("The green notebook is ready.")
+            }
         }
-        XCTAssertTrue(model.followingLive)
-        XCTAssertTrue(read(group()).contains("2 waiting for words"))
-        XCTAssertTrue(read(group()).contains("1 for review"))
-        XCTAssertEqual(elements("live-waiting-recordings").count, 2, "Words separate the newer and older waiting runs")
-        XCTAssertEqual(model.transcriptFeed.latestSavedWords?.id, "recording:microphone:3")
-        let labels = AX.accessibleElements(in: host).map(AX.accessibleText).joined(separator: "\n")
-        for phrase in ["Let’s open the next page.", "The green notebook is ready.", "I’ll check the figures this afternoon.", "Microphone", "Mac audio"] {
-            XCTAssertTrue(labels.contains(phrase), "Missing from the actual dashboard: \(phrase)")
-        }
-        XCTAssertTrue(labels.localizedCaseInsensitiveContains("refined"), "The latest saved words must show their stage")
-
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let bitmap = try surface.bitmap()
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         XCTAssertGreaterThanOrEqual(bitmap.pixelsWide, Int(size.width))
         XCTAssertGreaterThan(png.count, 16_000, "The rendered dashboard must contain readable content")
         try exportIfRequested(png)
-
-        try press(group(), called: "Show the saved recordings")
-        try await settle("Disclosure exposes separate actions for both sources") {
-            read(group()).contains("Expanded") && AX.accessibleElements(in: host).filter {
-                AX.accessibleText($0).contains("Play recording from")
-            }.count >= 5
+        let shown = try surface.text(in: bitmap)
+        let text = shown.joined(separator: "\n")
+        for phrase in ["2 waiting for words", "1 for review", "1 saved recording", "green notebook", "check the figures",
+                       "Microphone", "Mac audio", "Refined", "Latest saved words", "next page"] {
+            XCTAssertTrue(text.localizedCaseInsensitiveContains(phrase), "Missing rendered text: \(phrase). Found: \(text)")
+        }
+        XCTAssertTrue(model.followingLive)
+        let observer = try XCTUnwrap(AX.nativeDescendants(host).compactMap { $0 as? LiveContextScrollInteractionObserver.ObserverView }.first)
+        let scroll = try XCTUnwrap(NativeLiveTranscriptGeometry.scroll(in: host, observer: observer,
+            expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
+        func rowIDs() -> [String] { NativeLiveTranscriptGeometry.renderedRows(in: scroll)?.map(\.id) ?? [] }
+        func hasExpandedMembers() -> Bool {
+            Set(["recording:microphone:6", "recording:system:5", "recording:microphone:4"]).isSubset(of: rowIDs())
+        }
+        XCTAssertEqual(rowIDs(), model.transcriptFeed.rows.map(\.id), "Both waiting runs should open collapsed")
+        XCTAssertEqual(model.transcriptFeed.latestSavedWords?.id, "recording:microphone:3")
+        #if DEBUG
+        func trigger(_ controlID: String) throws {
+            let witnesses = AX.nativeDescendants(host).compactMap { $0 as? TranscriptControlActionWitness.WitnessView }
+            let control = try XCTUnwrap(witnesses.first { $0.controlID == controlID && $0.window === window },
+                "The same mounted native button must supply its action: \(controlID)")
+            let action = try XCTUnwrap(control.controlAction)
+            action()
+            XCTAssertFalse(window.isVisible)
+            XCTAssertFalse(NSApp.isActive)
+        }
+        try trigger(try XCTUnwrap(model.transcriptFeed.rows.first?.id))
+        try await settle("Disclosure exposes each waiting recording and its original source") {
+            hasExpandedMembers() && !model.followingLive
         }
         let frame = FrameReference(id: .init(value: 42), timestamp: referenceTime,
             segmentID: .init(value: 100), frameIndexInSegment: 0,
@@ -142,21 +148,24 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         await fixture.setScreen(nil)
         changes.invalidate(.init(.init(targets: [.frame(frame.id.value)])))
         try await settle("An unrelated screen change retires its evidence while preserving the open recordings") {
-            model.sourceInvalidationRevision != oldRevision && model.screens.isEmpty && read(group()).contains("Expanded")
+            model.sourceInvalidationRevision != oldRevision && model.screens.isEmpty && hasExpandedMembers()
         }
-        window.setContentSize(.init(width: size.width + 24, height: 560))
+        window.setContentSize(.init(width: size.width + 24, height: 480))
         host.layoutSubtreeIfNeeded()
-        let observer = try XCTUnwrap(AX.nativeDescendants(host).compactMap { $0 as? LiveContextScrollInteractionObserver.ObserverView }.first)
-        let scroll = try XCTUnwrap(NativeLiveTranscriptGeometry.scroll(in: host, observer: observer,
-            expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
         let document = try XCTUnwrap(scroll.documentView)
         XCTAssertGreaterThan(document.bounds.height, scroll.contentView.bounds.height, "Exercise an overflowing native document")
-        try press(elements("live-latest-saved-words").first, called: "Jump to latest saved words")
-        try await settle("Jump reaches the saved recording and offers Return to live") {
-            let words = NativeLiveTranscriptGeometry.renderedRows(in: scroll)?.first { $0.id == "recording:microphone:3" }
-            return !model.followingLive && !elements("live-return-to-live").isEmpty &&
-                words.map { $0.frame.intersects(scroll.documentVisibleRect) } == true
+        let top = document.isFlipped ? document.bounds.minY : document.bounds.maxY - scroll.contentView.bounds.height
+        document.scroll(.init(x: 0, y: top))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        func canSeeWords() -> Bool {
+            NativeLiveTranscriptGeometry.renderedRows(in: scroll)?.contains {
+                $0.id == "recording:microphone:3" && $0.frame.intersects(scroll.documentVisibleRect)
+            } == true
         }
+        try await settle("The target must begin outside the viewport") { !canSeeWords() }
+        XCTAssertTrue(try surface.text(in: surface.bitmap()).contains { $0.localizedCaseInsensitiveContains("Latest saved words") })
+        try trigger("live-latest-saved-words")
+        try await settle("The jump brings the saved recording into the viewport") { canSeeWords() && !model.followingLive }
         let pinned = model.transcripts.map(\.id)
         let pinnedAnchor = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll,
             expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
@@ -164,18 +173,22 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         await model.refresh(forceAfterJoin: true)
         XCTAssertEqual(model.transcripts.map(\.id), pinned)
         try await settle("New content leaves the existing recordings in place") {
-            read(elements("live-return-to-live").first).contains("New content")
+            model.hasNewerContent
         }
         let retained = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll,
             expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
         XCTAssertEqual(retained.itemID, pinnedAnchor.itemID)
         XCTAssertEqual(retained.offsetY, pinnedAnchor.offsetY, accuracy: 1, "An arrival must leave the words in place")
-        try press(elements("live-return-to-live").first, called: "Return to live")
+        XCTAssertTrue(try surface.text(in: surface.bitmap()).contains { $0.localizedCaseInsensitiveContains("Return to live") })
+        try trigger("live-return-to-live")
         try await settle("Return to live shows the arrival and collapses waiting recordings") {
-            model.followingLive && model.transcripts.first?.id == 7 && read(group()).contains("Collapsed") &&
+            model.followingLive && model.transcripts.first?.id == 7 && !hasExpandedMembers() &&
                 NativeLiveTranscriptGeometry.isAtNewestEnd(scroll, tolerance: 1)
         }
         XCTAssertEqual(playback.state.phase, .idle)
+        #else
+        throw XCTSkip("The dashboard pixels were verified. Headless control actions use the debug-only native witness.")
+        #endif
     }
 
     private func exportIfRequested(_ png: Data) throws {
@@ -189,6 +202,39 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
             throw ReadingFixtureError.exportDirectory
         }
         try png.write(to: directory.appendingPathComponent("live-transcript-reading.png"), options: .atomic)
+    }
+}
+
+/// Never allow a local test gesture to bring a window forward or take the keyboard.
+@MainActor
+private final class HiddenTranscriptWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
+        guard place == .out else { XCTFail("Offscreen verification must never show a window"); return }
+        super.order(place, relativeTo: otherWin)
+    }
+}
+
+@MainActor
+private struct ReadingSurface {
+    let host: NSView
+
+    func bitmap() throws -> NSBitmapImageRep {
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        return bitmap
+    }
+
+    // Unordered windows do not expose SwiftUI's virtual AX buttons. Read only the privately
+    // rendered bitmap. No display capture, pointer movement or system-level input is involved.
+    func text(in bitmap: NSBitmapImageRep) throws -> [String] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([request])
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
     }
 }
 

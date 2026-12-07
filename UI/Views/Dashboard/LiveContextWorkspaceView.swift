@@ -529,7 +529,7 @@ struct LiveContextWorkspaceView: View {
                         Label("Following live", systemImage: "arrow.up.to.line")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
-                        Button {
+                        LiveTranscriptButton("live-return-to-live") {
                             playback.stop(reason: .selectionChanged)
                             companion.stopPlayback()
                             presenter.close(model: evidence)
@@ -545,7 +545,7 @@ struct LiveContextWorkspaceView: View {
                 }
                 if let target = model.transcriptFeed.latestSavedWords {
                     let stage = target.isProvisional ? "Draft" : target.stage == .resolved ? "Reviewed" : "Refined"
-                    Button {
+                    LiveTranscriptButton("live-latest-saved-words") {
                         guard isVisible, canPresentEvidence else { return }
                         model.pauseFollowing()
                         proxy.scrollTo(target.id, anchor: .top)
@@ -706,7 +706,7 @@ struct LiveContextWorkspaceView: View {
                         guard requestedOlderRecordings, isVisible, canPresentEvidence else { return }
                         // A collapsed run can leave this footer in view across many
                         // pages. Read one bounded page per user scroll or click.
-                        await model.loadOlderIfNeeded()
+                        await model.loadOlderIfNeeded(near: model.transcriptFeed.rows.last?.lastItemID)
                         if !Task.isCancelled { requestedOlderRecordings = false }
                     }
                 }
@@ -741,7 +741,7 @@ struct LiveContextWorkspaceView: View {
         let sameDay = Calendar.current.isDate(run.startTime, inSameDayAs: run.endTime)
         let end = run.endTime.formatted(date: sameDay ? .omitted : .abbreviated, time: .standard)
         let label = "\(count) saved \(count == 1 ? "recording" : "recordings")"
-        return Button {
+        return LiveTranscriptButton(run.id) {
             model.pauseFollowing()
             if expanded { expandedWaitingRuns.remove(run.id) }
             else { expandedWaitingRuns.insert(run.id) }
@@ -786,7 +786,7 @@ struct LiveContextWorkspaceView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(selected ? Color.retraceAccent : Color.secondary)
                 .help("Show recorded screens during this audio entry")
-                Text(row.source.displayName).font(.caption.weight(.medium))
+                Text(LiveSourcePresentation.name(row.source)).font(.caption.weight(.medium))
                 Spacer(minLength: 0)
                 if request.hasAudioPath {
                     Button {
@@ -897,7 +897,7 @@ struct LiveContextWorkspaceView: View {
             }
             Text(item.turn.text).font(.body).lineSpacing(2).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text("\(item.presentation.enhancement.captureTrack.displayName) · \(item.statusText)")
+            Text("\(LiveSourcePresentation.name(item.presentation.enhancement.captureTrack)) · \(item.statusText)")
                 .font(.caption2).foregroundStyle(.secondary)
         }
         .background(selected ? Color.retraceAccent.opacity(0.07) : Color.clear)

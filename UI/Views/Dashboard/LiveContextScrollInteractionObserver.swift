@@ -1,6 +1,73 @@
 import AppKit
 import SwiftUI
 
+/// Headless tests may exercise the very same mounted control action, including its real scroll proxy.
+/// A release uses the ordinary SwiftUI button. Nothing registers while reading a normal debug dashboard.
+struct LiveTranscriptButton<Label: View>: View {
+    let id: String
+    let action: () -> Void
+    let label: Label
+    #if DEBUG
+    @Environment(\.observesTranscriptControlActions) private var observesActions
+    #endif
+
+    init(_ id: String, action: @escaping () -> Void, @ViewBuilder label: () -> Label) {
+        self.id = id
+        self.action = action
+        self.label = label()
+    }
+
+    var body: some View {
+        let button = Button(action: action) { label }
+        #if DEBUG
+        if observesActions {
+            button.background(TranscriptControlActionWitness(id: id, action: action))
+        } else {
+            button
+        }
+        #else
+        button
+        #endif
+    }
+}
+
+#if DEBUG
+private struct ObserveTranscriptControlActions: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var observesTranscriptControlActions: Bool {
+        get { self[ObserveTranscriptControlActions.self] }
+        set { self[ObserveTranscriptControlActions.self] = newValue }
+    }
+}
+
+struct TranscriptControlActionWitness: NSViewRepresentable {
+    let id: String
+    let action: () -> Void
+
+    final class WitnessView: NSView {
+        var controlID = ""
+        var controlAction: (() -> Void)?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> WitnessView {
+        let view = WitnessView()
+        view.setAccessibilityElement(false)
+        return view
+    }
+
+    func updateNSView(_ view: WitnessView, context: Context) {
+        view.controlID = id
+        view.controlAction = action
+    }
+
+    static func dismantleNSView(_ view: WitnessView, coordinator: ()) {
+        view.controlAction = nil
+        view.controlID = ""
+    }
+}
+#endif
+
 /// Native layout establishes initial following on macOS 13/14 too. The local
 /// input observer never consumes events or treats programmatic scrolls as reading.
 struct LiveContextScrollInteractionObserver: NSViewRepresentable {

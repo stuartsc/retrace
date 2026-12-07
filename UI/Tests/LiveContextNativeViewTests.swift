@@ -322,8 +322,13 @@ final class LiveContextNativeViewTests: XCTestCase {
         XCTAssertEqual(hosting.bounds.height, 760, accuracy: 1)
         let ids = model.transcriptItems.map(\.id)
         let displayed = NativeLiveTranscriptGeometry.identities(in: model)
+        let largestRun = try XCTUnwrap(model.transcriptFeed.rows.compactMap { row -> Int? in
+            if case .waiting(let run) = row { return run.recordings.count }
+            return nil
+        }.max())
         let disclosure = try XCTUnwrap(Self.accessibleElements(in: hosting).first {
-            Self.modernAttribute("accessibilityIdentifier", of: $0) as? String == "live-waiting-recordings"
+            Self.modernAttribute("accessibilityIdentifier", of: $0) as? String == "live-waiting-recordings" &&
+                Self.accessibleText($0).contains("\(largestRun) saved recordings")
         })
         XCTAssertTrue(try Self.accessiblePressAction(disclosure, label: "Expand pending recording history")())
         try await settle()
