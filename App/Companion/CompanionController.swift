@@ -14,6 +14,7 @@ public struct CompanionProcessingStatus: Sendable {
     public let phase: Phase
     public let worker: Worker
     public let oldestQueuedAt: Date?
+    public var repairNotice: String? = nil
     public var message: String {
         switch phase {
         case .waitingForRemote: return "Waiting for the other Mac"

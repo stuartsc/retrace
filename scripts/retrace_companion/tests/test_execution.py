@@ -61,6 +61,27 @@ class ExecutionTests(unittest.TestCase):
                     supervised(queue, {"jobID": self.job}, path)
             self.assertEqual(fault.exception.reason, "runtime_missing")
 
+    def test_repair_evidence_exit_codes_defer_one_job_without_a_host_fault(self):
+        from retrace_companion import local_job
+        from retrace_companion.contract import REPAIR_DEFERRAL_EXITS
+
+        grant(self.db, self.job, self.request())
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            binary = root / "bin" / "python"
+            binary.parent.mkdir()
+            for reason, code in REPAIR_DEFERRAL_EXITS.items():
+                with self.subTest(reason=reason):
+                    with patch.object(local_job, "main", side_effect=CompanionError(reason)), self.assertRaises(SystemExit) as exit:
+                        local_job.run()
+                    self.assertEqual(exit.exception.code, code)
+                    binary.write_text(f"#!/bin/sh\nexit {code}\n")
+                    binary.chmod(0o700)
+                    with patch("retrace_companion.execution.locked_runtime", return_value=(root, None)):
+                        with self.assertRaisesRegex(CompanionError, reason):
+                            supervised(SimpleNamespace(db=self.db, root=root), {"jobID": self.job}, root)
+                    self.assertTrue(permitted(self.db, self.job))
+
     def test_attempt_fencing_and_revoked_attempt_cannot_renew(self):
         grant(self.db, self.job, self.request())
         with self.assertRaises(CompanionError):

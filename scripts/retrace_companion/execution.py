@@ -19,7 +19,7 @@ import time
 from audio_worker.readiness import EXIT_CODES, REASONS, WorkerFault, locked_runtime
 
 from . import privacy
-from .contract import CompanionError, digest, shape
+from .contract import CompanionError, REPAIR_DEFERRAL_EXITS, digest, shape
 
 MAX_LEASE = 120
 MAX_ACTIVE_GRANTS = 256
@@ -254,6 +254,9 @@ def supervised(queue, work, outlook, *, speaker_fd=None):
         for reason, status in EXIT_CODES.items():
             if process.returncode == status:
                 raise WorkerFault(reason)
+        for reason, status in REPAIR_DEFERRAL_EXITS.items():
+            if process.returncode == status:
+                raise CompanionError(reason)
         if process.returncode != 0 or not permitted(queue.db, job_id):
             raise CompanionError("execution_failed")
         return decode(read_private(output, MAX_RESULT), MAX_RESULT)

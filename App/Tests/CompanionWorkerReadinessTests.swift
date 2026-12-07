@@ -39,6 +39,15 @@ final class CompanionWorkerReadinessTests: XCTestCase {
             XCTFail("Expected dependency mismatch")
         } catch let fault as CompanionLocalWorkerFault { XCTAssertEqual(fault, .dependencyMismatch) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: admitted.path))
+        for reason in [CompanionRepairDeferral.missingEvidence, .changedEvidence] {
+            try script("printf R\n/bin/dd bs=1 count=1 >/dev/null 2>/dev/null\nexit \(reason.rawValue)")
+            do {
+                _ = try await executor.execute(root: root, jobID: job, onAdmitted: admission)
+                XCTFail("Expected a recording-specific repair deferral")
+            } catch let deferred as CompanionRepairDeferral { XCTAssertEqual(deferred, reason) }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: admitted.path))
+            XCTAssertNil(CompanionLocalWorkerFault.exit(reason.rawValue))
+        }
         let output = root.appendingPathComponent("execution-results")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let data = Data("authored inference result".utf8)
@@ -52,7 +61,7 @@ final class CompanionWorkerReadinessTests: XCTestCase {
         XCTAssertEqual(result, data)
         XCTAssertTrue(FileManager.default.fileExists(atPath: admitted.path))
         let after = await governor.releases
-        XCTAssertEqual(after, 2)
+        XCTAssertEqual(after, 4)
     }
 }
 

@@ -799,6 +799,7 @@ struct LiveContextWorkspaceView: View {
                 }
                 if let progress = companion.processing {
                     Text(progress.message)
+                    if let notice = progress.repairNotice { Text(notice) }
                     Text(progress.worker == .thisMac ? "Quality worker on this Mac" : "Quality worker on the other Mac")
                     if let oldest = progress.oldestQueuedAt {
                         Text("Oldest quality job · \(Self.recordingDate(oldest))")

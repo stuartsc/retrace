@@ -3,6 +3,18 @@ import Darwin
 import Dispatch
 import Shared
 
+enum CompanionRepairDeferral: Int32, Error, Sendable {
+    case missingEvidence = 25
+    case changedEvidence = 26
+
+    var message: String {
+        switch self {
+        case .missingEvidence: return "Further review is waiting for the original transcript and speaker timings."
+        case .changedEvidence: return "Further review is waiting for matching transcript and speaker timings."
+        }
+    }
+}
+
 public enum CompanionLocalWorkerFault: String, Error, Sendable {
     case runtimeMissing = "runtime_missing"
     case dependencyMismatch = "dependency_mismatch"
@@ -103,6 +115,7 @@ public struct CompanionLocalExecutor: Sendable {
                 }
                 await Self.join(child, pid: pid, stop: false)
                 if let fault = CompanionLocalWorkerFault.exit(child.terminationStatus) { throw fault }
+                if claimed, let deferral = CompanionRepairDeferral(rawValue: child.terminationStatus) { throw deferral }
                 guard claimed, child.terminationStatus == 0 else {
                     if !claimed { throw CompanionLocalWorkerFault.fixtureFailed }
                     throw CompanionError.unavailable

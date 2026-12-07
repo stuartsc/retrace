@@ -18,6 +18,10 @@ class CompanionError(ValueError):
     """Content-free failure category."""
 
 
+# Per-recording outcomes. These never change the worker's readiness receipt.
+REPAIR_DEFERRAL_EXITS = {"repair_baseline_unavailable": 25, "repair_baseline_mismatch": 26}
+
+
 def encode(value: Any) -> bytes:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False

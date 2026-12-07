@@ -79,6 +79,59 @@ final class CompanionFallbackTransportTests: XCTestCase {
         await transport.close()
     }
 
+    func testDeferredRepairKeepsOtherQualityWorkEligibleAndStopsReportingAfterPeerResult() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let remote = LeaseRemote(), clock = TestClock(), quality = ExecutionProbe()
+        var request = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture.request) as? [String: Any])
+        request["processingStage"] = "repair"
+        request["repairBaselineSHA256"] = String(repeating: "b", count: 64)
+        request["repairQualityEvidenceSHA256"] = String(repeating: "c", count: 64)
+        let repair = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let repairID = CompanionWire.digest(repair)
+        let transport = fixture.transport(remote: remote, clock: clock) { root, id, admitted, admission in
+            try await admitted(); try admission()
+            if id == repairID { throw CompanionRepairDeferral.changedEvidence }
+            try fixture.writeResult(root: root, id: id)
+            quality.enter()
+            return fixture.result
+        }
+        await remote.setOffline(true)
+        try await transport.bindCatalogue(UUID())
+        try await transport.registerUnpublishedJob(id: repairID, data: repair)
+        try await transport.registerUnpublishedJob(id: fixture.id, data: fixture.request)
+        try await fixture.publish(transport)
+        try await transport.publishJob(id: repairID, data: repair)
+        clock.advance(301)
+        _ = try await transport.result(id: repairID)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while await transport.processingStatus()?.repairNotice == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let deferred = await transport.processingStatus()?.repairNotice
+        XCTAssertEqual(deferred, CompanionRepairDeferral.changedEvidence.message)
+        let hostFault = await transport.localWorkerFault()
+        XCTAssertNil(hostFault)
+        _ = try await transport.result(id: fixture.id)
+        try await eventually { quality.entered }
+        XCTAssertEqual(try Data(contentsOf: fixture.original), fixture.media)
+        var reply = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture.result) as? [String: Any])
+        var enrichment = try XCTUnwrap(reply["speakerEnrichment"] as? [String: Any])
+        enrichment["repairDisposition"] = "retained"
+        enrichment["qualityEvidenceSHA256"] = request["repairQualityEvidenceSHA256"]
+        reply["speakerEnrichment"] = enrichment
+        reply["jobID"] = repairID
+        let remoteBytes = try JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys])
+        try CompanionWire.validate(CompanionWire.decode(CompanionResult.self, data: remoteBytes, limit: 2 * 1024 * 1024),
+                                   request: CompanionWire.decode(CompanionJobRequest.self, data: repair, limit: 768 * 1024), id: repairID)
+        await remote.setOffline(false, result: remoteBytes)
+        let peerResult = try await transport.result(id: repairID)
+        XCTAssertEqual(peerResult, remoteBytes)
+        let after = await transport.processingStatus()?.repairNotice
+        XCTAssertNil(after)
+        await transport.close()
+    }
+
     func testNewCataloguePublicationFallsBackWhenRemoteWasOfflineFromStart() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.remove() }

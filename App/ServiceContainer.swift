@@ -958,10 +958,12 @@ public actor ServiceContainer {
         let saves = await audioProcessing.recordingSaves
         let preparation = await audioProcessing.preparationStatus
         let companion = await companionOwner?.status()
-        let notice = companion?.qualityWorkerNotice ?? companion?.processing?.message
+        let notices = [companion?.qualityWorkerNotice ?? companion?.processing?.message,
+                       companion?.processing?.repairNotice].compactMap { $0 }
         return .init(runtime: runtime, microphoneLastSavedAt: saves.dates[.microphone],
                      systemLastSavedAt: saves.dates[.system], recordingSaveFailures: saves.failures,
-                     workerNotice: notice, qualityWorkerNeedsAttention: companion?.qualityWorkerNeedsAttention == true,
+                     workerNotice: notices.isEmpty ? nil : notices.joined(separator: " · "),
+                     qualityWorkerNeedsAttention: companion?.qualityWorkerNeedsAttention == true,
                      pendingBySource: preparation?.pendingBySource ?? [:],
                      pendingCountsAreLowerBounds: preparation?.hasMorePending == true)
     }

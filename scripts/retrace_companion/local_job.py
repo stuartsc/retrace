@@ -14,7 +14,7 @@ import select
 import subprocess
 import sys
 
-from .contract import MAX_JOB, decode, digest, encode, validate_job
+from .contract import CompanionError, MAX_JOB, REPAIR_DEFERRAL_EXITS, decode, digest, encode, validate_job
 from .queue import publish_file, read_private
 from .worker import Processor
 
@@ -153,5 +153,15 @@ def main():
         publish_file(destination / (args.job + ".json"), encode(result))
 
 
+def run():
+    try:
+        main()
+    except CompanionError as error:
+        code = REPAIR_DEFERRAL_EXITS.get(str(error))
+        if code is None:
+            raise
+        raise SystemExit(code) from None
+
+
 if __name__ == "__main__":
-    main()
+    run()

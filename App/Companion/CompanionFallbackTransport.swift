@@ -37,6 +37,7 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
     private var verifiedUntil: ContinuousClock.Instant?
     private var localFault: CompanionLocalWorkerFault?
     private var retryLocalAt: ContinuousClock.Instant?
+    private var repairDeferrals: [String: (reason: CompanionRepairDeferral, retryAt: ContinuousClock.Instant)] = [:]
     private var closed = false
     private var ownerLock: Int32?
     private var localWork: (id: String, task: Task<Void, Never>)?
@@ -241,7 +242,7 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
                 if assignments[id]?.local == true { return localResults[id] }
                 guard remoteResult != nil || canGrantAudioWork else { throw CompanionError.unavailable }
                 if let work = localWork, work.id == id { work.task.cancel(); await work.task.value; localWork = nil }
-                if let value = remoteResult { unavailableSince = nil; return value }
+                if let value = remoteResult { unavailableSince = nil; repairDeferrals[id] = nil; return value }
                 if owner.legacyRemote == true { return nil }
                 // Renew before the 120-second native execution lease ends.
                 leaseDeadlines[id] = now().advanced(by: .seconds(130))
@@ -264,7 +265,8 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
         let output = path("execution-results", id)
         if FileManager.default.fileExists(atPath: output.path) { return try spool.read(output, limit: 2 * 1024 * 1024) }
         if let value = localResults[id] { return value }
-        guard localWork == nil, retryLocalAt.map({ now() >= $0 }) != false else { return nil }
+        guard localWork == nil, retryLocalAt.map({ now() >= $0 }) != false,
+              repairDeferrals[id].map({ now() >= $0.retryAt }) != false else { return nil }
         phase = .waitingForQuiet
         let executorOwner = self
         let evidenceAdmission = CompanionTransportAdmission.current
@@ -274,6 +276,8 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
                     { try await executorOwner.claimLocal(id) },
                     { if let evidenceAdmission { try evidenceAdmission({}) } })
                 await executorOwner.finishedLocal(id, bytes: bytes)
+            } catch let reason as CompanionRepairDeferral {
+                await executorOwner.deferredLocalRepair(id, reason: reason)
             } catch let fault as CompanionLocalWorkerFault {
                 await executorOwner.finishedLocal(id, bytes: nil, fault: fault)
             } catch { await executorOwner.finishedLocal(id, bytes: nil) }
@@ -293,9 +297,21 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
     }
     private func finishedLocal(_ id: String, bytes: Data?, fault: CompanionLocalWorkerFault? = nil) {
         if !closed, let fault { localFault = fault; retryLocalAt = now().advanced(by: .seconds(30)) }
-        if !closed, let bytes { localResults[id] = bytes }
+        if !closed, let bytes { localResults[id] = bytes; repairDeferrals[id] = nil }
         if localWork?.id == id { localWork = nil }
         if bytes == nil { phase = .waitingForQuiet }
+    }
+    private func deferredLocalRepair(_ id: String, reason: CompanionRepairDeferral) {
+        guard !closed, localWork?.id == id else { return }
+        repairDeferrals[id] = (reason, now().advanced(by: .seconds(30)))
+        // The child is joined and published no result. A returning companion
+        // can serve the same request through the ordinary fenced remote route.
+        if var owner = assignments[id], owner.local {
+            owner.local = false
+            try? save(owner, id: id)
+        }
+        localWork = nil
+        phase = .waitingForRemote
     }
     public func acknowledge(id: String, resultSHA256: String) async throws {
         try initialize(); try CompanionBounds.digest(resultSHA256)
@@ -325,6 +341,7 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
             if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
         }
         assignments[id] = nil; localResults[id] = nil; queuedDates[id] = nil; leaseDeadlines[id] = nil
+        repairDeferrals[id] = nil
         let requests = try FileManager.default.contentsOfDirectory(at: root.appendingPathComponent("request-archive"), includingPropertiesForKeys: nil)
         guard requests.count <= 256 else { throw CompanionError.capacityExceeded }
         var retained = unassignedObjects
@@ -351,8 +368,9 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
     }
     public func processingStatus() async -> CompanionProcessingStatus? {
         guard !closed, !queuedDates.isEmpty else { return nil }
+        let latest = repairDeferrals.values.max { $0.retryAt < $1.retryAt }
         return .init(phase: phase, worker: phase == .waitingForQuiet || phase == .improvingTextAndSpeakers ? .thisMac : .otherMac,
-                     oldestQueuedAt: queuedDates.values.min())
+                     oldestQueuedAt: queuedDates.values.min(), repairNotice: latest?.reason.message)
     }
     public func close() async {
         closed = true; let work = localWork; work?.task.cancel(); await work?.task.value
