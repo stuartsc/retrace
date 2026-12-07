@@ -22,3 +22,5 @@ The strict word error rate uses the repository's case-folded word tokens and min
 Critical-word recall counts aligned occurrences of the specified person/place/day names, number words and negations. For this metric a written digit can match its single spoken digit and punctuation is ignored. The compound quantity is scored as its individual spoken tokens. Corpus participants and contributor accounts do not supply enrolled voice labels.
 
 Treat each cohort separately. Conditions include ordinary read speech, isolated vocabulary and synthetic attenuation of the same reference. The check supplies no evidence about model-training overlap, app streaming latency, open-speaker leakage, live input routes, double-talk, personal names in Stuart's conversations or automatic speaker-naming precision and recall. The two studio participants' scripts contain neither “approve” nor “disapprove”.
+
+The [7 December 2026 M1 Max measurement](../../docs/fixtures/release-validation/public-au-asr-20261207.json) includes both backend checks, model and corpus hashes, strict word errors, opening words and aligned critical-word counts.
