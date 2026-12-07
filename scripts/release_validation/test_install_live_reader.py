@@ -145,6 +145,17 @@ class LiveReaderInstallTests(unittest.TestCase):
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, "verified"):
                     installer.read_receipt(self.receipt_path)
 
+    def testRegisteredBuildsCannotExchangeTheirSignedPackageReceipts(self):
+        for version, pin in installer.INTEGRATED_RELEASES.items():
+            payload = dict(self.receipt, localBuildVersion=version, sourceCommit=pin[0],
+                           packagedBinarySHA256=pin[1], candidateInfoPlistSHA256=pin[2])
+            self.receipt_path.write_text(json.dumps(payload))
+            self.assertEqual(installer.read_receipt(self.receipt_path)["localBuildVersion"], version)
+            for other in installer.INTEGRATED_RELEASES.keys() - {version}:
+                self.receipt_path.write_text(json.dumps(dict(payload, localBuildVersion=other)))
+                with self.subTest(version=version, relabelled=other), self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
+
     def testRealApfsRehearsalNeverSwapsItsSourceBundleOrOpensOtherHistory(self):
         self.requireExchange()
         with patch.dict(installer.INTEGRATED_RELEASES, {"2612.7.2": self.integrated()}):

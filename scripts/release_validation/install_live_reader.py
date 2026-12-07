@@ -25,6 +25,9 @@ INTEGRATED_RELEASES = {
     "2612.7.2": ("1b4343f87685caeb635072b7c22c8e805d6bcf27",
                  "20617df97b98e3854a5d34a89af697d895bb0911867397c4f9e5d24a3591c1f3",
                  "83a0a6270af88238a8cc9a48d21e0f220d46a3c95fe4372810dcdbb30b8c2559"),
+    "2612.7.3": ("dcf51c81ab0909f9a4324fd7b08d2f5bc26f0a43",
+                 "953ec5a2b43a98a852f320ac484d20cd11b18e93986ce3d42af6b046c05f2f65",
+                 "bceffcc11828f48a67ac9394c4d209de7b275215294d33c12f904d8a25b5cd0c"),
 }
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3

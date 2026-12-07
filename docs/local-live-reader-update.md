@@ -1,5 +1,7 @@
 # Local Live conversation update
 
+Build `2612.7.3` from `dcf51c8` is prepared for this laptop. Its signed package passed installation and rollback on private APFS history. Held and erased intervals kept the privacy-aware app in place. Cancelling the hold permitted the original November app to return. All 13 updater tests passed, including rejecting a signing receipt relabelled for a different build. The prepared recovery directory uses 146.6 MiB. The final status check found build `2611.13.2` still installed. [Signing receipt](fixtures/release-validation/integrated-live-2612.7.3-signing.json) · [Rehearsal and preparation](fixtures/release-validation/integrated-live-2612.7.3-rehearsal.json)
+
 The integrated candidate `2612.7.2` from `1b4343f` passed a signed APFS install and rollback rehearsal on 7 December. The installer refused to return to November while a fixture privacy hold or confirmed erasure was present. Cancelling the hold permitted rollback to the original signed bundle. The prepared recovery directory used 72.3 MiB. Its status check found the November build still installed. [Integrated rehearsal and preparation](fixtures/release-validation/integrated-live-2612.7.2-rehearsal.json)
 
 On 7 December 2026, the signed Live reader from source `5b2083c` was prepared as local build `2612.7.1` alongside the running November build `2611.13.2`. Preparation took about 69 MiB of disk and completed while recording remained open. The installer keeps both complete signed applications on the same volume. Developer ID, hardened runtime, entitlements and the designated signing requirement matched the installed app. This clean optimised build took 560 seconds. Its executable hash is recorded separately from the previous build of the same source. [Signing receipt](fixtures/release-validation/local-reader-2612.7.1-signing.json)
@@ -12,7 +14,7 @@ Use the repair checkout and a Python 3.11 or later interpreter. The paths below 
 
 ```sh
 cd /Users/stuartbond/backintime-audio-delivery-20261113
-recovery="$HOME/Library/Application Support/Retrace Candidates/2026-12-07-integrated-live-2612.7.2-recovery"
+recovery="$HOME/Library/Application Support/Retrace Candidates/2026-12-07-integrated-live-2612.7.3-recovery"
 python3 -B scripts/release_validation/install_live_reader.py status --recovery "$recovery"
 ```
 
