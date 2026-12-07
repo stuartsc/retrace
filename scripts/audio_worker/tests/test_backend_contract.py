@@ -3,13 +3,15 @@
 import unittest
 import json
 import tempfile
+import sys
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from audio_worker.contract import JobError
 from audio_worker.outlook_backend import (
+    OutlookBackend,
     timed_words,
     pinned_pipeline_config,
     speaker_suggestion,
@@ -17,6 +19,44 @@ from audio_worker.outlook_backend import (
 
 
 class BackendContractTests(unittest.TestCase):
+    def test_empty_aggregate_keeps_words_and_uses_only_an_independent_clean_voice(self):
+        try:
+            import numpy as np
+            import torch
+        except ImportError:
+            self.skipTest("requires the locked audio worker runtime")
+        short = SimpleNamespace(start=0.0, end=0.5)
+        clean = SimpleNamespace(start=1.0, end=3.0)
+        annotation = SimpleNamespace(labels=lambda: ["first", "second"],
+                                     itertracks=lambda **_: [(short, 0, "first"), (clean, 0, "second")])
+        pipeline = Mock(return_value=(annotation, np.full((2, 256), np.nan)))
+        pipeline._embedding.min_num_samples = 24_000
+        backend = object.__new__(OutlookBackend)
+        backend.pins, backend.cache, backend.library, backend.pipeline = {}, Path("."), [], pipeline
+        backend.diarizer = SimpleNamespace(_load_wav_tensor=lambda _: (torch.zeros((1, 48_000)), 16_000))
+        backend.voices = Mock()
+        backend.voices.match_embedding.return_value = SimpleNamespace(
+            is_match=True, canonical_name="Fixture voice", person_id="fixture", confidence=0.8)
+        recognition = {"text": "Keep these words", "segments": [], "language": "en"}
+        mlx = SimpleNamespace(transcribe=lambda *args, **kwargs: recognition)
+        with patch.dict(sys.modules, {"mlx_whisper": mlx}), patch("audio_worker.outlook_backend.model_snapshot", return_value=Path(".")):
+            pipeline._embedding.return_value = np.ones((1, 256), dtype="float32")
+            result = backend.transcribe(Path("fixture.wav"), 3.0)
+            self.assertEqual(result["text"], "Keep these words")
+            self.assertEqual([t["candidateName"] for t in result["turns"]], [None, "Fixture voice"])
+            self.assertEqual(set(backend.clean_embeddings), {"B"})
+            self.assertTrue(np.isfinite(backend.voices.match_embedding.call_args.args[0]).all())
+            backend.voices.match_embedding.reset_mock()
+            pipeline._embedding.return_value = np.full((1, 256), np.nan)
+            unknown = backend.transcribe(Path("fixture.wav"), 3.0)
+            self.assertEqual(unknown["text"], "Keep these words")
+            self.assertTrue(all(t["candidateName"] is None for t in unknown["turns"]))
+            self.assertFalse(backend.clean_embeddings)
+            backend.voices.match_embedding.assert_not_called()
+            pipeline.return_value = (annotation, np.zeros((2, 192)))
+            with self.assertRaisesRegex(JobError, "invalid_speaker_embeddings"):
+                backend.transcribe(Path("fixture.wav"), 3.0)
+
     def test_pipeline_consumes_explicit_snapshot_files_despite_cache_overrides(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

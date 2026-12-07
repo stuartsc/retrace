@@ -335,13 +335,10 @@ class OutlookBackend:
         if len(labels) > 32:
             raise JobError("speaker_limit")
         matrix = np.asarray(embeddings, dtype="float32")
-        if labels and (
-            matrix.shape != (len(labels), 256) or not np.isfinite(matrix).all()
-        ):
+        if labels and matrix.shape != (len(labels), 256):
             raise JobError("invalid_speaker_embeddings")
-        # The aggregate supplied by pyannote can fall back to overlapped speech.
-        # It proves model output shape but cannot be used for enrolment matching
-        # or continuity. Extract one separate embedding from clean original PCM.
+        # A short or overlapped turn can give pyannote an empty aggregate (NaN).
+        # Only separate, finite embeddings from clean original PCM can identify a voice.
         if sample_rate != 16000 or waveform.shape[0] != 1:
             raise JobError("invalid_speaker_pcm")
         letters = {label: display_letters(index) for index, label in enumerate(labels)}

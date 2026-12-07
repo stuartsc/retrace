@@ -1,0 +1,17 @@
+{
+  "frames": 46696,
+  "seconds": 2.9185,
+  "elapsedSeconds": 131.77,
+  "hasWords": true,
+  "wordCount": 8,
+  "turns": 1,
+  "cleanVectorCount": 1,
+  "namedTurns": 0,
+  "fixtureSHA256": "accd7804c56e5c386c50f5bfab3a17666fc53ea4fed3bd2ce030e7f938623777",
+  "workerFileSHA256": "2cce5ec3f29abf43eb7c60b4fda85a816a123d4977a11bbbe25d7dc3e0ed4fca",
+  "originalNativeCandidate": "92e8077487db799898099da471d7ed8cd877e3c4",
+  "originalWorkerFileSHA256": "bd444a5753c20d6b9431716a59991259a0420b0cd53f702ad83f49a2d7300021",
+  "originalWorkerOutcome": "invalid_speaker_embeddings",
+  "sourceManifest": "scripts/speech_accuracy/public_speaker_sources.json",
+  "scope": "One held-out public studio utterance converted to 16 kHz mono. Actual locked MLX/pyannote worker launched fresh with the network and personal voice library inaccessible. Elapsed time includes model start during other builds; it is not a latency benchmark."
+}
