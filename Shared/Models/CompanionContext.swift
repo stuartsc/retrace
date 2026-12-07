@@ -143,6 +143,7 @@ public struct CompanionJobRequest: Codable, Equatable, Sendable {
     public var processingStage: ProcessingStage? = nil
     /// Binds a retry to the exact quality wording the reader already has.
     public var repairBaselineSHA256: String? = nil
+    public var repairQualityEvidenceSHA256: String? = nil
     public enum Kind: String, Codable, Sendable { case context, speaker }
     public let version: Int
     public let kind: Kind
@@ -162,6 +163,10 @@ public struct CompanionJobRequest: Codable, Equatable, Sendable {
         if let repairBaselineSHA256 {
             guard kind == .speaker, processingStage == .repair else { throw CompanionError.invalidPayload }
             try CompanionBounds.digest(repairBaselineSHA256)
+        }
+        if let repairQualityEvidenceSHA256 {
+            guard repairBaselineSHA256 != nil else { throw CompanionError.invalidPayload }
+            try CompanionBounds.digest(repairQualityEvidenceSHA256)
         }
         if kind == .context, processingStage != nil { throw CompanionError.invalidPayload }
         switch kind {
@@ -313,10 +318,12 @@ public enum CompanionRepairDisposition: String, Codable, Sendable {
     case accepted, retained
 }
 public struct CompanionSpeakerEnrichment: Codable, Equatable, Sendable {
+    public var qualityEvidenceSHA256: String? = nil
     public var reviewReasons: [CompanionReviewReason]? = nil
     public var repairDisposition: CompanionRepairDisposition? = nil
     public func publishedStage(for request: CompanionJobRequest) -> CompanionJobRequest.ProcessingStage {
-        request.processingStage == .repair && request.repairBaselineSHA256 != nil && repairDisposition == .accepted ? .repair : .quality
+        request.processingStage == .repair && request.repairBaselineSHA256 != nil && qualityEvidenceSHA256 != nil &&
+            qualityEvidenceSHA256 == request.repairQualityEvidenceSHA256 && repairDisposition == .accepted ? .repair : .quality
     }
     public let source: AudioSource?
     public var captureTrack: AudioSource { source ?? .microphone }

@@ -373,10 +373,11 @@ public actor CompanionDeliveryDatabase {
             let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
             guard quality.kind == .speaker, quality.processingStage != .repair,
                   let result = try decoder.decode(CompanionResult.self, from: data).speakerEnrichment,
-                  result.reviewReasons?.isEmpty == false else { throw CompanionError.invalidPayload }
+                  let evidence = result.qualityEvidenceSHA256, result.reviewReasons?.isEmpty == false else { throw CompanionError.invalidPayload }
             var expected = quality
             expected.processingStage = .repair
             expected.repairBaselineSHA256 = Self.digest(Data(result.enhancedText.utf8))
+            expected.repairQualityEvidenceSHA256 = evidence
             let repair = try request(payload), repairID = Self.digest(payload)
             guard repair == expected else { throw CompanionError.conflictingPublication }
             try checkAudioErasure(quality, id: qualityID)

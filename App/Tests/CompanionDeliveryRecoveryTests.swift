@@ -207,6 +207,7 @@ final class CompanionDeliveryRecoveryTests: XCTestCase {
         let cursor = try XCTUnwrap(first.nextCursor)
         var repair = old; repair.processingStage = .repair
         repair.repairBaselineSHA256 = CompanionWire.digest(Data("Authored refinement".utf8))
+        repair.repairQualityEvidenceSHA256 = String(repeating: "f", count: 64)
         try await db.acknowledgeWithRepair(qualityID: oldID, payload: CompanionWire.encode(repair))
         let acceptedID = try await retain(repair)
         let next = try await db.speakerPage(from: start, to: end, before: cursor, limit: 1)
@@ -325,6 +326,7 @@ private actor RecoveryResultTransport: CompanionTransport {
         var enrichment: [String: Any] = ["sourceIdentity": source, "firstPassSHA256": CompanionWire.digest(Data(speaker.firstPassText.utf8)),
             "enhancedText": "Authored refinement", "turns": [], "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "d", count: 64)]
         if let repair {
+            enrichment["qualityEvidenceSHA256"] = String(repeating: "f", count: 64)
             if request.processingStage == .repair {
                 enrichment["enhancedText"] = "Authored resolution"
                 enrichment["repairDisposition"] = repair.rawValue

@@ -294,10 +294,12 @@ public actor CompanionEnrichmentService {
         }
         var repairPayload: Data?
         if request.kind == .speaker, request.processingStage != .repair,
-           let enhancement = result.speakerEnrichment, enhancement.reviewReasons?.isEmpty == false {
+           let enhancement = result.speakerEnrichment, let evidence = enhancement.qualityEvidenceSHA256,
+           enhancement.reviewReasons?.isEmpty == false {
             var retry = request
             retry.processingStage = .repair
             retry.repairBaselineSHA256 = CompanionWire.digest(Data(enhancement.enhancedText.utf8))
+            retry.repairQualityEvidenceSHA256 = evidence
             try await revalidate(retry); try Task.checkCancellation()
             let bytes = try CompanionWire.encode(retry), retryID = CompanionWire.digest(bytes)
             if try await catalog.record(jobID: retryID, includeResult: false) == nil {
