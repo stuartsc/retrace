@@ -10,6 +10,7 @@ public actor LiveTranscriptionController {
     private let makeRecognizer: RecognizerFactory
     private let makeSystemRecognizer: RecognizerFactory
     private let makeWindowedRecognizer: @Sendable (AudioSource) throws -> (any VoiceRecognitionProtocol)?
+    private let spellingHints: LiveSpellingHints?
     private let windowedModel: LocalWindowedPreviewModel
     private var savedWindows: WindowedRecordingExcerpts?
     private var decoderReload: Task<Void, Never>?
@@ -67,6 +68,7 @@ public actor LiveTranscriptionController {
     public init(previewGovernor: (any BackgroundProcessingProtocol)? = nil,
                 previewModelURL: URL? = nil,
                 savedWindows: WindowedRecordingExcerpts? = nil,
+                spellingHints: LiveSpellingHints? = nil,
                 underPressure: @escaping @Sendable () async -> Bool = { false },
                 sourceIdleTimeout: Duration = .seconds(5),
                 retryInterval: Duration = .seconds(30),
@@ -88,13 +90,14 @@ public actor LiveTranscriptionController {
                     if #available(macOS 26.0, *) { return NativeStreamingSpeechService() }
                     throw VoiceRecognitionError.unavailable
                 }) {
+        self.spellingHints = spellingHints
         self.savedWindows = savedWindows
         self.underPressure = underPressure
         self.changed = changed
         self.microphoneEvent = microphoneEvent
         self.makeRecognizer = makeRecognizer
         self.makeSystemRecognizer = makeSystemRecognizer
-        let windowedModel = LocalWindowedPreviewModel(modelURL: previewModelURL)
+        let windowedModel = LocalWindowedPreviewModel(modelURL: previewModelURL, spellingHints: spellingHints)
         self.windowedModel = windowedModel
         self.nativeSpeechAssetsInstalled = nativeSpeechAssetsInstalled
         self.makeWindowedRecognizer = { source in
@@ -255,12 +258,19 @@ public actor LiveTranscriptionController {
     private func setPermission(_ lane: Lane, _ permitted: Bool) async {
         guard !terminal, lane.permitted != permitted else { return }
         lane.permitted = permitted
+        spellingHints?.invalidateContext()
+        updateSpellingAdmission()
         lane.retryAfter = .now
         await configure(lane)
         if lane === mic { await startMacWhenReady() }
     }
 
+    private func updateSpellingAdmission() {
+        spellingHints?.setActive(enabled && recording && !terminal && (mic.permitted || mac.permitted))
+    }
+
     private func configureBoth() async {
+        updateSpellingAdmission()
         // Invalidate both streams before any await so pausing immediately fences stale callbacks.
         let micToken = invalidate(mic)
         let macToken = invalidate(mac)
@@ -600,6 +610,7 @@ public actor LiveTranscriptionController {
     public func close() async {
         if let closing { await closing.value; return }
         terminal = true
+        updateSpellingAdmission()
         _ = invalidate(mic)
         _ = invalidate(mac)
         timer?.cancel()

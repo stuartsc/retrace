@@ -67,10 +67,45 @@ final class ContextRangePresentationTests: XCTestCase {
         try await markers.close()
     }
 
-    private func makeProposal(_ marker: TimelineMarker) throws -> (CompanionJobRequest, CompanionResult, Data, Data) {
+    func testTombstoneOnCopiedSupportPreventsLateProposalReplayAndReadForOutsideMarker() async throws {
+        let native = UUID(), db = ContextDatabase(databasePath: ":memory:", nativeStoreID: native)
+        let canonical = DatabaseManager(databasePath: "file:marker-proposal-\(UUID())?mode=memory&cache=shared")
+        try await canonical.initialize()
+        let output = AudioPrivacyOutput()
+        let markers = TimelineMarkerService(factory: { db }, privacyWindows: {
+            try await canonical.audioPrivacyIntervals(from: $0, to: $1)
+        }, privacyFence: { try output.permit() })
+        let end = Date(timeIntervalSince1970: 1_800_000_000)
+        let marker = try await markers.createManualMarker(.init(anchoredAt: end.addingTimeInterval(-400)))
+        let saved = try makeProposal(marker, supportTime: end.addingTimeInterval(-50))
+        let next = try makeProposal(marker, supportTime: end.addingTimeInterval(-60))
+        let importer = CompanionContextImporter(markers: markers)
+        try await importer.apply(request: saved.0, result: saved.1, requestData: saved.2, resultData: saved.3)
+        let id = UUID(); output.block()
+        _ = try await canonical.holdFiveMinutesOfAudio(id: id, clickedAt: end)
+        _ = try await canonical.prepareAudioPrivacyMedia(id: id)
+        _ = try await canonical.confirmAudioErasure(id: id, peer: nil); output.allowCheckedReads()
+        do {
+            _ = try await markers.contextProposal(jobID: saved.1.jobID)
+            XCTFail("The original copied evidence must be inaccessible")
+        } catch { XCTAssertEqual(error as? ContextStoreError, .markerNotFound) }
+        for proposal in [saved, next] {
+            do {
+                try await importer.apply(request: proposal.0, result: proposal.1, requestData: proposal.2, resultData: proposal.3)
+                XCTFail("A replay or late private proposal was accepted")
+            } catch { }
+        }
+        let current = try await markers.marker(id: marker.id)
+        let fresh = try await db.contextProposal(jobID: next.1.jobID)
+        let visible = try await markers.listContextRanges(markerID: marker.id)
+        XCTAssertEqual(current, marker); XCTAssertNil(fresh); XCTAssertTrue(visible.isEmpty)
+        try await markers.close(); try await canonical.close()
+    }
+
+    private func makeProposal(_ marker: TimelineMarker, supportTime: Date? = nil) throws -> (CompanionJobRequest, CompanionResult, Data, Data) {
         let support = CompanionEvidenceItem(id: "retained-row", reference: .init(v23Transcript: .init(nativeStoreID: marker.nativeStoreID,
             source: .microphone, rowID: 1, snapshotSHA256: String(repeating: "a", count: 64))),
-            start: marker.anchoredAt, end: marker.anchoredAt.addingTimeInterval(1), text: "Sensitive retained source words")
+            start: supportTime ?? marker.anchoredAt, end: (supportTime ?? marker.anchoredAt).addingTimeInterval(1), text: "Sensitive retained source words")
         let request = CompanionJobRequest(sourceStoreID: marker.nativeStoreID, observedAt: marker.anchoredAt, context: .init(
             markerID: marker.id, markerRevision: marker.revision, snapshotID: UUID(), query: "Decision", verbatimExplanation: "",
             developing: true, incomplete: true, evidence: [support]))

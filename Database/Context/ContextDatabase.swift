@@ -111,6 +111,7 @@ public actor ContextDatabase: ContextStoreProtocol, AudioSessionSettingsStorePro
         let payload = try encode(command)
         let digest = Data(SHA256.hash(data: payload))
         return try transaction {
+            try MarkerPrivacyAdmission.require([DateInterval(start: command.anchoredAt, duration: 0)])
             let statement = try prepare("SELECT payload_digest,outcome FROM marker_commands WHERE client_id=? AND request_id=?",
                                         [.text(command.clientID), .text(command.requestID.uuidString)])
             defer { sqlite3_finalize(statement) }
@@ -143,13 +144,18 @@ public actor ContextDatabase: ContextStoreProtocol, AudioSessionSettingsStorePro
         payload.append(try encode(command))
         let digest = Data(SHA256.hash(data: payload))
         return try transaction {
+            if let stored = try marker(id: command.id, includeDeleted: true) {
+                try MarkerPrivacyAdmission.require([MarkerPrivacyAdmission.interval(stored)])
+            }
             let statement = try prepare("SELECT payload_digest,outcome FROM marker_commands WHERE client_id=? AND request_id=?",
                 [.text(command.clientID), .text(command.requestID.uuidString)])
             defer { sqlite3_finalize(statement) }
             let status = sqlite3_step(statement)
             if status == SQLITE_ROW {
                 guard try blobColumn(statement, 0) == digest else { throw ContextStoreError.requestConflict }
-                return try decode(TimelineMarker.self, data: blobColumn(statement, 1))
+                let prior = try decode(TimelineMarker.self, data: blobColumn(statement, 1))
+                try MarkerPrivacyAdmission.require([MarkerPrivacyAdmission.interval(prior)])
+                return prior
             }
             guard status == SQLITE_DONE else { throw databaseError("read marker edit receipt") }
             guard let current = try marker(id: command.id, includeDeleted: false) else { throw ContextStoreError.markerNotFound }
@@ -202,6 +208,7 @@ public actor ContextDatabase: ContextStoreProtocol, AudioSessionSettingsStorePro
         try requireInitialized()
         return try transaction {
             guard let current = try marker(id: id, includeDeleted: true) else { throw ContextStoreError.markerNotFound }
+            try MarkerPrivacyAdmission.require([MarkerPrivacyAdmission.interval(current)])
             guard current.revision == expectedRevision else { throw ContextStoreError.revisionConflict }
             let changed = TimelineMarker(id: current.id, revision: UUID(), nativeStoreID: current.nativeStoreID,
                 anchoredAt: current.anchoredAt, title: current.title, note: current.note,
@@ -255,6 +262,9 @@ public actor ContextDatabase: ContextStoreProtocol, AudioSessionSettingsStorePro
             let current = try readOne(MarkerContextRange.self,
                 sql: "SELECT payload FROM marker_context_ranges WHERE marker_id=? AND id=?",
                 bindings: [.text(markerID.uuidString), .text(range.id.uuidString)])
+            var spans = [MarkerPrivacyAdmission.interval(active), DateInterval(start: range.start, end: range.end)]
+            if let current { spans.append(DateInterval(start: current.start, end: current.end)) }
+            try MarkerPrivacyAdmission.require(spans)
             guard current?.revision == expectedRevision else { throw ContextStoreError.revisionConflict }
             if let current, current.ownership != .proposed, range.ownership == .proposed {
                 throw ContextStoreError.protectedContextRange
@@ -396,7 +406,7 @@ public actor ContextDatabase: ContextStoreProtocol, AudioSessionSettingsStorePro
         do {
             let result = try body()
             try Task.checkCancellation()
-            try execute("COMMIT")
+            try MarkerPrivacyAdmission.commit { try execute("COMMIT") }
             return result
         } catch { try? execute("ROLLBACK"); throw error }
     }
@@ -489,10 +499,17 @@ extension ContextDatabase {
         try validateSpokenCommand(command)
         let digest = Data(SHA256.hash(data: try encode(command)))
         return try transaction {
-            if let receipt = try spokenCommandReceipt(command, digest: digest) { return receipt }
+            let current = try spokenMarkerState(occurrenceID: command.occurrenceID)
+            var spans = [MarkerPrivacyAdmission.interval(command.anchor)]
+            if let current { spans += [MarkerPrivacyAdmission.interval(current.observation.anchor), MarkerPrivacyAdmission.interval(current.marker)] }
+            if let receipt = try spokenCommandReceipt(command, digest: digest) {
+                spans += [MarkerPrivacyAdmission.interval(receipt.observation.anchor), MarkerPrivacyAdmission.interval(receipt.marker)]
+                try MarkerPrivacyAdmission.require(spans)
+                return receipt
+            }
+            try MarkerPrivacyAdmission.require(spans)
             let occurrence = try loadSpokenOccurrence(command.occurrenceID)
             guard occurrence?.latestRevision == command.expectedRevision else { throw ContextStoreError.revisionConflict }
-            let current = try spokenMarkerState(occurrenceID: command.occurrenceID)
             guard (occurrence == nil) == (current == nil) else { throw ContextStoreError.incompatibleDatabase }
             if let current {
                 guard current.observation.ruleSnapshot == command.ruleSnapshot else { throw ContextStoreError.ruleUnavailable }
@@ -727,6 +744,10 @@ extension ContextDatabase {
               manifest.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw ContextStoreError.invalidInput
         }
+        if let zero = manifest.originalZeroCoverage,
+           !zero.covers(track: manifest.source, frames: manifest.frameCount, ranges: manifest.sourceRanges) {
+            throw ContextStoreError.invalidInput
+        }
         try validateText(manifest.relativePath, maximumBytes: 2_048)
         let components = manifest.relativePath.split(separator: "/", omittingEmptySubsequences: false)
         guard components.first == "audio", components.count >= 2,
@@ -819,6 +840,22 @@ extension ContextDatabase {
         let digest = Data(SHA256.hash(data: try encoder.encode(command)))
         let resultSHA = Self.sha(command.resultPayload)
         return try transaction {
+            if MarkerPrivacyAdmission.active {
+                guard let anchor = try marker(id: source.markerID, includeDeleted: true) else { throw ContextStoreError.markerNotFound }
+                var spans = source.evidence.map { DateInterval(start: $0.start, end: $0.end) }
+                spans.append(MarkerPrivacyAdmission.interval(anchor))
+                // A new proposal may supersede old ranges or revive a retained inactive ID.
+                let active = try listContextRanges(markerID: anchor.id, limit: 64)
+                spans += active.map { DateInterval(start: $0.start, end: $0.end) }
+                let activeIDs = Set(active.map(\.id))
+                for incoming in proposal.ranges where !activeIDs.contains(incoming.id) {
+                    if let old = try readOne(MarkerContextRange.self, sql: "SELECT payload FROM marker_context_ranges WHERE marker_id=? AND id=?",
+                            bindings: [.text(anchor.id.uuidString), .text(incoming.id.uuidString)]) {
+                        spans.append(DateInterval(start: old.start, end: old.end))
+                    }
+                }
+                try MarkerPrivacyAdmission.require(spans)
+            }
             let existing = try prepare("SELECT payload_digest,receipt FROM context_proposals WHERE job_id=?", [.text(command.jobID)])
             defer { sqlite3_finalize(existing) }
             let status = sqlite3_step(existing)
@@ -887,6 +924,16 @@ extension ContextDatabase {
         let sha = try textColumn(statement, 3)
         let request = try blobColumn(statement, 4, limit: 768 * 1024), result = try blobColumn(statement, 5, limit: 2 * 1024 * 1024)
         guard Self.sha(request) == jobID, Self.sha(result) == sha else { throw ContextStoreError.incompatibleDatabase }
+        if MarkerPrivacyAdmission.active {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .millisecondsSince1970
+            let source = try decoder.decode(CompanionJobRequest.self, from: request)
+            try source.validate()
+            guard let context = source.context, context.markerID == marker,
+                  let selected = try self.marker(id: marker, includeDeleted: false) else { throw ContextStoreError.markerNotFound }
+            let spans = context.evidence.map { DateInterval(start: $0.start, end: $0.end) }
+            try MarkerPrivacyAdmission.require(spans + [MarkerPrivacyAdmission.interval(selected)])
+        }
         try Task.checkCancellation()
         return .init(markerID: marker, markerRevision: revision, proposalRevision: proposal, jobID: jobID,
                      resultSHA256: sha, requestPayload: request, resultPayload: result)
@@ -919,4 +966,96 @@ extension ContextDatabase {
                 [.text(markerID.uuidString), .text(range.id.uuidString), .text(state.rawValue), .blob(try encode(range)), .real(Date().timeIntervalSince1970)])
     }
     private static func sha(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+}
+
+extension ContextDatabase {
+    /// Erase proven local copies of a speaker observation or generated proposal in the same
+    /// transaction as its derived range and replay receipt. Preserve an independently edited range
+    /// or marker that cannot yet be split, and report it as outstanding.
+    public func cleanConfirmedAudio(_ interval: AudioPrivacyInterval, ranges: [NativeAudioSampleRange]) throws -> Bool {
+        try requireInitialized()
+        guard interval.state == .deletedInterval, let connection,
+              ranges.allSatisfy({ $0.nativeStoreID == nativeStoreID }) else { throw ContextStoreError.invalidInput }
+        try execute("PRAGMA secure_delete=ON")
+        guard try scalar("PRAGMA secure_delete")==1 else { throw ContextStoreError.incompatibleDatabase }
+        var unresolved = false
+        try transaction {
+            try execute("CREATE TABLE IF NOT EXISTS erased_context_proposals(job TEXT PRIMARY KEY)")
+            var restore: [String] = []
+            for trigger in ["context_range_history_no_delete","context_proposals_no_delete","spoken_observations_immutable_delete"] {
+                let s = try prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?",[.text(trigger)])
+                guard sqlite3_step(s)==SQLITE_ROW, let raw=sqlite3_column_text(s,0) else { sqlite3_finalize(s); throw ContextStoreError.incompatibleDatabase }
+                restore.append(String(cString:raw)); sqlite3_finalize(s)
+                try execute("DROP TRIGGER "+trigger)
+            }
+            let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+            var jobs: [String] = []
+            do {
+                let s = try prepare("SELECT job_id,request_payload FROM context_proposals ORDER BY sequence")
+                defer { sqlite3_finalize(s) }
+                while true {
+                    let code = sqlite3_step(s); if code==SQLITE_DONE { break }
+                    guard code==SQLITE_ROW else { throw ContextStoreError.incompatibleDatabase }
+                    let job = try textColumn(s,0), bytes = try blobColumn(s,1,limit:768*1024)
+                    let request = try decoder.decode(CompanionJobRequest.self,from:bytes)
+                    try request.validate()
+                    guard request.sourceStoreID==nativeStoreID, request.kind == .context, Self.sha(bytes)==job else { throw ContextStoreError.incompatibleDatabase }
+                    if request.touchesErasure(from:interval.start,to:interval.clickedAt) {
+                        jobs.append(job)
+                        if jobs.count==32 { unresolved=true; break }
+                    }
+                }
+            }
+            for job in jobs {
+                let key: [Binding] = [.text(job)]
+                try run("INSERT OR IGNORE INTO erased_context_proposals VALUES(?)",key)
+                for table in ["marker_context_ranges","context_range_revisions"] {
+                    let owns = "json_extract(CAST(payload AS TEXT),'$.provenance.jobID')=?"
+                    let derived = "json_extract(CAST(payload AS TEXT),'$.ownership')='proposed' AND json_extract(CAST(payload AS TEXT),'$.userNote') IS NULL"
+                    try run("DELETE FROM "+table+" WHERE "+owns+" AND "+derived,key)
+                }
+                try run("DELETE FROM context_proposal_heads WHERE json_extract(CAST(payload AS TEXT),'$.jobID')=?",key)
+                try run("DELETE FROM context_proposals WHERE job_id=?",key)
+            }
+            // Approved/pinned proposal text can carry both derived and manually written words.
+            for table in ["marker_context_ranges","context_range_revisions"] {
+                if try scalar("SELECT EXISTS(SELECT 1 FROM "+table+" WHERE json_extract(CAST(payload AS TEXT),'$.provenance.jobID') IN (SELECT job FROM erased_context_proposals))") != 0 { unresolved=true }
+            }
+            var touched=Set<String>(), incomplete=Set<String>()
+            do {
+                let s=try prepare("SELECT occurrence_id,payload FROM spoken_observations ORDER BY sequence"); defer { sqlite3_finalize(s) }
+                while true {
+                    let code=sqlite3_step(s); if code==SQLITE_DONE { break }
+                    guard code==SQLITE_ROW else { throw ContextStoreError.incompatibleDatabase }
+                    let id=try textColumn(s,0), anchor=try decode(SpokenMarkerObservation.self,data:blobColumn(s,1)).anchor
+                    guard anchor.nativeStoreID==nativeStoreID, anchor.sampleRate==16_000 else { throw ContextStoreError.incompatibleDatabase }
+                    let candidates=ranges.filter { $0.source==anchor.source && $0.identity.recordingGeneration==anchor.recordingGeneration &&
+                        $0.identity.continuityID==anchor.continuityID && $0.identity.sampleRate==anchor.sampleRate }.map(\.identity)
+                    if candidates.contains(where:{ $0.startSample<=anchor.startSample && $0.startSample+$0.sampleCount>=anchor.endSample }) {
+                        touched.insert(id)
+                    } else {
+                        incomplete.insert(id)
+                        let end=anchor.approximateOrigin.addingTimeInterval(Double(anchor.endSample)/16_000)
+                        if anchor.approximateStart < interval.clickedAt && end>interval.start { unresolved=true }
+                    }
+                    guard touched.count+incomplete.count<=16_384 else { throw ContextStoreError.invalidInput }
+                }
+            }
+            for id in touched {
+                guard let uuid=UUID(uuidString:id), !incomplete.contains(id), let spoken=try spokenMarkerState(occurrenceID:uuid),
+                      spoken.marker.userEditedAt==nil, spoken.marker.screenReference==nil,
+                      try scalar("SELECT count(*) FROM marker_context_ranges WHERE marker_id=?",[.text(spoken.marker.id.uuidString)])==0
+                else { unresolved=true; continue }
+                let marker=Binding.text(spoken.marker.id.uuidString)
+                try run("DELETE FROM spoken_commands WHERE json_extract(CAST(outcome AS TEXT),'$.observation.occurrenceID')=?",[.text(id)])
+                try run("DELETE FROM marker_commands WHERE json_extract(CAST(outcome AS TEXT),'$.id')=?",[marker])
+                try run("DELETE FROM spoken_observations WHERE occurrence_id=?",[.text(id)])
+                try run("DELETE FROM spoken_occurrences WHERE occurrence_id=?",[.text(id)])
+                try run("DELETE FROM timeline_markers WHERE id=?",[marker])
+            }
+            for sql in restore { try execute(sql) }
+        }
+        try DatabaseManager.verifyMainWALTruncation(connection)
+        return !unresolved
+    }
 }

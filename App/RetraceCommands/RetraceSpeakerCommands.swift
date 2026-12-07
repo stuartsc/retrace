@@ -25,7 +25,7 @@ actor RetraceSpeakerCommands {
         var values: [RetraceJSON] = []
         for item in page.items {
             guard let current = try await service.speakerPresentation(jobID: item.jobID),
-                  current.enhancement == item.enhancement, current.corrections == item.corrections,
+                  current.enhancement == item.enhancement, current.corrections == item.corrections, current.turnReferences == item.turnReferences,
                   current.firstPassText == item.firstPassText,
                   current.firstPassSourceIdentity == item.firstPassSourceIdentity else { throw RetraceCommandError.revisionConflict }
             let revision = try TranscriptPreparation.revisionID(item)
@@ -37,6 +37,8 @@ actor RetraceSpeakerCommands {
                 "preparation": .string(item.processingStage == .repair ? "Reviewed transcript" : "Refined transcript"),
                 "sourceReferences": try .encode(item.firstPassReferences),
                 "turnReferences": try .encode(item.turnReferences),
+                "pending_word_alignment": .array(try item.pendingWording.map { .object(["text": .string($0.text),
+                    "samples": try .encode($0.source), "provisional": .bool(true), "recording_level": .bool($0.recordingLevel)]) }),
                 "timingPrecision": .string("Full refined text is recording-level; only timed turns have exact source ranges")]) { current, _ in current }))
         }
         try await context.authorize(.evidenceRead)
@@ -47,7 +49,7 @@ actor RetraceSpeakerCommands {
             cursors[id] = .init(client: context.clientID, from: input.from, to: input.to, native: native, expires: Date().addingTimeInterval(120))
         }
         return .object(["entries": .array(values), "nextCursor": next.map { .string($0.uuidString) } ?? .null,
-            "coverage": .string("Retained locally validated enrichment only; speaker coverage is incomplete. Anonymous speakers remain distinct. Suggested names are not confirmed identity. Manual corrections apply only to the exact source; the first-pass transcript is retained separately and can extend beyond the enhanced interval."),
+            "coverage": .string("Retained locally validated enrichment only; speaker coverage is incomplete. Anonymous speakers remain distinct. Suggested names are not confirmed identity. Recording labels and user-confirmed voice links retain their sources; the first-pass transcript is retained separately and can extend beyond the enhanced interval."),
             "transportStarted": .bool(false)])
     }
     private static func enhancement(_ item: CompanionSpeakerPresentation, revision: String) throws -> RetraceJSON {
@@ -58,14 +60,47 @@ actor RetraceSpeakerCommands {
         object["turns"] = .array(try turns.enumerated().map { index, value in
             guard case .object(var fields) = value else { throw RetraceCommandError.unavailable }
             let turn = item.enhancement.turns[index]
+            fields["user_locked"] = .bool(item.wordingRevisions[index] != nil)
             let details = TranscriptPreparation.revision(item, turn: turn)
             fields.merge(TranscriptPreparation.wireFields(details, id: "\(revision):\(index)")) { _, current in current }
-            if let name = item.corrections.first(where: { $0.speakerID == turn.speakerID })?.displayName {
+            fields["voice_links"] = try .encode(item.linkedVoices[turn.speakerID]?.links ?? [])
+            if let name = item.manualName(for: turn) {
                 fields["display_name"] = .string(name)
             }
             return .object(fields)
         })
         return .object(object)
+    }
+
+    func correctWording(_ context: RetraceCommandContext) async throws -> RetraceJSON {
+        let input: Wording = try context.decode(keys: ["reference", "text"])
+        guard case .object(let fields) = context.arguments, fields["text"] != nil else { throw RetraceCommandError.invalidArguments }
+        try await context.authorize(.evidenceRead)
+        try await context.authorize(.annotationsWrite)
+        let revision = try await owner().correctTranscriptWording(input.reference, text: input.text,
+            clientID: context.clientID, requestID: context.requestID, mutationFence: context.mutationFence)
+        return .object(["revision": .string(revision.uuidString), "historicalOutcome": .bool(true)])
+    }
+    private struct Wording: Decodable { let reference: CompanionTurnReference; let text: String? }
+
+    func changeLink(_ context: RetraceCommandContext, unlink: Bool) async throws -> RetraceJSON {
+        let reference: CompanionTurnReference, change: CompanionVoiceLinkChange
+        if unlink {
+            struct Undo: Decodable { let reference: CompanionTurnReference; let link: UUID }
+            let input: Undo = try context.decode(keys: ["reference", "link"])
+            reference = input.reference
+            change = .unlink(id: input.link)
+        } else {
+            struct Merge: Decodable { let reference: CompanionTurnReference; let other: CompanionTurnReference; let displayName: String }
+            let input: Merge = try context.decode(keys: ["reference", "other", "displayName"])
+            reference = input.reference
+            change = .link(with: input.other, displayName: input.displayName)
+        }
+        try await context.authorize(.evidenceRead)
+        try await context.authorize(.annotationsWrite)
+        let id = try await owner().changeVoiceLink(reference, change: change, client: context.clientID, request: context.requestID,
+                                                    mutationFence: context.mutationFence)
+        return .object(["link": .string(id.uuidString), "historicalOutcome": .bool(true)])
     }
 
     func correct(_ context: RetraceCommandContext) async throws -> RetraceJSON {

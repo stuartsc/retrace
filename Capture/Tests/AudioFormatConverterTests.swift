@@ -291,3 +291,24 @@ private actor AudioConversionForwardingGate {
         waiting.removeAll()
     }
 }
+
+extension AudioFormatConverterTests {
+    func testZeroReceiptRequiresEveryOriginalChannelEvenWhenStereoCancelsOrSpeechIsFaint() throws {
+        for interleaved in [true, false] {
+            let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: interleaved))
+            let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
+            input.frameLength = 4096
+            let planes = UnsafeMutableAudioBufferListPointer(input.mutableAudioBufferList)
+            for plane in planes { memset(try XCTUnwrap(plane.mData), 0, Int(plane.mDataByteSize)) }
+            let blank = try XCTUnwrap(AudioFormatConverter.originalZeroFormat(input))
+            XCTAssertEqual(blank.channels, 2)
+            XCTAssertEqual(blank.sampleRate, 48_000)
+            let left = try XCTUnwrap(planes[0].mData).assumingMemoryBound(to: Float.self)
+            let right = try XCTUnwrap(planes[interleaved ? 0 : 1].mData).assumingMemoryBound(to: Float.self)
+            right[interleaved ? 3 : 1] = 0.00178 // about -55 dBFS, on the second channel
+            XCTAssertNil(AudioFormatConverter.originalZeroFormat(input))
+            left[interleaved ? 2 : 1] = -0.00178
+            XCTAssertNil(AudioFormatConverter.originalZeroFormat(input), "Equal and opposite source channels cannot certify digital silence")
+        }
+    }
+}

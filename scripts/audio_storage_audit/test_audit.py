@@ -68,7 +68,7 @@ class StorageAuditTests(unittest.TestCase):
             (source, path, path),
         )
 
-    def add_manifest(self, source, path, start, count, offset=0):
+    def add_manifest(self, source, path, start, count, offset=0, zero=False, zero_track=None):
         mid = str(uuid4())
         item = {
             "recordingGeneration": self.generation,
@@ -80,6 +80,8 @@ class StorageAuditTests(unittest.TestCase):
         }
         payload = json.dumps(
             {
+                **({"originalZeroCoverage": {"version": 1, "track": zero_track or source, "samples": item,
+                                            "originalFormat": {"sampleRate": 48000, "channels": 2}}} if zero else {}),
                 "id": mid,
                 "nativeStoreID": self.native,
                 "source": source,
@@ -107,6 +109,39 @@ class StorageAuditTests(unittest.TestCase):
                     offset,
                 ),
             )
+
+    def test_all_channel_capture_receipts_are_track_specific_and_do_not_authorise_deletion(self):
+        system = self.record("system", "zero.m4a")
+        mic = self.record("microphone", "room.m4a")
+        invalid = self.record("microphone", "wrong-track.m4a")
+        self.add_manifest("system", system, 0, 16000, zero=True)
+        self.add_manifest("microphone", mic, 0, 16000)
+        self.add_manifest("microphone", invalid, 16000, 16000, zero=True, zero_track="system")
+        before = self.receipt()
+        report = audit(self.root)
+        self.assertEqual(report["tracks"]["system"]["allChannelZeroCaptureFiles"], 1)
+        self.assertEqual(report["tracks"]["microphone"]["allChannelZeroCaptureFiles"], 0)
+        self.assertEqual(report["invalidManifestPaths"], 1)
+        self.assertEqual(report["verifiedBlankEligibleBytes"], 0)
+        self.assertEqual(before, self.receipt())
+
+    def test_allocated_staging_bytes_and_observed_volume_change_are_reported_separately(self):
+        a = self.record("system", "one.m4a")
+        b = self.record("system", "two.m4a")
+        self.add_manifest("system", a, 0, 16000, zero=True)
+        self.add_manifest("system", b, 16000, 16000, zero=True)
+        execute(self.db, "CREATE TABLE retrace_verified_blank(row_id INTEGER PRIMARY KEY,path,digest,extent_shared,staging_allocated,free_change)")
+        digest = hashlib.sha256((self.root / a).read_bytes()).hexdigest()
+        execute(self.db, "INSERT INTO retrace_verified_blank VALUES(1,?,?,0,0,0)", (a,digest))
+        execute(self.db, "INSERT INTO retrace_verified_blank VALUES(2,?,?,1,4096,-8192)", (b,digest))
+        result = audit(self.root)["tracks"]["system"]
+        self.assertEqual(result["blankStagingAllocatedBytesRetired"], 4096)
+        self.assertEqual(result["latestObservedVolumeFreeChange"], -8192)
+        self.assertEqual(result["blankVolumeObservations"], 2)
+        self.assertEqual(result["blankFilesSharingExtents"], 1)
+        execute(self.db, "UPDATE retrace_verified_blank SET digest=? WHERE row_id=2", ("a" * 64,))
+        with self.assertRaisesRegex(AuditError, "invalid_allocation_receipt"):
+            audit(self.root)
 
     def receipt(self):
         return {

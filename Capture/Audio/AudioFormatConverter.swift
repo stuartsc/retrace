@@ -59,6 +59,11 @@ public final class AudioFormatConverter: AudioFormatConverterProtocol, @unchecke
     /// Copies the actual PCM layout, including every noninterleaved channel plane.
     /// CoreMedia also handles segmented CMBlockBuffers; no borrowed pointers escape.
     public func convert(sampleBuffer: CMSampleBuffer) throws -> Data {
+        try convertedPacket(sampleBuffer).pcm
+    }
+
+    /// Reuse the original channel planes already copied for the native converter.
+    func convertedPacket(_ sampleBuffer: CMSampleBuffer) throws -> (pcm: Data, zeroFormat: OriginalZeroPCMFormat?) {
         let count = CMSampleBufferGetNumSamples(sampleBuffer)
         guard CMSampleBufferDataIsReady(sampleBuffer), count > 0, count <= Int(Int32.max),
               let description = CMSampleBufferGetFormatDescription(sampleBuffer),
@@ -75,7 +80,42 @@ public final class AudioFormatConverter: AudioFormatConverterProtocol, @unchecke
             sampleBuffer, at: 0, frameCount: Int32(count), into: buffer.mutableAudioBufferList
         )
         guard status == noErr else { throw AudioCaptureError.formatConversionFailed }
-        return try convert(buffer: buffer)
+        let zero = Self.originalZeroFormat(buffer)
+        return (try convert(buffer: buffer), zero)
+    }
+
+    private static let zeros = [UInt8](repeating: 0, count: 4096)
+
+    static func originalZeroFormat(_ buffer: AVAudioPCMBuffer) -> OriginalZeroPCMFormat? {
+        let format = buffer.format
+        let bytesPerSample: Int
+        switch format.commonFormat {
+        case .pcmFormatInt16: bytesPerSample = 2
+        case .pcmFormatInt32, .pcmFormatFloat32: bytesPerSample = 4
+        case .pcmFormatFloat64: bytesPerSample = 8
+        default: return nil
+        }
+        guard let rate = Int(exactly: format.sampleRate), buffer.frameLength > 0,
+              let proof = OriginalZeroPCMFormat(sampleRate: rate, channels: Int(format.channelCount)) else { return nil }
+        let planes = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        let planeChannels = format.isInterleaved ? proof.channels : 1
+        let bytes = Int(buffer.frameLength) * planeChannels * bytesPerSample
+        guard format.streamDescription.pointee.mBitsPerChannel == bytesPerSample * 8,
+              planes.count == (format.isInterleaved ? 1 : proof.channels) else { return nil }
+        // Bitwise zero is conservative for IEEE -0.0, which can remain unclassified.
+        return zeros.withUnsafeBytes { zero in
+            guard let reference = zero.baseAddress else { return nil }
+            for plane in planes {
+                guard plane.mNumberChannels == planeChannels, plane.mDataByteSize == bytes, let data = plane.mData else { return nil }
+                var offset = 0
+                while offset < bytes {
+                    let count = min(bytes - offset, zero.count)
+                    guard memcmp(data.advanced(by: offset), reference, count) == 0 else { return nil }
+                    offset += count
+                }
+            }
+            return proof
+        }
     }
 
     /// Successive buffers belong to one continuous source. Returning no bytes while

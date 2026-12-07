@@ -294,3 +294,115 @@ final class CompanionDeliveryDatabaseTests: XCTestCase {
         return try encoder.encode(request)
     }
 }
+
+extension CompanionDeliveryDatabaseTests {
+    func testNewTimedWordsOutsideAUserLockSurviveWhenARepairResegmentsTheTurn() throws {
+        let scope = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 8000,
+            sampleCount: 16000, sampleRate: 16000, approximateOrigin: Date())
+        func revision(_ turns: [CompanionSpeakerTurn]) -> CompanionSpeakerEnrichment {
+            .init(sourceIdentity: scope, firstPassSHA256: String(repeating: "a",count: 64), enhancedText: turns.map(\.text).joined(separator: " "),
+                  turns: turns, automaticNamesCalibrated: false, modelFingerprint: String(repeating: "b",count: 64))
+        }
+        let previous = CompanionSpeakerTurn(start: 0.25, end: 0.5, text: "prove", speakerID: "fixture", speakerLabel: "Speaker A", speakerStatus: .unknown)
+        let edit = TranscriptWordingEdit(revision: UUID(), originJobID: "old", source: .microphone,
+            samples: try TranscriptWordingProjection.samples(of: previous, in: scope), text: "approve")
+        let words: [CompanionTimedWord] = [.init(start: 0,end: 0.2,text: "we"),.init(start: 0.25,end: 0.5,text: "prove"),
+            .init(start: 0.5,end: 0.7,text: "this"),.init(start: 0.7,end: 1,text: "now")]
+        let refined = CompanionSpeakerTurn(start: 0,end: 1,text: "we prove this now",speakerID: "fixture",speakerLabel: "Speaker A",
+            speakerStatus: .unknown,words: words)
+        let result = try TranscriptWordingProjection.apply(revision([refined]), edits: [edit], origins: ["old":revision([previous])], snapshot: nil)
+        XCTAssertEqual(result.enhancement.enhancedText,"we approve this now")
+        XCTAssertEqual(result.samples[2]?.startSample,16000)
+        XCTAssertTrue(result.pending.isEmpty)
+        let straddle = CompanionSpeakerTurn(start: 0.2,end: 0.3,text: "maybe",speakerID: "fixture",speakerLabel: "Speaker A",
+            speakerStatus: .unknown,words: [.init(start: 0.2,end: 0.3,text: "maybe")])
+        let uncertain = try TranscriptWordingProjection.apply(revision([straddle]), edits: [edit], origins: ["old":revision([previous])], snapshot: nil)
+        XCTAssertEqual(uncertain.enhancement.enhancedText,"approve")
+        XCTAssertEqual(uncertain.pending.map(\.text),["maybe"])
+    }
+
+    func testWordingSurvivesResegmentationAndRestartAndFencesStaleSearchAndEditors() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = UUID(), path = root.appendingPathComponent("delivery.db").path
+        let db = CompanionDeliveryDatabase(databasePath: path, nativeStoreID: store)
+        try await db.initialize()
+        let media = CompanionObjectReservation(sha256: String(repeating: "a", count: 64), byteCount: 128)
+        let request = try speaker(store, object: media, start: 0)
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        let original = try decoder.decode(CompanionJobRequest.self, from: request)
+        let source = try XCTUnwrap(original.speaker?.sourceIdentity)
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .millisecondsSince1970; encoder.outputFormatting = [.sortedKeys]
+        func turn(_ start: Double, _ end: Double, _ words: String) -> CompanionSpeakerTurn {
+            .init(start: start, end: end, text: words, speakerID: "speaker-local", speakerLabel: "Speaker 1", speakerStatus: .unknown)
+        }
+        func publish(_ request: CompanionJobRequest, _ turns: [CompanionSpeakerTurn]) async throws -> (id: String, bytes: Data, value: CompanionSpeakerEnrichment) {
+            let sourceRequest = try XCTUnwrap(request.speaker)
+            let lease = UUID(), bytes = try encoder.encode(request)
+            try await db.reserveObjects([media], owner: lease); try await db.markObjectReady(media)
+            let group = try await db.publishGroup(semanticPayload: bytes, requests: [bytes], reservationID: lease)
+            let id = try XCTUnwrap(group.jobIDs.first)
+            let value = CompanionSpeakerEnrichment(sourceIdentity: sourceRequest.sourceIdentity, firstPassSHA256: String(repeating: "1", count: 64),
+                enhancedText: turns.map(\.text).joined(separator: " "), turns: turns, automaticNamesCalibrated: false,
+                modelFingerprint: String(repeating: "d", count: 64), source: sourceRequest.captureTrack)
+            let result = try JSONSerialization.data(withJSONObject: ["version": 1, "jobID": id, "kind": "speaker",
+                "sourceStoreID": store.uuidString, "speakerEnrichment": try JSONSerialization.jsonObject(with: encoder.encode(value))],
+                options: [.sortedKeys])
+            try await db.storeResult(jobID: id, payload: result)
+            try await db.transition(jobID: id, stage: .imported)
+            return (id, result, value)
+        }
+        let initial = try await publish(original, [turn(0, 0.25, "Yesterday"), turn(0.25, 0.5, "misheard"),
+                                                  turn(0.5, 0.75, "the invoice"), turn(0.75, 1, "again")])
+        let hash = SHA256.hash(data: initial.bytes).map { String(format: "%02x", $0) }.joined()
+        let ref = CompanionTurnReference(nativeStoreID: store, jobID: initial.id, resultSHA256: hash, turnIndex: 1, correctionRevision: nil)
+        let retry = UUID()
+        let revision = try await db.correctTranscriptWording(ref, text: "authorised", clientID: "fixture", requestID: retry)
+        let replay = try await db.correctTranscriptWording(ref, text: "authorised", clientID: "fixture", requestID: retry)
+        XCTAssertEqual(revision, replay)
+        do { _ = try await db.correctTranscriptWording(ref, text: "changed", clientID: "fixture", requestID: retry); XCTFail("Conflicting retry") }
+        catch { XCTAssertEqual(error as? CompanionError, .conflictingPublication) }
+        do { _ = try await db.correctTranscriptWording(ref, text: "stale", clientID: "fixture", requestID: UUID()); XCTFail("Stale editor") }
+        catch { XCTAssertEqual(error as? CompanionError, .staleEvidence) }
+        var repair = original; repair.processingStage = .repair
+        let resolved = try await publish(repair, [turn(0, 0.25, "Today"), turn(0.25, 0.75, "wrongjoined words"), turn(0.75, 1, "again again")])
+        let corrected = try await db.wordingProjection(for: resolved.value)
+        XCTAssertEqual(corrected.pending.map(\.text), ["wrongjoined words"], "Keep uncrossable older hypotheses available for alignment.")
+        XCTAssertEqual(corrected.enhancement.enhancedText, "Today authorised the invoice again again")
+        XCTAssertEqual(corrected.revisions[1], revision)
+        XCTAssertEqual(corrected.samples[1]?.startSample, 4000)
+        XCTAssertEqual(corrected.samples[1]?.sampleCount, 4000)
+        let correctedHits = try await db.searchSpeakers(query: "authorised", from: nil, to: nil, limit: 10)
+        XCTAssertEqual(Set(correctedHits.jobIDs), Set([initial.id, resolved.id]))
+        for obsolete in ["misheard", "wrongjoined"] {
+            let hits = try await db.searchSpeakers(query: obsolete, from: nil, to: nil, limit: 10)
+            XCTAssertTrue(hits.jobIDs.isEmpty)
+        }
+        let firstBytes = try await db.record(jobID: initial.id)?.resultPayload
+        XCTAssertEqual(firstBytes, initial.bytes)
+        try await db.close()
+        let reopened = CompanionDeliveryDatabase(databasePath: path, nativeStoreID: store)
+        try await reopened.initialize()
+        let persisted = try await reopened.wordingProjection(for: resolved.value)
+        XCTAssertEqual(persisted.enhancement, corrected.enhancement)
+        let pendingEdit = CompanionTurnReference(nativeStoreID: store, jobID: initial.id, resultSHA256: hash, turnIndex: 1,
+            correctionRevision: nil, wordingSnapshot: corrected.snapshot)
+        _ = try await reopened.correctTranscriptWording(pendingEdit, text: nil, clientID: "fixture", requestID: UUID())
+        let restored = try await reopened.wordingProjection(for: resolved.value)
+        XCTAssertEqual(restored.enhancement.enhancedText, resolved.value.enhancedText)
+        XCTAssertNotEqual(corrected.snapshot, restored.snapshot)
+        let reset = CompanionTurnReference(nativeStoreID: store, jobID: initial.id, resultSHA256: hash, turnIndex: 1,
+            correctionRevision: nil, wordingSnapshot: restored.snapshot)
+        _ = try await reopened.correctTranscriptWording(reset, text: "privatefixture", clientID: "fixture", requestID: UUID())
+        try await reopened.eraseTranscriptWording(intersecting: .init(nativeStoreID: store, source: .system, identity: source))
+        let preserved = try await reopened.searchSpeakers(query: "privatefixture", from: nil, to: nil, limit: 10)
+        XCTAssertEqual(preserved.jobIDs.count, 2)
+        try await reopened.eraseTranscriptWording(intersecting: .init(nativeStoreID: store, source: .microphone, identity: source))
+        let erased = try await reopened.searchSpeakers(query: "privatefixture", from: nil, to: nil, limit: 10)
+        let cleared = try await reopened.wordingProjection(for: initial.value)
+        XCTAssertTrue(erased.jobIDs.isEmpty)
+        XCTAssertNil(cleared.snapshot)
+        try await reopened.close()
+    }
+}

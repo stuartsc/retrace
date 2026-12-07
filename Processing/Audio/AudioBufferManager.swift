@@ -21,10 +21,15 @@ public struct AudioBatch: Sendable {
     public let sourceRanges: [AudioBatchSourceRange]
     /// Provenance was omitted because of malformed PCM/identity or the metadata bound.
     public let sourceMappingIncomplete: Bool
+    public let privacySampleMap: AudioPrivacySampleMap?
+    public let originalZeroCoverage: OriginalZeroAudioCoverage?
 
     public init(audioData: Data, source: AudioSource, startTimestamp: Date, endTimestamp: Date,
                 duration: TimeInterval, sampleRate: Int, channels: Int,
-                sourceRanges: [AudioBatchSourceRange] = [], sourceMappingIncomplete: Bool = false) {
+                sourceRanges: [AudioBatchSourceRange] = [], sourceMappingIncomplete: Bool = false,
+                originalZeroCoverage: OriginalZeroAudioCoverage? = nil, privacySampleMap: AudioPrivacySampleMap? = nil) {
+        self.privacySampleMap = privacySampleMap
+        self.originalZeroCoverage = originalZeroCoverage
         self.audioData = audioData; self.source = source
         self.startTimestamp = startTimestamp; self.endTimestamp = endTimestamp
         self.duration = duration; self.sampleRate = sampleRate; self.channels = channels
@@ -77,16 +82,35 @@ public actor AudioBufferManager {
         var channels = 1
         var dirty = false
         var ranges: [SourceByteRange] = []
+        var collectPrivacyClock = false
+        var privacyPackets: [AudioPrivacySampleMap.Packet] = []
         var invalidThrough = 0
         var omittedThrough = 0
+        var unverifiedZeroThrough = 0
+        var lastZeroFormat: OriginalZeroPCMFormat?
 
         mutating func append(_ audio: CapturedAudio, source: AudioSource, window: TimeInterval) -> AudioBatch? {
+            if !dirty {
+                collectPrivacyClock = UserDefaults(suiteName: "io.retrace.app")?.bool(forKey: "audioPrivacyReviewEnabled") == true
+            }
             let endByte = data.count + audio.audioData.count
             let canonical = audio.sampleRate == 16_000 && audio.channels == 1 && audio.audioData.count.isMultiple(of: 2)
             if !canonical { invalidThrough = endByte }
+            if let format = audio.originalZeroFormat, format.isValid, canonical, audio.sampleIdentity?.isValid == true {
+                if lastZeroFormat != format { unverifiedZeroThrough = data.count }
+                lastZeroFormat = format
+            } else {
+                lastZeroFormat = nil
+                unverifiedZeroThrough = endByte
+            }
             if let identity = audio.sampleIdentity {
                 if canonical, identity.isValid, identity.sampleCount == Int64(audio.audioData.count / 2),
                    audio.source == source {
+                    if collectPrivacyClock, let anchor = audio.clockAnchor, let first = anchor.sampleContinuousNanos,
+                       let uncertainty = anchor.uncertaintyNanos, privacyPackets.count < 4096 {
+                        privacyPackets.append(.init(frame: Int64(data.count / 2), count: identity.sampleCount,
+                                                    nanos: first, uncertainty: uncertainty))
+                    }
                     appendRange(SourceByteRange(source: identity, startByte: data.count))
                 } else {
                     omittedThrough = endByte
@@ -108,9 +132,15 @@ public actor AudioBufferManager {
                 guard range.startByte.isMultiple(of: 2) else { return nil }
                 return .init(source: range.source, batchStartSample: Int64(range.startByte / 2))
             } : []
+            var zero: OriginalZeroAudioCoverage?
+            if unverifiedZeroThrough == 0, invalidThrough == 0, omittedThrough == 0, let format = lastZeroFormat,
+               mapped.count == 1, let range = mapped.first, range.batchStartSample == 0, range.source.sampleCount == Int64(data.count / 2) {
+                zero = OriginalZeroAudioCoverage(track: source, samples: range.source, originalFormat: format)
+            }
+            let clock = collectPrivacyClock && !privacyPackets.isEmpty ? AudioPrivacyInstant.bootID.map { AudioPrivacySampleMap(boot: $0, packets: privacyPackets) } : nil
             let batch = AudioBatch(audioData: data, source: source, startTimestamp: start, endTimestamp: end ?? start,
                 duration: duration, sampleRate: rate, channels: channels, sourceRanges: mapped,
-                sourceMappingIncomplete: invalidThrough > 0 || omittedThrough > 0 || mapped.count != ranges.count)
+                sourceMappingIncomplete: invalidThrough > 0 || omittedThrough > 0 || mapped.count != ranges.count, originalZeroCoverage: zero, privacySampleMap: clock)
 
             let (bytesPerSecond, overflow) = rate.multipliedReportingOverflow(by: channels)
             let (overlapBytes, overlapOverflow) = bytesPerSecond.multipliedReportingOverflow(by: 10) // five seconds of Int16 PCM
@@ -119,7 +149,16 @@ public actor AudioBufferManager {
                 return batch
             }
             let first = data.count - overlapBytes
+            // Retain positions, including unknown gaps. Never compact a missing packet into apparent coverage.
+            privacyPackets = privacyPackets.compactMap { p in
+                let lower = max(Int64(first / 2), p.frame), upper = min(Int64(data.count / 2), p.frame + p.count)
+                guard lower < upper else { return nil }
+                let advance = UInt64(lower - p.frame) * 62_500
+                guard p.nanos <= UInt64.max - advance else { return nil }
+                return .init(frame: lower - Int64(first / 2), count: upper - lower, nanos: p.nanos + advance, uncertainty: p.uncertainty)
+            }
             ranges = AudioBufferManager.retainedRanges(ranges, from: first, through: data.count)
+            unverifiedZeroThrough = max(0, unverifiedZeroThrough - first)
             invalidThrough = max(0, invalidThrough - first)
             omittedThrough = max(0, omittedThrough - first)
             data = Data(data.suffix(overlapBytes))

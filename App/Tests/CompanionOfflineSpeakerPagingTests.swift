@@ -71,6 +71,82 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
         try await exerciseDeletedFirst(indexed: true)
     }
 
+    func testEditedWordsAppearInExactTurnSearchAndRejectStalePlaybackWhenCompanionIsOffline() async throws {
+        let fixture = try await Fixture.make()
+        let saved = try await fixture.publish(offset: 0, text: "Authored first pass")
+        try await fixture.indexAndRemoveLegacyFiles([saved.jobID])
+        let before = try await fixture.owner.speakerPresentation(jobID: saved.jobID)
+        let reference = try XCTUnwrap(before?.turnReferences.first)
+        let original = try await fixture.owner.resolveTurn(reference)
+        let revision = try await fixture.owner.correctTranscriptWording(reference, text: "Exact corrected words")
+        let after = try await fixture.owner.speakerPresentation(jobID: saved.jobID)
+        let correctedRef = try XCTUnwrap(after?.turnReferences.first)
+        let corrected = try await fixture.owner.resolveTurn(correctedRef)
+        XCTAssertNotEqual(reference, correctedRef)
+        XCTAssertEqual(after?.wordingRevisions[0], revision)
+        XCTAssertEqual(corrected.turn.text, "Exact corrected words")
+        XCTAssertEqual(original.sourceIdentity, corrected.sourceIdentity)
+        XCTAssertEqual(corrected.firstPassText, "Authored first pass")
+        do { _ = try await fixture.owner.resolveTurn(reference); XCTFail("Stale editor may not play a different turn") }
+        catch { XCTAssertEqual(error as? CompanionError, .staleEvidence) }
+        let result = try await fixture.owner.searchSpeakerPresentations(query: "corrected words")
+        XCTAssertEqual(result.items.map(\.jobID), [saved.jobID])
+        _ = try await fixture.audio.deleteTranscription(id: saved.rowID)
+        fixture.owner.sourceChanged(refreshContext: false)
+        let hidden = try await fixture.owner.searchSpeakerPresentations(query: "corrected words")
+        XCTAssertTrue(hidden.items.isEmpty)
+        try await fixture.close()
+    }
+
+    func testExplicitVoiceLinksFollowProvenVoicesAcrossRecordingsAndUndoAfterRestart() async throws {
+        let fixture = try await Fixture.make(), clock = (UUID(), UUID())
+        let a = try await fixture.publish(offset: 0, text: "First voice", tracked: "A", clock: clock)
+        let b = try await fixture.publish(offset: 10, text: "Second voice", tracked: "B", clock: clock)
+        let later = try await fixture.publish(offset: 20, text: "Continuing voice", tracked: "A", clock: clock)
+        let unrelated = try await fixture.publish(offset: 30, text: "Other voice", tracked: "A")
+        let unknown = try await fixture.publish(offset: 35, text: "Uncertain identity")
+        try await fixture.indexAndRemoveLegacyFiles([a.jobID,b.jobID,later.jobID,unrelated.jobID,unknown.jobID])
+        func ref(_ owner: CompanionController, _ id: String) async throws -> CompanionTurnReference {
+            let row = try await owner.speakerPresentation(jobID: id)
+            return try XCTUnwrap(row?.turnReferences.first)
+        }
+        let first = try await ref(fixture.owner,a.jobID), second = try await ref(fixture.owner,b.jobID)
+        let uncertain = try await ref(fixture.owner,unknown.jobID)
+        do { _ = try await fixture.owner.changeVoiceLink(first, change: .link(with: uncertain, displayName: "Authored name")); XCTFail("Unknown voice") }
+        catch { XCTAssertEqual(error as? CompanionError, .invalidPayload) }
+        let request = UUID(), change = CompanionVoiceLinkChange.link(with: second, displayName: "Authored name")
+        let id = try await fixture.owner.changeVoiceLink(first, change: change, request: request)
+        let replay = try await fixture.owner.changeVoiceLink(first, change: change, request: request)
+        XCTAssertEqual(id,replay)
+        let continuing = try await fixture.owner.resolveTurn(ref(fixture.owner,later.jobID))
+        XCTAssertEqual(continuing.displayLabel,"Authored name")
+        XCTAssertEqual(continuing.speakerStatus,.manualName)
+        let other = try await fixture.owner.resolveTurn(ref(fixture.owner,unrelated.jobID))
+        XCTAssertEqual(other.displayLabel,"Speaker A")
+        do { _ = try await fixture.owner.resolveTurn(first); XCTFail("Stale mapping") }
+        catch { XCTAssertEqual(error as? CompanionError,.staleEvidence) }
+        let fixed = CompanionSpeakerCorrectionCommand(jobID: later.jobID, speakerID: continuing.turn.speakerID, displayName: "Recording-specific name", expectedRevision: nil)
+        _ = try await fixture.owner.correctSpeaker(fixed)
+        let specific = try await fixture.owner.resolveTurn(ref(fixture.owner,later.jobID))
+        XCTAssertEqual(specific.displayLabel,"Recording-specific name")
+        try await fixture.owner.close()
+        let recall = ProgressiveRecallService(database: fixture.database, adapter: fixture.adapter, configuration: { Shared.CaptureConfig() },
+            imageReader: { _ in throw EvidenceUnavailableReason.recordingMissing })
+        let restarted = CompanionController(storageRoot: fixture.root.appendingPathComponent("companion"), nativeStoreID: fixture.native,
+            databasePath: fixture.root.appendingPathComponent("recording.db").path, adapter: fixture.adapter, recall: recall, markers: fixture.markers,
+            verifiedBytes: { try await fixture.media.verifiedBytes(for: $0) }, policy: {})
+        let current = try await ref(restarted,a.jobID)
+        let readBack = try await restarted.resolveTurn(current)
+        XCTAssertEqual(readBack.displayLabel,"Authored name")
+        _ = try await restarted.changeVoiceLink(current, change: .unlink(id: id))
+        let restored = try await restarted.resolveTurn(ref(restarted,b.jobID))
+        XCTAssertEqual(restored.displayLabel,"Speaker B")
+        let preserved = try await restarted.resolveTurn(ref(restarted,later.jobID))
+        XCTAssertEqual(preserved.displayLabel,"Recording-specific name")
+        try await restarted.close()
+        try await fixture.close()
+    }
+
     private func exerciseDeletedFirst(indexed: Bool) async throws {
         let fixture = try await Fixture.make()
         let older = try await fixture.publish(offset: 0, text: "Retained older recording")
@@ -131,7 +207,7 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
             try spool.initialize()
             return .init(root: root, database: database, adapter: adapter, audio: audio, markers: markers, media: media, owner: owner, native: native)
         }
-        func publish(offset: TimeInterval, text: String) async throws -> (jobID: String, rowID: Int64) {
+        func publish(offset: TimeInterval, text: String, tracked: String? = nil, clock: (UUID, UUID)? = nil) async throws -> (jobID: String, rowID: Int64) {
             let start = time.addingTimeInterval(offset)
             let samples = (0..<32000).map { Int16(sin(Double($0) * 2 * .pi * 220 / 16000) * 4000) }
             let pcm = samples.withUnsafeBytes { Data($0) }
@@ -139,8 +215,9 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
             let rowID = try await audio.insertTranscription(sessionID: nil, text: text, startTime: start,
                 endTime: start.addingTimeInterval(2), source: .microphone, confidence: nil, words: [],
                 audioPath: saved.filePath, transcriptionPass: 1, batchAudioPath: saved.filePath)
-            let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
-                startSample: 0, sampleCount: 32000, sampleRate: 16000, approximateOrigin: start)
+            let sample = clock == nil ? 0 : Int64(offset * 16000)
+            let identity = LiveAudioSampleIdentity(recordingGeneration: clock?.0 ?? UUID(), continuityID: clock?.1 ?? UUID(),
+                startSample: sample, sampleCount: 32000, sampleRate: 16000, approximateOrigin: clock == nil ? start : time)
             let manifest = try await media.register(.init(rawBatchID: rowID, relativePath: saved.filePath,
                 fileURL: root.appendingPathComponent(saved.filePath), fileSize: saved.fileSize, frameCount: 32000,
                 sampleRate: 16000, channels: 1, source: .microphone, startTimestamp: start,
@@ -150,15 +227,22 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
                 speaker: .init(sourceIdentity: identity, firstPassText: text,
                     media: [.init(sha256: manifest.sha256, byteCount: Int(saved.fileSize),
                         mediaID: CompanionWire.digest(Data(manifest.id.uuidString.lowercased().utf8)),
-                        offsetSamples: 0, countSamples: 32000, sourceStartSample: 0)],
+                        offsetSamples: 0, countSamples: 32000, sourceStartSample: sample)],
                     firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native)))
             let bytes = try CompanionWire.encode(request), id = CompanionWire.digest(bytes)
             let sourceObject = try JSONSerialization.jsonObject(with: CompanionWire.encode(identity))
+            var turn: [String: Any] = ["start": 0, "end": 2, "text": text, "speakerID": id + ":state:unknown",
+                                       "speakerLabel": "Unknown speaker", "speakerStatus": "unknown"]
+            if let tracked {
+                turn["speakerID"] = id + ":cluster:" + tracked
+                turn["speakerLabel"] = "Speaker " + tracked
+                turn["continuitySpeakerID"] = CompanionWire.digest(Data(tracked.utf8))
+                turn["continuitySpeakerLabel"] = "Speaker " + tracked
+            }
             let result: [String: Any] = ["version": 1, "jobID": id, "kind": "speaker", "sourceStoreID": native.uuidString,
                 "speakerEnrichment": ["sourceIdentity": sourceObject, "firstPassSHA256": CompanionWire.digest(Data(text.utf8)),
                     "enhancedText": text, "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "a", count: 64),
-                    "turns": [["start": 0, "end": 2, "text": text, "speakerID": id + ":state:unknown",
-                               "speakerLabel": "Unknown speaker", "speakerStatus": "unknown"]]]]
+                    "turns": [turn]]]
             let resultBytes = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
             let spool = CompanionSpool(root: root.appendingPathComponent("companion/delivery"), nativeStoreID: native)
             try spool.publish(bytes, to: spool.path("requests", id))

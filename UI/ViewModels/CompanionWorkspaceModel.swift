@@ -153,6 +153,44 @@ final class CompanionWorkspaceModel: ObservableObject {
         }
     }
 
+    func correctWords(_ reference: CompanionTurnReference, text: String?) {
+        guard write == nil else { return }
+        let token = generation
+        isSaving = true; message = nil
+        write = Task { [weak self, service] in
+            defer { self?.write = nil; self?.isSaving = false }
+            do {
+                let owner = try await service()
+                _ = try await owner.correctTranscriptWording(reference, text: text)
+                guard let self, self.generation == token else { return }
+                await self.refresh(interval: self.interval)
+                self.savedRevision = UUID()
+                self.message = text == nil ? "Original wording restored." : "Your wording is saved at this point in the recording."
+            } catch {
+                if let self, self.generation == token { self.message = "These words could not be saved. Reopen this turn to edit the current transcript." }
+            }
+        }
+    }
+
+    func changeVoiceLink(_ reference: CompanionTurnReference, change: CompanionVoiceLinkChange) {
+        guard write == nil else { return }
+        let token = generation
+        isSaving = true; message = nil
+        write = Task { [weak self, service] in
+            defer { self?.write = nil; self?.isSaving = false }
+            do {
+                _ = try await service().changeVoiceLink(reference, change: change)
+                guard let self, self.generation == token else { return }
+                await self.refresh(interval: self.interval)
+                self.savedRevision = UUID()
+                if case .unlink = change { self.message = "The voices have been unlinked." }
+                else { self.message = "Your name now applies to these tracked voices across their recordings." }
+            } catch {
+                if let self, self.generation == token { self.message = "The voice link could not be saved. Check the two recordings and their current names." }
+            }
+        }
+    }
+
     func hide() { generation = UUID(); presentations = []; selectedPresentation = nil; selectedJobID = nil; stopPlayback() }
     func finishPendingWrite() async { await write?.value }
 }

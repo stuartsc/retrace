@@ -82,3 +82,14 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts python3 -m unittest discover -s scr
 ```
 
 The tests publish authored requests and results in a temporary directory and exercise the production worker contract and scoring CLI.
+
+
+## Build the automatic naming policy
+
+Choose the cosine-similarity threshold on a separate calibration set. Run the following on the independent human evaluation set using the same embedding model and the same enrolled reference voices as the worker.
+
+```sh
+PYTHONPATH=scripts python3 -m speech_accuracy.naming_policy --fixed-threshold "$THRESHOLD" --reference "$REFERENCES" --jobs "$JOBS" --results "$RESULTS"
+```
+
+The command emits a policy only for sources meeting 98% open-set naming precision and 75% eligible enrolled recall in every required cohort. It returns a failing exit status if no source qualifies. Microphone coverage includes wideband, narrowband Bluetooth and unreported routes. Mac audio includes VoIP and unreported routes. Each cohort needs evaluated unknown people and actual enrolled turns. Review the denominators, false names and threshold before placing the emitted JSON in `UI/Resources/SpeakerNamingCalibration.json` for packaging. A runtime with a different model or a changed voice library reverts to suggestions. Existing signed packages contain an empty policy until eligible evidence exists.

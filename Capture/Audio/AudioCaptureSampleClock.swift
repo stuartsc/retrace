@@ -187,6 +187,25 @@ final class ClockedAudioPacketConverter {
     private let losses: AudioCaptureLossLog?
     var publicationFence: NativeMutationFence?
     private var reportedFailure = false
+    private var nativeFrames: Int64 = 0
+    private var zeroRunStart: Int64?
+    private var zeroFormat: OriginalZeroPCMFormat?
+
+    private func resetZeroCoverage() {
+        nativeFrames = 0; zeroRunStart = nil; zeroFormat = nil
+    }
+
+    private func zeroCoverage(_ samples: LiveAudioSampleIdentity, anchor: AudioCaptureClockAnchor?) -> OriginalZeroPCMFormat? {
+        guard let first = zeroRunStart, let format = zeroFormat, let anchor,
+              anchor.sampleContinuousNanos != nil, anchor.missingNativeFramesBefore == nil,
+              anchor.boundary == nil || anchor.boundary == .started else { return nil }
+        let rate = CMTimeScale(format.sampleRate)
+        let firstOutput = CMTime(value: samples.startSample, timescale: CMTimeScale(samples.sampleRate))
+        let lastOutput = CMTime(value: samples.startSample + samples.sampleCount, timescale: CMTimeScale(samples.sampleRate))
+        guard CMTimeCompare(CMTime(value: first, timescale: rate), firstOutput) <= 0,
+              CMTimeCompare(CMTime(value: nativeFrames, timescale: rate), lastOutput) >= 0 else { return nil }
+        return format
+    }
 
     init(source: AudioSource, generation: UUID = UUID(), converter: AudioFormatConverter,
          continuation: AsyncStream<CapturedAudio>.Continuation, losses: AudioCaptureLossLog? = nil) {
@@ -207,11 +226,19 @@ final class ClockedAudioPacketConverter {
         do {
             if let reason = clock.discontinuity(packet, host: host) {
                 emit(try converter.finish())
+                resetZeroCoverage()
                 clock.begin(packet, receivedAt: receivedAt, host: host, reason: reason)
             }
-            let data = try converter.convert(sampleBuffer: buffer)
+            let converted = try converter.convertedPacket(buffer)
+            if let format = converted.zeroFormat {
+                if zeroFormat != format { zeroRunStart = nativeFrames }
+                zeroFormat = format
+            } else { zeroFormat = nil; zeroRunStart = nil }
+            let end = nativeFrames.addingReportingOverflow(Int64(packet.frameCount))
+            guard !end.overflow else { throw AudioCaptureError.formatConversionFailed }
+            nativeFrames = end.partialValue
             clock.consumed(packet, host: host)
-            emit(data)
+            emit(converted.pcm)
             reportedFailure = false
         } catch {
             failed()
@@ -224,11 +251,13 @@ final class ClockedAudioPacketConverter {
 
     func discard(after reason: AudioCaptureBoundary = .policyChanged) {
         converter.reset()
+        resetZeroCoverage()
         clock.reset(after: reason)
     }
 
     private func failed() {
         converter.reset()
+        resetZeroCoverage()
         clock.reset(after: .invalidPacket)
         if !reportedFailure {
             Log.warning("[AudioCapture] Invalid native \(source.rawValue) packet; ended sample continuity", category: .capture)
@@ -242,7 +271,8 @@ final class ClockedAudioPacketConverter {
         let packet = CapturedAudio(timestamp: date, audioData: data,
             duration: Double(frames) / 16_000, source: source, sampleIdentity: identity,
             voiceMarkerPlaybackAdmission: source == .microphone ? RetracePlaybackGate.shared.admission : nil,
-            clockAnchor: anchor, systemAudioAdmission: source == .system ? publicationFence : nil)
+            clockAnchor: anchor, systemAudioAdmission: source == .system ? publicationFence : nil,
+            originalZeroFormat: zeroCoverage(identity, anchor: anchor))
         let result: AsyncStream<CapturedAudio>.Continuation.YieldResult?
         if let publicationFence {
             result = try? publicationFence.withAdmission { continuation.yield(packet) }

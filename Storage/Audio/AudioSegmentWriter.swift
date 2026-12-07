@@ -7,6 +7,7 @@ import Shared
 public actor AudioSegmentWriter {
     public nonisolated let storageRoot: URL
     private let compactContainerPadding: Bool
+    private var blankAnchors: [String: VerifiedBlankAudioStore.Anchor] = [:]
 
     public init(storageRoot: URL, compactContainerPadding: Bool = false) {
         self.storageRoot = storageRoot
@@ -235,6 +236,42 @@ public actor AudioSegmentWriter {
 
         let relativePath = "audio/\(datePath)/\(filename)"
         return (relativePath, fileSize)
+    }
+
+    public func prepareProspectiveBlank(audio: Data, source: AudioSource, start: Date, end: Date,
+                                        proof: OriginalZeroAudioCoverage, ranges: [AudioBatchSourceRange],
+                                        enabledSince: Double, privacySampleMap: AudioPrivacySampleMap? = nil) async throws -> ProspectiveBlankRecording? {
+        guard AudioBlankStoragePolicy.allows(start, enabledSince: enabledSince), start < end,
+              audio.count.isMultiple(of: 2), proof.covers(track: source, frames: Int64(audio.count / 2), ranges: ranges),
+              audio.allSatisfy({ $0 == 0 }) else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy/MM/dd"
+        let day = "audio/" + formatter.string(from: start)
+        try FileManager.default.createDirectory(at: storageRoot.appendingPathComponent(day), withIntermediateDirectories: true)
+        let path = day + "/batch_\(Int64(start.timeIntervalSince1970 * 1000))_\(source.rawValue)_\(UUID().uuidString).m4a"
+        let store = VerifiedBlankAudioStore(root: storageRoot)
+        let id = try store.begin(relativePath: path, start: start, end: end, proof: proof, privacySampleMap: privacySampleMap)
+        try await convertPCMToM4A(pcmData: audio, outputURL: store.media(id), sampleRate: 16_000, channels: 1)
+        if compactContainerPadding { try AACContainerCompactor.compactNewFile(at: store.media(id)) }
+        return try store.stage(id, anchors: blankAnchors)
+    }
+
+    public func pendingBlankRecordings() -> [ProspectiveBlankRecording] {
+        VerifiedBlankAudioStore(root: storageRoot).pending(anchors: blankAnchors)
+    }
+
+    public func erasePendingBlankIntervals(from start: Date, to end: Date, clock: AudioPrivacyInstant? = nil) throws {
+        blankAnchors.removeAll()
+        try VerifiedBlankAudioStore(root: storageRoot).erasePending(from: start, to: end, clock: clock)
+    }
+
+    public func publishRegisteredBlank(_ recording: ProspectiveBlankRecording) throws {
+        try VerifiedBlankAudioStore(root: storageRoot).publishRegistered(recording, anchors: &blankAnchors)
+    }
+
+    public func finishProspectiveBlank(_ recording: ProspectiveBlankRecording) throws -> VerifiedBlankStorageReceipt {
+        try VerifiedBlankAudioStore(root: storageRoot).finish(recording)
     }
 
     /// Delete an audio segment file

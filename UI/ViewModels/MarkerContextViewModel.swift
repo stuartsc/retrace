@@ -151,7 +151,8 @@ final class MarkerContextViewModel: ObservableObject {
     }
 
     func hide() {
-        visible = false; visibilityGeneration &+= 1; invalidatePayloads(); refreshTask?.cancel()
+        visible = false; visibilityGeneration &+= 1; generation &+= 1; refreshTask?.cancel()
+        presentations = []; message = nil
         marker = nil
         selectedMarkerID = nil
         if let observationID { observationOwner?.removeInvalidationObserver(observationID) }

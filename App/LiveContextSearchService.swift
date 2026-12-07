@@ -413,13 +413,14 @@ public actor LiveContextSearchService {
         case .speaker(let expected):
             guard let speaker, let current = try await speaker(expected.jobID), current.nativeStoreID == expected.nativeStoreID,
                   current.enhancement == expected.enhancement, current.corrections == expected.corrections,
+              current.wordingSnapshot == expected.wordingSnapshot, current.linkedVoices == expected.linkedVoices,
                   current.firstPassText == expected.firstPassText,
                   current.firstPassSourceIdentity == expected.firstPassSourceIdentity else { throw CompanionError.staleEvidence }
             let turns = current.enhancement.turns.map { turn -> String in
-                let correction = current.corrections.first { $0.speakerID == turn.speakerID }
-                return "\(correction?.displayName ?? turn.anonymousDisplayLabel): \(turn.text)"
+                let name = current.manualName(for: turn) ?? TranscriptPreparation.automaticSpeakerName(turn, in: current)
+                return "\(name ?? turn.anonymousDisplayLabel): \(turn.text)"
             }.joined(separator: "\n")
-            return "[Speaker enrichment · source \(current.nativeStoreID) / job \(current.jobID)]\nManual names apply only to this source identity.\n" + current.enhancement.enhancedText + "\nSpeaker turns:\n" + turns + "\nRetained first-pass transcript (full original recording, which may include overlap outside the enhanced interval):\n" + current.firstPassText
+            return "[Speaker enrichment · source \(current.nativeStoreID) / job \(current.jobID)]\nConfirmed names include your recording labels and verified voice links.\n" + current.enhancement.enhancedText + "\nSpeaker turns:\n" + turns + "\nRetained first-pass transcript (full original recording, which may include overlap outside the enhanced interval):\n" + current.firstPassText
         case .speakerTurn(let expected):
             guard let turn else { throw CompanionError.unavailable }
             let current = try await turn(expected)
@@ -430,7 +431,7 @@ public actor LiveContextSearchService {
             let scope = "Source: \(expected.nativeStoreID) / job \(expected.jobID) / result \(expected.resultSHA256) / turn \(expected.turnIndex)"
             let timing = "Approximate wall interval: \(current.approximateStart.formatted(date: .abbreviated, time: .standard)) – \(current.approximateEnd.formatted(date: .omitted, time: .standard)). Model-estimated speech boundaries."
             let samples = "Source samples: \(source.recordingGeneration) / \(source.continuityID) / \(source.startSample)..<\(source.startSample + source.sampleCount) at \(source.sampleRate) Hz."
-            return "[Selected speaker turn]\n\(scope)\n\(timing)\n\(samples)\nSpeaker identity is scoped to this recording; manual names are user corrections.\n\(label): \(current.turn.text)\n\nRetained first pass — full original recording, separate from turn alignment and possibly including an overlapping tail:\n\(current.firstPassText)"
+            return "[Selected speaker turn]\n\(scope)\n\(timing)\n\(samples)\nManual names reflect your corrections and voice links.\n\(label): \(current.turn.text)\n\nRetained first pass — full original recording, separate from turn alignment and possibly including an overlapping tail:\n\(current.firstPassText)"
         }
     }
     private static func capability(for source: String) -> RetraceCapability {

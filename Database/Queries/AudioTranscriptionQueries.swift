@@ -640,6 +640,85 @@ public actor AudioTranscriptionQueries {
         """
     }
 
+    /// Publish new digital-zero media with a playable timeline row. The unique
+    /// journal ID makes a crash between native commit and staging retirement replayable.
+    public func commitProspectiveBlank(_ recording: ProspectiveBlankRecording) throws -> Int64 {
+        let proof = recording.proof
+        guard proof.version == 1, proof.track.isNativeCaptureTrack, proof.samples.isValid, proof.originalFormat.isValid,
+              recording.start < recording.end, recording.bytes > 0, let mutex = sqlite3_db_mutex(db),
+              recording.sha256.utf8.count == 64 else { throw DatabaseError.queryExecutionFailed("Invalid blank recording") }
+        sqlite3_mutex_enter(mutex); defer { sqlite3_mutex_leave(mutex) }
+        return try AudioPrivacySQL.transaction(db) {
+            let start = Schema.dateToTimestamp(recording.start), end = Schema.dateToTimestamp(recording.end)
+            if try AudioPrivacySQL.installed(db) {
+                let deny = try PipelineSQL.integers(db, """
+                    SELECT EXISTS(SELECT 1 FROM retrace_audio_privacy_interval WHERE state='held'
+                       OR (state='deleted_interval' AND (media_ready=0 OR (start_ms<? AND end_ms>?))))
+                    """, [.integer(end), .integer(start)]).first
+                guard deny == 0 else { throw AudioPrivacyIntervalError.conflict }
+            }
+            try PipelineSQL.execute(db, """
+                CREATE TABLE IF NOT EXISTS retrace_verified_blank(
+                    id TEXT PRIMARY KEY,row_id INTEGER NOT NULL UNIQUE REFERENCES audio_captures(id) ON DELETE CASCADE,
+                    path TEXT NOT NULL UNIQUE,digest TEXT NOT NULL,extent_shared INTEGER,staging_allocated INTEGER,free_change INTEGER)
+                """)
+            let bound: [PipelineSQL.Value] = [.text(recording.id.uuidString), .text(recording.relativePath), .text(recording.sha256),
+                                             .integer(start), .integer(end), .text(proof.track.rawValue)]
+            if let row = try PipelineSQL.integers(db, """
+                SELECT b.row_id FROM retrace_verified_blank b JOIN audio_captures a ON a.id=b.row_id
+                WHERE b.id=? AND b.path=? AND b.digest=? AND a.start_time=? AND a.end_time=? AND a.source=?
+                  AND a.audio_path=b.path AND a.quality_flags='verified_original_blank_v1'
+                """, bound).first { return row }
+            try PipelineSQL.execute(db, """
+                INSERT INTO audio_captures(session_id,text,start_time,end_time,source,confidence,audio_path,audio_size,
+                    transcription_pass,pipeline_version,transcript_status,audio_variant,quality_flags)
+                VALUES(NULL,'',?,?,?,NULL,?,?,1,?,'transcribed','raw',?)
+                """, [.integer(start), .integer(end), .text(proof.track.rawValue), .text(recording.relativePath), .integer(recording.bytes),
+                      .integer(Int64(CURRENT_PIPELINE_VERSION)), .text(AudioPreparationMetadata.verifiedBlank)])
+            let id = sqlite3_last_insert_rowid(db)
+            try PipelineSQL.execute(db, "INSERT INTO retrace_verified_blank(id,row_id,path,digest) VALUES(?,?,?,?)",
+                                    [.text(recording.id.uuidString), .integer(id), .text(recording.relativePath), .text(recording.sha256)])
+            return id
+        }
+    }
+
+    /// Store block accounting after retirement. A crash before this update leaves
+    /// the allocation unknown, never an assumed amount of reclaimed disk space.
+    public func noteBlankRetirement(_ recording: ProspectiveBlankRecording, receipt: VerifiedBlankStorageReceipt) throws {
+        guard let mutex = sqlite3_db_mutex(db) else { throw DatabaseError.queryExecutionFailed("Database unavailable") }
+        sqlite3_mutex_enter(mutex); defer { sqlite3_mutex_leave(mutex) }
+        let measured = receipt.observedVolumeFreeChange.map { _ in "?" } ?? "NULL"
+        var arguments: [PipelineSQL.Value] = [.integer(receipt.sharedExtents ? 1 : 0), .integer(receipt.stagingAllocatedBytes)]
+        if let change = receipt.observedVolumeFreeChange { arguments.append(.integer(change)) }
+        arguments += [.text(recording.id.uuidString), .text(recording.sha256)]
+        try PipelineSQL.execute(db, """
+            UPDATE retrace_verified_blank SET extent_shared=?,staging_allocated=?,free_change=\(measured) WHERE id=? AND digest=?
+            """, arguments)
+    }
+
+    /// A source-qualified observation. An interrupted measurement is left unknown.
+    public func blankStorageReceipt(rowID: Int64, relativePath: String, digest: String) throws -> VerifiedBlankStorageReceipt? {
+        guard let mutex = sqlite3_db_mutex(db) else { throw DatabaseError.queryExecutionFailed("Database unavailable") }
+        sqlite3_mutex_enter(mutex); defer { sqlite3_mutex_leave(mutex) }
+        guard try PipelineSQL.integers(db, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='retrace_verified_blank')").first == 1 else { return nil }
+        let sql = """
+          SELECT extent_shared,staging_allocated,free_change FROM retrace_verified_blank
+          WHERE row_id=? AND path=? AND digest=? AND extent_shared IS NOT NULL AND staging_allocated IS NOT NULL
+          """
+        var pointer: OpaquePointer?
+        guard sqlite3_prepare_v2(db,sql,-1,&pointer,nil) == SQLITE_OK, let pointer else { throw DatabaseError.queryPreparationFailed("Cannot read blank storage receipt") }
+        defer { sqlite3_finalize(pointer) }
+        guard sqlite3_bind_int64(pointer,1,rowID) == SQLITE_OK, sqlite3_bind_text(pointer,2,relativePath,-1,SQLITE_TRANSIENT) == SQLITE_OK,
+              sqlite3_bind_text(pointer,3,digest,-1,SQLITE_TRANSIENT) == SQLITE_OK else { throw DatabaseError.queryExecutionFailed("Invalid blank receipt binding") }
+        switch sqlite3_step(pointer) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW:
+            return .init(sharedExtents: sqlite3_column_int(pointer,0) == 1, stagingAllocatedBytes: sqlite3_column_int64(pointer,1),
+                         observedVolumeFreeChange: sqlite3_column_type(pointer,2) == SQLITE_NULL ? nil : sqlite3_column_int64(pointer,2))
+        default: throw DatabaseError.queryExecutionFailed("Cannot read blank storage receipt")
+        }
+    }
+
     /// Insert a raw audio batch record (before transcription)
     /// Saves the audio file path so raw audio is never lost even if transcription fails.
     /// Low energy is a versioned scheduling hint, never a completed transcript outcome.

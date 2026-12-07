@@ -286,6 +286,11 @@ def main():
     sparkle = checked_sparkle(repo, expected, scratch, products, a.sparkle_archive)
     assets = {Path(n).relative_to("UI").as_posix(): sha(tracked_bytes(repo, expected, n))
               for n in checked_sources(repo, expected, ["UI/Assets.xcassets"])}
+    # SwiftPM copies this individual file into the root of the sealed resource bundle.
+    # Old reader-only commits legitimately have no naming policy.
+    calibration_path = "UI/Resources/SpeakerNamingCalibration.json"
+    if checked_sources(repo, expected, [calibration_path]):
+        assets["SpeakerNamingCalibration.json"] = sha(tracked_bytes(repo, expected, calibration_path))
     require(assets and assets == tree(products / "Retrace_Retrace.bundle"), "SwiftPM app resource differs from Git")
     with tempfile.TemporaryDirectory(prefix="retrace-static-release-", dir=stage) as temporary:
         tmp = Path(temporary).resolve()

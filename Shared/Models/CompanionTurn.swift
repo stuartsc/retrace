@@ -20,17 +20,24 @@ public struct CompanionTurnReference: Codable, Hashable, Sendable {
     public let resultSHA256: String
     public let turnIndex: Int
     public let correctionRevision: UUID?
-    public init(nativeStoreID: UUID, jobID: String, resultSHA256: String, turnIndex: Int, correctionRevision: UUID?) {
+    /// Revision of the manual wording overlays visible in this source interval.
+    public let wordingSnapshot: String?
+    public let speakerIdentitySnapshot: String?
+    public init(nativeStoreID: UUID, jobID: String, resultSHA256: String, turnIndex: Int, correctionRevision: UUID?, wordingSnapshot: String? = nil, speakerIdentitySnapshot: String? = nil) {
+        self.speakerIdentitySnapshot = speakerIdentitySnapshot
+        self.wordingSnapshot = wordingSnapshot
         version = 1; self.nativeStoreID = nativeStoreID; self.jobID = jobID
         self.resultSHA256 = resultSHA256; self.turnIndex = turnIndex; self.correctionRevision = correctionRevision
     }
     public func validate() throws {
         guard version == 1, (0..<4096).contains(turnIndex) else { throw CompanionError.invalidPayload }
         try CompanionBounds.digest(jobID); try CompanionBounds.digest(resultSHA256)
+        if let wordingSnapshot { try CompanionBounds.digest(wordingSnapshot) }
+        if let speakerIdentitySnapshot { try CompanionBounds.digest(speakerIdentitySnapshot) }
     }
 }
 
-public enum CompanionTurnSpeakerStatus: String, Sendable { case anonymous, manualName, suggestion, overlap, unknown }
+public enum CompanionTurnSpeakerStatus: String, Sendable { case anonymous, automaticName, manualName, suggestion, overlap, unknown }
 
 public struct CompanionTurnPresentation: Sendable {
     public let reference: CompanionTurnReference
@@ -64,3 +71,26 @@ public enum CompanionSpeakerChange: Sendable {
     case source(NativeSourceMutation)
     case correction(jobID: String, speakerID: String)
 }
+
+/// Reversible, locally confirmed links between acoustically tracked voices. A per-recording name takes precedence.
+public struct CompanionLinkedVoice: Sendable, Equatable {
+    public struct Link: Codable, Sendable, Equatable {
+        public let id: UUID
+        public let otherLabel: String
+        public init(id: UUID, otherLabel: String) { self.id = id; self.otherLabel = otherLabel }
+    }
+    public let snapshot: String
+    public let displayName: String?
+    public let links: [Link]
+    public let sourceJobIDs: Set<String>
+    public init(snapshot: String, displayName: String?, links: [Link], sourceJobIDs: Set<String>) {
+        self.snapshot = snapshot; self.displayName = displayName; self.links = links; self.sourceJobIDs = sourceJobIDs
+    }
+}
+
+public enum CompanionVoiceLinkChange: Codable, Sendable {
+    case link(with: CompanionTurnReference, displayName: String)
+    case unlink(id: UUID)
+}
+
+public typealias TranscriptCommitAdmission = @Sendable (_ commit: () throws -> Void) throws -> Void

@@ -57,6 +57,7 @@ enum CompanionWire {
                       turn.start < turn.end, turn.end <= Double(source.sourceIdentity.sampleCount) / 16_000 else { throw CompanionError.invalidPayload }
                 previous = turn.start; textBytes += turn.text.utf8.count
                 try CompanionBounds.text(turn.text, max: 128 * 1024)
+                try turn.validateWords()
                 guard textBytes <= 128 * 1024 else { throw CompanionError.invalidPayload }
                 let components = turn.speakerID.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
                 guard components.count == 3 else { throw CompanionError.invalidPayload }

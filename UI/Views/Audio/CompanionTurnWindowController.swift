@@ -11,9 +11,25 @@ final class CompanionTurnWindowController: NSObject, NSWindowDelegate {
     private var observed: (owner: CompanionController, id: UUID)?
     private var selected: (reference: CompanionTurnReference, coordinator: AppCoordinator)?
     private var generation = UUID()
+    private var privacyObserver: NSObjectProtocol?
+
+    override init() {
+        super.init()
+        privacyObserver = NotificationCenter.default.addObserver(forName: .retraceAudioPrivacyChanged,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.clear()
+            }
+        }
+    }
+
+    deinit {
+        if let privacyObserver { NotificationCenter.default.removeObserver(privacyObserver) }
+    }
 
     func open(_ reference: CompanionTurnReference, coordinator: AppCoordinator,
               authorization: RetraceForegroundAuthorization) async throws {
+        let privacyFence = try coordinator.audioPresentationFence()
         let token = UUID()
         try authorization.effect { clear(); generation = token }
         let owner = try await coordinator.companion()
@@ -37,8 +53,8 @@ final class CompanionTurnWindowController: NSObject, NSWindowDelegate {
             let turn = try await owner.resolveTurn(reference)
             dependencies.bind(turn.sourceDependencies)
             try await authorization.validate()
-            try authorization.effect {
-                try admission.withAdmission {
+            try privacyFence.withJoinedAdmission {
+                try authorization.effect { try admission.withAdmission {
                     guard generation == token else { throw CancellationError() }
                     if let observed { observed.owner.removeSpeakerChangeObserver(observed.id) }
                     observed = (owner, id)
@@ -51,7 +67,7 @@ final class CompanionTurnWindowController: NSObject, NSWindowDelegate {
                     if window == nil { panel.center() }
                     window = panel
                     NSApp.activate(ignoringOtherApps: true); panel.makeKeyAndOrderFront(nil)
-                }
+                } }
             }
         } catch { owner.removeSpeakerChangeObserver(id); throw error }
     }
@@ -85,7 +101,7 @@ private struct CompanionTurnDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text(turn.displayLabel).font(.title2.bold())
-                Text(turn.speakerStatus == .manualName ? "Manually named in this recording" : turn.speakerStatus == .suggestion ? "Suggested identity — unconfirmed" : "Speaker identity is scoped to this recording")
+                Text(turn.speakerStatus == .manualName ? "Manually named in this recording" : turn.speakerStatus == .automaticName ? "Matched to an enrolled voice" : turn.speakerStatus == .suggestion ? "Suggested identity — unconfirmed" : "Speaker identity is scoped to this recording")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("\(turn.approximateStart.formatted()) – \(turn.approximateEnd.formatted(date: .omitted, time: .standard))")
                 Text("Approximate wall interval and model-estimated speech boundaries. Playback uses the verified original source samples.")

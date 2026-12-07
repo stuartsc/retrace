@@ -145,6 +145,7 @@ def align_words(
             "start": start,
             "end": end,
             "text": text,
+            "words": [{"text": text, "start": start, "end": end}],
             "speakerID": f"{job_id}:cluster:{cluster}"
             if cluster
             else f"{job_id}:state:{'overlap' if ambiguous else 'unknown'}",
@@ -168,6 +169,7 @@ def align_words(
             )
             and 0 <= start - segments[-1]["end"] <= 0.8
         ):
+            segments[-1]["words"].extend(row["words"])
             segments[-1]["text"] += " " + text
             segments[-1]["end"] = end
         else:

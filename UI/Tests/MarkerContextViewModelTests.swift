@@ -7,6 +7,31 @@ import XCTest
 
 @MainActor
 final class MarkerContextViewModelTests: XCTestCase {
+    func testAudioPrivacyChangeClearsPresentedMarkerAndCancelsSuspendedReplacement() async throws {
+        _ = NSApplication.shared
+        let fixture = try await MarkerRangeUIFixture.make()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let coordinator = AppCoordinator(services: ServiceContainer(databasePath: "file:marker-window-\(UUID())?mode=memory&cache=private",
+            storageConfig: .init(storageRootPath: fixture.root.path)))
+        let entered = expectation(description: "Opening a replacement is suspended")
+        let held = MarkerWindowAuthorizationHold(call: 1, entered: entered)
+        var presentations = 0
+        let controller = MarkerContextWindowController(makeModel: { _ in fixture.model() },
+            playbackOwner: { _ in throw RetraceCommandError.unavailable }, presentWindow: { _ in presentations += 1 })
+        try await controller.open(markerID: fixture.marker.id, expectedRevision: fixture.marker.revision, coordinator: coordinator)
+        let oldWindow = try XCTUnwrap(controller.window)
+        XCTAssertNotNil(oldWindow.contentView)
+        let reopening = Task { try await controller.open(markerID: fixture.marker.id, expectedRevision: fixture.marker.revision,
+            coordinator: coordinator, authorization: .init(fence: NativeMutationFence(), validation: { await held.validate() })) }
+        await fulfillment(of: [entered], timeout: 3)
+        NotificationCenter.default.post(name: .retraceAudioPrivacyChanged, object: nil)
+        XCTAssertNil(oldWindow.contentView); XCTAssertNil(controller.window); XCTAssertNil(controller.test_markerID)
+        await held.release()
+        do { try await reopening.value; XCTFail("Old attached text was presented") } catch is CancellationError {}
+        XCTAssertEqual(presentations, 1)
+        try await fixture.close()
+    }
+
     func testMarkerWindowCloseDuringFinalAuthorizationCannotReopen() async throws {
         _ = NSApplication.shared
         let fixture = try await MarkerRangeUIFixture.make()

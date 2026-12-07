@@ -1,6 +1,7 @@
 import CoreFoundation
 import CryptoKit
 import Darwin
+import Database
 import Foundation
 import Processing
 import Shared
@@ -52,9 +53,18 @@ private struct RegisteredAudioFileVersion: Equatable, Sendable {
 /// Registers original AAC identities only after the recording writer commits.
 /// Files remain owned by recording/retention; no audio is copied into this store.
 public actor MarkerAudioMediaService {
-    private let root: URL
-    private let markers: TimelineMarkerService
-    private let nativeStoreID: @Sendable () async throws -> UUID
+    let root: URL
+    let markers: TimelineMarkerService
+    let nativeStoreID: @Sendable () async throws -> UUID
+    private var privacy: @Sendable (AudioMediaManifest) async throws -> Void = { _ in }
+    private var privacyOutput = AudioPrivacyOutput()
+
+    init(storageRoot: URL, markers: TimelineMarkerService, nativeStoreID: @escaping @Sendable () async throws -> UUID,
+         output: AudioPrivacyOutput, check: @escaping @Sendable (AudioMediaManifest) async throws -> Void) {
+        root = storageRoot; self.markers = markers; self.nativeStoreID = nativeStoreID
+        privacyOutput = output; privacy = check
+    }
+
     public init(storageRoot: URL, markers: TimelineMarkerService,
                 nativeStoreID: @escaping @Sendable () async throws -> UUID) {
         self.root = storageRoot; self.markers = markers; self.nativeStoreID = nativeStoreID
@@ -70,9 +80,22 @@ public actor MarkerAudioMediaService {
         let bytes = Array(identityHash.prefix(16))
         let id = UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
-        return try await markers.registerAudioManifest(.init(id: id, nativeStoreID: storeID, source: receipt.source,
+        func makeManifest(_ clock: AudioPrivacySampleMap?) -> AudioMediaManifest {
+            AudioMediaManifest(id: id, nativeStoreID: storeID, source: receipt.source,
             relativePath: receipt.relativePath, sha256: hash, frameCount: receipt.frameCount,
-            sourceRanges: receipt.sourceRanges))
+            sourceRanges: receipt.sourceRanges, originalZeroCoverage: receipt.sourceMappingIncomplete ? nil : receipt.originalZeroCoverage,
+            privacySampleMap: clock)
+        }
+        var manifest = makeManifest(receipt.sourceMappingIncomplete ? nil : receipt.privacySampleMap)
+        if manifest.privacySampleMap != nil, (try? JSONEncoder().encode(manifest).count).map({ $0 > 65_536 }) ?? true {
+            // A fragmented clock may exceed the existing catalogue limit. Keep the original media
+            // and sample ranges searchable, leaving automatic boundary retirement pending.
+            manifest = makeManifest(nil)
+        }
+        let permit = try privacyOutput.permit()
+        try await privacy(manifest)
+        try permit.withAdmission {}
+        return try await markers.registerAudioManifest(manifest)
     }
 
     public func resolve(markerID: UUID, expectedRevision: UUID) async throws -> MarkerAudioSelection {
@@ -101,7 +124,12 @@ public actor MarkerAudioMediaService {
         guard range.nativeStoreID == (try await nativeStoreID()), range.source.isNativeCaptureTrack,
               identity.isValid else { throw MarkerAudioMediaError.invalidMedia }
         let endSample = identity.startSample + identity.sampleCount
-        let manifests = try await markers.audioManifests(intersecting: range, limit: 100)
+        let registered = try await markers.audioManifests(intersecting: range, limit: 100)
+        var manifests: [AudioMediaManifest] = []
+        for manifest in registered {
+            do { try await privacy(manifest); manifests.append(manifest) }
+            catch AudioPrivacyIntervalError.conflict { continue }
+        }
         struct Slice {
             let manifest: AudioMediaManifest
             let source: LiveAudioSampleIdentity
@@ -148,17 +176,36 @@ public actor MarkerAudioMediaService {
         return result
     }
 
+    public func inspectBlank(_ manifest: AudioMediaManifest) async throws -> AudioBlankInspection {
+        try await requireRegistration(manifest)
+        guard let zero = manifest.originalZeroCoverage,
+              zero.covers(track: manifest.source, frames: manifest.frameCount, ranges: manifest.sourceRanges) else {
+            return .init(.noOriginalChannelProof, source: manifest.source)
+        }
+        let bytes = try await verifiedBytes(for: manifest)
+        let blank = try await Task.detached(priority: .utility) {
+            try ExactAudioDecoder.hasDigitalZeroPCM(bytes, expectedFrames: manifest.frameCount)
+        }.value
+        try Task.checkCancellation()
+        try await requireRegistration(manifest)
+        return .init(blank ? .captureAndDecodeVerified : .encodedSignalPresent, source: manifest.source,
+                     framesChecked: manifest.frameCount, originalChannels: zero.originalFormat.channels)
+    }
+
     /// Companion transport and playback share this registered, hash-checked read.
     /// Caller-supplied manifests never confer authority to an arbitrary file.
     public func verifiedBytes(for manifest: AudioMediaManifest) async throws -> Data {
+        let permit = try privacyOutput.permit()
         try await requireRegistration(manifest)
         let bytes = try Self.readBytes(relativePath: manifest.relativePath, root: root)
         guard Self.hash(bytes) == manifest.sha256 else { throw MarkerAudioMediaError.invalidMedia }
         try Task.checkCancellation()
-        return bytes
+        try await privacy(manifest)
+        return try permit.withAdmission { bytes }
     }
 
     private func requireRegistration(_ manifest: AudioMediaManifest) async throws {
+        try await privacy(manifest)
         guard manifest.nativeStoreID == (try await nativeStoreID()),
               try await markers.audioManifest(relativePath: manifest.relativePath) == manifest else {
             throw MarkerAudioMediaError.invalidMedia
@@ -168,6 +215,7 @@ public actor MarkerAudioMediaService {
     /// Hash and pin the very same opened file. The final selection checks both the
     /// named registration and native file reference against this descriptor version.
     func verifiedFileReference(for manifest: AudioMediaManifest) async throws -> VerifiedAudioFileReference {
+        let permit = try privacyOutput.permit()
         try await requireRegistration(manifest)
         let root = self.root, path = manifest.relativePath
         return try Self.withFile(relativePath: path, root: root) { fd, before in
@@ -180,6 +228,7 @@ public actor MarkerAudioMediaService {
             guard retained >= 0 else { throw MarkerAudioMediaError.unavailable }
             let native = reference as NSURL
             let selection = VerifiedAudioFileReference(pin: FileHandle(fileDescriptor: retained, closeOnDealloc: true), reference: native) { pin in
+                try permit.withAdmission {}
                 var pinned = stat(), resolved = stat()
                 guard fstat(pin, &pinned) == 0, RegisteredAudioFileVersion(pinned) == version,
                       let actual = CFURLCreateFilePathURL(nil, native as CFURL, nil)?.takeRetainedValue() as URL?,
@@ -197,11 +246,11 @@ public actor MarkerAudioMediaService {
         hash(try readBytes(relativePath: relativePath, root: root, expectedURL: expectedURL, expectedSize: expectedSize))
     }
 
-    private static func hash(_ bytes: Data) -> String {
+    static func hash(_ bytes: Data) -> String {
         SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func readBytes(relativePath: String, root: URL, expectedURL: URL? = nil, expectedSize: Int64? = nil) throws -> Data {
+    static func readBytes(relativePath: String, root: URL, expectedURL: URL? = nil, expectedSize: Int64? = nil) throws -> Data {
         try withFile(relativePath: relativePath, root: root, expectedURL: expectedURL, expectedSize: expectedSize) {
             try readBytes(file: $0, before: $1)
         }
@@ -233,13 +282,13 @@ public actor MarkerAudioMediaService {
         guard file >= 0 else { throw VoiceRecognitionError.invalidInput }
         defer { Darwin.close(file) }
         var before = stat()
-        guard fstat(file, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
+        guard flock(file, LOCK_SH | LOCK_NB) == 0, fstat(file, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
               before.st_size > 0, before.st_size <= 16 * 1_024 * 1_024,
               expectedSize == nil || before.st_size == expectedSize else { throw VoiceRecognitionError.invalidInput }
         return try body(file, before)
     }
 
-    private static func readBytes(file: Int32, before: stat) throws -> Data {
+    static func readBytes(file: Int32, before: stat) throws -> Data {
         var data = Data()
         data.reserveCapacity(Int(before.st_size))
         var buffer = [UInt8](repeating: 0, count: 65_536)

@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from audio_worker.contract import RATE, Job, JobError, digest, load_job, load_result
+from audio_worker.contract import RATE, Job, JobError, digest, load_job, load_result, naming_fingerprint
 
 SOURCES = ("microphone", "system")
 ROUTES = ("wideband_microphone", "voip", "narrowband_bluetooth", "other", "unreported")
@@ -604,6 +604,8 @@ def evaluate(
     sources = {source: Totals() for source in SOURCES}
     routes = {route: Totals() for route in ROUTES}
     windows = defaultdict(list)
+    fingerprints = set()
+    capture_routes = {source: {route: Totals() for route in ROUTES} for source in SOURCES}
     for item in corpus["recordings"]:
         require(
             isinstance(item, dict) and item.get("source") in SOURCES,
@@ -639,6 +641,7 @@ def evaluate(
             full, segments, unlocated = [], [], 0
         else:
             result = load_result(path, job)
+            fingerprints.add(naming_fingerprint(result) if "voiceLibraryFingerprint" in result else None)
             full = tokens(result["text"])
             segments, unlocated = segments_for(job, result, full, out.timing)
             out.timing["worker_unplaced_word_events"] += result["unplacedWords"]
@@ -656,6 +659,7 @@ def evaluate(
         score_speakers(turns, segments, job, threshold, out)
         sources[job.source].add(out)
         routes[route].add(out)
+        capture_routes[job.source][route].add(out)
     for spans in windows.values():
         require(
             union_length(spans) == sum(s.length for s in spans),
@@ -671,8 +675,13 @@ def evaluate(
         if threshold is None
         else "offline_fixed_threshold",
         "name_threshold": threshold,
+        "model_and_enrolment_fingerprint": next(iter(fingerprints)) if len(fingerprints) == 1 else None,
         "sources": {k: v.report() for k, v in sources.items()},
         "routes": {k: v.report() for k, v in routes.items()},
+        "capture_routes": {
+            source: {route: value.report() for route, value in rows.items() if value.recordings}
+            for source, rows in capture_routes.items()
+        },
     }
 
 

@@ -8,6 +8,7 @@ struct AudioSessionSettingsView: View {
     private let session: @Sendable () async throws -> AudioSessionOwner
     private let readMeetingConsent: @Sendable () async -> Bool
     private let writeMeetingConsent: @Sendable (Bool) async throws -> Void
+    @AppStorage(AudioBlankStoragePolicy.enabledSinceKey, store: UserDefaults(suiteName: "io.retrace.app")) private var blankStorageSince: Double = 0
     @State private var meetingConsent: Bool?
     @State private var refreshID = UUID()
     @State private var snapshot: AudioSessionSnapshot?
@@ -65,6 +66,11 @@ struct AudioSessionSettingsView: View {
                 get: { meetingConsent ?? false }, set: updateMeetingConsent))
                 .disabled(busy || meetingConsent == nil)
             Text("Enable when you have permission to record the other side of calls. This also covers headphones when Mac audio is on. Your recording exclusions still apply.")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            Toggle("Share disk space for new digitally blank recordings", isOn: Binding(
+                get: { blankStorageSince > 0 }, set: { blankStorageSince = $0 ? Date().timeIntervalSince1970 : 0 }))
+            Text("Identical silent recordings can share storage on APFS. Each one keeps its time, playback and markers.")
                 .font(.caption).foregroundStyle(.secondary)
             if busy { ProgressView().controlSize(.small) }
             if let message { Text(message).font(.caption).foregroundStyle(.secondary) }

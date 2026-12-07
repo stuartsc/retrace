@@ -7,6 +7,7 @@ import SwiftUI
 /// Local saved evidence only. Appearing starts bounded readers, never a model,
 /// transcription request, remote client or playback.
 struct LiveContextWorkspaceView: View {
+    private var privacyCoordinator: AppCoordinator?
     let isActive: Bool
     let isRecording: Bool
     private let validateScreenReference: @Sendable (ScreenEvidenceRef) async -> Bool
@@ -57,6 +58,7 @@ struct LiveContextWorkspaceView: View {
     @FocusState private var searchFocused: Bool
 
     init(coordinator: AppCoordinator, isActive: Bool, isRecording: Bool, initialInterval: DateInterval? = nil) {
+        self.privacyCoordinator = coordinator
         self.isActive = isActive
         self.isRecording = isRecording
         contextService = { try await coordinator.liveContextSearch() }
@@ -171,6 +173,11 @@ struct LiveContextWorkspaceView: View {
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .retraceAudioPrivacyChanged)) { _ in
+            LiveCaptionsPanel.shared.close()
+            stopPresentation()
+            model.resetForAudioPrivacy()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .retraceAudioTextCommitted)) { _ in model.audioTextCommitted() }
         .task(id: evidenceRequest) { await showSelectedScreen() }
         .task(id: isActive && showingDetails) {
@@ -263,6 +270,7 @@ struct LiveContextWorkspaceView: View {
 
     private var readingToolbar: some View {
         HStack(spacing: 9) {
+            if let privacyCoordinator { AudioPrivacyReviewButton(coordinator: privacyCoordinator) }
             LiveTranscriptButton("live-find") { showDetails(focusSearch: true) } label: {
                 Label("Find", systemImage: "magnifyingglass")
             }
@@ -347,7 +355,7 @@ struct LiveContextWorkspaceView: View {
                           active ? "stop.fill" : "play.fill") { togglePlayback(turn) }
             Menu {
                 Button("Show screens at this time") { selectTurn(turn, showScreen: true) }
-                Button("Review speaker name") { editSpeaker(turn.presentation) }
+                Button("Edit words or speaker") { editSpeaker(turn.presentation) }
             } label: { Image(systemName: "ellipsis") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("More actions for this speaker turn")
@@ -556,7 +564,7 @@ struct LiveContextWorkspaceView: View {
         Button {
             selectedSpeaker = nil; showingSpeakers = true
         } label: {
-            Label("Speaker labels", systemImage: "person.crop.circle")
+            Label("Edit transcript or speakers", systemImage: "pencil")
         }.buttonStyle(.plain).help("Review available labels and correct a name for a specific recording")
     }
 
@@ -962,6 +970,7 @@ struct LiveContextWorkspaceView: View {
     }
 
     private static func recordingState(_ row: AudioTranscription, hasWords: Bool) -> String {
+        if row.qualityFlags == AudioPreparationMetadata.verifiedBlank { return "Verified blank" }
         switch row.transcriptStatus {
         case "probable_silence": return "Likely silence"
         case "probable_junk": return "Recognition uncertain"
@@ -1020,7 +1029,7 @@ struct LiveContextWorkspaceView: View {
                 Text(item.displayLabel).font(.callout.weight(.semibold))
                     .help("Speaker label from this recording")
                 Spacer(minLength: 0)
-                Button("Name") { editSpeaker(item.presentation) }.buttonStyle(.borderless).font(.caption)
+                Button("Edit transcript") { editSpeaker(item.presentation) }.buttonStyle(.borderless).font(.caption)
                     .help("Review this speaker’s name")
                 Button { togglePlayback(item) } label: {
                     if loading { ProgressView().controlSize(.mini) }

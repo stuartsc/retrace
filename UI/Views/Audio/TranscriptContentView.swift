@@ -158,6 +158,7 @@ struct TranscriptPresentationRow: Identifiable {
     var id: Int64 { transcription.id }
 
     var textPreparationLabel: String? {
+        if transcription.qualityFlags == AudioPreparationMetadata.verifiedBlank { return "Verified blank" }
         if AudioPreparationMetadata.isWindowedExcerpt(transcription.qualityFlags) {
             return TranscriptPreparation.label(transcription)
         }

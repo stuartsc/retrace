@@ -106,7 +106,7 @@ struct CompanionSpeakerCatalog: Sendable {
         }.sorted { $0.1.observedAt == $1.1.observedAt ? $0.0 < $1.0 : $0.1.observedAt > $1.1.observedAt }
     }
 
-    func retained(_ id: String) async throws -> (CompanionJobRequest, CompanionResult, resultSHA256: String)? {
+    func retained(_ id: String, includeWording: Bool = false) async throws -> (CompanionJobRequest, CompanionResult, resultSHA256: String, wording: TranscriptWordingProjection?, linked: [String: CompanionLinkedVoice])? {
         try CompanionBounds.digest(id)
         if let index = try await openIndex() {
             do {
@@ -124,8 +124,12 @@ struct CompanionSpeakerCatalog: Sendable {
                 guard try available(), let current = try await index.record(jobID: id),
                       [.imported, .acknowledged].contains(current.stage),
                       current.requestPayload == record.requestPayload, current.resultPayload == bytes else { throw CompanionError.staleEvidence }
+                var wording: TranscriptWordingProjection?
+                if includeWording, let enhancement = result.speakerEnrichment { wording = try await index.wordingProjection(for: enhancement) }
+                let linked: [String: CompanionLinkedVoice]
+                if let wording { linked = try await index.linkedVoices(for: wording.enhancement) } else { linked = [:] }
                 try Task.checkCancellation(); try await index.close()
-                return (request, result, CompanionWire.digest(bytes))
+                return (request, result, CompanionWire.digest(bytes), wording, linked)
             } catch { try? await index.close(); throw error }
         }
         guard try available(), try invalidated(id) == false else { return nil }
@@ -141,10 +145,31 @@ struct CompanionSpeakerCatalog: Sendable {
         try await reader.revalidate(request)
         guard try available(), try invalidated(id) == false, try spool.read(imported, limit: 64) == digest else { throw CompanionError.staleEvidence }
         try Task.checkCancellation()
-        return (request, result, CompanionWire.digest(bytes))
+        return (request, result, CompanionWire.digest(bytes), nil, [:])
     }
 
-    private func openIndex() async throws -> CompanionDeliveryDatabase? {
+    func correctWording(_ reference: CompanionTurnReference, text: String?, clientID: String, requestID: UUID,
+                        admission: @escaping TranscriptCommitAdmission) async throws -> UUID {
+        guard let index = try await openIndex(readOnly: false) else { throw CompanionError.unavailable }
+        do {
+            let revision = try await index.correctTranscriptWording(reference, text: text, clientID: clientID,
+                                                                   requestID: requestID, admission: admission)
+            try await index.close()
+            return revision
+        } catch { try? await index.close(); throw error }
+    }
+
+    func changeVoiceLink(_ reference: CompanionTurnReference, change: CompanionVoiceLinkChange, client: String, request: UUID,
+                         admission: @escaping TranscriptCommitAdmission) async throws -> UUID {
+        guard let index = try await openIndex(readOnly: false) else { throw CompanionError.unavailable }
+        do {
+            let link = try await index.changeVoiceLink(reference, change: change, client: client, request: request, admission: admission)
+            try await index.close()
+            return link
+        } catch { try? await index.close(); throw error }
+    }
+
+    private func openIndex(readOnly: Bool = true) async throws -> CompanionDeliveryDatabase? {
         guard try available() else { return nil }
         let path = spool.root.appendingPathComponent("delivery.db").path
         var info = stat()
@@ -157,7 +182,7 @@ struct CompanionSpeakerCatalog: Sendable {
         // The writer creates its private empty file before publishing SQLite metadata.
         if info.st_size == 0 { return nil }
         let index = CompanionDeliveryDatabase(databasePath: path,
-            nativeStoreID: spool.nativeStoreID, readOnly: true)
+            nativeStoreID: spool.nativeStoreID, readOnly: readOnly)
         do {
             try await index.initialize()
             guard try await index.migrationComplete() else { try await index.close(); return nil }

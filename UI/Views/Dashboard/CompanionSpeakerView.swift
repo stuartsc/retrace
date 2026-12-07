@@ -9,19 +9,31 @@ struct CompanionSpeakerView: View {
     @State private var editingJob: String?
     @State private var editingSpeaker: String?
     @State private var name = ""
+    @State private var editingWords: CompanionTurnReference?
+    @State private var words = ""
+    @State private var linking: CompanionTurnReference?
+    @State private var sharedName = ""
 
     private var presentations: [CompanionSpeakerPresentation] {
         guard let selected else { return model.presentations }
         guard let current = model.selectedPresentation, current.jobID == selected.jobID else { return [] }
-        return [current]
+        guard linking != nil else { return [current] }
+        return [current] + model.presentations.filter { $0.jobID != current.jobID }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack { Text("Speaker labels").font(.title2.weight(.semibold)); Spacer(); Button("Done", action: dismiss) }
-            Text("Anonymous labels belong to this recording only; Speaker 1 in another recording is a separate identity. Manual names are your corrections. Suggested identities remain unconfirmed.")
+            HStack { Text("Edit transcript").font(.title2.weight(.semibold)); Spacer(); Button("Done", action: dismiss) }
+            Text("You can correct the wording or name a speaker. Your edits stay with this part of the recording.")
                 .font(.callout).foregroundStyle(.secondary)
             Text(model.title).font(.caption).foregroundStyle(.secondary)
             if let message = model.message { Text(message).font(.caption).foregroundStyle(.secondary) }
+            if linking != nil {
+                HStack {
+                    TextField("Name for the linked voices", text: $sharedName).textFieldStyle(.roundedBorder)
+                    Button("Cancel link") { linking = nil; sharedName = "" }
+                }
+                Text("Choose the other tracked voice below.").font(.caption).foregroundStyle(.secondary)
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(presentations, id: \.jobID) { presentation in
@@ -29,13 +41,22 @@ struct CompanionSpeakerView: View {
                             let source = presentation.enhancement.sourceIdentity
                             Text("\(presentation.enhancement.captureTrack.displayName) · \(source.approximateOrigin.addingTimeInterval(Double(source.startSample) / Double(source.sampleRate)).formatted(date: .abbreviated, time: .standard))")
                                 .font(.headline)
-                            ForEach(Array(presentation.enhancement.turns.enumerated()), id: \.offset) { _, turn in
+                            if !presentation.pendingWording.isEmpty {
+                                DisclosureGroup("Wording awaiting alignment around an edit") {
+                                    ForEach(Array(presentation.pendingWording.enumerated()), id: \.offset) { _, idea in
+                                        Text(idea.text).font(.caption).textSelection(.enabled)
+                                    }
+                                }
+                            }
+                            ForEach(Array(presentation.enhancement.turns.enumerated()), id: \.offset) { index, turn in
                                 let correction = presentation.corrections.first { $0.speakerID == turn.speakerID }
+                                let matched = TranscriptPreparation.automaticSpeakerName(turn, in: presentation)
+                                let linked = presentation.linkedVoices[turn.speakerID]
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack {
-                                        Text(correction?.displayName ?? turn.anonymousDisplayLabel).font(.callout.weight(.semibold))
+                                        Text(presentation.manualName(for: turn) ?? matched ?? turn.anonymousDisplayLabel).font(.callout.weight(.semibold))
                                         Text(correction?.displayName == nil ?
-                                            (turn.speakerStatus == .suggested ? "Suggested: \(turn.candidateName ?? "unconfirmed")" : turn.speakerStatus.rawValue.capitalized) : "Manual name")
+                                            (linked?.displayName != nil ? "Linked by you" : matched != nil ? "Voice match" : turn.speakerStatus == .suggested ? "Suggested: \(turn.candidateName ?? "unconfirmed")" : turn.speakerStatus.rawValue.capitalized) : "Manual name")
                                             .font(.caption).foregroundStyle(.secondary)
                                         Spacer()
                                         Button("Name") { editingJob = presentation.jobID; editingSpeaker = turn.speakerID; name = correction?.displayName ?? "" }
@@ -44,7 +65,44 @@ struct CompanionSpeakerView: View {
                                             Button("Undo name") { model.correct(presentation, speakerID: turn.speakerID, name: nil) }.disabled(model.isSaving)
                                         }
                                     }
-                                    Text(turn.text).textSelection(.enabled)
+                                    if presentation.turnReferences.indices.contains(index) {
+                                        let reference = presentation.turnReferences[index]
+                                        if turn.continuitySpeakerID != nil {
+                                            HStack {
+                                                if let linking {
+                                                    Button("Same speaker as selected voice") {
+                                                        model.changeVoiceLink(linking, change: .link(with: reference, displayName: sharedName))
+                                                    }.disabled(model.isSaving || linking == reference || sharedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                                } else {
+                                                    Button("Link this voice across recordings") { linking = reference; sharedName = presentation.manualName(for: turn) ?? "" }
+                                                        .disabled(model.isSaving)
+                                                }
+                                                if let links = linked?.links, !links.isEmpty {
+                                                    Menu("Undo voice link") {
+                                                        ForEach(links, id: \.id) { link in
+                                                            Button(link.otherLabel) { model.changeVoiceLink(reference, change: .unlink(id: link.id)) }
+                                                        }
+                                                    }.disabled(model.isSaving)
+                                                }
+                                            }.controlSize(.small)
+                                        }
+                                        if editingWords == reference {
+                                            TextField("Words spoken", text: $words, axis: .vertical).textFieldStyle(.roundedBorder)
+                                            HStack {
+                                                Button("Save wording") { model.correctWords(reference, text: words) }
+                                                    .disabled(model.isSaving || words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                                Button("Cancel") { editingWords = nil; words = "" }.disabled(model.isSaving)
+                                            }
+                                        } else {
+                                            Text(turn.text).textSelection(.enabled)
+                                            HStack {
+                                                Button("Edit words") { editingWords = reference; words = turn.text }.disabled(model.isSaving)
+                                                if presentation.wordingRevisions[index] != nil {
+                                                    Button("Undo wording") { model.correctWords(reference, text: nil) }.disabled(model.isSaving)
+                                                }
+                                            }.controlSize(.small)
+                                        }
+                                    } else { Text(turn.text).textSelection(.enabled) }
                                     if editingJob == presentation.jobID, editingSpeaker == turn.speakerID {
                                         HStack {
                                             TextField("Name for this recording", text: $name).textFieldStyle(.roundedBorder)
@@ -66,6 +124,6 @@ struct CompanionSpeakerView: View {
                 }
             }
         }.padding(20).frame(width: 720, height: 620)
-            .onChange(of: model.savedRevision) { _ in editingJob = nil; editingSpeaker = nil; name = "" }
+            .onChange(of: model.savedRevision) { _ in editingJob = nil; editingSpeaker = nil; name = ""; editingWords = nil; words = ""; linking = nil; sharedName = "" }
     }
 }

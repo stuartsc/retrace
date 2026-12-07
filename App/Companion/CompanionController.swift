@@ -291,6 +291,15 @@ public actor CompanionController {
         signal.install(loop)
         await metric("configured", "ready")
     }
+    /// Quiesce the active uploader/worker while preserving its enrolment and credentials for a
+    /// reversible hold. Source reads are independently fenced by the recording-store transaction.
+    func suspendForAudioPrivacy() async throws {
+        invalidate()
+        transition?.cancel()
+        if let transition { _ = await transition.result }
+        try await stopSession()
+    }
+
     private func stopSession() async throws {
         if let stopping { return try await stopping.value }
         // Retain the retiring capability until every waiter has joined cleanup. If close
@@ -590,21 +599,39 @@ public actor CompanionController {
     /// App mutation owners may join output teardown after SQLite callbacks have returned.
     public func drainSpeakerOutput() async { await speakerChanges.drain() }
     private func presentation(_ id: String, catalog: CompanionSpeakerCatalog) async throws -> CompanionSpeakerPresentation? {
-        guard let (request, result, digest) = try await catalog.retained(id), let speaker = request.speaker,
-              let enhancement = result.speakerEnrichment else { return nil }
+        guard let (request, result, digest, overlay, availableLinks) = try await catalog.retained(id, includeWording: true), let speaker = request.speaker,
+              let immutable = result.speakerEnrichment else { return nil }
+        let wording = overlay ?? TranscriptWordingProjection(immutable)
+        let enhancement = wording.enhancement
         let corrections = try await corrections.list(speakerIDs: Set(enhancement.turns.map(\.speakerID)),
             sourceIdentity: speaker.sourceIdentity, source: speaker.captureTrack)
-        let dependencies = try await sourceDependencies(request)
+        var dependencies = try await sourceDependencies(request)
+        var voiceLinks = availableLinks
+        for originID in wording.originJobIDs where originID != id {
+            guard let origin = try await catalog.retained(originID) else { throw CompanionError.staleEvidence }
+            dependencies = try await dependencies.merging(sourceDependencies(origin.0))
+        }
+        for originID in Set(availableLinks.values.flatMap(\.sourceJobIDs)).subtracting(wording.originJobIDs) where originID != id {
+            do {
+                guard let origin = try await catalog.retained(originID) else { throw CompanionError.staleEvidence }
+                dependencies = try await dependencies.merging(sourceDependencies(origin.0))
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                // An inaccessible supporting recording withdraws its derived name. The selected recording still has its own source.
+                voiceLinks = voiceLinks.filter { !$0.value.sourceJobIDs.contains(originID) }
+            }
+        }
         // Corrections and source rows are separate stores; re-read after gathering both.
         guard let final = try await catalog.retained(id), final.resultSHA256 == digest else { throw CompanionError.staleEvidence }
         let references = enhancement.turns.enumerated().map { index, turn in
             CompanionTurnReference(nativeStoreID: nativeStoreID, jobID: id, resultSHA256: digest, turnIndex: index,
-                correctionRevision: corrections.first { $0.speakerID == turn.speakerID }?.revision)
+                correctionRevision: corrections.first { $0.speakerID == turn.speakerID }?.revision, wordingSnapshot: wording.snapshot, speakerIdentitySnapshot: voiceLinks[turn.speakerID]?.snapshot)
         }
         return .init(jobID: id, nativeStoreID: nativeStoreID, firstPassText: speaker.firstPassText, enhancement: enhancement,
             corrections: corrections, firstPassSourceIdentity: speaker.firstPassSourceIdentity, sourceDependencies: dependencies,
             firstPassReferences: speaker.firstPassReferences, turnReferences: references,
-            processingStage: request.processingStage ?? .quality)
+            processingStage: request.processingStage ?? .quality, wordingRevisions: wording.revisions,
+            turnSamples: wording.samples, wordingSnapshot: wording.snapshot, linkedVoices: voiceLinks, pendingWording: wording.pending)
     }
     private struct PageCursor: Codable { let snapshot: String; let offset: Int }
     /// Indexed literal phrase search; each result is revalidated against current native sources.
@@ -690,6 +717,61 @@ public actor CompanionController {
         }
         try speakerChanges.check(epoch); return result
     }
+    public func correctTranscriptWording(_ reference: CompanionTurnReference, text: String?, clientID: String = "native-ui",
+                                         requestID: UUID = UUID(), mutationFence: NativeMutationFence? = nil) async throws -> UUID {
+        try reference.validate()
+        guard reference.nativeStoreID == nativeStoreID else { throw CompanionError.nativeStoreMismatch }
+        let permit = evidenceAdmission.permit()
+        return try await performLocal { catalog in
+            guard let current = try await catalog.retained(reference.jobID), current.resultSHA256 == reference.resultSHA256 else {
+                throw CompanionError.staleEvidence
+            }
+            let revision = try await catalog.correctWording(reference, text: text, clientID: clientID, requestID: requestID,
+                admission: Self.editAdmission(permit, mutationFence))
+            self.speakerChanges.invalidate(.all)
+            self.presentationHolder.invalidate()
+            await self.speakerChanges.drain()
+            return revision
+        }
+    }
+
+    private nonisolated static func editAdmission(_ permit: @escaping CompanionHTTPTransport.Admission,
+                                                     _ fence: NativeMutationFence?) -> TranscriptCommitAdmission {
+        { commit in
+            func publish() throws {
+                try Task.checkCancellation()
+                var outcome: Result<Void, Error>?
+                try permit { outcome = Result { try commit() } }
+                guard let outcome else { throw CompanionError.staleEvidence }
+                try outcome.get()
+            }
+            if let fence { try fence.withAdmission { try publish() } } else { try publish() }
+        }
+    }
+
+    public func changeVoiceLink(_ reference: CompanionTurnReference, change: CompanionVoiceLinkChange, client: String = "native-ui",
+                                request: UUID = UUID(), mutationFence: NativeMutationFence? = nil) async throws -> UUID {
+        let permit = evidenceAdmission.permit()
+        return try await performLocal { catalog in
+            var references = [reference]
+            if case .link(let other, _) = change { references.append(other) }
+            for target in references {
+                try target.validate()
+                guard target.nativeStoreID == self.nativeStoreID, let retained = try await self.presentation(target.jobID, catalog: catalog),
+                      retained.turnReferences.indices.contains(target.turnIndex),
+                      // The catalogue checks mapping and wording revisions in the same commit, after its idempotency receipt.
+                      retained.turnReferences[target.turnIndex].resultSHA256 == target.resultSHA256,
+                      retained.turnReferences[target.turnIndex].correctionRevision == target.correctionRevision else { throw CompanionError.staleEvidence }
+            }
+            let link = try await catalog.changeVoiceLink(reference, change: change, client: client, request: request,
+                                                        admission: Self.editAdmission(permit, mutationFence))
+            self.speakerChanges.invalidate(.all)
+            self.presentationHolder.invalidate()
+            await self.speakerChanges.drain()
+            return link
+        }
+    }
+
     public func correctSpeaker(_ command: CompanionSpeakerCorrectionCommand) async throws -> CompanionSpeakerCorrection {
         let permit = evidenceAdmission.permit()
         return try await performLocal { catalog in

@@ -2257,7 +2257,8 @@ public actor DatabaseManager: DatabaseProtocol {
     /// SQLITE_OK can include a busy result row, even when every WAL frame was
     /// copied. Only a completed TRUNCATE and a fresh zero-byte WAL observation
     /// establish truncation. The writer remains open across these synchronous checks.
-    static func verifyMainWALTruncation(_ db: OpaquePointer) throws {
+    @discardableResult
+    static func verifyMainWALTruncation(_ db: OpaquePointer) throws -> (busy: Int64, log: Int64, checkpointed: Int64) {
         let sql = "PRAGMA main.wal_checkpoint(TRUNCATE)"
         let rows = try PipelineSQL.query(db, sql) { statement in
             guard sqlite3_column_count(statement) == 3,
@@ -2277,13 +2278,14 @@ public actor DatabaseManager: DatabaseProtocol {
         guard let filename = sqlite3_db_filename(db, "main"), filename.pointee != 0 else {
             // SQLite reports (0,-1,-1) on an in-memory store. It has no WAL file.
             guard row.log == -1 else { throw DatabaseError.queryFailed(query: sql, underlying: "Missing main database path") }
-            return
+            return row
         }
         var file = stat()
         guard row.log >= 0, let walPath = sqlite3_filename_wal(filename),
               lstat(walPath, &file) == 0, (file.st_mode & S_IFMT) == S_IFREG, file.st_size == 0 else {
             throw DatabaseError.queryFailed(query: sql, underlying: "Zero-byte WAL could not be verified")
         }
+        return row
     }
 
     /// Rebuild database file to reclaim space from deleted records

@@ -56,6 +56,8 @@ public struct RetraceOperationsSnapshot: Codable, Sendable {
     public let pendingSavedAudio: Int?
     public let audioPreparation: AudioPreparationStatus?
     public let audioProcessedAt: Date?
+    /// Nil before a preview owner exists. Empty while there are no measured words.
+    public let previewLatency: [LivePreviewLatencyGroup]?
     public let background: Background
     public let cpu: ResourceUsageSnapshot
     /// nil means the owner has not been initialized; reading does not create it.
@@ -67,13 +69,14 @@ public struct RetraceOperationsSnapshot: Codable, Sendable {
                 contextCollecting: Bool, contextDegraded: Bool, pendingText: Int?, processingText: Int?, failedText: Int?,
                 oldestPendingTextAt: Date?, pendingSavedAudio: Int?, audioProcessedAt: Date?, background: Background,
                 cpu: ResourceUsageSnapshot, companion: Companion?, voiceMarkers: VoiceMarkers?, unavailable: [Unavailable],
-                audioPreparation: AudioPreparationStatus? = nil) {
+                audioPreparation: AudioPreparationStatus? = nil, previewLatency: [LivePreviewLatencyGroup]? = nil) {
         self.observationStartedAt = observationStartedAt; self.observedAt = observedAt; liveLaptop = true
         self.recording = recording; self.recordingPersistenceFailed = recordingPersistenceFailed
         self.contextCollecting = contextCollecting; self.contextDegraded = contextDegraded
         self.pendingText = pendingText; self.processingText = processingText; self.failedText = failedText
         self.oldestPendingTextAt = oldestPendingTextAt; self.pendingSavedAudio = pendingSavedAudio
         self.audioPreparation = audioPreparation
+        self.previewLatency = previewLatency
         self.audioProcessedAt = audioProcessedAt; self.background = background; self.cpu = cpu
         self.companion = companion; self.voiceMarkers = voiceMarkers; self.unavailable = unavailable
     }

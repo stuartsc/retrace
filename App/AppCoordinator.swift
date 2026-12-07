@@ -303,6 +303,9 @@ public actor AppCoordinator {
     private var annotationOwner: NativeAnnotationService?
     private var retentionCommandOwner: RetentionCommandService?
     private let recordingLifecycle = RecordingLifecycle()
+    private var reviewingAudio = false
+    private var audioPrivacyReviewInProgress = false
+    private var audioPrivacyMaintenance: Task<Void, Never>?
     private var masterCaptureRequested = false
     private var captureTask: Task<Void, Never>?
     private var audioTask: Task<Void, Never>?
@@ -435,7 +438,8 @@ public actor AppCoordinator {
             cpu: cpu, companion: companion.map { .init(state: $0.state.rawValue, pendingCount: $0.pendingCount,
                 partialDeliveryPossible: $0.partialDeliveryPossible) },
             voiceMarkers: voice.map { .init(state: $0.state, enabledRuleCount: $0.enabledRuleCount,
-                mediaMappingIncomplete: $0.mediaMappingIncomplete) }, unavailable: unavailable, audioPreparation: audioPreparation)
+                mediaMappingIncomplete: $0.mediaMappingIncomplete) }, unavailable: unavailable, audioPreparation: audioPreparation,
+            previewLatency: await services.livePreviewLatency())
         if recordRead {
             try? await services.database.recordMetricEvent(metricType: .progressiveRecallAction,
                 metadata: "{\"action\":\"operationsRead\",\"count\":1,\"outcome\":\"partial\"}")
@@ -594,6 +598,26 @@ public actor AppCoordinator {
         await services.storage.getStorageDirectory()
     }
 
+    public func inspectBlankRecording(_ reference: V23TranscriptReference) async throws -> AudioBlankInspection {
+        guard !commandAccessClosed else { throw MarkerAudioMediaError.unavailable }
+        let reader = try await liveContextSearch()
+        let row = try await reader.resolveTranscript(reference)
+        guard let path = row.batchAudioPath ?? row.audioPath, !path.isEmpty else {
+            throw MarkerAudioMediaError.invalidMedia
+        }
+        let markers = try await services.timelineMarkers()
+        guard let manifest = try await markers.audioManifest(relativePath: path) else {
+            return .init(.noOriginalChannelProof, source: row.source)
+        }
+        guard manifest.nativeStoreID == reference.nativeStoreID, manifest.source == row.source else {
+            throw MarkerAudioMediaError.invalidMedia
+        }
+        let result = try await services.registeredAudioReader().inspectBlank(manifest)
+        let allocation = try await getAudioTranscriptionQueries()?.blankStorageReceipt(rowID: row.id, relativePath: path, digest: manifest.sha256)
+        _ = try await reader.resolveTranscript(reference)
+        return .init(result.state, source: result.source, framesChecked: result.framesChecked, originalChannels: result.originalChannels, storage: allocation)
+    }
+
     public func verifiedWindowedExcerptAudio(_ selection: WindowedExcerptAudioSelection) async throws -> Data {
         guard !commandAccessClosed, let queries = await getAudioTranscriptionQueries() else {
             throw MarkerAudioMediaError.unavailable
@@ -719,6 +743,7 @@ public actor AppCoordinator {
                 try captureSettingsPersistence?.save(config)
                 return
             }
+            services.liveSpellingHints.invalidateContext()
             exactOCRRepairOwner?.invalidate()
             annotationOwner?.invalidate()
             retentionCommandOwner?.invalidate()
@@ -783,6 +808,138 @@ public actor AppCoordinator {
         Self.userDefaultsSuite.bool(forKey: "activityContextEnabled")
     }
 
+    public func privacyPlaybackSpan(rowID: Int64, path: String) async throws -> AudioPrivacyPlaybackSpan? {
+        try await services.database.privacyPlaybackSpan(rowID: rowID, path: path)
+    }
+
+    /// Capture before starting a read and check again at presentation, including during the first-click hold.
+    public nonisolated func audioPresentationFence() throws -> NativeMutationFence {
+        try services.audioPrivacyOutput.permit()
+    }
+
+    public func audioPrivacyStatus() async throws -> AudioPrivacyProgress? {
+        try await services.database.audioPrivacyProgress()
+    }
+
+    public func pauseForAudioReview(clickedAt: Date, clock: AudioPrivacyInstant? = nil) async throws -> AudioPrivacyProgress {
+        guard !commandAccessClosed, !audioPrivacyReviewInProgress else { throw AudioPrivacyIntervalError.conflict }
+        if reviewingAudio, let prior = try await services.database.heldAudioPrivacyInterval() {
+            return try await services.database.audioPrivacyProgress(id: prior.id)
+        }
+        audioPrivacyReviewInProgress = true
+        defer { audioPrivacyReviewInProgress = false }
+        reviewingAudio = true
+        masterCaptureRequested = false
+        saveRecordingState(false)
+        services.audioPrivacyOutput.block()
+        companionOwner?.invalidate()
+        let pause = Task { try await self.stopPipeline() }
+        let display = Task { @MainActor in NotificationCenter.default.post(name: .retraceAudioPrivacyChanged, object: nil) }
+        let id = UUID()
+        do {
+            let interval = try await services.database.holdFiveMinutesOfAudio(id: id, clickedAt: clickedAt, clock: clock)
+            await display.value
+            try await pause.value
+            try await services.stopPrivacyAudioOutputs()
+            try await companionOwner?.suspendForAudioPrivacy()
+            services.audioPrivacyOutput.allowCheckedReads()
+            scheduleAudioPrivacyMaintenance()
+            return try await services.database.audioPrivacyProgress(id: interval.id)
+        } catch {
+            _ = await pause.result
+            // A completed DB hold survives stop/drain failure and can be retried or cancelled.
+            // With no durable hold, capture is still paused and the next click can retry.
+            if (try? await services.database.heldAudioPrivacyInterval()) == nil {
+                reviewingAudio = false
+                services.audioPrivacyOutput.allowCheckedReads()
+            }
+            throw error
+        }
+    }
+
+    public func cancelAudioReview(id: UUID) async throws {
+        guard !audioPrivacyReviewInProgress else { throw AudioPrivacyIntervalError.conflict }
+        audioPrivacyReviewInProgress = true
+        defer { audioPrivacyReviewInProgress = false }
+        _ = try await services.database.cancelAudioPrivacyHold(id: id)
+        reviewingAudio = false
+        services.audioPrivacyOutput.allowCheckedReads()
+        await MainActor.run { NotificationCenter.default.post(name: .retraceAudioPrivacyChanged, object: nil) }
+        try? await companionSettingsOwner?.resumeAfterPolicyChange()
+    }
+
+    public func confirmAudioErasure(id: UUID) async throws -> AudioPrivacyProgress {
+        guard !audioPrivacyReviewInProgress else { throw AudioPrivacyIntervalError.conflict }
+        audioPrivacyReviewInProgress = true
+        defer { audioPrivacyReviewInProgress = false }
+        guard !commandAccessClosed, let held = try await services.database.heldAudioPrivacyInterval(), held.id == id else {
+            throw AudioPrivacyIntervalError.conflict
+        }
+        try await stopPipeline()
+        try await services.stopPrivacyAudioOutputs()
+        try await companionOwner?.suspendForAudioPrivacy()
+        guard !isRunning, recordingTransitions == 0 else { throw AudioPrivacyIntervalError.conflict }
+        // The peer is bound once. Reconfiguring a companion cannot reroute a prior erasure receipt.
+        let peer = try await companionSettingsOwner?.erasurePeer()
+        let value = try await services.database.confirmAudioErasure(id: id, peer: peer)
+        reviewingAudio = false
+        services.audioPrivacyOutput.allowCheckedReads()
+        scheduleAudioPrivacyMaintenance()
+        await MainActor.run { NotificationCenter.default.post(name: .retraceAudioPrivacyChanged, object: nil) }
+        try? await companionSettingsOwner?.resumeAfterPolicyChange()
+        return value
+    }
+
+    private func scheduleAudioPrivacyMaintenance() {
+        guard !commandAccessClosed, audioPrivacyMaintenance == nil else { return }
+        audioPrivacyMaintenance = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.advanceAudioPrivacy()
+        }
+    }
+
+    private func advanceAudioPrivacy() async {
+        defer { audioPrivacyMaintenance = nil }
+        var lastPaths: [UUID: String] = [:], lastInterval: UUID?
+        while !Task.isCancelled, !commandAccessClosed {
+            do {
+                guard let current = try await services.database.nextAudioPrivacyWork(after: lastInterval) else { return }
+                let interval = current.interval
+                lastInterval = interval.id
+                if !interval.mediaCoverageReady { _ = try await services.database.prepareAudioPrivacyMedia(id: interval.id) }
+                if interval.state == .deletedInterval {
+                    if !current.remoteReceived, let peer = current.remotePeer, let settings = companionSettingsOwner,
+                       let store = try? await services.database.activityStoreID(),
+                       let cuts = try? await services.database.compactErasedSourceSamples(interval.id),
+                       let receipt = try? await settings.deliverErasure(current, sourceStore: store, ranges:cuts) {
+                        try await services.database.noteRemoteErasure(id: interval.id, peer: peer, receipt: receipt)
+                    }
+                    if !isRunning, !current.transcriptPagesClean {
+                        _ = try? await services.database.retireConfirmedAudioText(id: interval.id)
+                    }
+                    if !isRunning, current.remainingMediaPaths > 0, let clock = try await services.database.privacyMediaClock(interval.id) {
+                        let files = try await services.database.pendingPrivacyMedia(interval.id, after: lastPaths[interval.id], limit: 8)
+                        lastPaths[interval.id] = files.last?.original
+                        let media = try await services.registeredAudioReader()
+                        for file in files {
+                            try Task.checkCancellation()
+                            if isRunning { break }
+                            try? await media.reconcilePrivacyFile(file, interval: interval.id, click: clock, database: services.database)
+                        }
+                    }
+                    if !isRunning, !current.localCleanupComplete {
+                        let root=await services.storage.getStorageDirectory()
+                        let clock=try? await services.database.privacyMediaClock(interval.id)
+                        await services.reconcileAudioPrivacyStores(current, root:root, clock:clock)
+                    }
+
+                }
+            } catch is CancellationError { return }
+            catch { /* Durable state remains pending for the next reconciliation. */ }
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+        }
+    }
+
     /// Independent opt-in for future context collection. Master pause still applies.
     public func setActivityContextEnabled(_ enabled: Bool) async {
         Self.userDefaultsSuite.set(enabled, forKey: "activityContextEnabled")
@@ -824,7 +981,9 @@ public actor AppCoordinator {
         let root = await services.storage.getStorageDirectory()
         guard !commandAccessClosed else { throw RetraceCommandError.unavailable }
         if let commandAccessOwner { return commandAccessOwner }
-        let owner = RetraceCommandAccessService(storageRoot: root) { [weak self] in
+        let owner = RetraceCommandAccessService(storageRoot: root, privacyFence: { [services] in
+            try services.audioPrivacyOutput.permit()
+        }) { [weak self] in
             guard let self else { throw RetraceCommandError.unavailable }
             let markers = try await self.timelineMarkers()
             return await RetraceNativeCommandHandlers.make(coordinator: self, markers: markers)
@@ -847,6 +1006,16 @@ public actor AppCoordinator {
         guard !commandAccessClosed else { throw RetraceCommandError.unavailable }
         try Task.checkCancellation()
         return (store, services.conversationLineage.anchors(for: rows, storeID: store))
+    }
+
+    public func liveSpellingSettings() -> LiveSpellingSettings { .current() }
+
+    @discardableResult
+    public func setLiveSpellingHints(enabled: Bool, endpoint: String) throws -> LiveSpellingSettings {
+        guard !commandAccessClosed else { throw RetraceCommandError.unavailable }
+        let settings = try LiveSpellingSettings.save(enabled: enabled, endpoint: endpoint)
+        services.liveSpellingHints.configure(enabled ? FuseIntelSpellingClient.endpoint(settings.endpoint) : nil)
+        return settings
     }
 
     public func setWindowedSavedExcerptsEnabled(_ enabled: Bool) async {
@@ -1161,8 +1330,14 @@ public actor AppCoordinator {
     public func initialize() async throws {
         Log.info("Initializing AppCoordinator...", category: .app)
         try await services.initialize()
-        do { try await companionSettings().restore() }
+        reviewingAudio = try await services.database.heldAudioPrivacyInterval() != nil
+        if reviewingAudio { saveRecordingState(false) }
+        do {
+            let settings = try await companionSettings()
+            if !reviewingAudio { try await settings.restore() }
+        }
         catch { Log.warning("Private companion unavailable; local recording remains independent", category: .app) }
+        scheduleAudioPrivacyMaintenance()
         do { _ = try await commandAccess() }
         catch { Log.warning("Private Retrace MCP listener unavailable; local recording remains independent", category: .app) }
 
@@ -1343,6 +1518,7 @@ public actor AppCoordinator {
 
     /// Start the capture pipeline
     public func startPipeline() async throws {
+        guard !reviewingAudio, !audioPrivacyReviewInProgress else { throw AudioPrivacyIntervalError.conflict }
         recordingCommandRevision = UUID(); recordingTransitions += 1
         defer { recordingTransitions -= 1 }
         try await recordingLifecycle.start(operation: { try await self.startPipelineNow() },
@@ -1515,6 +1691,7 @@ public actor AppCoordinator {
     }
 
     private func preparePipelineStop(reason: PipelineStopReason, persistState: Bool) async throws {
+        services.liveSpellingHints.setActive(false)
         if reason == .normal {
             masterCaptureRequested = false
             if persistState { saveRecordingState(false) }
@@ -1704,6 +1881,8 @@ public actor AppCoordinator {
     /// Fence future recording requests before awaiting termination work.
     public func prepareForShutdown() async {
         commandAccessClosed = true
+        audioPrivacyMaintenance?.cancel()
+        await audioPrivacyMaintenance?.value
         exactOCRRepairOwner?.invalidate()
         annotationOwner?.invalidate()
         retentionCommandOwner?.invalidate()
@@ -2066,6 +2245,9 @@ public actor AppCoordinator {
                 Log.info("Pipeline task cancelled", category: .app)
                 break
             }
+
+            if isTimelineVisible { services.liveSpellingHints.invalidateContext() }
+            else { services.liveSpellingHints.observed(frame.metadata, at: frame.timestamp) }
 
             // Skip frames entirely when loginwindow is frontmost (lock screen, login, etc.)
             if frame.metadata.appBundleID == "com.apple.loginwindow" {

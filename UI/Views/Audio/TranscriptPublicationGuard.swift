@@ -8,6 +8,7 @@ import Shared
 final class TranscriptPublicationGuard: @unchecked Sendable {
     let id = UUID()
     private let lock = NSRecursiveLock()
+    private let privacyFence: NativeMutationFence?
     private var valid = true
     private var published = false
     private var dependencies = NativeSourceDependencies.unknown
@@ -16,13 +17,14 @@ final class TranscriptPublicationGuard: @unchecked Sendable {
     private var observation: UUID?
     private let remove: @Sendable (UUID) -> Void
 
-    convenience init(owner: CompanionController) {
+    convenience init(owner: CompanionController, privacyFence: NativeMutationFence? = nil) {
         self.init(register: { try owner.addSpeakerChangeObserver(invalidate: $0) },
-                  remove: { owner.removeSpeakerChangeObserver($0) })
+                  remove: { owner.removeSpeakerChangeObserver($0) }, privacyFence: privacyFence)
     }
 
     init(register: (@escaping @Sendable (CompanionSpeakerChange) -> Void) throws -> UUID,
-         remove: @escaping @Sendable (UUID) -> Void) {
+         remove: @escaping @Sendable (UUID) -> Void, privacyFence: NativeMutationFence? = nil) {
+        self.privacyFence = privacyFence
         self.remove = remove
         do {
             observation = try register { [weak self] change in self?.invalidate(change) }
@@ -60,6 +62,7 @@ final class TranscriptPublicationGuard: @unchecked Sendable {
     func withAdmission<T>(_ body: () throws -> T) throws -> T {
         lock.lock(); defer { lock.unlock() }
         guard valid else { throw CompanionError.staleEvidence }
+        if let privacyFence { return try privacyFence.withJoinedAdmission(body) }
         return try body()
     }
 

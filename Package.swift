@@ -288,7 +288,8 @@ let package = Package(
                 "Retrace.entitlements"
             ],
             resources: [
-                .process("Assets.xcassets")
+                .process("Assets.xcassets"),
+                .copy("Resources/SpeakerNamingCalibration.json")
             ],
             linkerSettings: [
                 .unsafeFlags(["-L", whisperLibPath, "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../lib", "-Xlinker", "-rpath", "-Xlinker", whisperLibPath]),

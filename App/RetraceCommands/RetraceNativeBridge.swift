@@ -7,6 +7,7 @@ import Shared
 /// This listener does not expose the recording database, arbitrary URLs, or native file paths.
 public actor RetraceNativeBridge {
     private let dispatcher: RetraceCommandDispatcher
+    private let privacyFence: @Sendable () throws -> NativeMutationFence
     private let port: UInt16
     private let queue = DispatchQueue(label: "Retrace.NativeCommandBridge", qos: .utility)
     private var listener: NWListener?
@@ -14,8 +15,9 @@ public actor RetraceNativeBridge {
     private var listening = false
     private var startWaiter: CheckedContinuation<Void, Error>?
     private var connections: [UUID: (NWConnection, Task<Void, Never>)] = [:]
-    public init(dispatcher: RetraceCommandDispatcher, port: UInt16 = 9013) {
-        self.dispatcher = dispatcher; self.port = port
+    public init(dispatcher: RetraceCommandDispatcher, port: UInt16 = 9013,
+                privacyFence: @escaping @Sendable () throws -> NativeMutationFence = { NativeMutationFence() }) {
+        self.dispatcher = dispatcher; self.port = port; self.privacyFence = privacyFence
     }
     public func isListening() -> Bool { listening }
     public func start() async throws {
@@ -94,9 +96,20 @@ public actor RetraceNativeBridge {
             }
             guard let parsed else { throw RetraceCommandError.invalidArguments }
             let request = try RetraceWire.decoder().decode(RetraceCommandRequest.self, from: parsed.body)
-            let result = await dispatcher.execute(request, bearerToken: parsed.token)
-            let status = result.status == .denied ? 403 : 200
-            try await send(connection, status: status, body: RetraceWire.encoder().encode(result))
+            do {
+                let fence: NativeMutationFence?
+                switch request.operation.capability {
+                case .markersRead, .markersWrite, .evidenceRead, .annotationsRead, .annotationsWrite, .foregroundControl:
+                    fence = try privacyFence()
+                default: fence = nil
+                }
+                let result = await dispatcher.execute(request, bearerToken: parsed.token)
+                let status = result.status == .denied ? 403 : 200
+                try await send(connection, status: status, body: RetraceWire.encoder().encode(result), fence: fence)
+            } catch is CancellationError {
+                let reply = RetraceCommandResponse(requestID: request.requestID, status: request.operation.mutates ? .indeterminate : .cancelled, code: "privacy_changed")
+                try await send(connection, status: 200, body: RetraceWire.encoder().encode(reply))
+            }
         } catch {
             try? await send(connection, status: 400, body: Data("{\"status\":\"failed\",\"code\":\"invalid_request\",\"queued\":false}".utf8))
         }
@@ -111,14 +124,20 @@ public actor RetraceNativeBridge {
             }
         } onCancel: { connection.cancel() }
     }
-    private func send(_ connection: NWConnection, status: Int, body: Data) async throws {
+    private func send(_ connection: NWConnection, status: Int, body: Data, fence: NativeMutationFence? = nil) async throws {
         guard body.count <= 1_048_576 else { throw RetraceCommandError.invalidArguments }
         var data = Data("HTTP/1.1 \(status) \(status == 200 ? "OK" : "Rejected")\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n".utf8)
         data.append(body)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-            })
+            let enqueue = {
+                connection.send(content: data, completion: .contentProcessed { error in
+                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                })
+            }
+            // Publish under the same admission that preceded the query. Release immediately
+            // after handing the bytes to Network; no privacy or UI lock waits on a socket.
+            do { if let fence { try fence.withAdmission(enqueue) } else { enqueue() } }
+            catch { continuation.resume(throwing: error) }
         }
     }
 }

@@ -53,6 +53,18 @@ final class LiveCaptionsPanel: NSObject, ObservableObject, NSWindowDelegate {
         session = id
         registration = protected
         owner = model
+        if model.audioPrivacyCoordinator != nil,
+           UserDefaults(suiteName: "io.retrace.app")?.bool(forKey: "audioPrivacyReviewEnabled") == true {
+            let stop = NSButton(title: "Pause & review", target: self, action: #selector(pauseForPrivacy))
+            stop.bezelStyle = .rounded
+            stop.controlSize = .small
+            stop.toolTip = "Pause capture and review the last five minutes of audio in Live"
+            stop.sizeToFit()
+            let accessory = NSTitlebarAccessoryViewController()
+            accessory.layoutAttribute = .right
+            accessory.view = stop
+            panel.addTitlebarAccessoryViewController(accessory)
+        }
         self.panel = panel
         closeAction = "closed"
         let words = LiveCaptionWordsView(frame: panel.contentRect(forFrameRect: panel.frame))
@@ -67,6 +79,17 @@ final class LiveCaptionsPanel: NSObject, ObservableObject, NSWindowDelegate {
         panel.orderFront(nil)
         isVisible = true
         Task { await model.recordCaptionAction("opened") }
+    }
+
+    @objc private func pauseForPrivacy() {
+        guard let coordinator = owner?.audioPrivacyCoordinator else { return }
+        let mark = AudioPrivacyInstant.now(), click = mark?.date ?? Date()
+        close()
+        Task {
+            do { _ = try await coordinator.pauseForAudioReview(clickedAt: click, clock: mark)
+                notice = "Capture paused. Review the audio in Live." }
+            catch { notice = "Open Live to check the capture and privacy status." }
+        }
     }
 
     func close() { panel?.close() }

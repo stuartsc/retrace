@@ -32,6 +32,9 @@ struct TimelineMarkerInitializationFailure: Error {
 /// One lazy owner for UI and future explicit clients. It does not start recognition, inspect audio,
 /// or grant access to a captured screen. Every operation and metric tail is joined before close.
 public actor TimelineMarkerService {
+    public typealias PrivacyWindows = @Sendable (Date, Date) async throws -> [DateInterval]
+    private let privacyWindows: PrivacyWindows
+    private let privacyFence: @Sendable () throws -> NativeMutationFence
     public typealias Metrics = @Sendable (TimelineMarkerAction, TimelineMarkerOutcome) async -> Void
     typealias Store = any ContextStoreProtocol
     private let factory: @Sendable () async throws -> Store
@@ -57,7 +60,10 @@ public actor TimelineMarkerService {
 
     /// Constructing the owner performs no I/O. Store identity and the private directory are acquired on first use.
     public init(storageRoot: URL, nativeStoreID: @escaping @Sendable () async throws -> UUID,
+                privacyWindows: @escaping PrivacyWindows = { _, _ in [] },
+                privacyFence: @escaping @Sendable () throws -> NativeMutationFence = { NativeMutationFence() },
                 metrics: @escaping Metrics = { _, _ in }) {
+        self.privacyWindows = privacyWindows; self.privacyFence = privacyFence
         factory = {
             let nativeID = try await nativeStoreID()
             try Task.checkCancellation()
@@ -71,7 +77,10 @@ public actor TimelineMarkerService {
     /// Test seams hold real store acquisition/cleanup; production always uses the private-path initializer.
     init(factory: @escaping @Sendable () async throws -> Store,
          closeStore: @escaping @Sendable (Store) async throws -> Void = { try await $0.close() },
+         privacyWindows: @escaping PrivacyWindows = { _, _ in [] },
+         privacyFence: @escaping @Sendable () throws -> NativeMutationFence = { NativeMutationFence() },
          metrics: @escaping Metrics = { _, _ in }) {
+        self.privacyWindows = privacyWindows; self.privacyFence = privacyFence
         self.factory = factory; self.closeStore = closeStore; self.metrics = metrics
     }
 
@@ -89,12 +98,29 @@ public actor TimelineMarkerService {
         }
     }
 
+    private func visible<T>(_ entries: [T], span: (T) -> DateInterval) async throws -> [T] {
+        guard !entries.isEmpty else { return [] }
+        let fence = try privacyFence()
+        let spans = entries.map(span)
+        guard let from = spans.map(\.start).min(), let to = spans.map(\.end).max() else { return [] }
+        let hidden = try await privacyWindows(from, to)
+        return try fence.withAdmission {
+            zip(entries, spans).compactMap { MarkerPrivacyAdmission.hides($0.1, within: hidden) ? nil : $0.0 }
+        }
+    }
+
     public func marker(id: UUID, includeDeleted: Bool = false) async throws -> TimelineMarker? {
-        try await perform(.read) { try await $0.marker(id: id, includeDeleted: includeDeleted) }
+        guard let row = try await perform(.read, operation: { try await $0.marker(id: id, includeDeleted: includeDeleted) }) else { return nil }
+        return try await visible([row], span: MarkerPrivacyAdmission.interval).first
     }
 
     /// Only ServiceContainer acquires this sibling capability. It closes the
     /// audio session owner before closing this context-store owner.
+    func cleanConfirmedAudio(_ interval: AudioPrivacyInterval, ranges: [NativeAudioSampleRange]) async throws -> Bool {
+        guard let store = try await acquireStore() as? ContextDatabase else { throw ContextStoreError.incompatibleDatabase }
+        return try await store.cleanConfirmedAudio(interval,ranges:ranges)
+    }
+
     func audioSessionSettingsStore() async throws -> any AudioSessionSettingsStoreProtocol {
         let store = try await acquireStore()
         guard let audioStore = store as? any AudioSessionSettingsStoreProtocol else {
@@ -116,7 +142,21 @@ public actor TimelineMarkerService {
     }
 
     public func listMarkers(_ query: TimelineMarkerQuery = .init()) async throws -> TimelineMarkerPage {
-        try await perform(.list) { try await $0.listMarkers(query) }
+        let fence = try privacyFence()
+        var cursor = query.before
+        while true {
+            try Task.checkCancellation()
+            let request = TimelineMarkerQuery(from: query.from, to: query.to, before: cursor, limit: query.limit, includeDeleted: query.includeDeleted)
+            let page = try await perform(.list) { try await $0.listMarkers(request) }
+            let markers = try await visible(page.markers, span: MarkerPrivacyAdmission.interval)
+            if let last = markers.last {
+                // A paging token may leave the app over MCP. Only expose an ID already visible in this page.
+                let next = page.nextCursor.map { _ in TimelineMarkerCursor(anchoredAt: last.anchoredAt, id: last.id) }
+                return try fence.withAdmission { TimelineMarkerPage(markers: markers, nextCursor: next) }
+            }
+            guard let next = page.nextCursor else { return TimelineMarkerPage(markers: [], nextCursor: nil) }
+            cursor = next
+        }
     }
 
     public func setMarkerDeleted(id: UUID, expectedRevision: UUID, deleted: Bool) async throws -> TimelineMarker {
@@ -175,11 +215,18 @@ public actor TimelineMarkerService {
     }
 
     public func listContextRanges(markerID: UUID, limit: Int = 64) async throws -> [MarkerContextRange] {
-        try await perform(.listRanges) { try await $0.listContextRanges(markerID: markerID, limit: limit) }
+        let fence = try privacyFence()
+        guard try await marker(id: markerID) != nil else { return [] }
+        let ranges = try await perform(.listRanges) { try await $0.listContextRanges(markerID: markerID, limit: limit) }
+        let filtered = try await visible(ranges) { DateInterval(start: $0.start, end: $0.end) }
+        return try fence.withAdmission { filtered }
     }
 
     public func contextProposalHead(markerID: UUID) async throws -> ContextProposalHead? {
-        try await perform(.readProposal) { try await $0.contextProposalHead(markerID: markerID) }
+        let fence = try privacyFence()
+        guard try await marker(id: markerID) != nil else { return nil }
+        let head = try await perform(.readProposal) { try await $0.contextProposalHead(markerID: markerID) }
+        return try fence.withAdmission { head }
     }
 
     public func applyContextProposal(_ command: ContextProposalCommand) async throws -> ContextProposalReceipt {
@@ -196,13 +243,17 @@ public actor TimelineMarkerService {
     }
 
     func contextRangeHistory(markerID: UUID, afterSequence: Int64 = 0, limit: Int = 100) async throws -> [ContextRangeRevision] {
-        try await perform(.rangeHistory) { try await $0.contextRangeHistory(markerID: markerID, afterSequence: afterSequence, limit: limit) }
+        let fence = try privacyFence()
+        guard try await marker(id: markerID) != nil else { return [] }
+        let rows = try await perform(.rangeHistory) { try await $0.contextRangeHistory(markerID: markerID, afterSequence: afterSequence, limit: limit) }
+        let filtered = try await visible(rows) { DateInterval(start: $0.range.start, end: $0.range.end) }
+        return try fence.withAdmission { filtered }
     }
 
     /// The durable store retains the original receipt; presentation receives the latest committed state,
     /// including permanent automatic suppression after a user Undo/delete.
     public func applySpokenObservation(_ command: SpokenObservationCommand) async throws -> SpokenMarkerReceipt {
-        try await perform(.spokenObservation) { store in
+        return try await perform(.spokenObservation) { store in
             let receipt = try await store.applySpokenObservation(command)
             await self.notifyChange(receipt.marker.id)
             guard let current = try await store.spokenMarkerState(occurrenceID: command.occurrenceID) else {
@@ -213,15 +264,21 @@ public actor TimelineMarkerService {
     }
 
     public func spokenMarkerState(occurrenceID: UUID) async throws -> SpokenMarkerReceipt? {
-        try await perform(.readSpokenObservation) { try await $0.spokenMarkerState(occurrenceID: occurrenceID) }
+        guard let row = try await perform(.readSpokenObservation, operation: { try await $0.spokenMarkerState(occurrenceID: occurrenceID) }) else { return nil }
+        let fence = try privacyFence()
+        let spans = [MarkerPrivacyAdmission.interval(row.observation.anchor), MarkerPrivacyAdmission.interval(row.marker)]
+        let remaining = try await visible(spans) { $0 }
+        return try fence.withAdmission { remaining.count == spans.count ? row : nil }
     }
 
     public func spokenObservation(occurrenceID: UUID) async throws -> SpokenMarkerObservation? {
-        try await perform(.readSpokenObservation) { try await $0.spokenObservation(occurrenceID: occurrenceID) }
+        guard let row = try await perform(.readSpokenObservation, operation: { try await $0.spokenObservation(occurrenceID: occurrenceID) }) else { return nil }
+        return try await visible([row]) { MarkerPrivacyAdmission.interval($0.anchor) }.first
     }
 
     public func spokenObservations(occurrenceID: UUID, afterSequence: Int64 = 0, limit: Int = 100) async throws -> [SpokenMarkerObservation] {
-        try await perform(.spokenHistory) { try await $0.spokenObservations(occurrenceID: occurrenceID, afterSequence: afterSequence, limit: limit) }
+        let rows = try await perform(.spokenHistory) { try await $0.spokenObservations(occurrenceID: occurrenceID, afterSequence: afterSequence, limit: limit) }
+        return try await visible(rows) { MarkerPrivacyAdmission.interval($0.anchor) }
     }
 
     public func registerAudioManifest(_ manifest: AudioMediaManifest) async throws -> AudioMediaManifest {
@@ -346,6 +403,13 @@ public actor TimelineMarkerService {
                                       operation: @escaping @Sendable (Store) async throws -> T) async throws -> T {
         guard !terminal else { throw ContextStoreError.closed }
         try Task.checkCancellation()
+        let fence: NativeMutationFence?
+        switch action {
+        case .create, .edit, .delete, .undo, .saveRange, .applyProposal, .spokenObservation,
+             .read, .list, .listRanges, .readProposal, .rangeHistory, .readSpokenObservation, .spokenHistory:
+            fence = try privacyFence()
+        default: fence = nil
+        }
         let id = UUID()
         let task = Task<T, Error> { [self] in
             var outcomeDelivered = false
@@ -354,7 +418,12 @@ public actor TimelineMarkerService {
                 try Task.checkCancellation()
                 let store = try await acquireStore()
                 try Task.checkCancellation()
-                let result = try await operation(store)
+                let result: T
+                if let fence {
+                    result = try await MarkerPrivacyAdmission.checked(fence: fence, windows: privacyWindows) {
+                        try await operation(store)
+                    }
+                } else { result = try await operation(store) }
                 try Task.checkCancellation()
                 outcomeDelivered = true
                 if recordMetrics { await metrics(action, .succeeded) }
@@ -370,6 +439,7 @@ public actor TimelineMarkerService {
         let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
         guard !terminal else { throw ContextStoreError.closed }
         try Task.checkCancellation()
+        if let fence { return try fence.withAdmission { result } }
         return result
     }
 

@@ -14,6 +14,7 @@ from audio_worker.contract import (
     Job,
     decode_window,
     load_result,
+    naming_fingerprint,
     publish_result,
     validate_result as validate_audio_result,
 )
@@ -234,7 +235,7 @@ class Processor:
             "enhancedText": result["text"],
             "turns": result["segments"],
             "automaticNamesCalibrated": False,
-            "modelFingerprint": hashlib.sha256(encode(result["models"])).hexdigest(),
+            "modelFingerprint": naming_fingerprint(result),
         }
 
 
@@ -268,7 +269,12 @@ def serve_queue(queue, outlook, once):
     root = queue.root
     next_check = 0
     processor = Processor(root, outlook)
+    privacy_generation = None
     while True:
+        current_generation = queue.db.execute('SELECT count(*) FROM privacy_intervals').fetchone()[0]
+        if current_generation != privacy_generation:
+            processor.continuity = SpeakerContinuity()
+            privacy_generation = current_generation
         if time.monotonic() >= next_check:
             ready = check_primary(queue.db, outlook)
             # Success is bound to the life of this exclusively locked
@@ -324,6 +330,12 @@ def serve_queue(queue, outlook, once):
                     else type(error).__name__
                 )
                 queue.fail(work["jobID"], reason)
+            finally:
+                # The native supervisor has already joined its process group.
+                # This final handoff also covers pure-context work and permits
+                # cleanup after a tombstone arrived while the child was exiting.
+                queue.db.execute("""INSERT OR IGNORE INTO privacy_execution_joined
+                    SELECT job_id FROM privacy_jobs WHERE job_id=? AND retired=0""", (work["jobID"],))
         if once:
             return
         if not work:

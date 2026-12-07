@@ -518,7 +518,7 @@ def validate_result(result, job, job_id):
                     "personID",
                     "similarity",
                 },
-                {"continuitySpeakerID", "continuitySpeakerLabel"},
+                {"continuitySpeakerID", "continuitySpeakerLabel", "words"},
             )
             if turn["speakerStatus"] not in {
                 "unknown",
@@ -541,6 +541,8 @@ def validate_result(result, job, job_id):
                 and turn["start"] >= previous
             ):
                 raise CompanionError("turn_timing")
+            if "words" in turn and not valid_turn_words(turn):
+                raise CompanionError("invalid_word_timing")
             previous = turn["start"]
             speaker_id = text(turn["speakerID"], 160)
             match = re.fullmatch(
@@ -589,3 +591,21 @@ def validate_result(result, job, job_id):
                 text(turn["personID"], 128)
             elif turn["candidateName"] is not None or turn["personID"] is not None:
                 raise CompanionError("uncalibrated_name")
+
+def valid_turn_words(turn):
+    words = turn.get("words")
+    if not isinstance(words, list) or not 1 <= len(words) <= 4096:
+        return False
+    previous = turn["start"]
+    texts = []
+    for word in words:
+        if not isinstance(word, dict) or set(word) != {"start", "end", "text"}:
+            return False
+        lo, hi, token = word["start"], word["end"], word["text"]
+        if (type(lo) not in (float, int) or type(hi) not in (float, int)
+                or not previous <= lo < hi <= turn["end"] or not isinstance(token, str)
+                or not token.strip() or token.strip() != token or len(token.encode()) > 4096):
+            return False
+        texts.append(token)
+        previous = hi
+    return words[0]["start"] == turn["start"] and previous == turn["end"] and " ".join(texts) == turn["text"]

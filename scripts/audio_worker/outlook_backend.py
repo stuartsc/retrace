@@ -88,6 +88,24 @@ def pinned_pipeline_config(pins: dict[str, Any], cache: Path) -> dict[str, Any]:
     return config
 
 
+def library_fingerprint(library: dict) -> str | None:
+    """A deterministic aggregate digest. Embeddings and identities stay on the worker."""
+    import numpy as np
+
+    if not library:
+        return None
+    aggregate = hashlib.sha256(b"Retrace voice reference set v1\0")
+    for person in sorted(library):
+        vector = np.asarray(library[person], dtype="<f4")
+        if vector.shape != (256,) or not np.isfinite(vector).all():
+            return None
+        identity = person.encode("utf-8")
+        aggregate.update(len(identity).to_bytes(4, "big"))
+        aggregate.update(identity)
+        aggregate.update(vector.tobytes())
+    return aggregate.hexdigest()
+
+
 def speaker_suggestion(match: Any) -> dict[str, Any]:
     score = float(match.confidence)
     if not math.isfinite(score) or not -1.000001 <= score <= 1.000001:
@@ -159,6 +177,7 @@ class OutlookBackend:
         self.diarizer = retrace_diarizer
         self.voices = voice_match
         self.library = voice_match.load_voice_library()
+        self.library_digest = library_fingerprint(self.library)
         # Outlook's singleton resolves mutable Hub IDs. Build from the same
         # verified config with all component paths bound to pinned snapshots.
         self.pipeline = Pipeline.from_pretrained(
@@ -345,5 +364,6 @@ class OutlookBackend:
             "turns": turns,
             "unplacedWords": unplaced,
             "voiceReferenceCount": len(self.library),
+            **({"voiceLibraryFingerprint": self.library_digest} if self.library and getattr(self, "library_digest", None) else {}),
             "processingSeconds": time.monotonic() - started,
         }

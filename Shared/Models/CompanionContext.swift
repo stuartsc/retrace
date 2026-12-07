@@ -245,6 +245,13 @@ public struct CompanionContextProposal: Codable, Equatable, Sendable {
         self.ranges = ranges; self.method = method
     }
 }
+public struct CompanionTimedWord: Codable, Equatable, Sendable {
+    public let start: Double
+    public let end: Double
+    public let text: String
+    public init(start: Double, end: Double, text: String) { self.start = start; self.end = end; self.text = text }
+}
+
 public struct CompanionSpeakerTurn: Codable, Equatable, Sendable {
     public enum Status: String, Codable, Sendable { case unknown, suggested, overlap }
     public let start: Double
@@ -253,6 +260,7 @@ public struct CompanionSpeakerTurn: Codable, Equatable, Sendable {
     public let speakerID: String
     public let speakerLabel: String
     public let speakerStatus: Status
+    public let words: [CompanionTimedWord]?
     public let continuitySpeakerID: String?
     public let continuitySpeakerLabel: String?
     public var anonymousDisplayLabel: String { continuitySpeakerLabel ?? speakerLabel }
@@ -261,11 +269,27 @@ public struct CompanionSpeakerTurn: Codable, Equatable, Sendable {
     public let similarity: Double?
     public init(start: Double, end: Double, text: String, speakerID: String, speakerLabel: String,
                 speakerStatus: Status, candidateName: String? = nil, personID: String? = nil, similarity: Double? = nil,
-                continuitySpeakerID: String? = nil, continuitySpeakerLabel: String? = nil) {
+                continuitySpeakerID: String? = nil, continuitySpeakerLabel: String? = nil, words: [CompanionTimedWord]? = nil) {
+        self.words = words
         self.start = start; self.end = end; self.text = text; self.speakerID = speakerID
         self.speakerLabel = speakerLabel; self.speakerStatus = speakerStatus; self.candidateName = candidateName
         self.personID = personID; self.similarity = similarity
         self.continuitySpeakerID = continuitySpeakerID; self.continuitySpeakerLabel = continuitySpeakerLabel
+    }
+}
+extension CompanionSpeakerTurn {
+    /// Word offsets share the inference recording's time base. The complete text has to be accounted for.
+    public func validateWords() throws {
+        guard let words else { return }
+        guard (1...4096).contains(words.count), words.first?.start == start, words.last?.end == end else { throw CompanionError.invalidPayload }
+        var previous = start
+        for word in words {
+            guard word.start.isFinite, word.end.isFinite, previous <= word.start, word.start < word.end, word.end <= end,
+                  word.text == word.text.trimmingCharacters(in: .whitespacesAndNewlines) else { throw CompanionError.invalidPayload }
+            try CompanionBounds.text(word.text, max: 4096)
+            previous = word.end
+        }
+        guard words.map(\.text).joined(separator: " ") == text else { throw CompanionError.invalidPayload }
     }
 }
 public struct CompanionSpeakerEnrichment: Codable, Equatable, Sendable {
@@ -383,7 +407,15 @@ public struct CompanionSpeakerPresentation: Sendable {
     public let firstPassReferences: [V23TranscriptReference]
     /// Matches enhancement.turns by index. A caller still resolves each reference before an action.
     public let turnReferences: [CompanionTurnReference]
+    public let wordingRevisions: [Int: UUID]
+    public let linkedVoices: [String: CompanionLinkedVoice]
+    public let pendingWording: [TranscriptWordingHypothesis]
+    public let turnSamples: [Int: LiveAudioSampleIdentity]
+    public let wordingSnapshot: String?
     public let processingStage: CompanionJobRequest.ProcessingStage
+    public func manualName(for turn: CompanionSpeakerTurn) -> String? {
+        corrections.first { $0.speakerID == turn.speakerID }?.displayName ?? linkedVoices[turn.speakerID]?.displayName
+    }
     public var hasMatchingTrackReferences: Bool {
         enhancement.captureTrack.isNativeCaptureTrack && !firstPassReferences.isEmpty && firstPassReferences.allSatisfy {
             $0.nativeStoreID == nativeStoreID && $0.source == enhancement.captureTrack
@@ -393,7 +425,11 @@ public struct CompanionSpeakerPresentation: Sendable {
                 corrections: [CompanionSpeakerCorrection], firstPassSourceIdentity: LiveAudioSampleIdentity? = nil,
                 sourceDependencies: NativeSourceDependencies = .unknown,
                 firstPassReferences: [V23TranscriptReference] = [], turnReferences: [CompanionTurnReference] = [],
-                processingStage: CompanionJobRequest.ProcessingStage = .quality) {
+                processingStage: CompanionJobRequest.ProcessingStage = .quality, wordingRevisions: [Int: UUID] = [:],
+                turnSamples: [Int: LiveAudioSampleIdentity] = [:], wordingSnapshot: String? = nil, linkedVoices: [String: CompanionLinkedVoice] = [:], pendingWording: [TranscriptWordingHypothesis] = []) {
+        self.pendingWording = pendingWording
+        self.linkedVoices = linkedVoices
+        self.wordingRevisions = wordingRevisions; self.turnSamples = turnSamples; self.wordingSnapshot = wordingSnapshot
         self.jobID = jobID; self.nativeStoreID = nativeStoreID; self.firstPassText = firstPassText
         self.enhancement = enhancement; self.corrections = corrections
         self.firstPassSourceIdentity = firstPassSourceIdentity ?? enhancement.sourceIdentity

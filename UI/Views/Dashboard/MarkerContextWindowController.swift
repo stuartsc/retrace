@@ -12,6 +12,7 @@ final class MarkerContextWindowController: NSObject, NSWindowDelegate {
     private var generation = UUID()
     private var retiringPlayback: Task<Void, Never>?
     private var commandFence: NativeMutationFence?
+    private var privacyObserver: NSObjectProtocol?
     private let makeModel: @MainActor (AppCoordinator) -> MarkerContextViewModel
     private let playbackOwner: @MainActor (AppCoordinator) async throws -> MarkerAudioPlayback
     private let presentWindow: @MainActor (NSWindow) -> Void
@@ -22,6 +23,7 @@ final class MarkerContextWindowController: NSObject, NSWindowDelegate {
         playbackOwner = { try await $0.markerPlayback() }
         presentWindow = { NSApp.activate(ignoringOtherApps: true); $0.makeKeyAndOrderFront(nil) }
         super.init()
+        observeAudioPrivacy()
     }
 #if DEBUG
     init(makeModel: @escaping @MainActor (AppCoordinator) -> MarkerContextViewModel,
@@ -29,12 +31,29 @@ final class MarkerContextWindowController: NSObject, NSWindowDelegate {
          presentWindow: @escaping @MainActor (NSWindow) -> Void) {
         self.makeModel = makeModel; self.playbackOwner = playbackOwner; self.presentWindow = presentWindow
         super.init()
+        observeAudioPrivacy()
     }
     var test_markerID: UUID? { model?.marker?.id }
 #endif
 
+    private func observeAudioPrivacy() {
+        privacyObserver = NotificationCenter.default.addObserver(forName: .retraceAudioPrivacyChanged,
+                object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.window?.orderOut(nil)
+                self.clearPresentation()
+                self.window?.delegate = nil
+                self.window = nil
+            }
+        }
+    }
+
+    deinit { if let privacyObserver { NotificationCenter.default.removeObserver(privacyObserver) } }
+
     func open(markerID: UUID, expectedRevision: UUID, coordinator: AppCoordinator,
               authorization: RetraceForegroundAuthorization? = nil) async throws {
+        let privacy = try coordinator.audioPresentationFence()
         let token = UUID()
         let begin = {
             if self.commandFence !== authorization?.fence { self.commandFence?.invalidate() }
@@ -75,14 +94,19 @@ final class MarkerContextWindowController: NSObject, NSWindowDelegate {
             self.window = window
             self.presentWindow(window)
         }
-        if let authorization { try authorization.effect(present) } else { try present() }
+        try privacy.withAdmission {
+            if let authorization { try authorization.effect(present) } else { try present() }
+        }
     }
 
-    func windowWillClose(_ notification: Notification) {
+    func windowWillClose(_ notification: Notification) { clearPresentation() }
+
+    private func clearPresentation() {
         commandFence?.invalidate(); commandFence = nil
         generation = UUID(); model?.hide(); model = nil
         window?.contentView = nil
         if let coordinator {
+            self.coordinator = nil
             let prior = retiringPlayback, playbackOwner = self.playbackOwner
             retiringPlayback = Task { await prior?.value; await (try? playbackOwner(coordinator))?.stop() }
         }

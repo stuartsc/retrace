@@ -88,10 +88,14 @@ public struct AudioMediaManifest: Codable, Equatable, Identifiable, Sendable {
     public let frameCount: Int64
     public let sampleRate: Int
     public let sourceRanges: [AudioBatchSourceRange]
+    public let privacySampleMap: AudioPrivacySampleMap?
+    public let originalZeroCoverage: OriginalZeroAudioCoverage?
 
     public init(id: UUID = UUID(), nativeStoreID: UUID, source: AudioSource = .microphone,
                 relativePath: String, sha256: String, frameCount: Int64, sampleRate: Int = 16_000,
-                sourceRanges: [AudioBatchSourceRange]) {
+                sourceRanges: [AudioBatchSourceRange], originalZeroCoverage: OriginalZeroAudioCoverage? = nil, privacySampleMap: AudioPrivacySampleMap? = nil) {
+        self.privacySampleMap = privacySampleMap
+        self.originalZeroCoverage = originalZeroCoverage
         self.id = id; self.nativeStoreID = nativeStoreID; self.source = source; self.relativePath = relativePath
         self.sha256 = sha256; self.frameCount = frameCount; self.sampleRate = sampleRate; self.sourceRanges = sourceRanges
     }

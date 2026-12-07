@@ -14,6 +14,13 @@ public enum ExactAudioDecoder {
         try read(media: aac, expectedFrames: expectedFrames, format: .playback)
     }
 
+    /// Validate every decoded, priming-adjusted frame against a conservative
+    /// bound of zero at 24-bit resolution, including speech far below the VAD threshold.
+    public static func hasDigitalZeroPCM(_ media: Data, expectedFrames: Int64) throws -> Bool {
+        let pcm = try canonical24(media, expectedFrames: expectedFrames)
+        return pcm.count == Int(expectedFrames) * 3 && pcm.allSatisfy { $0 == 0 }
+    }
+
     private enum Output { case playback, canonical24, verifyALAC24 }
 
     /// Little-endian, packed, clamped signed 24-bit PCM. Verification additionally

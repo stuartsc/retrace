@@ -1261,8 +1261,9 @@ public struct SpotlightSearchOverlay: View {
         let generation = viewModel.searchGeneration
         audioSelectionTask = Task { @MainActor in
             do {
+                let privacyFence = try coordinator.audioPresentationFence()
                 let owner = try await coordinator.companion()
-                let publication = TranscriptPublicationGuard(owner: owner)
+                let publication = TranscriptPublicationGuard(owner: owner, privacyFence: privacyFence)
                 let selection = try await coordinator.resolvePreparedAudioSearchSelection(hit)
                 publication.narrow(recordings: selection.recordings, speakers: selection.hit.enrichment.map { [$0] } ?? [])
                 guard !Task.isCancelled, generation == viewModel.searchGeneration else { return }

@@ -1,3 +1,4 @@
+import App
 import Combine
 import Foundation
 import Shared
@@ -17,6 +18,7 @@ final class LiveConversationModel: ObservableObject {
     private let setEnabled: @Sendable (Bool) async -> Void
     private let prepareAssets: @Sendable () async throws -> Void
     private let didPaint: @Sendable (UUID, UInt64) async -> Void
+    let audioPrivacyCoordinator: AppCoordinator?
     let recordCaptionAction: @Sendable (String) async -> Void
     private var draftsTask: Task<Void, Never>?
     private var healthTask: Task<Void, Never>?
@@ -30,12 +32,14 @@ final class LiveConversationModel: ObservableObject {
          setEnabled: @escaping @Sendable (Bool) async -> Void = { _ in },
          prepareAssets: @escaping @Sendable () async throws -> Void = {},
          didPaint: @escaping @Sendable (UUID, UInt64) async -> Void = { _, _ in },
+         audioPrivacyCoordinator: AppCoordinator? = nil,
          recordCaptionAction: @escaping @Sendable (String) async -> Void = { _ in }) {
         self.subscribe = subscribe
         self.readHealth = readHealth
         self.setEnabled = setEnabled
         self.prepareAssets = prepareAssets
         self.didPaint = didPaint
+        self.audioPrivacyCoordinator = audioPrivacyCoordinator
         self.recordCaptionAction = recordCaptionAction
     }
 
@@ -53,6 +57,11 @@ final class LiveConversationModel: ObservableObject {
     func setCaptionsActive(_ value: Bool) {
         guard captionsActive != value else { return }
         captionsActive = value
+        reconcileVisibility()
+    }
+
+    func resetForAudioPrivacy() {
+        stopObservation()
         reconcileVisibility()
     }
 

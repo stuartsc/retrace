@@ -52,6 +52,19 @@ class AnnotationSchemaTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             validator.validate(self.payload("create", text="x" * 16385))
 
+    def test_wording_requires_a_source_turn_and_explicit_undo(self):
+        validator = Draft202012Validator(SCHEMAS["transcript.correct"])
+        uuid = self.payload("add")["request_id"]
+        ref = {"version": 1, "nativeStoreID": uuid, "jobID": "a" * 64,
+               "resultSHA256": "b" * 64, "turnIndex": 3, "wordingSnapshot": "c" * 64}
+        for text in ("approved for payment", None):
+            validator.validate({"request_id": uuid, "arguments": {"reference": ref, "text": text}})
+        for arguments in ({"reference": ref}, {"reference": ref, "text": ""},
+                          {"reference": {**ref, "wordingSnapshot": "stale"}, "text": "x"},
+                          {"reference": ref, "text": "x" * 8193}, {"rowID": 3, "text": "x"}):
+            with self.assertRaises(ValidationError):
+                validator.validate({"request_id": uuid, "arguments": arguments})
+
     def test_tag_text_uses_its_native_limit_without_restricting_comments(self):
         validator = Draft202012Validator(SCHEMAS["tags.write"])
         validator.validate(self.payload("add", text="x" * 256))
@@ -60,6 +73,18 @@ class AnnotationSchemaTests(unittest.TestCase):
         Draft202012Validator(SCHEMAS["comments.write"]).validate(
             self.payload("create", text="x" * 16384)
         )
+
+    def test_voice_links_require_two_exact_turns_and_an_explicit_name(self):
+        request = self.payload("add")["request_id"]
+        ref = {"version": 1, "nativeStoreID": request, "jobID": "a" * 64,
+               "resultSHA256": "b" * 64, "turnIndex": 0, "speakerIdentitySnapshot": "c" * 64}
+        args = {"reference": ref, "other": {**ref, "turnIndex": 1}, "displayName": "Example"}
+        validator = Draft202012Validator(SCHEMAS["speaker.merge"])
+        validator.validate({"request_id": request, "arguments": args})
+        with self.assertRaises(ValidationError):
+            validator.validate({"request_id": request, "arguments": {**args, "other": "Speaker A"}})
+        undo = Draft202012Validator(SCHEMAS["speaker.unmerge"])
+        undo.validate({"request_id": request, "arguments": {"reference": ref, "link": request}})
 
     def test_backlog_is_bounded_empty_argument_read(self):
         validator = Draft202012Validator(SCHEMAS["backlog.read"])

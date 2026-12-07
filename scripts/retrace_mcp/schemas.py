@@ -72,7 +72,9 @@ TURN_REF = obj(
      "jobID": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
      "resultSHA256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
      "turnIndex": {"type": "integer", "minimum": 0, "maximum": 4095},
-     "correctionRevision": nullable(UUID)},
+     "correctionRevision": nullable(UUID),
+     "speakerIdentitySnapshot": nullable({"type": "string", "pattern": "^[0-9a-f]{64}$"}),
+     "wordingSnapshot": nullable({"type": "string", "pattern": "^[0-9a-f]{64}$"})},
     ["version", "nativeStoreID", "jobID", "resultSHA256", "turnIndex"],
 )
 SEARCH_SOURCE_CURSOR = obj(
@@ -273,6 +275,12 @@ SCHEMAS.update(
             )
         ),
         "speakers.read": command(obj({"from": DATE, "to": DATE, "cursor": nullable(UUID)}, ["from", "to"])),
+        "storage.audioBlankAudit": command(obj({"reference": TRANSCRIPT_REF}, ["reference"])),
+        "speaker.merge": command(obj({"reference": TURN_REF, "other": TURN_REF,
+            "displayName": {"type": "string", "minLength": 1, "maxLength": 160}}, ["reference", "other", "displayName"])),
+        "speaker.unmerge": command(obj({"reference": TURN_REF, "link": UUID}, ["reference", "link"])),
+        "transcript.correct": command(obj({"reference": TURN_REF,
+            "text": nullable({"type": "string", "minLength": 1, "maxLength": 8192})}, ["reference", "text"])),
         "speaker.correct": command(obj({
             "jobID": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
             "speakerID": {"type": "string", "minLength": 1, "maxLength": 160},

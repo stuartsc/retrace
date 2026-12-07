@@ -188,6 +188,102 @@ final class TimelineMarkerServiceTests: XCTestCase {
         try await owner.close()
     }
 
+
+    func testHoldAndTombstoneRejectStaleMarkerWritesReplaysAndRangeMovesAcrossBothDatabases() async throws {
+        let db = ContextDatabase(databasePath: ":memory:", nativeStoreID: nativeID)
+        let recording = DatabaseManager(databasePath: "file:private-marker-\(UUID())?mode=memory&cache=shared")
+        try await recording.initialize()
+        let output = AudioPrivacyOutput()
+        let owner = TimelineMarkerService(factory: { db },
+            privacyWindows: { try await recording.audioPrivacyIntervals(from: $0, to: $1) },
+            privacyFence: { try output.permit() })
+        let inside = anchor.addingTimeInterval(-200), outside = anchor.addingTimeInterval(-400)
+        let creation = ManualTimelineMarkerCommand(anchoredAt: inside, title: "Original")
+        let hidden = try await owner.createManualMarker(creation)
+        let edit = TimelineMarkerEditCommand(id: hidden.id, expectedRevision: hidden.revision, title: "Earlier edit", note: nil)
+        let edited = try await owner.updateMarker(edit)
+        let retired = try await owner.createManualMarker(.init(anchoredAt: inside))
+        let deleted = try await owner.setMarkerDeleted(id: retired.id, expectedRevision: retired.revision, deleted: true)
+        let neighbour = try await owner.createManualMarker(.init(anchoredAt: outside, title: "Independent"))
+        let oldRange = try await owner.saveContextRange(markerID: neighbour.id,
+            range: .init(start: inside, end: inside.addingTimeInterval(1), explanation: "Original note", ownership: .manual),
+            expectedRevision: nil)
+        let rule = try await owner.saveKeywordRule(.init(phrase: "purple banana", name: "Marked moment", meaning: "Keep this", enabled: true), expectedRevision: nil)
+        let occurrence = UUID()
+        let before = SpokenMarkerAnchor(nativeStoreID: nativeID, recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, endSample: 16_000, approximateOrigin: anchor.addingTimeInterval(-310), timingPrecision: .phraseAligned)
+        let shifted = SpokenMarkerAnchor(nativeStoreID: nativeID, recordingGeneration: before.recordingGeneration, continuityID: before.continuityID,
+            startSample: 320_000, endSample: 336_000, approximateOrigin: before.approximateOrigin, timingPrecision: .phraseAligned)
+        let observation = SpokenObservationCommand(occurrenceID: occurrence, status: .provisional, anchor: shifted,
+            ruleSnapshot: rule, matchedPhrase: rule.phrase, explanation: "Recorded phrase")
+        let initial = try await owner.applySpokenObservation(observation)
+
+        let interval = UUID()
+        output.block()
+        _ = try await recording.holdFiveMinutesOfAudio(id: interval, clickedAt: anchor)
+        _ = try await recording.prepareAudioPrivacyMedia(id: interval)
+        output.allowCheckedReads()
+        func denied<T>(_ work: () async throws -> T, line: UInt = #line) async {
+            do { _ = try await work(); XCTFail("A hidden marker was accepted", line: line) }
+            catch { XCTAssertEqual(error as? ContextStoreError, .markerNotFound, line: line) }
+        }
+        for confirmed in [false, true] {
+            if confirmed { _ = try await recording.confirmAudioErasure(id: interval, peer: nil) }
+            await denied { try await owner.createManualMarker(creation) }
+            await denied { try await owner.createManualMarker(.init(anchoredAt: inside, note: "New hidden note")) }
+            await denied { try await owner.updateMarker(edit) }
+            await denied { try await owner.updateMarker(.init(id: hidden.id, expectedRevision: edited.revision, title: "Late edit", note: nil)) }
+            await denied { try await owner.setMarkerDeleted(id: edited.id, expectedRevision: edited.revision, deleted: true) }
+            await denied { try await owner.setMarkerDeleted(id: retired.id, expectedRevision: deleted.revision, deleted: false) }
+            await denied { try await owner.saveContextRange(markerID: neighbour.id,
+                range: .init(start: outside, end: inside, explanation: "Crosses the hold", ownership: .manual), expectedRevision: nil) }
+            await denied { try await owner.saveContextRange(markerID: neighbour.id,
+                range: .init(id: oldRange.id, start: outside, end: outside.addingTimeInterval(1), explanation: "Move hidden note", ownership: .manual),
+                expectedRevision: oldRange.revision) }
+            await denied { try await owner.applySpokenObservation(observation) }
+            await denied { try await owner.applySpokenObservation(.init(occurrenceID: occurrence, expectedRevision: initial.observation.revision,
+                status: .confirmed, anchor: before, ruleSnapshot: rule, matchedPhrase: rule.phrase, explanation: "Moved phrase")) }
+            let row = try await owner.marker(id: edited.id)
+            let ranges = try await owner.listContextRanges(markerID: neighbour.id)
+            let history = try await owner.contextRangeHistory(markerID: neighbour.id)
+            XCTAssertNil(row); XCTAssertTrue(ranges.isEmpty); XCTAssertTrue(history.isEmpty)
+            let page = try await owner.listMarkers(.init(limit: 1))
+            XCTAssertEqual(page.markers.first?.id, neighbour.id)
+            XCTAssertNil(page.nextCursor)
+        }
+        let stored = try await db.marker(id: hidden.id, includeDeleted: true)
+        let retainedRanges = try await db.listContextRanges(markerID: neighbour.id, limit: 64)
+        XCTAssertEqual(stored, edited); XCTAssertEqual(retainedRanges, [oldRange])
+        let boundary = try await owner.createManualMarker(.init(anchoredAt: anchor, title: "At upper edge"))
+        let independent = try await owner.updateMarker(.init(id: boundary.id, expectedRevision: boundary.revision, title: "Allowed", note: nil))
+        XCTAssertEqual(independent.title, "Allowed")
+        try await owner.close(); try await recording.close()
+    }
+
+    func testFirstClickBetweenRangeCheckAndCommitRollsBackAndBlockedAcknowledgementCannotPublish() async throws {
+        for afterCommit in [false, true] {
+            let db = ContextDatabase(databasePath: ":memory:", nativeStoreID: nativeID)
+            let output = AudioPrivacyOutput(), gate = MarkerServiceGate()
+            let entered = expectation(description: "Paused while checking privacy")
+            let owner = TimelineMarkerService(factory: { db }, privacyWindows: { _, _ in
+                if !afterCommit { entered.fulfill(); await gate.wait() }
+                return []
+            }, privacyFence: { try output.permit() }, metrics: { action, outcome in
+                if afterCommit && action == .create && outcome == .succeeded { entered.fulfill(); await gate.wait() }
+            })
+            let when = anchor
+            let pending = Task { try await owner.createManualMarker(.init(anchoredAt: when, title: "Stale acknowledgement")) }
+            await fulfillment(of: [entered], timeout: 5)
+            output.block()
+            await gate.release()
+            do { _ = try await pending.value; XCTFail("The old privacy permission survived the click") }
+            catch is CancellationError {}
+            let values = try await db.listMarkers(.init()).markers
+            XCTAssertEqual(values.count, afterCommit ? 1 : 0)
+            try await owner.close()
+        }
+    }
+
     private func makeOwner() -> TimelineMarkerService {
         let path = directory.appendingPathComponent("private.db").path
         let id = nativeID

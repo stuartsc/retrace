@@ -14,6 +14,7 @@ public actor ServiceContainer {
 
     // MARK: - Services
 
+    nonisolated let audioPrivacyOutput = AudioPrivacyOutput()
     public let database: DatabaseManager
     public let ftsEngine: FTSManager
     public let storage: StorageManager
@@ -21,6 +22,7 @@ public actor ServiceContainer {
     public let audioCapture: AudioCaptureManager
     public let processing: ProcessingManager
     public let audioProcessing: AudioProcessingManager
+    nonisolated let liveSpellingHints = LiveSpellingHints()
     nonisolated let conversationLineage = ConversationAudioLineage()
     public let resourceUsage: ResourceUsageMonitor
     public let storageUsage: StorageUsageService
@@ -166,7 +168,8 @@ public actor ServiceContainer {
             transcriptionQueries: nil,  // Set during initialization
             audioWriter: audioWriter,
             governor: backgroundProcessing,
-            config: audioProcessingConfig
+            config: audioProcessingConfig,
+            blankStorageEnabledSince: { (UserDefaults(suiteName: "io.retrace.app") ?? .standard).double(forKey: AudioBlankStoragePolicy.enabledSinceKey) }
         )
         self.dictation = DictationManager(transcriptionService: transcriptionService)
 
@@ -852,6 +855,8 @@ public actor ServiceContainer {
         let owner = TimelineMarkerService(
             storageRoot: URL(fileURLWithPath: storageConfig.expandedStorageRootPath, isDirectory: true),
             nativeStoreID: { try await adapter.evidenceStoreID(source: .native) },
+            privacyWindows: { from, to in try await canonicalDatabase.audioPrivacyIntervals(from: from, to: to) },
+            privacyFence: { [audioPrivacyOutput] in try audioPrivacyOutput.permit() },
             metrics: { action, outcome in
                 let metadata = "{\"action\":\"\(action.rawValue)\",\"outcome\":\"\(outcome.rawValue)\"}"
                 try? await canonicalDatabase.recordMetricEvent(metricType: .timelineMarkerAction, metadata: metadata)
@@ -904,7 +909,10 @@ public actor ServiceContainer {
             let closed = LiveTranscriptionController(); await closed.close(); return closed
         }
         let resource = resourceUsage
-        let owner = LiveTranscriptionController(previewGovernor: backgroundProcessing, savedWindows: windowedRecordingExcerpts, underPressure: {
+        let hints = LiveSpellingSettings.current()
+        liveSpellingHints.configure(hints.enabled ? FuseIntelSpellingClient.endpoint(hints.endpoint) : nil)
+        let owner = LiveTranscriptionController(previewGovernor: backgroundProcessing,
+            savedWindows: windowedRecordingExcerpts, spellingHints: liveSpellingHints, underPressure: {
             let snapshot = await resource.snapshot()
             return ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical ||
                 (snapshot.isCurrent && (snapshot.systemFiveSecondCPUPercent ?? 0) > 85)
@@ -915,6 +923,11 @@ public actor ServiceContainer {
         await owner.setNativeFirstPassEnabled(Self.nativeSavedDraftsEnabled())
         await owner.setEnabled(UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled"))
         return owner
+    }
+
+    func livePreviewLatency() async -> [LivePreviewLatencyGroup]? {
+        guard let owner = liveTranscriptionOwner else { return nil }
+        return await LivePreviewLatencyGroup.summarise(owner.measuredTraces())
     }
 
     public func liveTranscriptionSnapshot() async -> LiveTranscriptionSnapshot {
@@ -967,7 +980,8 @@ public actor ServiceContainer {
     }
 
     static func windowedSavedExcerptsEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: WindowedRecordingExcerpts.preferenceKey)
+        // Live itself is opt-in. Honour an explicit choice to keep local preview words transient.
+        (defaults.object(forKey: WindowedRecordingExcerpts.preferenceKey) as? Bool) ?? true
     }
 
     static func nativeSavedDraftsEnabled(in defaults: UserDefaults = .standard) -> Bool {
@@ -1012,11 +1026,19 @@ public actor ServiceContainer {
 
     /// Looking up saved audio requires only the registered context store. Capture
     /// owns recognition observers and installs its writer separately.
+    func stopPrivacyAudioOutputs() async throws {
+        await liveTranscriptionOwner?.setRecording(false)
+        await voiceMarkerOwner?.setRecording(false)
+        await markerAudioPlayback?.stop()
+        await companionTurnPlaybackOwner?.stop()
+    }
+
     func registeredAudioReader() throws -> MarkerAudioMediaService {
         guard !markerAccessClosed, let adapter = dataAdapter else { throw ContextStoreError.closed }
         if let markerAudioMedia { return markerAudioMedia }
         let media = MarkerAudioMediaService(storageRoot: URL(fileURLWithPath: storageConfig.expandedStorageRootPath, isDirectory: true),
-            markers: try timelineMarkers(), nativeStoreID: { try await adapter.evidenceStoreID(source: .native) })
+            markers: try timelineMarkers(), nativeStoreID: { try await adapter.evidenceStoreID(source: .native) },
+            output: audioPrivacyOutput, check: { [database] manifest in try await database.requireAudioPrivacyAccess(to: manifest) })
         markerAudioMedia = media
         return media
     }

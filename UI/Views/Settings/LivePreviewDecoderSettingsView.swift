@@ -7,18 +7,22 @@ struct LivePreviewDecoderSettingsView: View {
     let coordinator: AppCoordinator
     @AppStorage(LivePreviewDecoderSelection.metalTrialKey, store: .standard) private var metalTrial = false
     @AppStorage(LivePreviewDecoderSelection.localModelKey, store: .standard) private var localModelPath = ""
-    @AppStorage(WindowedRecordingExcerpts.preferenceKey, store: .standard) private var saveExcerpts = false
+    @AppStorage(WindowedRecordingExcerpts.preferenceKey, store: .standard) private var saveExcerpts = true
     @State private var changingExcerpts = false
     @State private var selection: LivePreviewDecoderSelection?
     @State private var runtime: LivePreviewDecoderRuntime?
     @State private var choosingModel = false
     @State private var applying = false
+    @State private var spellingEnabled = false
+    @State private var spellingEndpoint = ""
+    @State private var spellingError: String?
+    @State private var applyingSpelling = false
     @State private var inputError: String?
     @State private var refreshID = UUID()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle("Make local preview words searchable (trial)", isOn: Binding(
+            Toggle("Save searchable preview words", isOn: Binding(
                 get: { saveExcerpts }, set: { enabled in
                     changingExcerpts = true
                     Task { @MainActor in
@@ -67,10 +71,28 @@ struct LivePreviewDecoderSettingsView: View {
                 Text("Choose an existing whisper.cpp GGML file (.bin) for live drafts. Whisper can use CPU if Metal is unavailable.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Divider()
+            Toggle("Use Outlook and Teams spelling hints", isOn: Binding(
+                get: { spellingEnabled }, set: { applySpelling($0) }))
+                .disabled(applyingSpelling)
+            Text("Local Whisper previews can use recent names and terms from FuseIntel. Only the time window and sources are sent. Terms expire after 15 minutes.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                TextField("FuseIntel MCP address", text: $spellingEndpoint)
+                    .accessibilityLabel("FuseIntel MCP address")
+                    .onSubmit { if spellingEnabled { applySpelling(true) } }
+                if spellingEnabled {
+                    Button("Apply address") { applySpelling(true) }.disabled(applyingSpelling)
+                }
+            }
+            if let spellingError { Text(spellingError).font(.caption).foregroundStyle(.secondary) }
             if applying { ProgressView("Applying to local previews…").controlSize(.small) }
             if let inputError { Text(inputError).font(.caption).foregroundStyle(.secondary) }
         }
         .task {
+            let spelling = await coordinator.liveSpellingSettings()
+            spellingEndpoint = spelling.endpoint
+            spellingEnabled = spelling.enabled
             await refresh()
             while !Task.isCancelled {
                 runtime = await coordinator.windowedDecoderStatus()
@@ -92,6 +114,23 @@ struct LivePreviewDecoderSettingsView: View {
                 }
                 localModelPath = url.path
                 applyChange()
+            }
+        }
+    }
+
+    @MainActor private func applySpelling(_ enabled: Bool) {
+        guard !applyingSpelling else { return }
+        applyingSpelling = true
+        spellingError = nil
+        let address = spellingEndpoint
+        Task { @MainActor in
+            defer { applyingSpelling = false }
+            do {
+                let result = try await coordinator.setLiveSpellingHints(enabled: enabled, endpoint: address)
+                spellingEnabled = result.enabled
+                spellingEndpoint = result.endpoint
+            } catch {
+                spellingError = "Use a local or private Tailscale HTTPS address ending in /mcp."
             }
         }
     }

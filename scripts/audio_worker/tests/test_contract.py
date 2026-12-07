@@ -352,6 +352,9 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(
             [s["text"] for s in result], ["Hello Stuart", "Yes", "Overlap"]
         )
+        self.assertEqual([word["text"] for word in result[0]["words"]], ["Hello", "Stuart"])
+        self.assertEqual([(word["start"], word["end"]) for word in result[0]["words"]],
+                         [(word["start"], word["end"]) for word in words[:2]])
         self.assertEqual(result[0]["speakerLabel"], "Speaker A")
         self.assertEqual(result[0]["candidateName"], "Stuart")
         self.assertEqual(result[0]["speakerStatus"], "suggested")

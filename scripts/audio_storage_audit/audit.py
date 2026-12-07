@@ -39,6 +39,13 @@ class Track:
     manifestFiles: int = 0
     mappedFileFrames: int = 0
     uncoveredFileFrames: int = 0
+    allChannelZeroCaptureFiles: int = 0
+    allChannelZeroCaptureAllocatedBytes: int = 0
+    blankRetirementsMeasured: int = 0
+    blankFilesSharingExtents: int = 0
+    blankStagingAllocatedBytesRetired: int = 0
+    blankVolumeObservations: int = 0
+    latestObservedVolumeFreeChange: int | None = None
     overlappingSourceCopyFrames: int = 0
     sourceGapFramesWithinSample: int = 0
 
@@ -202,7 +209,19 @@ def manifest(db, path, native):
             for left, right in zip(intervals, intervals[1:])
         ):
             raise ValueError("conflicting mapping within file")
-    return value["source"], frames, mapped, spans
+    zero = value.get("originalZeroCoverage")
+    if zero is not None:
+        if (not isinstance(zero, dict)
+                or integer(zero.get("version"), 1, 1) != 1
+                or zero.get("track") != value["source"]
+                or len(ranges) != 1 or mapped != frames
+                or zero.get("samples") != ranges[0]["source"]
+                or ranges[0]["batchStartSample"] != 0):
+            raise ValueError("invalid all-channel zero coverage")
+        original = zero["originalFormat"]
+        integer(original["sampleRate"], 8000, 384000)
+        integer(original["channels"], 1, 32)
+    return value["source"], frames, mapped, spans, zero is not None, value["sha256"]
 
 
 def tally_coverage(track, groups):
@@ -277,7 +296,26 @@ def audit(root: Path, limit: int = 128, before: int = MAX_ID) -> dict:
                 "SELECT id,source,audio_path,batch_audio_path FROM audio_captures WHERE id<=? ORDER BY id DESC LIMIT ?",
                 (before, limit + 1),
             ).fetchall()
-            return summarise(root_fd, ctx, native, rows, limit, deadline)
+            has_retirements = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retrace_verified_blank'").fetchone()
+            retirements = {}
+            if has_retirements and rows:
+                ordinary_tables(db, {"retrace_verified_blank": "row_id path digest extent_shared staging_allocated free_change"})
+                keys = [row[0] for row in rows[:limit]]
+                marks = ",".join("?" for _ in keys)
+                for rid, path, digest, shared, allocated, change in db.execute(
+                    f"SELECT row_id,path,digest,extent_shared,staging_allocated,free_change FROM retrace_verified_blank WHERE row_id IN ({marks})",
+                    keys,
+                ):
+                    if shared is None or allocated is None:
+                        continue
+                    integer(shared, 0, 1)
+                    integer(allocated, 0, MAX_ID)
+                    if change is not None:
+                        integer(change, -MAX_ID, MAX_ID)
+                    if path in retirements or not isinstance(digest, str) or re.fullmatch("[a-f0-9]{64}", digest) is None:
+                        raise AuditError("invalid_allocation_receipt")
+                    retirements[path] = (rid, digest, shared, allocated, change)
+            return summarise(root_fd, ctx, native, rows, limit, deadline, retirements)
     except AuditError:
         raise
     except (
@@ -291,8 +329,10 @@ def audit(root: Path, limit: int = 128, before: int = MAX_ID) -> dict:
         raise AuditError("snapshot_unreadable_or_malformed") from error
 
 
-def summarise(root_fd, ctx, native, rows, limit, deadline):
+def summarise(root_fd, ctx, native, rows, limit, deadline, retirements):
     tracks = {source: Track() for source in TRACKS}
+    newest_observation = {}
+    row_sources = {row[0]: row[1] for row in rows[:limit]}
     refs = defaultdict(list)
     unsafe = other = 0
     for _, source, audio, batch in rows[:limit]:
@@ -351,7 +391,24 @@ def summarise(root_fd, ctx, native, rows, limit, deadline):
         if proof is None:
             track.pathsWithoutManifest += 1
             continue
-        _, frames, mapped, spans = proof
+        _, frames, mapped, spans, all_zero, digest = proof
+        if all_zero:
+            track.allChannelZeroCaptureFiles += 1
+            receipt = retirements.get(path)
+            if receipt:
+                rid, measured_digest, shared, allocated, change = receipt
+                if digest != measured_digest or row_sources[rid] != name or (not shared and allocated != 0):
+                    raise AuditError("invalid_allocation_receipt")
+                track.blankRetirementsMeasured += 1
+                track.blankFilesSharingExtents += shared
+                track.blankStagingAllocatedBytesRetired += allocated
+                if change is not None:
+                    track.blankVolumeObservations += 1
+                    if rid > newest_observation.get(name, 0):
+                        newest_observation[name] = rid
+                        track.latestObservedVolumeFreeChange = change
+            if info:
+                track.allChannelZeroCaptureAllocatedBytes += info.st_blocks * 512
         track.manifestFiles += 1
         track.mappedFileFrames += mapped
         track.uncoveredFileFrames += frames - mapped
@@ -376,7 +433,7 @@ def summarise(root_fd, ctx, native, rows, limit, deadline):
         "invalidManifestPaths": invalid,
         "verifiedBlankEligibleBytes": 0,
         "blankEvidence": {
-            "preEncodeZeroAllOriginalChannels": "unavailableInV23",
+            "preEncodeZeroAllOriginalChannels": "observedForReportedFiles" if any(t.allChannelZeroCaptureFiles for t in tracks.values()) else "unavailableInV23",
             "healthySourceClock": "unproven",
             "allReferences": "unverified",
             "readersDrained": "unverified",

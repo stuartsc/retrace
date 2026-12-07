@@ -340,6 +340,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
                setEnabled: { await coordinator.setLiveTranscriptionEnabled($0) },
                prepareAssets: { try await coordinator.prepareLiveTranscriptionAssets() },
                didPaint: { await coordinator.liveTranscriptionDidPaint($0, continuousNanos: $1) },
+               audioPrivacyCoordinator: coordinator,
                recordCaptionAction: { action in
                    try? await coordinator.recordMetricEvent(metricType: .liveCaptions, metadata: action)
                }),
@@ -943,7 +944,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private static func sameSpeaker(_ lhs: CompanionSpeakerPresentation, _ rhs: CompanionSpeakerPresentation) -> Bool {
         lhs.jobID == rhs.jobID && lhs.nativeStoreID == rhs.nativeStoreID &&
         lhs.firstPassText == rhs.firstPassText && lhs.firstPassSourceIdentity == rhs.firstPassSourceIdentity &&
-        lhs.enhancement == rhs.enhancement && lhs.corrections == rhs.corrections &&
+        lhs.enhancement == rhs.enhancement && lhs.corrections == rhs.corrections && lhs.wordingSnapshot == rhs.wordingSnapshot &&
         lhs.firstPassReferences == rhs.firstPassReferences && lhs.turnReferences == rhs.turnReferences &&
         lhs.sourceDependencies == rhs.sourceDependencies && lhs.processingStage == rhs.processingStage
     }
@@ -1086,6 +1087,13 @@ final class LiveContextWorkspaceModel: ObservableObject {
             projectTranscript()
             invalidate(clear: false)
         }
+    }
+
+    func resetForAudioPrivacy() {
+        invalidate(clear: true)
+        conversation.resetForAudioPrivacy()
+        guard active else { return }
+        Task { await refresh(forceAfterJoin: true) }
     }
 
     private func clearRevokedSources() {

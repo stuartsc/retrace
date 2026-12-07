@@ -13,6 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import privacy
 from .contract import (
     CompanionError,
     MAX_JOB,
@@ -227,6 +228,7 @@ class CompanionQueue:
         self.db.row_factory = sqlite3.Row
         try:
             self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("PRAGMA secure_delete=ON")
             self.db.execute("BEGIN IMMEDIATE")
             application = self.db.execute("PRAGMA application_id").fetchone()[0]
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
@@ -234,7 +236,7 @@ class CompanionQueue:
                 "SELECT 1 FROM sqlite_master LIMIT 1"
             ).fetchone()
             if not (
-                (application == 1381253968 and version in (1, 2))
+                (application == 1381253968 and version in (1, 2, 3))
                 or (application == 0 and version == 0 and empty)
             ):
                 raise CompanionError("incompatible_database")
@@ -268,7 +270,8 @@ class CompanionQueue:
 
             initialize(self.db)
             self.db.execute("PRAGMA application_id=1381253968")
-            self.db.execute("PRAGMA user_version=2")
+            if version < 2:
+                self.db.execute("PRAGMA user_version=2")
             self.db.execute("COMMIT")
             self.db.execute("PRAGMA journal_mode=WAL")
         except BaseException:
@@ -307,6 +310,7 @@ class CompanionQueue:
         validate_job(job)
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            privacy.checked_job(self.db, job_id, job)
             existing = self.db.execute(
                 "SELECT payload FROM jobs WHERE id=?", (job_id,)
             ).fetchone()
@@ -339,13 +343,14 @@ class CompanionQueue:
                     (job_id, data, job["observedAt"], time.time()),
                 )
                 self._record_object_references(job_id, job)
+            self.db.execute("DELETE FROM privacy_object_intents WHERE job_id=?", (job_id,))
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
         return self.status(job_id)
 
-    def publish_object(self, object_id, data):
+    def publish_object(self, object_id, data, *, job_id=None):
         digest(object_id)
         if (
             not 0 < len(data) <= MAX_OBJECT
@@ -357,6 +362,7 @@ class CompanionQueue:
             raise CompanionError("unsafe_media")
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            privacy.admit_object(self.db, object_id, job_id)
             if not destination.exists():
                 self._check_object_capacity(object_id, len(data))
                 self._ensure_space(len(data))
@@ -380,6 +386,7 @@ class CompanionQueue:
             raise
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            privacy.admit_object(self.db, object_id, job_id)
             if (
                 owned
                 and not self.db.execute(
@@ -443,6 +450,7 @@ class CompanionQueue:
                 SELECT id, observed, EXISTS(SELECT 1 FROM job_objects o WHERE o.job_id=j.id) AS audio,
                        coalesce(json_extract(CAST(payload AS TEXT), '$.processingStage'), 'quality') AS stage
                 FROM jobs j WHERE state='pending' AND retry_after<=?
+                    AND NOT EXISTS(SELECT 1 FROM privacy_jobs d WHERE d.job_id=j.id)
                     AND NOT EXISTS (SELECT 1 FROM execution_grants g WHERE g.job_id=j.id
                                     AND (g.revoked!=0 OR g.deadline<=?))
                     AND (? OR NOT EXISTS (SELECT 1 FROM job_objects o WHERE o.job_id=j.id))
@@ -457,11 +465,17 @@ class CompanionQueue:
                 payload = self.db.execute(
                     "SELECT payload FROM jobs WHERE id=?", (job_id,)
                 ).fetchone()[0]
-                result = {"jobID": job_id, "request": decode(payload, MAX_JOB)}
-                self.db.execute(
-                    "UPDATE jobs SET state='running',attempts=attempts+1 WHERE id=?",
-                    (job_id,),
-                )
+                job = decode(payload, MAX_JOB)
+                denied = privacy.matching(self.db, job) if privacy.has_intervals(self.db) else []
+                if denied:
+                    for interval in denied:
+                        privacy.mark(self.db, interval, job_id, job["kind"])
+                    result = None
+                else:
+                    result = {"jobID": job_id, "request": job}
+                    self.db.execute(
+                        "UPDATE jobs SET state='running',attempts=attempts+1 WHERE id=?", (job_id,)
+                    )
             self.db.execute("COMMIT")
             return result
         except BaseException:
@@ -507,12 +521,15 @@ class CompanionQueue:
 
     def request(self, job_id):
         digest(job_id)
+        privacy.checked_job(self.db, job_id)
         row = self.db.execute(
             "SELECT payload FROM jobs WHERE id=?", (job_id,)
         ).fetchone()
         if not row:
             raise CompanionError("job_unavailable")
-        return decode(self._request_data(job_id, row[0]), MAX_JOB)
+        job = decode(self._request_data(job_id, row[0]), MAX_JOB)
+        privacy.checked_job(self.db, job_id, job)
+        return job
 
     def complete(self, job_id, data):
         job = self.request(job_id)
@@ -522,6 +539,7 @@ class CompanionQueue:
         try:
             from .execution import permitted
 
+            privacy.checked_job(self.db, job_id, job)
             if self.status(job_id)["state"] == "running" and not permitted(
                 self.db, job_id
             ):
@@ -554,12 +572,14 @@ class CompanionQueue:
 
     def fail(self, job_id, reason):
         self.db.execute(
-            "UPDATE jobs SET state='pending',retry_after=?,reason=? WHERE id=? AND state='running'",
+            "UPDATE jobs SET state='pending',retry_after=?,reason=? WHERE id=? AND state='running' AND NOT EXISTS(SELECT 1 FROM privacy_jobs WHERE job_id=jobs.id)",
             (time.time() + 30, reason[:128], job_id),
         )
 
     def status(self, job_id):
         digest(job_id)
+        if privacy.has_intervals(self.db):
+            self.request(job_id)
         row = self.db.execute(
             "SELECT state,result_digest,attempts,reason FROM jobs WHERE id=?", (job_id,)
         ).fetchone()
@@ -575,23 +595,29 @@ class CompanionQueue:
 
     def acknowledge(self, job_id, result_digest):
         digest(result_digest)
-        result = self.result(job_id)
-        if result is None or hashlib.sha256(result).hexdigest() != result_digest:
-            raise CompanionError("acknowledgement_conflict")
-        row = self.db.execute(
-            "SELECT payload FROM jobs WHERE id=?", (job_id,)
-        ).fetchone()
-        request = self._request_data(job_id, row[0])
-        archive = self.root / "request-archive" / (job_id + ".json")
-        if not archive.exists():
-            self._ensure_space(len(request))
-        publish_file(archive, request)
-        # The full request and result are durable before compacting this catalog
-        # row. Retained IDs stay authoritative forever; replay never reruns work.
-        self.db.execute(
-            "UPDATE jobs SET state='acknowledged',payload=? WHERE id=?", (b"", job_id)
-        )
-        self.db.execute("DELETE FROM execution_grants WHERE job_id=?", (job_id,))
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            result = self.result(job_id)
+            if result is None or hashlib.sha256(result).hexdigest() != result_digest:
+                raise CompanionError("acknowledgement_conflict")
+            row = self.db.execute(
+                "SELECT payload FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            request = self._request_data(job_id, row[0])
+            archive = self.root / "request-archive" / (job_id + ".json")
+            if not archive.exists():
+                self._ensure_space(len(request))
+            publish_file(archive, request)
+            # The full request and result are durable before compacting this catalog
+            # row. Retained IDs stay authoritative forever; replay never reruns work.
+            self.db.execute(
+                "UPDATE jobs SET state='acknowledged',payload=? WHERE id=?", (b"", job_id)
+            )
+            self.db.execute("DELETE FROM execution_grants WHERE job_id=?", (job_id,))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
         self.collect_acknowledged_media(job_id)
 
     def collect_acknowledged_media(self, job_id: str) -> None:

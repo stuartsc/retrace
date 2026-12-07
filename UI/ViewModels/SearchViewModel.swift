@@ -522,7 +522,18 @@ public class SearchViewModel: ObservableObject {
 
     // MARK: - Setup
 
+    private var audioPrivacyObserver: NSObjectProtocol?
+
     private func setupBindings() {
+        audioPrivacyObserver = NotificationCenter.default.addObserver(forName: .retraceAudioPrivacyChanged,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.cancelSearch()
+                self.audioResults = nil
+            }
+        }
+
         // NOTE: Auto-search on typing is disabled - search is triggered manually on Enter
         // Clear results and cache when query is cleared by user (not on init)
         $searchQuery
@@ -1317,7 +1328,8 @@ public class SearchViewModel: ObservableObject {
 
             let searchQuery = buildSearchQuery(query)
             let searchScreens = contentType != .audio
-            let searchAudio = contentType != .ocr
+            let audioFence = try? coordinator.audioPresentationFence()
+            let searchAudio = contentType != .ocr && audioFence != nil
             async let audioPage = loadAudioPage(searchQuery, enabled: searchAudio)
             let screenOutcome: Result<SearchResults, Error>
             do {
@@ -1330,7 +1342,10 @@ public class SearchViewModel: ObservableObject {
             try Task.checkCancellation()
             guard requestGeneration == searchGeneration else { return }
 
-            audioResults = audio
+            if let audioFence {
+                do { try audioFence.withAdmission { audioResults = audio } }
+                catch { audioResults = nil }
+            } else { audioResults = nil }
             switch screenOutcome {
             case .success(let searchResults):
                 results = searchResults
@@ -2459,6 +2474,7 @@ public class SearchViewModel: ObservableObject {
     }
 
     deinit {
+        if let audioPrivacyObserver { NotificationCenter.default.removeObserver(audioPrivacyObserver) }
         // Cancel tasks directly - deinit is not actor-isolated so we can't call cancelSearch()
         currentSearchTask?.cancel()
         currentLoadMoreTask?.cancel()

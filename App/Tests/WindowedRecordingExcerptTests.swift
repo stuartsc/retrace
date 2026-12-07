@@ -187,6 +187,8 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         let suite = "retrace-window-preference-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { preferences.removePersistentDomain(forName: suite) }
+        XCTAssertTrue(ServiceContainer.windowedSavedExcerptsEnabled(in: preferences))
+        preferences.set(false, forKey: WindowedRecordingExcerpts.preferenceKey)
         XCTAssertFalse(ServiceContainer.windowedSavedExcerptsEnabled(in: preferences))
         let inactive = ServiceContainer(databasePath: ":memory:")
         await inactive.setWindowedSavedExcerptsEnabled(true, in: preferences)

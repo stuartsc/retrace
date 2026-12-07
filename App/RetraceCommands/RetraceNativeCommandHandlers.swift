@@ -15,6 +15,17 @@ public enum RetraceNativeCommandHandlers {
         var handlers: [RetraceCommandHandler] = [
             .init(operation: .timeline) { try await timeline.read($0) },
             .init(operation: .speakers) { try await speakers.read($0) },
+            .init(operation: .blankAudit) { context in
+                struct Input: Decodable { let reference: V23TranscriptReference }
+                let input: Input = try context.decode(keys: ["reference"])
+                try await context.authorize(.evidenceRead)
+                let inspection = try await coordinator.inspectBlankRecording(input.reference)
+                try await context.authorize(.evidenceRead)
+                return try .encode(inspection)
+            },
+            .init(operation: .transcriptCorrect) { try await speakers.correctWording($0) },
+            .init(operation: .speakerMerge) { try await speakers.changeLink($0, unlink: false) },
+            .init(operation: .speakerUnmerge) { try await speakers.changeLink($0, unlink: true) },
             .init(operation: .speakerCorrect) { try await speakers.correct($0) },
             .init(operation: .transcript) { try await transcripts.read($0) },
             .init(operation: .copyContext) { try await sharedContext.copy($0) },

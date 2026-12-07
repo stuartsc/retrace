@@ -17,6 +17,7 @@ public enum AudioPreparationMetadata {
     public static func isWindowedExcerpt(_ flags: String?) -> Bool {
         flags == windowedExcerpt || flags == reviewedWindowedExcerpt
     }
+    public static let verifiedBlank = "verified_original_blank_v1"
     public static let lowEnergyPending = "pending_low_energy_v1"
     public static let firstPassRepairPending = "first_pass_repair_pending_v1"
     /// Quiet-at-capture recording that waited over 48 hours and was filed as
@@ -56,6 +57,7 @@ public struct CapturedAudio: Sendable {
     public let voiceMarkerPlaybackAdmission: VoiceMarkerPlaybackAdmission?
     /// Set only on recognition PCM when it was attributed to permitted Mac playback.
     public let confirmedPlaybackEcho: Bool
+    public let originalZeroFormat: OriginalZeroPCMFormat?
     public var continuityID: UUID? { sampleIdentity?.continuityID }
 
     public init(
@@ -70,7 +72,7 @@ public struct CapturedAudio: Sendable {
         voiceMarkerPlaybackAdmission: VoiceMarkerPlaybackAdmission? = nil,
         clockAnchor: AudioCaptureClockAnchor? = nil,
         systemAudioAdmission: NativeMutationFence? = nil,
-        confirmedPlaybackEcho: Bool = false
+        confirmedPlaybackEcho: Bool = false, originalZeroFormat: OriginalZeroPCMFormat? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -84,6 +86,7 @@ public struct CapturedAudio: Sendable {
         self.sampleIdentity = sampleIdentity
         self.voiceMarkerPlaybackAdmission = voiceMarkerPlaybackAdmission
         self.confirmedPlaybackEcho = confirmedPlaybackEcho
+        self.originalZeroFormat = originalZeroFormat
     }
 }
 

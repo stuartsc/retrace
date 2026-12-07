@@ -25,7 +25,7 @@ public struct LivePreviewRecognitionTiming: Sendable, Equatable {
     }
 }
 
-public enum LivePreviewRunKind: String, Sendable { case cold, warm, rollover, windowedFallback }
+public enum LivePreviewRunKind: String, Codable, CaseIterable, Sendable { case cold, warm, rollover, windowedFallback }
 
 /// Bounded local diagnostics for a nonempty utterance. A nil draw means the
 /// process has no evidence that its words were painted in a visible window.
@@ -47,6 +47,58 @@ public struct LivePreviewTraceReceipt: Sendable, Equatable {
         self.startSample = update.startSample
         self.run = run
         self.timing = update.timing
+    }
+}
+
+/// Aggregate the last 128 recognised utterances without revealing text, clocks, device IDs or history anchors.
+/// A recognised sample boundary is measured by the decoder; independently annotated speech onset is a separate test.
+public struct LivePreviewLatencyGroup: Codable, Sendable {
+    public struct Sample: Codable, Sendable {
+        public let count: Int
+        public let p95Milliseconds: Double?
+        init(_ nanos: [UInt64]) {
+            count = nanos.count
+            guard !nanos.isEmpty else { p95Milliseconds = nil; return }
+            // Nearest rank, with no interpolation for small cohorts.
+            p95Milliseconds = Double(nanos.sorted()[(nanos.count * 95 + 99) / 100 - 1]) / 1_000_000
+        }
+    }
+    public let source: AudioSource
+    public let run: LivePreviewRunKind
+    public let recognised: Int
+    public let withoutObservedPaint: Int
+    public let sampleToCallback: Sample
+    public let callbackToAppend: Sample
+    public let appendToFirstPartial: Sample
+    public let firstPartialToPaint: Sample
+    public let sampleToPaint: Sample
+    public let clockUncertainty: Sample
+
+    public static func summarise(_ receipts: [LivePreviewTraceReceipt]) -> [Self] {
+        let recent = receipts.suffix(128)
+        var result: [Self] = []
+        for source in [AudioSource.microphone, .system] {
+            for run in LivePreviewRunKind.allCases {
+                let rows = recent.filter { $0.source == source && $0.run == run }
+                guard !rows.isEmpty else { continue }
+                func elapsed(_ endpoints: (LivePreviewTraceReceipt) -> (UInt64?, UInt64?)) -> Sample {
+                    Sample(rows.compactMap { receipt in
+                        let (begin, end) = endpoints(receipt)
+                        guard let begin, let end, end >= begin else { return nil }
+                        return end - begin
+                    })
+                }
+                result.append(Self(source: source, run: run, recognised: rows.count,
+                    withoutObservedPaint: rows.filter { $0.drawContinuousNanos == nil }.count,
+                    sampleToCallback: elapsed { ($0.timing?.tapContinuousNanos, $0.timing?.callbackContinuousNanos) },
+                    callbackToAppend: elapsed { ($0.timing?.callbackContinuousNanos, $0.timing?.appendContinuousNanos) },
+                    appendToFirstPartial: elapsed { ($0.timing?.appendContinuousNanos, $0.timing?.partialContinuousNanos) },
+                    firstPartialToPaint: elapsed { ($0.timing?.partialContinuousNanos, $0.drawContinuousNanos) },
+                    sampleToPaint: elapsed { ($0.timing?.tapContinuousNanos, $0.drawContinuousNanos) },
+                    clockUncertainty: Sample(rows.compactMap { $0.timing?.uncertaintyNanos })))
+            }
+        }
+        return result
     }
 }
 

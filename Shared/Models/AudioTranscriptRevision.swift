@@ -10,12 +10,14 @@ public struct AudioTranscriptRevision: Equatable, Sendable {
     public let stage: AudioTranscriptPassStage
     public let provisional: Bool
     public let speakerStatus: String
+    public let speakerSimilarity: Double?
     public let speakerConfidence: Double?
     public init(stage: AudioTranscriptPassStage, provisional: Bool, speakerStatus: String = "unassigned",
-                speakerConfidence: Double? = nil) {
+                speakerConfidence: Double? = nil, speakerSimilarity: Double? = nil) {
         self.stage = stage
         self.provisional = provisional
         self.speakerStatus = speakerStatus
         self.speakerConfidence = speakerConfidence
+        self.speakerSimilarity = speakerSimilarity
     }
 }

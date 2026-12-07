@@ -1,8 +1,14 @@
 import Foundation
 import Shared
 
+/// Updated peers bind raw media publication to the source interval before accepting its bytes.
+protocol CompanionSourceUploadTransport: Sendable {
+    func prepareSourceUpload(id: String, request: Data) async throws -> Bool
+    func publishSourceObject(sha256: String, data: Data, for job: String) async throws
+}
+
 /// Explicit private transport with bounded responses and generation-fenced task resume.
-public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerReporting {
+public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerReporting, CompanionSourceUploadTransport {
     public typealias Admission = @Sendable (_ resume: () -> Void) throws -> Void
     private let baseURL: URL
     private let token: String
@@ -10,6 +16,7 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerRep
     private let receiver: CompanionHTTPReceiver
     private let session: URLSession
     private var closed = false
+    private var supportsSourceUploads: Bool?
     public init(baseURL: URL, bearerToken: String, admission: @escaping Admission = { $0() }) throws {
         guard let parts = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
@@ -27,6 +34,62 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerRep
     public func publishObject(sha256: String, data: Data) async throws {
         guard (1...16 * 1024 * 1024).contains(data.count), CompanionWire.digest(data) == sha256 else { throw CompanionError.invalidPayload }
         _ = try await send("PUT", resource: "objects", id: sha256, body: data, maximum: 4096, accepted: [200])
+    }
+    func prepareSourceUpload(id: String, request: Data) async throws -> Bool {
+        guard request.count <= 768 * 1024, CompanionWire.digest(request) == id else { throw CompanionError.invalidPayload }
+        if supportsSourceUploads == nil {
+            let (status, bytes) = try await send("GET", resource: "audio-privacy", id: nil, maximum: 1_024, accepted: [200,404])
+            if status == 404 { supportsSourceUploads = false }
+            else {
+                struct Capabilities: Decodable { let version: Int; let sourceBoundUploads: Bool }
+                let reply = try JSONDecoder().decode(Capabilities.self, from: bytes)
+                guard reply.version == 1, reply.sourceBoundUploads else { throw CompanionError.transportRejected }
+                supportsSourceUploads = true
+            }
+        }
+        guard supportsSourceUploads == true else { return false }
+        _ = try await send("POST", resource: "source-uploads", id: id, body: request, maximum: 4_096, accepted: [200])
+        return true
+    }
+    func publishSourceObject(sha256: String, data: Data, for job: String) async throws {
+        guard (1...16 * 1024 * 1024).contains(data.count), CompanionWire.digest(data) == sha256 else {
+            throw CompanionError.invalidPayload
+        }
+        _ = try await send("PUT", resource: "objects", id: sha256, body: data, sourceJob: job,
+                           maximum: 4_096, accepted: [200])
+    }
+    func sendDeletedInterval(id: UUID, store: UUID, lower: Int64, upper: Int64, ranges: [NativeAudioSampleRange], sourceCoverageComplete: Bool) async throws -> AudioErasureRemoteReceipt? {
+        struct Cut: Encodable { let track: AudioSource; let generation: UUID; let continuity: UUID; let lo: Int64; let hi: Int64 }
+        struct Command: Encodable {
+            let version = 1
+            let verifiedSamples: [Cut]
+            let sourceCoverageComplete: Bool
+            let intervalID: UUID
+            let sourceStoreID: UUID
+            let startMilliseconds: Int64
+            let endMilliseconds: Int64
+        }
+        struct Checkpoint: Decodable { let busy: Int; let log: Int; let checkpointed: Int; let walBytes: Int64 }
+        struct Receipt: Decodable {
+            let version: Int; let intervalID: UUID; let sourceStoreID: UUID; let state: String
+            let commandSHA256: String; let checkpoint: Checkpoint?
+        }
+        guard ranges.count<=512, ranges.allSatisfy({ $0.nativeStoreID==store && $0.identity.isValid }) else { throw CompanionError.invalidPayload }
+        let cuts=ranges.map { Cut(track:$0.source,generation:$0.identity.recordingGeneration,continuity:$0.identity.continuityID,
+                                  lo:$0.identity.startSample,hi:$0.identity.startSample+$0.identity.sampleCount) }
+        let body = try CompanionWire.encode(Command(verifiedSamples:cuts,sourceCoverageComplete:sourceCoverageComplete,intervalID: id, sourceStoreID: store, startMilliseconds: lower, endMilliseconds: upper))
+        let digest = CompanionWire.digest(body)
+        let (_, data) = try await send("POST", resource: "deleted-intervals", id: digest,
+                                       body: body, maximum: 4_096, accepted: [200])
+        let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+        guard receipt.version == 1, receipt.intervalID == id, receipt.sourceStoreID == store,
+              receipt.commandSHA256 == digest else { throw CompanionError.transportRejected }
+        if receipt.state == "cleanupPending" { return nil }
+        guard receipt.state == "erased", let check = receipt.checkpoint else { throw CompanionError.transportRejected }
+        let result = AudioErasureRemoteReceipt(commandSHA256: digest, replySHA256: CompanionWire.digest(data), busy: check.busy,
+                                               log: check.log, checkpointed: check.checkpointed, walBytes: check.walBytes)
+        guard result.verified else { throw CompanionError.transportRejected }
+        return result
     }
     public func publishJob(id: String, data: Data) async throws {
         guard data.count <= 768 * 1024, CompanionWire.digest(data) == id else { throw CompanionError.invalidPayload }
@@ -81,17 +144,21 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerRep
             return first
         }
     }
-    private func send(_ method: String, resource: String, id: String?, body: Data? = nil,
+    private func send(_ method: String, resource: String, id: String?, body: Data? = nil, sourceJob: String? = nil,
                       maximum: Int, accepted: Set<Int>) async throws -> (Int, Data) {
         guard !closed else { throw CompanionError.closed }; try Task.checkCancellation()
         var url = baseURL.appendingPathComponent("v1").appendingPathComponent(resource)
         if let id {
             try CompanionBounds.digest(id)
             url.appendPathComponent(id)
-        } else if method != "GET" || resource != "audio-worker" {
+        } else if method != "GET" || !["audio-worker","audio-privacy"].contains(resource) {
             throw CompanionError.invalidPayload
         }
         var request = URLRequest(url: url); request.httpMethod = method; request.httpBody = body
+        if let sourceJob {
+            try CompanionBounds.digest(sourceJob)
+            request.setValue(sourceJob, forHTTPHeaderField: "X-Retrace-Upload-Job")
+        }
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(resource == "objects" ? "application/octet-stream" : "application/json", forHTTPHeaderField: "Content-Type")

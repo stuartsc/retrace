@@ -11,6 +11,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
+from . import privacy
 from .contract import CompanionError, MAX_JOB, MAX_OBJECT, decode, encode, shape
 from .queue import CompanionQueue
 
@@ -48,6 +49,7 @@ def make_server(address, root, token, *, connection_seconds=30):
     ):
         raise CompanionError("transport_token_required")
     queue = CompanionQueue(root)
+    result_delivery = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -115,6 +117,9 @@ def make_server(address, root, token, *, connection_seconds=30):
             ):
                 self.reply(401, encode({"reason": "unauthorized"}))
                 return
+            if self.command == "GET" and self.path == "/v1/audio-privacy":
+                self.reply(200, encode({"version": 1, "sourceBoundUploads": True}))
+                return
             if self.command == "GET" and self.path == "/v1/audio-worker":
                 from .execution import worker_status
 
@@ -133,7 +138,7 @@ def make_server(address, root, token, *, connection_seconds=30):
                 self.reply(200, encode(answer))
                 return
             match = re.fullmatch(
-                r"/v1/(jobs|objects|results|acks|status|grants|revocations)/([0-9a-f]{64})",
+                r"/v1/(jobs|objects|results|acks|status|grants|revocations|source-uploads|deleted-intervals)/([0-9a-f]{64})",
                 self.path,
             )
             if not match:
@@ -144,7 +149,14 @@ def make_server(address, root, token, *, connection_seconds=30):
                 # Each handler owns its own SQLite connection. Publication quotas
                 # are checked under a write transaction across receiver threads.
                 with closing(CompanionQueue(root)) as current:
-                    if self.command == "POST" and resource == "grants":
+                    if self.command == "POST" and resource == "deleted-intervals":
+                        body = self.request_body(128 * 1024)
+                        with result_delivery:
+                            self.reply(200, encode(privacy.confirm(current, job_id, body)))
+                    elif self.command == "POST" and resource == "source-uploads":
+                        privacy.register(current, job_id, self.request_body(MAX_JOB))
+                        self.reply(200, encode({"jobID": job_id}))
+                    elif self.command == "POST" and resource == "grants":
                         from .execution import grant
 
                         value = grant(
@@ -163,14 +175,18 @@ def make_server(address, root, token, *, connection_seconds=30):
                         status = current.publish(job_id, self.request_body(MAX_JOB))
                         self.reply(200, encode(status))
                     elif self.command == "PUT" and resource == "objects":
-                        current.publish_object(job_id, self.request_body(MAX_OBJECT))
+                        jobs = self.headers.get_all("X-Retrace-Upload-Job", [])
+                        if len(jobs) > 1:
+                            raise CompanionError("source_intent_required")
+                        current.publish_object(job_id, self.request_body(MAX_OBJECT), job_id=jobs[0] if jobs else None)
                         self.reply(200, encode({"sha256": job_id}))
                     elif self.command == "GET" and resource == "results":
-                        result = current.result(job_id)
-                        self.reply(
-                            200 if result else 202,
-                            result or encode(current.status(job_id)),
-                        )
+                        with result_delivery:
+                            result = current.result(job_id)
+                            self.reply(
+                                200 if result else 202,
+                                result or encode(current.status(job_id)),
+                            )
                     elif self.command == "GET" and resource == "status":
                         self.reply(200, encode(current.status(job_id)))
                     elif self.command == "POST" and resource == "acks":

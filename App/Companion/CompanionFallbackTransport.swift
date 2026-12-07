@@ -185,9 +185,15 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
             owner.legacyRemote = !supportsLease
             owner.leaseAcknowledged = supportsLease
             try save(owner, id: id)
+            let sourceTransport = remote as? any CompanionSourceUploadTransport
+            let usesSource = try await sourceTransport?.prepareSourceUpload(id: id, request: data) == true
             for media in request.speaker!.media {
                 let bytes = try spool.read(spool.path("objects", media.sha256, suffix: ".m4a"), limit: 16 * 1024 * 1024)
-                try await remote.publishObject(sha256: media.sha256, data: bytes)
+                if usesSource, let sourceTransport {
+                    try await sourceTransport.publishSourceObject(sha256: media.sha256, data: bytes, for: id)
+                } else {
+                    try await remote.publishObject(sha256: media.sha256, data: bytes)
+                }
             }
             guard canGrantAudioWork else { failed(); return }
             // Record uncertainty before the job payload can reach any peer.

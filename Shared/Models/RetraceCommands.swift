@@ -28,7 +28,7 @@ public enum RetraceOperation: String, Codable, CaseIterable, Sendable {
     case ruleList = "rule.list", ruleSave = "rule.save"
     case tagsRead = "tags.read", tagsWrite = "tags.write", commentsRead = "comments.read", commentsWrite = "comments.write"
     case tagsRemove = "tags.remove", commentsRemove = "comments.remove"
-    case speakerCorrect = "speaker.correct"
+    case speakerCorrect = "speaker.correct", transcriptCorrect = "transcript.correct", speakerMerge = "speaker.merge", speakerUnmerge = "speaker.unmerge"
     case navigate = "navigation.open", playback = "playback.control"
     case recordingRead = "recording.read", recordingSet = "recording.set"
     case settingsRead = "settings.read", settingsUpdate = "settings.update", sourcesRead = "sources.read", sourcesUpdate = "sources.update"
@@ -36,19 +36,20 @@ public enum RetraceOperation: String, Codable, CaseIterable, Sendable {
     case processingRepair = "processing.repair", processingOverride = "processing.override", indexRequest = "index.request"
     case jobRead = "job.read", jobCancel = "job.cancel"
     case usage = "usage.read", storage = "storage.read", backlog = "backlog.read"
+    case blankAudit = "storage.audioBlankAudit"
     case importRequest = "import.request", maintenance = "maintenance.request", retention = "retention.apply"
 
     public var capability: RetraceCapability {
         switch self {
         case .manifest: return .manifest
         case .health, .usage, .storage, .backlog: return .operationsRead
-        case .search, .timeline, .evidence, .screenshot, .transcript, .speakers, .copyContext: return .evidenceRead
+        case .search, .timeline, .evidence, .screenshot, .transcript, .speakers, .copyContext, .blankAudit: return .evidenceRead
         case .markerList, .markerRead, .contextRead: return .markersRead
         case .markerCreate, .markerUpdate, .markerRemove, .markerRestore, .contextRevise: return .markersWrite
         case .ruleList: return .rulesRead
         case .ruleSave: return .rulesWrite
         case .tagsRead, .commentsRead: return .annotationsRead
-        case .tagsWrite, .commentsWrite, .tagsRemove, .commentsRemove, .speakerCorrect: return .annotationsWrite
+        case .tagsWrite, .commentsWrite, .tagsRemove, .commentsRemove, .speakerCorrect, .transcriptCorrect, .speakerMerge, .speakerUnmerge: return .annotationsWrite
         case .navigate, .playback: return .foregroundControl
         case .recordingRead, .settingsRead, .sourcesRead, .audioSettingsRead: return .settingsRead
         case .recordingSet, .settingsUpdate, .sourcesUpdate, .audioSettingsUpdate: return .settingsWrite
@@ -58,7 +59,7 @@ public enum RetraceOperation: String, Codable, CaseIterable, Sendable {
     }
     public var mutates: Bool {
         switch self {
-        case .manifest, .health, .search, .timeline, .evidence, .screenshot, .transcript, .speakers,
+        case .manifest, .health, .search, .timeline, .evidence, .screenshot, .transcript, .speakers, .blankAudit,
              .copyContext, .markerList, .markerRead, .contextRead, .ruleList, .tagsRead, .commentsRead,
              .recordingRead, .settingsRead, .sourcesRead, .audioSettingsRead, .jobRead, .usage, .storage, .backlog: return false
         default: return true

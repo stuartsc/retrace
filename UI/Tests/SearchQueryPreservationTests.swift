@@ -79,6 +79,30 @@ final class SearchQueryPreservationTests: XCTestCase {
         XCTAssertNil(model.audioResults)
     }
 
+    func testPrivacyChangeRevokesDisplayedAudioAndAReadAlreadyInFlight() async throws {
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let id = try await queries.insertTranscription(sessionID: nil, text: "authored confidential phrase",
+            startTime: capturedAt, endTime: capturedAt.addingTimeInterval(1), source: .microphone,
+            confidence: nil, words: [], audioPath: "audio/test.m4a")
+        let visible = makeModel()
+        await visible.performSearch(query: "confidential")
+        XCTAssertEqual(visible.audioResults?.hits.map(\.record.id), [id])
+        let started = expectation(description: "The audio read already has a result")
+        let gate = SearchPrivacyReadGate()
+        let waiting = makeModel(afterAudioRead: { started.fulfill(); await gate.wait() })
+        let work = Task { await waiting.performSearch(query: "confidential") }
+        await fulfillment(of: [started], timeout: 5)
+        let generation = waiting.searchGeneration
+        NotificationCenter.default.post(name: .retraceAudioPrivacyChanged, object: nil)
+        XCTAssertNil(visible.audioResults)
+        XCTAssertGreaterThan(waiting.searchGeneration, generation)
+        await gate.release()
+        await work.value
+        XCTAssertNil(waiting.audioResults)
+        XCTAssertFalse(waiting.isSearching)
+    }
+
     func testTypedQuestionKeepsMeaningfulQuotedConditionAfterWordFifteen() async throws {
         XCTAssertEqual(fifteenWords.split(separator: " ").count, 15)
         let accepted = try await insert("\(fifteenWords) approval not granted")
@@ -346,12 +370,16 @@ final class SearchQueryPreservationTests: XCTestCase {
         }
     }
 
-    private func makeModel() -> SearchViewModel {
+    private func makeModel(afterAudioRead: (@Sendable () async -> Void)? = nil) -> SearchViewModel {
         let probe = probe!, database = database!
         let adapter = adapter!
         let model = SearchViewModel(coordinator: coordinator, defaults: defaults, cacheDirectory: cacheDirectory,
             startBackgroundWork: false, searchDispatch: { query in try await probe.search(query) },
-            audioSearchDispatch: { query in try await adapter.searchAudio(query: query) },
+            audioSearchDispatch: { query in
+                let page = try await adapter.searchAudio(query: query)
+                await afterAudioRead?()
+                return page
+            },
             submissionMetrics: { [weak self] query, filters in
                 self?.submissions.append((query, filters))
                 let task = Task {
@@ -424,5 +452,19 @@ private actor QueryDispatchProbe {
     func search(_ query: SearchQuery) async throws -> SearchResults {
         queries.append(query)
         return try await adapter.search(query: query)
+    }
+}
+
+private actor SearchPrivacyReadGate {
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }

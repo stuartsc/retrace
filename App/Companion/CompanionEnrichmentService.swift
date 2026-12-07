@@ -251,12 +251,26 @@ public actor CompanionEnrichmentService {
         let id = record.jobID, request = try decodeRequest(record)
         try await revalidate(request); try Task.checkCancellation()
         if record.stage == .queued {
+            var sourceTransport: (any CompanionSourceUploadTransport)?
+            if request.speaker != nil, let candidate = transport as? any CompanionSourceUploadTransport {
+                let permit = try await validatedTransmission(request)
+                let supported = try await CompanionTransportAdmission.$current.withValue(permit) {
+                    try await candidate.prepareSourceUpload(id: id, request: record.requestPayload)
+                }
+                if supported { sourceTransport = candidate }
+            }
             var sent = Set<String>()
             for object in request.speaker?.media ?? [] where sent.insert(object.sha256).inserted {
                 let data = try spool.read(spool.path("objects", object.sha256, suffix: ".m4a"), limit: 16 * 1024 * 1024)
                 guard CompanionWire.digest(data) == object.sha256, data.count == object.byteCount else { throw CompanionError.invalidPayload }
                 let permit = try await validatedTransmission(request)
-                try await CompanionTransportAdmission.$current.withValue(permit) { try await transport.publishObject(sha256: object.sha256, data: data) }
+                try await CompanionTransportAdmission.$current.withValue(permit) {
+                    if let sourceTransport {
+                        try await sourceTransport.publishSourceObject(sha256: object.sha256, data: data, for: id)
+                    } else {
+                        try await transport.publishObject(sha256: object.sha256, data: data)
+                    }
+                }
                 try Task.checkCancellation()
             }
             let permit = try await validatedTransmission(request)

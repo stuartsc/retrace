@@ -79,6 +79,7 @@ extension AppCoordinator {
         guard let current = try await companion().speakerPresentation(jobID: expected.jobID),
               current.nativeStoreID == expected.nativeStoreID,
               current.enhancement == expected.enhancement, current.corrections == expected.corrections,
+              current.wordingSnapshot == expected.wordingSnapshot,
               current.firstPassReferences == expected.firstPassReferences,
               current.firstPassSourceIdentity == expected.firstPassSourceIdentity,
               let proof = current.firstPassReferences.first else { throw AudioSearchError.changed }

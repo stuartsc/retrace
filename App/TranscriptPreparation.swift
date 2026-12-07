@@ -15,18 +15,31 @@ public enum TranscriptPreparation {
         return .init(stage: stage, provisional: stage == .preview || row.transcriptStatus != "transcribed")
     }
 
+    public static func automaticSpeakerName(_ turn: CompanionSpeakerTurn, in presentation: CompanionSpeakerPresentation) -> String? {
+        guard CompanionNamingCalibration.shipped?.admits(turn, source: presentation.enhancement.captureTrack,
+            fingerprint: presentation.enhancement.modelFingerprint) == true else { return nil }
+        return turn.candidateName
+    }
+
     public static func revision(_ presentation: CompanionSpeakerPresentation,
                                 turn: CompanionSpeakerTurn? = nil) -> AudioTranscriptRevision {
-        let stage: AudioTranscriptPassStage = presentation.processingStage == .repair ? .resolved : .verified
+        let stage: AudioTranscriptPassStage = presentation.processingStage == .repair && presentation.pendingWording.isEmpty ? .resolved : .verified
         let status: String
         if let turn {
-            if presentation.corrections.contains(where: { $0.speakerID == turn.speakerID && $0.displayName != nil }) {
+            if presentation.manualName(for: turn) != nil {
                 status = "manual"
+            } else if automaticSpeakerName(turn, in: presentation) != nil {
+                status = "automatic"
             } else if turn.speakerStatus == .unknown && turn.speakerID.contains(":cluster:") {
                 status = "anonymous"
             } else { status = turn.speakerStatus.rawValue }
         } else { status = presentation.enhancement.turns.isEmpty ? "unassigned" : "per_turn" }
-        return .init(stage: stage, provisional: false, speakerStatus: status)
+        let confidence = status == "automatic" ? turn.flatMap {
+            CompanionNamingCalibration.shipped?.measuredPrecision(for: $0,
+                source: presentation.enhancement.captureTrack, fingerprint: presentation.enhancement.modelFingerprint)
+        } : nil
+        return .init(stage: stage, provisional: false, speakerStatus: status, speakerConfidence: confidence,
+                     speakerSimilarity: turn?.similarity)
     }
 
     static func wireFields(_ revision: AudioTranscriptRevision?, id: String) -> [String: RetraceJSON] {
@@ -34,16 +47,20 @@ public enum TranscriptPreparation {
          "provisional": .bool(revision?.provisional == true),
          "revision_id": revision == nil ? .null : .string(id),
          "speaker_status": .string(revision?.speakerStatus ?? "unassigned"),
-         "speaker_confidence": revision?.speakerConfidence.map(RetraceJSON.number) ?? .null]
+         "speaker_confidence": revision?.speakerConfidence.map(RetraceJSON.number) ?? .null,
+         "speaker_confidence_basis": revision?.speakerConfidence == nil ? .null : .string("minimum_held_out_route_precision"),
+         "speaker_cosine_similarity": revision?.speakerSimilarity.map(RetraceJSON.number) ?? .null]
     }
 
     static func revisionID(_ item: CompanionSpeakerPresentation) throws -> String {
         let result = try item.turnReferences.first?.resultSHA256 ?? CompanionWire.digest(CompanionWire.encode(item.enhancement))
         let corrections = item.corrections.map { $0.revision.uuidString }.sorted()
-        return CompanionWire.digest(try CompanionWire.encode([item.jobID, result] + corrections))
+        let wording = (item.wordingSnapshot.map { [$0] } ?? []) + Set(item.linkedVoices.values.map(\.snapshot)).sorted()
+        return CompanionWire.digest(try CompanionWire.encode([item.jobID, result] + corrections + wording))
     }
 
     public static func label(_ row: AudioTranscription) -> String {
+        if row.qualityFlags == AudioPreparationMetadata.verifiedBlank { return "Verified blank" }
         guard let revision = revision(row) else {
             return row.transcriptStatus == "pending" ? "Text pending" : "Audio saved · no readable text"
         }

@@ -13,7 +13,7 @@ The audio repair has three separate release decisions. The results on this page 
 | Release | What Stuart can expect from the candidate | What still needs delivery or measurement |
 |---|---|---|
 | Live conversation | Both permitted tracks can produce words while the quality worker is offline. Live and the optional captions panel share revisions. | Physical first-paint latency, open-speaker double-talk and panel exclusion across displays and Spaces need a supervised run. |
-| Speaker-labelled history | The quality worker can return anonymous turns and suggested names. Stuart can apply and undo a name. | Automatic naming needs held-out human speech with known answers. Durable corrections to transcript wording and opt-in FuseIntel spelling hints still need implementation. |
+| Speaker-labelled history | The quality worker can return anonymous turns and suggested names. Stuart can apply and undo a name. | Automatic naming needs held-out human speech with known answers. The repair source also includes sample-anchored wording corrections and opt-in spelling hints for the local Whisper preview. The later sections record their validation. |
 | Privacy and storage | Private fixtures exercise the five-minute database hold, exact surviving audio and removal of indexed terms. The **Remove recent screen history** control deletes recent screen-frame rows. | Capture, playback, saved search results, both archives and the erasure receipt need a single end-to-end control. Existing AAC files lack the original per-channel readings needed to prove digital silence. |
 
 The current target supersedes the November five-second target below. Measure
@@ -21,6 +21,20 @@ speech onset to the first visible words for each source at p95 under two
 seconds with 500 pending recordings and a failed quality worker. Report missing
 previews and cold, warm, rollover and fallback cases separately. Check eligible
 saved drafts become searchable within two seconds of recording commit.
+
+## 7 December evening · Installation and quality worker
+
+The signed Live reader is build `2612.7.1` from `5b2083c`. On private APFS, a rehearsal installed it, reopened the fixture history, rolled back to the exact previous bundle and verified the same history. The candidate has been retained on the laptop. At preparation time the installed and running app was still `2611.13.2`. [Signing record](fixtures/release-validation/local-reader-2612.7.1-signing.json) · [Rollback rehearsal](fixtures/release-validation/local-reader-2612.7.1-rehearsal.json)
+
+The companion answered over its private connection. Its October receiver and worker lack the new execution-lease and readiness tables. Each Mac already had all five pinned model files. A real test of the original locked environment reproduced a failure opening the authored WAV because the audio decoder was absent. The corrected lock includes SoundFile, CFFI and pycparser. On the laptop the offline fixture then recognised its three required words, returned a speaker turn and produced a clean 256-dimensional acoustic embedding. A separate private loopback receiver refused work while its worker was unavailable and replayed a deletion receipt safely. Production server readiness, actual microphone-to-visible-text latency and enrolled human naming accuracy each need their own measurement.
+
+The wording regression exercised a correction through a new segmentation, restart, search and exact playback in a private SQLCipher store. All-channel pre-conversion tests distinguished digital zero from opposed stereo channels and very faint speech. Existing recordings lack that evidence. The new storage and erasure work is exercised against disposable media.
+
+### Privacy of saved markers
+
+The candidate checks both the saved marker and the time covered by a proposed edit. The same check applies to spoken-marker retries, restored markers, and copied evidence in companion proposals. SQLite checks the privacy permission again when committing. An open marker window drops its words and pending selections on a privacy change. The MCP bridge also checks permission before handing response bytes to the network.
+
+Private SQLite, offscreen window and loopback HTTP regressions cover a pause during a write or response, moving a hidden note onto a visible date, and preserving markers outside the five-minute interval. Their results belong to the frozen integration run. Historical erasure and installation are verified separately.
 
 ## 7 December · One conversation in Live
 

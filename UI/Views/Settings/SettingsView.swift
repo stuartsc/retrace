@@ -2631,11 +2631,17 @@ public struct SettingsView: View {
 
     // MARK: - Privacy Settings
 
+    @AppStorage("audioPrivacyReviewEnabled", store: settingsStore) private var audioPrivacyReviewEnabled = false
+
     private var privacySettings: some View {
         VStack(alignment: .leading, spacing: 20) {
             excludedAppsCard
             redactionRulesCard
             quickDeleteCard
+            ModernSettingsCard(title: "Audio privacy", icon: "hand.raised") {
+                Toggle("Show Pause & review in Live", isOn: $audioPrivacyReviewEnabled)
+                    .help("Pause recording and review the preceding five minutes of microphone and Mac audio. Erasure needs a separate confirmation.")
+            }
             permissionsCard
         }
     }

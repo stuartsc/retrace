@@ -12,13 +12,19 @@ public struct PreparedTranscriptTurn: Identifiable {
     public var id: String { "turn:\(reference.nativeStoreID):\(reference.jobID):\(reference.resultSHA256):\(index)" }
     public var speakerScopeID: String { "\(reference.nativeStoreID):\(reference.jobID):\(turn.speakerID)" }
     public var correction: CompanionSpeakerCorrection? { presentation.corrections.first { $0.speakerID == turn.speakerID } }
-    public var displayLabel: String { correction?.displayName ?? turn.anonymousDisplayLabel }
+    public var displayLabel: String {
+        if let name = presentation.manualName(for: turn) { return name }
+        if let matched = TranscriptPreparation.automaticSpeakerName(turn, in: presentation) { return matched }
+        return turn.anonymousDisplayLabel
+    }
     /// The same checked integer interval and naming status used by exact turn playback.
     public var resolvedTurn: CompanionTurnPresentation? {
         try? CompanionTurnResolver.resolve(presentation, reference: reference)
     }
     public var statusText: String {
         if correction?.displayName != nil { return "Manual name" }
+        if presentation.linkedVoices[turn.speakerID]?.displayName != nil { return "Linked by you" }
+        if TranscriptPreparation.automaticSpeakerName(turn, in: presentation) != nil { return "Voice match" }
         switch turn.speakerStatus {
         case .suggested: return "Suggested: \(turn.candidateName ?? "unconfirmed identity")"
         case .overlap: return "Overlapping voices"

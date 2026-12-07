@@ -65,3 +65,20 @@ final class ExactAudioDecoderTests: XCTestCase {
         XCTAssertThrowsError(try ExactAudioDecoder.decode(aac: Data([0]), expectedFrames: 1_920_001))
     }
 }
+
+extension ExactAudioDecoderTests {
+    func testBlankAuditFullyDecodesRealAACAndRejectsFaintSignalAndIncorrectFrameCount() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let count = 32_003
+        for amplitude in [0.0, 60.0] { // about -55 dBFS peak on the nonzero fixture
+            let samples = (0..<count).map { Int16(amplitude * sin(Double($0) * 2 * .pi * 330 / 16_000)) }
+            let saved = try await writer.writeFullBatch(audioData: samples.withUnsafeBytes { Data($0) },
+                timestamp: Date(timeIntervalSince1970: 1_800_000_000), source: .system)
+            let bytes = try Data(contentsOf: root.appendingPathComponent(saved.filePath))
+            XCTAssertEqual(try ExactAudioDecoder.hasDigitalZeroPCM(bytes, expectedFrames: Int64(count)), amplitude == 0)
+            XCTAssertThrowsError(try ExactAudioDecoder.hasDigitalZeroPCM(bytes, expectedFrames: Int64(count - 1)))
+        }
+    }
+}

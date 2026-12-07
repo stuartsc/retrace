@@ -53,6 +53,38 @@ final class RetraceCommandAccessServiceTests: XCTestCase {
 }
 
 final class RetraceNativeBridgeHTTPTests: XCTestCase {
+    func testFirstClickWithdrawsMarkerReplyBeforeNetworkPublication() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let token = "test-token-fixture-marker-read-at-least-32-bytes"
+        let output = AudioPrivacyOutput()
+        let dispatcher = try RetraceCommandDispatcher(directory: directory,
+            grants: [.init(clientID: "test", tokenSHA256: RetraceCommandDispatcher.tokenDigest(token), capabilities: [.markersRead])],
+            handlers: [.init(operation: .markerRead) { _ in
+                output.block()
+                return .string("Authoredprivateword")
+            }])
+        let port = UInt16.random(in: 42_000...52_000)
+        let bridge = RetraceNativeBridge(dispatcher: dispatcher, port: port, privacyFence: { try output.permit() })
+        try await bridge.start()
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/command")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let command = RetraceCommandRequest(requestID: UUID(), operation: .markerRead)
+        request.httpBody = try RetraceWire.encoder().encode(command)
+        let session = URLSession(configuration: .ephemeral)
+        let (data, _) = try await session.data(for: request)
+        let response = try RetraceWire.decoder().decode(RetraceCommandResponse.self, from: data)
+        XCTAssertEqual(response.requestID, command.requestID); XCTAssertEqual(response.status, .cancelled)
+        XCTAssertEqual(response.code, "privacy_changed"); XCTAssertNil(response.data)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("Authoredprivateword"))
+        session.invalidateAndCancel()
+        await bridge.close(); await dispatcher.close()
+    }
+
     func testRealLoopbackHTTPAuthenticatesAndReturnsOnlyRegisteredCapabilities() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

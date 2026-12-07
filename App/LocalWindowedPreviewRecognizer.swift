@@ -32,6 +32,7 @@ actor LocalWindowedPreviewModel {
         let status: LivePreviewDecoderRuntime?
         var useConfigured: (@Sendable () -> Choice)?
     }
+    private let spellingHints: LiveSpellingHints?
     private let initialChoice: @Sendable () throws -> Choice
     private var current: Choice?
     private(set) var status: LivePreviewDecoderRuntime?
@@ -42,11 +43,12 @@ actor LocalWindowedPreviewModel {
 
     var waitingSources: [AudioSource] { waiting.map(\.source) }
 
-    init(modelURL: URL? = nil, selection: @escaping @Sendable () -> LivePreviewDecoderSelection = { .current() },
+    init(modelURL: URL? = nil, spellingHints: LiveSpellingHints? = nil, selection: @escaping @Sendable () -> LivePreviewDecoderSelection = { .current() },
          makeDecoder: @escaping MakeDecoder = { url, metal in
              WhisperCppTranscriptionService(modelPath: url.path, useGPU: metal,
                  modelResidency: .onDemand(idleTimeout: .seconds(15)))
          }) {
+        self.spellingHints = spellingHints
         initialChoice = {
             // An explicit fixture URL is strict and never falls back to a personal model.
             if let modelURL {
@@ -71,7 +73,8 @@ actor LocalWindowedPreviewModel {
         }
     }
 
-    init(makeService: @escaping @Sendable () throws -> any TranscriptionProtocol) {
+    init(spellingHints: LiveSpellingHints? = nil, makeService: @escaping @Sendable () throws -> any TranscriptionProtocol) {
+        self.spellingHints = spellingHints
         initialChoice = { Choice(decoder: try makeService(), status: nil) }
     }
 
@@ -95,7 +98,10 @@ actor LocalWindowedPreviewModel {
             try BackgroundProcessingContext.checkCancellation()
             try admission?.withAdmission {}
             do {
-                let result = try await choice.decoder.transcribeWithTimestamps(pcm, wordLevel: false, initialPrompt: nil, languageHint: "en")
+                let lease = spellingHints?.snapshot()
+                let result = try await choice.decoder.transcribeWithTimestamps(pcm, wordLevel: false,
+                    initialPrompt: lease?.whisperPrompt, languageHint: "en")
+                if let lease, spellingHints?.admits(lease) != true { throw CancellationError() }
                 try BackgroundProcessingContext.checkCancellation()
                 status?.state = .decoded
                 return result

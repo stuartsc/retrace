@@ -30,6 +30,7 @@ public actor RetraceCommandAccessService {
         var names: [String: String] = [:]
     }
     private let storageRoot: URL
+    private let privacyFence: @Sendable () throws -> NativeMutationFence
     private let makeHandlers: @Sendable () async throws -> [RetraceCommandHandler]
     private var configuration: Configuration?
     private var directory: URL?
@@ -40,8 +41,9 @@ public actor RetraceCommandAccessService {
     private var terminal = false
     private var lastError: String?
 
-    public init(storageRoot: URL, handlers: @escaping @Sendable () async throws -> [RetraceCommandHandler]) {
-        self.storageRoot = storageRoot; makeHandlers = handlers
+    public init(storageRoot: URL, privacyFence: @escaping @Sendable () throws -> NativeMutationFence = { NativeMutationFence() },
+                handlers: @escaping @Sendable () async throws -> [RetraceCommandHandler]) {
+        self.storageRoot = storageRoot; self.privacyFence = privacyFence; makeHandlers = handlers
     }
     public func state() async -> RetraceCommandAccessState {
         do { try load() } catch { lastError = "Private client configuration could not be opened safely." }
@@ -135,7 +137,7 @@ public actor RetraceCommandAccessService {
                     try Task.checkCancellation()
                     guard !terminal, currentRevision == revision, let directory else { continue }
                     let dispatcher = try RetraceCommandDispatcher(directory: directory, grants: config.clients, handlers: handlers)
-                    let bridge = RetraceNativeBridge(dispatcher: dispatcher)
+                    let bridge = RetraceNativeBridge(dispatcher: dispatcher, privacyFence: privacyFence)
                     do {
                         try await bridge.start()
                         guard !terminal, currentRevision == revision else { await bridge.close(); await dispatcher.close(); continue }

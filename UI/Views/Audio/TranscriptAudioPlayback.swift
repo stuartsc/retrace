@@ -1,5 +1,6 @@
 import AVFoundation
 import App
+import CryptoKit
 import Combine
 import Database
 import Foundation
@@ -104,7 +105,7 @@ enum TranscriptAudioFileResolver {
         throw lastError
     }
 
-    private static func validatedURL(path: String, storageRoot: URL) throws -> URL {
+    static func validatedURL(path: String, storageRoot: URL) throws -> URL {
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
         guard components.count >= 2, components.first == "audio",
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
@@ -205,6 +206,9 @@ final class TranscriptAudioPlayback: ObservableObject {
     private let suppression: TranscriptPlaybackSuppression
     private(set) var preparationTask: Task<Void, Never>?
     private var generation = UUID()
+    private var privacyObservation: NSObjectProtocol?
+    private var privacyPermit: (@Sendable () throws -> NativeMutationFence)?
+    private var legacyPlaybackPermit: NativeMutationFence?
     private var notifications: [NSObjectProtocol] = []
     private var statusObservation: NSKeyValueObservation?
 
@@ -221,15 +225,34 @@ final class TranscriptAudioPlayback: ObservableObject {
 
     convenience init(coordinator: AppCoordinator, surface: Surface, isMuted: Bool = false) {
         self.init(resolve: { request in
-            if surface == .live {
+            do {
                 guard let queries = await coordinator.getAudioTranscriptionQueries(),
                       let current = try await queries.getContextEntry(id: request.id),
                       TranscriptAudioRequest(transcription: current) == request else { throw TranscriptAudioError.unavailable }
             }
+            if let path = request.audioPath,
+               UUID(uuidString: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent) != nil,
+               let saved = try await coordinator.privacyPlaybackSpan(rowID: request.id, path: path) {
+                let root = await coordinator.getAudioStorageDirectory()
+                let url = try TranscriptAudioFileResolver.validatedURL(path: saved.path, storageRoot: root)
+                guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                      (1...16 * 1024 * 1024).contains(size) else { throw TranscriptAudioError.unreadable }
+                let input = try FileHandle(forReadingFrom: url)
+                defer { try? input.close() }
+                let bytes = try input.read(upToCount: size + 1) ?? Data()
+                guard bytes.count == size else { throw TranscriptAudioError.unreadable }
+                guard bytes.count <= 16 * 1024 * 1024, SHA256.hash(data: bytes).map({ String(format: "%02x",$0) }).joined() == saved.digest else {
+                    throw TranscriptAudioError.unreadable
+                }
+                let asset = AVURLAsset(url: url)
+                guard try await asset.load(.isPlayable) else { throw TranscriptAudioError.unreadable }
+                return TranscriptAudioClip(url: url,asset: asset,startTime: 0,endTime: Double(saved.frames)/16_000)
+            }
             return try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: coordinator.getAudioStorageDirectory())
         }, resolveExcerpt: { selection in
             // Start observing before reading the row and keep the same admission through output.
-            let publication = try await TranscriptPublicationGuard(owner: coordinator.companion())
+            let privacyFence = try coordinator.audioPresentationFence()
+            let publication = try await TranscriptPublicationGuard(owner: coordinator.companion(), privacyFence: privacyFence)
             guard let queries = await coordinator.getAudioTranscriptionQueries(),
                   let row = try await queries.getContextEntry(id: selection.rowID),
                   WindowedExcerptAudioSelection(row) == selection else { throw TranscriptAudioError.unverifiedExcerpt }
@@ -239,9 +262,15 @@ final class TranscriptAudioPlayback: ObservableObject {
         }, isMuted: isMuted, onEvent: { event in
             Task { try? await coordinator.recordMetricEvent(metricType: .audioTranscriptPlayback, metadata: event.metadata) }
         })
+        privacyPermit = { try coordinator.audioPresentationFence() }
+        privacyObservation = NotificationCenter.default.addObserver(forName: .retraceAudioPrivacyChanged,
+            object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.stop(reason: .selectionChanged) }
+            }
     }
 
     deinit {
+        if let privacyObservation { NotificationCenter.default.removeObserver(privacyObservation) }
         preparationTask?.cancel()
         player?.pause()
         excerptOutput?.revoke()
@@ -267,8 +296,8 @@ final class TranscriptAudioPlayback: ObservableObject {
                         }
                     } catch { fail(request, error: .unverifiedExcerpt); return }
                 } else {
-                    suppression.begin(isMuted: isMuted)
-                    player?.play()
+                    do { try resumeLegacyPlayback() }
+                    catch { stop(reason: .selectionChanged); return }
                 }
                 state.phase = .playing
                 record(.resumed, request)
@@ -302,6 +331,7 @@ final class TranscriptAudioPlayback: ObservableObject {
                     }
                     return
                 }
+                let permit = try self?.privacyPermit?()
                 let clip = try await resolve(request)
                 try Task.checkCancellation()
                 guard let self, self.generation == token else { return }
@@ -316,8 +346,8 @@ final class TranscriptAudioPlayback: ObservableObject {
                 try Task.checkCancellation()
                 guard self.generation == token else { return }
                 guard sought, item.status != .failed else { throw TranscriptAudioError.unreadable }
-                self.suppression.begin(isMuted: self.isMuted)
-                player.play()
+                self.legacyPlaybackPermit = permit
+                try self.resumeLegacyPlayback()
                 self.state = State(phase: .playing, request: request)
                 self.preparationTask = nil
                 self.record(.started, request)
@@ -332,6 +362,15 @@ final class TranscriptAudioPlayback: ObservableObject {
                 self.fail(request, error: error as? TranscriptAudioError ?? (request.requiresVerifiedExcerpt ? .unverifiedExcerpt : .unreadable))
             }
         }
+    }
+
+    private func resumeLegacyPlayback() throws {
+        let start = {
+            self.suppression.begin(isMuted: self.isMuted)
+            self.player?.play()
+        }
+        if let legacyPlaybackPermit { try legacyPlaybackPermit.withJoinedAdmission(start) }
+        else { start() }
     }
 
     private func startExcerpt(_ recording: VerifiedTranscriptAudio, request: TranscriptAudioRequest, token: UUID) throws {
@@ -404,6 +443,7 @@ final class TranscriptAudioPlayback: ObservableObject {
     }
 
     private func clearPlayer() {
+        legacyPlaybackPermit = nil
         generation = UUID()
         preparationTask?.cancel()
         preparationTask = nil

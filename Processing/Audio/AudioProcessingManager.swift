@@ -65,10 +65,15 @@ public struct PersistedAudioBatchReceipt: Sendable {
     public let endTimestamp: Date
     public let sourceRanges: [AudioBatchSourceRange]
     public let sourceMappingIncomplete: Bool
+    public let privacySampleMap: AudioPrivacySampleMap?
+    public let originalZeroCoverage: OriginalZeroAudioCoverage?
 
     public init(rawBatchID: Int64, relativePath: String, fileURL: URL, fileSize: Int64,
                 frameCount: Int64, sampleRate: Int, channels: Int, source: AudioSource,
-                startTimestamp: Date, endTimestamp: Date, sourceRanges: [AudioBatchSourceRange], sourceMappingIncomplete: Bool = false) {
+                startTimestamp: Date, endTimestamp: Date, sourceRanges: [AudioBatchSourceRange], sourceMappingIncomplete: Bool = false,
+                originalZeroCoverage: OriginalZeroAudioCoverage? = nil, privacySampleMap: AudioPrivacySampleMap? = nil) {
+        self.privacySampleMap = privacySampleMap
+        self.originalZeroCoverage = originalZeroCoverage
         self.rawBatchID = rawBatchID; self.relativePath = relativePath; self.fileURL = fileURL
         self.fileSize = fileSize; self.frameCount = frameCount; self.sampleRate = sampleRate
         self.channels = channels; self.source = source
@@ -146,6 +151,7 @@ public actor AudioProcessingManager {
 
     private var transcriptionService: any TranscriptionProtocol
     private var transcriptionQueries: AudioTranscriptionQueries?
+    private let blankStorageEnabledSince: @Sendable () -> Double
     private var audioWriter: AudioSegmentWriter?
     private var windowedQualityReader: WindowedExcerptQualityReader?
     private var isProcessing = false
@@ -242,8 +248,10 @@ public actor AudioProcessingManager {
         audioWriter: AudioSegmentWriter? = nil,
         governor: (any BackgroundProcessingProtocol)? = nil,
         config: AudioProcessingConfig = .default,
+        blankStorageEnabledSince: @escaping @Sendable () -> Double = { 0 },
         onPersistedBatch: PersistedBatchHandler? = nil
     ) {
+        self.blankStorageEnabledSince = blankStorageEnabledSince
         self.transcriptionService = transcriptionService
         self.transcriptionQueries = transcriptionQueries
         self.audioWriter = audioWriter
@@ -429,6 +437,12 @@ public actor AudioProcessingManager {
     private func ingest(_ audioStream: AsyncStream<CapturedAudio>) async {
         defer { isProcessing = false; ingestionTask = nil }
         if governor != nil { startLiveTranscriptionWorkerIfNeeded() }
+        if let writer = audioWriter, let queries = transcriptionQueries, registerPersistedBatch != nil {
+            for recording in await writer.pendingBlankRecordings() {
+                do { try await commitBlank(recording, writer: writer, queries: queries) }
+                catch { Log.warning("[Audio] Verified blank recovery remains pending", category: .processing) }
+            }
+        }
         for await audio in audioStream {
             guard !Task.isCancelled else { break }
             let batch = await bufferManager.addSample(audio)
@@ -461,10 +475,41 @@ public actor AudioProcessingManager {
     /// Persist a completed raw batch before any model work. This keeps recall lossless
     /// even when live transcription is delayed or skipped under backpressure.
     private func acceptBatch(_ batch: AudioBatch) async {
+        if let proof = batch.originalZeroCoverage, !batch.sourceMappingIncomplete, let writer = audioWriter, let queries = transcriptionQueries,
+           registerPersistedBatch != nil, AudioBlankStoragePolicy.allows(batch.startTimestamp, enabledSince: blankStorageEnabledSince()) {
+            do {
+                if let prepared = try await writer.prepareProspectiveBlank(audio: batch.audioData, source: batch.source,
+                    start: batch.startTimestamp, end: batch.endTimestamp, proof: proof, ranges: batch.sourceRanges,
+                    enabledSince: blankStorageEnabledSince(), privacySampleMap: batch.privacySampleMap) {
+                    // Once the file has a journalled path it must not also enter the ordinary writer.
+                    do { try await commitBlank(prepared, writer: writer, queries: queries) }
+                    catch { recordingSaves.failures.insert(batch.source); Log.warning("[Audio] Verified blank publication pending", category: .processing) }
+                    return
+                }
+            } catch { Log.warning("[Audio] Unavailable blank-storage optimisation; preserving raw capture", category: .processing) }
+        }
         let persistedBatch = await persistRawBatch(batch)
         scheduleNativePublication(persistedBatch)
         scheduleLateWindow(persistedBatch)
         enqueueLiveTranscription(persistedBatch)
+    }
+
+    private func commitBlank(_ recording: ProspectiveBlankRecording, writer: AudioSegmentWriter,
+                             queries: AudioTranscriptionQueries) async throws {
+        guard let registerPersistedBatch else { throw PendingAudioCompletionError.staleRow }
+        let rowID = try await queries.commitProspectiveBlank(recording)
+        try await writer.publishRegisteredBlank(recording)
+        let proof = recording.proof
+        let receipt = PersistedAudioBatchReceipt(rawBatchID: rowID, relativePath: recording.relativePath,
+            fileURL: writer.storageRoot.appendingPathComponent(recording.relativePath), fileSize: recording.bytes, frameCount: proof.samples.sampleCount,
+            sampleRate: proof.samples.sampleRate, channels: 1, source: proof.track, startTimestamp: recording.start, endTimestamp: recording.end,
+            sourceRanges: [.init(source: proof.samples, batchStartSample: 0)], originalZeroCoverage: proof, privacySampleMap: recording.privacySampleMap)
+        try await onPersistedBatch?(receipt)
+        guard let manifest = try await registerPersistedBatch(receipt), manifest.sha256 == recording.sha256, manifest.originalZeroCoverage == proof else { throw PendingAudioCompletionError.staleRow }
+        recordingSaves.dates[proof.track] = Date()
+        recordingSaves.failures.remove(proof.track)
+        let result = try await writer.finishProspectiveBlank(recording)
+        try await queries.noteBlankRetirement(recording, receipt: result)
     }
 
     private func scheduleNativePublication(_ persisted: PersistedAudioBatch) {
@@ -639,7 +684,7 @@ public actor AudioProcessingManager {
                 fileURL: fileURL, fileSize: fileSize, frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),
                 sampleRate: batch.sampleRate, channels: batch.channels, source: batch.source,
                 startTimestamp: batch.startTimestamp, endTimestamp: batch.endTimestamp, sourceRanges: batch.sourceRanges,
-                sourceMappingIncomplete: batch.sourceMappingIncomplete)
+                sourceMappingIncomplete: batch.sourceMappingIncomplete, originalZeroCoverage: batch.originalZeroCoverage, privacySampleMap: batch.privacySampleMap)
             do {
                 try await onPersistedBatch?(receipt)
                 // This is the digest already computed while registering the final

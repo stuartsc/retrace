@@ -7,15 +7,20 @@ import Shared
 /// Created only for an explicit Reveal click. Keep the privacy observation and
 /// native reference alive through the synchronous Finder selection.
 enum TranscriptFinderSelection {
-    case legacy(URL)
+    case legacy(URL, NativeMutationFence)
     case excerpt(VerifiedAudioFileReference, TranscriptPublicationGuard)
 
     static func resolve(_ request: TranscriptAudioRequest, coordinator: AppCoordinator) async throws -> Self {
+        let privacyFence = try coordinator.audioPresentationFence()
         guard request.requiresVerifiedExcerpt else {
-            return .legacy(try await TranscriptAudioFileResolver.resolveURL(request: request, storageRoot: coordinator.getAudioStorageDirectory()))
+            guard let queries = await coordinator.getAudioTranscriptionQueries(),
+                  let row = try await queries.getContextEntry(id: request.id),
+                  TranscriptAudioRequest(transcription: row) == request else { throw TranscriptAudioError.unavailable }
+            let url = try await TranscriptAudioFileResolver.resolveURL(request: request, storageRoot: coordinator.getAudioStorageDirectory())
+            return try privacyFence.withAdmission { .legacy(url, privacyFence) }
         }
         guard let selection = request.excerpt else { throw TranscriptAudioError.unverifiedExcerpt }
-        let publication = try await TranscriptPublicationGuard(owner: coordinator.companion())
+        let publication = try await TranscriptPublicationGuard(owner: coordinator.companion(), privacyFence: privacyFence)
         guard let queries = await coordinator.getAudioTranscriptionQueries(), let row = try await queries.getContextEntry(id: request.id),
               WindowedExcerptAudioSelection(row) == selection else { throw TranscriptAudioError.unverifiedExcerpt }
         publication.narrow(recordings: [row], speakers: [])
@@ -26,7 +31,7 @@ enum TranscriptFinderSelection {
     @MainActor func select(using open: (NSURL) -> Void) throws {
         try Task.checkCancellation()
         switch self {
-        case .legacy(let url): open(url as NSURL)
+        case .legacy(let url, let fence): try fence.withJoinedAdmission { open(url as NSURL) }
         case .excerpt(let file, let publication):
             try publication.withAdmission { try file.withCurrentReference(open) }
         }
@@ -131,6 +136,7 @@ public class TranscriptWindowController: NSObject {
     }
 
     /// Timer for periodic refresh while the window is visible
+    private var privacyObserver: NSObjectProtocol?
     private var refreshTimer: Timer?
     private var refreshTask: Task<Void, Never>?
     private var loadRecordings: (@Sendable (Date) async throws -> TranscriptRecordingPage)?
@@ -151,6 +157,7 @@ public class TranscriptWindowController: NSObject {
         presentWindow = { $0.makeKeyAndOrderFront(nil) }
         activateApplication = { NSApp.activate(ignoringOtherApps: true) }
         super.init()
+        observeAudioPrivacy()
     }
 
     /// Keeps lifecycle tests on real panels without putting a window on the shared desktop.
@@ -164,6 +171,32 @@ public class TranscriptWindowController: NSObject {
         self.loadRecordings = loadRecordings
         self.coordinator = commandCoordinator; self.loadExactCommand = loadExactCommand
         super.init()
+        observeAudioPrivacy()
+    }
+
+    private func observeAudioPrivacy() {
+        privacyObserver = NotificationCenter.default.addObserver(forName: .retraceAudioPrivacyChanged,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.clearPrivatePresentation() }
+        }
+    }
+
+    private func clearPrivatePresentation() {
+        refreshGeneration = UUID()
+        refreshTask?.cancel()
+        refreshTask = nil
+        stopRefreshTimer()
+        hide()
+        // Discard the old text as well as ordering the panel out. Finder/reopen cannot resurrect it.
+        window?.contentView = nil
+        hostingView = nil
+        window = nil
+        lastRefreshAttemptAt = nil
+        lastRefreshedTimestamp = nil
+    }
+
+    deinit {
+        if let privacyObserver { NotificationCenter.default.removeObserver(privacyObserver) }
     }
 
     // MARK: - Configuration
@@ -178,19 +211,21 @@ public class TranscriptWindowController: NSObject {
         revealTask?.cancel()
         self.coordinator = coordinator
         loadExactCommand = { reference in
+            let privacyFence = try coordinator.audioPresentationFence()
             let reader = try await coordinator.liveContextSearch()
             let owner = try await coordinator.companion()
-            let publication = TranscriptPublicationGuard(owner: owner)
+            let publication = TranscriptPublicationGuard(owner: owner, privacyFence: privacyFence)
             let row = try await reader.resolveTranscript(reference)
             publication.narrow(recordings: [row], speakers: [])
             return (row, owner, publication)
         }
         loadRecordings = { timestamp in
+            let privacyFence = try coordinator.audioPresentationFence()
             guard let reader = try? await coordinator.getLiveAudioContextReader() else {
                 throw TranscriptRecordingLoadError.unavailable
             }
             let owner = try await coordinator.companion()
-            let publication = TranscriptPublicationGuard(owner: owner)
+            let publication = TranscriptPublicationGuard(owner: owner, privacyFence: privacyFence)
             var page = try await TranscriptRecordingLoader.load(reader: reader, at: timestamp)
             page.publication = publication
             do {
@@ -486,7 +521,7 @@ public class TranscriptWindowController: NSObject {
 
     /// Bring transcript window to front if visible
     public func bringToFront() {
-        guard let window = window else { return }
+        guard isVisible, let window else { return }
         presentWindow(window)
     }
 

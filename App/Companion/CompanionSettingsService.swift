@@ -1,3 +1,4 @@
+import Database
 import Foundation
 import LocalAuthentication
 import Security
@@ -112,6 +113,32 @@ public actor CompanionSettingsService {
         }
     }
     public nonisolated func invalidate() { controller.invalidate() }
+    /// Configuration is read without starting an enrichment session. Retrying an erasure can
+    /// transmit only the content-free confirmed interval to the originally selected endpoint.
+    func erasurePeer() throws -> String? {
+        guard !terminal, !persistenceSuspended else { throw CompanionError.unavailable }
+        try load()
+        return stored.map { CompanionWire.digest(Data($0.endpoint.absoluteString.utf8)) }
+    }
+
+    func deliverErasure(_ progress: AudioPrivacyProgress, sourceStore: UUID, ranges: [NativeAudioSampleRange]) async throws -> AudioErasureRemoteReceipt? {
+        guard progress.interval.state == .deletedInterval, let peer = progress.remotePeer,
+              try erasurePeer() == peer, let stored else { throw CompanionError.unavailable }
+        let interval = progress.interval
+        let client = try CompanionHTTPTransport(baseURL: stored.endpoint, bearerToken: stored.token)
+        do {
+            let erased = try await client.sendDeletedInterval(id: interval.id, store: sourceStore,
+                lower: Int64((interval.start.timeIntervalSince1970 * 1_000).rounded(.down)),
+                upper: Int64((interval.clickedAt.timeIntervalSince1970 * 1_000).rounded(.up)), ranges:ranges,
+                sourceCoverageComplete:progress.verifiedLocalParts.contains(.recordingFiles) && progress.remainingMediaPaths==0)
+            await client.close()
+            guard try erasurePeer() == peer else { throw CompanionError.unavailable }
+            return erased
+        } catch {
+            await client.close()
+            throw error
+        }
+    }
     public func close() async throws {
         if let closeTask { return try await closeTask.value }
         terminal = true; controller.invalidate(); transition?.cancel()

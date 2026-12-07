@@ -1,6 +1,7 @@
 import hashlib
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -152,9 +153,10 @@ class WorkerReadinessTests(unittest.TestCase):
         (runtime / ".retrace-ready").touch()
         pidfile = root / "probe.pid"
         executable = runtime / "bin/python"
+        # The installed runtime lives under Application Support. Kernel shebangs
+        # cannot quote that path, so use a fixed interpreter and preserve the PID.
         executable.write_text(
-            f"#!{sys.executable}\nimport os,time\nfrom pathlib import Path\n"
-            f"Path({str(pidfile)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n"
+            "#!/bin/sh\n" + f"printf '%s' \"$$\" > {shlex.quote(str(pidfile))}\n" + "exec /bin/sleep 60\n"
         )
         executable.chmod(0o700)
         script = (

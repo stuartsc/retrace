@@ -1,7 +1,7 @@
 import Foundation
 
 /// The private SQLite file exists but no catalog metadata transaction is visible yet.
-public enum CompanionDeliveryDatabaseError: Error, Equatable, Sendable { case unpublished }
+public enum CompanionDeliveryDatabaseError: Error, Equatable, Sendable { case unpublished, cleanupPending }
 
 public enum CompanionDeliveryStage: String, Codable, Sendable { case queued, published, received, imported, acknowledged, invalidated }
 public struct CompanionDeliveryRecord: Sendable {

@@ -41,7 +41,7 @@ public enum AudioMediaReplacementWriter {
     /// Stage one boundary file under an exclusive new name in an existing, caller-owned
     /// directory. No media database is opened and no original is removed or overwritten.
     public static func stage(original: Data, manifest: AudioMediaManifest, removing cut: Range<Int64>,
-                             newMediaID: UUID, directory: URL) throws -> AudioMediaReplacementReceipt {
+                             newMediaID: UUID, directory: URL, recoverVerifiedPublication: Bool = false) throws -> AudioMediaReplacementReceipt {
         try Task.checkCancellation()
         guard newMediaID != manifest.id, manifest.source.isNativeCaptureTrack, manifest.sampleRate == 16_000,
               (1...1_920_000).contains(manifest.frameCount), !cut.isEmpty, cut.lowerBound >= 0,
@@ -92,19 +92,36 @@ public enum AudioMediaReplacementWriter {
         }
         try Task.checkCancellation()
         let name = newMediaID.uuidString.lowercased() + ".m4a"
-        guard linkat(dirFD, temporary, dirFD, name, 0) == 0 else {
-            throw errno == EEXIST ? AudioMediaReplacementError.generationExists : AudioMediaReplacementError.writeFailed
+        let created = linkat(dirFD, temporary, dirFD, name, 0) == 0
+        var acceptedDigest = digest(encoded)
+        if !created {
+            guard errno == EEXIST, recoverVerifiedPublication else {
+                throw errno == EEXIST ? AudioMediaReplacementError.generationExists : AudioMediaReplacementError.writeFailed
+            }
+            let existing = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard existing >= 0 else { throw AudioMediaReplacementError.verificationFailed }
+            defer { Darwin.close(existing) }
+            var existingInfo = stat()
+            guard fstat(existing, &existingInfo) == 0, (existingInfo.st_mode & S_IFMT) == S_IFREG,
+                  existingInfo.st_nlink == 1, existingInfo.st_uid == geteuid(), existingInfo.st_mode & 0o077 == 0,
+                  (1...16 * 1_024 * 1_024).contains(existingInfo.st_size) else { throw AudioMediaReplacementError.verificationFailed }
+            let copy = try FileHandle(fileDescriptor: existing, closeOnDealloc: false).read(upToCount: Int(existingInfo.st_size) + 1) ?? Data()
+            guard copy.count == existingInfo.st_size,
+                  try ExactAudioDecoder.canonical24(copy, expectedFrames: length, requireALAC: true) == surviving else {
+                throw AudioMediaReplacementError.verificationFailed
+            }
+            acceptedDigest = digest(copy)
         }
         do {
             guard fsync(dirFD) == 0 else { throw AudioMediaReplacementError.writeFailed }
             try Task.checkCancellation()
         } catch {
-            unlinkat(dirFD, name, 0)
+            if created { unlinkat(dirFD, name, 0) }
             _ = fsync(dirFD)
             throw error
         }
         return .init(originalMediaID: manifest.id, newMediaID: newMediaID, nativeStoreID: manifest.nativeStoreID,
-            source: manifest.source, fileURL: directory.appendingPathComponent(name), sha256: digest(encoded),
+            source: manifest.source, fileURL: directory.appendingPathComponent(name), sha256: acceptedDigest,
             frameCount: length, retained: kept, sourceRanges: mappings)
     }
 

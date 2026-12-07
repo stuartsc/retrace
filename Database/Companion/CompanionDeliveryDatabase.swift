@@ -81,6 +81,9 @@ public actor CompanionDeliveryDatabase {
             // before changing journal mode, including the first database creation.
             if !readOnly {
                 try execute("PRAGMA journal_mode=WAL"); try execute("PRAGMA synchronous=FULL")
+                try execute("PRAGMA secure_delete=ON")
+                try execute(Self.wordingSchema)
+                try execute(Self.voiceLinkSchema)
                 try execute("CREATE VIRTUAL TABLE IF NOT EXISTS speaker_search USING fts5(job_id UNINDEXED, text, tokenize='unicode61')")
                 try execute("CREATE TABLE IF NOT EXISTS speaker_repair_owners(row_id INTEGER NOT NULL,job_id TEXT NOT NULL,PRIMARY KEY(row_id,job_id))")
                 try execute("CREATE TABLE IF NOT EXISTS speaker_search_progress(singleton INTEGER PRIMARY KEY, sequence INTEGER NOT NULL)")
@@ -132,6 +135,7 @@ public actor CompanionDeliveryDatabase {
         let decoded = try requests.map { data -> (String, Data, CompanionJobRequest) in (Self.digest(data), data, try request(data)) }
         guard Set(decoded.map { $0.0 }).count == decoded.count else { throw CompanionError.invalidPayload }
         return try transaction {
+            for (id,_,job) in decoded { try checkAudioErasure(job,id:id) }
             if let previous = try group(groupID: groupID) { try releaseReservation(reservationID); return previous }
             for id in coverageJobIDs {
                 guard let dependency = try record(jobID: id, includeResult: false), dependency.stage != .invalidated,
@@ -157,6 +161,7 @@ public actor CompanionDeliveryDatabase {
         }
     }
     private func insertJob(id: String, data: Data, request: CompanionJobRequest) throws {
+        try checkAudioErasure(request,id:id)
         let source = request.speaker?.sourceIdentity
         let start = source.map { $0.approximateOrigin.timeIntervalSince1970 + Double($0.startSample) / 16000 }
         let end = source.map { $0.approximateOrigin.timeIntervalSince1970 + Double($0.startSample + $0.sampleCount) / 16000 }
@@ -295,7 +300,8 @@ public actor CompanionDeliveryDatabase {
     }
     private func indexSpeakerResult(_ id: String, _ result: CompanionResult) throws {
         guard let value = result.speakerEnrichment else { return }
-        let searchable = ([value.enhancedText] + value.turns.map { $0.text }).joined(separator: "\n")
+        let shown = try wordingProjection(for: value).enhancement
+        let searchable = ([shown.enhancedText] + shown.turns.map { $0.text }).joined(separator: "\n")
         try run("DELETE FROM speaker_search WHERE job_id=?", [.text(id)])
         try run("INSERT INTO speaker_search(job_id,text) VALUES(?,?)", [.text(id), .text(searchable)])
     }
@@ -327,6 +333,7 @@ public actor CompanionDeliveryDatabase {
     private func insertResult(jobID: String, payload: Data) throws {
         guard payload.count <= 2 * 1024 * 1024, let record = try record(jobID: jobID, includeResult: false) else { throw CompanionError.invalidPayload }
         let request = try request(record.requestPayload), decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        try checkAudioErasure(request,id:jobID)
         let result = try decoder.decode(CompanionResult.self, from: payload)
         guard result.version == 1, result.jobID == jobID, result.sourceStoreID == nativeStoreID, result.kind == request.kind else { throw CompanionError.invalidPayload }
         if let speaker = request.speaker {
@@ -506,9 +513,9 @@ public actor CompanionDeliveryDatabase {
     private func scalar(_ sql: String, _ bindings: [Binding] = []) throws -> Int64 { let s = try prepare(sql, bindings); defer { sqlite3_finalize(s) }; guard sqlite3_step(s) == SQLITE_ROW else { throw CompanionError.unavailable }; return sqlite3_column_int64(s, 0) }
     private func text(_ s: OpaquePointer, _ column: Int32) throws -> String { guard sqlite3_column_bytes(s, column) <= 256, let raw = sqlite3_column_text(s, column) else { throw CompanionError.invalidPayload }; return String(cString: raw) }
     private func blob(_ s: OpaquePointer, _ column: Int32, _ limit: Int) throws -> Data { let count = Int(sqlite3_column_bytes(s, column)); guard count > 0, count <= limit, let raw = sqlite3_column_blob(s, column) else { throw CompanionError.invalidPayload }; return Data(bytes: raw, count: count) }
-    private func transaction<T>(_ body: () throws -> T) throws -> T {
+    private func transaction<T>(admission: TranscriptCommitAdmission = { try $0() }, _ body: () throws -> T) throws -> T {
         try Task.checkCancellation(); try execute("BEGIN IMMEDIATE")
-        do { let value = try body(); try Task.checkCancellation(); try execute("COMMIT"); return value }
+        do { let value = try body(); try Task.checkCancellation(); try admission { try execute("COMMIT") }; return value }
         catch { try? execute("ROLLBACK"); throw error }
     }
     private static let schema = """
@@ -544,4 +551,468 @@ public actor CompanionDeliveryDatabase {
         CREATE TRIGGER groups_immutable BEFORE UPDATE ON publication_groups BEGIN SELECT RAISE(ABORT,'immutable group'); END;
         CREATE TRIGGER groups_retained BEFORE DELETE ON publication_groups BEGIN SELECT RAISE(ABORT,'retained group'); END;
         """
+}
+
+extension CompanionDeliveryDatabase {
+    private static let wordingSchema = """
+        CREATE TABLE IF NOT EXISTS transcript_word_edits(
+          track TEXT NOT NULL,generation TEXT NOT NULL,continuity TEXT NOT NULL,rate INTEGER NOT NULL,
+          lo INTEGER NOT NULL,hi INTEGER NOT NULL,payload BLOB NOT NULL,
+          PRIMARY KEY(track,generation,continuity,rate,lo,hi));
+        CREATE TABLE IF NOT EXISTS transcript_word_edit_receipts(
+          client TEXT NOT NULL,request TEXT NOT NULL,digest TEXT NOT NULL,revision TEXT NOT NULL,
+          track TEXT NOT NULL,generation TEXT NOT NULL,continuity TEXT NOT NULL,rate INTEGER NOT NULL,
+          lo INTEGER NOT NULL,hi INTEGER NOT NULL,PRIMARY KEY(client,request));
+        CREATE INDEX IF NOT EXISTS wording_receipt_span ON transcript_word_edit_receipts(track,generation,continuity,rate,lo,hi);
+        """
+    private static let wordingIntersects = "track=? AND generation=? AND continuity=? AND rate=? AND lo<? AND hi>?"
+    private func wordingKey(_ source: AudioSource, _ identity: LiveAudioSampleIdentity) throws -> [Binding] {
+        guard source.isNativeCaptureTrack, identity.isValid else { throw CompanionError.invalidPayload }
+        return [.text(source.rawValue), .text(identity.recordingGeneration.uuidString), .text(identity.continuityID.uuidString),
+                .integer(Int64(identity.sampleRate)), .integer(identity.startSample), .integer(identity.startSample + identity.sampleCount)]
+    }
+    private func wordingIntersections(_ key: [Binding]) -> [Binding] {
+        [key[0], key[1], key[2], key[3], key[5], key[4]]
+    }
+    private func edits(for track: AudioSource, scope: LiveAudioSampleIdentity) throws -> [TranscriptWordingEdit] {
+        let key = try wordingKey(track, scope)
+        let statement = try prepare("SELECT payload FROM transcript_word_edits WHERE \(Self.wordingIntersects) ORDER BY lo,hi LIMIT 257", wordingIntersections(key))
+        defer { sqlite3_finalize(statement) }
+        var edits: [TranscriptWordingEdit] = []
+        let decoder = JSONDecoder()
+        while true {
+            let code = sqlite3_step(statement)
+            if code == SQLITE_DONE { return edits }
+            guard code == SQLITE_ROW else { throw CompanionError.unavailable }
+            guard edits.count < 256 else { throw CompanionError.capacityExceeded }
+            let edit = try decoder.decode(TranscriptWordingEdit.self, from: blob(statement, 0, 32_768))
+            guard edit.source == track, edit.samples.isValid, edit.samples.recordingGeneration == scope.recordingGeneration,
+                  edit.samples.continuityID == scope.continuityID, edit.samples.sampleRate == scope.sampleRate,
+                  edit.samples.startSample < scope.startSample + scope.sampleCount,
+                  scope.startSample < edit.samples.startSample + edit.samples.sampleCount else { throw CompanionError.staleEvidence }
+            edits.append(edit)
+        }
+    }
+    private func publishedWordingOrigin(_ jobID: String) throws -> (CompanionSpeakerEnrichment, String) {
+        guard let row = try record(jobID: jobID), [.imported, .acknowledged].contains(row.stage),
+              let data = row.resultPayload else { throw CompanionError.staleEvidence }
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        let result = try decoder.decode(CompanionResult.self, from: data)
+        guard result.sourceStoreID == nativeStoreID, result.jobID == jobID,
+              let enhancement = result.speakerEnrichment else { throw CompanionError.staleEvidence }
+        return (enhancement, Self.digest(data))
+    }
+    public func wordingProjection(for value: CompanionSpeakerEnrichment) throws -> TranscriptWordingProjection {
+        try check()
+        // Installed read-only stores can predate manual wording. Opening a reader never migrates them.
+        guard try scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='transcript_word_edits')") == 1 else { return .init(value) }
+        let edits = try edits(for: value.captureTrack, scope: value.sourceIdentity)
+        guard !edits.isEmpty else { return .init(value) }
+        var origins: [String: CompanionSpeakerEnrichment] = [:]
+        for id in Set(edits.filter { $0.text != nil }.map(\.originJobID)) {
+            origins[id] = try publishedWordingOrigin(id).0
+        }
+        let snapshot = Self.digest(Data(edits.map { $0.revision.uuidString }.joined(separator: ",").utf8))
+        return try TranscriptWordingProjection.apply(value, edits: edits, origins: origins, snapshot: snapshot)
+    }
+
+    private func affectedWordingJobs(_ samples: LiveAudioSampleIdentity, track: AudioSource) throws -> [(String, CompanionResult)] {
+        // Limit temporal candidates before decoding. Separate sources occasionally share the same sample clock.
+        let rows = try rows("""
+          WHERE j.kind='speaker' AND j.stage!='invalidated' AND j.recording_generation=? AND j.continuity=?
+          AND j.sample_start<? AND j.sample_end>?
+          """, [.text(samples.recordingGeneration.uuidString), .text(samples.continuityID.uuidString),
+                .integer(samples.startSample + samples.sampleCount), .integer(samples.startSample)],
+             limit: 257, includeResult: true, order: "j.sample_start DESC,j.id DESC")
+        guard rows.count <= 256 else { throw CompanionError.capacityExceeded }
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        return try rows.compactMap { row in
+            guard let bytes = row.resultPayload else { return nil }
+            let result = try decoder.decode(CompanionResult.self, from: bytes)
+            guard result.speakerEnrichment?.captureTrack == track else { return nil }
+            return (row.jobID, result)
+        }
+    }
+
+    /// The write, overlap check, stale-editor fence and lexical index update are one SQLite commit.
+    /// The command receipt contains a digest and coordinates; it does not duplicate corrected words.
+    public func correctTranscriptWording(_ reference: CompanionTurnReference, text replacement: String?,
+             clientID: String, requestID: UUID, admission: TranscriptCommitAdmission = { try $0() }) throws -> UUID {
+        try writable(); try reference.validate()
+        guard reference.nativeStoreID == nativeStoreID, !clientID.isEmpty, clientID.utf8.count <= 128,
+              !clientID.contains("\0") else { throw CompanionError.invalidPayload }
+        let words = replacement?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let words {
+            guard !words.isEmpty, !words.contains("\0"), words.utf8.count <= 8192 else { throw CompanionError.invalidPayload }
+        }
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        struct Input: Encodable { let reference: CompanionTurnReference; let words: String? }
+        let digest = Self.digest(try encoder.encode(Input(reference: reference, words: words)))
+        return try transaction(admission: admission) {
+            let (value, originalDigest) = try publishedWordingOrigin(reference.jobID)
+            guard originalDigest == reference.resultSHA256 else { throw CompanionError.staleEvidence }
+            let previous = try prepare("SELECT digest,revision FROM transcript_word_edit_receipts WHERE client=? AND request=?",
+                                       [.text(clientID), .text(requestID.uuidString)])
+            defer { sqlite3_finalize(previous) }
+            switch sqlite3_step(previous) {
+            case SQLITE_ROW:
+                guard try text(previous, 0) == digest, let revision = UUID(uuidString: try text(previous, 1)) else {
+                    throw CompanionError.conflictingPublication
+                }
+                return revision
+            case SQLITE_DONE: break
+            default: throw CompanionError.unavailable
+            }
+            let projection = try wordingProjection(for: value)
+            let turns = projection.enhancement.turns, index = reference.turnIndex
+            guard reference.wordingSnapshot == projection.snapshot, turns.indices.contains(index) else { throw CompanionError.staleEvidence }
+            let samples = try projection.samples[index] ?? TranscriptWordingProjection.samples(of: turns[index], in: value.sourceIdentity)
+            let track = value.captureTrack
+            // A sentence-timed overlay cannot displace another person's simultaneous words.
+            let others = turns.indices.filter { $0 != index }
+            if words != nil {
+                let crossed = try others.contains { i in
+                    let neighbour = try projection.samples[i] ?? TranscriptWordingProjection.samples(of: turns[i], in: value.sourceIdentity)
+                    return neighbour.startSample < samples.startSample + samples.sampleCount && samples.startSample < neighbour.startSample + neighbour.sampleCount
+                }
+                guard !crossed, turns[index].speakerStatus != .overlap else { throw CompanionError.invalidPayload }
+            }
+            let existing = try edits(for: track, scope: samples)
+            let target = existing.first { $0.samples.startSample == samples.startSample && $0.samples.sampleCount == samples.sampleCount }
+            guard !existing.contains(where: { $0.text != nil && $0.revision != target?.revision }),
+                  words != nil || target?.text != nil else { throw CompanionError.staleEvidence }
+            // A retained neighbour from an earlier turn layout may be edited as well.
+            var originID = target?.originJobID ?? reference.jobID
+            if target == nil {
+                let candidates = [reference.jobID] + (try edits(for: track, scope: value.sourceIdentity).map(\.originJobID))
+                guard let id = try candidates.first(where: { id in
+                    let origin = try publishedWordingOrigin(id).0
+                    return try TranscriptWordingProjection.matchingTurn(in: origin, range: samples, speakerID: turns[index].speakerID) != nil
+                }) else { throw CompanionError.staleEvidence }
+                originID = id
+            }
+            let revision = UUID()
+            let edit = TranscriptWordingEdit(revision: revision, originJobID: originID, source: track, samples: samples, text: words)
+            let key = try wordingKey(track, samples)
+            // Protect current and superseded terms in the FTS shadow tables as well as core pages.
+            try run("INSERT INTO speaker_search(speaker_search,rank) VALUES('secure-delete',1)")
+            try run("INSERT OR REPLACE INTO transcript_word_edits VALUES(?,?,?,?,?,?,?)", key + [.blob(try encoder.encode(edit))])
+            try run("INSERT INTO transcript_word_edit_receipts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    [.text(clientID), .text(requestID.uuidString), .text(digest), .text(revision.uuidString)] + key)
+            for (id, result) in try affectedWordingJobs(samples, track: track) { try indexSpeakerResult(id, result) }
+            return revision
+        }
+    }
+
+    /// Part of a confirmed erasure. Withdraw published search entries before returning; the
+    /// privacy owner also fences immutable results and removes their archived media.
+    public func eraseTranscriptWording(intersecting range: NativeAudioSampleRange) throws {
+        try writable()
+        guard range.nativeStoreID == nativeStoreID else { throw CompanionError.nativeStoreMismatch }
+        let key = try wordingKey(range.source, range.identity)
+        try transaction {
+            try run("INSERT INTO speaker_search(speaker_search,rank) VALUES('secure-delete',1)")
+            for (id, _) in try affectedWordingJobs(range.identity, track: range.source) {
+                try run("DELETE FROM speaker_search WHERE job_id=?", [.text(id)])
+            }
+            try eraseVoiceLinks(range)
+            for table in ["transcript_word_edits", "transcript_word_edit_receipts"] {
+                try run("DELETE FROM \(table) WHERE \(Self.wordingIntersects)", wordingIntersections(key))
+            }
+            try run("INSERT INTO speaker_search(speaker_search) VALUES('optimize')")
+        }
+        let checkpoint = try prepare("PRAGMA wal_checkpoint(TRUNCATE)")
+        defer { sqlite3_finalize(checkpoint) }
+        guard sqlite3_step(checkpoint) == SQLITE_ROW, sqlite3_column_int(checkpoint, 0) == 0,
+              sqlite3_column_int64(checkpoint, 1) == sqlite3_column_int64(checkpoint, 2),
+              sqlite3_step(checkpoint) == SQLITE_DONE else { throw CompanionDeliveryDatabaseError.cleanupPending }
+        var wal = stat()
+        let code = lstat(path + "-wal", &wal)
+        guard (code == 0 && wal.st_mode & S_IFMT == S_IFREG && wal.st_size == 0) ||
+                (code != 0 && errno == ENOENT) else { throw CompanionDeliveryDatabaseError.cleanupPending }
+    }
+}
+
+extension CompanionDeliveryDatabase {
+    private static let voiceLinkSchema = """
+        CREATE TABLE IF NOT EXISTS voice_links(id TEXT PRIMARY KEY,name TEXT,revision TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS voice_link_anchors(
+          link TEXT NOT NULL,key TEXT NOT NULL,job TEXT NOT NULL,label TEXT NOT NULL,
+          track TEXT NOT NULL,generation TEXT NOT NULL,continuity TEXT NOT NULL,rate INTEGER NOT NULL,
+          lo INTEGER NOT NULL,hi INTEGER NOT NULL,PRIMARY KEY(link,key));
+        CREATE INDEX IF NOT EXISTS voice_link_key ON voice_link_anchors(key,link);
+        CREATE INDEX IF NOT EXISTS voice_link_source ON voice_link_anchors(track,generation,continuity,rate,lo,hi);
+        CREATE TABLE IF NOT EXISTS voice_link_commands(client TEXT NOT NULL,request TEXT NOT NULL,
+          digest TEXT NOT NULL,link TEXT NOT NULL,PRIMARY KEY(client,request));
+        CREATE INDEX IF NOT EXISTS voice_link_command_id ON voice_link_commands(link);
+        """
+
+    /// A cluster from a single job and a label such as "Speaker A" do not identify a voice across recordings.
+    private func voiceKey(_ turn: CompanionSpeakerTurn, in scope: CompanionSpeakerEnrichment) throws -> String? {
+        guard turn.speakerStatus != .overlap, turn.speakerID.contains(":cluster:"), let voice = turn.continuitySpeakerID,
+              let label = turn.continuitySpeakerLabel, label.hasPrefix("Speaker ") else { return nil }
+        try CompanionBounds.digest(voice)
+        try CompanionBounds.digest(scope.modelFingerprint)
+        let source = scope.sourceIdentity
+        return Self.digest(Data([nativeStoreID.uuidString, scope.captureTrack.rawValue, source.recordingGeneration.uuidString,
+            source.continuityID.uuidString, scope.modelFingerprint, voice].joined(separator: "|").utf8))
+    }
+
+    private func linkedVoice(key: String) throws -> CompanionLinkedVoice? {
+        let statement = try prepare("""
+            WITH RECURSIVE members(key) AS (
+                VALUES(?) UNION SELECT b.key FROM members m JOIN voice_link_anchors a ON a.key=m.key
+                JOIN voice_links l ON l.id=a.link AND l.name IS NOT NULL JOIN voice_link_anchors b ON b.link=l.id LIMIT 129
+            )
+            SELECT l.id,l.revision,l.name,a.key,a.job,a.label,(SELECT count(*) FROM members)
+            FROM voice_links l JOIN voice_link_anchors a ON a.link=l.id
+            WHERE l.id IN (SELECT x.link FROM voice_link_anchors x JOIN members m ON x.key=m.key)
+            ORDER BY l.id,a.key LIMIT 1025
+            """, [.text(key)])
+        defer { sqlite3_finalize(statement) }
+        var signatures: [String] = [], links: [UUID: [(String,String)]] = [:]
+        var origins = Set<String>(), names = Set<String>()
+        while true {
+            let code = sqlite3_step(statement)
+            if code == SQLITE_DONE { break }
+            guard code == SQLITE_ROW, sqlite3_column_int64(statement,6) <= 128, signatures.count < 1024 else { throw CompanionError.capacityExceeded }
+            let edge = try text(statement,0), revision = try text(statement,1), endpoint = try text(statement,3)
+            guard let id = UUID(uuidString: edge), UUID(uuidString: revision) != nil else { throw CompanionError.invalidPayload }
+            signatures.append(edge + revision + endpoint)
+            guard sqlite3_column_type(statement,2) != SQLITE_NULL else { continue }
+            names.insert(try text(statement,2)); origins.insert(try text(statement,4))
+            links[id, default: []].append((endpoint,try text(statement,5)))
+        }
+        guard !signatures.isEmpty else { return nil }
+        guard names.count <= 1 else { throw CompanionError.conflictingPublication }
+        let direct = try links.keys.sorted(by: { $0.uuidString < $1.uuidString }).compactMap { (id: UUID) -> CompanionLinkedVoice.Link? in
+            guard let endpoints = links[id], endpoints.count == 2 else { throw CompanionError.staleEvidence }
+            guard endpoints.contains(where: { $0.0 == key }), let other = endpoints.first(where: { $0.0 != key }) else { return nil }
+            return .init(id: id, otherLabel: other.1)
+        }
+        return .init(snapshot: Self.digest(Data(signatures.joined(separator: ",").utf8)), displayName: names.first, links: direct, sourceJobIDs: origins)
+    }
+
+    public func linkedVoices(for value: CompanionSpeakerEnrichment) throws -> [String: CompanionLinkedVoice] {
+        try check()
+        guard try scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='voice_link_anchors')") == 1,
+              try scalar("SELECT EXISTS(SELECT 1 FROM voice_links)") == 1 else { return [:] }
+        var result = [String: CompanionLinkedVoice](), checked = Set<String>()
+        for turn in value.turns where checked.insert(turn.speakerID).inserted {
+            if let key = try voiceKey(turn, in: value), let alias = try linkedVoice(key: key) { result[turn.speakerID] = alias }
+        }
+        return result
+    }
+
+    private struct SelectedVoice {
+        let key: String
+        let turn: CompanionSpeakerTurn
+        let track: AudioSource
+        let samples: LiveAudioSampleIdentity
+        let prior: CompanionLinkedVoice?
+    }
+    private func selectedVoice(_ reference: CompanionTurnReference) throws -> SelectedVoice {
+        try reference.validate()
+        let (raw,digest) = try publishedWordingOrigin(reference.jobID)
+        let presentation = try wordingProjection(for: raw), turns = presentation.enhancement.turns
+        guard reference.nativeStoreID == nativeStoreID, reference.resultSHA256 == digest, reference.wordingSnapshot == presentation.snapshot,
+              turns.indices.contains(reference.turnIndex) else { throw CompanionError.staleEvidence }
+        let turn = turns[reference.turnIndex]
+        guard let key = try voiceKey(turn, in: raw) else { throw CompanionError.invalidPayload }
+        let prior = try linkedVoice(key: key)
+        guard prior?.snapshot == reference.speakerIdentitySnapshot else { throw CompanionError.staleEvidence }
+        let samples = try presentation.samples[reference.turnIndex] ?? TranscriptWordingProjection.samples(of: turn, in: raw.sourceIdentity)
+        return .init(key: key, turn: turn, track: raw.captureTrack, samples: samples, prior: prior)
+    }
+
+    public func changeVoiceLink(_ reference: CompanionTurnReference, change: CompanionVoiceLinkChange, client: String, request: UUID,
+                                admission: TranscriptCommitAdmission = { try $0() }) throws -> UUID {
+        try writable()
+        try CompanionBounds.text(client, max: 128)
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        struct Command: Encodable { let reference: CompanionTurnReference; let change: CompanionVoiceLinkChange }
+        let digest = Self.digest(try encoder.encode(Command(reference: reference, change: change)))
+        return try transaction(admission: admission) {
+            let saved = try prepare("SELECT digest,link FROM voice_link_commands WHERE client=? AND request=?", [.text(client),.text(request.uuidString)])
+            defer { sqlite3_finalize(saved) }
+            switch sqlite3_step(saved) {
+            case SQLITE_ROW:
+                guard try text(saved,0) == digest, let id = UUID(uuidString: try text(saved,1)) else { throw CompanionError.conflictingPublication }
+                return id
+            case SQLITE_DONE: break
+            default: throw CompanionError.unavailable
+            }
+            let first = try selectedVoice(reference)
+            let link: UUID
+            switch change {
+            case .link(let second, let displayName):
+                let next = try selectedVoice(second)
+                let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                try CompanionBounds.text(name, max: 160)
+                guard first.key != next.key, first.prior?.displayName == nil || first.prior?.displayName == name,
+                      next.prior?.displayName == nil || next.prior?.displayName == name,
+                      first.prior?.displayName == nil || first.prior?.snapshot != next.prior?.snapshot else { throw CompanionError.conflictingPublication }
+                link = UUID()
+                try run("INSERT INTO voice_links VALUES(?,?,?)",[.text(link.uuidString),.text(name),.text(UUID().uuidString)])
+                for (selected, ref) in [(first,reference),(next,second)] {
+                    try run("INSERT INTO voice_link_anchors VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            [.text(link.uuidString),.text(selected.key),.text(ref.jobID),.text(selected.turn.anonymousDisplayLabel)] + wordingKey(selected.track,selected.samples))
+                }
+                // Keep read and write capacities symmetric. Exceeding them rolls the entire attempted link back.
+                _ = try linkedVoice(key: first.key)
+            case .unlink(let id):
+                guard first.prior?.links.contains(where: { $0.id == id }) == true else { throw CompanionError.staleEvidence }
+                link = id
+                try run("UPDATE voice_links SET name=NULL,revision=? WHERE id=? AND name IS NOT NULL",
+                        [.text(UUID().uuidString),.text(id.uuidString)])
+            }
+            try run("INSERT INTO voice_link_commands VALUES(?,?,?,?)",
+                    [.text(client),.text(request.uuidString),.text(digest),.text(link.uuidString)])
+            return link
+        }
+    }
+
+    private func eraseVoiceLinks(_ range: NativeAudioSampleRange) throws {
+        let args = try wordingIntersections(wordingKey(range.source, range.identity))
+        let affected = "SELECT link FROM voice_link_anchors WHERE " + Self.wordingIntersects
+        try run("DELETE FROM voice_link_commands WHERE link IN (" + affected + ")",args)
+        try run("DELETE FROM voice_links WHERE id IN (" + affected + ")",args)
+        try run("DELETE FROM voice_link_anchors WHERE link NOT IN(SELECT id FROM voice_links)")
+    }
+}
+
+extension CompanionDeliveryDatabase {
+    /// Install a source-store tombstone before inspecting archived content. Jobs are classified using
+    /// the full request (a context item can be hours from its marker); rows and FTS are one transaction.
+    public func cleanConfirmedAudio(_ interval: AudioPrivacyInterval, ranges: [NativeAudioSampleRange]) throws -> Bool {
+        try writable()
+        guard interval.state == .deletedInterval, ranges.count <= 4096, ranges.allSatisfy({ $0.nativeStoreID == nativeStoreID }) else {
+            throw CompanionError.invalidPayload
+        }
+        let key = Binding.text(interval.id.uuidString)
+        try execute("PRAGMA secure_delete=ON")
+        guard try scalar("PRAGMA secure_delete")==1 else { throw CompanionError.unavailable }
+        try execute("""
+            CREATE TABLE IF NOT EXISTS audio_erasure_intervals(id TEXT PRIMARY KEY,lo REAL NOT NULL,hi REAL NOT NULL,cursor INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS audio_erasure_jobs(id TEXT PRIMARY KEY,retired INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS audio_erasure_work(interval_id TEXT NOT NULL,job TEXT NOT NULL,PRIMARY KEY(interval_id,job));
+            """)
+        try run("INSERT OR IGNORE INTO audio_erasure_intervals(id,lo,hi) VALUES(?,?,?)",
+                [key,.real(interval.start.timeIntervalSince1970),.real(interval.clickedAt.timeIntervalSince1970)])
+        try execute("CREATE TABLE IF NOT EXISTS erased_wording_proofs(interval_id TEXT NOT NULL,span TEXT NOT NULL,PRIMARY KEY(interval_id,span))")
+        for span in ranges {
+            let source=span.identity
+            let identity=[span.nativeStoreID.uuidString,span.source.rawValue,source.recordingGeneration.uuidString,source.continuityID.uuidString,
+                          String(source.sampleRate),String(source.startSample),String(source.sampleCount)].joined(separator:"|")
+            let proof=Binding.text(Self.digest(Data(identity.utf8)))
+            if try scalar("SELECT count(*) FROM erased_wording_proofs WHERE interval_id=? AND span=?",[key,proof])==0 {
+                try eraseTranscriptWording(intersecting: span)
+                try run("INSERT OR IGNORE INTO erased_wording_proofs VALUES(?,?)",[key,proof])
+            }
+        }
+        // Bounded pages resume after restart. A prior partial-boundary job is rechecked once its
+        // source callback supplies more exact mappings, independently of the inventory cursor.
+        try transaction {
+            try run("INSERT INTO speaker_search(speaker_search,rank) VALUES('secure-delete',1)")
+            let rows = try prepare("""
+                SELECT j.sequence,j.id,j.request FROM jobs j WHERE j.sequence>(SELECT cursor FROM audio_erasure_intervals WHERE id=?)
+                ORDER BY j.sequence LIMIT 64
+                """, [key])
+            defer { sqlite3_finalize(rows) }
+            var high: Int64?
+            while true {
+                let step = sqlite3_step(rows)
+                if step == SQLITE_DONE { break }
+                guard step == SQLITE_ROW else { throw CompanionError.unavailable }
+                let id = try text(rows,1), bytes = try blob(rows,2,768*1024)
+                guard Self.digest(bytes)==id else { throw CompanionError.conflictingPublication }
+                let incoming = try request(bytes)
+                if incoming.touchesErasure(from: interval.start,to: interval.clickedAt) || incoming.hasErasedSamples(ranges, complete: false) {
+                    try run("INSERT OR IGNORE INTO audio_erasure_jobs(id) VALUES(?)",[.text(id)])
+                    try run("INSERT OR IGNORE INTO audio_erasure_work VALUES(?,?)",[key,.text(id)])
+                    try run("DELETE FROM speaker_search WHERE job_id=?",[.text(id)])
+                }
+                high = sqlite3_column_int64(rows,0)
+            }
+            if let high { try run("UPDATE audio_erasure_intervals SET cursor=? WHERE id=?",[.integer(high),key]) }
+        }
+        var selected: [String] = []
+        do {
+            let pending = try prepare("""
+                SELECT j.id,j.request FROM jobs j JOIN audio_erasure_work w ON w.job=j.id JOIN audio_erasure_jobs e ON e.id=j.id
+                WHERE w.interval_id=? AND e.retired=0 ORDER BY j.sequence LIMIT 256
+                """,[key]); defer { sqlite3_finalize(pending) }
+            while true {
+                let step = sqlite3_step(pending); if step==SQLITE_DONE { break }
+                guard step==SQLITE_ROW else { throw CompanionError.unavailable }
+                let id = try text(pending,0), data = try blob(pending,1,768*1024)
+                guard Self.digest(data)==id else { throw CompanionError.conflictingPublication }
+                let job = try request(data)
+                if job.kind == .context || job.hasErasedSamples(ranges, complete:true) { selected.append(id) }
+                if selected.count==32 { break }
+            }
+        }
+        if !selected.isEmpty {
+            try transaction {
+                let protected = [("batch_plans","batch_plans_retained"),("publication_groups","groups_retained"),
+                                 ("jobs","jobs_retained"),("results","results_retained"),("receipts","receipts_retained")]
+                var triggers: [String] = []
+                for (_, trigger) in protected {
+                    let s = try prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?",[.text(trigger)])
+                    guard sqlite3_step(s)==SQLITE_ROW, let sql=sqlite3_column_text(s,0) else { sqlite3_finalize(s); throw CompanionError.unsafeStorage }
+                    triggers.append(String(cString:sql)); sqlite3_finalize(s)
+                    try execute("DROP TRIGGER "+trigger)
+                }
+                for id in selected {
+                    let j = Binding.text(id)
+                    // Publication-group receipts contain immutable hashes. JSON membership is exact;
+                    // neighbouring job records/objects are independently retained.
+                    try run("""
+                        DELETE FROM batch_plans WHERE group_id IN (SELECT g.id FROM publication_groups g
+                          WHERE EXISTS(SELECT 1 FROM json_each(CAST(g.receipt AS TEXT),'$.jobIDs') WHERE value=?)
+                             OR EXISTS(SELECT 1 FROM json_each(CAST(g.receipt AS TEXT),'$.coverageJobIDs') WHERE value=?))
+                        """,[j,j])
+                    try run("""
+                        DELETE FROM publication_groups WHERE EXISTS(SELECT 1 FROM json_each(CAST(receipt AS TEXT),'$.jobIDs') WHERE value=?)
+                          OR EXISTS(SELECT 1 FROM json_each(CAST(receipt AS TEXT),'$.coverageJobIDs') WHERE value=?)
+                        """,[j,j])
+                    for table in ["speaker_search","speaker_repair_owners","context_refresh","job_objects","results","receipts"] {
+                        try run("DELETE FROM "+table+" WHERE job_id=?",[j])
+                    }
+                    try run("DELETE FROM jobs WHERE id=?",[j])
+                    try run("UPDATE audio_erasure_jobs SET retired=1 WHERE id=?",[j])
+                }
+                for sql in triggers { try execute(sql) }
+                try run("INSERT INTO speaker_search(speaker_search) VALUES('optimize')")
+            }
+        }
+        guard try scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE sequence>(SELECT cursor FROM audio_erasure_intervals WHERE id=?))",[key])==0,
+              try scalar("SELECT EXISTS(SELECT 1 FROM audio_erasure_work w JOIN audio_erasure_jobs e ON e.id=w.job WHERE w.interval_id=? AND e.retired=0)",[key])==0,
+              let db else { return false }
+        try run("INSERT INTO speaker_search(speaker_search) VALUES('optimize')")
+        try run("INSERT INTO speaker_search(speaker_search) VALUES('integrity-check')")
+        try DatabaseManager.verifyMainWALTruncation(db)
+        return true
+    }
+
+    private func checkAudioErasure(_ incoming: CompanionJobRequest, id: String) throws {
+        guard try scalar("SELECT count(*) FROM sqlite_schema WHERE name='audio_erasure_intervals'")==1 else { return }
+        guard try scalar("SELECT count(*) FROM audio_erasure_jobs WHERE id=?",[.text(id)])==0 else { throw CompanionError.staleEvidence }
+        let s = try prepare("SELECT lo,hi FROM audio_erasure_intervals"); defer { sqlite3_finalize(s) }
+        while true {
+            let step = sqlite3_step(s); if step==SQLITE_DONE { return }
+            guard step==SQLITE_ROW else { throw CompanionError.unavailable }
+            if incoming.touchesErasure(from:Date(timeIntervalSince1970:sqlite3_column_double(s,0)),to:Date(timeIntervalSince1970:sqlite3_column_double(s,1))) {
+                throw CompanionError.staleEvidence
+            }
+        }
+    }
+}
+
+extension CompanionDeliveryDatabase {
+    public func erasureRetiredJob(_ id: String) throws -> Bool {
+        try check(); try CompanionBounds.digest(id)
+        guard try scalar("SELECT count(*) FROM sqlite_schema WHERE name='audio_erasure_jobs'")==1 else { return false }
+        return try scalar("SELECT EXISTS(SELECT 1 FROM audio_erasure_jobs WHERE id=? AND retired=1)",[.text(id)])==1
+    }
 }

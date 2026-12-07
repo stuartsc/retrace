@@ -3,21 +3,21 @@ import Shared
 import SQLCipher
 
 /// Recording-store state only. A tombstone fences writes; physical and companion erasure remain pending.
-struct AudioPrivacyInterval: Equatable, Sendable {
-    enum State: String { case held, cancelled, deletedInterval = "deleted_interval" }
-    let id: UUID
-    let clickedAt: Date
-    var start: Date { clickedAt.addingTimeInterval(-300) }
-    let state: State
-    let mediaCoverageReady: Bool
+public struct AudioPrivacyInterval: Equatable, Sendable {
+    public enum State: String, Sendable { case held, cancelled, deletedInterval = "deleted_interval" }
+    public let id: UUID
+    public let clickedAt: Date
+    public var start: Date { clickedAt.addingTimeInterval(-300) }
+    public let state: State
+    public let mediaCoverageReady: Bool
 }
 
-enum AudioPrivacyIntervalError: Error { case invalidTime, conflict, unavailable }
+public enum AudioPrivacyIntervalError: Error { case invalidTime, conflict, unavailable }
 
 extension DatabaseManager {
-    /// Source-only candidate. A product control must first fence cached disclosures, stop capture
-    /// and revoke remote, context-store and media readers. Ordinary startup never provisions it.
-    func holdFiveMinutesOfAudio(id: UUID, clickedAt: Date) throws -> AudioPrivacyInterval {
+    /// Commit the click-time read/write fence before the asynchronous media inventory.
+    /// Ordinary startup never provisions the schema.
+    public func holdFiveMinutesOfAudio(id: UUID, clickedAt: Date, clock: AudioPrivacyInstant? = nil) throws -> AudioPrivacyInterval {
         guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
         let seconds = clickedAt.timeIntervalSince1970
         guard seconds.isFinite, (300...253_402_300_799).contains(seconds) else { throw AudioPrivacyIntervalError.invalidTime }
@@ -35,13 +35,17 @@ extension DatabaseManager {
             try PipelineSQL.execute(db, """
                 INSERT INTO retrace_audio_privacy_interval(id,click,start_ms,end_ms,state) VALUES(?,?,?,?,'held')
                 """, [key, .real(clickedAt.timeIntervalSinceReferenceDate), .integer(startMS), .integer(endMS)])
+            if let clock, clock.date == clickedAt, clock.nanos >= 300_000_000_000, clock.nanos <= UInt64(Int64.max) {
+                try PipelineSQL.execute(db, "CREATE TABLE IF NOT EXISTS retrace_audio_privacy_clock(id TEXT PRIMARY KEY,boot TEXT NOT NULL,nanos INTEGER NOT NULL) WITHOUT ROWID")
+                try PipelineSQL.execute(db, "INSERT INTO retrace_audio_privacy_clock VALUES(?,?,?)", [key,.text(clock.boot.uuidString),.integer(Int64(clock.nanos))])
+            }
             // Commit before any media inventory. Until it completes, all native audio reads and
             // writes fail closed, including non-intersecting rows with unknown shared media.
             return .init(id: id, clickedAt: clickedAt, state: .held, mediaCoverageReady: false)
         }
     }
 
-    func pendingAudioPrivacyMedia() throws -> AudioPrivacyInterval? {
+    public func pendingAudioPrivacyMedia() throws -> AudioPrivacyInterval? {
         guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
         guard try AudioPrivacySQL.installed(db) else { return nil }
         return try AudioPrivacySQL.get(db, pendingMedia: true)
@@ -49,7 +53,7 @@ extension DatabaseManager {
 
     /// Idempotent after a failed scan or process exit. The caller may schedule this after
     /// disclosing that the pause/hold is durable and wait for a quiet moment to scan legacy paths.
-    func prepareAudioPrivacyMedia(id: UUID) throws -> AudioPrivacyInterval {
+    public func prepareAudioPrivacyMedia(id: UUID) throws -> AudioPrivacyInterval {
         guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
         return try AudioPrivacySQL.transaction(db) {
             guard try AudioPrivacySQL.installed(db), let prior = try AudioPrivacySQL.get(db, id: id) else {
@@ -77,17 +81,17 @@ extension DatabaseManager {
         }
     }
 
-    func heldAudioPrivacyInterval() throws -> AudioPrivacyInterval? {
+    public func heldAudioPrivacyInterval() throws -> AudioPrivacyInterval? {
         guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
         guard try AudioPrivacySQL.installed(db) else { return nil }
         return try AudioPrivacySQL.get(db)
     }
 
-    func cancelAudioPrivacyHold(id: UUID) throws -> AudioPrivacyInterval {
+    public func cancelAudioPrivacyHold(id: UUID) throws -> AudioPrivacyInterval {
         try changeAudioPrivacyHold(id: id, to: .cancelled)
     }
 
-    func confirmAudioPrivacyHold(id: UUID) throws -> AudioPrivacyInterval {
+    public func confirmAudioPrivacyHold(id: UUID) throws -> AudioPrivacyInterval {
         try changeAudioPrivacyHold(id: id, to: .deletedInterval)
     }
 
@@ -109,7 +113,7 @@ extension DatabaseManager {
     }
 }
 
-private enum AudioPrivacySQL {
+enum AudioPrivacySQL {
     static func transaction<T>(_ db: OpaquePointer, body: () throws -> T) throws -> T {
         guard let mutex = sqlite3_db_mutex(db) else { throw AudioPrivacyIntervalError.unavailable }
         sqlite3_mutex_enter(mutex)

@@ -58,6 +58,37 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
         try await database.close()
     }
 
+    func testPrivacyPauseDiscardsVisibleWordsAndLateReadCannotReopenPanel() async throws {
+        _ = NSApplication.shared
+        let database = DatabaseManager(databasePath: ":memory:")
+        try await database.initialize()
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        _ = try await insert(queries, text: "Authored private passage", offset: 1)
+        let page = try await TranscriptRecordingLoader.load(queries: queries, at: base)
+        let gate = TranscriptRecordingReadGate()
+        var presentations = 0
+        let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+        let controller = TranscriptWindowController(playback: playback, presentWindow: { _ in presentations += 1 },
+            loadRecordings: { _ in await gate.wait(); return page })
+        controller.currentTimestampProvider = { self.base }
+        controller.show(transcriptions: page.transcriptions, timestamp: base)
+        let originalPanel = try XCTUnwrap(controller.window)
+        XCTAssertNotNil(originalPanel.contentView)
+        let lateRead = Task { await controller.open(at: base) }
+        await gate.waitUntilEntered()
+        NotificationCenter.default.post(name: .retraceAudioPrivacyChanged, object: nil)
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertNil(controller.window)
+        XCTAssertNil(originalPanel.contentView)
+        await gate.open()
+        await lateRead.value
+        controller.bringToFront()
+        XCTAssertEqual(presentations, 1)
+        XCTAssertNil(controller.window)
+        try await database.close()
+    }
+
     func testRecordingPageIncludesActivityAndRepairRowsButKeepsLatestTranscriptPass() async throws {
         let database = DatabaseManager(databasePath: ":memory:")
         try await database.initialize()

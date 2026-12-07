@@ -18,6 +18,7 @@ import time
 
 from audio_worker.readiness import EXIT_CODES, REASONS, WorkerFault, locked_runtime
 
+from . import privacy
 from .contract import CompanionError, digest, shape
 
 MAX_LEASE = 120
@@ -37,6 +38,7 @@ def lease_clock():
 
 
 def initialize(db):
+    privacy.initialise(db)
     db.execute("""CREATE TABLE IF NOT EXISTS execution_grants(
         job_id TEXT PRIMARY KEY, attempt TEXT NOT NULL, deadline REAL NOT NULL,
         revoked INTEGER NOT NULL DEFAULT 0)""")
@@ -96,6 +98,7 @@ def grant(db, job_id, value):
         raise CompanionError("invalid_execution_grant")
     db.execute("BEGIN IMMEDIATE")
     try:
+        privacy.checked_job(db, job_id)
         if worker_status(db)["state"] != "ready":
             raise CompanionError("lease_worker_unavailable")
         current = db.execute(
@@ -133,6 +136,8 @@ def grant(db, job_id, value):
 
 
 def permitted(db, job_id):
+    if privacy.unscanned(db,job_id) or db.execute("SELECT 1 FROM privacy_jobs WHERE job_id=?", (job_id,)).fetchone():
+        return False
     row = db.execute(
         "SELECT deadline,revoked FROM execution_grants WHERE job_id=?", (job_id,)
     ).fetchone()

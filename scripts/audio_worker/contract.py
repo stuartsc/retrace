@@ -346,6 +346,14 @@ def load_result(path: Path, job: Job) -> dict[str, Any]:
     return value
 
 
+def naming_fingerprint(result: dict) -> str:
+    """Scope an acoustic calibration to the exact models and enrolled voice vectors."""
+    pins = result["models"]
+    if "voiceLibraryFingerprint" in result:
+        pins = {"models": pins, "voices": digest(result["voiceLibraryFingerprint"])}
+    return hashlib.sha256(json.dumps(pins, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
 def validate_result(value: Any, job: Job) -> None:
     expected = {
         "jobID": job.identifier,
@@ -387,6 +395,9 @@ def validate_result(value: Any, job: Job) -> None:
         "totalSeconds",
         "processPeakResidentBytes",
     }
+    if "voiceLibraryFingerprint" in value:
+        digest(value["voiceLibraryFingerprint"])
+        required = required | {"voiceLibraryFingerprint"}
     _object(value, required)
     if value["models"] != json.loads(
         Path(__file__).with_name("runtime-pins.json").read_text()
@@ -428,6 +439,7 @@ def validate_result(value: Any, job: Job) -> None:
                 "personID",
                 "similarity",
             }
+            | ({"words"} if "words" in row else set())
             | (
                 {"continuitySpeakerID", "continuitySpeakerLabel"}
                 if "continuitySpeakerID" in row
@@ -444,6 +456,9 @@ def validate_result(value: Any, job: Job) -> None:
             or not math.isfinite(end)
         ):
             raise JobError("invalid_result_timing")
+        if "words" in row:
+            if not valid_turn_words(row):
+                raise JobError("invalid_word_timing")
         previous = start
         text_bytes += len(text(row["text"], 128 * 1024, label=True).encode("utf-8"))
         if text_bytes > 128 * 1024:
@@ -571,3 +586,21 @@ def publish_result(directory: Path, identifier: str, result: dict[str, Any]) -> 
                 os.close(fd)
         finally:
             temporary.unlink(missing_ok=True)
+
+def valid_turn_words(turn):
+    words = turn.get("words")
+    if not isinstance(words, list) or not 1 <= len(words) <= 4096:
+        return False
+    previous = turn["start"]
+    texts = []
+    for word in words:
+        if not isinstance(word, dict) or set(word) != {"start", "end", "text"}:
+            return False
+        lo, hi, token = word["start"], word["end"], word["text"]
+        if (type(lo) not in (float, int) or type(hi) not in (float, int)
+                or not previous <= lo < hi <= turn["end"] or not isinstance(token, str)
+                or not token.strip() or token.strip() != token or len(token.encode()) > 4096):
+            return False
+        texts.append(token)
+        previous = hi
+    return words[0]["start"] == turn["start"] and previous == turn["end"] and " ".join(texts) == turn["text"]

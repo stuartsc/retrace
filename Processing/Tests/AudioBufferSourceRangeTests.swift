@@ -144,14 +144,32 @@ final class AudioBufferSourceRangeTests: XCTestCase {
         XCTAssertEqual(recovered.sourceRanges.first?.batchStartSample, 0)
     }
 
+    func testOnlyFullyObservedContiguousZeroSurvivesRetainedOverlap() async throws {
+        let buffer = AudioBufferManager(maxBufferDuration: 6)
+        let zero = try XCTUnwrap(OriginalZeroPCMFormat(sampleRate: 48_000, channels: 2))
+        _ = await buffer.addSample(packet(startSample: 0, count: 16_000, source: .system))
+        let mixed = await buffer.addSample(packet(startSample: 16_000, count: 80_000, source: .system, zero: zero))
+        XCTAssertNil(mixed?.originalZeroCoverage)
+        let blank = await buffer.addSample(packet(startSample: 96_000, count: 16_000, source: .system, zero: zero))
+        let proof = try XCTUnwrap(blank?.originalZeroCoverage)
+        XCTAssertEqual(proof.track, .system)
+        XCTAssertEqual(proof.samples.startSample, 16_000)
+        XCTAssertEqual(proof.samples.sampleCount, 96_000)
+        XCTAssertEqual(proof.originalFormat.channels, 2)
+        let gap = await buffer.addSample(packet(startSample: 112_010, count: 16_000, source: .system, zero: zero))
+        XCTAssertNil(gap?.originalZeroCoverage)
+        let independent = await buffer.addSample(packet(startSample: 0, count: 96_000))
+        XCTAssertNil(independent?.originalZeroCoverage)
+    }
+
     private func packet(startSample: Int64, count: Int64, continuity: UUID? = nil, generation: UUID? = nil,
-                        source: AudioSource = .microphone) -> CapturedAudio {
+                        source: AudioSource = .microphone, zero: OriginalZeroPCMFormat? = nil) -> CapturedAudio {
         let identity = LiveAudioSampleIdentity(recordingGeneration: generation ?? self.generation,
             continuityID: continuity ?? self.continuity, startSample: startSample, sampleCount: count,
             sampleRate: 16_000, approximateOrigin: origin)
         return CapturedAudio(timestamp: origin.addingTimeInterval(Double(startSample) / 16_000),
             audioData: Data(count: Int(count) * 2), duration: Double(count) / 16_000,
-            source: source, sampleIdentity: identity)
+            source: source, sampleIdentity: identity, originalZeroFormat: zero)
     }
 }
 
