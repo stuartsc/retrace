@@ -155,7 +155,7 @@ struct LiveContextWorkspaceView: View {
         .onAppear { model.conversation.setActive(isActive && model.range != .custom) }
         .onChange(of: visibleReadingID) { model.noteReadingPosition($0) }
         .onChange(of: model.range) { range in model.conversation.setActive(isActive && range != .custom) }
-        .task(id: "\(isActive):\(showingDetails):\(model.requestRevision)") {
+        .task(id: "\(isActive):\(model.requestRevision)") {
             model.setIncludesScreens(showingDetails)
             model.setActive(isActive)
             guard isActive else { return }
@@ -305,6 +305,7 @@ struct LiveContextWorkspaceView: View {
     private func showDetails(focusSearch: Bool = false) {
         searchFocused = false
         wantsSearchFocus = focusSearch
+        model.setIncludesScreens(true)
         showingDetails = true
     }
 
@@ -313,6 +314,7 @@ struct LiveContextWorkspaceView: View {
         wantsSearchFocus = false
         showingPreparation = false
         stopPresentation()
+        model.setIncludesScreens(false)
         showingDetails = false
     }
 

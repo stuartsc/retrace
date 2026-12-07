@@ -149,7 +149,9 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    Color.clear.frame(height: 1).id("reading-top").accessibilityHidden(true)
+                    // The scroll target includes the top margin so returning to
+                    // live also restores the document's true leading edge.
+                    Color.clear.frame(height: 16).id("reading-top").accessibilityHidden(true)
                     ForEach(IndexedPassages(passages: passages), id: \.passage.id) { entry in
                         VStack(alignment: .leading, spacing: 0) {
                             if entry.previous.map({ !Calendar.current.isDate($0, inSameDayAs: entry.passage.startedAt) }) ?? true {
@@ -181,7 +183,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                 }
                 .modifier(LiveTranscriptScrollTargets())
                 .frame(maxWidth: 780, alignment: .leading)
-                .padding(.horizontal, 24).padding(.vertical, 15)
+                .padding(.horizontal, 24).padding(.bottom, 15)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
             .modifier(LiveTranscriptScrollPosition(position: $position))

@@ -419,7 +419,7 @@ final class LiveContextWorkspaceTests: XCTestCase {
         let rawID = try await audio.insertRawBatch(startTime: start, endTime: end, source: .microphone,
             audioPath: path, audioSize: size)
         let manifest = try await media.register(.init(rawBatchID: rawID, relativePath: path, fileURL: root.appendingPathComponent(path),
-            fileSize: size, frameCount: 16_000, sampleRate: 16_000, channels: 1, source: .microphone, timestamp: start,
+            fileSize: size, frameCount: 16_000, sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: start,
             endTimestamp: end, sourceRanges: [.init(source: source, batchStartSample: 0)]))
         lineage.register(manifest, rawID: rawID)
         let original = UntranscribedBatch(id: rawID, startTime: start, endTime: end, source: .microphone, audioPath: path, audioSize: size)

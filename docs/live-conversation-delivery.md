@@ -44,6 +44,20 @@ queue and a healthy worker occupy no space in the transcript. A capture, save
 or worker fault has a short notice. A failed history read offers Retry while
 available live words continue.
 
+In an offscreen exercise, the draft “west pear” became “west pier” in the
+same paragraph. A later revision added a speaker name. Incoming speech left
+the older paragraph being read within one point of its original position.
+Returning to live showed both new voices. Playing the new Mac-audio passage
+resolved its six-second AAC excerpt. Both screenshots use fictional dialogue.
+[Desktop view](fixtures/live-transcript-reading/conversation-reader.png) ·
+[Narrow view](fixtures/live-transcript-reading/conversation-reader-compact.png)
+
+During validation, SwiftPM selected the Command Line Tools 26.1 SDK even with
+Xcode selected. The permission-banner preview then failed to compile because
+the compiler could not find Apple's `PreviewsMacros` plugin. Passing
+`--sdk "$(xcrun --sdk macosx --show-sdk-path)"` resolves the installed Xcode
+SDK explicitly. A standalone SwiftUI preview type-checked with that SDK.
+
 ## 7 December · Reading transcription progress (earlier design)
 
 The installed dashboard showed a new card for each 15-second recording. A recent

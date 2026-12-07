@@ -1,7 +1,8 @@
-import App
+@testable import App
 import AppKit
 import Database
 import Shared
+import Storage
 import SwiftUI
 import Vision
 import XCTest
@@ -43,10 +44,13 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
                 try rows.map { try CompanionTranscriptSnapshot.reference(for: $0, nativeStoreID: storeID) }
             }, readConversationAnchors: { await fixture.anchors(for: $0) }, conversation: conversation)
         let evidence = EvidenceViewModel(client: .live(service: { throw EvidenceUnavailableReason.unsupported }))
+        let played = ReadingPlaybackWitness()
         let playback = TranscriptAudioPlayback(resolve: { request in
-            await fixture.observePlayback(request)
-            throw TranscriptAudioError.unavailable
-        }, isMuted: true)
+            await played.requested(request)
+            let clip = try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: scratch)
+            await played.resolved(clip)
+            return clip
+        }, isMuted: true, onEvent: { played.outcomes.append($0.outcome.rawValue) })
         let view = LiveContextWorkspaceView(model: model, evidence: evidence, playback: playback,
             isActive: true, isRecording: true, validateScreen: { _ in false },
             openEvidence: { _ in XCTFail("Reading must not open the timeline") }, markers: markers,
@@ -138,7 +142,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         let pinnedIDs = surface.conversationRows.map(\.id)
         let pinned = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: pinnedIDs))
         let savedIDs = model.transcripts.map(\.id)
-        await fixture.addArrival()
+        try await fixture.addArrival(in: scratch)
         writer.yield(fixture.nextPreview)
         await model.refresh(forceAfterJoin: true)
         try await surface.wait("the explicit Return to live action is available") { model.hasNewerContent && surface.hasControl("live-return-to-live") }
@@ -157,8 +161,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         let returned = try surface.words()
         XCTAssertTrue(returned.contains("departure board"), returned)
         XCTAssertTrue(returned.contains("ferry bell"), returned)
-        let priorPlayback = await fixture.playbackRequests
-        XCTAssertTrue(priorPlayback.isEmpty, "Browsing must never prepare playback")
+        XCTAssertTrue(played.requests.isEmpty, "Browsing must never prepare playback")
 
         let beforeMark = Date()
         try surface.trigger("live-mark", in: window)
@@ -196,14 +199,23 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         try surface.trigger("live-back-to-conversation", in: window)
         try await surface.wait("the single transcript is restored") { surface.hasControl("live-details") }
         if !model.followingLive { try surface.trigger("live-return-to-live", in: window) }
+        await model.refresh(forceAfterJoin: true)
         try await surface.wait("the arrival can be played from its own words") {
-            surface.hasControl("live-play-recording:system:\(ReadingFixture.arrivalID)")
+            model.followingLive && model.presentationReady && !model.isLoading &&
+                surface.hasControl("live-play-recording:system:\(ReadingFixture.arrivalID)")
         }
-        try surface.trigger("live-play-recording:system:\(ReadingFixture.arrivalID)", in: window)
-        try await surface.wait("the recording reaches the exact playback request") { playback.state.phase == .failed }
-        let requested = await fixture.playbackRequests
         let arrival = try XCTUnwrap(model.transcripts.first { $0.id == ReadingFixture.arrivalID })
-        XCTAssertEqual(requested, [TranscriptAudioRequest(transcription: arrival)])
+        let current = await model.validateForAction([arrival])
+        XCTAssertTrue(current, "The arrival is still an authorised saved recording")
+        try surface.trigger("live-play-recording:system:\(ReadingFixture.arrivalID)", in: window)
+        try await surface.wait("the recording reaches its real AAC media", diagnostics: {
+            "playback=\(playback.state.phase), requests=\(played.requests.map(\.id)), outcomes=\(played.outcomes), ready=\(model.presentationReady), revision=\(model.requestRevision)"
+        }) { played.clip != nil }
+        XCTAssertEqual(played.requests, [TranscriptAudioRequest(transcription: arrival)])
+        let clip = try XCTUnwrap(played.clip)
+        XCTAssertEqual(clip.url.standardizedFileURL, scratch.appendingPathComponent(try XCTUnwrap(arrival.audioPath)).standardizedFileURL)
+        XCTAssertEqual(clip.startTime, 0, accuracy: 0.002)
+        XCTAssertEqual(clip.endTime, arrival.endTime.timeIntervalSince(arrival.startTime), accuracy: 0.02)
         #endif
     }
 
@@ -400,7 +412,7 @@ struct ReadingSurface {
             .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }.map(\.rowID)
     }
 
-    func wait(_ description: String, until condition: () -> Bool) async throws {
+    func wait(_ description: String, diagnostics: () -> String = { "" }, until condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         repeat {
             host.layoutSubtreeIfNeeded()
@@ -408,7 +420,7 @@ struct ReadingSurface {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(40))
         } while ContinuousClock.now < deadline
-        XCTFail("Timed out waiting for \(description). Rendered words: \((try? words()) ?? "unavailable")")
+        XCTFail("Timed out waiting for \(description). \(diagnostics()) Rendered words: \((try? words()) ?? "unavailable")")
         throw ReadingFixtureError.presentation
     }
 
@@ -480,6 +492,16 @@ struct ReadingSurface {
 
 private enum ReadingFixtureError: Error { case presentation, exportDirectory }
 
+@MainActor
+private final class ReadingPlaybackWitness {
+    private(set) var requests: [TranscriptAudioRequest] = []
+    private(set) var clip: TranscriptAudioClip?
+    var outcomes: [String] = []
+
+    func requested(_ request: TranscriptAudioRequest) { requests.append(request) }
+    func resolved(_ value: TranscriptAudioClip) { clip = value }
+}
+
 private actor ReadingHistoryFault {
     private let row: AudioTranscription
     private var available = false
@@ -520,7 +542,6 @@ private actor ReadingFixture {
     private var entries: [AudioTranscription]
     private var speakers: [CompanionSpeakerPresentation]
     private var screen: DashboardScreenshotRow?
-    private(set) var playbackRequests: [TranscriptAudioRequest] = []
 
     init(time: Date) throws {
         self.time = time
@@ -561,16 +582,19 @@ private actor ReadingFixture {
     func refineNewestWords() throws {
         speakers.insert(try Self.named(latest, identity: identity, name: "Nina Reed", words: "Meet at the West Pier before eight.", storeID: storeID), at: 0)
     }
-    func addArrival() {
-        entries.insert(Self.recording(id: Self.arrivalID, source: .system, start: time.addingTimeInterval(19),
-            words: "The departure board has just been updated."), at: 0)
+    func addArrival(in root: URL) async throws {
+        let start = time.addingTimeInterval(19)
+        let samples = (0..<96_000).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16_000) * 4_000) }
+        let media = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(audioData: samples.withUnsafeBytes { Data($0) },
+            timestamp: start, source: .system)
+        entries.insert(Self.recording(id: Self.arrivalID, source: .system, start: start,
+            words: "The departure board has just been updated.", mediaPath: media.filePath), at: 0)
     }
 
     func page() -> AudioContextPage { .init(entries: entries, nextCursor: nil) }
     func row(_ id: Int64) -> AudioTranscription? { entries.first { $0.id == id } }
     func speakerPage() -> CompanionSpeakerPage { .init(items: speakers, nextCursor: nil, incomplete: false) }
     func speaker(_ job: String) -> CompanionSpeakerPresentation? { speakers.first { $0.jobID == job } }
-    func observePlayback(_ request: TranscriptAudioRequest) { playbackRequests.append(request) }
     func anchors(for rows: [AudioTranscription]) -> [Int64: ConversationAudioAnchor] {
         guard rows.contains(where: { $0.id == latest.id }),
               let anchor = ConversationAudioAnchor(storeID: storeID, source: latest.source, identity: identity,
@@ -580,8 +604,8 @@ private actor ReadingFixture {
     func setScreen(_ value: DashboardScreenshotRow?) { screen = value }
     func screenPage() -> LiveContextScreenPage { .init(rows: screen.map { [$0] } ?? [], hasMore: false) }
 
-    private static func recording(id: Int64, source: AudioSource, start: Date, words: String) -> AudioTranscription {
-        let path = "audio/authored-reading-\(id).m4a"
+    private static func recording(id: Int64, source: AudioSource, start: Date, words: String, mediaPath: String? = nil) -> AudioTranscription {
+        let path = mediaPath ?? "audio/authored-reading-\(id).m4a"
         return .init(id: id, sessionID: nil, text: words, startTime: start, endTime: start.addingTimeInterval(6),
             source: source, confidence: nil, createdAt: start.addingTimeInterval(6), audioPath: path, batchAudioPath: path,
             transcriptStatus: words.isEmpty ? "pending" : "transcribed", transcriptionPass: 1)
