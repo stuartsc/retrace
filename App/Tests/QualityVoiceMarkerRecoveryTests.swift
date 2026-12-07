@@ -81,7 +81,8 @@ final class QualityVoiceMarkerRecoveryTests: XCTestCase {
         try await markers.close(); markers = open()
 
         func report(clock: LiveAudioSampleIdentity, on track: AudioSource = .microphone, shift: Double = 0, split: Bool = false,
-                    stage: CompanionJobRequest.ProcessingStage? = nil, disposition: CompanionRepairDisposition? = nil) throws -> (CompanionJobRequest, CompanionResult) {
+                    stage: CompanionJobRequest.ProcessingStage? = nil, disposition: CompanionRepairDisposition? = nil,
+                    attested: Bool = true) throws -> (CompanionJobRequest, CompanionResult) {
             var slices = [CompanionMediaSlice(sha256: manifest.sha256, byteCount: Int(stored.fileSize), mediaID: CompanionController.mediaID(manifest),
                 offsetSamples: clock.startSample, countSamples: split ? splitSample - clock.startSample : clock.sampleCount, sourceStartSample: clock.startSample)]
             if split {
@@ -93,10 +94,14 @@ final class QualityVoiceMarkerRecoveryTests: XCTestCase {
                 firstPassReferences: [.init(nativeStoreID: native, source: track, rowID: 1, snapshotSHA256: String(repeating: "c", count: 64))],
                 firstPassSourceIdentity: full, source: track))
             request.processingStage = stage
-            if stage == .repair { request.repairBaselineSHA256 = String(repeating: "d", count: 64) }
+            if stage == .repair {
+                request.repairBaselineSHA256 = String(repeating: "d", count: 64)
+                request.repairQualityEvidenceSHA256 = String(repeating: "e", count: 64)
+            }
             let start = Double(clock.startSample) / 16_000
-            let phrases: [(Double, Double?)] = [(0, 1), (0.5, 0.99), (2, 0.61), (3, nil), (4, 0.99),
+            var phrases: [(Double, Double?)] = [(0, 1), (0.5, 0.99), (2, 0.61), (3, nil), (4, 0.99),
                 (5, 0.99), (6, 0.99), (6.5, 0.99), (7, 0.99), (8, 0.99), (9, 0.96)]
+            if stage == .repair { phrases.insert((1.25, 0.99), at: 2) }
             let words = phrases.filter { $0.0 >= start }.flatMap { time, score -> [CompanionTimedWord] in
                 let t = time - start + shift
                 return [.init(start: t, end: t + 0.125, text: "purple", asrProbability: score),
@@ -108,6 +113,7 @@ final class QualityVoiceMarkerRecoveryTests: XCTestCase {
             var enhanced = CompanionSpeakerEnrichment(sourceIdentity: clock, firstPassSHA256: CompanionWire.digest(Data()), enhancedText: turn.text,
                 turns: [turn], automaticNamesCalibrated: false, modelFingerprint: String(repeating: "b", count: 64), source: track)
             enhanced.repairDisposition = disposition
+            if attested { enhanced.qualityEvidenceSHA256 = request.repairQualityEvidenceSHA256 }
             let wire = QualityFixtureResult(jobID: CompanionWire.digest(try CompanionWire.encode(request)), sourceStoreID: native, speakerEnrichment: enhanced)
             return (request, try CompanionWire.decode(CompanionResult.self, data: CompanionWire.encode(wire), limit: 2 * 1024 * 1024))
         }
@@ -117,25 +123,29 @@ final class QualityVoiceMarkerRecoveryTests: XCTestCase {
         try await run(report(clock: full, on: .system), owner: markers)
         try await run(report(clock: full, stage: .repair), owner: markers)
         try await run(report(clock: full, stage: .repair, disposition: .retained), owner: markers)
+        try await run(report(clock: full, stage: .repair, disposition: .accepted, attested: false), owner: markers)
         let before = try await markers.listMarkers().markers
         XCTAssertEqual(before.map(\.id), [provisional.marker.id])
         try await run(report(clock: full, split: true), owner: markers)
         let visible = try await markers.listMarkers().markers
         XCTAssertEqual(visible.compactMap { $0.spokenObservation?.anchor.startSample }, [144_000, 80_000, 8_000])
-        XCTAssertEqual(visible[1].id, provisional.marker.id)
-        XCTAssertEqual(visible[1].spokenObservation?.occurrenceID, provisional.observation.occurrenceID)
+        let settled = try XCTUnwrap(visible.first { $0.spokenObservation?.anchor.startSample == 80_000 })
+        let recovered = try XCTUnwrap(visible.first { $0.spokenObservation?.anchor.startSample == 8_000 })
+        XCTAssertEqual(settled.id, provisional.marker.id)
+        XCTAssertEqual(settled.spokenObservation?.occurrenceID, provisional.observation.occurrenceID)
         XCTAssertTrue(visible.allSatisfy { $0.spokenObservation?.status == .confirmed && $0.spokenObservation?.qualityRecovered == true })
         let latest = try await markers.applySpokenObservation(observation(at: 0.5, status: .provisional))
-        XCTAssertEqual(latest.marker.id, visible[2].id)
-        _ = try await markers.setMarkerDeleted(id: visible[2].id, expectedRevision: visible[2].revision, deleted: true)
+        XCTAssertEqual(latest.marker.id, recovered.id)
+        _ = try await markers.setMarkerDeleted(id: recovered.id, expectedRevision: recovered.revision, deleted: true)
         try await markers.close(); markers = open()
         let overlap = try report(clock: identity(8_000, 152_000), shift: 0.002)
         try await run(report(clock: full, stage: .repair, disposition: .accepted), owner: markers)
         try await run(overlap, owner: markers); try await run(report(clock: full), owner: markers)
         let after = try await markers.listMarkers().markers
-        XCTAssertEqual(after, Array(visible.prefix(2)))
+        let repairOnly = try XCTUnwrap(after.first { $0.spokenObservation?.anchor.startSample == 20_000 })
+        XCTAssertEqual(after.filter { $0.id != repairOnly.id }, Array(visible.prefix(2)))
         let all = try await markers.listMarkers(.init(includeDeleted: true)).markers
-        XCTAssertEqual(all.count, 4)
+        XCTAssertEqual(all.count, 5)
         output.block()
         let tombstone = UUID()
         _ = try await canonical.holdFiveMinutesOfAudio(id: tombstone, clickedAt: origin.addingTimeInterval(20))
