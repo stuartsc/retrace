@@ -267,7 +267,7 @@ def change(mode, installed, recovery, library, guard=quiescent):
         os.close(fd)
 
 
-def rehearse(installed, candidate, receipt_file, parent):
+def rehearse(installed, candidate, receipt_file, parent, free_bytes=lambda path: shutil.disk_usage(path).free):
     """Exercise the exact signed app pair on authored history on APFS, without launching either."""
     receipt = read_receipt(receipt_file)
     original = verify_bundle(installed, receipt, False)
@@ -276,7 +276,7 @@ def rehearse(installed, candidate, receipt_file, parent):
     fs = plistlib.loads(run("/usr/sbin/diskutil", "info", "-plist", device, raw=True))
     require(fs.get("FilesystemType") == "apfs", "The signed rollback rehearsal requires an APFS fixture")
     required_bytes = sum(p.lstat().st_size for p in installed.rglob("*")) + sum(p.lstat().st_size for p in candidate.rglob("*"))
-    require(shutil.disk_usage(parent).free >= RESERVE + required_bytes, "The rehearsal would use the recording reserve")
+    require(free_bytes(parent) >= RESERVE + required_bytes, "The rehearsal would use the recording reserve")
     with tempfile.TemporaryDirectory(prefix="retrace-signed-rehearsal-", dir=parent) as scratch:
         root = Path(scratch)
         app, recovery, library = root / "Retrace.app", root / "Recovery", root / "Authored Library"
@@ -299,7 +299,7 @@ def rehearse(installed, candidate, receipt_file, parent):
                 return change(mode, app, recovery, library, fixture_scope)
             finally:
                 require(before == database_metadata(library), "The app swap changed the authored store")
-        prepare(app, candidate, receipt_file, recovery)
+        prepare(app, candidate, receipt_file, recovery, free_bytes)
         require(checked_swap("install")["changed"], "The rehearsal did not install the candidate")
         require(not checked_swap("install")["changed"], "A repeated install changed the candidate")
         def require_privacy_refusal():
