@@ -78,10 +78,7 @@ public actor MarkerAudioMediaService {
         let hash = try Self.digest(relativePath: receipt.relativePath, root: root,
             expectedURL: receipt.fileURL, expectedSize: receipt.fileSize)
         let storeID = try await nativeStoreID()
-        let identityHash = SHA256.hash(data: Data((storeID.uuidString + "|" + receipt.relativePath + "|" + hash).utf8))
-        let bytes = Array(identityHash.prefix(16))
-        let id = UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+        let id = Self.manifestID(storeID: storeID, path: receipt.relativePath, hash: hash)
         func makeManifest(_ clock: AudioPrivacySampleMap?) -> AudioMediaManifest {
             AudioMediaManifest(id: id, nativeStoreID: storeID, source: receipt.source,
             relativePath: receipt.relativePath, sha256: hash, frameCount: receipt.frameCount,
@@ -99,6 +96,13 @@ public actor MarkerAudioMediaService {
         try await registerClock(manifest)
         try permit.withAdmission {}
         return try await markers.registerAudioManifest(manifest)
+    }
+
+    static func manifestID(storeID: UUID, path: String, hash: String) -> UUID {
+        let identityHash = SHA256.hash(data: Data((storeID.uuidString + "|" + path + "|" + hash).utf8))
+        let bytes = Array(identityHash.prefix(16))
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 
     public func resolve(markerID: UUID, expectedRevision: UUID) async throws -> MarkerAudioSelection {

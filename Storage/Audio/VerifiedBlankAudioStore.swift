@@ -3,8 +3,27 @@ import Darwin
 import Foundation
 import Shared
 
-/// Publication for new, proven-zero capture only. Public paths are append-only.
-struct VerifiedBlankAudioStore {
+/// Opaque capability for the confirmed-erasure owner. Original bytes are private to the native cutter.
+public struct StagedBlankErasure: Sendable {
+    public let recording: ProspectiveBlankRecording
+    private let storage: VerifiedBlankAudioStore
+    private let interval: UUID
+    fileprivate init(recording: ProspectiveBlankRecording, storage: VerifiedBlankAudioStore, interval: UUID) {
+        self.recording = recording
+        self.storage = storage
+        self.interval = interval
+    }
+    public func verifiedOriginal() throws -> Data {
+        try storage.erasureBytes(recording, interval: interval)
+    }
+    /// Called inside the native retirement transaction, after the surviving playback mapping commits.
+    public func retirePrivateAliases() throws {
+        try storage.removeErasureAliases(recording, interval: interval)
+    }
+}
+
+/// Prospective blank publication and confirmed-erasure recovery for private capture intents.
+struct VerifiedBlankAudioStore: Sendable {
     struct Anchor { let relativePath: String }
     struct Intent: Codable {
         var version = 1
@@ -17,6 +36,8 @@ struct VerifiedBlankAudioStore {
         var sha256: String?
         var sharedExtents = false
         var stagedAllocatedBytes: Int64 = 0
+        var erasingInterval: UUID?
+        var encodedSize: Int64?
     }
     typealias Pending = ProspectiveBlankRecording
     let root: URL
@@ -103,12 +124,14 @@ struct VerifiedBlankAudioStore {
     /// Prepare the bytes privately. A crash before the native commit must never create an unowned public pathname.
     func stage(_ id: UUID, anchors: [String: Anchor]) throws -> Pending {
         var intent = try load(id)
+        guard intent.erasingInterval == nil else { throw BlankStorageError.privacyPending }
         let captured = media(id), (data, metadata) = try Self.bytes(captured)
         guard try ExactAudioDecoder.hasDigitalZeroPCM(data, expectedFrames: intent.proof.samples.sampleCount) else { throw BlankStorageError.containsSignal }
         let hash = Self.digest(data)
         if let expected = intent.sha256, expected != hash { throw BlankStorageError.unsafe }
         let key = provenanceKey(intent.proof, hash: hash)
         intent.sha256 = hash
+        intent.encodedSize = Int64(data.count)
         intent.stagedAllocatedBytes = Int64(metadata.st_blocks) * 512
         try Self.sync(captured)
         let cloned = job(id).appendingPathComponent("clone.m4a")
@@ -143,7 +166,7 @@ struct VerifiedBlankAudioStore {
     /// Native commit precedes this exclusive link. A resumed link must still name the exact originally published inode.
     func publishRegistered(_ value: Pending, anchors: inout [String: Anchor]) throws {
         let intent = try load(value.id)
-        guard let hash = intent.sha256, hash == value.sha256, intent.proof == value.proof, intent.relativePath == value.relativePath else {
+        guard intent.erasingInterval == nil, let hash = intent.sha256, hash == value.sha256, intent.proof == value.proof, intent.relativePath == value.relativePath else {
             throw BlankStorageError.unsafe
         }
         let target = try safePublic(intent.relativePath)
@@ -179,7 +202,7 @@ struct VerifiedBlankAudioStore {
         for case let entry as URL in iterator {
             if output.count == limit || examined >= 64 { break }
             examined += 1
-            guard let id = UUID(uuidString: entry.lastPathComponent), let intent = try? load(id), let dest = try? safePublic(intent.relativePath) else { continue }
+            guard let id = UUID(uuidString: entry.lastPathComponent), let intent = try? load(id), intent.erasingInterval == nil, let dest = try? safePublic(intent.relativePath) else { continue }
             var known = stat()
             if lstat(dest.path, &known) != 0 && errno == ENOENT {
                 // A crash may follow the encoder or verified journal fsync but precede the public link.
@@ -193,12 +216,13 @@ struct VerifiedBlankAudioStore {
         }
         return output
     }
-    /// Called only for a confirmed interval after capture is joined. An undecodable
-    /// journal blocks the erasure receipt. Public links are handled by the privacy owner.
-    func erasePending(from start: Date, to end: Date, clock: AudioPrivacyInstant?) throws {
+    /// Recovery requires the native owner to publish the same protected media mapping as an ordinary recording.
+    /// The private intent stays durable during an unlink and is retired only after the native commit returns.
+    func erasePending(from start: Date, to end: Date, clock: AudioPrivacyInstant?, interval: UUID?,
+                      reconcile: (@Sendable (StagedBlankErasure) async throws -> Void)?) async throws {
         guard start < end else { throw BlankStorageError.unsafe }
-        var state = stat()
-        if lstat(directory.path, &state) != 0 {
+        var exists = stat()
+        if lstat(directory.path, &exists) != 0 {
             guard errno == ENOENT else { throw BlankStorageError.unsafe }
             return
         }
@@ -207,47 +231,102 @@ struct VerifiedBlankAudioStore {
             throw BlankStorageError.unavailable
         }
         var outstanding = false
-        for case let entry as URL in items {
+        while let entry = items.nextObject() as? URL {
             try Task.checkCancellation()
             guard let id = UUID(uuidString: entry.lastPathComponent) else { throw BlankStorageError.unsafe }
-            guard let intent = try? load(id) else {
-                // A crash after unlinking the final intent may leave a private empty directory.
+            guard var intent = try? load(id) else {
                 try Self.realDirectory(job(id))
                 if rmdir(job(id).path) != 0 { outstanding = true }
                 continue
             }
-            let wallIntersects = intent.start < end && start < intent.end
+            let elapsedIntersects = intent.start < end && start < intent.end
             guard let clock, clock.date == end, clock.nanos >= 300_000_000_000, let timing = intent.privacySampleMap,
                   let cut = timing.frames(in: (clock.nanos - 300_000_000_000)..<clock.nanos, boot: clock.boot, frameCount: intent.proof.samples.sampleCount) else {
-                if wallIntersects { outstanding = true }
+                if elapsedIntersects || intent.erasingInterval != nil { outstanding = true }
                 continue
             }
             guard !cut.isEmpty else { continue }
-            // Nothing from an intersecting capture may be retired on timestamps or raw zero alone.
-            // Straddlers and incomplete AAC survive for exact replacement and anchor publication.
-            guard cut == 0..<intent.proof.samples.sampleCount, let digest = intent.sha256,
-                  let captured = try? Self.bytes(media(id)).0, Self.digest(captured) == digest,
-                  (try? ExactAudioDecoder.hasDigitalZeroPCM(captured, expectedFrames: intent.proof.samples.sampleCount)) == true else {
-                outstanding = true
-                continue
-            }
-            let dir = open(job(id).path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard dir >= 0 else { throw BlankStorageError.unavailable }
-            defer { close(dir) }
-            for name in ["clone.m4a", "capture.m4a", "intent.json"] {
-                var item = stat()
-                if fstatat(dir, name, &item, AT_SYMLINK_NOFOLLOW) != 0 {
-                    guard errno == ENOENT else { throw BlankStorageError.unsafe }
-                    continue
+            do {
+                guard let interval, let reconcile, intent.erasingInterval == nil || intent.erasingInterval == interval,
+                      intent.proof.covers(track: intent.proof.track, frames: intent.proof.samples.sampleCount,
+                                          ranges: [.init(source: intent.proof.samples, batchStartSample: 0)]) else {
+                    throw BlankStorageError.privacyPending
                 }
-                guard item.st_mode & S_IFMT == S_IFREG, item.st_uid == geteuid(), unlinkat(dir, name, 0) == 0 else {
-                    throw BlankStorageError.unsafe
+                if intent.erasingInterval == nil {
+                    // The encoder may have finished just before a crash, before stage() could store the hash.
+                    let prepared = try stage(id, anchors: [:])
+                    intent = try load(id)
+                    guard prepared.sha256 == intent.sha256 else { throw BlankStorageError.unsafe }
+                    intent.erasingInterval = interval
+                    try save(intent)
                 }
-            }
-            guard fsync(dir) == 0, rmdir(job(id).path) == 0 else { throw BlankStorageError.unavailable }
+                guard let digest = intent.sha256, let byteCount = intent.encodedSize, byteCount > 0 else { throw BlankStorageError.privacyPending }
+                let value = Pending(id: id, relativePath: intent.relativePath, bytes: byteCount, start: intent.start, end: intent.end,
+                                    proof: intent.proof, sha256: digest, privacySampleMap: timing)
+                try await reconcile(.init(recording: value, storage: self, interval: interval))
+                let names = try FileManager.default.contentsOfDirectory(atPath: job(id).path)
+                guard names == ["intent.json"], unlink(job(id).appendingPathComponent("intent.json").path) == 0 else { throw BlankStorageError.unsafe }
+                try Self.sync(job(id), directory: true)
+                guard rmdir(job(id).path) == 0 else { throw BlankStorageError.unavailable }
+            } catch is CancellationError { throw CancellationError() }
+            catch { outstanding = true }
         }
         try Self.sync(directory, directory: true)
         if outstanding { throw BlankStorageError.privacyPending }
+    }
+
+    fileprivate func erasureBytes(_ recording: Pending, interval: UUID) throws -> Data {
+        let intent = try load(recording.id)
+        guard intent.erasingInterval == interval, intent.sha256 == recording.sha256, intent.proof == recording.proof else { throw BlankStorageError.unsafe }
+        // The private capture can be gone after an interrupted retirement. Only the published native mapping can authorise finishing that case.
+        let original = try Self.bytes(media(recording.id)).0
+        guard Self.digest(original) == recording.sha256, try ExactAudioDecoder.hasDigitalZeroPCM(original, expectedFrames: recording.proof.samples.sampleCount) else {
+            throw BlankStorageError.unsafe
+        }
+        return original
+    }
+
+    fileprivate func removeErasureAliases(_ recording: Pending, interval: UUID) throws {
+        let intent = try load(recording.id)
+        guard intent.erasingInterval == interval, intent.sha256 == recording.sha256, intent.proof == recording.proof else { throw BlankStorageError.unsafe }
+        let privateFolder = job(recording.id)
+        let publicURL = try safePublic(intent.relativePath)
+        let names = [media(recording.id), privateFolder.appendingPathComponent("clone.m4a"), publicURL]
+        struct File {
+            let url: URL
+            let fd: Int32
+            let info: stat
+        }
+        var files = [File]()
+        defer { for file in files { close(file.fd) } }
+        for name in names {
+            let fd = open(name.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            if fd < 0 {
+                guard errno == ENOENT else { throw BlankStorageError.unsafe }
+                continue
+            }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                  info.st_size > 0, info.st_size <= Self.maximumBytes else {
+                close(fd); throw BlankStorageError.unsafe
+            }
+            let sameInode = files.contains { $0.info.st_dev == info.st_dev && $0.info.st_ino == info.st_ino }
+            guard sameInode || flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw BlankStorageError.unsafe }
+            files.append(.init(url: name, fd: fd, info: info))
+            let bytes = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: Int(info.st_size) + 1) ?? Data()
+            guard bytes.count == info.st_size, Self.digest(bytes) == recording.sha256 else { throw BlankStorageError.unsafe }
+        }
+        // Unknown hardlinks or readers retain all known references for the next reconciliation.
+        for file in files {
+            let count = files.filter { $0.info.st_dev == file.info.st_dev && $0.info.st_ino == file.info.st_ino }.count
+            guard Int(file.info.st_nlink) == count else { throw BlankStorageError.unsafe }
+        }
+        for file in files where file.url != publicURL {
+            var named = stat()
+            guard lstat(file.url.path,&named) == 0, named.st_dev == file.info.st_dev, named.st_ino == file.info.st_ino,
+                  named.st_size == file.info.st_size, unlink(file.url.path) == 0 else { throw BlankStorageError.unsafe }
+        }
+        try Self.sync(privateFolder, directory: true)
     }
 
     private func available() -> Int64? {
@@ -259,6 +338,7 @@ struct VerifiedBlankAudioStore {
     /// After the recording and its manifest commit, retire only private names.
     func finish(_ value: Pending) throws -> VerifiedBlankStorageReceipt {
         let intent = try load(value.id)
+        guard intent.erasingInterval == nil else { throw BlankStorageError.privacyPending }
         let dest = try safePublic(intent.relativePath), final = try Self.bytes(dest)
         guard intent.relativePath == value.relativePath, intent.sha256 == Self.digest(final.0) else { throw BlankStorageError.unsafe }
         let privateDir = job(value.id), before = available()

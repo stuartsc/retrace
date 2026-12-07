@@ -15,13 +15,18 @@ extension ServiceContainer {
         }
         do {
             if !current.verifiedLocalParts.contains(.stagedAudio) {
-                try await AudioSegmentWriter(storageRoot:root).erasePendingBlankIntervals(from:current.interval.start,
-                    to:current.interval.clickedAt,clock:clock)
+                try await AudioSegmentWriter(storageRoot: root).erasePendingBlankIntervals(from: current.interval.start,
+                    to: current.interval.clickedAt, clock: clock, interval: id) { file in
+                    guard let clock else { throw AudioPrivacyIntervalError.conflict }
+                    let media = try await self.registeredAudioReader()
+                    try await media.reconcileStagedBlank(file, interval: id, click: clock, database: self.database)
+                }
                 await note(.stagedAudio,"private staging checked after capture drained")
             }
         } catch {}
         guard let clock else { return }
-        let covered = current.interval.mediaCoverageReady && current.remainingMediaPaths==0
+        guard let progress = try? await database.audioPrivacyProgress(id: id), progress.verifiedLocalParts.contains(.stagedAudio) else { return }
+        let covered = progress.interval.mediaCoverageReady && progress.remainingMediaPaths == 0
         let ranges: [NativeAudioSampleRange]
         do {
             var collected: [NativeAudioSampleRange]=[], cursor: Int64=0

@@ -261,9 +261,10 @@ public actor AudioSegmentWriter {
         VerifiedBlankAudioStore(root: storageRoot).pending(anchors: blankAnchors)
     }
 
-    public func erasePendingBlankIntervals(from start: Date, to end: Date, clock: AudioPrivacyInstant? = nil) throws {
+    public func erasePendingBlankIntervals(from start: Date, to end: Date, clock: AudioPrivacyInstant? = nil, interval: UUID? = nil,
+          reconcile: (@Sendable (StagedBlankErasure) async throws -> Void)? = nil) async throws {
         blankAnchors.removeAll()
-        try VerifiedBlankAudioStore(root: storageRoot).erasePending(from: start, to: end, clock: clock)
+        try await VerifiedBlankAudioStore(root: storageRoot).erasePending(from: start, to: end, clock: clock, interval: interval, reconcile: reconcile)
     }
 
     public func publishRegisteredBlank(_ recording: ProspectiveBlankRecording) throws {

@@ -908,7 +908,8 @@ public actor AppCoordinator {
                 lastInterval = interval.id
                 if !interval.mediaCoverageReady { _ = try await services.database.prepareAudioPrivacyMedia(id: interval.id) }
                 if interval.state == .deletedInterval {
-                    if !current.remoteReceived, let peer = current.remotePeer, let settings = companionSettingsOwner,
+                    if !current.remoteReceived, current.verifiedLocalParts.contains(.stagedAudio), current.interval.mediaCoverageReady,
+                       current.remainingMediaPaths == 0, let peer = current.remotePeer, let settings = companionSettingsOwner,
                        let store = try? await services.database.activityStoreID(),
                        let cuts = try? await services.database.compactErasedSourceSamples(interval.id),
                        let whole = try? await services.database.erasedWholeAudioObjects(interval.id),
