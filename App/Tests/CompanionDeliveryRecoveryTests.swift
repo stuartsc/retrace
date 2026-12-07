@@ -182,6 +182,39 @@ final class CompanionDeliveryRecoveryTests: XCTestCase {
         }
     }
 
+    func testPagingPastANewerRecordingFollowsQualityPromotedBehindTheReadingPosition() async throws {
+        let fixture = try await Fixture.make()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let rows = try await fixture.insertRows()
+        let plan = try CompanionBatchPlan(manifest: fixture.manifest, records: rows, nativeStoreID: fixture.native, enrollmentID: UUID())
+        let transport = RecoveryResultTransport(repair: .accepted)
+        let db = CompanionDeliveryDatabase(databasePath: fixture.root.appendingPathComponent("pages.db").path, nativeStoreID: fixture.native)
+        try await db.initialize()
+        func retain(_ request: CompanionJobRequest) async throws -> String {
+            let bytes = try CompanionWire.encode(request), id = CompanionWire.digest(bytes)
+            try await transport.publishJob(id: id, data: bytes)
+            let value = try await transport.result(id: id)
+            let result = try XCTUnwrap(value)
+            try await db.importLegacy(requestPayload: bytes, resultPayload: result, stage: .imported)
+            return id
+        }
+        let old = plan.request(window: fixture.identity(start: 0, count: 32000), byteCount: fixture.bytes.count)
+        let newer = plan.request(window: fixture.identity(start: 32000, count: 32000), byteCount: fixture.bytes.count)
+        let oldID = try await retain(old), newerID = try await retain(newer)
+        let start = plan.identity.approximateOrigin.addingTimeInterval(-1), end = start.addingTimeInterval(10)
+        let first = try await db.speakerPage(from: start, to: end, limit: 1)
+        XCTAssertEqual(first.records.map(\.jobID), [newerID])
+        let cursor = try XCTUnwrap(first.nextCursor)
+        var repair = old; repair.processingStage = .repair
+        repair.repairBaselineSHA256 = CompanionWire.digest(Data("Authored refinement".utf8))
+        try await db.acknowledgeWithRepair(qualityID: oldID, payload: CompanionWire.encode(repair))
+        let acceptedID = try await retain(repair)
+        let next = try await db.speakerPage(from: start, to: end, before: cursor, limit: 1)
+        XCTAssertEqual(next.records.map(\.jobID), [acceptedID])
+        XCTAssertNil(next.nextCursor)
+        try await db.close(); try await fixture.close()
+    }
+
     func testLegacyFileMigrationPreservesImportedBytesAndDoesNotRepeatImport() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

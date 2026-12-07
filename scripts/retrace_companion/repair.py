@@ -2,12 +2,22 @@
 
 import math
 import re
+import unicodedata
 
 
 _CRITICAL = re.compile(
-    r"[$£€]?\d+(?:[.,]\d+)*|\b(?:no|not|never|without|cannot|can't|don't|didn't|(?:dis)?approv(?:e[ds]?|ing|al))\b",
+    r"[$£€¥%]|\d+(?:[.,]\d+)*|\b(?:no|not|never|neither|nor|without|cannot|\w+n't|"
+    r"(?:dis)?approv(?:e[ds]?|ing|al)|zero|oh|nought|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
+    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion|"
+    r"half|quarter|minus|plus|point|per\s+cent|percent|dollars?|cents?|pounds?|euros?|AUD|USD|GBP|EUR)\b",
     re.I,
 )
+
+
+def critical_tokens(text):
+    canonical = unicodedata.normalize("NFKC", text).casefold().replace("’", "'").replace("ʼ", "'")
+    return _CRITICAL.findall(canonical)
 
 
 def overlaps(turns):
@@ -26,7 +36,7 @@ def overlaps(turns):
 def preview_disagrees(preview, quality):
     if not preview or not quality:
         return False
-    if _CRITICAL.findall(preview.lower()) != _CRITICAL.findall(quality.lower()):
+    if critical_tokens(preview) != critical_tokens(quality):
         return True
     # Compare words only when preview and quality cover exactly the same recording.
     pattern = r"[\w’']+"
@@ -75,15 +85,12 @@ def accept_repair(original, candidate, original_score=None, candidate_score=None
             and candidate_score > -1
         )
     # Model confidence is not evidence that a changed number/negation is correct.
-    if _CRITICAL.findall(before.lower()) != _CRITICAL.findall(after.lower()):
+    if critical_tokens(before) != critical_tokens(after):
         return False
     if len(after.split()) < 0.8 * len(before.split()):
         return False
+    if not all(type(score) in (float, int) and math.isfinite(score) for score in (original_score, candidate_score)):
+        return False
     if candidate.get("unplacedWords", 0) < original.get("unplacedWords", 0):
-        return True
-    return (
-        isinstance(original_score, (float, int))
-        and isinstance(candidate_score, (float, int))
-        and math.isfinite(candidate_score)
-        and candidate_score > original_score + 0.1
-    )
+        return candidate_score >= original_score
+    return candidate_score > original_score + 0.1

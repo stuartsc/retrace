@@ -65,3 +65,12 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(review_reasons(ordinary, -.4, preview="Send it to Stewart"), ["disagreement", "lowConfidence"])
         self.assertNotIn("disagreement", review_reasons(ordinary, preview="send it to stuart"))
         self.assertFalse(accept_repair(ordinary, dict(ordinary), -2, -.1))
+
+    def test_acoustic_retry_preserves_typographic_negations_spoken_values_and_currency(self):
+        for old, changed in (("We can’t approve the payment", "We can approve the payment"),
+                             ("transfer fifteen thousand dollars", "transfer fifty thousand dollars"),
+                             ("send one hundred euros", "send one hundred dollars"),
+                             ("They won’t confirm", "They will confirm")):
+            self.assertFalse(accept_repair({"text": old, "unplacedWords": 1}, {"text": changed, "unplacedWords": 0}, -.6, -.1))
+        self.assertFalse(accept_repair({"text":"release the parcel", "unplacedWords": 1},
+                                       {"text":"release the marble", "unplacedWords": 0}, -.2, -2))

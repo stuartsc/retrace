@@ -237,7 +237,10 @@ public actor CompanionDeliveryDatabase {
         let upper: Int64
         if let before { upper = before.maximumSequence } else { upper = try scalar("SELECT COALESCE(MAX(sequence),0) FROM receipts") }
         var predicate = "WHERE j.kind='speaker' AND j.stage IN ('imported','acknowledged') AND j.import_sequence<=? AND j.source_start>=? AND j.source_start<=? AND j.source_end>=?"
-        predicate += try currentSpeakerFilter()
+        let hasLinks = try scalar("SELECT count(*) FROM sqlite_master WHERE name='speaker_refinements'") != 0
+        if hasLinks {
+            predicate += " AND NOT EXISTS(SELECT 1 FROM speaker_refinements f WHERE f.repair_id=j.id)"
+        }
         var bindings: [Binding] = [.integer(upper), .real(from.timeIntervalSince1970 - 60), .real(to.timeIntervalSince1970), .real(from.timeIntervalSince1970)]
         if let before { predicate += " AND (j.source_start,j.id)<(?,?)"; bindings += [.real(before.beforeSourceStart), .text(before.beforeID)] }
         var records = try rows(predicate, bindings, limit: limit + 1, order: "j.source_start DESC,j.id DESC", index: "jobs_speaker_time")
@@ -249,6 +252,19 @@ public actor CompanionDeliveryDatabase {
             guard sqlite3_step(s) == SQLITE_ROW else { throw CompanionError.unavailable }
             next = .init(catalogID: catalogID, nativeStoreID: nativeStoreID, from: from, to: to,
                 maximumSequence: upper, beforeSourceStart: sqlite3_column_double(s, 0), beforeID: last.jobID)
+        }
+        if hasLinks {
+            // Page on the original conversation's stable sequence and sort key, even when a
+            // better revision arrives between pages. Revalidate its current bytes on read.
+            records = try records.map { original in
+                let statement = try prepare("SELECT repair_id FROM speaker_refinements WHERE quality_id=? AND accepted=1", [.text(original.jobID)])
+                defer { sqlite3_finalize(statement) }
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { return original }
+                guard status == SQLITE_ROW, let replacement = try record(jobID: text(statement, 0), includeResult: false),
+                      [.imported, .acknowledged].contains(replacement.stage) else { throw CompanionError.staleEvidence }
+                return replacement
+            }
         }
         try Task.checkCancellation(); return .init(records: records, nextCursor: next)
     }
