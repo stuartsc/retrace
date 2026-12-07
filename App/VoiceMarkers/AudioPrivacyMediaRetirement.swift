@@ -8,8 +8,9 @@ extension MarkerAudioMediaService {
     /// Exclusive source-owner path for a durable, confirmed erasure. Only verified surviving samples are registered.
     func reconcilePrivacyFile(_ work: AudioPrivacyMediaWork, interval: UUID, click: AudioPrivacyInstant,
                               database: DatabaseManager) async throws {
-        guard let original = try await markers.audioManifest(relativePath: work.original) else { throw MarkerAudioMediaError.incompleteCoverage }
-        try await reconcilePrivacyFile(work, interval: interval, click: click, original: original, staging: nil, database: database)
+        guard try await !database.isPrivateStagedErasure(work.original),
+              let original = try await markers.audioManifest(relativePath: work.original) else { throw MarkerAudioMediaError.incompleteCoverage }
+        try await reconcilePrivacyFile(work, interval: interval, click: click, original: original, staging: nil, joint: nil, database: database)
     }
 
     /// Adopts the proven private capture directly into the confirmed erasure. The private AAC never needs a public link.
@@ -26,19 +27,40 @@ extension MarkerAudioMediaService {
                 throw MarkerAudioMediaError.invalidMedia
             }
         }
-        let work = try await database.reserveStagedBlankErasure(interval, captureID: capture.id, original: original)
-        try await reconcilePrivacyFile(work, interval: interval, click: click, original: original, staging: staging, database: database)
+        let requested = try await database.reserveStagedBlankErasure(interval, captureID: capture.id, original: original)
+        let cuts = try await database.stagedBlankPrivacyCuts(for: interval, original: original)
+        guard let leader = cuts.members.first, cuts.members.contains(where: { $0.id == interval && $0.click == click }),
+              cuts.members.contains(where: { $0.id == staging.journalInterval }) else { throw MarkerAudioMediaError.incompleteCoverage }
+        var works: [AudioPrivacyMediaWork] = []
+        for member in cuts.members {
+            if member.id == interval { works.append(requested) }
+            else { works.append(try await database.reserveStagedBlankErasure(member.id, captureID: capture.id, original: original)) }
+        }
+        guard let work = works.first else { throw MarkerAudioMediaError.incompleteCoverage }
+        try await reconcilePrivacyFile(work, interval: leader.id, click: leader.click, original: original, staging: staging, joint: (cuts, works), database: database)
     }
 
     private func reconcilePrivacyFile(_ work: AudioPrivacyMediaWork, interval: UUID, click: AudioPrivacyInstant,
-                                      original: AudioMediaManifest, staging: StagedBlankErasure?, database: DatabaseManager) async throws {
+                                      original: AudioMediaManifest, staging: StagedBlankErasure?, joint: (StagedBlankPrivacyCuts, [AudioPrivacyMediaWork])?,
+                                      database: DatabaseManager) async throws {
         guard click == (try await database.privacyMediaClock(interval)), click.nanos >= 300_000_000_000, original.nativeStoreID == (try await nativeStoreID()), let timing = original.privacySampleMap,
               let cut = timing.frames(in: (click.nanos - 300_000_000_000)..<click.nanos, boot: click.boot,
                                       frameCount: original.frameCount), !cut.isEmpty else { throw MarkerAudioMediaError.incompleteCoverage }
         let root = self.root
         let folder = (work.original as NSString).deletingLastPathComponent
         let relative = folder + "/" + work.newID.uuidString.lowercased() + ".m4a"
-        let full = cut.lowerBound == 0 && cut.upperBound == original.frameCount
+        let cuts = joint?.0.removed ?? [cut]
+        let erased = joint?.0.removedFrames ?? Int64(cut.count)
+        let full = erased == original.frameCount
+        if let joint {
+            // An abandoned candidate from a different cut can contain one of the newly hidden
+            // intervals. Only the verified union generation may remain when we acknowledge retirement.
+            for unused in joint.1.dropFirst(full ? 0 : 1) {
+                var info = stat()
+                let url = root.appendingPathComponent(folder).appendingPathComponent(unused.newID.uuidString.lowercased() + ".m4a")
+                guard lstat(url.path, &info) != 0, errno == ENOENT else { throw MarkerAudioMediaError.invalidMedia }
+            }
+        }
         if work.stage == "reserved" {
             let bytes = try staging?.verifiedOriginal() ?? Self.readBytes(relativePath: original.relativePath, root: root)
             guard Self.hash(bytes) == original.sha256 else { throw MarkerAudioMediaError.invalidMedia }
@@ -46,7 +68,7 @@ extension MarkerAudioMediaService {
             if full {
                 _ = try ExactAudioDecoder.decode(aac: bytes, expectedFrames: original.frameCount)
             } else {
-                let staged = try AudioMediaReplacementWriter.stage(original: bytes, manifest: original, removing: cut,
+                let staged = try AudioMediaReplacementWriter.stage(original: bytes, manifest: original, removing: cuts,
                     newMediaID: work.newID, directory: root.appendingPathComponent(folder), recoverVerifiedPublication: true)
                 var zero: OriginalZeroAudioCoverage?
                 if let proof = original.originalZeroCoverage, staged.sourceRanges.count == 1, let remaining = staged.sourceRanges.first,
@@ -59,19 +81,22 @@ extension MarkerAudioMediaService {
                     privacySampleMap: timing.retaining(staged.retained.map(\.original)))
                 if let replacement { _ = try await markers.registerAudioManifest(replacement) }
             }
-            try await database.publishPrivacyMapping(interval, work: work, original: original, replacement: replacement)
+            if let joint { try await database.publishStagedPrivacyCuts(joint.0, works: joint.1, original: original, replacement: replacement) }
+            else { try await database.publishPrivacyMapping(interval, work: work, original: original, replacement: replacement) }
         }
         if !full {
             guard let replacement = try await markers.audioManifest(relativePath: relative), replacement.id == work.newID,
-                  replacement.frameCount == original.frameCount - Int64(cut.count), replacement.source == original.source,
+                  replacement.frameCount == original.frameCount - erased, replacement.source == original.source,
                   try Self.digest(relativePath: relative, root: root) == replacement.sha256 else { throw MarkerAudioMediaError.invalidMedia }
             try await database.registerAudioPrivacyClock(replacement)
         }
-        try await database.retirePrivacyMedia(interval, work: work, original: original) {
+        let remove: @Sendable () throws -> Void = {
             guard !RetracePlaybackGate.shared.isSuppressed else { throw MarkerAudioMediaError.unavailable }
             if let staging { try staging.retireOriginalAliases() }
             else { try Self.unlinkPrivateOriginal(original, root: root) }
         }
+        if let joint { try await database.retireStagedPrivacyCuts(joint.0, works: joint.1, original: original, remove: remove) }
+        else { try await database.retirePrivacyMedia(interval, work: work, original: original, remove: remove) }
     }
 
     private static func unlinkPrivateOriginal(_ manifest: AudioMediaManifest, root: URL) throws {

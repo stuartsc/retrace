@@ -42,10 +42,14 @@ public enum AudioMediaReplacementWriter {
     /// directory. No media database is opened and no original is removed or overwritten.
     public static func stage(original: Data, manifest: AudioMediaManifest, removing cut: Range<Int64>,
                              newMediaID: UUID, directory: URL, recoverVerifiedPublication: Bool = false) throws -> AudioMediaReplacementReceipt {
+        try stage(original: original, manifest: manifest, removing: [cut], newMediaID: newMediaID, directory: directory, recoverVerifiedPublication: recoverVerifiedPublication)
+    }
+
+    public static func stage(original: Data, manifest: AudioMediaManifest, removing cuts: [Range<Int64>],
+                             newMediaID: UUID, directory: URL, recoverVerifiedPublication: Bool = false) throws -> AudioMediaReplacementReceipt {
         try Task.checkCancellation()
         guard newMediaID != manifest.id, manifest.source.isNativeCaptureTrack, manifest.sampleRate == 16_000,
-              (1...1_920_000).contains(manifest.frameCount), !cut.isEmpty, cut.lowerBound >= 0,
-              cut.upperBound <= manifest.frameCount, cut.count < manifest.frameCount else {
+              (1...1_920_000).contains(manifest.frameCount), (1...64).contains(cuts.count) else {
             throw AudioMediaReplacementError.invalidRange
         }
         guard (1...16 * 1_024 * 1_024).contains(original.count), digest(original) == manifest.sha256 else {
@@ -53,11 +57,20 @@ public enum AudioMediaReplacementWriter {
         }
         var kept: [RetainedAudioFileRange] = []
         var length: Int64 = 0
-        for span in [0..<cut.lowerBound, cut.upperBound..<manifest.frameCount] where !span.isEmpty {
+        var cursor: Int64 = 0
+        func keep(_ span: Range<Int64>) {
+            guard !span.isEmpty else { return }
             let end = length + Int64(span.count)
             kept.append(.init(original: span, replacement: length..<end))
             length = end
         }
+        for cut in cuts {
+            guard !cut.isEmpty, cursor <= cut.lowerBound, cut.upperBound <= manifest.frameCount else { throw AudioMediaReplacementError.invalidRange }
+            keep(cursor..<cut.lowerBound)
+            cursor = cut.upperBound
+        }
+        keep(cursor..<manifest.frameCount)
+        guard length > 0 else { throw AudioMediaReplacementError.invalidRange }
         let mappings = try retainedMappings(manifest, kept: kept)
         let decoded = try ExactAudioDecoder.canonical24(original, expectedFrames: manifest.frameCount)
         var surviving = Data()

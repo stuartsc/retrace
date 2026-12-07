@@ -99,55 +99,58 @@ extension DatabaseManager {
 
     public func publishPrivacyMapping(_ id: UUID, work: AudioPrivacyMediaWork, original: AudioMediaManifest,
                                       replacement: AudioMediaManifest?) throws {
-        guard let db = getConnection(), let interval = try AudioPrivacySQL.get(db,id: id), interval.state == .deletedInterval,
+        guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
+        try AudioPrivacySQL.transaction(db) { try writePrivacyMapping(id, work: work, original: original, replacement: replacement, db: db) }
+    }
+
+    func writePrivacyMapping(_ id: UUID, work: AudioPrivacyMediaWork, original: AudioMediaManifest, replacement: AudioMediaManifest?, db: OpaquePointer) throws {
+        guard let interval = try AudioPrivacySQL.get(db,id: id), interval.state == .deletedInterval,
               original.relativePath == work.original, replacement.map({ $0.id == work.newID && $0.nativeStoreID == original.nativeStoreID && $0.source == original.source }) ?? true
         else { throw AudioPrivacyIntervalError.conflict }
         let result = replacement.map { [$0.relativePath, $0.id.uuidString] } ?? ["",""]
-        try AudioPrivacySQL.transaction(db) {
-            guard let click = try privacyMediaClock(id), let timing = original.privacySampleMap,
-                  let cut = timing.frames(in: (click.nanos - 300_000_000_000)..<click.nanos, boot: click.boot,
-                                         frameCount: original.frameCount), !cut.isEmpty else { throw AudioPrivacyIntervalError.conflict }
-            try recordErasedSamples(id: id, original: original, click: click, cut: cut, db: db)
-            try PipelineSQL.execute(db, """
-                CREATE TABLE IF NOT EXISTS retrace_audio_erasure_playback(row_id INTEGER PRIMARY KEY,interval_id TEXT NOT NULL,
-                old_path TEXT NOT NULL,new_path TEXT NOT NULL,sha TEXT NOT NULL,frames INTEGER NOT NULL,
-                UNIQUE(interval_id,old_path))
-                """)
-            if let replacement, let clock = try privacyMediaClock(id), let packetMap = replacement.privacySampleMap,
-               let first = packetMap.packets.first, let last = packetMap.packets.last {
-                guard first.frame == 0, last.frame + last.count == replacement.frameCount, first.nanos <= UInt64(Int64.max),
-                      last.nanos <= UInt64(Int64.max) - UInt64(last.count)*62_500 else { throw AudioPrivacyIntervalError.conflict }
-                let lower = first.nanos, upper = last.nanos + UInt64(last.count)*62_500
-                let cutoff = clock.nanos - 300_000_000_000
-                guard upper <= cutoff || lower >= clock.nanos else { throw AudioPrivacyIntervalError.conflict }
-                let time: (UInt64) -> Double = { value in clock.date.timeIntervalSince1970 + Double(Int64(value) - Int64(clock.nanos))/1_000_000_000 }
-                var lowerMS = Int64((time(lower)*1_000).rounded(.down)), upperMS = Int64((time(upper)*1_000).rounded(.down))
-                if upper <= cutoff { upperMS = min(upperMS,Int64((interval.start.timeIntervalSince1970*1_000).rounded(.down))) }
-                else { lowerMS = max(lowerMS,Int64((clock.date.timeIntervalSince1970*1_000).rounded(.up))) }
-                guard lowerMS < upperMS else { throw AudioPrivacyIntervalError.conflict }
-                let prior = try PipelineSQL.integers(db, "SELECT row_id FROM retrace_audio_erasure_playback WHERE interval_id=? AND old_path=?",
-                                                     [.text(id.uuidString),.text(original.relativePath)])
-                if prior.isEmpty {
-                    let blank = replacement.originalZeroCoverage?.covers(track: replacement.source, frames: replacement.frameCount, ranges: replacement.sourceRanges) == true
-                    try PipelineSQL.execute(db, """
-                        INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcription_pass,pipeline_version,transcript_status,audio_variant,quality_flags)
-                        VALUES('',?,?,?,?,1,?,?,'raw',nullif(?,''))
-                        """,[.integer(lowerMS),.integer(upperMS),.text(original.source.rawValue),.text(replacement.relativePath),.integer(Int64(CURRENT_PIPELINE_VERSION)),
-                             .text(blank ? "transcribed" : "pending"),.text(blank ? AudioPreparationMetadata.verifiedBlank : "")])
-                    let rowID = sqlite3_last_insert_rowid(db)
-                    try PipelineSQL.execute(db,"INSERT INTO retrace_audio_erasure_playback VALUES(?,?,?,?,?,?)",
-                                            [.integer(rowID),.text(id.uuidString),.text(original.relativePath),.text(replacement.relativePath),
-                                             .text(replacement.sha256),.integer(replacement.frameCount)])
-                }
+        guard let click = try privacyMediaClock(id), let timing = original.privacySampleMap,
+              let cut = timing.frames(in: (click.nanos - 300_000_000_000)..<click.nanos, boot: click.boot,
+                                     frameCount: original.frameCount), !cut.isEmpty else { throw AudioPrivacyIntervalError.conflict }
+        try recordErasedSamples(id: id, original: original, click: click, cut: cut, db: db)
+        try PipelineSQL.execute(db, """
+            CREATE TABLE IF NOT EXISTS retrace_audio_erasure_playback(row_id INTEGER PRIMARY KEY,interval_id TEXT NOT NULL,
+            old_path TEXT NOT NULL,new_path TEXT NOT NULL,sha TEXT NOT NULL,frames INTEGER NOT NULL,
+            UNIQUE(interval_id,old_path))
+            """)
+        if let replacement, let clock = try privacyMediaClock(id), let packetMap = replacement.privacySampleMap,
+           let first = packetMap.packets.first, let last = packetMap.packets.last {
+            guard first.frame == 0, last.frame + last.count == replacement.frameCount, first.nanos <= UInt64(Int64.max),
+                  last.nanos <= UInt64(Int64.max) - UInt64(last.count)*62_500 else { throw AudioPrivacyIntervalError.conflict }
+            let lower = first.nanos, upper = last.nanos + UInt64(last.count)*62_500
+            let cutoff = clock.nanos - 300_000_000_000
+            guard upper <= cutoff || lower >= clock.nanos else { throw AudioPrivacyIntervalError.conflict }
+            let time: (UInt64) -> Double = { value in clock.date.timeIntervalSince1970 + Double(Int64(value) - Int64(clock.nanos))/1_000_000_000 }
+            var lowerMS = Int64((time(lower)*1_000).rounded(.down)), upperMS = Int64((time(upper)*1_000).rounded(.down))
+            if upper <= cutoff { upperMS = min(upperMS,Int64((interval.start.timeIntervalSince1970*1_000).rounded(.down))) }
+            else { lowerMS = max(lowerMS,Int64((clock.date.timeIntervalSince1970*1_000).rounded(.up))) }
+            guard lowerMS < upperMS else { throw AudioPrivacyIntervalError.conflict }
+            let prior = try PipelineSQL.integers(db, "SELECT row_id FROM retrace_audio_erasure_playback WHERE interval_id=? AND old_path=?",
+                                                 [.text(id.uuidString),.text(original.relativePath)])
+            if prior.isEmpty {
+                let blank = replacement.originalZeroCoverage?.covers(track: replacement.source, frames: replacement.frameCount, ranges: replacement.sourceRanges) == true
+                try PipelineSQL.execute(db, """
+                    INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcription_pass,pipeline_version,transcript_status,audio_variant,quality_flags)
+                    VALUES('',?,?,?,?,1,?,?,'raw',nullif(?,''))
+                    """,[.integer(lowerMS),.integer(upperMS),.text(original.source.rawValue),.text(replacement.relativePath),.integer(Int64(CURRENT_PIPELINE_VERSION)),
+                         .text(blank ? "transcribed" : "pending"),.text(blank ? AudioPreparationMetadata.verifiedBlank : "")])
+                let rowID = sqlite3_last_insert_rowid(db)
+                try PipelineSQL.execute(db,"INSERT INTO retrace_audio_erasure_playback VALUES(?,?,?,?,?,?)",
+                                        [.integer(rowID),.text(id.uuidString),.text(original.relativePath),.text(replacement.relativePath),
+                                         .text(replacement.sha256),.integer(replacement.frameCount)])
             }
-            try PipelineSQL.execute(db, """
-            UPDATE retrace_audio_erasure_files SET stage='published',original_sha=?,replacement_path=?,replacement_id=?
-            WHERE interval_id=? AND path=? AND new_id=? AND stage IN ('reserved','published')
-            AND (original_sha IS NULL OR (original_sha=? AND replacement_path=? AND replacement_id=?))
-            """, [.text(original.sha256),.text(result[0]),.text(result[1]),.text(id.uuidString),.text(work.original),
-                  .text(work.newID.uuidString),.text(original.sha256),.text(result[0]),.text(result[1])])
-        guard sqlite3_changes(db)==1 else { throw AudioPrivacyIntervalError.conflict }
         }
+        try PipelineSQL.execute(db, """
+        UPDATE retrace_audio_erasure_files SET stage='published',original_sha=?,replacement_path=?,replacement_id=?
+        WHERE interval_id=? AND path=? AND new_id=? AND stage IN ('reserved','published')
+        AND (original_sha IS NULL OR (original_sha=? AND replacement_path=? AND replacement_id=?))
+        """, [.text(original.sha256),.text(result[0]),.text(result[1]),.text(id.uuidString),.text(work.original),
+              .text(work.newID.uuidString),.text(original.sha256),.text(result[0]),.text(result[1])])
+        guard sqlite3_changes(db)==1 else { throw AudioPrivacyIntervalError.conflict }
     }
 
     /// File removal holds BEGIN IMMEDIATE. The unlink callback verifies the old inode and bytes. Retrying
@@ -155,62 +158,65 @@ extension DatabaseManager {
     public func retirePrivacyMedia(_ id: UUID, work: AudioPrivacyMediaWork, original: AudioMediaManifest,
                                   remove: @Sendable () throws -> Void) throws {
         guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
-        try AudioPrivacySQL.transaction(db) {
-            let key = PipelineSQL.Value.text(id.uuidString), path = PipelineSQL.Value.text(work.original)
-            let owned = try PipelineSQL.integers(db, """
-                SELECT count(*) FROM retrace_audio_erasure_files f JOIN retrace_audio_privacy_interval i ON i.id=f.interval_id
-                WHERE f.interval_id=? AND f.path=? AND f.new_id=? AND f.original_sha=? AND f.stage IN ('published','retired') AND i.state='deleted_interval'
-                """, [key,path,.text(work.newID.uuidString),.text(original.sha256)])
-            guard owned == [1] else { throw AudioPrivacyIntervalError.conflict }
-            // A legacy sentence outside the purge can contain an independent user annotation or
-            // an unmapped pre-cutoff seek. Retain the old inode until that reference is translated.
-            let rowProved = AudioPrivacySQL.provenRow("a", interval: "i.id")
-            let sharedHold = try PipelineSQL.integers(db, """
-                SELECT EXISTS(SELECT 1 FROM retrace_audio_privacy_interval i WHERE i.id!=? AND i.state='held'
-                  AND (i.media_ready=0 OR EXISTS(SELECT 1 FROM retrace_audio_privacy_media m WHERE m.interval_id=i.id AND m.path=?)))
-                """, [key, path])
-            guard sharedHold == [0] else { throw AudioPrivacyIntervalError.conflict }
-            var permittedStatus = """
-                a.transcript_status='pending' OR (a.transcript_status='transcribed' AND a.quality_flags='verified_original_blank_v1' AND EXISTS(
-                    SELECT 1 FROM retrace_audio_erasure_playback v JOIN retrace_audio_erasure_files f ON f.interval_id=i.id
-                    AND f.path=v.new_path AND f.original_sha=v.sha WHERE v.row_id=a.id AND v.new_path=a.audio_path))
-                """
-            if try PipelineSQL.integers(db,"SELECT count(*) FROM sqlite_schema WHERE name='retrace_verified_blank'") == [1] {
-                permittedStatus += """
-                 OR (a.transcript_status='transcribed' AND a.quality_flags='verified_original_blank_v1' AND EXISTS(
-                    SELECT 1 FROM retrace_verified_blank v JOIN retrace_audio_erasure_files f ON f.interval_id=i.id
-                    AND f.path=v.path AND f.original_sha=v.digest WHERE v.row_id=a.id AND v.path=a.audio_path))
-                """
-            }
-            let rawEnvelope = """
-                (a.batch_audio_path IS NULL AND a.text='' AND a.session_id IS NULL AND a.confidence IS NULL
-                 AND a.audio_variant='raw' AND a.transcription_pass=1 AND a.source=? AND (\(permittedStatus))
-                 AND EXISTS(SELECT 1 FROM retrace_audio_erasure_buckets b WHERE b.interval_id=i.id AND b.path=a.audio_path
-                        AND (b.entire=1 OR EXISTS(SELECT 1 FROM retrace_audio_erasure_playback v WHERE v.interval_id=i.id AND v.old_path=b.path))))
-                """
-            let unknownOutside = try PipelineSQL.integers(db, """
-                SELECT EXISTS(SELECT 1 FROM audio_captures a,retrace_audio_privacy_interval i WHERE i.id=?
-                    AND (a.audio_path=? OR a.batch_audio_path=?) AND NOT coalesce((\(rowProved) OR \(rawEnvelope)),0))
-                """,[key,path,path,.text(original.source.rawValue)])
-            guard unknownOutside == [0] else { throw AudioPrivacyIntervalError.conflict }
-            // A raw capture envelope with no words, user changes or independent reference now has
-            // a verified successor row. Retire the obsolete envelope in the same transaction.
-            let envelopes = try PipelineSQL.integers(db, """
-                SELECT a.id FROM audio_captures a,retrace_audio_privacy_interval i WHERE i.id=? AND a.audio_path=? AND \(rawEnvelope) LIMIT 65
-                """,[key,path,.text(original.source.rawValue)])
-            guard envelopes.count <= 64 else { throw AudioPrivacyIntervalError.conflict }
-            if !envelopes.isEmpty {
-                try PipelineSQL.execute(db,"DROP TRIGGER retrace_audio_privacy_delete")
-                let marks = envelopes.map { _ in "?" }.joined(separator: ",")
-                try PipelineSQL.execute(db,"DELETE FROM audio_captures WHERE id IN (\(marks))",envelopes.map(PipelineSQL.Value.integer))
-                try PipelineSQL.execute(db, """
-                    CREATE TRIGGER retrace_audio_privacy_delete BEFORE DELETE ON audio_captures WHEN \(AudioPrivacySQL.blocked("OLD"))
-                    BEGIN SELECT RAISE(ABORT,'Audio privacy interval'); END
-                    """)
-            }
-            try remove()
-            try PipelineSQL.execute(db,"UPDATE retrace_audio_erasure_files SET stage='retired' WHERE interval_id=? AND path=?", [key,path])
+        try AudioPrivacySQL.transaction(db) { try retireMappedRecording(id, work: work, original: original, db: db, remove: remove) }
+    }
+
+    func retireMappedRecording(_ id: UUID, work: AudioPrivacyMediaWork, original: AudioMediaManifest, unionCoversAll: Bool = false,
+                               db: OpaquePointer, remove: @Sendable () throws -> Void) throws {
+        let key = PipelineSQL.Value.text(id.uuidString), path = PipelineSQL.Value.text(work.original)
+        let owned = try PipelineSQL.integers(db, """
+            SELECT count(*) FROM retrace_audio_erasure_files f JOIN retrace_audio_privacy_interval i ON i.id=f.interval_id
+            WHERE f.interval_id=? AND f.path=? AND f.new_id=? AND f.original_sha=? AND f.stage IN ('published','retired') AND i.state='deleted_interval'
+            """, [key,path,.text(work.newID.uuidString),.text(original.sha256)])
+        guard owned == [1] else { throw AudioPrivacyIntervalError.conflict }
+        // A legacy sentence outside the purge can contain an independent user annotation or
+        // an unmapped pre-cutoff seek. Retain the old inode until that reference is translated.
+        let rowProved = AudioPrivacySQL.provenRow("a", interval: "i.id")
+        let sharedHold = try PipelineSQL.integers(db, """
+            SELECT EXISTS(SELECT 1 FROM retrace_audio_privacy_interval i WHERE i.id!=? AND i.state='held'
+              AND (i.media_ready=0 OR EXISTS(SELECT 1 FROM retrace_audio_privacy_media m WHERE m.interval_id=i.id AND m.path=?)))
+            """, [key, path])
+        guard sharedHold == [0] else { throw AudioPrivacyIntervalError.conflict }
+        var permittedStatus = """
+            a.transcript_status='pending' OR (a.transcript_status='transcribed' AND a.quality_flags='verified_original_blank_v1' AND EXISTS(
+                SELECT 1 FROM retrace_audio_erasure_playback v JOIN retrace_audio_erasure_files f ON f.interval_id=i.id
+                AND f.path=v.new_path AND f.original_sha=v.sha WHERE v.row_id=a.id AND v.new_path=a.audio_path))
+            """
+        if try PipelineSQL.integers(db,"SELECT count(*) FROM sqlite_schema WHERE name='retrace_verified_blank'") == [1] {
+            permittedStatus += """
+             OR (a.transcript_status='transcribed' AND a.quality_flags='verified_original_blank_v1' AND EXISTS(
+                SELECT 1 FROM retrace_verified_blank v JOIN retrace_audio_erasure_files f ON f.interval_id=i.id
+                AND f.path=v.path AND f.original_sha=v.digest WHERE v.row_id=a.id AND v.path=a.audio_path))
+            """
         }
+        let rawEnvelope = """
+            (a.batch_audio_path IS NULL AND a.text='' AND a.session_id IS NULL AND a.confidence IS NULL
+             AND a.audio_variant='raw' AND a.transcription_pass=1 AND a.source=? AND (\(permittedStatus))
+             AND EXISTS(SELECT 1 FROM retrace_audio_erasure_buckets b WHERE b.interval_id=i.id AND b.path=a.audio_path
+                    AND (b.entire=1 OR \(unionCoversAll ? "1" : "0") OR EXISTS(SELECT 1 FROM retrace_audio_erasure_playback v WHERE v.interval_id=i.id AND v.old_path=b.path))))
+            """
+        let unknownOutside = try PipelineSQL.integers(db, """
+            SELECT EXISTS(SELECT 1 FROM audio_captures a,retrace_audio_privacy_interval i WHERE i.id=?
+                AND (a.audio_path=? OR a.batch_audio_path=?) AND NOT coalesce((\(rowProved) OR \(rawEnvelope)),0))
+            """,[key,path,path,.text(original.source.rawValue)])
+        guard unknownOutside == [0] else { throw AudioPrivacyIntervalError.conflict }
+        // A raw capture envelope with no words, user changes or independent reference now has
+        // a verified successor row. Retire the obsolete envelope in the same transaction.
+        let envelopes = try PipelineSQL.integers(db, """
+            SELECT a.id FROM audio_captures a,retrace_audio_privacy_interval i WHERE i.id=? AND a.audio_path=? AND \(rawEnvelope) LIMIT 65
+            """,[key,path,.text(original.source.rawValue)])
+        guard envelopes.count <= 64 else { throw AudioPrivacyIntervalError.conflict }
+        if !envelopes.isEmpty {
+            try PipelineSQL.execute(db,"DROP TRIGGER retrace_audio_privacy_delete")
+            let marks = envelopes.map { _ in "?" }.joined(separator: ",")
+            try PipelineSQL.execute(db,"DELETE FROM audio_captures WHERE id IN (\(marks))",envelopes.map(PipelineSQL.Value.integer))
+            try PipelineSQL.execute(db, """
+                CREATE TRIGGER retrace_audio_privacy_delete BEFORE DELETE ON audio_captures WHEN \(AudioPrivacySQL.blocked("OLD"))
+                BEGIN SELECT RAISE(ABORT,'Audio privacy interval'); END
+                """)
+        }
+        try remove()
+        try PipelineSQL.execute(db,"UPDATE retrace_audio_erasure_files SET stage='retired' WHERE interval_id=? AND path=?", [key,path])
     }
 }
 
@@ -269,7 +275,7 @@ extension AudioPrivacySQL {
 }
 
 extension DatabaseManager {
-    private func recordErasedSamples(id: UUID, original: AudioMediaManifest, click: AudioPrivacyInstant,
+    func recordErasedSamples(id: UUID, original: AudioMediaManifest, click: AudioPrivacyInstant,
                                      cut: Range<Int64>, db: OpaquePointer) throws {
         guard let timing = original.privacySampleMap, let mapped = timing.retaining([cut]), let first = mapped.packets.first,
               let last = mapped.packets.last, let whole = timing.packets.first,

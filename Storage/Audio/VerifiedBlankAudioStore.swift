@@ -7,18 +7,18 @@ import Shared
 public struct StagedBlankErasure: Sendable {
     public let recording: ProspectiveBlankRecording
     private let storage: VerifiedBlankAudioStore
-    private let interval: UUID
+    public let journalInterval: UUID
     fileprivate init(recording: ProspectiveBlankRecording, storage: VerifiedBlankAudioStore, interval: UUID) {
         self.recording = recording
         self.storage = storage
-        self.interval = interval
+        self.journalInterval = interval
     }
     public func verifiedOriginal() throws -> Data {
-        try storage.erasureBytes(recording, interval: interval)
+        try storage.erasureBytes(recording, interval: journalInterval)
     }
     /// Called inside the native retirement transaction, after the surviving playback mapping commits.
     public func retireOriginalAliases() throws {
-        try storage.removeErasureAliases(recording, interval: interval)
+        try storage.removeErasureAliases(recording, interval: journalInterval)
     }
 }
 
@@ -270,7 +270,7 @@ struct VerifiedBlankAudioStore: Sendable {
             }
             guard !cut.isEmpty else { continue }
             do {
-                guard let interval, let reconcile, intent.erasingInterval == nil || intent.erasingInterval == interval,
+                guard let interval, let reconcile,
                       intent.proof.covers(track: intent.proof.track, frames: intent.proof.samples.sampleCount,
                                           ranges: [.init(source: intent.proof.samples, batchStartSample: 0)]) else {
                     throw BlankStorageError.privacyPending
@@ -287,7 +287,7 @@ struct VerifiedBlankAudioStore: Sendable {
                 guard let digest = intent.sha256, let byteCount = intent.encodedSize, byteCount > 0 else { throw BlankStorageError.privacyPending }
                 let value = Pending(id: id, relativePath: intent.relativePath, bytes: byteCount, start: intent.start, end: intent.end,
                                     proof: intent.proof, sha256: digest, privacySampleMap: timing)
-                try await reconcile(.init(recording: value, storage: self, interval: interval))
+                try await reconcile(.init(recording: value, storage: self, interval: intent.erasingInterval ?? interval))
                 let names = try FileManager.default.contentsOfDirectory(atPath: job(id).path)
                 guard names == ["intent.json"], unlink(job(id).appendingPathComponent("intent.json").path) == 0 else { throw BlankStorageError.unsafe }
                 try Self.sync(job(id), directory: true)
