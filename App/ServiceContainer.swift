@@ -1038,7 +1038,8 @@ public actor ServiceContainer {
         if let markerAudioMedia { return markerAudioMedia }
         let media = MarkerAudioMediaService(storageRoot: URL(fileURLWithPath: storageConfig.expandedStorageRootPath, isDirectory: true),
             markers: try timelineMarkers(), nativeStoreID: { try await adapter.evidenceStoreID(source: .native) },
-            output: audioPrivacyOutput, check: { [database] manifest in try await database.requireAudioPrivacyAccess(to: manifest) })
+            output: audioPrivacyOutput, check: { [database] manifest in try await database.requireAudioPrivacyAccess(to: manifest) },
+            registerClock: { [database] manifest in try await database.registerAudioPrivacyClock(manifest) })
         markerAudioMedia = media
         return media
     }

@@ -213,6 +213,18 @@ extension DatabaseManager {
     public func requireAudioPrivacyAccess(to manifest: AudioMediaManifest) throws {
         guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
         guard try AudioPrivacySQL.installed(db) else { return }
+        if let timing=manifest.privacySampleMap,
+           try PipelineSQL.integers(db,"SELECT count(*) FROM sqlite_schema WHERE name='retrace_audio_privacy_clock'")==[1] {
+            let cuts=try PipelineSQL.integers(db,"""
+                SELECT c.nanos FROM retrace_audio_privacy_clock c JOIN retrace_audio_privacy_interval i ON i.id=c.id
+                  WHERE c.boot=? AND i.state IN ('held','deleted_interval')
+                """,[.text(timing.boot.uuidString)])
+            for end in cuts {
+                guard end>=300_000_000_000,
+                      let selected=timing.frames(in:UInt64(end-300_000_000_000)..<UInt64(end),boot:timing.boot,frameCount:manifest.frameCount),
+                      selected.isEmpty else { throw AudioPrivacyIntervalError.conflict }
+            }
+        }
         let active = try PipelineSQL.integers(db, """
             SELECT EXISTS(SELECT 1 FROM retrace_audio_privacy_interval i
             WHERE i.state IN ('held','deleted_interval') AND (i.media_ready=0 OR EXISTS(

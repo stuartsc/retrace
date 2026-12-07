@@ -313,6 +313,17 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(JobError, "invalid_existing_result"):
             load_result(path, job)
 
+    def test_worker_preserves_real_lexical_probability_for_recovered_markers(self):
+        from audio_worker.outlook_backend import timed_words
+        words, missing = timed_words({"segments": [{"words": [
+            {"word": " Purple", "start": 0, "end": .3, "probability": .96},
+            {"word": " banana", "start": .4, "end": .7},
+        ]}]}, 1)
+        self.assertEqual(missing, 0)
+        segments = align_words(words, [], job_id="a" * 64)
+        self.assertEqual(segments[0]["words"][0]["asrProbability"], .96)
+        self.assertNotIn("asrProbability", segments[0]["words"][1])
+
     def test_word_alignment_does_not_assign_a_whole_sentence_to_one_speaker(
         self,
     ) -> None:

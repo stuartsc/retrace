@@ -116,3 +116,53 @@ extension AudioPrivacyDeliveryTests {
         try await db.close()
     }
 }
+
+extension AudioPrivacyDeliveryTests {
+    func testClockStepUsesBootIndexAndKeepsUnprovableCivilText() async throws {
+        let db=DatabaseManager()
+        try await db.initialize()
+        let pointer=await db.getConnection(),handle=try XCTUnwrap(pointer)
+        let query=AudioTranscriptionQueries(db:handle)
+        let click=AudioPrivacyInstant(boot:UUID(),nanos:900_000_000_000,date:Date(timeIntervalSince1970:1_800_000_000))
+        let old=click.date.addingTimeInterval(-86_400)
+        let path="audio/shifted.m4a"
+        let row=try await query.insertTranscription(sessionID:nil,text:"clockshift",startTime:old,endTime:old.addingTimeInterval(1),
+            source:.microphone,confidence:nil,words:[],audioPath:path)
+        let source=LiveAudioSampleIdentity(recordingGeneration:UUID(),continuityID:UUID(),startSample:0,sampleCount:16_000,sampleRate:16_000,approximateOrigin:old)
+        let manifest=AudioMediaManifest(nativeStoreID:UUID(),relativePath:path,sha256:String(repeating:"c",count:64),frameCount:16_000,
+            sourceRanges:[.init(source:source,batchStartSample:0)],privacySampleMap:.init(boot:click.boot,
+                packets:[.init(frame:0,count:16_000,nanos:799_000_000_000,uncertainty:0)]))
+        try await db.registerAudioPrivacyClock(manifest)
+        let id=UUID()
+        _=try await db.holdFiveMinutesOfAudio(id:id,clickedAt:click.date,clock:click)
+        _=try await db.prepareAudioPrivacyMedia(id:id)
+        _=try await db.confirmAudioErasure(id:id,peer:nil)
+        let pending=try await db.pendingPrivacyMedia(id,after:nil)
+        XCTAssertEqual(pending.map(\.original),[path])
+        let hidden=try await query.getContextEntry(id:row)
+        XCTAssertNil(hidden)
+        do { try await db.requireAudioPrivacyAccess(to:manifest); XCTFail("Clock-stepped file leaked") } catch {}
+        _=try await db.retireConfirmedAudioText(id:id)
+        XCTAssertEqual(try PipelineSQL.integers(handle,"SELECT count(*) FROM audio_captures WHERE id=?",[.integer(row)]),[1])
+        try await db.close()
+    }
+
+    func testLocalCompletionNeedsEachIndependentReceiptAndCheckedCheckpoint() async throws {
+        let db=DatabaseManager()
+        try await db.initialize()
+        let id=UUID()
+        _=try await db.holdFiveMinutesOfAudio(id:id,clickedAt:Date(timeIntervalSince1970:1_800_000_000))
+        _=try await db.prepareAudioPrivacyMedia(id:id)
+        _=try await db.confirmAudioErasure(id:id,peer:"offline")
+        _=try await db.retireConfirmedAudioText(id:id)
+        for part in AudioErasureLocalPart.allCases where part != .stagedAudio {
+            try await db.noteLocalErasurePart(part,id:id,check:"private fixture owner receipt")
+        }
+        do { _=try await db.finishLocalAudioErasure(id:id);XCTFail("Unverified staged media must block completion") } catch {}
+        try await db.noteLocalErasurePart(.stagedAudio,id:id,check:"empty private staging fixture")
+        let complete=try await db.finishLocalAudioErasure(id:id)
+        XCTAssertTrue(complete.localCleanupComplete)
+        XCTAssertFalse(complete.remoteReceived)
+        try await db.close()
+    }
+}

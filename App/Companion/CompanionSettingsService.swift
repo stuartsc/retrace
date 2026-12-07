@@ -121,7 +121,7 @@ public actor CompanionSettingsService {
         return stored.map { CompanionWire.digest(Data($0.endpoint.absoluteString.utf8)) }
     }
 
-    func deliverErasure(_ progress: AudioPrivacyProgress, sourceStore: UUID, ranges: [NativeAudioSampleRange]) async throws -> AudioErasureRemoteReceipt? {
+    func deliverErasure(_ progress: AudioPrivacyProgress, sourceStore: UUID, ranges: [NativeAudioSampleRange], wholeObjects: [String]) async throws -> AudioErasureRemoteReceipt? {
         guard progress.interval.state == .deletedInterval, let peer = progress.remotePeer,
               try erasurePeer() == peer, let stored else { throw CompanionError.unavailable }
         let interval = progress.interval
@@ -130,7 +130,7 @@ public actor CompanionSettingsService {
             let erased = try await client.sendDeletedInterval(id: interval.id, store: sourceStore,
                 lower: Int64((interval.start.timeIntervalSince1970 * 1_000).rounded(.down)),
                 upper: Int64((interval.clickedAt.timeIntervalSince1970 * 1_000).rounded(.up)), ranges:ranges,
-                sourceCoverageComplete:progress.verifiedLocalParts.contains(.recordingFiles) && progress.remainingMediaPaths==0)
+                sourceCoverageComplete:progress.verifiedLocalParts.contains(.recordingFiles) && progress.remainingMediaPaths==0,wholeObjects:wholeObjects)
             await client.close()
             guard try erasurePeer() == peer else { throw CompanionError.unavailable }
             return erased

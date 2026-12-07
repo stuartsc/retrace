@@ -58,10 +58,11 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerRep
         _ = try await send("PUT", resource: "objects", id: sha256, body: data, sourceJob: job,
                            maximum: 4_096, accepted: [200])
     }
-    func sendDeletedInterval(id: UUID, store: UUID, lower: Int64, upper: Int64, ranges: [NativeAudioSampleRange], sourceCoverageComplete: Bool) async throws -> AudioErasureRemoteReceipt? {
+    func sendDeletedInterval(id: UUID, store: UUID, lower: Int64, upper: Int64, ranges: [NativeAudioSampleRange], sourceCoverageComplete: Bool, wholeObjects: [String]) async throws -> AudioErasureRemoteReceipt? {
         struct Cut: Encodable { let track: AudioSource; let generation: UUID; let continuity: UUID; let lo: Int64; let hi: Int64 }
         struct Command: Encodable {
             let version = 1
+            let verifiedWholeObjects: [String]
             let verifiedSamples: [Cut]
             let sourceCoverageComplete: Bool
             let intervalID: UUID
@@ -74,10 +75,11 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerRep
             let version: Int; let intervalID: UUID; let sourceStoreID: UUID; let state: String
             let commandSHA256: String; let checkpoint: Checkpoint?
         }
-        guard ranges.count<=512, ranges.allSatisfy({ $0.nativeStoreID==store && $0.identity.isValid }) else { throw CompanionError.invalidPayload }
+        guard wholeObjects.count<=512, wholeObjects.allSatisfy({ (try? CompanionBounds.digest($0)) != nil }),
+              ranges.count<=512, ranges.allSatisfy({ $0.nativeStoreID==store && $0.identity.isValid }) else { throw CompanionError.invalidPayload }
         let cuts=ranges.map { Cut(track:$0.source,generation:$0.identity.recordingGeneration,continuity:$0.identity.continuityID,
                                   lo:$0.identity.startSample,hi:$0.identity.startSample+$0.identity.sampleCount) }
-        let body = try CompanionWire.encode(Command(verifiedSamples:cuts,sourceCoverageComplete:sourceCoverageComplete,intervalID: id, sourceStoreID: store, startMilliseconds: lower, endMilliseconds: upper))
+        let body = try CompanionWire.encode(Command(verifiedWholeObjects:wholeObjects,verifiedSamples:cuts,sourceCoverageComplete:sourceCoverageComplete,intervalID: id, sourceStoreID: store, startMilliseconds: lower, endMilliseconds: upper))
         let digest = CompanionWire.digest(body)
         let (_, data) = try await send("POST", resource: "deleted-intervals", id: digest,
                                        body: body, maximum: 4_096, accepted: [200])

@@ -76,6 +76,21 @@ extension DatabaseManager {
                 )
                 INSERT INTO retrace_audio_privacy_media(interval_id,path) SELECT ?,path FROM linked
                 """, [key, key])
+            if try PipelineSQL.integers(db,"SELECT count(*) FROM sqlite_schema WHERE name IN ('retrace_audio_privacy_clock','retrace_registered_audio_clock')")==[2] {
+                try PipelineSQL.execute(db,"""
+                    INSERT OR IGNORE INTO retrace_audio_privacy_media(interval_id,path)
+                    SELECT c.id,m.path FROM retrace_audio_privacy_clock c JOIN retrace_registered_audio_clock m ON m.boot=c.boot
+                      AND m.lo<c.nanos AND m.hi>c.nanos-300000000000 WHERE c.id=?
+                    """,[key])
+                // A linked sentence file can carry a duplicate of a newly discovered monotonic-clock window.
+                try PipelineSQL.execute(db,"""
+                    WITH RECURSIVE linked(path) AS (
+                      SELECT path FROM retrace_audio_privacy_media WHERE interval_id=?
+                      UNION SELECT a.audio_path FROM audio_captures a JOIN linked p ON a.batch_audio_path=p.path WHERE length(a.audio_path)>0
+                      UNION SELECT a.batch_audio_path FROM audio_captures a JOIN linked p ON a.audio_path=p.path WHERE length(a.batch_audio_path)>0)
+                    INSERT OR IGNORE INTO retrace_audio_privacy_media(interval_id,path) SELECT ?,path FROM linked
+                    """,[key,key])
+            }
             try PipelineSQL.execute(db, "UPDATE retrace_audio_privacy_interval SET media_ready=1 WHERE id=?", [key])
             return .init(id: id, clickedAt: prior.clickedAt, state: prior.state, mediaCoverageReady: true)
         }

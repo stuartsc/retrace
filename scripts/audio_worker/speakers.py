@@ -141,11 +141,17 @@ def align_words(
             if ambiguous
             else "unknown"
         )
+        timed = {"text": text, "start": start, "end": end}
+        if "asrProbability" in word:
+            probability = word["asrProbability"]
+            if type(probability) not in (int, float) or not 0 <= probability <= 1:
+                raise JobError("invalid_word_probability")
+            timed["asrProbability"] = probability
         row = {
             "start": start,
             "end": end,
             "text": text,
-            "words": [{"text": text, "start": start, "end": end}],
+            "words": [timed],
             "speakerID": f"{job_id}:cluster:{cluster}"
             if cluster
             else f"{job_id}:state:{'overlap' if ambiguous else 'unknown'}",

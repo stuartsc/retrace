@@ -58,11 +58,13 @@ public actor MarkerAudioMediaService {
     let nativeStoreID: @Sendable () async throws -> UUID
     private var privacy: @Sendable (AudioMediaManifest) async throws -> Void = { _ in }
     private var privacyOutput = AudioPrivacyOutput()
+    private var registerClock: @Sendable (AudioMediaManifest) async throws -> Void = { _ in }
 
     init(storageRoot: URL, markers: TimelineMarkerService, nativeStoreID: @escaping @Sendable () async throws -> UUID,
-         output: AudioPrivacyOutput, check: @escaping @Sendable (AudioMediaManifest) async throws -> Void) {
+         output: AudioPrivacyOutput, check: @escaping @Sendable (AudioMediaManifest) async throws -> Void,
+         registerClock: @escaping @Sendable (AudioMediaManifest) async throws -> Void = { _ in }) {
         root = storageRoot; self.markers = markers; self.nativeStoreID = nativeStoreID
-        privacyOutput = output; privacy = check
+        privacyOutput = output; privacy = check; self.registerClock = registerClock
     }
 
     public init(storageRoot: URL, markers: TimelineMarkerService,
@@ -94,6 +96,7 @@ public actor MarkerAudioMediaService {
         }
         let permit = try privacyOutput.permit()
         try await privacy(manifest)
+        try await registerClock(manifest)
         try permit.withAdmission {}
         return try await markers.registerAudioManifest(manifest)
     }

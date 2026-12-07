@@ -1,4 +1,5 @@
-import Database
+@testable import Database
+import SQLCipher
 import Foundation
 import Processing
 import Shared
@@ -13,13 +14,25 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = UUID(), generation = UUID(), continuity = UUID(), boot = UUID()
         let click = AudioPrivacyInstant(boot: boot,nanos: 900_000_000_000,date: Date(timeIntervalSince1970: 1_800_000_000))
-        let db = DatabaseManager(databasePath: "file:\(UUID())?mode=memory&cache=shared")
+        #if DEBUG
+        let nativeFile=root.appendingPathComponent("fixture.sqlite")
+        let db=DatabaseManager(testingUnencryptedDatabasePath:nativeFile.path)
+        #else
+        let db=DatabaseManager()
+        #endif
+        let erasedToken="zx"+UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
+        let neighbourToken="ab"+UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
         try await db.initialize()
         let pointer = await db.getConnection()
-        let query = AudioTranscriptionQueries(db: try XCTUnwrap(pointer))
+        let sqlite=try XCTUnwrap(pointer)
+        let query=AudioTranscriptionQueries(db:sqlite)
+        let neighbour=click.date.addingTimeInterval(-900)
+        _=try await query.insertTranscription(sessionID:nil,text:neighbourToken,startTime:neighbour,
+            endTime:neighbour.addingTimeInterval(1),source:.microphone,confidence:nil,words:[])
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store },
-            output: AudioPrivacyOutput(), check: { try await db.requireAudioPrivacyAccess(to: $0) })
+            output: AudioPrivacyOutput(), check: { try await db.requireAudioPrivacyAccess(to: $0) },
+            registerClock: { try await db.registerAudioPrivacyClock($0) })
         let writer = AudioSegmentWriter(storageRoot: root)
         let start = click.date.addingTimeInterval(-303)
         var originals: [AudioMediaManifest] = []
@@ -29,7 +42,7 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
             let stamp = start.addingTimeInterval(Double(offset)/16_000)
             let saved = try await writer.writeFullBatch(audioData: bytes,timestamp: stamp,source: .microphone)
             // A fully-contained sentence can reference a file that also holds an earlier word.
-            let row = try await query.insertTranscription(sessionID: "fixture", text: "purged", startTime: click.date.addingTimeInterval(-299),
+            let row = try await query.insertTranscription(sessionID: "fixture", text: erasedToken, startTime: click.date.addingTimeInterval(-299),
                 endTime: click.date.addingTimeInterval(-298),source: .microphone,confidence: nil,words: [],audioPath: saved.filePath)
             let source = LiveAudioSampleIdentity(recordingGeneration: generation,continuityID: continuity,startSample: Int64(offset),
                 sampleCount: Int64(frames),sampleRate: 16_000,approximateOrigin: start)
@@ -71,6 +84,28 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
         do { _ = try await media.resolvePCM(removed); XCTFail("purged word still played") } catch {}
         let remaining = try await db.pendingPrivacyMedia(id,after: nil)
         XCTAssertTrue(remaining.isEmpty)
+        let native=try await db.retireConfirmedAudioText(id:id)
+        XCTAssertTrue(native.transcriptPagesClean)
+        try PipelineSQL.execute(sqlite,"CREATE VIRTUAL TABLE temp.tokens USING fts5vocab(main,audio_captures_fts,'instance')")
+        XCTAssertEqual(try PipelineSQL.integers(sqlite,"SELECT count(*) FROM temp.tokens WHERE term=?",[.text(erasedToken)]),[0])
+        XCTAssertEqual(try PipelineSQL.integers(sqlite,"SELECT count(*) FROM temp.tokens WHERE term=?",[.text(neighbourToken)]),[1])
+        for suffix in [erasedToken,String(erasedToken.dropFirst(2))] {
+            XCTAssertEqual(try PipelineSQL.integers(sqlite,"SELECT count(*) FROM audio_captures_fts_data WHERE instr(block,CAST(? AS BLOB))>0",
+                [.text(suffix)]),[0])
+            XCTAssertEqual(try PipelineSQL.integers(sqlite,"SELECT count(*) FROM audio_captures_fts_idx WHERE instr(term,CAST(? AS BLOB))>0",
+                [.text(suffix)]),[0])
+        }
+        #if DEBUG
+        let wal=try FileManager.default.attributesOfItem(atPath:nativeFile.path+"-wal")
+        XCTAssertEqual((wal[.size] as? NSNumber)?.int64Value,0)
+        var length:Int64=0
+        let pages=try XCTUnwrap(sqlite3_serialize(sqlite,"main",&length,0)); defer { sqlite3_free(pages) }
+        XCTAssertGreaterThan(length,0)
+        XCTAssertLessThan(length,32*1024*1024)
+        let contents=Data(bytes:pages,count:Int(length))
+        XCTAssertNil(contents.range(of:Data(erasedToken.utf8)))
+        XCTAssertNotNil(contents.range(of:Data(neighbourToken.utf8)))
+        #endif
         try await markers.close(); try await db.close()
     }
 }

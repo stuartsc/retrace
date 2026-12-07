@@ -249,7 +249,11 @@ public struct CompanionTimedWord: Codable, Equatable, Sendable {
     public let start: Double
     public let end: Double
     public let text: String
-    public init(start: Double, end: Double, text: String) { self.start = start; self.end = end; self.text = text }
+    /// Raw lexical probability reported by ASR. It is independent of speaker matching.
+    public let asrProbability: Double?
+    public init(start: Double, end: Double, text: String, asrProbability: Double? = nil) {
+        self.start = start; self.end = end; self.text = text; self.asrProbability = asrProbability
+    }
 }
 
 public struct CompanionSpeakerTurn: Codable, Equatable, Sendable {
@@ -284,6 +288,9 @@ extension CompanionSpeakerTurn {
         guard (1...4096).contains(words.count), words.first?.start == start, words.last?.end == end else { throw CompanionError.invalidPayload }
         var previous = start
         for word in words {
+            if let probability = word.asrProbability, !probability.isFinite || !(0...1).contains(probability) {
+                throw CompanionError.invalidPayload
+            }
             guard word.start.isFinite, word.end.isFinite, previous <= word.start, word.start < word.end, word.end <= end,
                   word.text == word.text.trimmingCharacters(in: .whitespacesAndNewlines) else { throw CompanionError.invalidPayload }
             try CompanionBounds.text(word.text, max: 4096)

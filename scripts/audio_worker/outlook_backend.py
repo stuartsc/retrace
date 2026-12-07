@@ -152,7 +152,11 @@ def timed_words(result: Any, duration: float) -> tuple[list[dict[str, Any]], int
             if not word["word"].strip() or hi <= lo:
                 unplaced += 1
                 continue
-            words.append({"text": word["word"], "start": lo, "end": hi})
+            timed = {"text": word["word"], "start": lo, "end": hi}
+            probability = word.get("probability")
+            if isinstance(probability, Real) and not isinstance(probability, bool) and 0 <= probability <= 1:
+                timed["asrProbability"] = float(probability)
+            words.append(timed)
             if len(words) > 4096:
                 raise JobError("alignment_limit")
     return words, unplaced

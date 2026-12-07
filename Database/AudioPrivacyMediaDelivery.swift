@@ -244,6 +244,7 @@ extension DatabaseManager {
         // A discontinuity, or a civil-clock step inconsistent with continuous capture, can never authorise
         // deleting timestamp-only sentences. Exact sample-linked media and edits can still be reconciled.
         for p in timing.packets {
+            guard whole.nanos<=UInt64(Int64.max)-UInt64(p.frame)*62_500 else { throw AudioPrivacyIntervalError.conflict }
             let expected = whole.nanos + UInt64(p.frame)*62_500
             let drift = p.nanos >= expected ? p.nanos-expected : expected-p.nanos
             consistent = consistent && drift <= 1_000_000 && p.uncertainty <= 1_000_000
@@ -309,6 +310,47 @@ extension DatabaseManager {
             }
         }
         guard result.count<=512 else { throw AudioPrivacyIntervalError.unavailable }
+        return result
+    }
+}
+
+extension DatabaseManager {
+    /// Keep a cheap boot-scoped envelope in the recording store. This lets the first-click inventory
+    /// find samples even if a wall-clock correction put their legacy rows outside the displayed interval.
+    public func registerAudioPrivacyClock(_ manifest: AudioMediaManifest) throws {
+        guard let map=manifest.privacySampleMap else { return }
+        guard let db=getConnection(), let first=map.packets.first, let last=map.packets.last,
+              map.frames(in:0..<UInt64.max,boot:map.boot,frameCount:manifest.frameCount)==0..<manifest.frameCount,
+              first.nanos>=first.uncertainty, last.nanos<=UInt64(Int64.max)-last.uncertainty-UInt64(last.count)*62_500 else {
+            throw AudioPrivacyIntervalError.conflict
+        }
+        try AudioPrivacySQL.transaction(db) {
+            try requireAudioPrivacyAccess(to:manifest)
+            try PipelineSQL.execute(db,"""
+                CREATE TABLE IF NOT EXISTS retrace_registered_audio_clock(path TEXT PRIMARY KEY,boot TEXT NOT NULL,
+                   lo INTEGER NOT NULL,hi INTEGER NOT NULL,sha TEXT NOT NULL) WITHOUT ROWID
+                """)
+            try PipelineSQL.execute(db,"CREATE INDEX IF NOT EXISTS retrace_audio_clock_lookup ON retrace_registered_audio_clock(boot,lo,hi)")
+            let values: [PipelineSQL.Value]=[.text(manifest.relativePath),.text(map.boot.uuidString),
+                .integer(Int64(first.nanos-first.uncertainty)),.integer(Int64(last.nanos+last.uncertainty+UInt64(last.count)*62_500)),.text(manifest.sha256)]
+            try PipelineSQL.execute(db,"INSERT OR IGNORE INTO retrace_registered_audio_clock VALUES(?,?,?,?,?)",values)
+            guard try PipelineSQL.integers(db,"SELECT count(*) FROM retrace_registered_audio_clock WHERE path=? AND boot=? AND lo=? AND hi=? AND sha=?",values)==[1] else {
+                throw AudioPrivacyIntervalError.conflict
+            }
+        }
+    }
+}
+
+extension DatabaseManager {
+    public func erasedWholeAudioObjects(_ id: UUID) throws -> [String] {
+        guard let db=getConnection(),let interval=try AudioPrivacySQL.get(db,id:id),interval.state == .deletedInterval else { throw AudioPrivacyIntervalError.conflict }
+        guard try PipelineSQL.integers(db,"SELECT count(*) FROM sqlite_schema WHERE name='retrace_audio_erasure_files'")==[1] else { return [] }
+        let result=try PipelineSQL.query(db,"""
+            SELECT DISTINCT f.original_sha FROM retrace_audio_erasure_files f JOIN retrace_audio_erasure_buckets b
+              ON b.interval_id=f.interval_id AND b.path=f.path WHERE f.interval_id=? AND f.stage='retired' AND b.entire=1
+              ORDER BY f.original_sha LIMIT 513
+            """,[.text(id.uuidString)]) { String(cString:sqlite3_column_text($0,0)) }
+        guard result.count<=512 else { throw AudioPrivacyIntervalError.conflict }
         return result
     }
 }

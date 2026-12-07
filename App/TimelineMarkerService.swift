@@ -216,7 +216,7 @@ public actor TimelineMarkerService {
 
     public func listContextRanges(markerID: UUID, limit: Int = 64) async throws -> [MarkerContextRange] {
         let fence = try privacyFence()
-        guard try await marker(id: markerID) != nil else { return [] }
+        guard try await marker(id: markerID) != nil else { throw ContextStoreError.markerNotFound }
         let ranges = try await perform(.listRanges) { try await $0.listContextRanges(markerID: markerID, limit: limit) }
         let filtered = try await visible(ranges) { DateInterval(start: $0.start, end: $0.end) }
         return try fence.withAdmission { filtered }

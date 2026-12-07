@@ -14,14 +14,17 @@ struct CompanionNamingCalibration: Decodable {
         let correct: Int
         let predictions: Int
         let eligible: Int
+        let supportedTurns: Int
+        let scoredTurns: Int
         let unknownFalseNames: Int
         let unknown: Int
 
         var passes: Bool {
             guard (1...1_000_000_000).contains(predictions), (1...1_000_000_000).contains(eligible),
                   (1...1_000_000_000).contains(unknown), (0...min(eligible, predictions)).contains(correct),
+                  scoredTurns == eligible, (0...correct).contains(supportedTurns),
                   (0...unknown).contains(unknownFalseNames) else { return false }
-            return correct * 100 >= predictions * 98 && correct * 100 >= eligible * 75
+            return correct * 100 >= predictions * 98 && supportedTurns * 100 >= scoredTurns * 75
         }
     }
     let version: Int

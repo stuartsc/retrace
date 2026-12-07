@@ -895,6 +895,8 @@ extension CompanionDeliveryDatabase {
         try execute("""
             CREATE TABLE IF NOT EXISTS audio_erasure_intervals(id TEXT PRIMARY KEY,lo REAL NOT NULL,hi REAL NOT NULL,cursor INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS audio_erasure_jobs(id TEXT PRIMARY KEY,retired INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS audio_erasure_samples(interval_id TEXT NOT NULL,track TEXT NOT NULL,generation TEXT NOT NULL,
+                continuity TEXT NOT NULL,lo INTEGER NOT NULL,hi INTEGER NOT NULL,PRIMARY KEY(interval_id,track,generation,continuity,lo,hi));
             CREATE TABLE IF NOT EXISTS audio_erasure_work(interval_id TEXT NOT NULL,job TEXT NOT NULL,PRIMARY KEY(interval_id,job));
             """)
         try run("INSERT OR IGNORE INTO audio_erasure_intervals(id,lo,hi) VALUES(?,?,?)",
@@ -902,6 +904,12 @@ extension CompanionDeliveryDatabase {
         try execute("CREATE TABLE IF NOT EXISTS erased_wording_proofs(interval_id TEXT NOT NULL,span TEXT NOT NULL,PRIMARY KEY(interval_id,span))")
         for span in ranges {
             let source=span.identity
+            try transaction {
+                try run("INSERT OR IGNORE INTO audio_erasure_samples VALUES(?,?,?,?,?,?)",[key,.text(span.source.rawValue),
+                        .text(source.recordingGeneration.uuidString),.text(source.continuityID.uuidString),.integer(source.startSample),
+                        .integer(source.startSample+source.sampleCount)])
+                if sqlite3_changes(db)>0 { try run("UPDATE audio_erasure_intervals SET cursor=0 WHERE id=?",[key]) }
+            }
             let identity=[span.nativeStoreID.uuidString,span.source.rawValue,source.recordingGeneration.uuidString,source.continuityID.uuidString,
                           String(source.sampleRate),String(source.startSample),String(source.sampleCount)].joined(separator:"|")
             let proof=Binding.text(Self.digest(Data(identity.utf8)))
@@ -998,6 +1006,14 @@ extension CompanionDeliveryDatabase {
     private func checkAudioErasure(_ incoming: CompanionJobRequest, id: String) throws {
         guard try scalar("SELECT count(*) FROM sqlite_schema WHERE name='audio_erasure_intervals'")==1 else { return }
         guard try scalar("SELECT count(*) FROM audio_erasure_jobs WHERE id=?",[.text(id)])==0 else { throw CompanionError.staleEvidence }
+        if let speaker=incoming.speaker {
+            for source in [speaker.sourceIdentity,speaker.firstPassSourceIdentity].compactMap({ $0 }) {
+                guard try scalar("""
+                    SELECT EXISTS(SELECT 1 FROM audio_erasure_samples WHERE track=? AND generation=? AND continuity=? AND lo<? AND hi>?)
+                    """,[.text(speaker.captureTrack.rawValue),.text(source.recordingGeneration.uuidString),.text(source.continuityID.uuidString),
+                         .integer(source.startSample+source.sampleCount),.integer(source.startSample)])==0 else { throw CompanionError.staleEvidence }
+            }
+        }
         let s = try prepare("SELECT lo,hi FROM audio_erasure_intervals"); defer { sqlite3_finalize(s) }
         while true {
             let step = sqlite3_step(s); if step==SQLITE_DONE { return }

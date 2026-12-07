@@ -911,7 +911,8 @@ public actor AppCoordinator {
                     if !current.remoteReceived, let peer = current.remotePeer, let settings = companionSettingsOwner,
                        let store = try? await services.database.activityStoreID(),
                        let cuts = try? await services.database.compactErasedSourceSamples(interval.id),
-                       let receipt = try? await settings.deliverErasure(current, sourceStore: store, ranges:cuts) {
+                       let whole = try? await services.database.erasedWholeAudioObjects(interval.id),
+                       let receipt = try? await settings.deliverErasure(current, sourceStore: store, ranges:cuts,wholeObjects:whole) {
                         try await services.database.noteRemoteErasure(id: interval.id, peer: peer, receipt: receipt)
                     }
                     if !isRunning, !current.transcriptPagesClean {

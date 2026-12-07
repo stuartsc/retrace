@@ -29,13 +29,18 @@ def make_policy(report):
         for route, data in sorted(rows.items()):
             precision = data["names"]["open_set_precision"]
             recall = data["names"]["enrolled_recall"]
+            supported = data["names"]["supported_turn_recall"]
             false_claims = data["names"]["unknown_false_claim_rate"]
             if (data["missing_results"] or not precision["denominator"] or not recall["denominator"]
                     or not false_claims["denominator"] or precision["numerator"] * 100 < 98 * precision["denominator"]
-                    or recall["numerator"] * 100 < 75 * recall["denominator"]):
+                    or recall["numerator"] * 100 < 75 * recall["denominator"]
+                    or supported["denominator"] != recall["denominator"]
+                    or not 0 <= supported["numerator"] <= recall["numerator"]
+                    or supported["numerator"] * 100 < 75 * supported["denominator"]):
                 break
             observations.append({"route": route, "correct": precision["numerator"],
                                  "predictions": precision["denominator"], "eligible": recall["denominator"],
+                                 "supportedTurns": supported["numerator"], "scoredTurns": supported["denominator"],
                                  "unknownFalseNames": false_claims["numerator"], "unknown": false_claims["denominator"]})
         else:
             profiles.append({"source": source, "fingerprint": fingerprint, "threshold": threshold, "cohorts": observations})

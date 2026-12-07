@@ -114,7 +114,9 @@ private enum AudioPrivacyFileAudit {
                 guard let manifest=try await markers.audioManifest(relativePath:relative),
                       let map=manifest.privacySampleMap,
                       let cut=map.frames(in:(click.nanos-300_000_000_000)..<click.nanos,boot:click.boot,frameCount:manifest.frameCount),
-                      cut.isEmpty else { throw CompanionDeliveryDatabaseError.cleanupPending }
+                      cut.isEmpty, try MarkerAudioMediaService.digest(relativePath:relative,root:root)==manifest.sha256 else {
+                    throw CompanionDeliveryDatabaseError.cleanupPending
+                }
                 hash.update(data:Data((relative+"|"+manifest.sha256+"\n").utf8))
             }
         }

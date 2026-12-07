@@ -406,3 +406,29 @@ extension CompanionDeliveryDatabaseTests {
         try await reopened.close()
     }
 }
+
+extension CompanionDeliveryDatabaseTests {
+    func testConfirmedLocalCatalogueErasesRequestsResultsGroupsAndFTSAndRefusesReplay() async throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer { try? FileManager.default.removeItem(at:root) }
+        let store=UUID()
+        let index=CompanionDeliveryDatabase(databasePath:root.appendingPathComponent("delivery.db").path,nativeStoreID:store)
+        try await index.initialize()
+        let data=try request(store,index:30), neighbour=try request(store,index:1000)
+        let receipt=try await index.publishGroup(semanticPayload:data,requests:[data],reservationID:UUID())
+        let neighbourReceipt=try await index.publishGroup(semanticPayload:neighbour,requests:[neighbour],reservationID:UUID())
+        let target=try XCTUnwrap(receipt.jobIDs.first), other=try XCTUnwrap(neighbourReceipt.jobIDs.first)
+        let interval=AudioPrivacyInterval(id:UUID(),clickedAt:Date(timeIntervalSince1970:1_800_000_300),state:.deletedInterval,mediaCoverageReady:true)
+        let finished=try await index.cleanConfirmedAudio(interval,ranges:[])
+        XCTAssertTrue(finished)
+        let erased=try await index.record(jobID:target), retained=try await index.record(jobID:other)
+        XCTAssertNil(erased)
+        XCTAssertNotNil(retained)
+        let retired=try await index.erasureRetiredJob(target)
+        XCTAssertTrue(retired)
+        do { _=try await index.publishGroup(semanticPayload:data,requests:[data],reservationID:UUID()); XCTFail("Tombstone allowed replay") }
+        catch CompanionError.staleEvidence {}
+        try await index.close()
+    }
+}

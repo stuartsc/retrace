@@ -12,6 +12,7 @@ class NamingPolicyTests(unittest.TestCase):
         observations = {"missing_results": 0, "names": {
             "open_set_precision": {"numerator": 75, "denominator": 76},
             "enrolled_recall": {"numerator": 75, "denominator": 100},
+            "supported_turn_recall": {"numerator": 75, "denominator": 100},
             "unknown_false_claim_rate": {"numerator": 1, "denominator": 6}}}
         return {"reference_kind": "human-held-out", "name_basis": "offline_fixed_threshold",
                 "name_threshold": .93, "model_and_enrolment_fingerprint": "a"*64,
@@ -23,6 +24,15 @@ class NamingPolicyTests(unittest.TestCase):
         report["capture_routes"]["microphone"]["wideband_microphone"]["names"]["open_set_precision"]["denominator"] = 79
         self.assertEqual([p["source"] for p in make_policy(report)["profiles"]], ["system"])
         report["capture_routes"]["system"]["unreported"]["names"]["enrolled_recall"]["denominator"] = 101
+        self.assertEqual(make_policy(report)["profiles"], [])
+
+    def test_a_passing_name_claim_on_a_single_sample_does_not_name_a_whole_turn(self):
+        report = self.report()
+        for cohorts in report["capture_routes"].values():
+            for row in cohorts.values():
+                row["names"].update(open_set_precision={"numerator": 1, "denominator": 1},
+                                    enrolled_recall={"numerator": 1, "denominator": 1},
+                                    supported_turn_recall={"numerator": 0, "denominator": 1})
         self.assertEqual(make_policy(report)["profiles"], [])
 
     def test_unlabelled_authored_and_missing_provenance_cannot_be_promoted(self):

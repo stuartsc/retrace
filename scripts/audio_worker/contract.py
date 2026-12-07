@@ -594,7 +594,10 @@ def valid_turn_words(turn):
     previous = turn["start"]
     texts = []
     for word in words:
-        if not isinstance(word, dict) or set(word) != {"start", "end", "text"}:
+        if not isinstance(word, dict) or set(word) - {"asrProbability"} != {"start", "end", "text"}:
+            return False
+        if "asrProbability" in word and (type(word["asrProbability"]) not in (int, float)
+                                         or not 0 <= word["asrProbability"] <= 1):
             return False
         lo, hi, token = word["start"], word["end"], word["text"]
         if (type(lo) not in (float, int) or type(hi) not in (float, int)

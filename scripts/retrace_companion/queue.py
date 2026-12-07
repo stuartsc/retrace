@@ -469,7 +469,7 @@ class CompanionQueue:
                 denied = privacy.matching(self.db, job) if privacy.has_intervals(self.db) else []
                 if denied:
                     for interval in denied:
-                        privacy.mark(self.db, interval, job_id, job["kind"])
+                        privacy.mark(self.db, interval, job_id, job)
                     result = None
                 else:
                     result = {"jobID": job_id, "request": job}
