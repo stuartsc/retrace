@@ -1,0 +1,90 @@
+{
+  "edition": "CSTR VCTK 0.92",
+  "known_speakers": [
+    "p326",
+    "p374"
+  ],
+  "enrolment_prompts": [
+    "002",
+    "004",
+    "006"
+  ],
+  "unknown_speakers": [
+    "p232",
+    "p258"
+  ],
+  "extra_members": {
+    "wav48_silence_trimmed/p232/p232_064_mic1.flac": {
+      "start": 8940327200,
+      "length": 106409,
+      "decompressed": 106426,
+      "sha256": "d6f656130613d748961180babdb3d3d3b7ca1f0913e6e8580bc3e7ecc0d7ed3b"
+    },
+    "wav48_silence_trimmed/p232/p232_070_mic1.flac": {
+      "start": 8939446791,
+      "length": 136482,
+      "decompressed": 136457,
+      "sha256": "accd7804c56e5c386c50f5bfab3a17666fc53ea4fed3bd2ce030e7f938623777"
+    },
+    "wav48_silence_trimmed/p232/p232_095_mic1.flac": {
+      "start": 8937598682,
+      "length": 179247,
+      "decompressed": 179256,
+      "sha256": "ee66547ac68d4e6818b2e8dba2a9f1c9621df012cb5b7d12ca22601829a05e05"
+    },
+    "wav48_silence_trimmed/p232/p232_122_mic1.flac": {
+      "start": 8940042184,
+      "length": 140647,
+      "decompressed": 140668,
+      "sha256": "0680c6750fa79ef44110e2e5e7709dad98885bc93b396228dbfccb5c16d65a60"
+    },
+    "wav48_silence_trimmed/p232/p232_158_mic1.flac": {
+      "start": 8940981680,
+      "length": 137794,
+      "decompressed": 137773,
+      "sha256": "6f110682ce5909c0eb75cd5e32b7f0bf26c43d792c042f8ea1df8cc583dfbaee"
+    },
+    "wav48_silence_trimmed/p232/p232_185_mic1.flac": {
+      "start": 8939013897,
+      "length": 142814,
+      "decompressed": 142844,
+      "sha256": "aa87b32d3f04f0badbd491b34dece29db1b353e3e140e3e5a962838559823a1a"
+    },
+    "wav48_silence_trimmed/p258/p258_027_mic1.flac": {
+      "start": 10149757112,
+      "length": 159920,
+      "decompressed": 159910,
+      "sha256": "67fe243479a6c5123253c2daacb404138e844ef978b9eab6ebd613a74d04a774"
+    },
+    "wav48_silence_trimmed/p258/p258_033_mic1.flac": {
+      "start": 10150424365,
+      "length": 191072,
+      "decompressed": 191090,
+      "sha256": "ae4f5c85b7955b0e26ca326a9656acd5c6313db83d3036618668faaaca564442"
+    },
+    "wav48_silence_trimmed/p258/p258_140_mic1.flac": {
+      "start": 10148889078,
+      "length": 206910,
+      "decompressed": 206928,
+      "sha256": "3adaccd81fc1d8b2e9cf0bc7751191d2d182922aae27e20244518eb6f0647094"
+    },
+    "wav48_silence_trimmed/p258/p258_205_mic1.flac": {
+      "start": 10150318530,
+      "length": 105747,
+      "decompressed": 105799,
+      "sha256": "fef454f2ccd3fe906beebbd86c89cdc2dacef7b519c5dd3b7340851939ad785c"
+    },
+    "wav48_silence_trimmed/p258/p258_230_mic1.flac": {
+      "start": 10148392021,
+      "length": 141336,
+      "decompressed": 141355,
+      "sha256": "d28c73beac4ebf1f83fa64cd7bb038c7151f42924596461f7dfbc44c6b4a99a7"
+    },
+    "wav48_silence_trimmed/p258/p258_283_mic1.flac": {
+      "start": 10148103958,
+      "length": 133715,
+      "decompressed": 133753,
+      "sha256": "903b48f7fc8d760a493e3858dca03e303c309588f92b8f73dcee100be0f2325b"
+    }
+  }
+}
