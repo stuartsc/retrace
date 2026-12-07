@@ -1,9 +1,10 @@
-"""Verify an optimised Retrace executable in a disposable, never-launched Developer ID bundle.
+"""Verify an optimised Retrace executable in a never-launched Developer ID bundle.
 
 Provide the full frozen Git commit and the executable hash independently recorded when the
 clean release build completed. The installed app supplies only its public signing identity.
 """
 import argparse
+import ctypes
 import datetime
 import hashlib
 import json
@@ -197,6 +198,35 @@ def verify_loading(executables, contents):
     return count
 
 
+def rename_exclusive(source, destination):
+    """Publish an entire directory atomically, including when a second packager races us."""
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(os.fsencode(source), os.fsencode(destination), 4) != 0:  # Darwin RENAME_EXCL
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def candidate_directory(requested, build, installed, repo):
+    require(bool(requested) == bool(build), "--stage-directory and --local-build-version must be supplied together")
+    if requested is None:
+        return None
+    version = r"[1-9][0-9]{0,3}\.(?:[1-9][0-9]?|0)\.(?:[1-9][0-9]?|0)"
+    require(re.fullmatch(version, build), "Expected a local build version such as 2612.7.1")
+    prior = plistlib.loads((installed / "Contents/Info.plist").read_bytes())["CFBundleVersion"]
+    require(re.fullmatch(version, prior) and tuple(map(int, build.split("."))) > tuple(map(int, prior.split("."))),
+            "Local build version must advance the installed local build")
+    directory = requested.resolve(strict=True)
+    require(directory.is_dir() and directory.stat().st_uid == os.geteuid() and directory.stat().st_mode & 0o077 == 0,
+            "Provide a private staging directory owned by the current user")
+    protected = (Path("/Applications"), installed.resolve(), repo,
+                 (Path.home() / "Library/Application Support/Retrace").resolve())
+    require(not any(directory.is_relative_to(path) for path in protected), "Unsafe candidate staging directory")
+    require(not os.path.lexists(directory / "Retrace.app"), "A staged candidate already exists")
+    return directory
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", required=True, type=Path, help="Clean frozen worktree containing the release build")
@@ -207,6 +237,8 @@ def main():
     p.add_argument("--installed", type=Path, default=Path("/Applications/Retrace.app"))
     p.add_argument("--sparkle-archive", type=Path)
     p.add_argument("--output", type=Path, required=True, help="A new receipt file, outside the frozen worktree")
+    p.add_argument("--stage-directory", type=Path, help="Also retain the verified app in this existing private directory")
+    p.add_argument("--local-build-version", help="New CFBundleVersion for a staged local update")
     a = p.parse_args()
     repo, expected = a.source.resolve(strict=True), a.commit
     output = a.output.resolve()
@@ -214,6 +246,8 @@ def main():
             "Receipt must be new and outside the frozen worktree and Applications")
     require(re.fullmatch(r"[a-f0-9]{40}", expected) and re.fullmatch(r"[a-f0-9]{64}", a.binary_sha256),
             "Expected the full commit and input SHA256")
+    stage = candidate_directory(a.stage_directory, a.local_build_version, a.installed, repo)
+    require(not stage or not output.is_relative_to(stage / "Retrace.app"), "Keep the receipt outside the signed candidate")
     def check_freeze():
         require(run("/usr/bin/git", "-C", repo, "rev-parse", "HEAD") == expected and not
                 run("/usr/bin/git", "-C", repo, "status", "--porcelain", "--untracked-files=normal"),
@@ -245,12 +279,15 @@ def main():
         version = re.search(rf'^\s*{setting}:\s*"([0-9.]+)"\s*$', config, re.M)
         require(version, f"Missing source version: {setting}")
         info[field] = version[1]
+    version_from_source = [info["CFBundleShortVersionString"], info["CFBundleVersion"]]
     info.update(RetraceSourceCommit=expected, RetraceBuildGitRevision=expected)
+    if stage:
+        info.update(CFBundleVersion=a.local_build_version, RetraceLocalBuild=True, RetraceBuildSourceState="clean")
     sparkle = checked_sparkle(repo, expected, scratch, products, a.sparkle_archive)
     assets = {Path(n).relative_to("UI").as_posix(): sha(tracked_bytes(repo, expected, n))
               for n in checked_sources(repo, expected, ["UI/Assets.xcassets"])}
     require(assets and assets == tree(products / "Retrace_Retrace.bundle"), "SwiftPM app resource differs from Git")
-    with tempfile.TemporaryDirectory(prefix="retrace-static-release-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="retrace-static-release-", dir=stage) as temporary:
         tmp = Path(temporary).resolve()
         app = tmp / "Retrace.app"
         contents = app / "Contents"
@@ -325,21 +362,28 @@ def main():
             "matchesInstalledDesignatedRequirement": True, "signedEntitlementsMatchSource": True,
             "entitlementKeys": sorted(perms), "usageDescriptionKeys": list(USAGE), "legacySpeechUsageKey": "NSSpeechRecognitionUsageDescription" in info,
             "sourcePlistSHA256": sha(tracked_bytes(repo, expected, "UI/Info.plist")), "sourceEntitlementsSHA256": sha(tracked_bytes(repo, expected, "UI/Retrace.entitlements")),
-            "versionFromSource": [info["CFBundleShortVersionString"], info["CFBundleVersion"]], "storeBuildVersionAssigned": False,
+            "versionFromSource": version_from_source, "storeBuildVersionAssigned": False,
             "permittedRunpaths": sorted(paths(staged)), "nonSystemLoadCommandsResolved": links,
             "packageResources": {"count": len(assets), "manifestSHA256": manifest_hash(assets),
                 "iconSHA256": digest(resources / "AppIcon.icns"), "whisperLicenseSHA256": digest(resources / "whisper-LICENSE.txt")},
             "whisperInputSHA256": native, "removedVendorBuildRunpathCounts": scrubbed, "sparkle": sparkle, "worker": workers,
             "scope": "Static packaging and signing of the real SwiftPM app. TCC grants, notarisation, UI and live device behaviour were not exercised.",
             "candidateLaunched": False, "installed": False, "runtimePermissionsQueried": False}
-    check_freeze()
-    require(installed_before == (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist")),
-            "Installed executable or plist changed concurrently")
-    receipt.update(disposableBundleRemoved=not app.exists(), installedExecutableAndPlistUnchanged=True)
+        check_freeze()
+        require(installed_before == (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist")),
+                "Installed executable or plist changed concurrently")
+        receipt["installedExecutableAndPlistUnchanged"] = True
+        if stage:
+            receipt.update(localBuildVersion=a.local_build_version, retainedCandidate=True,
+                           installedBuildAtPreparation=plistlib.loads((a.installed / "Contents/Info.plist").read_bytes())["CFBundleVersion"],
+                           installedExecutableAtPreparationSHA256=installed_before[0], installedInfoPlistAtPreparationSHA256=installed_before[1],
+                           candidateInfoPlistSHA256=digest(contents / "Info.plist"))
+            rename_exclusive(app, stage / "Retrace.app")
+    receipt["disposableBundleRemoved"] = stage is None and not app.exists()
     with output.open("x") as fh:
         json.dump(receipt, fh, indent=2, sort_keys=True)
         fh.write("\n")
-    print(f"Verified static bundle and removed it. Receipt: {output}")
+    print(f"Verified {'and retained the local update' if stage else 'and removed the static bundle'}. Receipt: {output}")
 
 
 if __name__ == "__main__":
