@@ -12,7 +12,7 @@
     ],
     "sha256": "219f45e81868debd31b2d248fa6769facdae1f4b069212724421c18ae41ffbed"
   },
-  "modelPinsSHA256": "a7a4c11d5a47165841b88d2f23bc78155ca878879a733d6f24659edc99ef2b5a",
+  "modelPinsSHA256": "26b81cafd7766b75674a1ff645b31116d6652700aadc17b4595b3e16dfa108c8",
   "packages": {
     "aiohappyeyeballs": {
       "version": "2.7.1",
@@ -56,6 +56,12 @@
       "version": "2026.11.20",
       "wheels": [
         "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"
+      ]
+    },
+    "cffi": {
+      "version": "2.0.0",
+      "wheels": [
+        "2de9a304e27f7596cd03d16f1b7c72219bd944e99cc52b84d0145aefb07cbd3c"
       ]
     },
     "charset-normalizer": {
@@ -429,6 +435,12 @@
         "36a0175978e0427f27843d690eb4d1e8ec839009ea540516d6dfcdce749cd883"
       ]
     },
+    "pycparser": {
+      "version": "2.23",
+      "wheels": [
+        "e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934"
+      ]
+    },
     "pygments": {
       "version": "2.21.0",
       "wheels": [
@@ -518,6 +530,12 @@
       "version": "2.4.0",
       "wheels": [
         "a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0"
+      ]
+    },
+    "soundfile": {
+      "version": "0.13.1",
+      "wheels": [
+        "743f12c12c4054921e15736c6be09ac26b3b3d603aef6fd69f9dde68748f2593"
       ]
     },
     "sqlalchemy": {

@@ -1,0 +1,76 @@
+{
+  "audioWorkerTests": {
+    "failed": 0,
+    "reported": 25
+  },
+  "baseSourceCommit": "7dd0043f19c7846001b4b612c35ebd13c24f32f3",
+  "corpusScope": "One synthetic English fixture with no enrolled speakers. No naming accuracy, system energy or live performance acceptance.",
+  "correctedDecoderPackages": {
+    "cffi": "2.0.0",
+    "pycparser": "2.23",
+    "soundfile": "0.13.1"
+  },
+  "cpython": "3.11.16",
+  "firstCorrectedBackendLoadSeconds": 104.23,
+  "firstCorrectedProbeSeconds": 119.29,
+  "fixture": {
+    "embeddingDimensions": 256,
+    "frames": 48000,
+    "realVoiceReferencesOpened": false,
+    "recognitionRequiredInOrder": [
+      "blue",
+      "proposal",
+      "draft"
+    ],
+    "requiresRealTurnAndCleanEmbedding": true,
+    "sampleRate": 16000
+  },
+  "frozenCodePlusExactPins": {
+    "scripts/audio_worker/__main__.py": "5ab3a989a8ecf06845fb4744f00ff5b5591671709e3582c742ef8fb8dc0b0b29",
+    "scripts/audio_worker/contract.py": "81d422983a7cf55af92acb3dab6c5a0c1773e338c760c9886b18b73d7aa75f63",
+    "scripts/audio_worker/outlook_backend.py": "c7a0b99664cfb6f3f2dc1f7679eaeb6f7c4733c6b0e67b9f59bc246f0c7f9fbc",
+    "scripts/audio_worker/prepare_runtime.py": "4451e11126170c2f47b3b4ee7baa4263dbc220da2d6c8acb2a451a20c07e109b",
+    "scripts/audio_worker/readiness.py": "d7b0d46b4eeb6511124d6c7150ad0ea1d98464c969f44bddf0161a7152b6ffad",
+    "scripts/audio_worker/readiness.wav": "219f45e81868debd31b2d248fa6769facdae1f4b069212724421c18ae41ffbed",
+    "scripts/audio_worker/runtime-lock.json": "b1f63aa1023502223f90d11cb140bbd0ac2638b7ff984ca870dc606a6deb86ad",
+    "scripts/audio_worker/runtime-pins.json": "26b81cafd7766b75674a1ff645b31116d6652700aadc17b4595b3e16dfa108c8",
+    "scripts/audio_worker/runtime.py": "484ba0bb0767d54cc29fdc798e13855cb27de90aebbcf298026408f49bec8bb2",
+    "scripts/audio_worker/speaker_continuity.py": "bf7d31f777c88dadad2194cd749b2607e3a215fc1c010dccf140610776aec8fd",
+    "scripts/audio_worker/speakers.py": "d7eb201dc4d9b62783e136037a0cce2075bcf293109eb03610e9190e6c4c21f4",
+    "scripts/retrace_companion/__init__.py": "4412abeb197e62a88b243fbddb525942624ac673e7b19c98042e55ff828faca1",
+    "scripts/retrace_companion/__main__.py": "82c79a2c7a2d6864b6f4f7c8dfab9c42ae78ea42bce4e8102faf8b8722237713",
+    "scripts/retrace_companion/context.py": "68945f02da8a6c73118a4f15dff32dc1f5cd7958a6b3037adb7ce8f3a0c313bf",
+    "scripts/retrace_companion/contract.py": "88f711ab131ccb8f4c5570af696f8d4e9399a6857feb795216ffdebe4bd6635a",
+    "scripts/retrace_companion/execution.py": "2797eac22698948a14f82e1acd07a0e644730f3000364f17f576f0cd8dbfe7dc",
+    "scripts/retrace_companion/lease_watchdog.py": "427d1cbcf5656eb07edef9aa11b5abac003953d732612303af4b0169c8d2de57",
+    "scripts/retrace_companion/local_job.py": "8bd57f3199fb3c534095992e04d3024c2d2d4d331eefa2b26cfa28372f9bccc4",
+    "scripts/retrace_companion/queue.py": "de80e0f5ab6c353b0eb7ea0b7273bc0292e6d02df54228d8cd81339eeff67cc7",
+    "scripts/retrace_companion/repair.py": "fdb5659ba1c99d8cf0455c8c2620306dd552355df258014d336ed641a698e196",
+    "scripts/retrace_companion/runtime-pins.json": "f0a877f189a48b14f28b89d3b7969bb4607b4225ce2c2dc34848335ebd1850e5",
+    "scripts/retrace_companion/server.py": "d281cc7288da4ed7ed1c2ed67fec300142eb3ba6d7743373e86ab03946116374",
+    "scripts/retrace_companion/speaker_handoff.py": "d29fa31c1d3c7e9618e87fb6a53204d30d7745213a87541fde5ff59cec3be80b",
+    "scripts/retrace_companion/worker.py": "bda806b6713e609ec63f165389b56ea66cac58e173ca43844dd8d9e593dda1b2",
+    "scripts/retrace_companion/worker_health.py": "80ccaff704a5dd0e41f7f79ca4ccf98416b4fc145e69a0b26ccf9b4fc31361ef"
+  },
+  "fullProbeCLIExit": 0,
+  "fullProbeCLISeconds": 35.87,
+  "lockedPackages": 102,
+  "machine": "Apple M1 Max, macOS 26.1",
+  "modelBytesHashedPerHost": 3116072012,
+  "modelHashVerificationHosts": 2,
+  "networkDenied": true,
+  "observedUTC": "2026-12-07T09:45:05+00:00",
+  "oldLockFailure": "ModuleNotFoundError: soundfile in the pinned WAV reader",
+  "oldLockPackageCount": 99,
+  "realOutlookDirectoryDenied": true,
+  "releaseToolsTests": {
+    "failed": 0,
+    "reported": 10
+  },
+  "remoteInferenceAccepted": false,
+  "remoteServicesChanged": false,
+  "role": "local fallback, authored-only fixture",
+  "runtimeLockSHA256": "b1f63aa1023502223f90d11cb140bbd0ac2638b7ff984ca870dc606a6deb86ad",
+  "verifiedModelFilesPerHost": 5,
+  "wheelBytes": 307960138
+}

@@ -20,6 +20,9 @@ class ReadinessTests(unittest.TestCase):
                 (readiness.HERE / "runtime-lock.json").read_bytes()
             ).hexdigest(),
         )
+        # The pinned Outlook PCM decoder imports SoundFile, whose arm64 wheel
+        # requires both CFFI and pycparser in a clean Retrace environment.
+        self.assertTrue({"soundfile", "cffi", "pycparser"}.issubset(lock["packages"]))
         for directory, fingerprint in (
             (readiness.HERE, "modelPinsSHA256"),
             (readiness.HERE.parent / "retrace_companion", "contextPinsSHA256"),

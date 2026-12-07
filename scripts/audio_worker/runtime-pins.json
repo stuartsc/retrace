@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "packages": {"mlx-whisper": "0.4.3", "pyannote.audio": "4.0.4", "torch": "2.11.0", "numpy": "2.4.6", "PyYAML": "6.0.3"},
+  "packages": {"mlx-whisper": "0.4.3", "pyannote.audio": "4.0.4", "torch": "2.11.0", "numpy": "2.4.6", "PyYAML": "6.0.3", "soundfile": "0.13.1"},
   "outlook": {
     "voice_match.py": "2132d1a32e5aad3301cc878a517fce95438f6f3bce4ccefcb2b85aa0bc705127",
     "retrace_diarizer.py": "77e6d6686868d32948177e6542ca5922791b6a8629d115d0db0f1e7be8f39e8a"
