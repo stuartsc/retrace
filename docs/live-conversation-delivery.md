@@ -4,23 +4,31 @@
 
 The first release must show words from the microphone and permitted Mac audio
 while recording continues. A broken quality worker or a long transcription
-queue must not delay either preview. Speaker-labelled history follows as a
-separate release. Privacy erasure and storage reclamation have a third switch.
-Floating captions, vocabulary hints and alternate room-tone codecs can follow.
+queue must not delay either preview. Speaker-labelled history is independently switchable. Recent erasure and verified-blank storage have separate opt-ins. Floating captions and vocabulary hints are optional.
 
 The audio repair has three separate release decisions. The results on this page describe the repair branch. Build 2611.13.2 is installed on Stuart's Mac.
 
 | Release | What Stuart can expect from the candidate | What still needs delivery or measurement |
 |---|---|---|
 | Live conversation | Both permitted tracks can produce words while the quality worker is offline. Live and the optional captions panel share revisions. | Physical first-paint latency, open-speaker double-talk and panel exclusion across displays and Spaces need a supervised run. |
-| Speaker-labelled history | The quality worker can return anonymous turns and suggested names. Stuart can apply and undo a name. | Automatic naming needs held-out human speech with known answers. The repair source also includes sample-anchored wording corrections and opt-in spelling hints for the local Whisper preview. The later sections record their validation. |
-| Privacy and storage | Private fixtures exercise the five-minute database hold, exact surviving audio and removal of indexed terms. The **Remove recent screen history** control deletes recent screen-frame rows. | Capture, playback, saved search results, both archives and the erasure receipt need a single end-to-end control. Existing AAC files lack the original per-channel readings needed to prove digital silence. |
+| Speaker-labelled history | A quality pass returns timed speaker turns. A targeted retry can improve uncertain wording. The same paragraph keeps manual edits and playback. | Automatic names need verified results with enrolled and unknown voices across microphone, calls and Bluetooth. The networked worker needs its new release. |
+| Privacy and storage | A reversible five-minute hold precedes confirmation. Retained audio at each boundary is verified sample by sample. New digitally silent recordings can share disk blocks. | Two-Mac erasure under the installed identities and physical playback still need acceptance. Current history has no original per-channel readings to prove silence. |
 
 The current target supersedes the November five-second target below. Measure
 speech onset to the first visible words for each source at p95 under two
 seconds with 500 pending recordings and a failed quality worker. Report missing
 previews and cold, warm, rollover and fallback cases separately. Check eligible
 saved drafts become searchable within two seconds of recording commit.
+
+## 7 December evening · Progress on the three releases
+
+The private two-track replay ran with 500 pending recordings and a failed quality model. All four expected utterances reached the Live controller. With complete recordings, p95 was 1.29 seconds on microphone and 1.01 seconds on Mac audio, with two utterances per track. Both native Timeline searches opened the matching recording. In the early-stop case the slower search was visible within a measured upper bound of 403 milliseconds after commit. The signed test had no window. Physical first paint and Apple streaming under the installed identity still need measurement. [Replay measurements](fixtures/release-validation/live-backlog-20261207.json)
+
+CPU and Metal Whisper small each made seven errors in 283 words across 23 publicly licensed Australian studio sentences. They recognised all 11 tested numbers, nine names or days and four negations. No one in this test was enrolled for automatic naming. [Corpus, attribution and method](../scripts/speech_accuracy/public_audio.md) · [Results and denominators](fixtures/release-validation/public-au-asr-20261207.json)
+
+The earlier worker could run a targeted repair, but the app never queued one. Importing a quality result now schedules exactly one retry when the worker identifies an uncertainty. Both tracks keep their sample identities, current wording remains searchable, and new speech takes precedence. A promoted revision updates the same conversation, including when the reader is part-way through history. Failed inference can be retried. A recognised number or negation requires particular care when two decodes disagree. [Repair and queue implementation](../scripts/retrace_companion/repair.py)
+
+The signed first-release reader and its rehearsed November rollback are staged locally. Build 2611.13.2 remained running during headless validation. The companion service on the networked Mac still uses its October worker. The five-minute privacy feature and prospective blank-storage optimisation have independent controls. [Erasure and recovery](audio-privacy-delivery.md) · [Wording and storage](audio-wording-and-blank-storage.md) · [Companion release](companion-worker-upgrade.md)
 
 ## 7 December evening · Installation and quality worker
 

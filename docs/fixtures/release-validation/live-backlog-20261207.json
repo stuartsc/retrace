@@ -1,0 +1,161 @@
+{
+  "sourceCommit": "70be619d475a6fd7b7459e532204ee2c4653ce79",
+  "purpose": "Two authored utterances per track. Signed headless Metal windowed fallback while the separate quality model fails. No window was displayed.",
+  "microphonePreviewsAndMacAudioPreviewsMeasured": true,
+  "paintAndAppleStreamingMeasured": false,
+  "modelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+  "runs": [
+    {
+      "mode": "stop-at-first-window",
+      "clock": "2026-12-07T10:17:26Z",
+      "engine": "dualSourceWindowedExcerptReplay",
+      "decoder": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "binary": {
+        "binarySHA256": "872807b668761399ade6fb3dbb9583de0b17f4af29f0f7066e5b646bc84c8b5d",
+        "bundleVerifiedDeepStrict": true,
+        "teamIdentifier": "CC88WZ5SQ7"
+      },
+      "nativeLocaleReserved": false,
+      "windowDraws": 0,
+      "initialPending": 500,
+      "qualityModelLoad": "modelLoadFailed",
+      "tracks": [
+        {
+          "source": "microphone",
+          "expected": 1,
+          "firstWords": 1,
+          "missing": 0,
+          "p95ToControllerSeconds": 1.099972708,
+          "onsets": [
+            {
+              "run": "cold",
+              "referenceFirstWord": "approve",
+              "firstWord": "approve",
+              "firstWordsSeconds": 1.099972708,
+              "initialWordAssessment": "correct"
+            }
+          ],
+          "commitToExactSearchMilliseconds": 391.420917,
+          "commitToExactSearchBoundsMilliseconds": [
+            383.781334,
+            402.23825
+          ],
+          "recordedFrames": 19200,
+          "exactPlaybackSourceCosine": 0.998842507036413
+        },
+        {
+          "source": "system",
+          "expected": 1,
+          "firstWords": 1,
+          "missing": 0,
+          "p95ToControllerSeconds": 1.021804083,
+          "onsets": [
+            {
+              "run": "cold",
+              "referenceFirstWord": "disapprove",
+              "firstWord": "disapprove",
+              "firstWordsSeconds": 1.021804083,
+              "initialWordAssessment": "correct"
+            }
+          ],
+          "commitToExactSearchMilliseconds": 296.061667,
+          "commitToExactSearchBoundsMilliseconds": [
+            294.773833,
+            325.053042
+          ],
+          "recordedFrames": 19200,
+          "exactPlaybackSourceCosine": 0.997669435089292
+        }
+      ]
+    },
+    {
+      "mode": "full-recording",
+      "clock": "2026-12-07T10:17:31Z",
+      "engine": "dualSourceWindowedExcerptReplay",
+      "decoder": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "binary": {
+        "binarySHA256": "8b2567131138d78eb9748715d0732c547e0b1bae4dff51f9f4ad1c00235efcea",
+        "bundleVerifiedDeepStrict": true,
+        "teamIdentifier": "CC88WZ5SQ7"
+      },
+      "nativeLocaleReserved": false,
+      "windowDraws": 0,
+      "initialPending": 500,
+      "qualityModelLoad": "modelLoadFailed",
+      "tracks": [
+        {
+          "source": "microphone",
+          "expected": 2,
+          "firstWords": 2,
+          "missing": 0,
+          "p95ToControllerSeconds": 1.291516625,
+          "onsets": [
+            {
+              "run": "cold",
+              "referenceFirstWord": "approve",
+              "firstWord": "approve",
+              "firstWordsSeconds": 1.059853375,
+              "initialWordAssessment": "correct"
+            },
+            {
+              "run": "warm",
+              "referenceFirstWord": "purple",
+              "firstWord": "purple",
+              "firstWordsSeconds": 1.291516625,
+              "initialWordAssessment": "correct"
+            }
+          ],
+          "commitToExactSearchMilliseconds": 21.459334,
+          "commitToExactSearchBoundsMilliseconds": [
+            13.195084,
+            121.159625
+          ],
+          "recordedFrames": 240000,
+          "exactPlaybackSourceCosine": 0.9991202891196703
+        },
+        {
+          "source": "system",
+          "expected": 2,
+          "firstWords": 2,
+          "missing": 0,
+          "p95ToControllerSeconds": 1.013268375,
+          "onsets": [
+            {
+              "run": "cold",
+              "referenceFirstWord": "disapprove",
+              "firstWord": "disapprove",
+              "firstWordsSeconds": 1.013268375,
+              "initialWordAssessment": "correct"
+            },
+            {
+              "run": "warm",
+              "referenceFirstWord": "seven",
+              "firstWord": "7",
+              "firstWordsSeconds": 1.005233541,
+              "initialWordAssessment": "sameNumberFormatting"
+            }
+          ],
+          "commitToExactSearchMilliseconds": 13.641042,
+          "commitToExactSearchBoundsMilliseconds": [
+            11.953625,
+            223.127042
+          ],
+          "recordedFrames": 240000,
+          "exactPlaybackSourceCosine": 0.9984563714805816
+        }
+      ]
+    }
+  ]
+}
