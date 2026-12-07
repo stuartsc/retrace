@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Processing
 import SQLCipher
 import Shared
 import XCTest
@@ -15,16 +16,23 @@ final class StagedBlankErasureTests: XCTestCase {
         let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: root) }
-        let db = DatabaseManager(databasePath: root.appendingPathComponent("fixture.db").path)
+        #if DEBUG
+        let db = DatabaseManager(testingUnencryptedDatabasePath: root.appendingPathComponent("fixture.db").path)
+        #else
+        let db = DatabaseManager()
+        #endif
         try await db.initialize()
         let store = try await db.activityStoreID()
         let connection = await db.getConnection()
         let sql = try XCTUnwrap(connection)
         let queries = AudioTranscriptionQueries(db: sql)
-        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
-        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store },
-            output: AudioPrivacyOutput(), check: { try await db.requireAudioPrivacyAccess(to: $0) },
-            registerClock: { try await db.registerAudioPrivacyClock($0) })
+        func readers() -> (TimelineMarkerService, MarkerAudioMediaService) {
+            let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
+            return (markers, MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store },
+                output: AudioPrivacyOutput(), check: { try await db.requireAudioPrivacyAccess(to: $0) },
+                registerClock: { try await db.registerAudioPrivacyClock($0) }))
+        }
+        let (markers, media) = readers()
         let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000, date: Date(timeIntervalSince1970: 1_800_000_000))
         let start = click.date.addingTimeInterval(-300)
         let sourceOrigin = click.date.addingTimeInterval(-330)
@@ -112,12 +120,21 @@ final class StagedBlankErasureTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: directory(whole).appendingPathComponent("capture.m4a").path))
         try fm.removeItem(at: collision)
         try fm.removeItem(at: blockedByForeignLink)
+        try await markers.close()
+        #if DEBUG
+        try await db.close()
+        try await db.initialize()
+        #endif
+        let (reopenedMarkers, reopenedMedia) = readers()
+        let freshConnection = await db.getConnection()
+        let freshSQL = try XCTUnwrap(freshConnection)
+        let freshQueries = AudioTranscriptionQueries(db: freshSQL)
         let recovered = AudioSegmentWriter(storageRoot: root)
         let publicationQueue = await recovered.pendingBlankRecordings()
         XCTAssertTrue(publicationQueue.isEmpty, "The ordinary publication retry must never put the original back")
         for _ in 0..<2 {
             try await recovered.erasePendingBlankIntervals(from: start, to: click.date, clock: click, interval: id) { file in
-                try await media.reconcileStagedBlank(file, interval: id, click: click, database: db)
+                try await reopenedMedia.reconcileStagedBlank(file, interval: id, click: click, database: db)
             }
         }
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: staging.path), [])
@@ -125,7 +142,7 @@ final class StagedBlankErasureTests: XCTestCase {
         for item in [left, overlap, right, laterOverlap, whole] {
             XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(item.relativePath).path))
         }
-        let rows = try PipelineSQL.query(sql, """
+        let rows = try PipelineSQL.query(freshSQL, """
             SELECT old_path,new_path,row_id,frames FROM retrace_audio_erasure_playback WHERE interval_id=?
             """, [.text(id.uuidString)]) { s in
             (String(cString: sqlite3_column_text(s,0)),String(cString: sqlite3_column_text(s,1)),sqlite3_column_int64(s,2),sqlite3_column_int64(s,3))
@@ -135,20 +152,20 @@ final class StagedBlankErasureTests: XCTestCase {
                                       (laterOverlap, Int64(16_000)..<240_000)] {
             let record = try XCTUnwrap(rows.first { $0.0 == recording.relativePath })
             XCTAssertEqual(record.3, Int64(retained.count))
-            let current = try await markers.audioManifest(relativePath: record.1)
+            let current = try await reopenedMarkers.audioManifest(relativePath: record.1)
             let manifest = try XCTUnwrap(current)
             XCTAssertNotEqual(manifest.id, MarkerAudioMediaService.manifestID(storeID: store, path: recording.relativePath, hash: recording.sha256))
             XCTAssertEqual(manifest.originalZeroCoverage?.samples.startSample, recording.proof.samples.startSample + retained.lowerBound)
             let stored = try Data(contentsOf: root.appendingPathComponent(record.1))
             XCTAssertTrue(try ExactAudioDecoder.canonical24(stored, expectedFrames: record.3, requireALAC: true) == Data(count: Int(record.3) * 3))
-            let envelope = try await queries.getContextEntry(id: record.2)
+            let envelope = try await freshQueries.getContextEntry(id: record.2)
             XCTAssertEqual(envelope?.qualityFlags, AudioPreparationMetadata.verifiedBlank)
             let playable = try await db.privacyPlaybackSpan(rowID: record.2, path: record.1)
             XCTAssertEqual(playable?.digest, manifest.sha256)
             let sourceAnchor = NativeAudioSampleRange(nativeStoreID: store, source: recording.proof.track, identity:
                 .init(recordingGeneration: generation, continuityID: continuity, startSample: recording.proof.samples.startSample + retained.lowerBound + 320,
                       sampleCount: 32, sampleRate: 16_000, approximateOrigin: sourceOrigin))
-            let actual = try await media.resolvePCM(sourceAnchor)
+            let actual = try await reopenedMedia.resolvePCM(sourceAnchor)
             XCTAssertEqual(actual, Data(count: 64))
         }
         let deleted = try await db.erasedSourceSamples(id)
@@ -156,11 +173,11 @@ final class StagedBlankErasureTests: XCTestCase {
         for (_, range) in deleted {
             let wasBeforeClick = range.identity.startSample + range.identity.sampleCount <= 330*16_000
             XCTAssertTrue(range.identity.startSample >= 30*16_000 && wasBeforeClick)
-            do { _ = try await media.resolvePCM(range); XCTFail("An erased sample range must not play") } catch {}
+            do { _ = try await reopenedMedia.resolvePCM(range); XCTFail("An erased sample range must not play") } catch {}
         }
         let pending = try await db.pendingPrivacyMedia(id, after: nil)
         XCTAssertTrue(pending.isEmpty)
-        try await markers.close()
+        try await reopenedMarkers.close()
         try await db.close()
     }
 
