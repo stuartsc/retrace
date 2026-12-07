@@ -2,9 +2,20 @@ import Foundation
 import Darwin
 import Shared
 
+enum CompanionResultPoll: Sendable, Equatable {
+    case pending, deferredRepair(CompanionRepairDeferral), complete(Data)
+}
+
 protocol CompanionLeaseTransport: CompanionTransport {
     func grantExecution(id: String, attempt: String) async throws -> Bool
     func revokeExecution(id: String, attempt: String) async throws -> Bool
+    func pollResult(id: String) async throws -> CompanionResultPoll
+}
+
+extension CompanionLeaseTransport {
+    func pollResult(id: String) async throws -> CompanionResultPoll {
+        try await result(id: id).map(CompanionResultPoll.complete) ?? .pending
+    }
 }
 
 /// Durable remote-first audio routing. A lease is issued before any remote job
@@ -21,6 +32,8 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
         var publicationAttempted: Bool?
         var provenanceCatalogueID: UUID?
         var provenanceNativeStoreID: UUID?
+        var pendingRepairReason: Int32?
+        var offerRepairToPeer: Bool?
     }
     typealias Execute = @Sendable (URL, String, @escaping @Sendable () async throws -> Void,
         @escaping @Sendable () throws -> Void) async throws -> Data
@@ -37,7 +50,14 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
     private var verifiedUntil: ContinuousClock.Instant?
     private var localFault: CompanionLocalWorkerFault?
     private var retryLocalAt: ContinuousClock.Instant?
-    private var repairDeferrals: [String: (reason: CompanionRepairDeferral, retryAt: ContinuousClock.Instant)] = [:]
+    private struct RepairWait {
+        let reason: CompanionRepairDeferral
+        let retryAt: ContinuousClock.Instant
+        var remoteSince: ContinuousClock.Instant?
+        var returnToPeer = false
+        var nextLeaseProof: ContinuousClock.Instant?
+    }
+    private var repairDeferrals: [String: RepairWait] = [:]
     private var closed = false
     private var ownerLock: Int32?
     private var localWork: (id: String, task: Task<Void, Never>)?
@@ -84,6 +104,14 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
             try CompanionBounds.digest(value.attempt)
             // After a restart do not rely on a persisted wall clock to infer lease expiry.
             if value.submitted { leaseDeadlines[id] = now().advanced(by: .seconds(130)) }
+            if let code = value.pendingRepairReason, let reason = CompanionRepairDeferral(rawValue: code) {
+                guard let request = try exactRepairRequest(id) else { throw CompanionError.staleEvidence }
+                queuedDates[id] = request.observedAt
+                let start = now()
+                let handBack = value.offerRepairToPeer == true
+                repairDeferrals[id] = RepairWait(reason: reason, retryAt: start,
+                                                remoteSince: handBack ? nil : start, returnToPeer: handBack)
+            }
         } else {
             guard assignments.count < 256 else { throw CompanionError.capacityExceeded }
             value = Assignment(attempt: CompanionWire.digest(Data(UUID().uuidString.utf8)))
@@ -187,11 +215,14 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
         unassignedObjects.insert(sha256)
     }
     public func publishJob(id: String, data: Data) async throws {
+        _ = try await routeJob(id: id, data: data)
+    }
+    private func routeJob(id: String, data: Data) async throws -> Bool {
         try initialize(); try CompanionBounds.digest(id)
         guard CompanionWire.digest(data) == id else { throw CompanionError.invalidPayload }
         let request = try CompanionWire.decode(CompanionJobRequest.self, data: data, limit: 768 * 1024)
         try request.validate()
-        guard request.kind == .speaker else { try await remote.publishJob(id: id, data: data); return }
+        guard request.kind == .speaker else { try await remote.publishJob(id: id, data: data); return true }
         if !FileManager.default.fileExists(atPath: path("request-archive", id).path) {
             guard try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("request-archive").path).count < 256 else { throw CompanionError.capacityExceeded }
         }
@@ -199,8 +230,8 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
         unassignedObjects.subtract(request.speaker!.media.map(\.sha256))
         queuedDates[id] = request.observedAt
         var owner = try assignment(id)
-        if owner.local { return }
-        guard canGrantAudioWork else { failed(); return }
+        if owner.local || repairDeferrals[id]?.remoteSince != nil { return true }
+        guard canGrantAudioWork else { failed(); return false }
         do {
             // Persist uncertainty BEFORE the request crosses the network boundary.
             owner.submitted = true; try save(owner, id: id)
@@ -219,47 +250,64 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
                     try await remote.publishObject(sha256: media.sha256, data: bytes)
                 }
             }
-            guard canGrantAudioWork else { failed(); return }
+            guard canGrantAudioWork else { failed(); return false }
             // Record uncertainty before the job payload can reach any peer.
             owner.publicationAttempted = true; try save(owner, id: id)
             try await remote.publishJob(id: id, data: data)
+            if repairDeferrals[id]?.returnToPeer == true {
+                var resumed = try assignment(id); resumed.offerRepairToPeer = nil; resumed.pendingRepairReason = nil
+                try save(resumed, id: id)
+                repairDeferrals[id]?.returnToPeer = false
+            }
             unavailableSince = nil; phase = .remotePending
+            return true
         } catch is CancellationError { throw CancellationError() }
-        catch { failed() } // The routing outbox now durably owns the pending job.
+        catch { failed(); return false } // The routing outbox now durably owns the pending job.
     }
     public func result(id: String) async throws -> Data? {
-        try initialize()
+        try initialize(); try CompanionBounds.digest(id)
         guard FileManager.default.fileExists(atPath: path("request-archive", id).path) else { return try await remote.result(id: id) }
         let owner = try assignment(id)
         if !owner.local {
             do {
                 // A completed result may still be available on a reachable peer
                 // whose worker is being repaired. Never extend its execution lease.
-                guard canGrantAudioWork || (remoteWorker != nil && owner.submitted && owner.publicationAttempted != false)
+                guard canGrantAudioWork || (owner.submitted && owner.publicationAttempted != false)
                 else { throw CompanionError.unavailable }
-                let remoteResult = try await remote.result(id: id)
+                let poll = try await remote.pollResult(id: id)
                 // Admission may have completed while this network read was suspended.
                 if assignments[id]?.local == true { return localResults[id] }
-                guard remoteResult != nil || canGrantAudioWork else { throw CompanionError.unavailable }
-                if let work = localWork, work.id == id { work.task.cancel(); await work.task.value; localWork = nil }
-                if let value = remoteResult { unavailableSince = nil; repairDeferrals[id] = nil; return value }
-                if owner.legacyRemote == true { return nil }
-                // Renew before the 120-second native execution lease ends.
-                leaseDeadlines[id] = now().advanced(by: .seconds(130))
-                _ = try await remote.grantExecution(id: id, attempt: owner.attempt)
-                let data = try spool.read(path("request-archive", id), limit: 768 * 1024)
-                try await publishJob(id: id, data: data)
-                return nil
+                if case let .complete(bytes) = poll {
+                    unavailableSince = nil; repairDeferrals[id] = nil
+                    await cancelWaitingLocal(id)
+                    return bytes
+                }
+                if case let .deferredRepair(reason) = poll, repairDeferrals[id]?.returnToPeer != true {
+                    try recordRemoteDeferral(reason, id: id)
+                }
+                if repairDeferrals[id]?.remoteSince == nil {
+                    guard canGrantAudioWork else { throw CompanionError.unavailable }
+                    await cancelWaitingLocal(id)
+                    if owner.legacyRemote == true { return nil }
+                    let data = try spool.read(path("request-archive", id), limit: 768 * 1024)
+                    if try await routeJob(id: id, data: data) { return nil }
+                }
             } catch is CancellationError { throw CancellationError() }
             catch { failed() }
-            let neverPublished = owner.knownUnpublished == true && owner.publicationAttempted == false
-                && catalogueID != nil && owner.provenanceCatalogueID == catalogueID
-                && owner.provenanceNativeStoreID == spool.nativeStoreID
-            guard owner.legacyRemote != true || neverPublished else { return nil }
-            guard let since = unavailableSince, since.duration(to: now()) >= .seconds(300) else { return nil }
-            let expired = owner.leaseAcknowledged == true && leaseDeadlines[id].map { now() >= $0 } == true
-            if !neverPublished, !expired {
-                guard (try? await remote.revokeExecution(id: id, attempt: owner.attempt)) == true else { return nil }
+            if repairDeferrals[id]?.remoteSince != nil {
+                // A pending receiver cannot prove its child has joined. Revoking here would
+                // permanently fence even a job that must later return to that same peer.
+                guard try await deferredLeaseExpired(id), waitedForTakeover(id) else { return nil }
+            } else {
+                let neverPublished = owner.knownUnpublished == true && owner.publicationAttempted == false
+                    && catalogueID != nil && owner.provenanceCatalogueID == catalogueID
+                    && owner.provenanceNativeStoreID == spool.nativeStoreID
+                guard owner.legacyRemote != true || neverPublished else { return nil }
+                guard waitedForTakeover(id) else { return nil }
+                let expired = owner.leaseAcknowledged == true && leaseDeadlines[id].map { now() >= $0 } == true
+                if !neverPublished, !expired {
+                    guard (try? await remote.revokeExecution(id: id, attempt: owner.attempt)) == true else { return nil }
+                }
             }
         }
         let output = path("execution-results", id)
@@ -285,12 +333,60 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
         localWork = (id, task)
         return nil
     }
+    private func exactRepairRequest(_ id: String) throws -> CompanionJobRequest? {
+        let bytes = try spool.read(path("request-archive", id), limit: 768 * 1024)
+        guard CompanionWire.digest(bytes) == id else { throw CompanionError.staleEvidence }
+        let request = try CompanionWire.decode(CompanionJobRequest.self, data: bytes, limit: 768 * 1024)
+        try request.validate()
+        guard request.kind == .speaker, request.processingStage == .repair, request.sourceStoreID == spool.nativeStoreID,
+              request.repairBaselineSHA256 != nil, request.repairQualityEvidenceSHA256 != nil else { return nil }
+        return request
+    }
+    private func recordRemoteDeferral(_ reason: CompanionRepairDeferral, id: String) throws {
+        guard repairDeferrals[id]?.remoteSince == nil, let request = try exactRepairRequest(id) else { return }
+        var owner = try assignment(id)
+        // A restart cannot turn the peer's positive receipt into 'never published'.
+        owner.publicationAttempted = true; owner.submitted = true
+        owner.pendingRepairReason = reason.rawValue; owner.offerRepairToPeer = nil
+        try save(owner, id: id)
+        let start = now()
+        queuedDates[id] = request.observedAt
+        repairDeferrals[id] = RepairWait(reason: reason, retryAt: start, remoteSince: start)
+    }
+    private func waitedForTakeover(_ id: String) -> Bool {
+        guard let since = repairDeferrals[id]?.remoteSince ?? unavailableSince else { return false }
+        return since.duration(to: now()) >= .seconds(300)
+    }
+    private func deferredLeaseExpired(_ id: String) async throws -> Bool {
+        var owner = try assignment(id)
+        guard owner.legacyRemote != true else { return false }
+        if owner.leaseAcknowledged == true { return leaseDeadlines[id].map { now() >= $0 } == true }
+        guard canGrantAudioWork, repairDeferrals[id]?.nextLeaseProof.map({ now() >= $0 }) != false else { return false }
+        let deadline = now().advanced(by: .seconds(130))
+        // Recover one receipt for the same durable attempt. A lost reply can also have
+        // created a real grant. Wait out its full lifetime before seeking proof again.
+        repairDeferrals[id]?.nextLeaseProof = deadline
+        leaseDeadlines[id] = deadline
+        let supported: Bool
+        do { supported = try await remote.grantExecution(id: id, attempt: owner.attempt) }
+        catch is CancellationError { throw CancellationError() }
+        catch { return false } // Includes an attempt owned by a different publisher.
+        guard !closed, repairDeferrals[id]?.remoteSince != nil else { return false }
+        owner = try assignment(id); owner.leaseAcknowledged = supported; owner.legacyRemote = !supported
+        try save(owner, id: id)
+        return supported && now() >= deadline
+    }
+    private func cancelWaitingLocal(_ id: String) async {
+        guard let work = localWork, work.id == id else { return }
+        work.task.cancel()
+        await work.task.value
+        if localWork?.id == id { localWork = nil }
+    }
     private func claimLocal(_ id: String) throws {
         guard !closed else { throw CancellationError() }
+        try Task.checkCancellation()
         var owner = try assignment(id)
-        if !owner.local {
-            guard let since = unavailableSince, since.duration(to: now()) >= .seconds(300) else { throw CancellationError() }
-        }
+        guard owner.local || waitedForTakeover(id) else { throw CancellationError() }
         owner.local = true; try save(owner, id: id)
         localFault = nil; retryLocalAt = nil
         phase = .improvingTextAndSpeakers
@@ -303,11 +399,14 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
     }
     private func deferredLocalRepair(_ id: String, reason: CompanionRepairDeferral) {
         guard !closed, localWork?.id == id else { return }
-        repairDeferrals[id] = (reason, now().advanced(by: .seconds(30)))
+        let handBack = repairDeferrals[id]?.remoteSince != nil
+        repairDeferrals[id] = RepairWait(reason: reason, retryAt: now().advanced(by: .seconds(30)), returnToPeer: handBack)
         // The child is joined and published no result. A returning companion
         // can serve the same request through the ordinary fenced remote route.
-        if var owner = assignments[id], owner.local {
+        if var owner = assignments[id], owner.local || handBack {
             owner.local = false
+            owner.pendingRepairReason = handBack ? reason.rawValue : nil
+            owner.offerRepairToPeer = handBack ? true : nil
             try? save(owner, id: id)
         }
         localWork = nil

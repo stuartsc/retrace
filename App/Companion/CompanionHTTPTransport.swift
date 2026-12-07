@@ -102,8 +102,31 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerRep
         _ = try await send("POST", resource: "jobs", id: id, body: data, maximum: 4096, accepted: [200])
     }
     public func result(id: String) async throws -> Data? {
+        if case let .complete(bytes) = try await pollResult(id: id) { return bytes }
+        return nil
+    }
+    func pollResult(id: String) async throws -> CompanionResultPoll {
         let (status, data) = try await send("GET", resource: "results", id: id, maximum: 2 * 1024 * 1024, accepted: [200, 202])
-        return status == 200 ? data : nil
+        if status == 200 { return .complete(data) }
+        return Self.pendingResult(data, id: id)
+    }
+    static func pendingResult(_ data: Data, id: String) -> CompanionResultPoll {
+        struct Pending: Decodable {
+            let jobID: String
+            let state: String
+            let attempts: Int
+            let reason: String
+            // A required null distinguishes the peer's pending receipt from an incomplete envelope.
+            let resultSHA256: RequiredJSONNull
+        }
+        guard data.count <= 1_024, (try? CompanionBounds.digest(id)) != nil,
+              let value = try? JSONDecoder().decode(Pending.self, from: data),
+              value.jobID == id, value.state == "pending", value.attempts > 0 else { return .pending }
+        switch value.reason {
+        case "repair_baseline_unavailable": return .deferredRepair(.missingEvidence)
+        case "repair_baseline_mismatch": return .deferredRepair(.changedEvidence)
+        default: return .pending
+        }
     }
     public func acknowledge(id: String, resultSHA256: String) async throws {
         try CompanionBounds.digest(resultSHA256)
@@ -189,6 +212,12 @@ public actor CompanionHTTPTransport: CompanionLeaseTransport, CompanionWorkerRep
             }
         }, onCancel: { cancellation.cancel() })
         try Task.checkCancellation(); return value
+    }
+}
+private struct RequiredJSONNull: Decodable {
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        guard value.decodeNil() else { throw CompanionError.invalidPayload }
     }
 }
 private final class CompanionHTTPCancellation: @unchecked Sendable {

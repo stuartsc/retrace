@@ -162,6 +162,254 @@ final class CompanionFallbackTransportTests: XCTestCase {
         try await service.close()
     }
 
+    func testMatchingRemoteRepairDeferralStopsOnlyItsLeaseAndWaitsFiveQuietMinutes() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let remote = LeaseRemote(), clock = TestClock(), waiting = ExecutionProbe(), claimed = ExecutionProbe(), quiet = AsyncLatch()
+        let repair = try fixture.repair(), id = CompanionWire.digest(repair)
+        let improved = try fixture.repairResult(repair)
+        let transport = fixture.transport(remote: remote, clock: clock) { root, job, admitted, admission in
+            XCTAssertEqual(job, id)
+            waiting.enter(); await quiet.wait()
+            try await admitted(); try admission()
+            try fixture.writeResult(root: root, id: job, bytes: improved)
+            claimed.enter()
+            return improved
+        }
+        try await fixture.publish(transport)
+        try await transport.publishJob(id: id, data: repair)
+        await remote.deferRepair(id, reason: .missingEvidence)
+        _ = try await transport.result(id: id)
+        let notice = await transport.processingStatus()?.repairNotice
+        XCTAssertEqual(notice, CompanionRepairDeferral.missingEvidence.message)
+        let initial = await remote.grants
+        clock.advance(299)
+        _ = try await transport.result(id: id)
+        try await transport.publishJob(id: id, data: repair)
+        _ = try await transport.result(id: fixture.id)
+        let before = await remote.grants
+        XCTAssertEqual(before[id], initial[id])
+        XCTAssertGreaterThan(before[fixture.id] ?? 0, initial[fixture.id] ?? 0)
+        XCTAssertFalse(waiting.entered)
+        clock.advance(1)
+        _ = try await transport.result(id: id)
+        try await eventually { waiting.entered }
+        // A later ordinary pending poll must neither re-grant the peer nor cancel quiet-time admission.
+        await remote.deferRepair(id, reason: nil)
+        _ = try await transport.result(id: id)
+        XCTAssertFalse(claimed.entered)
+        quiet.open()
+        try await eventually { claimed.entered }
+        let result = try await transport.result(id: id)
+        XCTAssertEqual(result, improved)
+        let finalGrants = await remote.grants
+        XCTAssertEqual(finalGrants[id], initial[id])
+        let fault = await transport.localWorkerFault()
+        XCTAssertNil(fault)
+        await transport.close()
+    }
+
+    func testDeferredRemoteResultWinsWhileWaitingForLocalGovernor() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let remote = LeaseRemote(), clock = TestClock(), governor = HeldGovernor(), execution = ExecutionProbe()
+        let repair = try fixture.repair(), id = CompanionWire.digest(repair), improved = try fixture.repairResult(repair)
+        let transport = fixture.transport(remote: remote, clock: clock) { _, _, admitted, _ in
+            try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) {
+                try await admitted(); execution.enter()
+                return improved
+            }
+        }
+        try await fixture.publish(transport)
+        try await transport.publishJob(id: id, data: repair)
+        await remote.deferRepair(id, reason: .changedEvidence)
+        _ = try await transport.result(id: id)
+        clock.advance(300)
+        _ = try await transport.result(id: id)
+        try await eventually { governor.waiting }
+        await remote.setOffline(false, result: improved)
+        let actual = try await transport.result(id: id)
+        XCTAssertEqual(actual, improved); XCTAssertTrue(governor.cancelled); XCTAssertFalse(execution.entered)
+        let notice = await transport.processingStatus()?.repairNotice
+        XCTAssertNil(notice)
+        await transport.close()
+    }
+
+    func testLocalRepairDeferralReturnsNewGrantToReachablePeer() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let remote = LeaseRemote(), clock = TestClock()
+        let repair = try fixture.repair(), id = CompanionWire.digest(repair), improved = try fixture.repairResult(repair)
+        let transport = fixture.transport(remote: remote, clock: clock) { _, _, admitted, _ in
+            try await admitted(); throw CompanionRepairDeferral.changedEvidence
+        }
+        try await fixture.publish(transport)
+        try await transport.publishJob(id: id, data: repair)
+        await remote.deferRepair(id, reason: .missingEvidence)
+        _ = try await transport.result(id: id)
+        clock.advance(300)
+        _ = try await transport.result(id: id)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while await transport.processingStatus()?.repairNotice != CompanionRepairDeferral.changedEvidence.message,
+              ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let localNotice = await transport.processingStatus()?.repairNotice
+        XCTAssertEqual(localNotice, CompanionRepairDeferral.changedEvidence.message)
+        let grants = await remote.grants
+        _ = try await transport.result(id: id)
+        let resumed = await remote.grants
+        XCTAssertGreaterThan(resumed[id] ?? 0, grants[id] ?? 0)
+        await remote.setOffline(false, result: improved)
+        let actual = try await transport.result(id: id)
+        XCTAssertEqual(actual, improved)
+        await transport.close()
+    }
+
+    func testDeferralCannotAuthorizeWrongStoreQualityOrRepairWithoutBothHashes() async throws {
+        let fixture = try await Fixture.make(), other = try await Fixture.make()
+        defer { fixture.remove(); other.remove() }
+        let remote = LeaseRemote(), clock = TestClock(), work = ExecutionProbe()
+        let transport = fixture.transport(remote: remote, clock: clock) { _, _, _, _ in work.enter(); return Data() }
+        try await fixture.publish(transport)
+        try await transport.publishObject(sha256: CompanionWire.digest(other.media), data: other.media)
+        for bytes in [fixture.request, try fixture.repair(hasEvidence: false), try other.repair()] {
+            let id = CompanionWire.digest(bytes)
+            try await transport.publishJob(id: id, data: bytes)
+            await remote.deferRepair(id, reason: .missingEvidence)
+            let original = await remote.grants
+            _ = try await transport.result(id: id)
+            clock.advance(301)
+            _ = try await transport.result(id: id)
+            let after = await remote.grants
+            XCTAssertGreaterThan(after[id] ?? 0, original[id] ?? 0)
+            let notice = await transport.processingStatus()?.repairNotice
+            XCTAssertNil(notice); XCTAssertFalse(work.entered)
+        }
+        await transport.close()
+    }
+
+    func testRemoteDeferralCannotTurnUnknownOrLegacyExecutionIntoLeaseExpiry() async throws {
+        for mode in [LeaseRemote.GrantMode.unknown, .legacy] {
+            let fixture = try await Fixture.make()
+            defer { fixture.remove() }
+            let remote = LeaseRemote(mode: mode), clock = TestClock(), work = ExecutionProbe()
+            let repair = try fixture.repair(), id = CompanionWire.digest(repair)
+            let transport = fixture.transport(remote: remote, clock: clock) { _, _, admitted, _ in
+                try await admitted(); work.enter(); throw CompanionRepairDeferral.changedEvidence
+            }
+            try await transport.bindCatalogue(UUID())
+            try await transport.registerUnpublishedJob(id: id, data: repair)
+            try await transport.publishObject(sha256: CompanionWire.digest(fixture.media), data: fixture.media)
+            try await transport.publishJob(id: id, data: repair)
+            await remote.deferRepair(id, reason: .missingEvidence)
+            await remote.setJoined(false)
+            _ = try await transport.result(id: id)
+            clock.advance(900)
+            _ = try await transport.result(id: id)
+            XCTAssertFalse(work.entered)
+            await remote.setJoined(true)
+            _ = try await transport.result(id: id)
+            XCTAssertFalse(work.entered)
+            let revocations = await remote.revocations
+            XCTAssertEqual(revocations, 0, "An authenticated pending receipt cannot promise a joined child")
+            await transport.close()
+        }
+    }
+
+    func testLostGrantReceiptIsRecoveredOnceOnActualReceiverAndExpiresWithoutRevocation() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let repair = try fixture.repair(), id = CompanionWire.digest(repair), improved = try fixture.repairResult(repair)
+        let peer = try PendingRepairReceiver(root: fixture.root, repair: repair, media: fixture.original)
+        defer { peer.close() }
+        let remote = try LostGrantReceipts(port: peer.port), clock = TestClock(), work = ExecutionProbe()
+        let transport = fixture.transport(remote: remote, clock: clock) { root, job, admitted, _ in
+            try await admitted()
+            try fixture.writeResult(root: root, id: job, bytes: improved)
+            work.enter()
+            return improved
+        }
+        try await transport.publishObject(sha256: CompanionWire.digest(fixture.media), data: fixture.media)
+        try await transport.publishJob(id: id, data: repair) // The peer commits the first grant; its reply is lost.
+        _ = try await transport.result(id: id) // The peer identifies its failed repair. A second receipt is lost.
+        let notice = await transport.processingStatus()?.repairNotice
+        XCTAssertEqual(notice, CompanionRepairDeferral.missingEvidence.message)
+        let initially = try peer.at(0)
+        XCTAssertTrue(initially.permitted); XCTAssertEqual(initially.revoked, 0)
+        clock.advance(200)
+        _ = try peer.at(200)
+        _ = try await transport.result(id: id) // First delivered receipt, same attempt; deadline 320 plus allowances.
+        let recovered = try peer.at(200)
+        XCTAssertEqual(recovered.attempt, initially.attempt); XCTAssertEqual(recovered.deadline, 320)
+        let grants = await remote.attempts
+        XCTAssertEqual(grants, 3)
+        clock.advance(100)
+        XCTAssertTrue(try peer.at(300).permitted)
+        _ = try await transport.result(id: id)
+        XCTAssertFalse(work.entered)
+        clock.advance(29)
+        XCTAssertFalse(try peer.at(329).permitted)
+        _ = try await transport.result(id: id)
+        XCTAssertFalse(work.entered)
+        clock.advance(1)
+        let expired = try peer.at(330)
+        XCTAssertFalse(expired.permitted); XCTAssertEqual(expired.revoked, 0)
+        _ = try await transport.result(id: id)
+        try await eventually { work.entered }
+        let actual = try await transport.result(id: id)
+        XCTAssertEqual(actual, improved)
+        let total = await remote.attempts
+        XCTAssertEqual(total, 3, "An acknowledged lease must not be renewed while this repair is deferred")
+        await transport.close()
+    }
+
+    func testRestartKeepsDeferralAndUsesANewMonotonicWaitWithoutRenewingPeer() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let remote = LeaseRemote(), clock = TestClock(), work = ExecutionProbe()
+        let repair = try fixture.repair(), id = CompanionWire.digest(repair)
+        let first = fixture.transport(remote: remote, clock: clock) { _, _, _, _ in throw CompanionError.unavailable }
+        try await first.publishObject(sha256: CompanionWire.digest(fixture.media), data: fixture.media)
+        try await first.publishJob(id: id, data: repair)
+        await remote.deferRepair(id, reason: .missingEvidence)
+        _ = try await first.result(id: id)
+        let before = await remote.grants
+        await first.close()
+        clock.advance(3_600)
+        await remote.deferRepair(id, reason: nil)
+        let second = fixture.transport(remote: remote, clock: clock) { _, _, admitted, _ in
+            try await admitted(); work.enter(); throw CompanionRepairDeferral.changedEvidence
+        }
+        _ = try await second.result(id: id)
+        let notice = await second.processingStatus()?.repairNotice
+        XCTAssertEqual(notice, CompanionRepairDeferral.missingEvidence.message)
+        clock.advance(299)
+        _ = try await second.result(id: id)
+        XCTAssertFalse(work.entered)
+        clock.advance(1)
+        _ = try await second.result(id: id)
+        try await eventually { work.entered }
+        let after = await remote.grants
+        XCTAssertEqual(after[id], before[id])
+        await second.close()
+    }
+
+    func testOrdinaryPendingReplyDoesNotMaskContinuingGrantOutageForUnpublishedQuality() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let remote = LeaseRemote(mode: .unknown), clock = TestClock(), work = ExecutionProbe()
+        let transport = fixture.transport(remote: remote, clock: clock) { _, _, admitted, _ in
+            try await admitted(); work.enter(); return fixture.result
+        }
+        try await transport.bindCatalogue(UUID())
+        try await transport.registerUnpublishedJob(id: fixture.id, data: fixture.request)
+        try await fixture.publish(transport)
+        _ = try await transport.result(id: fixture.id)
+        clock.advance(300)
+        _ = try await transport.result(id: fixture.id)
+        try await eventually { work.entered }
+        await transport.close()
+    }
+
     func testRemoteRecoveryCancelsWaitingLocalAdmissionWithoutBlockingDelivery() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.remove() }
@@ -417,9 +665,32 @@ final class CompanionFallbackTransportTests: XCTestCase {
             clock.advance(301)
             _ = try await transport.result(id: id)
         }
-        func writeResult(root: URL, id: String) throws {
-            try result.write(to: root.appendingPathComponent("execution-results/\(id).json"), options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
+        func repair(hasEvidence: Bool = true) throws -> Data {
+            var retry = try CompanionWire.decode(CompanionJobRequest.self, data: request, limit: 768 * 1024)
+            retry.processingStage = .repair
+            retry.repairBaselineSHA256 = CompanionWire.digest(Data("Authored improved words".utf8))
+            if hasEvidence { retry.repairQualityEvidenceSHA256 = String(repeating: "d", count: 64) }
+            try retry.validate()
+            return try CompanionWire.encode(retry)
+        }
+        func repairResult(_ bytes: Data) throws -> Data {
+            let request = try CompanionWire.decode(CompanionJobRequest.self, data: bytes, limit: 768 * 1024)
+            let id = CompanionWire.digest(bytes)
+            var reply = try XCTUnwrap(JSONSerialization.jsonObject(with: result) as? [String: Any])
+            var enrichment = try XCTUnwrap(reply["speakerEnrichment"] as? [String: Any])
+            enrichment["repairDisposition"] = "retained"
+            enrichment["qualityEvidenceSHA256"] = try XCTUnwrap(request.repairQualityEvidenceSHA256)
+            reply["speakerEnrichment"] = enrichment
+            reply["jobID"] = id
+            let data = try JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys])
+            try CompanionWire.validate(CompanionWire.decode(CompanionResult.self, data: data, limit: 2 * 1024 * 1024),
+                                       request: request, id: id)
+            return data
+        }
+        func writeResult(root: URL, id: String, bytes: Data? = nil) throws {
+            let target = root.appendingPathComponent("execution-results/\(id).json")
+            try (bytes ?? result).write(to: target, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
         }
         func assignment() throws -> [String: Any] {
             try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf:
@@ -455,22 +726,57 @@ private actor LeaseRemote: CompanionLeaseTransport {
     let mode: GrantMode
     private var offline = false
     private var returnedResult: Data?
+    private var repairReasons: [String: CompanionRepairDeferral] = [:]
+    private var joined = true
+    private(set) var grants: [String: Int] = [:]
+    private(set) var revocations = 0
     private(set) var publications = 0
     private(set) var acknowledgements = 0
     init(mode: GrantMode = .supported) { self.mode = mode }
     func setOffline(_ value: Bool, result: Data? = nil) { offline = value; returnedResult = result }
+    func deferRepair(_ id: String, reason: CompanionRepairDeferral?) { repairReasons[id] = reason }
+    func setJoined(_ value: Bool) { joined = value }
     func publishObject(sha256: String, data: Data) throws { try available() }
     func publishJob(id: String, data: Data) throws { try available(); publications += 1 }
     func result(id: String) throws -> Data? { try available(); return returnedResult }
+    func pollResult(id: String) throws -> CompanionResultPoll {
+        if let value = try result(id: id) { return .complete(value) }
+        return repairReasons[id].map(CompanionResultPoll.deferredRepair) ?? .pending
+    }
     func acknowledge(id: String, resultSHA256: String) throws { try available(); acknowledgements += 1 }
     func grantExecution(id: String, attempt: String) throws -> Bool {
         try available()
+        grants[id, default: 0] += 1
         if mode == .unknown { throw CompanionError.transportRejected }
         return mode == .supported
     }
-    func revokeExecution(id: String, attempt: String) throws -> Bool { try available(); return true }
+    func revokeExecution(id: String, attempt: String) throws -> Bool { try available(); revocations += 1; return joined }
     func close() {}
     private func available() throws { if offline { throw CompanionError.unavailable } }
+}
+
+/// Only the first two successful HTTP responses are lost. The receiver really
+/// stores, renews and expires the grant for the sender's persisted attempt.
+private actor LostGrantReceipts: CompanionLeaseTransport {
+    let remote: CompanionHTTPTransport
+    private(set) var attempts = 0
+    init(port: UInt16) throws {
+        remote = try CompanionHTTPTransport(baseURL: URL(string: "http://127.0.0.1:\(port)")!,
+                                            bearerToken: String(repeating: "t", count: 32))
+    }
+    func publishObject(sha256: String, data: Data) async throws { try await remote.publishObject(sha256: sha256, data: data) }
+    func publishJob(id: String, data: Data) async throws { try await remote.publishJob(id: id, data: data) }
+    func result(id: String) async throws -> Data? { try await remote.result(id: id) }
+    func pollResult(id: String) async throws -> CompanionResultPoll { try await remote.pollResult(id: id) }
+    func acknowledge(id: String, resultSHA256: String) async throws { try await remote.acknowledge(id: id, resultSHA256: resultSHA256) }
+    func grantExecution(id: String, attempt: String) async throws -> Bool {
+        let value = try await remote.grantExecution(id: id, attempt: attempt)
+        attempts += 1
+        if attempts <= 2 { throw URLError(.networkConnectionLost) }
+        return value
+    }
+    func revokeExecution(id: String, attempt: String) async throws -> Bool { try await remote.revokeExecution(id: id, attempt: attempt) }
+    func close() async { await remote.close() }
 }
 private final class TestClock: @unchecked Sendable {
     private let lock = NSLock()
