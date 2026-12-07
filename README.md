@@ -7,13 +7,13 @@ A local-first screen recording and search application for macOS, inspired by Rew
 
 See [Updates and changelog](CHANGELOG.md) for bug fixes, improvements, validation and release status.
 
-The audio repair branch records the microphone and permitted Mac audio separately.
-Live can show words while full transcription and speaker identification are queued.
-An optional Audio setting makes provisional local Whisper excerpts searchable.
-Signed tests on 6 December exercised both sources with 500 recordings waiting.
-The installed build is 2611.13.2. The two-second target for visible words still
-needs a real-device check.
-[Recording and transcription diagram](docs/live-conversation-delivery.md#how-a-recording-becomes-searchable) · [Measurements and release status](docs/live-conversation-delivery.md) · [Earlier phased audio journal](docs/phased-audio-delivery-20261113.md)
+The audio repair branch gives Live one transcript for the microphone and permitted Mac audio.
+Words appear as speech is recognised. Better wording and speaker labels update the same paragraph.
+Scroll back to older speech, play the original audio for a saved passage, or use **Return to live**.
+Recording status and transcription progress are available in **Details**. [Preview the new reader](docs/fixtures/live-transcript-reading/conversation-reader.png)
+
+The laptop was running build `2611.13.2` on 7 December. Physical first-word latency, naming on real calls and hour-long performance comparisons remain open.
+[Recording and transcription diagram](docs/live-conversation-delivery.md#how-a-recording-becomes-searchable) · [Builds, measurements and installation status](docs/live-conversation-delivery.md) · [Earlier phased audio journal](docs/phased-audio-delivery-20261113.md)
 
 Progressive recall Phase 0/1 is in development on `feature/push-to-dictate`: an opt-in activity timeline, metadata search during OCR backlog, confirmed organisation changes, and exact saved evidence navigation. Activity context starts disabled and can be enabled with **Collect activity context while recording**; master pause still applies. [Validation and remaining Mac/Timely acceptance](docs/progressive-recall-validation.md) are tracked separately from installation and release.
 

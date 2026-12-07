@@ -10,6 +10,9 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 - Read a single transcript. Words and speaker labels update in their paragraph when Retrace can match them to the same audio. Scroll back to read and use Return to live for new speech.
 - Find a phrase, mark a moment or play a passage from the reader. Open Details for recordings awaiting words, exact screen links and transcription progress. [Live conversation journal](docs/live-conversation-delivery.md)
+- Keep recognised words when there is too little clean audio to identify a speaker. In a held-out test, the earlier worker rejected nine of 29 recordings on each of three audio routes. The corrected worker processed all 29 on every route. Narrowband calls still need speaker confirmation. [Speaker evaluation](scripts/speech_accuracy/public_speaker_check.md)
+- Recheck uncertain words using the original audio. Fresh speech has priority over older repairs. A correction keeps its place in the conversation, its search result and its playback link. [How recordings become searchable](docs/live-conversation-delivery.md#how-a-recording-becomes-searchable)
+- Recover consecutive five-minute erasures after an interruption, including when the first request has already replaced part of a recording. Two process-restart tests kept exactly the audio outside the requested intervals. [Privacy and playback verification](docs/audio-wording-and-blank-storage.md)
 
 ### 2026-12-07 — Following the conversation in Live
 

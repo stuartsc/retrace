@@ -14,6 +14,8 @@ The audio repair has three separate release decisions. The results on this page 
 | Speaker-labelled history | A quality pass returns timed speaker turns. A targeted retry can improve uncertain wording. The same paragraph keeps manual edits and playback. | Automatic names need verified results with enrolled and unknown voices across microphone, calls and Bluetooth. The networked worker needs its new release. |
 | Privacy and storage | A reversible five-minute hold precedes confirmation. Retained audio at each boundary is verified sample by sample. New digitally silent recordings can share disk blocks. | Two-Mac erasure under the installed identities and physical playback still need acceptance. Current history has no original per-channel readings to prove silence. |
 
+The speaker test used two enrolled Australian readers and two unfamiliar readers. At the preselected naming threshold, the corrected worker recognised the right voice on 13 of 13 eligible studio clips, 12 of 13 simulated VoIP clips and three of 13 narrowband telephone clips. It assigned no name to the 12 unfamiliar clips in each condition. The narrowband result misses the 75% recall requirement. Suggested names and manual corrections remain available. [Held-out speaker measurements](fixtures/release-validation/public-speaker-matching-20261207.json)
+
 The current target supersedes the November five-second target below. Measure
 speech onset to the first visible words for each source at p95 under two
 seconds with 500 pending recordings and a failed quality worker. Report missing
