@@ -1,4 +1,4 @@
-"""Stage and swap the two V23-compatible local Retrace builds without opening their recording store."""
+"""Stage a pinned local Retrace release and protect privacy state before a November rollback."""
 
 import argparse
 import ctypes
@@ -9,15 +9,19 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
+from contextlib import closing
 
 from verify_signed_bundle import designated_requirement, digest, rename_exclusive, require, run, signature
 
 
 BASELINE = "b495d4a8904fb221053e02369f80557cd4ca9538"
 READER = "5b2083c1000ffd249ed9f9a6076fab45a105b96f"
+# Final signing receipt supplies (full source commit, packaged executable digest, Info.plist digest).
+INTEGRATED = None
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -29,8 +33,12 @@ DATABASE_FILES = ("retrace.db", "retrace.db-wal", "retrace.db-journal")
 
 def read_receipt(path):
     receipt = json.loads(path.read_bytes())
+    version = receipt.get("localBuildVersion")
+    pinned = (version == "2612.7.1" and receipt.get("sourceCommit") == READER) or (
+        version == "2612.7.2" and INTEGRATED is not None and
+        (receipt.get("sourceCommit"), receipt.get("packagedBinarySHA256"), receipt.get("candidateInfoPlistSHA256")) == INTEGRATED)
     require(receipt.get("retainedCandidate") is True and receipt.get("installed") is False
-            and receipt.get("sourceCommit") == READER and receipt.get("installedBuildAtPreparation") == "2611.13.2"
+            and pinned and receipt.get("installedBuildAtPreparation") == "2611.13.2"
             and receipt.get("developerIDTeam") == TEAM and receipt.get("matchesInstalledDesignatedRequirement") is True
             and receipt.get("signedEntitlementsMatchSource") is True and receipt.get("sameMachineCodeAfterPackaging") is True,
             "This installer requires the verified November-to-December Live reader update")
@@ -43,7 +51,7 @@ def verify_bundle(app, receipt, candidate):
     require(app.is_dir() and app.resolve(strict=True) == app and info_file.resolve(strict=True) == info_file
             and executable.resolve(strict=True) == executable, "Unexpected application bundle path")
     info = plistlib.loads(info_file.read_bytes())
-    expected = (receipt["localBuildVersion"], READER, receipt["candidateInfoPlistSHA256"], receipt["packagedBinarySHA256"]) if candidate else (
+    expected = (receipt["localBuildVersion"], receipt["sourceCommit"], receipt["candidateInfoPlistSHA256"], receipt["packagedBinarySHA256"]) if candidate else (
         receipt["installedBuildAtPreparation"], BASELINE, receipt["installedInfoPlistAtPreparationSHA256"],
         receipt["installedExecutableAtPreparationSHA256"])
     require(info.get("CFBundleIdentifier") == "io.retrace.app" and info.get("CFBundleVersion") == expected[0]
@@ -117,6 +125,72 @@ def database_metadata(library):
     return data
 
 
+def database_privacy_check(path, companion=False):
+    """Read only categorical prerequisites. An immutable SQLite handle ignores any WAL."""
+    require(path.resolve(strict=True) == path, "Unexpected privacy database path")
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        sidecar = Path(str(path) + suffix)
+        if os.path.lexists(sidecar):
+            info = sidecar.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Unexpected privacy database sidecar")
+    wal, journal = Path(str(path) + "-wal"), Path(str(path) + "-journal")
+    require(path.stat().st_size >= 100, "The rollback database does not contain a complete SQLite header")
+    pending_wal = wal.exists() and wal.stat().st_size > 0
+    pending_journal = journal.exists() and journal.stat().st_size > 0
+    # With an existing WAL, read its current committed snapshot. Without its shared-memory index
+    # SQLite could create one in the user's library. Leave that case to the current app to close.
+    require(not pending_wal or Path(str(path) + "-shm").is_file(),
+            "The database WAL has no shared-memory index. Let the current Retrace finish recovery before rollback")
+    opts = "mode=ro" if pending_wal or pending_journal else "mode=ro&immutable=1"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?" + opts, uri=True, timeout=2)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+
+            def table(name):
+                row = db.execute("SELECT type FROM sqlite_master WHERE name=?", (name,)).fetchone()
+                require(row is None or row == ("table",), "Unexpected privacy metadata schema")
+                return row is not None
+
+            if companion:
+                require(table("jobs"), "The companion queue cannot be verified for rollback")
+                incompatible = db.execute("""
+                    SELECT 1 FROM jobs WHERE active=1 AND kind='speaker' AND (
+                        COALESCE(json_extract(CAST(request AS TEXT),'$.processingStage'),'quality') != 'quality'
+                        OR COALESCE(json_extract(CAST(request AS TEXT),'$.speaker.source'),'microphone') != 'microphone'
+                    ) LIMIT 1
+                """).fetchone()
+                require(incompatible is None, "The current Retrace must finish its new-format companion jobs before rollback")
+            else:
+                if table("retrace_audio_privacy_interval"):
+                    protected = db.execute("""
+                        SELECT 1 FROM retrace_audio_privacy_interval WHERE state IS NOT 'cancelled' LIMIT 1
+                    """).fetchone()
+                    require(protected is None, "The November app cannot honour this saved audio privacy hold or erasure")
+                if table("retrace_verified_blank"):
+                    pending = db.execute("SELECT 1 FROM retrace_verified_blank WHERE staging_allocated IS NULL LIMIT 1").fetchone()
+                    require(pending is None, "The current Retrace must finish publishing verified blank audio before rollback")
+    except sqlite3.Error as exc:
+        raise ValueError("Could not verify rollback metadata read-only. Keep the current Retrace installed") from exc
+
+
+def verify_november_rollback(library):
+    database_privacy_check(library / "retrace.db")
+    catalog = library / "context/companion/delivery/delivery.db"
+    require(catalog.resolve() == catalog, "Unexpected companion catalogue path")
+    if os.path.lexists(catalog):
+        database_privacy_check(catalog, companion=True)
+    for relative in (".retrace-blank-staging", "context/companion/execution-routing/assignments"):
+        folder = library / relative
+        require(folder.resolve() == folder, "Unexpected rollback work directory")
+        if folder.exists():
+            require(folder.is_dir(), "Unexpected rollback work directory")
+            with os.scandir(folder) as entries:
+                require(next(entries, None) is None,
+                        "The current Retrace has unfinished audio storage or companion execution work")
+
+
 def installed_candidate(installed, alternate, receipt):
     info_hash = digest(installed / "Contents/Info.plist")
     require(info_hash in (receipt["candidateInfoPlistSHA256"], receipt["installedInfoPlistAtPreparationSHA256"]),
@@ -167,25 +241,106 @@ def change(mode, installed, recovery, library, guard=quiescent):
             return {"readerInstalled": current, "changed": False}
         guard(library)
         before_db = database_metadata(library)
+        if not wanted:
+            verify_november_rollback(library)
+            guard(library)
+            require(database_metadata(library) == before_db, "Recording-library state changed during rollback checks")
         require((installed.stat().st_dev, installed.stat().st_ino) == before_app
                 and (alternate.stat().st_dev, alternate.stat().st_ino) == before_other, "An app was replaced during preflight")
         exchange(installed, alternate)
         # A crash here leaves the full previous app at Alternate.app. A retry first verifies both bundles.
-        actual, after_app, after_other = installed_candidate(installed, alternate, receipt)
-        require(actual == wanted and (after_app, after_other) == (before_other, before_app), "Inspect both applications after swap")
-        require(database_metadata(library) == before_db, "Database changed during app swap; verify writer ownership before launch")
+        try:
+            actual, after_app, after_other = installed_candidate(installed, alternate, receipt)
+            require(actual == wanted and (after_app, after_other) == (before_other, before_app), "Inspect both applications after swap")
+            require(database_metadata(library) == before_db, "Database changed during app swap; verify writer ownership before launch")
+            if not wanted:
+                verify_november_rollback(library)
+                guard(library)
+        except Exception:
+            # A late privacy or work transition must leave the privacy-aware reader in place.
+            if not wanted and (installed.stat().st_dev, installed.stat().st_ino) == before_other and (
+                    alternate.stat().st_dev, alternate.stat().st_ino) == before_app:
+                exchange(installed, alternate)
+            raise
         return {"readerInstalled": actual, "changed": True, "originalAtAlternate": actual, "databaseMetadataUnchanged": True}
     finally:
         os.close(fd)
 
 
+def rehearse(installed, candidate, receipt_file, parent):
+    """Exercise the exact signed app pair on authored history on APFS, without launching either."""
+    receipt = read_receipt(receipt_file)
+    original = verify_bundle(installed, receipt, False)
+    parent = parent.resolve(strict=True)
+    device = run("/bin/df", "-P", parent).splitlines()[-1].split()[0]
+    fs = plistlib.loads(run("/usr/sbin/diskutil", "info", "-plist", device, raw=True))
+    require(fs.get("FilesystemType") == "apfs", "The signed rollback rehearsal requires an APFS fixture")
+    required_bytes = sum(p.lstat().st_size for p in installed.rglob("*")) + sum(p.lstat().st_size for p in candidate.rglob("*"))
+    require(shutil.disk_usage(parent).free >= RESERVE + required_bytes, "The rehearsal would use the recording reserve")
+    with tempfile.TemporaryDirectory(prefix="retrace-signed-rehearsal-", dir=parent) as scratch:
+        root = Path(scratch)
+        app, recovery, library = root / "Retrace.app", root / "Recovery", root / "Authored Library"
+        library.mkdir(mode=0o700)
+        run("/usr/bin/ditto", installed, app)
+        fixture_old = verify_bundle(app, receipt, False)
+        db = library / "retrace.db"
+        def sql(statement):
+            with closing(sqlite3.connect(db)) as connection:
+                with connection:
+                    return connection.execute(statement).fetchall()
+        sql("CREATE TABLE authored_recordings(id INTEGER PRIMARY KEY)")
+        sql("INSERT INTO authored_recordings VALUES(37)")
+        sql("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+        def fixture_scope(path):
+            require(path == library and path.resolve(strict=True).parent == root, "Unexpected fixture process scope")
+        def checked_swap(mode):
+            before = database_metadata(library)
+            try:
+                return change(mode, app, recovery, library, fixture_scope)
+            finally:
+                require(before == database_metadata(library), "The app swap changed the authored store")
+        prepare(app, candidate, receipt_file, recovery)
+        require(checked_swap("install")["changed"], "The rehearsal did not install the candidate")
+        require(not checked_swap("install")["changed"], "A repeated install changed the candidate")
+        def require_privacy_refusal():
+            try:
+                checked_swap("rollback")
+            except ValueError as error:
+                if "cannot honour" not in str(error):
+                    raise
+            else:
+                raise ValueError("A private recording interval was exposed during rehearsal")
+            require(checked_swap("status")["readerInstalled"], "A refused rollback replaced the candidate")
+        sql("INSERT INTO retrace_audio_privacy_interval VALUES('held')")
+        require_privacy_refusal()
+        sql("UPDATE retrace_audio_privacy_interval SET state='cancelled'")
+        require(checked_swap("rollback")["changed"] and verify_bundle(app, receipt, False) == fixture_old,
+                "The exact November app was not restored")
+        require(checked_swap("install")["changed"], "The signed candidate did not reinstall")
+        sql("INSERT INTO retrace_audio_privacy_interval VALUES('deleted_interval')")
+        require_privacy_refusal()
+        require(sql("SELECT id FROM authored_recordings") == [(37,)], "The neighbouring fixture history changed")
+    require(verify_bundle(installed, receipt, False) == original, "The installed source app changed during rehearsal")
+    return {"localBuildVersion": receipt["localBuildVersion"], "sourceCommit": receipt["sourceCommit"],
+            "packagedBinarySHA256": receipt["packagedBinarySHA256"], "fixtureFilesystem": "APFS",
+            "privateSignedSwapAndRollback": True, "heldAndErasedIntervalsPreventedRollback": True,
+            "cancelledHoldAllowedRollback": True, "authoredHistoryPreserved": True,
+            "actualAppStoppedOrInstalled": False, "actualRecordingLibraryOpened": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["prepare", "status", "install", "rollback"])
-    parser.add_argument("--recovery", required=True, type=Path, help="A direct child of Retrace Candidates on this Mac")
-    parser.add_argument("--candidate", type=Path, help="Verified staged Retrace.app (prepare only)")
-    parser.add_argument("--receipt", type=Path, help="Local candidate signing receipt (prepare only)")
+    parser.add_argument("mode", choices=["rehearse", "prepare", "status", "install", "rollback"])
+    parser.add_argument("--recovery", type=Path, help="A direct child of Retrace Candidates on this Mac")
+    parser.add_argument("--candidate", type=Path, help="Verified staged Retrace.app for rehearsal or preparation")
+    parser.add_argument("--receipt", type=Path, help="Local candidate signing receipt for rehearsal or preparation")
     args = parser.parse_args()
+    if args.mode == "rehearse":
+        require(args.recovery is None and args.candidate is not None and args.receipt is not None,
+                "Supply the signed candidate and its receipt for a private rehearsal")
+        print(json.dumps(rehearse(INSTALLED, args.candidate.resolve(strict=True), args.receipt, Path("/private/tmp"))))
+        return
+    require(args.recovery is not None, "Supply the recovery directory")
     recovery = args.recovery.absolute()
     require(recovery.parent == RECOVERY_ROOT.resolve(strict=True) and recovery.name not in (".", "..")
             and not recovery.is_symlink(), "Unexpected recovery destination")

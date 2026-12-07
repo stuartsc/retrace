@@ -2,9 +2,12 @@ import errno
 import json
 from pathlib import Path
 import plistlib
+import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 import install_live_reader as installer
@@ -21,7 +24,9 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.work.mkdir(mode=0o700)
         self.library = self.root / "recordings"
         self.library.mkdir()
-        (self.library / "retrace.db").write_bytes(b"stored history")
+        self.database = self.library / "retrace.db"
+        self.sql("CREATE TABLE authored(id INTEGER PRIMARY KEY)")
+        self.sql("INSERT INTO authored VALUES(37)")
         self.installed = self.root / "Retrace.app"
         self.candidate = self.work / "Retrace.app"
         self.recovery = self.root / "recovery"
@@ -54,6 +59,22 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def change(self, mode, guard=lambda _: None):
         return installer.change(mode, self.installed, self.recovery, self.library, guard)
+
+    def sql(self, text, parameters=(), path=None):
+        with closing(sqlite3.connect(path or self.database)) as db:
+            with db:
+                return db.execute(text, parameters).fetchall()
+
+    def integrated(self):
+        commit = "f" * 40
+        info_file = self.candidate / "Contents/Info.plist"
+        info = plistlib.loads(info_file.read_bytes())
+        info.update(CFBundleVersion="2612.7.2", RetraceSourceCommit=commit, RetraceBuildGitRevision=commit)
+        info_file.write_bytes(plistlib.dumps(info))
+        self.receipt.update(localBuildVersion="2612.7.2", sourceCommit=commit,
+                            candidateInfoPlistSHA256=installer.digest(info_file))
+        self.receipt_path.write_text(json.dumps(self.receipt))
+        return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
     def requireExchange(self):
         try:
@@ -111,6 +132,115 @@ class LiveReaderInstallTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "atomic app exchange"):
                 self.prepare()
         self.assertFalse(self.recovery.exists())
+
+    def testIntegratedPairRequiresItsSpecificSourcePlistAndExecutable(self):
+        expected = self.integrated()
+        with patch.object(installer, "INTEGRATED", None):
+            with self.assertRaisesRegex(ValueError, "verified"):
+                installer.read_receipt(self.receipt_path)
+        with patch.object(installer, "INTEGRATED", expected):
+            self.assertEqual(installer.read_receipt(self.receipt_path)["localBuildVersion"], "2612.7.2")
+            for field in ("sourceCommit", "packagedBinarySHA256", "candidateInfoPlistSHA256", "localBuildVersion"):
+                self.receipt_path.write_text(json.dumps(dict(self.receipt, **{field: "wrong"})))
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
+
+    def testRealApfsRehearsalNeverSwapsItsSourceBundleOrOpensOtherHistory(self):
+        self.requireExchange()
+        with patch.object(installer, "INTEGRATED", self.integrated()):
+            inode = self.installed.stat().st_ino
+            before = installer.database_metadata(self.library)
+            result = installer.rehearse(self.installed, self.candidate, self.receipt_path, self.root)
+            self.assertTrue(result["privateSignedSwapAndRollback"])
+            self.assertTrue(result["heldAndErasedIntervalsPreventedRollback"])
+            self.assertEqual(before, installer.database_metadata(self.library))
+            self.assertEqual(inode, self.installed.stat().st_ino)
+            self.assertFalse(any(self.root.glob("retrace-signed-rehearsal-*")))
+
+    def testPrivacyRollbackPermitsOnlyAbsentOrCancelledHoldsIncludingAfterReopen(self):
+        installer.verify_november_rollback(self.library)
+        self.sql("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+        self.sql("INSERT INTO retrace_audio_privacy_interval VALUES('cancelled')")
+        installer.verify_november_rollback(self.library)
+        for protected in ("held", "deleted_interval", "future", None):
+            self.sql("INSERT INTO retrace_audio_privacy_interval VALUES(?)", (protected,))
+            meta = installer.database_metadata(self.library)
+            with self.subTest(state=protected), self.assertRaisesRegex(ValueError, "cannot honour"):
+                installer.verify_november_rollback(self.library)
+            self.assertEqual(installer.database_metadata(self.library), meta)
+            self.sql("DELETE FROM retrace_audio_privacy_interval WHERE state IS ?", (protected,))
+        self.assertEqual(self.sql("SELECT id FROM authored"), [(37,)])
+
+    def testCommittedWalOnlyHoldIsVisibleAndMissingWalIndexFailsClosed(self):
+        with closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+            writer.execute("INSERT INTO retrace_audio_privacy_interval VALUES('held')")
+            writer.commit()
+            before = installer.database_metadata(self.library)
+            with self.assertRaisesRegex(ValueError, "cannot honour"):
+                installer.verify_november_rollback(self.library)
+            self.assertEqual(installer.database_metadata(self.library), before)
+            offline = self.root / "missing-index"
+            offline.mkdir()
+            for f in ("retrace.db", "retrace.db-wal"):
+                shutil.copyfile(self.library / f, offline / f)
+            with self.assertRaisesRegex(ValueError, "shared-memory index"):
+                installer.verify_november_rollback(offline)
+            self.assertFalse((offline / "retrace.db-shm").exists())
+
+    def testDowngradeKeepsNewReaderAfterHoldAppearsDuringAtomicExchange(self):
+        self.requireExchange()
+        with patch.object(installer, "INTEGRATED", self.integrated()):
+            self.prepare()
+            self.change("install")
+            real_exchange = installer.exchange
+            calls = []
+            def transition(first, second):
+                real_exchange(first, second)
+                calls.append(1)
+                if len(calls) == 1:
+                    self.sql("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+                    self.sql("INSERT INTO retrace_audio_privacy_interval VALUES('deleted_interval')")
+            with patch.object(installer, "exchange", side_effect=transition):
+                with self.assertRaisesRegex(ValueError, "Database changed"):
+                    self.change("rollback")
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(self.change("status")["readerInstalled"])
+            with self.assertRaisesRegex(ValueError, "cannot honour"):
+                self.change("rollback")
+            self.assertEqual(self.sql("SELECT id FROM authored"), [(37,)])
+
+    def testIncompleteBlankPublicationAndNewFormatCompanionJobsDeferRollback(self):
+        self.sql("CREATE TABLE retrace_verified_blank(staging_allocated INTEGER)")
+        self.sql("INSERT INTO retrace_verified_blank VALUES(NULL)")
+        with self.assertRaisesRegex(ValueError, "verified blank"):
+            installer.verify_november_rollback(self.library)
+        self.sql("UPDATE retrace_verified_blank SET staging_allocated=0")
+        folder = self.library / ".retrace-blank-staging"
+        folder.mkdir()
+        work = folder / "fixture"
+        work.mkdir()
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            installer.verify_november_rollback(self.library)
+        work.rmdir()
+        catalog = self.library / "context/companion/delivery/delivery.db"
+        catalog.parent.mkdir(parents=True)
+        self.sql("CREATE TABLE jobs(active INTEGER,kind TEXT,request BLOB)", path=catalog)
+        self.sql("INSERT INTO jobs VALUES(1,'speaker',?)", (b'{"speaker":{}}',), catalog)
+        installer.verify_november_rollback(self.library)
+        for request in ({"processingStage": "repair", "speaker": {}}, {"speaker": {"source": "system"}}):
+            self.sql("INSERT INTO jobs VALUES(1,'speaker',?)", (json.dumps(request).encode(),), catalog)
+            with self.assertRaisesRegex(ValueError, "new-format"):
+                installer.verify_november_rollback(self.library)
+            self.sql("UPDATE jobs SET active=0", path=catalog)
+        installer.verify_november_rollback(self.library)
+        jobs = self.library / "context/companion/execution-routing/assignments"
+        jobs.mkdir(parents=True)
+        (jobs / "running.json").touch()
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            installer.verify_november_rollback(self.library)
 
     def testStageVersionAndAtomicPublication(self):
         target = self.root / "ready"
