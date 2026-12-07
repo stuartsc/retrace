@@ -13,6 +13,10 @@ public struct PreparedTranscriptTurn: Identifiable {
     public var speakerScopeID: String { "\(reference.nativeStoreID):\(reference.jobID):\(turn.speakerID)" }
     public var correction: CompanionSpeakerCorrection? { presentation.corrections.first { $0.speakerID == turn.speakerID } }
     public var displayLabel: String { correction?.displayName ?? turn.anonymousDisplayLabel }
+    /// The same checked integer interval and naming status used by exact turn playback.
+    public var resolvedTurn: CompanionTurnPresentation? {
+        try? CompanionTurnResolver.resolve(presentation, reference: reference)
+    }
     public var statusText: String {
         if correction?.displayName != nil { return "Manual name" }
         switch turn.speakerStatus {
@@ -61,6 +65,10 @@ public enum PreparedTranscriptItem: Identifiable {
 public struct PreparedTranscriptProjection {
     public let items: [PreparedTranscriptItem]
     public let truncated: Bool
+
+    public static func sameClockOrigin(_ lhs: Date, _ rhs: Date) -> Bool {
+        lhs == rhs || CompanionWire.sameWireDate(lhs, rhs)
+    }
 
     public static func coversOriginal(_ presentation: CompanionSpeakerPresentation) -> Bool {
         let source = presentation.enhancement.sourceIdentity

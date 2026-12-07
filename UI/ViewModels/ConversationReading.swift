@@ -1,0 +1,332 @@
+import App
+import Database
+import Foundation
+import Shared
+
+struct ConversationPassage: Identifiable {
+    let id: String
+    let startedAt: Date
+    let source: AudioSource
+    let text: String
+    let speaker: String?
+    let item: LiveTranscriptItem?
+    let traceID: UUID?
+    var isLive: Bool { item == nil }
+
+    fileprivate func identified(by id: String) -> Self {
+        .init(id: id, startedAt: startedAt, source: source, text: text,
+              speaker: speaker, item: item, traceID: traceID)
+    }
+}
+
+/// Only the few live insertions change as the recogniser revises its words.
+/// Indexing a saved paragraph does not copy the retained history.
+struct ConversationPassages: RandomAccessCollection {
+    typealias Index = Int
+    fileprivate let saved: [ConversationPassage]
+    fileprivate let additions: [(position: Int, passage: ConversationPassage)]
+    fileprivate let replacements: [Int: ConversationPassage]
+    var startIndex: Int { 0 }
+    var endIndex: Int { saved.count + additions.count }
+    subscript(index: Int) -> ConversationPassage {
+        var preceding = 0
+        for addition in additions {
+            if addition.position == index { return addition.passage }
+            if addition.position > index { break }
+            preceding += 1
+        }
+        let savedIndex = index - preceding
+        return replacements[savedIndex] ?? saved[savedIndex]
+    }
+}
+
+private struct ConversationClock: Hashable {
+    let store: UUID
+    let source: AudioSource
+    let recordingGeneration: UUID
+    let continuity: UUID
+    let rate: Int
+
+    init(_ store: UUID, _ source: AudioSource, _ identity: LiveAudioSampleIdentity) {
+        self.store = store; self.source = source
+        recordingGeneration = identity.recordingGeneration; continuity = identity.continuityID
+        rate = identity.sampleRate
+    }
+}
+
+private struct ConversationSpan {
+    let clock: ConversationClock
+    let origin: Date
+    let samples: Range<Int64>
+}
+
+private struct ConversationBounds: Hashable {
+    let clock: ConversationClock
+    let samples: Range<Int64>
+    init(_ anchor: ConversationAudioAnchor) {
+        clock = ConversationClock(anchor.storeID, anchor.source, anchor.identity)
+        samples = anchor.identity.startSample..<(anchor.identity.startSample + anchor.identity.sampleCount)
+    }
+}
+
+private struct SavedPassage {
+    var passage: ConversationPassage
+    let anchor: ConversationAudioAnchor?
+    var canonicalID: String { passage.item?.id ?? passage.id }
+}
+
+/// Scoped to one validated reading snapshot. Only content-free identifiers and
+/// sample intervals survive a refresh for matching old and new paragraphs.
+@MainActor
+final class ConversationReading {
+    private struct Preview {
+        let id: String
+        let span: ConversationSpan
+    }
+    private struct Bucket: Hashable {
+        let clock: ConversationClock
+        let number: Int64
+        static let size: Int64 = 16_000 * 15
+    }
+    private var recentPreviews: [Preview] = []
+    private var saved: [SavedPassage] = []
+    private var paragraphs: [ConversationPassage] = []
+    private var paragraphIndices = [String: Int]()
+    private(set) var recordingPassageIDs = [Int64: String]()
+    private var byItem = [String: Int]()
+    private var byRecording = [ConversationBounds: [Int]]()
+    private var bySample = [Bucket: [Int]]()
+
+    init(feed: LiveTranscriptFeed = .init(), anchors: [Int64: ConversationAudioAnchor] = [:],
+         previous: ConversationReading? = nil, restoredPassageIDs: [Int64: String] = [:]) {
+        recentPreviews = previous?.recentPreviews ?? []
+        saved = Self.highestRevisions(feed.items.compactMap { Self.passage($0, anchors: anchors) })
+        for index in saved.indices {
+            let item = saved[index]
+            byItem[item.canonicalID] = index
+            guard let anchor = item.anchor else { continue }
+            let key = ConversationBounds(anchor)
+            byRecording[key, default: []].append(index)
+            guard !anchor.recognisedRanges.isEmpty else { continue }
+            for bucket in (anchor.samples.lowerBound / Bucket.size)...((anchor.samples.upperBound - 1) / Bucket.size) {
+                bySample[Bucket(clock: key.clock, number: bucket), default: []].append(index)
+            }
+        }
+        let earlier = Dictionary(grouping: recentPreviews.compactMap { entry in
+            uniqueSavedIndex(for: entry.span).map { ($0, entry) }
+        }, by: { $0.0 })
+        var proposed = [String?]()
+        for index in saved.indices {
+            let item = saved[index]
+            var inherited = previous.flatMap { Self.predecessor(of: item, previous: $0) }
+            if let row = item.passage.item?.recording, let restored = restoredPassageIDs[row.id] {
+                inherited = restored
+            }
+            if inherited == nil, let anchor = item.anchor {
+                let certain = earlier[index]?.map(\.1) ?? []
+                if certain.count == 1, let preview = certain.first { inherited = preview.id }
+                else if let preview = certain.first(where: { anchor.recognisedRanges.contains($0.span.samples) }) {
+                    inherited = preview.id
+                }
+            }
+            proposed.append(inherited)
+        }
+        let counts = Dictionary(proposed.compactMap { $0 }.map { ($0, 1) }, uniquingKeysWith: +)
+        for index in saved.indices {
+            guard let inherited = proposed[index], counts[inherited] == 1,
+                  byItem[inherited] == nil || byItem[inherited] == index else { continue }
+            saved[index].passage = saved[index].passage.identified(by: inherited)
+        }
+        paragraphs = saved.map(\.passage)
+        paragraphIndices = Dictionary(uniqueKeysWithValues: paragraphs.indices.map { (paragraphs[$0].id, $0) })
+        for passage in paragraphs {
+            if let row = passage.item?.recording { recordingPassageIDs[row.id] = passage.id }
+        }
+    }
+
+    private struct LocatedPassage: Hashable {
+        let recording: ConversationBounds
+        let samples: Range<Int64>
+    }
+
+    /// The local refiner and the speaker worker can publish independently. A
+    /// single matched speaker turn may name the same timed local text. Distinct
+    /// speakers or ambiguous segmentation keep their separate evidence actions.
+    private static func highestRevisions(_ input: [SavedPassage]) -> [SavedPassage] {
+        var buckets = [LocatedPassage: [Int]]()
+        for index in input.indices {
+            guard let anchor = input[index].anchor, anchor.recognisedRanges == [anchor.samples] else { continue }
+            let key = LocatedPassage(recording: ConversationBounds(anchor), samples: anchor.samples)
+            buckets[key, default: []].append(index)
+        }
+        var result = input, omitted = Set<Int>()
+        for candidates in buckets.values where candidates.count == 2 {
+            guard let sentence = candidates.first(where: { input[$0].passage.item?.recording != nil }),
+                  let turn = candidates.first(where: { input[$0].passage.item?.turn != nil }),
+                  let row = input[sentence].passage.item?.recording,
+                  let entry = input[turn].passage.item?.turn,
+                  let a = input[sentence].anchor, let b = input[turn].anchor,
+                  PreparedTranscriptProjection.sameClockOrigin(a.identity.approximateOrigin, b.identity.approximateOrigin) else { continue }
+            if row.transcriptionPass == 1 {
+                guard entry.presentation.firstPassReferences.contains(where: {
+                    (try? CompanionTranscriptSnapshot.matches($0, record: row, nativeStoreID: b.storeID)) == true
+                }) else { continue }
+            }
+            let speakerPass = entry.presentation.processingStage == .repair ? 3 : 2
+            if row.transcriptionPass <= speakerPass {
+                omitted.insert(sentence)
+            } else {
+                let chosen = input[sentence].passage
+                result[sentence].passage = .init(id: chosen.id, startedAt: chosen.startedAt, source: chosen.source,
+                    text: chosen.text, speaker: input[turn].passage.speaker, item: chosen.item, traceID: nil)
+                omitted.insert(turn)
+            }
+        }
+        return omitted.isEmpty ? result : result.indices.compactMap { omitted.contains($0) ? nil : result[$0] }
+    }
+
+    private static func predecessor(of item: SavedPassage, previous: ConversationReading) -> String? {
+        if let index = previous.byItem[item.canonicalID] {
+            if let current = item.anchor, let old = previous.saved[index].anchor {
+                guard ConversationBounds(current) == ConversationBounds(old),
+                      PreparedTranscriptProjection.sameClockOrigin(current.identity.approximateOrigin, old.identity.approximateOrigin) else { return nil }
+            }
+            return previous.saved[index].passage.id
+        }
+        if let anchor = item.anchor, let candidates = previous.byRecording[ConversationBounds(anchor)] {
+            let prior = candidates.filter { previous.saved[$0].anchor.map {
+                PreparedTranscriptProjection.sameClockOrigin($0.identity.approximateOrigin, anchor.identity.approximateOrigin)
+            } == true }
+            let exact = prior.filter { previous.saved[$0].anchor?.samples == anchor.samples }
+            if exact.count == 1 { return previous.saved[exact[0]].passage.id }
+            let related = prior.filter { index in
+                guard let old = previous.saved[index].anchor else { return false }
+                return old.recognisedRanges.count == 1 && anchor.recognisedRanges.count == 1 &&
+                    (Self.encloses(old.recognisedRanges[0], anchor.recognisedRanges[0]) ||
+                     Self.encloses(anchor.recognisedRanges[0], old.recognisedRanges[0]))
+            }
+            if related.count == 1 { return previous.saved[related[0]].passage.id }
+        }
+        // A legacy saved row may have no PCM metadata. A complete, single-turn
+        // replacement still has its exact source row and immutable revision proof.
+        let presentation: CompanionSpeakerPresentation
+        switch item.passage.item {
+        case .turn(let turn) where turn.presentation.enhancement.turns.count == 1: presentation = turn.presentation
+        case .original(let original): presentation = original.presentation
+        default: return nil
+        }
+        guard PreparedTranscriptProjection.coversOriginal(presentation), presentation.firstPassReferences.count == 1,
+              let reference = presentation.firstPassReferences.first,
+              let index = previous.byItem["recording:\(reference.source.rawValue):\(reference.rowID)"],
+              let row = previous.saved[index].passage.item?.recording,
+              (try? CompanionTranscriptSnapshot.matches(reference, record: row, nativeStoreID: presentation.nativeStoreID)) == true else { return nil }
+        return previous.saved[index].passage.id
+    }
+
+    private static func passage(_ item: LiveTranscriptItem, anchors: [Int64: ConversationAudioAnchor]) -> SavedPassage? {
+        guard LiveTranscriptFeed.savedWords(in: item) != nil else { return nil }
+        let text: String, source: AudioSource
+        var speaker: String?, anchor: ConversationAudioAnchor?
+        switch item {
+        case .recording(let row):
+            text = row.text; source = row.source
+            if let proof = anchors[row.id], proof.source == source { anchor = proof }
+        case .turn(let entry):
+            guard let resolved = entry.resolvedTurn else { return nil }
+            text = entry.turn.text; source = resolved.source
+            if resolved.speakerStatus != .unknown { speaker = resolved.displayLabel }
+            let identity = resolved.sourceIdentity
+            let original = entry.presentation.firstPassSourceIdentity
+            if identity.isValid, original.isValid,
+               ConversationClock(entry.reference.nativeStoreID, source, original) == ConversationClock(entry.reference.nativeStoreID, source, identity),
+               PreparedTranscriptProjection.sameClockOrigin(original.approximateOrigin, identity.approximateOrigin) {
+                anchor = .init(storeID: entry.reference.nativeStoreID, source: source, identity: original,
+                               samples: identity.startSample..<(identity.startSample + identity.sampleCount))
+            }
+        case .original(let original):
+            let presentation = original.presentation
+            text = presentation.enhancement.enhancedText; source = presentation.enhancement.captureTrack
+            let identity = presentation.enhancement.sourceIdentity
+            if identity.isValid, PreparedTranscriptProjection.coversOriginal(presentation) {
+                // Recording-level words without turn timings cannot displace an utterance.
+                let recording = presentation.firstPassSourceIdentity
+                anchor = .init(storeID: presentation.nativeStoreID, source: source, identity: recording,
+                               samples: recording.startSample..<(recording.startSample + recording.sampleCount), recognisedRanges: [])
+            }
+        }
+        guard let words = LiveTranscriptFeed.readableWords(text) else { return nil }
+        return .init(passage: .init(id: item.id, startedAt: item.startedAt, source: source, text: words,
+                                    speaker: speaker, item: item, traceID: nil), anchor: anchor)
+    }
+
+    private static func encloses(_ outer: Range<Int64>, _ inner: Range<Int64>) -> Bool {
+        outer.lowerBound <= inner.lowerBound && inner.upperBound <= outer.upperBound
+    }
+
+    private func uniqueSavedIndex(for span: ConversationSpan) -> Int? {
+        let bucket = Bucket(clock: span.clock, number: span.samples.lowerBound / Bucket.size)
+        let candidates = (bySample[bucket] ?? []).filter { index in
+            guard let anchor = saved[index].anchor, PreparedTranscriptProjection.sameClockOrigin(anchor.identity.approximateOrigin, span.origin) else { return false }
+            return anchor.recognisedRanges.contains(where: {
+                anchor.requiresExactPreviewRange ? $0 == span.samples : Self.encloses($0, span.samples)
+            })
+        }
+        if candidates.count == 1 { return candidates[0] }
+        let exact = candidates.filter { saved[$0].anchor?.recognisedRanges.contains(span.samples) == true }
+        return exact.count == 1 ? exact[0] : nil
+    }
+
+    func rows(live: [LiveConversationLine], includeSaved: Bool = true) -> ConversationPassages {
+        var pending: [(passage: ConversationPassage, span: ConversationSpan?, covered: Int?)] = []
+        for line in live {
+            let update = line.update, identity = update.source
+            guard identity.isValid, update.startSample >= identity.startSample, update.endSample > update.startSample,
+                  let words = LiveTranscriptFeed.readableWords(update.text) else { continue }
+            let stream = "\(line.storeID?.uuidString ?? "unbound"):\(line.source.rawValue):\(identity.recordingGeneration):\(identity.continuityID)"
+            let id = "live:\(stream):" + (update.previewTraceID?.uuidString ?? String(update.startSample))
+            let span = line.storeID.map { ConversationSpan(clock: .init($0, line.source, identity), origin: identity.approximateOrigin,
+                                                           samples: update.startSample..<update.endSample) }
+            if let span {
+                recentPreviews.removeAll { $0.id == id }
+                recentPreviews.append(.init(id: id, span: span))
+                if recentPreviews.count > 32 { recentPreviews.removeFirst() }
+            }
+            let passage = ConversationPassage(id: id, startedAt: line.approximateStart, source: line.source,
+                                              text: words, speaker: nil, item: nil, traceID: update.previewTraceID)
+            pending.append((passage, span, includeSaved ? span.flatMap(uniqueSavedIndex) : nil))
+        }
+        if !includeSaved {
+            return .init(saved: [], additions: pending.enumerated().map { ($0.offset, $0.element.passage) }, replacements: [:])
+        }
+        let counts = Dictionary(pending.compactMap(\.covered).map { ($0, 1) }, uniquingKeysWith: +)
+        var additions = [(position: Int, passage: ConversationPassage)]()
+        var replacements = [Int: ConversationPassage]()
+        var lastSavedIndex = 0
+        // The live publisher has already ordered the tracks by native presentation
+        // time. Preserve that ordering even when their approximate wall dates cross.
+        for row in pending {
+            if let index = row.covered, let range = row.span?.samples,
+               counts[index] == 1 || saved[index].passage.id == row.passage.id ||
+                    saved[index].anchor?.recognisedRanges.contains(range) == true { continue }
+            if let index = paragraphIndices[row.passage.id], let span = row.span, let anchor = saved[index].anchor,
+               span.clock == ConversationBounds(anchor).clock,
+               PreparedTranscriptProjection.sameClockOrigin(span.origin, anchor.identity.approximateOrigin),
+               anchor.recognisedRanges.count == 1, Self.encloses(span.samples, anchor.recognisedRanges[0]) {
+                // The same open utterance grew past its saved extent. Only the live
+                // action belongs to the longer words; the shorter file cannot play them.
+                replacements[index] = row.passage
+                continue
+            }
+            var low = lastSavedIndex, high = paragraphs.count
+            while low < high {
+                let middle = low + (high - low) / 2
+                if paragraphs[middle].startedAt > row.passage.startedAt { low = middle + 1 }
+                else { high = middle }
+            }
+            lastSavedIndex = low
+            let text = paragraphIndices[row.passage.id] != nil ? row.passage.identified(by: row.passage.id + ":unsettled") : row.passage
+            additions.append((low + additions.count, text))
+        }
+        return .init(saved: paragraphs, additions: additions, replacements: replacements)
+    }
+}

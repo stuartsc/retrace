@@ -838,6 +838,17 @@ public actor AppCoordinator {
         await services.liveTranscriptionSnapshot()
     }
 
+    /// Bounded capture and commit receipts accompany an already admitted Live history
+    /// page. A missing proof leaves the saved passage readable under its own identity.
+    public func conversationAudioSources(for rows: [AudioTranscription]) async throws -> (UUID, [Int64: ConversationAudioAnchor]) {
+        guard !commandAccessClosed else { throw RetraceCommandError.unavailable }
+        try Task.checkCancellation()
+        let store = try await services.database.activityStoreID()
+        guard !commandAccessClosed else { throw RetraceCommandError.unavailable }
+        try Task.checkCancellation()
+        return (store, services.conversationLineage.anchors(for: rows, storeID: store))
+    }
+
     public func setWindowedSavedExcerptsEnabled(_ enabled: Bool) async {
         await services.setWindowedSavedExcerptsEnabled(enabled)
     }

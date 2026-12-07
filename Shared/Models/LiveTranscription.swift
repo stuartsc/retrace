@@ -89,6 +89,8 @@ public struct LiveTranscriptionSourceSnapshot: Sendable, Equatable {
 }
 
 public struct LiveTranscriptionSnapshot: Sendable, Equatable {
+    /// Set only after the capture owner establishes the local recording store.
+    public var nativeStoreID: UUID?
     public var enabled: Bool = false
     public var nativeFirstPassEnabled: Bool = false
     /// Legacy microphone projection retained for existing settings and clients.

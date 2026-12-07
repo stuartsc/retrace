@@ -21,6 +21,7 @@ public actor ServiceContainer {
     public let audioCapture: AudioCaptureManager
     public let processing: ProcessingManager
     public let audioProcessing: AudioProcessingManager
+    nonisolated let conversationLineage = ConversationAudioLineage()
     public let resourceUsage: ResourceUsageMonitor
     public let storageUsage: StorageUsageService
     public let backgroundProcessing: BackgroundProcessingGovernor
@@ -395,7 +396,7 @@ public actor ServiceContainer {
             guard let audioDbPointer = await database.getConnection() else {
                 throw ServiceError.databaseNotReady
             }
-            let audioTranscriptionQueries = AudioTranscriptionQueries(db: audioDbPointer)
+            let audioTranscriptionQueries = AudioTranscriptionQueries(db: audioDbPointer, conversationLineage: conversationLineage)
             let dictationSessionQueries = DictationSessionQueries(db: audioDbPointer)
             let audioStorageRoot = await storage.getStorageDirectory()
             let audioWriter = audioWriterPolicy.makeWriter(storageRoot: audioStorageRoot)
@@ -504,7 +505,7 @@ public actor ServiceContainer {
             throw ServiceError.databaseNotReady
         }
 
-        let audioTranscriptionQueries = AudioTranscriptionQueries(db: audioDbPointer)
+        let audioTranscriptionQueries = AudioTranscriptionQueries(db: audioDbPointer, conversationLineage: conversationLineage)
         let audioStorageRoot = await storage.getStorageDirectory()
         let audioWriter = audioWriterPolicy.makeWriter(storageRoot: audioStorageRoot)
         let turboNativeService = WhisperCppTranscriptionService(
@@ -708,7 +709,7 @@ public actor ServiceContainer {
                 Log.warning("[ServiceContainer] Cannot create backfill manager: database not ready", category: .app)
                 return
             }
-            let audioTranscriptionQueries = AudioTranscriptionQueries(db: audioDbPointer)
+            let audioTranscriptionQueries = AudioTranscriptionQueries(db: audioDbPointer, conversationLineage: conversationLineage)
             let audioStorageRoot = await storage.getStorageDirectory()
             let audioWriter = audioWriterPolicy.makeWriter(storageRoot: audioStorageRoot)
             self.audioBackfill = AudioBackfillManager(
@@ -876,11 +877,16 @@ public actor ServiceContainer {
             })
         voiceMarkerOwner = owner
         let media = try registeredAudioReader()
+        let lineage = conversationLineage
         let installed = await audioProcessing.setPersistedBatchRegistration { receipt in
             guard receipt.source.isNativeCaptureTrack else { return nil }
             if receipt.sourceMappingIncomplete, receipt.source == .microphone { await owner.markMediaMappingIncomplete() }
             guard !receipt.sourceRanges.isEmpty else { return nil }
-            do { return try await media.register(receipt) }
+            do {
+                let manifest = try await media.register(receipt)
+                if !receipt.sourceMappingIncomplete { lineage.register(manifest, rawID: receipt.rawBatchID) }
+                return manifest
+            }
             catch {
                 if receipt.source == .microphone { await owner.markMediaMappingIncomplete() }
                 throw error
@@ -940,7 +946,8 @@ public actor ServiceContainer {
         let notice = companion?.qualityWorkerNotice ?? companion?.processing?.message
         return .init(runtime: runtime, microphoneLastSavedAt: saves.dates[.microphone],
                      systemLastSavedAt: saves.dates[.system], recordingSaveFailures: saves.failures,
-                     workerNotice: notice, pendingBySource: preparation?.pendingBySource ?? [:],
+                     workerNotice: notice, qualityWorkerNeedsAttention: companion?.qualityWorkerNeedsAttention == true,
+                     pendingBySource: preparation?.pendingBySource ?? [:],
                      pendingCountsAreLowerBounds: preparation?.hasMorePending == true)
     }
 

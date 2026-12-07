@@ -31,6 +31,7 @@ public struct CompanionControllerStatus: Sendable {
     public let partialDeliveryPossible: Bool
     public var processing: CompanionProcessingStatus? = nil
     public var qualityWorkerNotice: String? = nil
+    public var qualityWorkerNeedsAttention = false
 }
 
 struct CompanionWorkerHealth: Sendable {
@@ -60,6 +61,14 @@ struct CompanionWorkerHealth: Sendable {
         default: if let remote = receipt?.notice { notices.append(remote) }
         }
         return notices.isEmpty ? nil : notices.joined(separator: " / ")
+    }
+
+    func needsAttention(at now: ContinuousClock.Instant) -> Bool {
+        if localFault != nil || connection(at: now) == .offline { return true }
+        switch receipt {
+        case nil, .ready, .checking: return false
+        case .workerOffline, .unavailable, .unsupported, .unauthorised, .invalid: return true
+        }
     }
 }
 
@@ -159,7 +168,7 @@ public actor CompanionController {
         let now = ContinuousClock.now
         return .init(state: workerHealth.connection(at: now), pendingCount: cached.pendingCount,
                      partialDeliveryPossible: cached.partialDeliveryPossible, processing: cached.processing,
-                     qualityWorkerNotice: workerHealth.notice(at: now))
+                     qualityWorkerNotice: workerHealth.notice(at: now), qualityWorkerNeedsAttention: workerHealth.needsAttention(at: now))
     }
 
     public nonisolated func checkConfigurationReservation(_ reservation: UUID) throws {

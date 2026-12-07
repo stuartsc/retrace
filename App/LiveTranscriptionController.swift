@@ -110,6 +110,7 @@ public actor LiveTranscriptionController {
 
     public func snapshot() -> LiveTranscriptionSnapshot {
         var result = LiveTranscriptionSnapshot()
+        result.nativeStoreID = savedWindows?.storeID
         result.enabled = enabled
         result.nativeFirstPassEnabled = nativeFirstPassEnabled
         let now = Date()

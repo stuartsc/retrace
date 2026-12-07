@@ -7,19 +7,21 @@ public struct LiveAudioHealthSnapshot: Sendable, Equatable {
     public let systemLastSavedAt: Date?
     public let recordingSaveFailures: Set<AudioSource>
     public let workerNotice: String?
+    public let qualityWorkerNeedsAttention: Bool
     public let pendingBySource: [AudioSource: Int]
     public let pendingCountsAreLowerBounds: Bool
     public var previewQueueDrops: [AudioSource: Int] = [:]
 
     public init(runtime: AudioCaptureRuntime? = nil, microphoneLastSavedAt: Date? = nil,
                 systemLastSavedAt: Date? = nil, recordingSaveFailures: Set<AudioSource> = [],
-                workerNotice: String? = nil, pendingBySource: [AudioSource: Int] = [:],
+                workerNotice: String? = nil, qualityWorkerNeedsAttention: Bool = false, pendingBySource: [AudioSource: Int] = [:],
                 pendingCountsAreLowerBounds: Bool = false) {
         self.runtime = runtime
         self.microphoneLastSavedAt = microphoneLastSavedAt
         self.systemLastSavedAt = systemLastSavedAt
         self.recordingSaveFailures = recordingSaveFailures
         self.workerNotice = workerNotice
+        self.qualityWorkerNeedsAttention = qualityWorkerNeedsAttention
         self.pendingBySource = pendingBySource
         self.pendingCountsAreLowerBounds = pendingCountsAreLowerBounds
     }

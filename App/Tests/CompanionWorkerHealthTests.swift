@@ -24,9 +24,13 @@ final class CompanionWorkerHealthTests: XCTestCase {
         var status = CompanionWorkerHealth()
         let start = ContinuousClock.now
         XCTAssertEqual(status.connection(at: start), .connecting)
+        XCTAssertFalse(status.needsAttention(at: start))
+        status.record(.checking, localFault: nil, at: start)
+        XCTAssertFalse(status.needsAttention(at: start))
         status.record(.unavailable(.dependencyMismatch), localFault: nil, at: start)
         XCTAssertEqual(status.connection(at: start), .ready)
         XCTAssertEqual(status.notice(at: start), "Other Mac quality worker · dependency mismatch")
+        XCTAssertTrue(status.needsAttention(at: start))
 
         status.record(nil, localFault: nil, at: start)
         status.record(nil, localFault: .modelMismatch, at: start.advanced(by: .seconds(28)))
@@ -40,8 +44,11 @@ final class CompanionWorkerHealthTests: XCTestCase {
         XCTAssertEqual(status.notice(at: offline), "This Mac quality worker · speech model mismatch")
         status.record(.ready, localFault: nil, at: offline)
         XCTAssertNil(status.notice(at: offline))
+        XCTAssertFalse(status.needsAttention(at: offline))
 
         status.record(nil, localFault: nil, at: offline)
         XCTAssertEqual(status.connection(at: offline.advanced(by: .seconds(29))), .connecting)
+        XCTAssertFalse(status.needsAttention(at: offline.advanced(by: .seconds(29))))
+        XCTAssertTrue(status.needsAttention(at: offline.advanced(by: .seconds(30))))
     }
 }

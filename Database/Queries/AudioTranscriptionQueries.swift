@@ -38,6 +38,7 @@ public actor AudioTranscriptionQueries {
     public nonisolated static let contextCandidateLimit = 512
 
     private let db: OpaquePointer
+    private let conversationLineage: ConversationAudioLineage?
     private let contextReaderID = UUID()
     #if DEBUG
     private var pendingTransactionWillCommitForTesting: (@Sendable () -> Void)?
@@ -46,8 +47,9 @@ public actor AudioTranscriptionQueries {
     }
     #endif
 
-    public init(db: OpaquePointer) {
+    public init(db: OpaquePointer, conversationLineage: ConversationAudioLineage? = nil) {
         self.db = db
+        self.conversationLineage = conversationLineage
     }
 
     public typealias TranscriptionBatchRecord = (
@@ -81,20 +83,24 @@ public actor AudioTranscriptionQueries {
         }) else {
             throw DatabaseError.queryExecutionFailed("Pending audio completion must retain its canonical media/source")
         }
-        return try mutatePendingRawBatch(batch, cancellation: cancellation, verifiedExcerptMedia: verifiedExcerptMedia) {
+        var inserted = [Int64]()
+        let committed = try mutatePendingRawBatch(batch, cancellation: cancellation, verifiedExcerptMedia: verifiedExcerptMedia) {
             for item in transcriptions {
-                _ = try insertTranscription(sessionID: item.sessionID, text: item.text,
+                let id = try insertTranscription(sessionID: item.sessionID, text: item.text,
                     startTime: item.startTime, endTime: item.endTime, source: item.source,
                     confidence: item.confidence, words: item.words, audioPath: item.audioPath,
                     transcriptionPass: item.transcriptionPass, batchAudioPath: item.batchAudioPath,
                     transcriptStatus: item.transcriptStatus, detectedLanguage: item.detectedLanguage,
                     audioVariant: item.audioVariant, qualityFlags: item.qualityFlags)
+                inserted.append(id)
             }
             try deleteTranscription(id: batch.id)
             if batch.needsFirstPassRepair {
                 recordPreparationMetric(outcome: "repair_completed", source: batch.source)
             }
         }
+        if committed { conversationLineage?.savedSentences(inserted, transcriptions) }
+        return committed
     }
 
     /// Classify only the same pending row; deleted/completed audio cannot be resurrected.
@@ -102,12 +108,13 @@ public actor AudioTranscriptionQueries {
         _ batch: UntranscribedBatch, text: String, transcriptStatus: String,
         detectedLanguage: String?, audioVariant: String, qualityFlags: String?,
         cancellation: BackgroundProcessingCancellation? = nil,
-        verifiedExcerptMedia: UntranscribedBatch.VerifiedMedia? = nil
+        verifiedExcerptMedia: UntranscribedBatch.VerifiedMedia? = nil,
+        nativeSpeechRanges: [Range<Int64>] = []
     ) throws -> Bool {
         // A failed decode did not examine the full recording. The manager's
         // ordinary failure backoff retains the exact row and audio for retry.
         if batch.windowedExcerpt != nil, transcriptStatus == "decode_failed" { return false }
-        return try mutatePendingRawBatch(batch, cancellation: cancellation, verifiedExcerptMedia: verifiedExcerptMedia) {
+        let committed = try mutatePendingRawBatch(batch, cancellation: cancellation, verifiedExcerptMedia: verifiedExcerptMedia) {
             if let excerpt = batch.windowedExcerpt, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // A blank raw attempt can still require normal enhanced repair.
                 // Once quality finishes without words, retain the partial text
@@ -130,6 +137,8 @@ public actor AudioTranscriptionQueries {
                     ? "repair_decode_failed" : "repair_completed", source: batch.source)
             }
         }
+        if committed, !nativeSpeechRanges.isEmpty { conversationLineage?.savedNativeRanges(nativeSpeechRanges, for: batch) }
+        return committed
     }
 
     /// Only the original empty pass-one placeholder can become a recording-level
@@ -141,7 +150,7 @@ public actor AudioTranscriptionQueries {
         guard excerpt.matchesRegisteredMedia(registeredMedia),
               proof.rawBatchID == batch.id, proof.relativePath == batch.audioPath, proof.source == batch.source,
               batch.windowedExcerpt == nil, batch.retainedFirstPass == nil else { return false }
-        return try mutatePendingRawBatch(batch, cancellation: nil, excerpt: excerpt, mediaIsCurrent: mediaIsCurrent) {
+        let committed = try mutatePendingRawBatch(batch, cancellation: nil, excerpt: excerpt, mediaIsCurrent: mediaIsCurrent) {
             try PipelineSQL.execute(db, """
                 UPDATE audio_captures SET text=?, quality_flags=?
                 WHERE id=? AND transcript_status='pending' AND text='' AND transcription_pass=1
@@ -154,6 +163,8 @@ public actor AudioTranscriptionQueries {
             guard sqlite3_changes(db) == 1 else { throw WindowedExcerptConflict.changedRow }
             recordPreparationMetric(outcome: "windowed_excerpt_saved", source: batch.source)
         }
+        if committed { conversationLineage?.savedExcerpt(excerpt, manifest: registeredMedia) }
+        return committed
     }
 
     private enum WindowedExcerptConflict: Error { case changedRow }
@@ -546,8 +557,8 @@ public actor AudioTranscriptionQueries {
         if let expectedRecording, !transcriptions.allSatisfy({
             $0.source == expectedRecording.source && $0.transcriptionPass == expectedRecording.inputPass + 1
         }) { return [] }
-        return try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expectedRecording,
-                                         mediaIsCurrent: mediaIsCurrent, stale: []) {
+        let inserted: [Int64] = try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expectedRecording,
+                                                          mediaIsCurrent: mediaIsCurrent, stale: []) {
             var insertedIDs: [Int64] = []
             for transcription in transcriptions {
                 let id = try insertTranscription(
@@ -571,6 +582,8 @@ public actor AudioTranscriptionQueries {
 
             return insertedIDs
         }
+        conversationLineage?.savedSentences(inserted, transcriptions)
+        return inserted
     }
 
     /// Compare and commit both successful and unsuccessful outcomes against the

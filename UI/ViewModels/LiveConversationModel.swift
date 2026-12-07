@@ -151,49 +151,57 @@ final class LiveConversationModel: ObservableObject {
 
 struct LiveConversationLine: Identifiable, Equatable {
     enum ID: Hashable {
-        case traced(AudioSource, UUID)
-        case samples(AudioSource, UUID, UUID, Int64)
+        case traced(UUID?, AudioSource, UUID, UUID, UUID)
+        case samples(UUID?, AudioSource, UUID, UUID, Int64)
     }
 
     let source: AudioSource
     let update: VoiceRecognitionUpdate
+    var storeID: UUID? = nil
 
     var id: ID {
-        if let trace = update.previewTraceID { return .traced(source, trace) }
         let location = update.source
-        return .samples(source, location.recordingGeneration, location.continuityID, update.startSample)
+        if let trace = update.previewTraceID {
+            return .traced(storeID, source, location.recordingGeneration, location.continuityID, trace)
+        }
+        return .samples(storeID, source, location.recordingGeneration, location.continuityID, update.startSample)
     }
 
-    private var approximateStart: Date {
+    var approximateStart: Date {
         let location = update.source
         return location.approximateOrigin.addingTimeInterval(Double(update.startSample) / Double(location.sampleRate))
     }
 
-    /// The newest turns sit above the saved conversation. Revisions of a turn
-    /// keep their identity even if recognition moves its word boundaries.
-    static func recent(in snapshot: LiveTranscriptionSnapshot?) -> [Self] {
+    /// The reader uses every still-authorised utterance in the bounded snapshot.
+    /// Rollover, expiry or withdrawal remove the source's provisional words.
+    static func conversation(in snapshot: LiveTranscriptionSnapshot?) -> [Self] {
         guard let snapshot, snapshot.enabled else { return [] }
         let sources: [AudioSource] = [.microphone, .system]
         let lines = sources.flatMap { source -> [Self] in
             (snapshot.sources[source]?.spans ?? []).compactMap { update in
                 guard update.source.isValid, !update.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                return Self(source: source, update: update)
+                return Self(source: source, update: update, storeID: snapshot.nativeStoreID)
             }
         }
         // Use one ordering basis across the batch. Mixing a per-pair fallback
         // into the comparison can make the sort non-transitive across a reset.
         let allTimed = lines.allSatisfy { $0.update.timing?.tapContinuousNanos != nil }
-        let newest = lines.sorted { lhs, rhs in
+        return lines.sorted { lhs, rhs in
             if allTimed, let left = lhs.update.timing?.tapContinuousNanos,
                let right = rhs.update.timing?.tapContinuousNanos, left != right { return left > right }
             if lhs.approximateStart != rhs.approximateStart { return lhs.approximateStart > rhs.approximateStart }
             if lhs.source != rhs.source { return lhs.source == .microphone }
             return lhs.update.startSample > rhs.update.startSample
         }
+    }
+
+    /// The floating captions panel has room for three utterances.
+    static func recent(in snapshot: LiveTranscriptionSnapshot?) -> [Self] {
+        let newest = conversation(in: snapshot)
         guard newest.count > 3 else { return newest }
         // Keep the latest utterance from each source visible, including a
         // long-running utterance across several short turns on the other track.
-        var visible = Set(sources.compactMap { source in newest.first { $0.source == source }?.id })
+        var visible = Set([AudioSource.microphone, .system].compactMap { source in newest.first { $0.source == source }?.id })
         for line in newest where visible.count < 3 { visible.insert(line.id) }
         return newest.filter { visible.contains($0.id) }
     }

@@ -144,7 +144,7 @@ struct LiveTranscriptFeed {
         return words
     }
 
-    private static func savedWords(in item: LiveTranscriptItem) -> SavedWords? {
+    static func savedWords(in item: LiveTranscriptItem) -> SavedWords? {
         let revision: AudioTranscriptRevision
         switch item {
         case .recording(let row):

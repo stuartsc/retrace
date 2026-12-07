@@ -1233,19 +1233,21 @@ public actor AudioProcessingManager {
               Self.nativeFileDigest(url) == proof.encodedSHA256 else { return false }
         try await updatePendingOutcome(persisted, text: result.text, transcriptStatus: "needs_repair",
             detectedLanguage: nil, audioVariant: AudioEnhancementVariant.raw.rawValue,
-            qualityFlags: AudioPreparationMetadata.nativeFirstPassPending + "," + AudioPreparationMetadata.firstPassRepairPending)
+            qualityFlags: AudioPreparationMetadata.nativeFirstPassPending + "," + AudioPreparationMetadata.firstPassRepairPending,
+            nativeSpeechRanges: result.recognisedRanges)
         return true
     }
 
     private func updatePendingOutcome(_ persisted: PersistedAudioBatch, text: String,
-        transcriptStatus: String, detectedLanguage: String?, audioVariant: String, qualityFlags: String?) async throws {
+        transcriptStatus: String, detectedLanguage: String?, audioVariant: String, qualityFlags: String?,
+        nativeSpeechRanges: [Range<Int64>] = []) async throws {
         try BackgroundProcessingContext.checkCancellation()
         guard let pending = persisted.pendingRecord, let queries = transcriptionQueries else { return }
         guard try await queries.updatePendingRawBatchOutcome(pending, text: text,
             transcriptStatus: transcriptStatus, detectedLanguage: detectedLanguage,
             audioVariant: audioVariant, qualityFlags: qualityFlags,
             cancellation: BackgroundProcessingContext.permit?.cancellation,
-            verifiedExcerptMedia: persisted.verifiedQualityMedia) else {
+            verifiedExcerptMedia: persisted.verifiedQualityMedia, nativeSpeechRanges: nativeSpeechRanges) else {
             throw PendingAudioCompletionError.staleRow
         }
         // An uncertain but retained first pass is still evidence. Later repair may improve it.

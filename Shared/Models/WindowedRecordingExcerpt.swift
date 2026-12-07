@@ -7,16 +7,24 @@ public struct WindowedRecordingExcerpt: Sendable {
     public let storeID: UUID
     public let recording: NativeFirstPassBatch
     public let text: String
+    /// Enclosing decoder input for this ephemeral publication, not word timing.
+    public let sourceWindows: [Range<Int64>]
     public let expiresAt: Date
     private let lane: NativeMutationFence
     private let output: NativeMutationFence?
     private let feature: NativeMutationFence?
 
     public init?(storeID: UUID, recording: NativeFirstPassBatch, text: String, expiresAt: Date,
-                 lane: NativeMutationFence, output: NativeMutationFence?, feature: NativeMutationFence? = nil) {
+                 lane: NativeMutationFence, output: NativeMutationFence?, feature: NativeMutationFence? = nil,
+                 sourceWindows: [Range<Int64>] = []) {
         guard !text.isEmpty, text.utf8.count <= 16_384, !text.contains("\0"),
               (recording.source == .system) == (output != nil), output !== lane,
               feature == nil || (feature !== lane && feature !== output) else { return nil }
+        let original = recording.range.source
+        guard sourceWindows.count <= 128, sourceWindows.allSatisfy({ !$0.isEmpty && $0.lowerBound >= original.startSample &&
+                $0.upperBound <= original.startSample + original.sampleCount }),
+              zip(sourceWindows, sourceWindows.dropFirst()).allSatisfy({ $0.upperBound == $1.lowerBound }) else { return nil }
+        self.sourceWindows = sourceWindows
         self.storeID = storeID
         self.recording = recording
         self.text = text

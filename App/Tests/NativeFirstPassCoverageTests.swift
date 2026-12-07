@@ -52,6 +52,7 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
             continuityID: source.continuityID, throughSample: 16_000))
         XCTAssertEqual(ledger.result(for: try proof(request))?.text, "Second")
+        XCTAssertEqual(ledger.result(for: try proof(request))?.recognisedRanges, [8_000..<16_000])
     }
 
     func testProofRetainsTrackAndRejectsUnmappedOrPartialCoverage() throws {

@@ -31,5 +31,8 @@ public struct NativeFirstPassBatch: Sendable, Equatable {
 public struct NativeFirstPassText: Sendable {
     public let batch: NativeFirstPassBatch
     public let text: String
-    public init(batch: NativeFirstPassBatch, text: String) { self.batch = batch; self.text = text }
+    public let recognisedRanges: [Range<Int64>]
+    public init(batch: NativeFirstPassBatch, text: String, recognisedRanges: [Range<Int64>] = []) {
+        self.batch = batch; self.text = text; self.recognisedRanges = recognisedRanges
+    }
 }

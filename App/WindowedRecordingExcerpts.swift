@@ -44,7 +44,7 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
     }
 
     public static let preferenceKey = "saveWindowedRecordingExcerptsTrialEnabled"
-    private let storeID: UUID
+    let storeID: UUID
     private let lifetime: TimeInterval
     private let lock = NSLock()
     private var tracks: [AudioSource: Track] = [:]
@@ -133,7 +133,8 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             // one whole, pre-approved window. Later words never append to the row.
             if let owner = window.owner, let reservation = track.reservations[owner],
                let excerpt = WindowedRecordingExcerpt(storeID: storeID, recording: reservation.recording,
-                    text: words, expiresAt: window.expires, lane: window.lane, output: window.output, feature: feature) {
+                    text: words, expiresAt: window.expires, lane: window.lane, output: window.output, feature: feature,
+                    sourceWindows: [window.samples]) {
                 reserve(through: window.samples.upperBound, track: &track)
                 reservation.continuation.yield(excerpt)
                 track.finishReservation(owner)
@@ -181,7 +182,8 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         guard let first = selected.first, let last = selected.last, let expires = selected.map(\.expires).min(),
               let excerpt = WindowedRecordingExcerpt(storeID: storeID, recording: recording,
                 text: selected.compactMap(\.text).joined(separator: " "), expiresAt: expires,
-                lane: first.lane, output: first.output, feature: feature) else { return nil }
+                lane: first.lane, output: first.output, feature: feature,
+                sourceWindows: selected.map(\.samples)) else { return nil }
         reserve(through: last.samples.upperBound, track: &track)
         return excerpt
     }

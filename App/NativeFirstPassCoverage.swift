@@ -48,9 +48,13 @@ struct NativeFirstPassCoverage {
         let request = batch.range.source, start = request.startSample, end = start + request.sampleCount
         guard let source, sameSource(source, request), start >= lowerBound, end <= finalizedThrough else { return nil }
         var pieces: [String] = []
+        var recognisedRanges: [Range<Int64>] = []
         for span in spans where span.startSample < end && span.endSample > start {
             if span.startSample >= start && span.endSample <= end {
                 pieces.append(span.text)
+                if span.text.rangeOfCharacter(from: .alphanumerics) != nil {
+                    recognisedRanges.append(span.startSample..<span.endSample)
+                }
             } else {
                 // Cross-window text is usable only when the native token runs
                 // account for all its text and no token is cut at either edge.
@@ -60,12 +64,15 @@ struct NativeFirstPassCoverage {
                 for token in span.tokens where token.startSample < end && token.endSample > start {
                     guard token.startSample >= start, token.endSample <= end else { return nil }
                     pieces.append(token.text)
+                    if token.text.rangeOfCharacter(from: .alphanumerics) != nil {
+                        recognisedRanges.append(token.startSample..<token.endSample)
+                    }
                 }
             }
         }
         let text = pieces.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.utf8.count <= 32_768 else { return nil }
-        return .init(batch: batch, text: text)
+        return .init(batch: batch, text: text, recognisedRanges: recognisedRanges.count <= 128 ? recognisedRanges : [])
     }
 
     private func sameSource(_ lhs: LiveAudioSampleIdentity, _ rhs: LiveAudioSampleIdentity) -> Bool {

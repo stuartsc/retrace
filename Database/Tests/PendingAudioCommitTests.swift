@@ -28,6 +28,43 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertEqual(rows.first?.audioPath, pending.audioPath)
     }
 
+    func testReadingLineagePublishesCommittedSpeechOffsetsAndFencesOtherStores() async throws {
+        let lineage = ConversationAudioLineage()
+        queries = AudioTranscriptionQueries(db: connection, conversationLineage: lineage)
+        let batch = try await makePending(), store = try await database.activityStoreID()
+        let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 77,
+            sampleCount: 160_000, sampleRate: 16_000, approximateOrigin: batch.startTime)
+        let manifest = AudioMediaManifest(nativeStoreID: store, source: .microphone, relativePath: batch.audioPath,
+            sha256: String(repeating: "a", count: 64), frameCount: identity.sampleCount, sourceRanges: [.init(source: identity, batchStartSample: 0)])
+        lineage.register(manifest, rawID: batch.id)
+        var first = record(batch, text: "Yes.")
+        first.words = [.init(word: "Yes.", start: 0.25, end: 0.625, confidence: 0.95)]
+        let committed = try await queries.completePendingRawBatch(batch, with: [first])
+        XCTAssertTrue(committed)
+        let page = try await queries.getContextPage(from: batch.startTime, to: batch.endTime, limit: 10)
+        let row = try XCTUnwrap(page.entries.first)
+        let matched = try XCTUnwrap(lineage.anchors(for: [row], storeID: store)[row.id])
+        XCTAssertEqual(matched.samples, 4_077..<10_077, "Sentence times come from the recognised samples, even when civil dates name the full batch")
+        XCTAssertEqual(matched.recognisedRanges, [4_077..<10_077])
+        XCTAssertTrue(lineage.anchors(for: [row], storeID: UUID()).isEmpty)
+        var refined = first
+        refined.transcriptionPass = 2
+        refined.text = "Yes, please."
+        refined.words = [] // The full-pass fallback has no word timing.
+        let replacementIDs = try await queries.replacePass1RecordsForBatch(batchAudioPath: batch.audioPath, with: [refined])
+        let latest = try await queries.getContextPage(from: batch.startTime, to: batch.endTime, limit: 10)
+        let latestRow = try XCTUnwrap(latest.entries.first)
+        XCTAssertEqual(replacementIDs, [latestRow.id])
+        let fallback = try XCTUnwrap(lineage.anchors(for: latest.entries, storeID: store)[latestRow.id])
+        XCTAssertEqual(fallback.samples, 77..<160_077)
+        XCTAssertTrue(fallback.recognisedRanges.isEmpty, "A recording link alone cannot settle live speech")
+        XCTAssertNil(lineage.anchors(for: [row], storeID: store)[row.id])
+        let other = AudioMediaManifest(nativeStoreID: store, source: .system, relativePath: manifest.relativePath,
+            sha256: manifest.sha256, frameCount: identity.sampleCount, sourceRanges: manifest.sourceRanges)
+        lineage.register(other, rawID: batch.id)
+        XCTAssertTrue(lineage.anchors(for: latest.entries, storeID: store).isEmpty, "Conflicting media registration fails closed")
+    }
+
     func testDeletionDuringInferenceCannotResurrectAudio() async throws {
         let pending = try await makePending()
         try await queries.deleteTranscription(id: pending.id)
