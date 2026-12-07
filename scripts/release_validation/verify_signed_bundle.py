@@ -25,6 +25,8 @@ USAGE = ("NSMicrophoneUsageDescription", "NSScreenCaptureUsageDescription", "NSA
 SYSTEM_PATHS = ("/System/Library/", "/usr/lib/")
 ALLOWED_RPATHS = {"/usr/lib/swift", "@loader_path", "@executable_path/../lib", "@executable_path/../Frameworks"}
 SIGN = "/usr/bin/codesign"
+PREVIEW_MODEL_SHA256 = "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b"
+PREVIEW_MODEL_BYTES = 77_694_699
 
 
 def require(condition, reason):
@@ -236,6 +238,7 @@ def main():
     p.add_argument("--release-log", required=True, type=Path)
     p.add_argument("--installed", type=Path, default=Path("/Applications/Retrace.app"))
     p.add_argument("--sparkle-archive", type=Path)
+    p.add_argument("--preview-model", type=Path, help="Existing, checksum-pinned tiny model for the optional local preview")
     p.add_argument("--output", type=Path, required=True, help="A new receipt file, outside the frozen worktree")
     p.add_argument("--stage-directory", type=Path, help="Also retain the verified app in this existing private directory")
     p.add_argument("--local-build-version", help="New CFBundleVersion for a staged local update")
@@ -303,6 +306,13 @@ def main():
         (contents / "PkgInfo").write_bytes(b"APPL????")
         shutil.copy2(tracked(repo, expected, "AppIcon.icns"), resources / "AppIcon.icns")
         shutil.copy2(tracked(repo, expected, "Vendors/whisper/LICENSE"), resources / "whisper-LICENSE.txt")
+        if a.preview_model:
+            require(a.preview_model.is_file() and a.preview_model.stat().st_size == PREVIEW_MODEL_BYTES
+                    and digest(a.preview_model) == PREVIEW_MODEL_SHA256, "Unexpected local preview model")
+            preview_dir = resources / "LivePreview"
+            preview_dir.mkdir()
+            shutil.copyfile(a.preview_model, preview_dir / "ggml-tiny.bin")
+            shutil.copyfile(tracked(repo, expected, "Vendors/whisper/OPENAI-MODEL-LICENSE"), preview_dir / "LICENSE")
         shutil.copytree(products / "Retrace_Retrace.bundle", resources / "Retrace_Retrace.bundle")
         require(tree(resources / "Retrace_Retrace.bundle") == assets, "Resource copy mismatch")
         workers = package_workers(repo, expected, app)
@@ -374,6 +384,11 @@ def main():
             "whisperInputSHA256": native, "removedVendorBuildRunpathCounts": scrubbed, "sparkle": sparkle, "worker": workers,
             "scope": "Static packaging and signing of the real SwiftPM app. TCC grants, notarisation, UI and live device behaviour were not exercised.",
             "candidateLaunched": False, "installed": False, "runtimePermissionsQueried": False}
+        if a.preview_model:
+            require(digest(resources / "LivePreview/ggml-tiny.bin") == PREVIEW_MODEL_SHA256,
+                    "Signed preview model differs from the validated decoder")
+            receipt["optionalLivePreview"] = {"modelSHA256": PREVIEW_MODEL_SHA256, "modelBytes": PREVIEW_MODEL_BYTES,
+                                             "licenseSHA256": digest(resources / "LivePreview/LICENSE"), "defaultEnabled": False}
         check_freeze()
         require(installed_before == (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist")),
                 "Installed executable or plist changed concurrently")

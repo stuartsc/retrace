@@ -47,6 +47,21 @@ final class LivePreviewDecoderSelectionTests: XCTestCase {
         XCTAssertFalse(selection().modelIsReadable)
     }
 
+    func testIncludedPreviewFollowsTheAppAndPreservesAnExplicitCPUChoice() throws {
+        defaults.set(LivePreviewDecoderSelection.includedModelChoice, forKey: LivePreviewDecoderSelection.localModelKey)
+        func current(_ model: URL?) -> LivePreviewDecoderSelection {
+            LivePreviewDecoderSelection.read(from: defaults, configuredPath: configured.path, includedModel: model)
+        }
+        XCTAssertEqual(current(alternate).modelURL, configured)
+        defaults.set(true, forKey: LivePreviewDecoderSelection.metalTrialKey)
+        XCTAssertEqual(current(alternate).modelURL, alternate)
+        let moved = directory.appendingPathComponent("moved.bin")
+        try FileManager.default.moveItem(at: alternate, to: moved)
+        XCTAssertEqual(current(moved).selectedURL, moved)
+        XCTAssertTrue(current(nil).selectedFileUnavailable)
+        XCTAssertEqual(current(nil).modelURL, configured)
+    }
+
     func testInvalidLocalFileIsRejectedAndClearingSelectionRestoresConfiguredModel() throws {
         defaults.set(true, forKey: LivePreviewDecoderSelection.metalTrialKey)
         try Data("invalid".utf8).write(to: alternate)

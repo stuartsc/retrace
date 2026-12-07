@@ -41,6 +41,16 @@ struct LivePreviewDecoderSettingsView: View {
                 .disabled(applying)
             Text("Live uses Apple Speech when available. These settings apply to the local Whisper fallback.")
                 .font(.caption).foregroundStyle(.secondary)
+            if LivePreviewDecoderSelection.includedModelURL != nil,
+               !metalTrial || localModelPath != LivePreviewDecoderSelection.includedModelChoice {
+                Button("Use included fast preview model") {
+                    localModelPath = LivePreviewDecoderSelection.includedModelChoice
+                    metalTrial = true
+                    applyChange()
+                }
+                .disabled(applying)
+                .help("Use the included on-device model for draft words when Apple Speech is unavailable.")
+            }
             if let selection {
                 Text("Configured fallback · \(selection.requestsMetal ? "Metal requested" : "CPU") · \(selection.modelURL.lastPathComponent)")
                     .help(selection.modelURL.path)

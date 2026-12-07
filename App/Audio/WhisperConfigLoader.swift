@@ -5,6 +5,8 @@ import Shared
 public struct LivePreviewDecoderSelection: Sendable {
     public static let metalTrialKey = "livePreviewMetalTrialEnabled"
     public static let localModelKey = "livePreviewWhisperModelPath"
+    public static let includedModelChoice = "retrace-bundled:whisper-tiny"
+    public static let includedModelURL = Bundle.main.url(forResource: "ggml-tiny", withExtension: "bin", subdirectory: "LivePreview")
 
     public let requestsMetal: Bool
     public let modelURL: URL
@@ -14,13 +16,14 @@ public struct LivePreviewDecoderSelection: Sendable {
     public let modelIsReadable: Bool
 
     public static func current() -> Self {
-        read(from: .standard, configuredPath: WhisperConfigLoader.getModelPath())
+        read(from: .standard, configuredPath: WhisperConfigLoader.getModelPath(), includedModel: includedModelURL)
     }
 
-    static func read(from defaults: UserDefaults, configuredPath: String) -> Self {
-        return Self(requestsMetal: defaults.bool(forKey: metalTrialKey),
-                    selectedPath: defaults.string(forKey: localModelKey),
-                    configuredPath: configuredPath)
+    static func read(from defaults: UserDefaults, configuredPath: String, includedModel: URL? = nil) -> Self {
+        let choice = defaults.string(forKey: localModelKey)
+        // Store a choice rather than the install path so moving/updating the signed app still finds its model.
+        let selected = choice == includedModelChoice ? (includedModel?.path ?? includedModelChoice) : choice
+        return Self(requestsMetal: defaults.bool(forKey: metalTrialKey), selectedPath: selected, configuredPath: configuredPath)
     }
 
     private init(requestsMetal: Bool, selectedPath: String?, configuredPath: String) {
