@@ -25,6 +25,18 @@ public struct StagedBlankErasure: Sendable {
 /// Prospective blank publication and confirmed-erasure recovery for private capture intents.
 struct VerifiedBlankAudioStore: Sendable {
     struct Anchor { let relativePath: String }
+    struct PublishedFile: Codable, Equatable {
+        let device: Int32
+        let inode: UInt64
+        let createdSeconds: Int
+        let createdNanos: Int
+        init(_ file: stat) {
+            device = file.st_dev
+            inode = file.st_ino
+            createdSeconds = file.st_birthtimespec.tv_sec
+            createdNanos = file.st_birthtimespec.tv_nsec
+        }
+    }
     struct Intent: Codable {
         var version = 1
         let id: UUID
@@ -38,6 +50,7 @@ struct VerifiedBlankAudioStore: Sendable {
         var stagedAllocatedBytes: Int64 = 0
         var erasingInterval: UUID?
         var encodedSize: Int64?
+        var publishedFile: PublishedFile?
     }
     typealias Pending = ProspectiveBlankRecording
     let root: URL
@@ -165,7 +178,7 @@ struct VerifiedBlankAudioStore: Sendable {
 
     /// Native commit precedes this exclusive link. A resumed link must still name the exact originally published inode.
     func publishRegistered(_ value: Pending, anchors: inout [String: Anchor]) throws {
-        let intent = try load(value.id)
+        var intent = try load(value.id)
         guard intent.erasingInterval == nil, let hash = intent.sha256, hash == value.sha256, intent.proof == value.proof, intent.relativePath == value.relativePath else {
             throw BlankStorageError.unsafe
         }
@@ -181,12 +194,22 @@ struct VerifiedBlankAudioStore: Sendable {
             var privateFile = stat()
             if lstat(staged.path, &privateFile) == 0 {
                 guard privateFile.st_dev == existing.st_dev, privateFile.st_ino == existing.st_ino else { throw BlankStorageError.unsafe }
-            } else if errno != ENOENT { throw BlankStorageError.unsafe }
+            } else if errno != ENOENT || intent.publishedFile != PublishedFile(existing) { throw BlankStorageError.unsafe }
         } else {
             guard errno == ENOENT, Self.digest(try Self.bytes(staged).0) == hash,
                   linkat(AT_FDCWD, staged.path, dir, target.lastPathComponent, 0) == 0 else { throw BlankStorageError.unavailable }
         }
+        var linked = stat(), privateSource = stat()
+        guard fstatat(dir, target.lastPathComponent, &linked, AT_SYMLINK_NOFOLLOW) == 0,
+              intent.publishedFile.map({ $0 == PublishedFile(linked) }) ?? true else { throw BlankStorageError.unsafe }
+        if intent.publishedFile == nil {
+            guard lstat(staged.path, &privateSource) == 0, PublishedFile(privateSource) == PublishedFile(linked) else { throw BlankStorageError.unsafe }
+        }
         guard fsync(dir) == 0 else { throw BlankStorageError.unavailable }
+        if intent.publishedFile == nil {
+            intent.publishedFile = PublishedFile(linked)
+            try save(intent)
+        }
         let key = provenanceKey(intent.proof, hash: hash)
         if anchors.count >= 64, anchors[key] == nil { anchors.removeAll(keepingCapacity: true) }
         anchors[key] = .init(relativePath: intent.relativePath)
@@ -239,10 +262,10 @@ struct VerifiedBlankAudioStore: Sendable {
                 if rmdir(job(id).path) != 0 { outstanding = true }
                 continue
             }
-            let elapsedIntersects = intent.start < end && start < intent.end
             guard let clock, clock.date == end, clock.nanos >= 300_000_000_000, let timing = intent.privacySampleMap,
                   let cut = timing.frames(in: (clock.nanos - 300_000_000_000)..<clock.nanos, boot: clock.boot, frameCount: intent.proof.samples.sampleCount) else {
-                if elapsedIntersects || intent.erasingInterval != nil { outstanding = true }
+                // Civil dates alone cannot rule out an intersection across a clock change.
+                outstanding = true
                 continue
             }
             guard !cut.isEmpty else { continue }
@@ -253,10 +276,11 @@ struct VerifiedBlankAudioStore: Sendable {
                     throw BlankStorageError.privacyPending
                 }
                 if intent.erasingInterval == nil {
-                    // The encoder may have finished just before a crash, before stage() could store the hash.
-                    let prepared = try stage(id, anchors: [:])
-                    intent = try load(id)
-                    guard prepared.sha256 == intent.sha256 else { throw BlankStorageError.unsafe }
+                    if intent.sha256 == nil || intent.encodedSize == nil {
+                        // The encoder may have finished just before the digest was durably stored.
+                        _ = try stage(id, anchors: [:])
+                        intent = try load(id)
+                    }
                     intent.erasingInterval = interval
                     try save(intent)
                 }
@@ -279,11 +303,26 @@ struct VerifiedBlankAudioStore: Sendable {
         let intent = try load(recording.id)
         guard intent.erasingInterval == interval, intent.sha256 == recording.sha256, intent.proof == recording.proof else { throw BlankStorageError.unsafe }
         // The private capture can be gone after an interrupted retirement. Only the published native mapping can authorise finishing that case.
-        let original = try Self.bytes(media(recording.id)).0
-        guard Self.digest(original) == recording.sha256, try ExactAudioDecoder.hasDigitalZeroPCM(original, expectedFrames: recording.proof.samples.sampleCount) else {
-            throw BlankStorageError.unsafe
+        let privateSource = media(recording.id)
+        var sources = [privateSource]
+        if intent.sharedExtents { sources.append(job(recording.id).appendingPathComponent("clone.m4a")) }
+        let publicFile = try safePublic(intent.relativePath)
+        if intent.publishedFile != nil { sources.append(publicFile) }
+        for source in sources {
+            var named = stat()
+            if lstat(source.path, &named) != 0 {
+                guard errno == ENOENT else { throw BlankStorageError.unsafe }
+                continue
+            }
+            let (original, opened) = try Self.bytes(source)
+            guard source != publicFile || intent.publishedFile == PublishedFile(opened),
+                  original.count == recording.bytes, Self.digest(original) == recording.sha256,
+                  try ExactAudioDecoder.hasDigitalZeroPCM(original, expectedFrames: recording.proof.samples.sampleCount) else {
+                throw BlankStorageError.unsafe
+            }
+            return original
         }
-        return original
+        throw BlankStorageError.unavailable
     }
 
     fileprivate func removeErasureAliases(_ recording: Pending, interval: UUID) throws {
@@ -330,8 +369,13 @@ struct VerifiedBlankAudioStore: Sendable {
             // Independent observations can have byte-identical silent AACs. Only the exclusive link
             // made by publishRegistered belongs to this intent, even if another inode hashes identically.
             let source = intent.sharedExtents ? privateFolder.appendingPathComponent("clone.m4a") : media(recording.id)
-            guard let original = files.first(where: { $0.url == source }), original.info.st_dev == published.info.st_dev,
-                  original.info.st_ino == published.info.st_ino else { throw BlankStorageError.unsafe }
+            let identity = PublishedFile(published.info)
+            if let original = files.first(where: { $0.url == source }) {
+                guard PublishedFile(original.info) == identity else { throw BlankStorageError.unsafe }
+            } else {
+                // A crash in ordinary post-registration cleanup may already have removed both private names.
+                guard intent.publishedFile == identity else { throw BlankStorageError.unsafe }
+            }
             try unlinkHeld(published)
         }
         // After a crash the public entry is either still provable against its private source, or durably absent.

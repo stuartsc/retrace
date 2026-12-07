@@ -54,6 +54,19 @@ final class StagedBlankErasureTests: XCTestCase {
         // The two system windows overlap by five seconds. The mic crosses the other boundary.
         let left = try await capture(-311), overlap = try await capture(-301)
         let right = try await capture(-11, source: .microphone), whole = try await capture(-100)
+        let laterOverlap = try await capture(-1, source: .microphone)
+        // A third crash interrupted ordinary retirement after both private names were removed.
+        let savedRow = try await queries.commitProspectiveBlank(laterOverlap)
+        try await writer.publishRegisteredBlank(laterOverlap)
+        _ = try await media.register(.init(rawBatchID: savedRow, relativePath: laterOverlap.relativePath,
+            fileURL: root.appendingPathComponent(laterOverlap.relativePath), fileSize: laterOverlap.bytes, frameCount: frames,
+            sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: laterOverlap.start, endTimestamp: laterOverlap.end,
+            sourceRanges: [.init(source: laterOverlap.proof.samples, batchStartSample: 0)], originalZeroCoverage: laterOverlap.proof,
+            privacySampleMap: laterOverlap.privacySampleMap))
+        for name in ["capture.m4a", "clone.m4a"] {
+            let file = directory(laterOverlap).appendingPathComponent(name)
+            if fm.fileExists(atPath: file.path) { try fm.removeItem(at: file) }
+        }
         let blockedByForeignLink = root.appendingPathComponent("synthetic-independent-link")
         try fm.linkItem(at: directory(left).appendingPathComponent("capture.m4a"), to: blockedByForeignLink)
         // An unrelated owner could have the same bytes under a conflicting name. Only this
@@ -109,7 +122,7 @@ final class StagedBlankErasureTests: XCTestCase {
         }
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: staging.path), [])
         XCTAssertEqual(try Data(contentsOf: baselineURL), baselineBytes)
-        for item in [left, overlap, right, whole] {
+        for item in [left, overlap, right, laterOverlap, whole] {
             XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(item.relativePath).path))
         }
         let rows = try PipelineSQL.query(sql, """
@@ -117,8 +130,9 @@ final class StagedBlankErasureTests: XCTestCase {
             """, [.text(id.uuidString)]) { s in
             (String(cString: sqlite3_column_text(s,0)),String(cString: sqlite3_column_text(s,1)),sqlite3_column_int64(s,2),sqlite3_column_int64(s,3))
         }
-        XCTAssertEqual(rows.count, 3, "A wholly erased recording needs no playable replacement")
-        for (recording, retained) in [(left, Int64(0)..<176_000), (overlap, Int64(0)..<16_000), (right, Int64(176_000)..<240_000)] {
+        XCTAssertEqual(rows.count, 4, "A wholly erased recording needs no playable replacement")
+        for (recording, retained) in [(left, Int64(0)..<176_000), (overlap, Int64(0)..<16_000), (right, Int64(176_000)..<240_000),
+                                      (laterOverlap, Int64(16_000)..<240_000)] {
             let record = try XCTUnwrap(rows.first { $0.0 == recording.relativePath })
             XCTAssertEqual(record.3, Int64(retained.count))
             let current = try await markers.audioManifest(relativePath: record.1)
@@ -138,7 +152,7 @@ final class StagedBlankErasureTests: XCTestCase {
             XCTAssertEqual(actual, Data(count: 64))
         }
         let deleted = try await db.erasedSourceSamples(id)
-        XCTAssertEqual(deleted.count, 4)
+        XCTAssertEqual(deleted.count, 5)
         for (_, range) in deleted {
             let wasBeforeClick = range.identity.startSample + range.identity.sampleCount <= 330*16_000
             XCTAssertTrue(range.identity.startSample >= 30*16_000 && wasBeforeClick)
@@ -148,5 +162,30 @@ final class StagedBlankErasureTests: XCTestCase {
         XCTAssertTrue(pending.isEmpty)
         try await markers.close()
         try await db.close()
+    }
+
+    func testNoClockProofNeverSignsOffUnknownPrivateCaptureByCivilDateAlone() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: root) }
+        let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000, date: Date(timeIntervalSince1970: 1_800_000_000))
+        let oldCivil = click.date.addingTimeInterval(-86_400)
+        let format = try XCTUnwrap(OriginalZeroPCMFormat(sampleRate: 48_000, channels: 2))
+        let samples = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0, sampleCount: 240_000,
+            sampleRate: 16_000, approximateOrigin: oldCivil)
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let prepared = try await writer.prepareProspectiveBlank(audio: Data(count: 480_000), source: .microphone, start: oldCivil,
+            end: oldCivil.addingTimeInterval(15), proof: .init(track: .microphone, samples: samples, originalFormat: format),
+            ranges: [.init(source: samples, batchStartSample: 0)], enabledSince: oldCivil.timeIntervalSince1970)
+        let recorded = try XCTUnwrap(prepared)
+        do {
+            try await writer.erasePendingBlankIntervals(from: click.date.addingTimeInterval(-300), to: click.date, clock: click, interval: UUID()) { _ in
+                XCTFail("Unmapped audio cannot reach the sample cutter")
+            }
+            XCTFail("An unknown private capture must prevent completing staged cleanup")
+        } catch { XCTAssertEqual(error as? VerifiedBlankAudioStore.BlankStorageError, .privacyPending) }
+        let stored = try Data(contentsOf: VerifiedBlankAudioStore(root: root).media(recorded.id))
+        XCTAssertTrue(try ExactAudioDecoder.hasDigitalZeroPCM(stored, expectedFrames: 240_000))
     }
 }
