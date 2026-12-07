@@ -21,11 +21,13 @@ python3 -B scripts/release_validation/install_live_reader.py install --recovery 
   /usr/bin/open -g /Applications/Retrace.app
 ```
 
-If the candidate fails after launch, quit it normally, run the rollback and reopen the previous application. Repeating either operation verifies which of the two signed apps is already installed.
+If the candidate fails after launch, quit it normally and run the rollback check before reopening the previous application. The November app cannot honour a saved privacy hold, a confirmed erasure, or an in-flight audio publication or companion job that uses the newer format. If any is present, the installer keeps the December app in place. Cancelling an unconfirmed hold through Retrace restores rollback eligibility once the other checks pass. An encrypted or unreadable store requires a privacy-aware reader to establish eligibility.
 
 ```sh
 python3 -B scripts/release_validation/install_live_reader.py rollback --recovery "$recovery" &&
   /usr/bin/open -g /Applications/Retrace.app
 ```
 
-The allow-list covers this specific native V23 build pair. A future update needs its own schema, media and historical read checks.
+The inspector reads only the SQLite metadata needed for this check. A hold can exist solely in a committed write-ahead log. The installer reads that log using its existing shared-memory index and defers rollback when the index is missing. Rollback exchanges the two signed app bundles with the recording database in place.
+
+The updater also supports a signed rehearsal. Supply a retained candidate and its signing receipt to the `rehearse` command. It uses authored SQLite history and temporary copies of the signed apps on APFS. Recording can continue throughout rehearsal and preparation.
