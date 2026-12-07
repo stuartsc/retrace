@@ -17,7 +17,7 @@ public struct StagedBlankErasure: Sendable {
         try storage.erasureBytes(recording, interval: interval)
     }
     /// Called inside the native retirement transaction, after the surviving playback mapping commits.
-    public func retirePrivateAliases() throws {
+    public func retireOriginalAliases() throws {
         try storage.removeErasureAliases(recording, interval: interval)
     }
 }
@@ -321,11 +321,22 @@ struct VerifiedBlankAudioStore: Sendable {
             let count = files.filter { $0.info.st_dev == file.info.st_dev && $0.info.st_ino == file.info.st_ino }.count
             guard Int(file.info.st_nlink) == count else { throw BlankStorageError.unsafe }
         }
-        for file in files where file.url != publicURL {
+        func unlinkHeld(_ file: File) throws {
             var named = stat()
-            guard lstat(file.url.path,&named) == 0, named.st_dev == file.info.st_dev, named.st_ino == file.info.st_ino,
+            guard lstat(file.url.path, &named) == 0, named.st_dev == file.info.st_dev, named.st_ino == file.info.st_ino,
                   named.st_size == file.info.st_size, unlink(file.url.path) == 0 else { throw BlankStorageError.unsafe }
         }
+        if let published = files.first(where: { $0.url == publicURL }) {
+            // Independent observations can have byte-identical silent AACs. Only the exclusive link
+            // made by publishRegistered belongs to this intent, even if another inode hashes identically.
+            let source = intent.sharedExtents ? privateFolder.appendingPathComponent("clone.m4a") : media(recording.id)
+            guard let original = files.first(where: { $0.url == source }), original.info.st_dev == published.info.st_dev,
+                  original.info.st_ino == published.info.st_ino else { throw BlankStorageError.unsafe }
+            try unlinkHeld(published)
+        }
+        // After a crash the public entry is either still provable against its private source, or durably absent.
+        try Self.sync(publicURL.deletingLastPathComponent(), directory: true)
+        for file in files where file.url != publicURL { try unlinkHeld(file) }
         try Self.sync(privateFolder, directory: true)
     }
 

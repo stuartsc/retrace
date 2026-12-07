@@ -56,6 +56,10 @@ final class StagedBlankErasureTests: XCTestCase {
         let right = try await capture(-11, source: .microphone), whole = try await capture(-100)
         let blockedByForeignLink = root.appendingPathComponent("synthetic-independent-link")
         try fm.linkItem(at: directory(left).appendingPathComponent("capture.m4a"), to: blockedByForeignLink)
+        // An unrelated owner could have the same bytes under a conflicting name. Only this
+        // recording's actually published inode authorises retiring the public name.
+        let collision = root.appendingPathComponent(whole.relativePath)
+        try fm.copyItem(at: directory(whole).appendingPathComponent("capture.m4a"), to: collision)
         var fs = statfs()
         XCTAssertEqual(statfs(root.path, &fs), 0)
         let fsName = withUnsafeBytes(of: fs.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
@@ -91,6 +95,9 @@ final class StagedBlankErasureTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: journal.path))
         XCTAssertFalse(fm.fileExists(atPath: directory(right).appendingPathComponent("capture.m4a").path))
         XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(overlap.relativePath).path))
+        XCTAssertTrue(fm.fileExists(atPath: collision.path))
+        XCTAssertTrue(fm.fileExists(atPath: directory(whole).appendingPathComponent("capture.m4a").path))
+        try fm.removeItem(at: collision)
         try fm.removeItem(at: blockedByForeignLink)
         let recovered = AudioSegmentWriter(storageRoot: root)
         let publicationQueue = await recovered.pendingBlankRecordings()

@@ -69,8 +69,8 @@ extension MarkerAudioMediaService {
         }
         try await database.retirePrivacyMedia(interval, work: work, original: original) {
             guard !RetracePlaybackGate.shared.isSuppressed else { throw MarkerAudioMediaError.unavailable }
-            try staging?.retirePrivateAliases()
-            try Self.unlinkPrivateOriginal(original, root: root)
+            if let staging { try staging.retireOriginalAliases() }
+            else { try Self.unlinkPrivateOriginal(original, root: root) }
         }
     }
 
