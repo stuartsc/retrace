@@ -61,6 +61,10 @@ reserve, the transport must keep the original AAC and refuse the new quality
 job. At the reserve, it can publish the same AAC byte for byte. The app continues
 to read free space from the destination filesystem.
 
+At source `0dfb2dd`, the full headless run passed 1,918 tests and skipped 24,
+with zero failures. The separate clean optimised arm64 build took 728.09 seconds.
+The installed app still reported build 2611.13.2. [Validation results](fixtures/release-validation/live-transcript-reading-20261207.json)
+
 ## How a recording becomes searchable
 
 ```mermaid

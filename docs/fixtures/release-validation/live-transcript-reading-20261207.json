@@ -1,0 +1,53 @@
+{
+  "date": "2026-12-07",
+  "branch": "repair/audio-delivery-20261113",
+  "source_commit": "0dfb2dd9d32d8fbcb9f892aca8d358d55b101ee1",
+  "installed_build": "2611.13.2",
+  "installation_performed": false,
+  "debug": {
+    "suite": "All tests",
+    "reported": 1942,
+    "passed": 1918,
+    "skipped": 24,
+    "failures": 0,
+    "seconds": 500.469,
+    "noninteractive": true,
+    "file_logging_disabled": true
+  },
+  "dashboard": {
+    "fixture": "LiveTranscriptReadingViewTests.testReadingProgressAndDisclosureInNeverShownWindow",
+    "image": "docs/fixtures/live-transcript-reading/live-transcript-reading.png",
+    "image_sha256": "bc55f9450ef7097aa954fc350b0b403323d0f23e871448e01ae9fcbb63d6a168",
+    "window_ordered": false,
+    "test_app_activated": false,
+    "playback_started": false,
+    "native_actions": [
+      "expand recordings",
+      "jump to latest saved words",
+      "return to live"
+    ],
+    "target_initially_offscreen": true,
+    "new_recording_anchor_tolerance_points": 1,
+    "scoped_screen_invalidation_kept_disclosure_open": true,
+    "physical_pointer_and_voiceover_tested": false
+  },
+  "optimised_build": {
+    "product": "Retrace",
+    "architecture": "arm64",
+    "clean_scratch": true,
+    "seconds": 728.09,
+    "binary_sha256": "9359cb500c8de19423c2013fab6a3ddd8ee0a04926e3ec21b0c260cb5bc16e3a",
+    "mach_o_signature_verified": true,
+    "debug_action_witness_absent": true,
+    "developer_id_bundle_packaged_for_install": false
+  },
+  "initial_full_run": {
+    "reported": 1941,
+    "skipped": 24,
+    "failures": 7,
+    "all_failures": "CompanionFallbackTransportTests reached the 20 GiB recording reserve on the 3.5 GiB test volume."
+  },
+  "storage_regression": "A new AAC object is refused one byte below 20 GiB. Original media survives. Publication at exactly 20 GiB is byte-identical.",
+  "physical_live_speech_latency_verified": false,
+  "automatic_naming_accuracy_verified": false
+}
