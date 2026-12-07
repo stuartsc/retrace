@@ -22,7 +22,29 @@ seconds with 500 pending recordings and a failed quality worker. Report missing
 previews and cold, warm, rollover and fallback cases separately. Check eligible
 saved drafts become searchable within two seconds of recording commit.
 
-## 7 December · Reading transcription progress
+## 7 December · One conversation in Live
+
+Stuart found that even the revised dashboard made him compare a live caption,
+a list of saved recordings and a preparation indicator to follow a few sentences.
+The reading view now gives the words and available speaker names one column.
+It opens on the latest conversation. Find searches recorded history, Mark adds a
+timeline marker, and Details opens the original recordings, related screens and
+preparation status. A recording with no words has a playback entry in Details.
+
+New capture supplies a bounded in-memory link between the original audio, the
+samples used for recognition and the committed transcript. When that link is
+conclusive, saved words or a speaker correction can take over a paragraph while
+the reader stays in place. Actual repetition and separate audio tracks keep
+their identities. A legacy recording without a provable link keeps its own
+entry. Search and playback still resolve the original recording or exact turn.
+
+The main reader uses the full current set of authorised live utterances. Floating
+captions keep their three-line limit. Quiet capture, an ordinary preparation
+queue and a healthy worker occupy no space in the transcript. A capture, save
+or worker fault has a short notice. A failed history read offers Retry while
+available live words continue.
+
+## 7 December · Reading transcription progress (earlier design)
 
 The installed dashboard showed a new card for each 15-second recording. A recent
 recording could have saved words even while earlier recordings were still waiting.

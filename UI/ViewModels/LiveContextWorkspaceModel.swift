@@ -31,7 +31,7 @@ struct LiveContextScreenPage: Sendable {
 }
 
 private enum LiveContextCoreRead: Sendable {
-    case audio(AudioContextPage)
+    case audio(AudioContextPage, UUID?, [Int64: ConversationAudioAnchor])
     case screens(LiveContextScreenPage)
     case audioUnavailable(LiveContextAudioReadFailure)
     case screensUnavailable
@@ -66,13 +66,16 @@ private enum LiveContextAudioReadFailure: String, Sendable {
 }
 
 enum LiveContextPresentation {
+    /// A pinned row can accept new words only for the original recording in
+    /// the current native store. A different source at the same row ID is revoked.
+    static func sameRecordedInterval(_ lhs: AudioTranscription, _ rhs: AudioTranscription) -> Bool {
+        lhs.id == rhs.id && lhs.source == rhs.source && lhs.sessionID == rhs.sessionID &&
+        lhs.createdAt == rhs.createdAt && lhs.startTime == rhs.startTime && lhs.endTime == rhs.endTime &&
+        lhs.audioPath == rhs.audioPath && lhs.batchAudioPath == rhs.batchAudioPath
+    }
+
     static func sameRecording(_ lhs: AudioTranscription, _ rhs: AudioTranscription) -> Bool {
-        lhs.id == rhs.id && lhs.sessionID == rhs.sessionID && lhs.text == rhs.text &&
-        lhs.startTime == rhs.startTime && lhs.endTime == rhs.endTime && lhs.source == rhs.source &&
-        lhs.confidence == rhs.confidence && lhs.createdAt == rhs.createdAt && lhs.audioPath == rhs.audioPath &&
-        lhs.batchAudioPath == rhs.batchAudioPath && lhs.transcriptStatus == rhs.transcriptStatus &&
-        lhs.detectedLanguage == rhs.detectedLanguage && lhs.audioVariant == rhs.audioVariant &&
-        lhs.qualityFlags == rhs.qualityFlags && lhs.transcriptionPass == rhs.transcriptionPass
+        lhs == rhs
     }
 
     static func latestTranscriptDate(_ rows: [AudioTranscription]) -> Date? {
@@ -125,6 +128,56 @@ final class LiveContextWorkspaceModel: ObservableObject {
     @Published private(set) var transcripts: [AudioTranscription] = []
     @Published private(set) var speakers: [CompanionSpeakerPresentation] = []
     @Published private(set) var transcriptFeed = LiveTranscriptFeed()
+    private(set) var conversationReading = ConversationReading()
+    private var conversationAnchors: [Int64: ConversationAudioAnchor] = [:]
+    private(set) var pinnedReadingID: String?
+    /// Navigation metadata only. A mutation removes text, playback and screen
+    /// selections immediately. The reader can recover only freshly admitted rows.
+    private struct PinnedRecording {
+        let id: Int64
+        let source: AudioSource
+        let session: String?
+        let created, start, end: Date
+        let file, batch: String?
+        let pass: Int
+        let anchor: ConversationAudioAnchor?
+        let passageID: String?
+
+        init(_ row: AudioTranscription, anchor: ConversationAudioAnchor?, passageID: String?) {
+            id = row.id; source = row.source; session = row.sessionID
+            created = row.createdAt; start = row.startTime; end = row.endTime
+            file = row.audioPath; batch = row.batchAudioPath; pass = row.transcriptionPass
+            self.anchor = anchor; self.passageID = passageID
+        }
+
+        func isOriginal(_ row: AudioTranscription) -> Bool {
+            row.id == id && row.source == source && row.sessionID == session && row.createdAt == created &&
+            row.startTime == start && row.endTime == end && row.audioPath == file && row.batchAudioPath == batch
+        }
+
+        func isSuccessor(_ row: AudioTranscription, _ current: ConversationAudioAnchor?) -> Bool {
+            guard let anchor, let current, row.source == source, row.transcriptionPass >= pass else { return false }
+            let lhs = anchor.identity, rhs = current.identity
+            return anchor.storeID == current.storeID && anchor.source == current.source &&
+                lhs.recordingGeneration == rhs.recordingGeneration && lhs.continuityID == rhs.continuityID &&
+                lhs.sampleRate == rhs.sampleRate && lhs.startSample == rhs.startSample && lhs.sampleCount == rhs.sampleCount &&
+                PreparedTranscriptProjection.sameClockOrigin(lhs.approximateOrigin, rhs.approximateOrigin) &&
+                anchor.samples == current.samples
+        }
+    }
+
+    private struct PinnedScan {
+        let ids: [Int64]
+        let interval: DateInterval
+        var cursor: AudioContextCursor?
+    }
+    private var revokedPinnedRows: [Int64: PinnedRecording] = [:]
+    private var pinnedScan: PinnedScan?
+    private var restoredPassageIDs: [Int64: String] = [:]
+    private var pinnedStoreID: UUID?
+    func noteReadingPosition(_ value: String?) {
+        if let value { pinnedReadingID = value }
+    }
     var transcriptItems: [LiveTranscriptItem] { transcriptFeed.items }
     @Published private(set) var isFindingEarlierSavedWords = false
     private var earlierWordsTask: Task<LiveTranscriptFeed.SavedWords?, Never>?
@@ -161,6 +214,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private var customFrom = Date().addingTimeInterval(-1_800)
     private var customTo = Date()
     private var active = false
+    private var includesScreens = true
     private var generation: UInt64 = 0
     private var task: Task<Void, Never>?
     private var taskID: UUID?
@@ -184,9 +238,18 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private var hasPublishedTranscript = false
     private var needsResumeValidation = false
     private var recordingReferences: [V23TranscriptReference] = []
+    /// Keep only the identity needed to reread a corrected job outside the newest page.
+    private struct PendingSpeakerRead {
+        let store: UUID
+        let track: AudioSource
+        let source: LiveAudioSampleIdentity
+        let dependencies: NativeSourceDependencies
+    }
+    private var pendingSpeakerReads: [String: PendingSpeakerRead] = [:]
     private var lastAudioReadFailure: LiveContextAudioReadFailure?
     private let recordOlderPage: @Sendable (Int, Bool) async -> Void
     private let referenceRecordings: @Sendable ([AudioTranscription]) async throws -> [V23TranscriptReference]
+    private let readConversationSources: @Sendable ([AudioTranscription]) async throws -> (UUID?, [Int64: ConversationAudioAnchor])
 
     var selectedAudio: AudioTranscription? { selectedExternalAudio ?? transcripts.first { $0.id == selectedAudioID } }
     var selectedScreen: DashboardScreenshotRow? { screens.first { $0.id == selectedScreenID } }
@@ -214,6 +277,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
          sourceChanges: (@Sendable () async throws -> ContextRangePresentationService)? = nil,
          speakerChanges: (@Sendable () async throws -> CompanionController)? = nil,
          referenceRecordings: @escaping @Sendable ([AudioTranscription]) async throws -> [V23TranscriptReference] = { _ in [] },
+         readConversationAnchors: @escaping @Sendable ([AudioTranscription]) async -> [Int64: ConversationAudioAnchor] = { _ in [:] },
+         readConversationSources: (@Sendable ([AudioTranscription]) async throws -> (UUID, [Int64: ConversationAudioAnchor]))? = nil,
          recordOlderPage: @escaping @Sendable (Int, Bool) async -> Void = { _, _ in },
          conversation: LiveConversationModel? = nil,
          readPreparationStatus: @escaping @Sendable () async -> AudioPreparationStatus? = { nil }) {
@@ -223,6 +288,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
         self.loadSpeakers = loadSpeakers; self.resolveTurn = resolveTurn; self.readSpeaker = readSpeaker; self.sourceChanges = sourceChanges
         self.speakerChanges = speakerChanges
         self.referenceRecordings = referenceRecordings
+        self.readConversationSources = { rows in
+            if let readConversationSources { return try await readConversationSources(rows) }
+            return (nil, await readConversationAnchors(rows))
+        }
         self.recordOlderPage = recordOlderPage
         self.conversation = conversation ?? LiveConversationModel()
         self.readPreparationStatus = readPreparationStatus
@@ -261,7 +330,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
                try await coordinator.liveContextSearch().transcriptReferences(rows).compactMap {
                    if case .transcript(let reference) = $0 { return reference }; return nil
                }
-           }, recordOlderPage: { count, failed in
+           }, readConversationSources: { try await coordinator.conversationAudioSources(for: $0) },
+           recordOlderPage: { count, failed in
                try? await coordinator.recordMetricEvent(metricType: .dashboardTranscriptLoadOlder,
                    metadata: "{\"surface\":\"live_scroll\",\"added\":\(count),\"failed\":\(failed)}")
            }, conversation: LiveConversationModel(
@@ -282,6 +352,16 @@ final class LiveContextWorkspaceModel: ObservableObject {
         let preparation = await readPreparationStatus()
         guard active, generation == token, !Task.isCancelled else { return }
         preparationStatus = preparation
+    }
+
+    func setIncludesScreens(_ value: Bool) {
+        guard includesScreens != value else { return }
+        includesScreens = value
+        if !value {
+            selectedScreenID = nil; screens = []
+            screensHaveMore = false; screenError = nil
+        }
+        if active { invalidate(clear: false) }
     }
 
     /// A burst of commits is one joined read; a commit arriving during that read
@@ -373,6 +453,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
     }
 
     func returnToLive() {
+        clearPinnedRecovery()
+        pendingSpeakerReads.removeAll()
         followingLive = true
         range = .history
         query = ""
@@ -412,13 +494,18 @@ final class LiveContextWorkspaceModel: ObservableObject {
         earlierWordsTask?.cancel()
         isLoading = active
         if clear {
+            clearPinnedRecovery()
+            pinnedStoreID = nil
             presentationReady = false
             needsResumeValidation = false
             selectedExternalAudio = nil
             transcripts = []; screens = []; nextCursor = nil
             speakers = []; speakerCursor = nil; transcriptFeed = LiveTranscriptFeed(); selectedTurn = nil
+            conversationAnchors = [:]
+            conversationReading = ConversationReading()
             hasPublishedTranscript = false
             recordingReferences = []
+            pendingSpeakerReads = [:]
             audioScanIncomplete = false
             speakerError = nil; turnsTruncated = false; speakerCoverageIncomplete = false
             selectedAudioID = nil; selectedScreenID = nil
@@ -494,15 +581,19 @@ final class LiveContextWorkspaceModel: ObservableObject {
             // passed exact validation, so either core lane may reveal its result
             // without exposing an old unvalidated screen while the other waits.
             if !self.presentationReady { self.screens = [] }
-            let loadAudio = self.loadAudio, loadScreens = self.loadScreens
+            let loadAudio = self.loadAudio, loadScreens = self.loadScreens, readSources = self.readConversationSources
             await withTaskGroup(of: LiveContextCoreRead.self) { group in
                 if readAudio {
                     group.addTask {
-                        do { return .audio(try await Self.readAudioPage(loadAudio, interval: audioWindow, cursor: cursor, query: query)) }
+                        do {
+                            let page = try await Self.readAudioPage(loadAudio, interval: audioWindow, cursor: cursor, query: query)
+                            let (store, anchors) = try await readSources(page.entries)
+                            return .audio(page, store, anchors)
+                        }
                         catch { return .audioUnavailable(LiveContextAudioReadFailure(error)) }
                     }
                 }
-                if !loadOlder {
+                if !loadOlder && self.includesScreens {
                     group.addTask {
                         do { return .screens(try await loadScreens(screenWindow)) }
                         catch { return .screensUnavailable }
@@ -514,7 +605,13 @@ final class LiveContextWorkspaceModel: ObservableObject {
                         return
                     }
                     switch result {
-                    case .audio(let page):
+                    case .audio(let page, let storeID, let anchors):
+                        if let old = self.pinnedStoreID, old != storeID {
+                            self.sourceChanged()
+                            group.cancelAll()
+                            return
+                        }
+                        self.pinnedStoreID = storeID
                         if !loadOlder { self.latestTranscriptAt = LiveContextPresentation.latestTranscriptDate(page.entries) }
                         if loadOlder {
                             self.followingLive = false
@@ -526,6 +623,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
                             self.audioScanIncomplete = page.scanIncomplete
                         } else if replaceVisible {
                             self.transcripts = page.entries
+                            self.conversationAnchors.removeAll(keepingCapacity: true)
                             let retainedIDs = Set(self.transcripts.map(\.id))
                             self.recordingReferences.removeAll { !retainedIDs.contains($0.rowID) }
                             proofRows = self.transcripts
@@ -533,8 +631,18 @@ final class LiveContextWorkspaceModel: ObservableObject {
                             self.audioScanIncomplete = page.scanIncomplete
                             self.hasNewerContent = false
                         } else {
-                            self.hasNewerContent = page.entries.first?.id != self.transcripts.first?.id
+                            proofRows = self.refreshPinnedRows(from: page.entries, anchors: anchors)
+                            if let head = page.entries.first,
+                               self.transcripts.first.map({ head.startTime >= $0.startTime }) ?? true,
+                               !self.transcripts.contains(where: { $0.id == head.id }),
+                               self.revokedPinnedRows[head.id] == nil,
+                               !self.revokedPinnedRows.values.contains(where: { $0.isSuccessor(head, anchors[head.id]) }) {
+                                self.hasNewerContent = true
+                            }
                         }
+                        let retained = Set(self.transcripts.map(\.id))
+                        self.conversationAnchors = self.conversationAnchors.filter { retained.contains($0.key) }
+                        self.conversationAnchors.merge(anchors.filter { retained.contains($0.key) }) { _, current in current }
                         self.recordAudioReadOutcome(nil)
                         self.projectTranscript()
                     case .audioUnavailable(let failure):
@@ -554,6 +662,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 }
             }
             guard self.canPublish(generation: generation, epoch: epoch) else { return }
+            if !self.followingLive, !self.revokedPinnedRows.isEmpty {
+                proofRows += await self.restorePinnedPage(generation: generation, epoch: epoch)
+                guard self.canPublish(generation: generation, epoch: epoch) else { return }
+            }
             // Optional enrichment starts only after both structured core children
             // have joined; cancellation never abandons a reader or starts a rival.
             if readSpeakers { do {
@@ -566,8 +678,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 } else if replaceVisible {
                     self.speakers = page.items
                     self.speakerCursor = page.nextCursor
-                } else if page.items.map(\.jobID) != Array(self.speakers.prefix(page.items.count)).map(\.jobID) {
-                    self.hasNewerContent = true
+                } else {
+                    self.refreshPinnedSpeakers(from: page.items)
                 }
                 self.speakerCoverageIncomplete = page.incomplete
                 self.speakerError = nil
@@ -576,9 +688,25 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 guard self.canPublish(generation: generation, epoch: epoch) else { return }
                 self.speakerError = "Saved speaker turns could not be refreshed. Original recordings remain available."
             } }
+            for (job, expected) in self.pendingSpeakerReads.prefix(16) {
+                do {
+                    let current = try await self.readSpeaker(job)
+                    guard self.canPublish(generation: generation, epoch: epoch) else { return }
+                    self.pendingSpeakerReads.removeValue(forKey: job)
+                    if let current, current.jobID == job, current.nativeStoreID == expected.store,
+                       current.enhancement.captureTrack == expected.track, current.firstPassSourceIdentity == expected.source,
+                       !self.speakers.contains(where: { $0.jobID == job }) {
+                        self.speakers.append(current)
+                        self.projectTranscript()
+                    }
+                } catch {
+                    guard self.canPublish(generation: generation, epoch: epoch) else { return }
+                    self.speakerError = "A speaker correction is waiting to refresh."
+                }
+            }
             // Only eligible first-pass text can ever collapse into an exact
             // original disclosure. Pending recordings need no deduplication proof.
-            proofRows = proofRows.filter { $0.transcriptStatus == "transcribed" && $0.transcriptionPass == 1 }
+            proofRows = proofRows.filter { $0.transcriptionPass == 1 && LiveTranscriptFeed.readableWords($0.text) != nil }
             if !proofRows.isEmpty {
                 let proofs = (try? await self.referenceRecordings(proofRows)) ?? []
                 guard self.canPublish(generation: generation, epoch: epoch) else { return }
@@ -728,10 +856,14 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private func revalidateRetainedPresentation(generation: UInt64, epoch: UInt64) async -> Bool {
         do {
             var validRows: [AudioTranscription] = []
+            var changedRows: Set<Int64> = []
             for row in transcripts {
                 let current = try await readEntry(row.id)
                 guard canPublish(generation: generation, epoch: epoch) else { return false }
-                if let current, LiveContextPresentation.sameRecording(current, row) { validRows.append(row) }
+                if let current, LiveContextPresentation.sameRecordedInterval(current, row) {
+                    validRows.append(current)
+                    if current != row { changedRows.insert(row.id) }
+                }
             }
             var external = selectedExternalAudio
             if let retained = external {
@@ -740,6 +872,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 if current.map({ LiveContextPresentation.sameRecording($0, retained) }) != true { external = nil }
             }
             var validSpeakers: [CompanionSpeakerPresentation] = []
+            var speakerRevised = false
             var currentSpeakers: [String: CompanionSpeakerPresentation] = [:]
             var checkedJobs = Set<String>()
             for speaker in speakers {
@@ -750,7 +883,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 checkedJobs.insert(speaker.jobID)
                 if let current {
                     currentSpeakers[speaker.jobID] = current
-                    if Self.sameSpeaker(current, speaker) { validSpeakers.append(speaker) }
+                    if Self.sameSpeakerSource(current, speaker) {
+                        validSpeakers.append(current)
+                        if !Self.sameSpeaker(current, speaker) { speakerRevised = true }
+                    }
                 }
             }
             var turn = selectedTurn
@@ -775,21 +911,22 @@ final class LiveContextWorkspaceModel: ObservableObject {
             }
             let removed = validRows.count != transcripts.count || validSpeakers.count != speakers.count ||
                 (selectedExternalAudio != nil && external == nil) || (selectedTurn != nil && turn == nil)
-            if validRows.count != transcripts.count { latestTranscriptAt = LiveContextPresentation.latestTranscriptDate(validRows) }
+            if validRows.count != transcripts.count || !changedRows.isEmpty { latestTranscriptAt = LiveContextPresentation.latestTranscriptDate(validRows) }
             transcripts = validRows; speakers = validSpeakers
             selectedExternalAudio = external; selectedTurn = turn
             if let selectedAudioID, !validRows.contains(where: { $0.id == selectedAudioID }), external?.id != selectedAudioID {
                 self.selectedAudioID = nil
             }
             let retainedIDs = Set(validRows.map(\.id))
-            recordingReferences.removeAll { !retainedIDs.contains($0.rowID) }
+            conversationAnchors = conversationAnchors.filter { retainedIDs.contains($0.key) && !changedRows.contains($0.key) }
+            recordingReferences.removeAll { !retainedIDs.contains($0.rowID) || changedRows.contains($0.rowID) }
             if removed {
                 sourceInvalidationRevision &+= 1
                 selectedScreenID = nil; screens = []
                 speakerCoverageIncomplete = true
                 speakerError = "Some saved context changed while Live was hidden. Return to live to reload it."
-                projectTranscript()
             }
+            if removed || speakerRevised || !changedRows.isEmpty { projectTranscript() }
             return true
         } catch {
             guard canPublish(generation: generation, epoch: epoch) else { return false }
@@ -798,20 +935,77 @@ final class LiveContextWorkspaceModel: ObservableObject {
         }
     }
 
+    private static func sameSpeakerSource(_ lhs: CompanionSpeakerPresentation, _ rhs: CompanionSpeakerPresentation) -> Bool {
+        lhs.jobID == rhs.jobID && lhs.nativeStoreID == rhs.nativeStoreID &&
+        lhs.enhancement.captureTrack == rhs.enhancement.captureTrack && lhs.firstPassSourceIdentity == rhs.firstPassSourceIdentity
+    }
+
     private static func sameSpeaker(_ lhs: CompanionSpeakerPresentation, _ rhs: CompanionSpeakerPresentation) -> Bool {
         lhs.jobID == rhs.jobID && lhs.nativeStoreID == rhs.nativeStoreID &&
         lhs.firstPassText == rhs.firstPassText && lhs.firstPassSourceIdentity == rhs.firstPassSourceIdentity &&
         lhs.enhancement == rhs.enhancement && lhs.corrections == rhs.corrections &&
         lhs.firstPassReferences == rhs.firstPassReferences && lhs.turnReferences == rhs.turnReferences &&
-        lhs.sourceDependencies == rhs.sourceDependencies
+        lhs.sourceDependencies == rhs.sourceDependencies && lhs.processingStage == rhs.processingStage
+    }
+
+    private func refreshPinnedRows(from page: [AudioTranscription], anchors: [Int64: ConversationAudioAnchor]) -> [AudioTranscription] {
+        let head = Dictionary(page.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let existing = Set(transcripts.map(\.id))
+        let successors = page.filter { !existing.contains($0.id) && anchors[$0.id] != nil && LiveTranscriptFeed.readableWords($0.text) != nil }
+        var revised: [AudioTranscription] = []
+        transcripts = transcripts.compactMap { retained in
+            let current: AudioTranscription
+            if let refreshed = head[retained.id] {
+                guard refreshed != retained else { return retained }
+                current = refreshed
+            } else if let original = conversationAnchors[retained.id] {
+                let matches = successors.filter { $0.transcriptionPass >= retained.transcriptionPass && anchors[$0.id] == original }
+                guard matches.count == 1, let replacement = matches.first,
+                      !revised.contains(where: { $0.id == replacement.id }) else { return retained }
+                // A committed pass may allocate a new row. Only the identical
+                // store, track, generation and sample extent can take its slot.
+                conversationAnchors.removeValue(forKey: retained.id)
+                recordingReferences.removeAll { $0.rowID == retained.id }
+                if selectedAudioID == retained.id { selectedAudioID = replacement.id; selectedScreenID = nil; screens = [] }
+                revised.append(replacement)
+                return replacement
+            } else { return retained }
+            conversationAnchors.removeValue(forKey: retained.id)
+            recordingReferences.removeAll { $0.rowID == retained.id }
+            guard LiveContextPresentation.sameRecordedInterval(current, retained) else {
+                if selectedAudioID == retained.id { selectedAudioID = nil; selectedScreenID = nil; screens = [] }
+                return nil
+            }
+            revised.append(current)
+            return current
+        }
+        return revised
+    }
+
+    private func refreshPinnedSpeakers(from page: [CompanionSpeakerPresentation]) {
+        var known = Dictionary(speakers.enumerated().map { ($0.element.jobID, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        for current in page {
+            if let index = known[current.jobID], Self.sameSpeakerSource(current, speakers[index]) {
+                speakers[index] = current
+            } else if current.hasMatchingTrackReferences,
+                      current.firstPassReferences.allSatisfy(recordingReferences.contains) {
+                // This is a newer reading of words already on the pinned page.
+                // Other newly arriving turns wait behind Return to live.
+                if let index = known[current.jobID] { speakers[index] = current }
+                else { known[current.jobID] = speakers.count; speakers.append(current) }
+            } else { hasNewerContent = true }
+        }
     }
 
     private func projectTranscript() {
-        guard let interval else { transcriptFeed = LiveTranscriptFeed(); return }
+        guard let interval else { transcriptFeed = LiveTranscriptFeed(); conversationReading = ConversationReading(); return }
         let projection = LiveTranscriptProjection.make(recordings: transcripts, speakers: speakers, interval: interval,
             recordingReferences: recordingReferences,
             maximumTurns: max(500, speakers.reduce(0) { $0 + $1.enhancement.turns.count }))
         transcriptFeed = LiveTranscriptFeed(items: projection.items, previous: transcriptFeed)
+        conversationReading = ConversationReading(feed: transcriptFeed, anchors: conversationAnchors,
+            previous: conversationReading, restoredPassageIDs: restoredPassageIDs)
+        restoredPassageIDs.removeAll(keepingCapacity: true)
         turnsTruncated = projection.truncated
         hasPublishedTranscript = true
         transcriptRevision &+= 1
@@ -835,7 +1029,11 @@ final class LiveContextWorkspaceModel: ObservableObject {
         task?.cancel() // Every mutation fences reads already in progress.
         guard active else { return }
         if change.dependencies.all { clearRevokedSources(); return }
+        pendingSpeakerReads = pendingSpeakerReads.filter { !change.affects($0.value.dependencies) }
         let oldAudioCount = transcripts.count, oldSpeakerCount = speakers.count, oldScreenCount = screens.count
+        if !followingLive {
+            rememberPinned(transcripts.filter { change.affects(Self.dependencies(for: $0)) })
+        }
         transcripts.removeAll { change.affects(Self.dependencies(for: $0)) }
         speakers.removeAll { change.affects($0.sourceDependencies) }
         var selectionChanged = false
@@ -859,6 +1057,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
         if audioChanged {
             if transcripts.count != oldAudioCount { latestTranscriptAt = LiveContextPresentation.latestTranscriptDate(transcripts) }
             let retainedIDs = Set(transcripts.map(\.id))
+            conversationAnchors = conversationAnchors.filter { retainedIDs.contains($0.key) }
             recordingReferences.removeAll { !retainedIDs.contains($0.rowID) }
             projectTranscript()
         }
@@ -874,9 +1073,13 @@ final class LiveContextWorkspaceModel: ObservableObject {
         case .correction(let jobID, let speakerID):
             sourceEpoch &+= 1; task?.cancel()
             guard active else { return }
-            let affected = speakers.contains { $0.jobID == jobID && $0.enhancement.turns.contains { $0.speakerID == speakerID } }
+            let affected = speakers.first { $0.jobID == jobID && $0.enhancement.turns.contains { $0.speakerID == speakerID } }
             let selectedAffected = selectedTurn?.reference.jobID == jobID
-            guard affected || selectedAffected else { return }
+            guard affected != nil || selectedAffected else { return }
+            if let affected {
+                pendingSpeakerReads[jobID] = PendingSpeakerRead(store: affected.nativeStoreID, track: affected.enhancement.captureTrack,
+                    source: affected.firstPassSourceIdentity, dependencies: affected.sourceDependencies)
+            }
             speakers.removeAll { $0.jobID == jobID }
             if selectedAffected { selectedTurn = nil; selectedScreenID = nil; screens = [] }
             sourceInvalidationRevision &+= 1
@@ -886,8 +1089,99 @@ final class LiveContextWorkspaceModel: ObservableObject {
     }
 
     private func clearRevokedSources() {
-        let retainedInterval = interval
+        let retainedInterval = interval, pinned = !followingLive && hasPublishedTranscript
+        if pinned { rememberPinned(transcripts) }
+        let pending = revokedPinnedRows, visible = pinnedReadingID, store = pinnedStoreID
+        let audioCursor = nextCursor, turnCursor = speakerCursor
+        var jobs = pendingSpeakerReads
+        if pinned {
+            for speaker in speakers {
+                jobs[speaker.jobID] = PendingSpeakerRead(store: speaker.nativeStoreID, track: speaker.enhancement.captureTrack,
+                    source: speaker.firstPassSourceIdentity, dependencies: speaker.sourceDependencies)
+            }
+        }
         sourceInvalidationRevision &+= 1; invalidate(clear: true)
         interval = retainedInterval
+        if pinned {
+            revokedPinnedRows = pending; pinnedReadingID = visible; pinnedStoreID = store
+            nextCursor = audioCursor; speakerCursor = turnCursor; pendingSpeakerReads = jobs
+            hasPublishedTranscript = true
+        }
+    }
+
+    private func clearPinnedRecovery() {
+        revokedPinnedRows.removeAll(); pinnedScan = nil; restoredPassageIDs.removeAll()
+        pinnedReadingID = nil
+    }
+
+    private func rememberPinned(_ rows: [AudioTranscription]) {
+        guard !rows.isEmpty else { return }
+        let aliases = conversationReading.recordingPassageIDs
+        for row in rows {
+            revokedPinnedRows[row.id] = PinnedRecording(row, anchor: conversationAnchors[row.id], passageID: aliases[row.id])
+        }
+    }
+
+    /// One keyset read per refresh. Only previously displayed rows are candidates,
+    /// starting around the paragraph on screen. A timestamp narrows the query;
+    /// only the exact recording identity or verified source samples admit words.
+    private func restorePinnedPage(generation: UInt64, epoch: UInt64) async -> [AudioTranscription] {
+        do {
+            if pinnedScan == nil {
+                let pending = revokedPinnedRows.values.sorted { $0.start > $1.start || ($0.start == $1.start && $0.id > $1.id) }
+                guard !pending.isEmpty, let interval else { return [] }
+                let limit = Self.audioPageSize / 2
+                let index = pinnedReadingID.flatMap { wanted in pending.firstIndex { $0.passageID == wanted } } ?? 0
+                let first = max(0, min(index - limit / 2, pending.count - limit))
+                let group = pending[first..<min(pending.count, first + limit)]
+                guard let oldest = group.last?.start, let latest = group.map(\.end).max() else { return [] }
+                let from = max(interval.start, oldest.addingTimeInterval(-0.002))
+                let to = min(interval.end, latest.addingTimeInterval(0.002))
+                guard from < to else { for slot in group { revokedPinnedRows.removeValue(forKey: slot.id) }; return [] }
+                pinnedScan = PinnedScan(ids: group.map(\.id), interval: DateInterval(start: from, end: to), cursor: nil)
+            }
+            guard let scan = pinnedScan else { return [] }
+            let page = try await Self.readAudioPage(loadAudio, interval: scan.interval, cursor: scan.cursor, query: query.isEmpty ? nil : query)
+            let (store, anchors) = try await readConversationSources(page.entries)
+            guard canPublish(generation: generation, epoch: epoch) else { return [] }
+            guard pinnedStoreID == store else { sourceChanged(); return [] }
+            var refreshed = [AudioTranscription]()
+            var accepted = Set(transcripts.map(\.id))
+            let expected = scan.ids.compactMap { revokedPinnedRows[$0] }
+            for slot in expected {
+                let row: AudioTranscription
+                if let original = page.entries.first(where: slot.isOriginal) { row = original }
+                else {
+                    // A second matching replacement beyond an unfinished page
+                    // would make the successor ambiguous.
+                    guard page.nextCursor == nil, scan.cursor == nil else { continue }
+                    let matches = page.entries.filter { slot.isSuccessor($0, anchors[$0.id]) }
+                    guard matches.count == 1, let revised = matches.first,
+                          expected.filter({ $0.isSuccessor(revised, anchors[revised.id]) }).count == 1 else { continue }
+                    row = revised
+                }
+                revokedPinnedRows.removeValue(forKey: slot.id)
+                guard accepted.insert(row.id).inserted else { continue }
+                conversationAnchors[row.id] = anchors[row.id]
+                restoredPassageIDs[row.id] = slot.passageID
+                refreshed.append(row)
+            }
+            if page.nextCursor == nil || scan.ids.allSatisfy({ revokedPinnedRows[$0] == nil }) {
+                for id in scan.ids { revokedPinnedRows.removeValue(forKey: id) }
+                pinnedScan = nil
+            } else { pinnedScan?.cursor = page.nextCursor }
+            if !refreshed.isEmpty {
+                transcripts += refreshed
+                transcripts.sort {
+                    if $0.startTime != $1.startTime { return $0.startTime > $1.startTime }
+                    return $0.endTime == $1.endTime ? $0.id > $1.id : $0.endTime > $1.endTime
+                }
+                projectTranscript()
+            }
+            return refreshed
+        } catch {
+            if canPublish(generation: generation, epoch: epoch) { recordAudioReadOutcome(LiveContextAudioReadFailure(error)) }
+            return []
+        }
     }
 }

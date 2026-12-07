@@ -12,8 +12,8 @@ final class DashboardVoiceLayoutTests: XCTestCase {
         XCTAssertEqual(DashboardContentTab.allCases.map(\.title), ["Dictation", "App Usage", "Live", "Screenshots"])
     }
 
-    func testLiveTabHasDedicatedCaptureSurfaces() {
-        XCTAssertEqual(DashboardContentTab.live.subtitle, "Saved transcript and exact screen context")
+    func testLiveTabLeavesTheHeadingToTheConversation() {
+        XCTAssertTrue(DashboardContentTab.live.subtitle.isEmpty)
     }
 
     func testScreenshotsTabOwnsScreenHistory() {

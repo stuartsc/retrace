@@ -188,6 +188,7 @@ final class LiveContextNativeViewTests: XCTestCase {
             "Each authored recording must have its own batch identity")
         XCTAssertEqual(model.transcriptItems.count, 100)
         XCTAssertTrue(model.speakers.isEmpty)
+        try await openRecordingDetails(in: hosting)
         try await Task.sleep(for: .milliseconds(150))
         let arrivalMedia = try copyAuthoredRecording(media, root: root)
         XCTAssertFalse(model.transcripts.contains { $0.audioPath == arrivalMedia.path || $0.batchAudioPath == arrivalMedia.path },
@@ -320,6 +321,7 @@ final class LiveContextNativeViewTests: XCTestCase {
         try await settle()
         XCTAssertEqual(hosting.bounds.width, 1_480, accuracy: 1, "The responsive fixture must begin at the actual wide content size")
         XCTAssertEqual(hosting.bounds.height, 760, accuracy: 1)
+        try await openRecordingDetails(in: hosting)
         let ids = model.transcriptItems.map(\.id)
         let displayed = NativeLiveTranscriptGeometry.identities(in: model)
         let largestRun = try XCTUnwrap(model.transcriptFeed.rows.compactMap { row -> Int? in
@@ -515,13 +517,21 @@ final class LiveContextNativeViewTests: XCTestCase {
             XCTAssertFalse(model.followingLive)
             XCTAssertEqual(model.interval, originalInterval)
             XCTAssertFalse(model.transcripts.contains { $0.id == deletedAudio })
-            XCTAssertTrue(model.speakers.isEmpty, "A changed unselected turn invalidates the retained batch revision")
+            let refreshedBatch = try XCTUnwrap(model.speakers.first { $0.jobID == batch.jobID })
+            XCTAssertEqual(refreshedBatch.nativeStoreID, batch.nativeStoreID)
+            XCTAssertEqual(refreshedBatch.firstPassSourceIdentity, batch.firstPassSourceIdentity)
+            let originalOtherReference = try XCTUnwrap(batch.turnReferences.last)
+            let revisedOtherReference = try XCTUnwrap(refreshedBatch.turnReferences.last)
+            XCTAssertNotEqual(revisedOtherReference, originalOtherReference, "Replacing a speaker label must retire its old action identity")
+            let visibleTurns = model.transcriptItems.compactMap(\.turn)
+            XCTAssertEqual(visibleTurns.first { $0.reference == revisedOtherReference }?.displayLabel, "Ravi (corrected while hidden)")
+            XCTAssertFalse(visibleTurns.contains { $0.reference == originalOtherReference })
             XCTAssertEqual(model.selectedTurn?.reference, selected.reference,
                 "A correction to another speaker must not revoke an independently revalidated exact selected turn")
             XCTAssertEqual(model.selectedTurn?.displayLabel, selected.displayLabel)
             XCTAssertNil(model.selectedScreenID)
             XCTAssertTrue(model.screens.isEmpty, "A hidden screen cannot reappear when Settings closes")
-            XCTAssertFalse(model.transcriptItems.compactMap(\.turn).contains { $0.reference == selected.reference })
+            XCTAssertEqual(visibleTurns.first { $0.reference == selected.reference }?.displayLabel, selected.displayLabel)
             let stillValid = await model.validateForAction(originalRows)
             XCTAssertFalse(stillValid, "Copy/playback cannot retain a stale hidden deletion proof")
             model.setActive(false)
@@ -818,6 +828,7 @@ final class LiveContextNativeViewTests: XCTestCase {
             // The actual production view mounts with an empty transcript document
             // while its independent screen read is available. Keep audio held
             // longer than all six 16 ms native initial-follow attempts.
+            try await openRecordingDetails(in: hosting)
             try await waitUntil { model.presentationReady && !model.screens.isEmpty && model.transcripts.isEmpty }
             let entered = await initialAudioGate.waitUntilEntered()
             XCTAssertTrue(entered)
@@ -1184,6 +1195,20 @@ final class LiveContextNativeViewTests: XCTestCase {
         XCTAssertTrue(loop.deadlineReached)
         XCTAssertTrue(loop.returnedFromRun)
         XCTAssertFalse(model.presentationReady)
+    }
+
+    /// These fixtures exercise playback, search, settings and every retained recording
+    /// in the detailed workspace. Ordinary Live reading is covered in the unordered-window fixture.
+    private func openRecordingDetails(in root: NSView) async throws {
+        try await waitUntil("conversation details control") {
+            root.layoutSubtreeIfNeeded()
+            return Self.accessibleButton("Details", in: root) != nil
+        }
+        try pressAccessibleButton("Details", in: root)
+        try await waitUntil("recording details displayed") {
+            root.layoutSubtreeIfNeeded()
+            return Self.accessibleButton("Back to conversation", in: root) != nil
+        }
     }
 
     private func pressAccessibleButton(_ label: String, in root: NSView) throws {
@@ -1901,30 +1926,38 @@ extension LiveContextNativeViewTests {
             XCTFail("Browsing may not prepare playback"); throw CancellationError()
         }, isMuted: true)
         _ = NSApplication.shared
-        let panel = LiveContextNativeTestPanel(contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: 760),
-            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        let panel = HiddenTranscriptWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 760),
+            styleMask: [.borderless], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         let view = LiveContextWorkspaceView(model: model, evidence: evidence, playback: playback,
             isActive: true, isRecording: false, validateScreen: { _ in true }, openEvidence: { _ in XCTFail("No navigation during browsing") })
-        let hosting = NSHostingView(rootView: view.frame(width: width, height: 760).background(Color.retraceBackground).environment(\.colorScheme, .dark))
+        let content = view.frame(width: width, height: 760).background(Color.retraceBackground).environment(\.colorScheme, .dark)
+        #if DEBUG
+        let hosting = NSHostingView(rootView: content.environment(\.observesTranscriptControlActions, true))
+        #else
+        let hosting = NSHostingView(rootView: content)
+        #endif
         hosting.frame = NSRect(x: 0, y: 0, width: width, height: 760)
+        let surface = ReadingSurface(host: hosting)
+        func passageIDs() -> [String] { model.conversationReading.rows(live: []).map(\.id) }
         let before = NativeResourceUsageProbe.read()
         @MainActor func close() async {
             model.setActive(false); evidence.closeEvidence(); playback.stop(reason: .closed)
-            panel.orderOut(nil); panel.contentView = nil; panel.close()
+            XCTAssertFalse(panel.isVisible)
+            panel.contentView = nil; panel.close()
             await readers.close()
         }
         do {
-            panel.contentView = hosting; panel.orderFront(nil)
+            panel.contentView = hosting
             model.setActive(true); await model.refresh()
             try await waitUntil("lazy history first page") { hosting.layoutSubtreeIfNeeded(); return model.presentationReady && !model.isLoading }
             XCTAssertEqual(model.transcripts.count, 100, "Opening Live must not scan the whole library")
             let observer = try XCTUnwrap(Self.nativeDescendants(hosting).compactMap { $0 as? LiveContextScrollInteractionObserver.ObserverView }.first)
-            let scroll = try XCTUnwrap(NativeLiveTranscriptGeometry.scroll(in: hosting, observer: observer, expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
+            let scroll = try XCTUnwrap(NativeLiveTranscriptGeometry.scroll(in: hosting, observer: observer, expectedIDs: passageIDs()))
             let document = try XCTUnwrap(scroll.documentView)
             XCTAssertTrue(NativeLiveTranscriptGeometry.isAtNewestEnd(scroll, tolerance: 1))
             let firstRows = try XCTUnwrap(NativeLiveTranscriptGeometry.renderedRows(in: scroll))
-            XCTAssertEqual(firstRows.first?.id, model.transcriptFeed.rows.first?.id)
+            XCTAssertEqual(firstRows.first?.id, passageIDs().first)
             XCTAssertLessThan(firstRows.count, model.transcriptItems.count, "Only realized rows should have native views")
             var readCounts = [model.transcripts.count]
             // Send the same reading intent as the native wheel observer, then move the actual
@@ -1951,7 +1984,7 @@ extension LiveContextNativeViewTests {
             XCTAssertGreaterThan(try XCTUnwrap(model.transcripts.first).startTime.timeIntervalSince(try XCTUnwrap(model.transcripts.last).startTime), 86_400)
             let rows = try XCTUnwrap(NativeLiveTranscriptGeometry.renderedRows(in: scroll))
             XCTAssertLessThan(rows.count, model.transcripts.count)
-            let pinned = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
+            let pinned = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: passageIDs()))
             let pinnedIDs = model.transcriptItems.map(\.id)
             let arrival = Date()
             let newID = try await fixture.queries.insertTranscription(sessionID: nil, text: "Authored arrival while reading old history",
@@ -1959,11 +1992,15 @@ extension LiveContextNativeViewTests {
             await model.refresh(now: arrival.addingTimeInterval(1))
             hosting.layoutSubtreeIfNeeded()
             XCTAssertEqual(model.transcriptItems.map(\.id), pinnedIDs)
-            let retainedAnchor = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: NativeLiveTranscriptGeometry.identities(in: model)))
+            let retainedAnchor = try XCTUnwrap(NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: passageIDs()))
             XCTAssertEqual(retainedAnchor.itemID, pinned.itemID)
             XCTAssertEqual(retainedAnchor.offsetY, pinned.offsetY, accuracy: 1)
             XCTAssertTrue(model.hasNewerContent)
-            try pressAccessibleButton("Return to live", in: hosting)
+            #if DEBUG
+            try surface.trigger("live-return-to-live", in: panel)
+            #else
+            throw XCTSkip("Hidden-window actions require the debug native control witness")
+            #endif
             try await waitUntil("Return to live reaches newest row at top") {
                 hosting.layoutSubtreeIfNeeded()
                 return model.followingLive && model.transcripts.first?.id == newID && NativeLiveTranscriptGeometry.isAtNewestEnd(scroll, tolerance: 1)

@@ -6,6 +6,11 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased
 
+### 2026-12-07 — One conversation in Live
+
+- Read a single transcript. Words and speaker labels update in their paragraph when Retrace can match them to the same audio. Scroll back to read and use Return to live for new speech.
+- Find a phrase, mark a moment or play a passage from the reader. Open Details for recordings awaiting words, exact screen links and transcription progress. [Live conversation journal](docs/live-conversation-delivery.md)
+
 ### 2026-12-07 — Following the conversation in Live
 
 - Group consecutive recordings waiting for words into an expandable line. Quiet stretches have their own **Likely silence** line. Open either to play a particular recording or see its screens.

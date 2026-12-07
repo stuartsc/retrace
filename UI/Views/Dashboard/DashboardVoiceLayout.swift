@@ -38,7 +38,7 @@ enum DashboardContentTab: String, CaseIterable, Identifiable {
         case .appUsage:
             return "App usage and activity"
         case .live:
-            return "Saved transcript and exact screen context"
+            return ""
         case .screenshots:
             return "Screen frames, OCR, and capture metadata"
         }

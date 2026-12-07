@@ -35,6 +35,12 @@ reads validated retained labels even when its transport is unconfigured or offli
 disconnecting does not erase saved corrections or activate a connection.
 
 Live's `LiveTranscriptProjection` orders saved turns and recordings newest first.
+`ConversationReading` merges current authorised live utterances with proven
+saved revisions for the main reader. Use the store, capture track, generation,
+continuity and integer sample ranges. A timestamp or phrase match cannot join
+speech or establish a speaker. Keep floating captions bounded to three lines.
+The reader shows words, names and their times. **Details** owns the preparation
+counts, individual pending recordings, screens and the exact historical actions.
 `LiveTranscriptFeed` folds adjacent waiting recordings for display and exposes exact
 row IDs for the latest readable saved words and refined words. Every recording
 remains addressable. Checking for earlier words uses the existing native cursors,

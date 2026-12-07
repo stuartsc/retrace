@@ -1,6 +1,7 @@
 import App
 import Database
 import Shared
+import Storage
 import XCTest
 @testable import Retrace
 
@@ -127,6 +128,96 @@ final class LiveContextWorkspaceTests: XCTestCase {
             "Opening the workspace must preserve the complete pending recording")
         model.setActive(false)
         try await database.close()
+    }
+
+    func testPinnedRecordingReceivesCorrectedWordsWithoutAddingNewArrivals() async throws {
+        let first = row(id: 12, text: "The copy is reed.", offset: -20)
+        let corrected = row(id: 12, text: "The copy is ready.", offset: -20)
+        let incoming = row(id: 13, text: "A later conversation.", offset: 1)
+        let reads = LiveContextReadCounter()
+        let model = makeModel { _, _ in
+            let count = await reads.recordAndReturn()
+            let entries = count == 1 ? [first] : (count == 2 ? [corrected] : [incoming, corrected])
+            return AudioContextPage(entries: entries, nextCursor: nil)
+        }
+        model.setActive(true)
+        await model.refresh(now: now)
+        let readingID = try XCTUnwrap(model.transcriptItems.first?.id)
+        model.pauseFollowing()
+        let interval = model.interval
+        await model.refresh(now: now)
+        XCTAssertEqual(model.transcripts.map(\.text), [corrected.text])
+        XCTAssertEqual(model.transcriptItems.first?.id, readingID)
+        XCTAssertFalse(model.hasNewerContent, "Revising words alone is not a new arrival")
+        await model.refresh(now: now.addingTimeInterval(20))
+        XCTAssertEqual(model.transcripts.map(\.text), [corrected.text])
+        XCTAssertTrue(model.hasNewerContent)
+        XCTAssertEqual(model.interval, interval)
+        model.setActive(false)
+    }
+
+    func testReadingTheConversationOnlyLoadsScreensWhenDetailsOpens() async {
+        let screens = LiveContextReadCounter()
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in .init(entries: [], nextCursor: nil) },
+            loadScreens: { _ in await screens.record(); return .init(rows: [], hasMore: false) })
+        model.setIncludesScreens(false)
+        model.setActive(true)
+        await model.refresh(now: now)
+        let initial = await screens.count
+        XCTAssertEqual(initial, 0)
+        model.setIncludesScreens(true)
+        await model.refresh(now: now)
+        let opened = await screens.count
+        XCTAssertEqual(opened, 1)
+        model.setIncludesScreens(false)
+        await model.refresh(now: now)
+        let closed = await screens.count
+        XCTAssertEqual(closed, 1)
+        model.setActive(false)
+    }
+
+    func testPinnedRecordingRevokesReusedRowIDWithDifferentSource() async {
+        let original = row(id: 12, text: "Local recording.", offset: -20)
+        let other = AudioTranscription(id: original.id, sessionID: nil, text: "Other recording.",
+            startTime: original.startTime, endTime: original.endTime, source: .system,
+            confidence: nil, createdAt: original.createdAt)
+        let reads = LiveContextReadCounter()
+        let model = makeModel { _, _ in
+            let count = await reads.recordAndReturn()
+            return AudioContextPage(entries: [count == 1 ? original : other], nextCursor: nil)
+        }
+        model.setActive(true)
+        await model.refresh(now: now)
+        model.selectAudio(original)
+        await model.refresh(now: now)
+        XCTAssertTrue(model.transcriptItems.isEmpty)
+        XCTAssertNil(model.selectedAudio)
+        model.setActive(false)
+    }
+
+    func testPinnedWordsKeepTheirPlaceWhenTheNextPassWritesANewRowForExactlyTheSameSamples() async throws {
+        let original = row(id: 5, text: "The light is blew.", offset: -20)
+        let updated = row(id: 25, text: "The light is blue.", offset: -20)
+        let samples = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 48_000, sampleRate: 16_000, approximateOrigin: original.startTime)
+        let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: UUID(), source: .microphone,
+            identity: samples, samples: 0..<48_000))
+        let reads = LiveContextReadCounter()
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in
+            let count = await reads.recordAndReturn()
+            return AudioContextPage(entries: [count == 1 ? original : updated], nextCursor: nil)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readConversationAnchors: { rows in
+            Dictionary(uniqueKeysWithValues: rows.map { ($0.id, anchor) })
+        })
+        model.setActive(true)
+        await model.refresh(now: now)
+        let slot = try XCTUnwrap(model.conversationReading.rows(live: []).first?.id)
+        model.pauseFollowing()
+        await model.refresh(now: now)
+        XCTAssertEqual(model.transcripts.map(\.id), [updated.id])
+        XCTAssertEqual(model.conversationReading.rows(live: []).first?.id, slot)
+        XCTAssertFalse(model.hasNewerContent)
+        model.setActive(false)
     }
 
     func testCopyPreviewContainsOnlyLoadedRowsAndDisclosesCoverage() {
@@ -306,6 +397,105 @@ final class LiveContextWorkspaceTests: XCTestCase {
         XCTAssertFalse(model.followingLive)
         model.setActive(false)
         try await database.close()
+    }
+
+    func testRealSQLitePassCompletionRestoresOnlyPinnedWordsAndLaterDeletionRevokesThem() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pinned-writer-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = DatabaseManager(databasePath: ":memory:")
+        try await database.initialize()
+        let connection = await database.getConnection(), lineage = ConversationAudioLineage()
+        let audio = AudioTranscriptionQueries(db: try XCTUnwrap(connection), conversationLineage: lineage)
+        let store = try await database.activityStoreID()
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
+        let changes = ContextRangePresentationService(markers: markers, validateEvidence: { _ in }, currentEpoch: { "pinned-writer" })
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
+        let start = now.addingTimeInterval(-120), end = start.addingTimeInterval(1)
+        let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: start)
+        let (path, size) = try await AudioSegmentWriter(storageRoot: root)
+            .writeFullBatch(audioData: Data(count: 32_000), timestamp: start, source: .microphone)
+        let rawID = try await audio.insertRawBatch(startTime: start, endTime: end, source: .microphone,
+            audioPath: path, audioSize: size)
+        let manifest = try await media.register(.init(rawBatchID: rawID, relativePath: path, fileURL: root.appendingPathComponent(path),
+            fileSize: size, frameCount: 16_000, sampleRate: 16_000, channels: 1, source: .microphone, timestamp: start,
+            endTimestamp: end, sourceRanges: [.init(source: source, batchStartSample: 0)]))
+        lineage.register(manifest, rawID: rawID)
+        let original = UntranscribedBatch(id: rawID, startTime: start, endTime: end, source: .microphone, audioPath: path, audioSize: size)
+        let flags = [AudioPreparationMetadata.nativeFirstPassPending, AudioPreparationMetadata.firstPassRepairPending].joined(separator: ",")
+        let published = try await audio.updatePendingRawBatchOutcome(original, text: "Hire.",
+            transcriptStatus: "needs_repair", detectedLanguage: "en", audioVariant: "raw", qualityFlags: flags,
+            nativeSpeechRanges: [0..<16_000])
+        XCTAssertTrue(published)
+        let otherID = try await audio.insertTranscription(sessionID: nil, text: "Still reading.", startTime: start.addingTimeInterval(-6),
+            endTime: start.addingTimeInterval(-3), source: .system, confidence: nil, words: [])
+        let reads = LiveContextReadCounter()
+        let model = LiveContextWorkspaceModel(loadAudio: { interval, cursor, query in
+            await reads.record()
+            return try await audio.getContextPage(from: interval.start, to: interval.end,
+                limit: interval.duration > 86_400 ? 2 : 100, before: cursor, query: query)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readEntry: { try await audio.getContextEntry(id: $0) },
+           sourceChanges: { changes }, readConversationSources: { rows in
+               let identity = try await database.activityStoreID()
+               return (identity, lineage.anchors(for: rows, storeID: identity))
+           })
+        model.setActive(true)
+        await model.refresh(now: now)
+        let first = try XCTUnwrap(model.transcripts.first), slot = try XCTUnwrap(model.conversationReading.recordingPassageIDs[rawID])
+        model.noteReadingPosition(slot)
+        model.selectAudio(first)
+        let pinnedInterval = model.interval
+        try await database.setSourceMutationObserver { changes.invalidate($0) }
+        for index in 0..<4 {
+            let later = now.addingTimeInterval(Double(index + 1) * 2)
+            _ = try await audio.insertTranscription(sessionID: nil, text: "Unrelated newer arrival", startTime: later,
+                endTime: later.addingTimeInterval(1), source: .system, confidence: nil, words: [])
+        }
+        let read = try await audio.getOldestRepairBatch()
+        let batch = try XCTUnwrap(read)
+        let completed = try await audio.completePendingRawBatch(batch, with: [(sessionID: nil, text: "Higher.",
+            startTime: start, endTime: end, source: .microphone, confidence: nil, words: [.init(word: "Higher.", start: 0, end: 1)],
+            audioPath: path, transcriptionPass: 1, batchAudioPath: path, transcriptStatus: "transcribed",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil)])
+        XCTAssertTrue(completed)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while (model.transcripts.contains { $0.id == rawID } || model.presentationReady), ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertFalse(model.transcripts.contains { $0.id == rawID }, "The writer must revoke the original words before rereading")
+        XCTAssertNil(model.selectedAudio)
+        let priorReads = await reads.count
+        await model.refresh(now: now.addingTimeInterval(30))
+        let readCount = await reads.count
+        XCTAssertLessThanOrEqual(readCount - priorReads, 2, "The fresh head and one bounded recovery page must suffice")
+        XCTAssertEqual(model.transcripts.map(\.text), ["Higher.", "Still reading."])
+        let newID = try XCTUnwrap(model.transcripts.first?.id)
+        XCTAssertNotEqual(newID, rawID)
+        XCTAssertEqual(model.conversationReading.recordingPassageIDs[newID], slot)
+        XCTAssertEqual(model.transcripts.last?.id, otherID)
+        XCTAssertEqual(model.interval, pinnedInterval)
+        XCTAssertFalse(model.followingLive)
+        XCTAssertTrue(model.hasNewerContent)
+        let canUseRemoved = await model.validateForAction([first])
+        XCTAssertFalse(canUseRemoved)
+        await model.refresh(now: now.addingTimeInterval(30))
+        let routineReads = await reads.count
+        XCTAssertEqual(routineReads - readCount, 1, "Routine polling must not keep scanning pinned history after recovery")
+        try await audio.updateTranscriptionText(id: newID, text: "A corrected passage.")
+        let revisedDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while model.transcripts.contains(where: { $0.id == newID }), ContinuousClock.now < revisedDeadline { await Task.yield() }
+        XCTAssertFalse(model.transcripts.contains { $0.id == newID }, "The verified writer update revokes its previous words")
+        XCTAssertTrue(model.transcripts.contains { $0.id == otherID }, "An unrelated pinned paragraph survives a scoped edit")
+        await model.refresh(now: now.addingTimeInterval(30))
+        XCTAssertEqual(model.transcripts.map(\.text), ["A corrected passage.", "Still reading."])
+        XCTAssertEqual(model.conversationReading.recordingPassageIDs[newID], slot)
+        _ = try await audio.deleteTranscription(id: newID)
+        let deletedDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while model.transcripts.contains(where: { $0.id == newID }), ContinuousClock.now < deletedDeadline { await Task.yield() }
+        await model.refresh(now: now.addingTimeInterval(30))
+        XCTAssertEqual(model.transcripts.map(\.id), [otherID], "A real deletion cannot restore text from the saved reading identity")
+        model.setActive(false)
+        try await database.setSourceMutationObserver(nil)
+        await changes.close(); try await markers.close(); try await database.close()
     }
 
     func testScopedSQLiteScreenMutationPreservesPinnedTranscriptIdentityAndInterval() async throws {

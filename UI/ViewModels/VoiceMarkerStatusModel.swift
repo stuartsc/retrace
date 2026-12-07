@@ -75,10 +75,14 @@ final class VoiceMarkerStatusModel: ObservableObject {
                 }
             }
             guard !Task.isCancelled else { return }
-            status = snapshot; acknowledgedMarker = marker; readFailed = false
+            if status != snapshot { status = snapshot }
+            if acknowledgedMarker != marker { acknowledgedMarker = marker }
+            if readFailed { readFailed = false }
         } catch {
             guard !Task.isCancelled else { return }
-            status = nil; acknowledgedMarker = nil; readFailed = true
+            if status != nil { status = nil }
+            if acknowledgedMarker != nil { acknowledgedMarker = nil }
+            if !readFailed { readFailed = true }
         }
     }
 

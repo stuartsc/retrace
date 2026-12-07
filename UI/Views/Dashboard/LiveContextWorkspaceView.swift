@@ -51,6 +51,10 @@ struct LiveContextWorkspaceView: View {
     @State private var actionID: UUID?
     @State private var showingMarkers = false
     @State private var showingPreparation = false
+    @State private var showingDetails = false
+    @State private var wantsSearchFocus = false
+    @State private var visibleReadingID: String?
+    @FocusState private var searchFocused: Bool
 
     init(coordinator: AppCoordinator, isActive: Bool, isRecording: Bool, initialInterval: DateInterval? = nil) {
         self.isActive = isActive
@@ -75,6 +79,7 @@ struct LiveContextWorkspaceView: View {
         let workspace = LiveContextWorkspaceModel(coordinator: coordinator)
         if let initialInterval {
             workspace.configure(range: .custom, from: initialInterval.start, to: initialInterval.end, query: "")
+            _showingDetails = State(initialValue: true)
             _selectedRange = State(initialValue: .custom)
             _customFrom = State(initialValue: initialInterval.start)
             _customTo = State(initialValue: initialInterval.end)
@@ -116,15 +121,42 @@ struct LiveContextWorkspaceView: View {
     }
 
     private var canPresentEvidence: Bool { isActive && model.presentationReady }
+    private var needsTurnPlaybackStatus: Bool {
+        isActive && (companion.playingTurn != nil || companion.loadingTurn != nil)
+    }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if isActive && model.range != .custom && !search.isSearching {
-                LiveConversationView(model: model.conversation, following: model.followingLive, recording: isRecording)
+    private var displayedWorkspace: some View {
+        Group {
+            if showingDetails {
+                VStack(spacing: 8) {
+                    HStack {
+                        LiveTranscriptButton("live-back-to-conversation") { closeDetails() } label: {
+                            Label("Back to conversation", systemImage: "chevron.left")
+                        }.buttonStyle(.borderless)
+                        Spacer()
+                        if isActive && model.range != .custom {
+                            LiveConversationSettings(model: model.conversation, recording: isRecording)
+                        }
+                    }.padding(.horizontal, 12)
+                    savedWorkspace
+                }
+            } else {
+                LiveConversationView(workspace: model, model: model.conversation,
+                    recording: isRecording, active: isActive, position: $visibleReadingID,
+                    returnToLive: returnToLive, openDetails: { showingPreparation = true; showDetails() },
+                    headerActions: { readingToolbar }, feedback: { readingFeedback },
+                    rowActions: { readingActions(for: $0) })
             }
-            savedWorkspace
         }
-        .task(id: "\(isActive):\(model.requestRevision)") {
+    }
+
+    private var observedWorkspace: some View {
+        displayedWorkspace
+        .onAppear { model.conversation.setActive(isActive && model.range != .custom) }
+        .onChange(of: visibleReadingID) { model.noteReadingPosition($0) }
+        .onChange(of: model.range) { range in model.conversation.setActive(isActive && range != .custom) }
+        .task(id: "\(isActive):\(showingDetails):\(model.requestRevision)") {
+            model.setIncludesScreens(showingDetails)
             model.setActive(isActive)
             guard isActive else { return }
             while !Task.isCancelled {
@@ -141,15 +173,15 @@ struct LiveContextWorkspaceView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .retraceAudioTextCommitted)) { _ in model.audioTextCommitted() }
         .task(id: evidenceRequest) { await showSelectedScreen() }
-        .task(id: "\(isActive):\(model.requestRevision)") {
-            guard isActive else { return }
+        .task(id: isActive && showingDetails) {
+            guard isActive && showingDetails else { return }
             while !Task.isCancelled {
                 await companion.refreshStatus()
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
             }
         }
-        .task(id: isActive) {
-            guard isActive else { return }
+        .task(id: needsTurnPlaybackStatus) {
+            guard needsTurnPlaybackStatus else { return }
             while !Task.isCancelled {
                 await companion.refreshPlayback()
                 do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
@@ -173,8 +205,13 @@ struct LiveContextWorkspaceView: View {
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
             }
         }
+    }
+
+    var body: some View {
+        observedWorkspace
         .onChange(of: isActive) { active in
             model.setActive(active)
+            model.conversation.setActive(active && model.range != .custom)
             if !active { stopPresentation() }
         }
         .onChange(of: model.presentationReady) { ready in
@@ -207,11 +244,13 @@ struct LiveContextWorkspaceView: View {
             if canPresentEvidence { companion.adopt(model.speakers, interval: model.interval) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .dataSourceDidChange)) { _ in
+            visibleReadingID = nil
             stopPresentation()
             model.sourceChanged()
         }
         .onDisappear {
             model.setActive(false)
+            model.conversation.setActive(false)
             stopPresentation()
         }
         .sheet(isPresented: Binding(get: { copyPreview != nil }, set: { if !$0 { dismissCopyPreview() } })) {
@@ -220,6 +259,111 @@ struct LiveContextWorkspaceView: View {
         .sheet(isPresented: $showingSpeakers) {
             CompanionSpeakerView(model: companion, selected: selectedSpeaker) { showingSpeakers = false; selectedSpeaker = nil }
         }
+    }
+
+    private var readingToolbar: some View {
+        HStack(spacing: 9) {
+            LiveTranscriptButton("live-find") { showDetails(focusSearch: true) } label: {
+                Label("Find", systemImage: "magnifyingglass")
+            }
+            .help("Find words, screens and markers in recorded history")
+            LiveTranscriptButton("live-mark") { markers.markNow() } label: {
+                Label("Mark", systemImage: "bookmark")
+            }
+            .disabled(!canPresentEvidence || markers.isSaving)
+            .help("Mark this moment on the timeline")
+            LiveTranscriptButton("live-details") { showDetails() } label: {
+                Label("Details", systemImage: "sidebar.right")
+            }
+            .help("Open recordings, screens, captions and transcription settings")
+        }
+        .font(.callout).controlSize(.regular)
+    }
+
+    @ViewBuilder private var readingFeedback: some View {
+        if canPresentEvidence {
+            if let message = actionMessage ?? companion.playbackMessage ?? playback.state.message {
+                Text(message).foregroundStyle(Color.retraceWarning)
+            }
+            if let savedMarker = voice.acknowledgedMarker, let acknowledgedAt = voice.status?.lastAcknowledgedAt,
+               (0..<20).contains(Date().timeIntervalSince(acknowledgedAt)) {
+                HStack {
+                    Label("Marked · \(savedMarker.title)", systemImage: "bookmark.fill")
+                    Button("Undo") { markers.delete(savedMarker) }.disabled(markers.isSaving)
+                }
+            } else if let message = markers.message {
+                HStack {
+                    Label(message, systemImage: "bookmark")
+                    if markers.undoMarker != nil {
+                        Button("Undo") { markers.undo() }.disabled(markers.isSaving)
+                    }
+                }
+            }
+        }
+    }
+
+    private func showDetails(focusSearch: Bool = false) {
+        searchFocused = false
+        wantsSearchFocus = focusSearch
+        showingDetails = true
+    }
+
+    private func closeDetails() {
+        searchFocused = false
+        wantsSearchFocus = false
+        showingPreparation = false
+        stopPresentation()
+        showingDetails = false
+    }
+
+    private func returnToLive() {
+        playback.stop(reason: .selectionChanged)
+        companion.stopPlayback()
+        presenter.close(model: evidence)
+        selectedRange = .history
+        searchText = ""
+        requestedOlderRecordings = false
+        expandedWaitingRuns.removeAll()
+        model.returnToLive()
+    }
+
+    @ViewBuilder private func readingActions(for passage: ConversationPassage) -> some View {
+        switch passage.item {
+        case .recording(let recording):
+            let request = TranscriptAudioRequest(transcription: recording)
+            let active = playback.state.request == request && [.playing, .loading].contains(playback.state.phase)
+            if request.hasAudioPath {
+                passageAction("live-play-\(passage.id)", active ? "Pause recording" : "Play recording",
+                              active ? "pause.fill" : "play.fill") { togglePlayback(recording) }
+            }
+            passageAction("live-screens-\(passage.id)", "Show screens at this time", "rectangle.on.rectangle") {
+                selectRecording(recording, showScreens: true)
+            }
+        case .turn(let turn):
+            let active = companion.playingTurn == turn.reference || companion.loadingTurn == turn.reference
+            passageAction("live-play-\(passage.id)", active ? "Stop playback" : "Play this speaker",
+                          active ? "stop.fill" : "play.fill") { togglePlayback(turn) }
+            Menu {
+                Button("Show screens at this time") { selectTurn(turn, showScreen: true) }
+                Button("Review speaker name") { editSpeaker(turn.presentation) }
+            } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("More actions for this speaker turn")
+        case .original(let original):
+            passageAction("live-speaker-\(passage.id)", "Review speakers in this recording", "person.crop.circle") {
+                editSpeaker(original.presentation)
+            }
+        case nil:
+            EmptyView()
+        }
+    }
+
+    private func passageAction(_ id: String, _ title: String, _ symbol: String,
+                               action: @escaping () -> Void) -> some View {
+        LiveTranscriptButton(id, action: action) {
+            Image(systemName: symbol).font(.caption)
+                .frame(width: 25, height: 23).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(title).help(title)
     }
 
     private var savedWorkspace: some View {
@@ -333,7 +477,10 @@ struct LiveContextWorkspaceView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField("Search recorded context", text: $searchText)
-                        .textFieldStyle(.plain).onSubmit { applyScope() }
+                        .textFieldStyle(.plain).focused($searchFocused).onSubmit { applyScope() }
+                        .onAppear {
+                            if wantsSearchFocus { searchFocused = true; wantsSearchFocus = false }
+                        }
                     if !searchText.isEmpty {
                         Button { searchText = ""; applyScope() } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.plain).help("Clear search")
@@ -443,7 +590,7 @@ struct LiveContextWorkspaceView: View {
                 Label("Interval results", systemImage: "magnifyingglass").font(.headline)
                 if search.isLoading { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("Return to live") { searchText = ""; search.reset(); searchAudio = nil; selectedRange = .history; model.returnToLive() }
+                Button("Return to live") { closeDetails(); returnToLive() }
                     .controlSize(.small)
             }
             Text("Select evidence to include in Copy context. Results load in bounded pages from each source.")
@@ -530,14 +677,7 @@ struct LiveContextWorkspaceView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
                         LiveTranscriptButton("live-return-to-live") {
-                            playback.stop(reason: .selectionChanged)
-                            companion.stopPlayback()
-                            presenter.close(model: evidence)
-                            selectedRange = .history
-                            searchText = ""
-                            requestedOlderRecordings = false
-                            expandedWaitingRuns.removeAll()
-                            model.returnToLive()
+                            returnToLive()
                         } label: {
                             Label(model.hasNewerContent ? "New content · Return to live" : "Return to live", systemImage: "arrow.up")
                         }.controlSize(.small).accessibilityIdentifier("live-return-to-live")
@@ -627,6 +767,10 @@ struct LiveContextWorkspaceView: View {
     private var preparationDetails: some View {
         DisclosureGroup("Preparation details", isExpanded: $showingPreparation) {
             VStack(alignment: .leading, spacing: 3) {
+                if showingPreparation {
+                    LiveConversationHealth(model: model.conversation)
+                        .padding(.bottom, 6)
+                }
                 Text("\(model.transcripts.count) recordings loaded in this view")
                 if let refined = model.transcriptFeed.latestCompleted {
                     Text("Latest refined words in this view · \(Self.recordingDate(refined.recordingTime))")
@@ -789,22 +933,7 @@ struct LiveContextWorkspaceView: View {
                 Text(LiveSourcePresentation.name(row.source)).font(.caption.weight(.medium))
                 Spacer(minLength: 0)
                 if request.hasAudioPath {
-                    Button {
-                        model.pauseFollowing()
-                        companion.stopPlayback()
-                        if selectedAudio && [.playing, .loading].contains(playback.state.phase) {
-                            playback.toggle(request)
-                        } else {
-                            performAction {
-                                guard await model.validateForAction([row]) else {
-                                    if !Task.isCancelled { actionMessage = "This recording changed or is no longer available. Refresh the interval." }
-                                    return
-                                }
-                                guard canPresentEvidence, !Task.isCancelled else { return }
-                                playback.toggle(request)
-                            }
-                        }
-                    } label: {
+                    Button { togglePlayback(row) } label: {
                         if loading { ProgressView().controlSize(.mini) }
                         else { Image(systemName: playing ? "pause.fill" : "play.fill") }
                     }
@@ -855,7 +984,26 @@ struct LiveContextWorkspaceView: View {
         companion.stopPlayback()
         presenter.close(model: evidence)
         model.selectAudio(row)
-        if showScreens { compactPane = "Screen" }
+        if showScreens { compactPane = "Screen"; showDetails() }
+    }
+
+    private func togglePlayback(_ row: AudioTranscription) {
+        guard canPresentEvidence else { return }
+        let request = TranscriptAudioRequest(transcription: row)
+        model.pauseFollowing()
+        companion.stopPlayback()
+        if playback.state.request == request && [.playing, .loading].contains(playback.state.phase) {
+            playback.toggle(request)
+            return
+        }
+        performAction {
+            guard await model.validateForAction([row]) else {
+                if !Task.isCancelled { actionMessage = "This recording changed or is no longer available. Refresh the interval." }
+                return
+            }
+            guard canPresentEvidence, !Task.isCancelled else { return }
+            playback.toggle(request)
+        }
     }
 
     private func speakerTurnRow(_ item: LiveTranscriptTurn) -> some View {
@@ -872,19 +1020,7 @@ struct LiveContextWorkspaceView: View {
                 Spacer(minLength: 0)
                 Button("Name") { editSpeaker(item.presentation) }.buttonStyle(.borderless).font(.caption)
                     .help("Review this speaker’s name")
-                Button {
-                    if playing || loading { companion.stopPlayback() }
-                    else {
-                        model.pauseFollowing(); playback.stop(reason: .selectionChanged)
-                        performAction {
-                            do {
-                                try await model.selectTurn(item.reference)
-                                guard !Task.isCancelled else { return }
-                                companion.playTurn(item.reference)
-                            } catch { if !Task.isCancelled { actionMessage = "This saved turn changed or is unavailable. Refresh the interval." } }
-                        }
-                    }
-                } label: {
+                Button { togglePlayback(item) } label: {
                     if loading { ProgressView().controlSize(.mini) }
                     else { Image(systemName: playing ? "stop.fill" : "play.fill") }
                 }.buttonStyle(.borderless).frame(width: 22, height: 20)
@@ -928,8 +1064,27 @@ struct LiveContextWorkspaceView: View {
             do {
                 try await model.selectTurn(item.reference)
                 guard !Task.isCancelled else { return }
-                if showScreen { compactPane = "Screen" }
+                if showScreen { compactPane = "Screen"; showDetails() }
             } catch { if !Task.isCancelled { actionMessage = "This saved turn changed or is unavailable. Refresh the interval." } }
+        }
+    }
+
+    private func togglePlayback(_ item: LiveTranscriptTurn) {
+        guard canPresentEvidence else { return }
+        if companion.playingTurn == item.reference || companion.loadingTurn == item.reference {
+            companion.stopPlayback()
+            return
+        }
+        model.pauseFollowing()
+        playback.stop(reason: .selectionChanged)
+        performAction {
+            do {
+                try await model.selectTurn(item.reference)
+                guard canPresentEvidence, !Task.isCancelled else { return }
+                companion.playTurn(item.reference)
+            } catch {
+                if !Task.isCancelled { actionMessage = "This saved turn changed or is unavailable. Refresh the interval." }
+            }
         }
     }
 
@@ -1015,13 +1170,13 @@ struct LiveContextWorkspaceView: View {
     }
 
     private var evidenceRequest: DashboardScreenshotEvidenceRequest {
-        DashboardScreenshotEvidenceRequest(selection: canPresentEvidence ? model.selectedScreenID : nil,
+        DashboardScreenshotEvidenceRequest(selection: showingDetails && canPresentEvidence ? model.selectedScreenID : nil,
             available: model.selectedScreen != nil, epoch: model.screenReadRevision)
     }
 
     private func showSelectedScreen() async {
         let request = evidenceRequest
-        guard canPresentEvidence, let row = model.selectedScreen else {
+        guard showingDetails, canPresentEvidence, let row = model.selectedScreen else {
             presenter.close(model: evidence); completedScreen = nil; return
         }
         await presenter.show(row, model: evidence)
