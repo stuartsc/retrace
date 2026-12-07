@@ -213,6 +213,34 @@ final class SpokenMarkerPersistenceTests: XCTestCase {
         _ = try await database.applySpokenObservation(final)
     }
 
+    func testQualityDistinguishesTwoRepeatsInsideOneBroadLiveMarkerWithoutBackfillingLegacyRules() async throws {
+        let legacy = manifest(start: 0, count: 80_000)
+        let captured = manifest(start: 0, count: 80_000)
+        let proof = VoiceMarkerCaptureSpan(source: captured.sourceRanges[0].source, rules: [VoiceMarkerRuleStamp(rule)])
+        _ = try await database.registerAudioManifest(legacy)
+        _ = try await database.registerAudioManifest(legacy, markerCoverage: [proof])
+        _ = try await database.registerAudioManifest(captured, markerCoverage: [proof])
+        let unproven = try await database.recoveryCaptureSpans(legacy.id)
+        XCTAssertTrue(unproven.isEmpty)
+        let original = try await database.applySpokenObservation(observation(status: .confirmed, anchor: anchor(start: 0, end: 65_000)))
+        func match(_ start: Int64, file: UUID) -> QualitySpokenMarker {
+            .init(anchor: .init(nativeStoreID: nativeID, recordingGeneration: generation, continuityID: continuity,
+                        startSample: start, endSample: start+8_000, approximateOrigin: origin, timingPrecision: .phraseAligned),
+                  rule: rule, phrase: rule.phrase, manifestID: file)
+        }
+        let rejected = try await database.recoverQualityMarker(match(70_000, file: legacy.id))
+        let first = try await database.recoverQualityMarker(match(8_000, file: captured.id))
+        XCTAssertNil(rejected); XCTAssertNil(first)
+        try await reopen()
+        let second = try await database.recoverQualityMarker(match(40_000, file: captured.id))
+        XCTAssertNotNil(second)
+        _ = try await database.recoverQualityMarker(match(40_002, file: captured.id))
+        _ = try await database.recoverQualityMarker(match(8_010, file: captured.id))
+        let markers = try await database.listMarkers(.init()).markers
+        XCTAssertEqual(markers.map(\.id), [try XCTUnwrap(second), original.marker.id])
+        XCTAssertEqual(markers.last, original.marker)
+    }
+
     private func observation(occurrence: UUID = UUID(), expected: UUID? = nil, status: SpokenRecognitionStatus,
                              anchor: SpokenMarkerAnchor? = nil) -> SpokenObservationCommand {
         .init(occurrenceID: occurrence, expectedRevision: expected, status: status, anchor: anchor ?? self.anchor(),

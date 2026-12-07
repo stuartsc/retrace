@@ -267,6 +267,9 @@ public actor CompanionController {
                 if result.contextProposal != nil {
                     try await Self.importContext(request: request, result: result, requestData: requestData,
                         resultData: resultData, importer: importer, markers: markers)
+                } else if result.speakerEnrichment != nil {
+                    try await QualityVoiceMarkerRecovery.apply(request: request, result: result,
+                        jobID: CompanionWire.digest(requestData), markers: markers)
                 }
                 try await admission()
             }, transmissionAdmission: { [evidenceAdmission] in evidenceAdmission.permit() })

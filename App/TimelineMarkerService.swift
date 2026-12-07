@@ -256,7 +256,7 @@ public actor TimelineMarkerService {
         return try await perform(.spokenObservation) { store in
             let receipt = try await store.applySpokenObservation(command)
             await self.notifyChange(receipt.marker.id)
-            guard let current = try await store.spokenMarkerState(occurrenceID: command.occurrenceID) else {
+            guard let current = try await store.spokenMarkerState(occurrenceID: receipt.observation.occurrenceID) else {
                 throw TimelineMarkerServiceError.inactiveMarker
             }
             return current
@@ -281,8 +281,29 @@ public actor TimelineMarkerService {
         return try await visible(rows) { MarkerPrivacyAdmission.interval($0.anchor) }
     }
 
-    public func registerAudioManifest(_ manifest: AudioMediaManifest) async throws -> AudioMediaManifest {
-        try await perform(.registerMedia) { try await $0.registerAudioManifest(manifest) }
+    public func registerAudioManifest(_ manifest: AudioMediaManifest, markerCoverage: [VoiceMarkerCaptureSpan] = []) async throws -> AudioMediaManifest {
+        try await perform(.registerMedia) { store in
+            guard !markerCoverage.isEmpty, let native = store as? ContextDatabase else { return try await store.registerAudioManifest(manifest) }
+            return try await native.registerAudioManifest(manifest, markerCoverage: markerCoverage)
+        }
+    }
+
+    func recoveryCaptureSpans(for manifest: UUID) async throws -> [VoiceMarkerCaptureSpan] {
+        try await perform(.readSpokenObservation, recordMetrics: false) { store in
+            guard let native = store as? ContextDatabase else { return [] }
+            return try await native.recoveryCaptureSpans(manifest)
+        }
+    }
+
+    func recoverQualityMarker(_ match: QualitySpokenMarker) async throws -> UUID? {
+        try await perform(.spokenObservation, recordMetrics: false) { store in
+            guard let native = store as? ContextDatabase else { return nil }
+            if let changed = try await native.recoverQualityMarker(match) {
+                await self.notifyChange(changed)
+                return changed
+            }
+            return nil
+        }
     }
 
     public func audioManifests(intersecting anchor: SpokenMarkerAnchor, limit: Int = 100) async throws -> [AudioMediaManifest] {
@@ -406,7 +427,7 @@ public actor TimelineMarkerService {
         let fence: NativeMutationFence?
         switch action {
         case .create, .edit, .delete, .undo, .saveRange, .applyProposal, .spokenObservation,
-             .read, .list, .listRanges, .readProposal, .rangeHistory, .readSpokenObservation, .spokenHistory:
+             .read, .list, .listRanges, .readProposal, .rangeHistory, .readSpokenObservation, .spokenHistory, .registerMedia:
             fence = try privacyFence()
         default: fence = nil
         }

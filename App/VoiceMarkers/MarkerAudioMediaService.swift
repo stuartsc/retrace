@@ -71,7 +71,7 @@ public actor MarkerAudioMediaService {
                 nativeStoreID: @escaping @Sendable () async throws -> UUID) {
         self.root = storageRoot; self.markers = markers; self.nativeStoreID = nativeStoreID
     }
-    @discardableResult public func register(_ receipt: PersistedAudioBatchReceipt) async throws -> AudioMediaManifest {
+    @discardableResult public func register(_ receipt: PersistedAudioBatchReceipt, markerCoverage: [VoiceMarkerCaptureSpan] = []) async throws -> AudioMediaManifest {
         guard receipt.source.isNativeCaptureTrack, receipt.sampleRate == 16_000, receipt.channels == 1,
               receipt.frameCount > 0, receipt.frameCount <= 16_000 * 120,
               !receipt.sourceRanges.isEmpty else { throw VoiceRecognitionError.invalidInput }
@@ -95,7 +95,7 @@ public actor MarkerAudioMediaService {
         try await privacy(manifest)
         try await registerClock(manifest)
         try permit.withAdmission {}
-        return try await markers.registerAudioManifest(manifest)
+        return try await markers.registerAudioManifest(manifest, markerCoverage: receipt.sourceMappingIncomplete ? [] : markerCoverage)
     }
 
     static func manifestID(storeID: UUID, path: String, hash: String) -> UUID {

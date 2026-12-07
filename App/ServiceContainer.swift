@@ -888,7 +888,9 @@ public actor ServiceContainer {
             if receipt.sourceMappingIncomplete, receipt.source == .microphone { await owner.markMediaMappingIncomplete() }
             guard !receipt.sourceRanges.isEmpty else { return nil }
             do {
-                let manifest = try await media.register(receipt)
+                let coverage = receipt.source == .microphone && !receipt.sourceMappingIncomplete
+                    ? owner.input.admittedRecoverySpans(for: receipt.sourceRanges) : []
+                let manifest = try await media.register(receipt, markerCoverage: coverage)
                 if !receipt.sourceMappingIncomplete { lineage.register(manifest, rawID: receipt.rawBatchID) }
                 return manifest
             }

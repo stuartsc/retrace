@@ -58,12 +58,13 @@ public struct SpokenMarkerObservation: Codable, Equatable, Sendable {
     public let matchedPhrase: String
     public let explanation: String
     public let recordedAt: Date
+    public let qualityRecovered: Bool?
 
     public init(occurrenceID: UUID, revision: UUID, sequence: Int64, status: SpokenRecognitionStatus,
-                anchor: SpokenMarkerAnchor, ruleSnapshot: KeywordRule, matchedPhrase: String, explanation: String, recordedAt: Date) {
+                anchor: SpokenMarkerAnchor, ruleSnapshot: KeywordRule, matchedPhrase: String, explanation: String, recordedAt: Date, qualityRecovered: Bool? = nil) {
         self.occurrenceID = occurrenceID; self.revision = revision; self.sequence = sequence; self.status = status
         self.anchor = anchor; self.ruleSnapshot = ruleSnapshot; self.matchedPhrase = matchedPhrase
-        self.explanation = explanation; self.recordedAt = recordedAt
+        self.explanation = explanation; self.recordedAt = recordedAt; self.qualityRecovered = qualityRecovered
     }
 }
 

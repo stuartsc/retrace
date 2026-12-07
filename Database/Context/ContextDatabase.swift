@@ -497,70 +497,81 @@ extension ContextDatabase {
     public func applySpokenObservation(_ command: SpokenObservationCommand) throws -> SpokenMarkerReceipt {
         try requireInitialized()
         try validateSpokenCommand(command)
+        return try transaction { try persistSpokenObservation(command, quality: false) }
+    }
+
+    /// The caller owns the SQLite transaction, including overlap resolution and user suppression.
+    func persistSpokenObservation(_ command: SpokenObservationCommand, quality: Bool) throws -> SpokenMarkerReceipt {
         let digest = Data(SHA256.hash(data: try encode(command)))
-        return try transaction {
-            let current = try spokenMarkerState(occurrenceID: command.occurrenceID)
-            var spans = [MarkerPrivacyAdmission.interval(command.anchor)]
-            if let current { spans += [MarkerPrivacyAdmission.interval(current.observation.anchor), MarkerPrivacyAdmission.interval(current.marker)] }
-            if let receipt = try spokenCommandReceipt(command, digest: digest) {
-                spans += [MarkerPrivacyAdmission.interval(receipt.observation.anchor), MarkerPrivacyAdmission.interval(receipt.marker)]
-                try MarkerPrivacyAdmission.require(spans)
-                return receipt
-            }
+        let current = try spokenMarkerState(occurrenceID: command.occurrenceID)
+        var spans = [MarkerPrivacyAdmission.interval(command.anchor)]
+        if let current { spans += [MarkerPrivacyAdmission.interval(current.observation.anchor), MarkerPrivacyAdmission.interval(current.marker)] }
+        if let receipt = try spokenCommandReceipt(command, digest: digest) {
+            spans += [MarkerPrivacyAdmission.interval(receipt.observation.anchor), MarkerPrivacyAdmission.interval(receipt.marker)]
             try MarkerPrivacyAdmission.require(spans)
-            let occurrence = try loadSpokenOccurrence(command.occurrenceID)
-            guard occurrence?.latestRevision == command.expectedRevision else { throw ContextStoreError.revisionConflict }
-            guard (occurrence == nil) == (current == nil) else { throw ContextStoreError.incompatibleDatabase }
-            if let current {
-                guard current.observation.ruleSnapshot == command.ruleSnapshot else { throw ContextStoreError.ruleUnavailable }
-                let prior = current.observation.anchor
-                guard prior.recordingGeneration == command.anchor.recordingGeneration,
-                      prior.continuityID == command.anchor.continuityID,
-                      prior.approximateOrigin == command.anchor.approximateOrigin else { throw ContextStoreError.invalidInput }
-            } else {
-                let storedRule = try readOne(KeywordRule.self, sql: "SELECT payload FROM keyword_rules WHERE id=?",
-                                             bindings: [.text(command.ruleSnapshot.id.uuidString)])
-                guard storedRule == command.ruleSnapshot, command.ruleSnapshot.enabled else { throw ContextStoreError.ruleUnavailable }
-            }
-            if let fixed = occurrence?.confirmedAnchor {
-                guard fixed == command.anchor else { throw ContextStoreError.confirmedAnchorConflict }
-                guard command.status != .provisional else { throw ContextStoreError.revisionConflict }
-            }
-            let lastSequence = try scalar("SELECT COALESCE(MAX(sequence),0) FROM spoken_observations")
-            guard lastSequence < Int.max else { throw ContextStoreError.capacityExceeded }
-            let observation = SpokenMarkerObservation(occurrenceID: command.occurrenceID, revision: UUID(),
-                sequence: Int64(lastSequence + 1), status: command.status, anchor: command.anchor,
-                ruleSnapshot: command.ruleSnapshot, matchedPhrase: command.matchedPhrase,
-                explanation: command.explanation, recordedAt: Date())
-            let suppressed = occurrence?.suppressed ?? false
-            let projected: TimelineMarker
-            if suppressed, let current { projected = current.marker }
-            else {
-                projected = TimelineMarker(id: current?.marker.id ?? UUID(), revision: UUID(), nativeStoreID: nativeStoreID,
-                    anchoredAt: command.anchor.approximateStart,
-                    title: current?.marker.userEditedAt == nil ? command.ruleSnapshot.name : current!.marker.title,
-                    note: current?.marker.userEditedAt == nil ? command.explanation : current!.marker.note,
-                    screenReference: nil, createdAt: current?.marker.createdAt ?? observation.recordedAt,
-                    spokenObservation: observation, userEditedAt: current?.marker.userEditedAt)
-                try run("""
-                    INSERT INTO timeline_markers(id,anchored_at,deleted_at,payload,spoken_state) VALUES(?,?,NULL,?,?)
-                    ON CONFLICT(id) DO UPDATE SET anchored_at=excluded.anchored_at,payload=excluded.payload,spoken_state=excluded.spoken_state
-                    """, [.text(projected.id.uuidString), .real(projected.anchoredAt.timeIntervalSince1970),
-                          .blob(try encode(projected)), .text(command.status.rawValue)])
-            }
-            let fixedAnchor = occurrence?.confirmedAnchor ?? (command.status == .confirmed ? command.anchor : nil)
-            try run("""
-                INSERT INTO spoken_occurrences(occurrence_id,marker_id,latest_revision,confirmed_anchor,user_suppressed) VALUES(?,?,?,?,?)
-                ON CONFLICT(occurrence_id) DO UPDATE SET latest_revision=excluded.latest_revision,confirmed_anchor=excluded.confirmed_anchor
-                """, [.text(command.occurrenceID.uuidString), .text(projected.id.uuidString), .text(observation.revision.uuidString),
-                      try fixedAnchor.map { .blob(try encode($0)) } ?? .null, .integer(suppressed ? 1 : 0)])
-            try run("INSERT INTO spoken_observations(sequence,occurrence_id,revision,payload) VALUES(?,?,?,?)",
-                    [.int64(observation.sequence), .text(command.occurrenceID.uuidString), .text(observation.revision.uuidString), .blob(try encode(observation))])
-            let receipt = SpokenMarkerReceipt(observation: observation, marker: projected, suppressed: suppressed)
-            try run("INSERT INTO spoken_commands(client_id,request_id,payload_digest,outcome) VALUES(?,?,?,?)",
-                    [.text(command.clientID), .text(command.requestID.uuidString), .blob(digest), .blob(try encode(receipt))])
             return receipt
         }
+        try MarkerPrivacyAdmission.require(spans)
+        if !quality {
+            if let current, current.observation.qualityRecovered == true { return current }
+            if current == nil, let recovered = try overlappingSpokenMarkers(command.anchor, rule: command.ruleSnapshot)
+                    .first(where: { $0.observation.qualityRecovered == true }) {
+                try MarkerPrivacyAdmission.require([MarkerPrivacyAdmission.interval(recovered.marker)])
+                return recovered
+            }
+        }
+        let occurrence = try loadSpokenOccurrence(command.occurrenceID)
+        guard occurrence?.latestRevision == command.expectedRevision else { throw ContextStoreError.revisionConflict }
+        guard (occurrence == nil) == (current == nil) else { throw ContextStoreError.incompatibleDatabase }
+        if let current {
+            guard current.observation.ruleSnapshot == command.ruleSnapshot else { throw ContextStoreError.ruleUnavailable }
+            let prior = current.observation.anchor
+            guard prior.recordingGeneration == command.anchor.recordingGeneration,
+                  prior.continuityID == command.anchor.continuityID,
+                  prior.approximateOrigin == command.anchor.approximateOrigin else { throw ContextStoreError.invalidInput }
+        } else {
+            let storedRule = try readOne(KeywordRule.self, sql: "SELECT payload FROM keyword_rules WHERE id=?",
+                                         bindings: [.text(command.ruleSnapshot.id.uuidString)])
+            guard storedRule == command.ruleSnapshot, command.ruleSnapshot.enabled else { throw ContextStoreError.ruleUnavailable }
+        }
+        if let fixed = occurrence?.confirmedAnchor {
+            guard fixed == command.anchor else { throw ContextStoreError.confirmedAnchorConflict }
+            guard command.status != .provisional else { throw ContextStoreError.revisionConflict }
+        }
+        let lastSequence = try scalar("SELECT COALESCE(MAX(sequence),0) FROM spoken_observations")
+        guard lastSequence < Int.max else { throw ContextStoreError.capacityExceeded }
+        let observation = SpokenMarkerObservation(occurrenceID: command.occurrenceID, revision: UUID(),
+            sequence: Int64(lastSequence + 1), status: command.status, anchor: command.anchor,
+            ruleSnapshot: command.ruleSnapshot, matchedPhrase: command.matchedPhrase,
+            explanation: command.explanation, recordedAt: Date(), qualityRecovered: quality ? true : nil)
+        let suppressed = occurrence?.suppressed ?? false
+        let projected: TimelineMarker
+        if suppressed, let current { projected = current.marker }
+        else {
+            projected = TimelineMarker(id: current?.marker.id ?? UUID(), revision: UUID(), nativeStoreID: nativeStoreID,
+                anchoredAt: command.anchor.approximateStart,
+                title: current?.marker.userEditedAt == nil ? command.ruleSnapshot.name : current!.marker.title,
+                note: current?.marker.userEditedAt == nil ? command.explanation : current!.marker.note,
+                screenReference: nil, createdAt: current?.marker.createdAt ?? observation.recordedAt,
+                spokenObservation: observation, userEditedAt: current?.marker.userEditedAt)
+            try run("""
+                INSERT INTO timeline_markers(id,anchored_at,deleted_at,payload,spoken_state) VALUES(?,?,NULL,?,?)
+                ON CONFLICT(id) DO UPDATE SET anchored_at=excluded.anchored_at,payload=excluded.payload,spoken_state=excluded.spoken_state
+                """, [.text(projected.id.uuidString), .real(projected.anchoredAt.timeIntervalSince1970),
+                      .blob(try encode(projected)), .text(command.status.rawValue)])
+        }
+        let fixedAnchor = occurrence?.confirmedAnchor ?? (command.status == .confirmed ? command.anchor : nil)
+        try run("""
+            INSERT INTO spoken_occurrences(occurrence_id,marker_id,latest_revision,confirmed_anchor,user_suppressed) VALUES(?,?,?,?,?)
+            ON CONFLICT(occurrence_id) DO UPDATE SET latest_revision=excluded.latest_revision,confirmed_anchor=excluded.confirmed_anchor
+            """, [.text(command.occurrenceID.uuidString), .text(projected.id.uuidString), .text(observation.revision.uuidString),
+                  try fixedAnchor.map { .blob(try encode($0)) } ?? .null, .integer(suppressed ? 1 : 0)])
+        try run("INSERT INTO spoken_observations(sequence,occurrence_id,revision,payload) VALUES(?,?,?,?)",
+                [.int64(observation.sequence), .text(command.occurrenceID.uuidString), .text(observation.revision.uuidString), .blob(try encode(observation))])
+        let receipt = SpokenMarkerReceipt(observation: observation, marker: projected, suppressed: suppressed)
+        try run("INSERT INTO spoken_commands(client_id,request_id,payload_digest,outcome) VALUES(?,?,?,?)",
+                [.text(command.clientID), .text(command.requestID.uuidString), .blob(digest), .blob(try encode(receipt))])
+        return receipt
     }
 
     public func spokenMarkerState(occurrenceID: UUID) throws -> SpokenMarkerReceipt? {
@@ -596,6 +607,10 @@ extension ContextDatabase {
     }
 
     public func registerAudioManifest(_ manifest: AudioMediaManifest) throws -> AudioMediaManifest {
+        try registerAudioManifest(manifest, markerCoverage: [])
+    }
+
+    public func registerAudioManifest(_ manifest: AudioMediaManifest, markerCoverage: [VoiceMarkerCaptureSpan]) throws -> AudioMediaManifest {
         try requireInitialized()
         try validateManifest(manifest)
         let payload = try encode(manifest)
@@ -627,6 +642,7 @@ extension ContextDatabase {
                           .int64(range.source.startSample + range.source.sampleCount),
                           .real(range.source.approximateOrigin.timeIntervalSince1970), .int64(range.batchStartSample)])
             }
+            try storeRecoverySpans(markerCoverage, for: manifest)
             try enrollCompanionManifest(manifest)
             return manifest
         }
@@ -1020,6 +1036,18 @@ extension ContextDatabase {
             // Approved/pinned proposal text can carry both derived and manually written words.
             for table in ["marker_context_ranges","context_range_revisions"] {
                 if try scalar("SELECT EXISTS(SELECT 1 FROM "+table+" WHERE json_extract(CAST(payload AS TEXT),'$.provenance.jobID') IN (SELECT job FROM erased_context_proposals))") != 0 { unresolved=true }
+            }
+            if try scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='voice_marker_capture_spans')") != 0 {
+                // Withdrawing recovery eligibility for a straddling recording preserves its original media and markers.
+                for range in ranges where range.source == .microphone && range.identity.isValid {
+                    let s = range.identity
+                    try run("""
+                        DELETE FROM voice_marker_capture_spans WHERE manifest_id IN (
+                            SELECT manifest_id FROM audio_media_ranges WHERE recording_generation=? AND continuity_id=?
+                            AND start_sample<? AND end_sample>?)
+                        """, [.text(s.recordingGeneration.uuidString), .text(s.continuityID.uuidString),
+                              .int64(s.startSample + s.sampleCount), .int64(s.startSample)])
+                }
             }
             var touched=Set<String>(), incomplete=Set<String>()
             do {

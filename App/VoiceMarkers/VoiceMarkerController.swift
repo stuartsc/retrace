@@ -12,6 +12,7 @@ public final class VoiceMarkerInput: @unchecked Sendable {
     private var generation: UUID?
     private var failure: VoiceMarkerState?
     private var playbackRevision: UInt64?
+    private var recovery = VoiceMarkerCaptureCoverage()
     private var proofOnly = false
     private var covered: (identity: LiveAudioSampleIdentity, end: Int64)?
     private var echoSource: LiveAudioSampleIdentity?
@@ -20,13 +21,24 @@ public final class VoiceMarkerInput: @unchecked Sendable {
     private let playback: RetracePlaybackGate
     init(playback: RetracePlaybackGate) { self.playback = playback }
 
-    var needsPackets: Bool { lock.withLock { continuation != nil } }
+    var needsPackets: Bool { lock.withLock { continuation != nil || recovery.enabled } }
+
+    func configureRecovery(_ rules: [KeywordRule], clearHistory: Bool = false) {
+        lock.withLock { recovery.configure(rules, at: AudioCaptureClock.nowNanos(), clearHistory: clearHistory) }
+    }
+
+    func admittedRecoverySpans(for mappings: [AudioBatchSourceRange]) -> [VoiceMarkerCaptureSpan] {
+        // Copy-on-write lets manifest construction do its intersection outside the capture lock.
+        let snapshot = lock.withLock { recovery }
+        return snapshot.clipped(to: mappings)
+    }
 
     public func offer(_ audio: CapturedAudio) {
         guard audio.source == .microphone else { return }
         lock.lock(); defer { lock.unlock() }
-        guard let continuation else { return }
         let current = playback.admission
+        recovery.append(audio, playback: current)
+        guard let continuation else { return }
         guard !current.suppressed, playbackRevision == current.revision,
               let captured = audio.voiceMarkerPlaybackAdmission, !captured.suppressed,
               captured.revision == current.revision else {
@@ -144,7 +156,7 @@ public actor VoiceMarkerController {
     private var ruleSignal: AsyncStream<Void>.Continuation?
     private var state = VoiceMarkerStatus()
     private var matcher = VoicePhraseMatcher(rules: [])
-    private var observationRevisions: [UUID: (revision: UUID, status: SpokenRecognitionStatus)] = [:]
+    private var observationRevisions: [UUID: (revision: UUID, status: SpokenRecognitionStatus, qualitySettled: Bool)] = [:]
     private var storeID: UUID?
     private var retryAfter = ContinuousClock.now
 
@@ -173,7 +185,7 @@ public actor VoiceMarkerController {
         let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         ruleSignal = signal
         let input = self.input
-        await markers.setRulesChangedHandler { input.stop(); signal.yield(()) }
+        await markers.setRulesChangedHandler { input.configureRecovery([]); input.stop(); signal.yield(()) }
         ruleTask = Task { [weak self] in
             for await _ in changes { guard !Task.isCancelled else { break }; await self?.reloadRules() }
         }
@@ -182,6 +194,7 @@ public actor VoiceMarkerController {
 
     public func setRecording(_ enabled: Bool) async {
         guard !terminal else { return }
+        if !enabled { input.configureRecovery([], clearHistory: true) }
         recording = enabled; revision = UUID()
         let token = revision
         if enabled && timer == nil {
@@ -239,7 +252,7 @@ public actor VoiceMarkerController {
 
     public func close() async {
         if let closing { await closing.value; return }
-        terminal = true; recording = false; revision = UUID(); input.stop()
+        terminal = true; recording = false; revision = UUID(); input.configureRecovery([], clearHistory: true); input.stop()
         ruleSignal?.finish(); ruleSignal = nil
         ruleTask?.cancel(); timer?.cancel(); chime?.cancel(); assetPreparation?.cancel()
         let rules = ruleTask, tick = timer, sound = chime, assets = assetPreparation
@@ -299,6 +312,7 @@ public actor VoiceMarkerController {
         let pressure = await underPressure()
         guard observed == revision, !terminal, recording else { return }
         if pressure || playback.isSuppressed {
+            input.configureRecovery([])
             revision = UUID(); input.stop()
             let token = revision
             await retireAndJoinRecognition()
@@ -313,11 +327,13 @@ public actor VoiceMarkerController {
         input.stop()
         await retireAndJoinRecognition()
         guard expected == revision, !terminal else { return }
-        guard !rules.isEmpty else { state.state = .disabled; return }
+        guard !rules.isEmpty else { input.configureRecovery([]); state.state = .disabled; return }
         guard recording else { state.state = .waitingForMicrophone; return }
-        guard !playback.isSuppressed else { state.state = .playbackSuppressed; return }
-        guard !(await underPressure()) else { state.state = .resourcePressure; return }
+        guard !playback.isSuppressed else { input.configureRecovery([]); state.state = .playbackSuppressed; return }
+        let pressure = await underPressure()
         guard expected == revision, !terminal else { return }
+        guard !pressure else { input.configureRecovery([]); state.state = .resourcePressure; return }
+        input.configureRecovery(rules)
         do {
             let id = UUID()
             // A recognizer restart is a new coverage interval even if capture
@@ -373,14 +389,15 @@ public actor VoiceMarkerController {
                 startSample: change.startSample, endSample: change.endSample,
                 approximateOrigin: change.source.approximateOrigin, timingPrecision: change.precision)
             let previous = observationRevisions[change.occurrenceID]
+            if previous?.qualitySettled == true { continue }
             let command = SpokenObservationCommand(occurrenceID: change.occurrenceID, expectedRevision: previous?.revision,
                 status: change.status, anchor: anchor, ruleSnapshot: change.rule,
                 matchedPhrase: change.matchedPhrase, explanation: change.explanation)
             let receipt: SpokenMarkerReceipt
             do { receipt = try await markers.applySpokenObservation(command) }
             catch { state.state = .writeFailed; retryAfter = .now.advanced(by: .seconds(30)); throw error }
-            observationRevisions[change.occurrenceID] = (receipt.observation.revision, receipt.observation.status)
-            guard active?.id == id, !terminal, !receipt.suppressed,
+            observationRevisions[change.occurrenceID] = (receipt.observation.revision, receipt.observation.status, receipt.observation.qualityRecovered == true)
+            guard active?.id == id, !terminal, !receipt.suppressed, receipt.observation.qualityRecovered != true,
                   receipt.observation.status != .withdrawn else { continue }
             // Notification follows successful commit AND current-state reread.
             if previous == nil {
