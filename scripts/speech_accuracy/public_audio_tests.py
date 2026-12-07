@@ -4,9 +4,24 @@ from io import BytesIO
 from unittest import TestCase, mock
 
 from speech_accuracy.public_audio_eval import ARCHIVE_BYTES, public_bytes, scores
+from speech_accuracy.public_audio_mlx import available, opening_words
 
 
 class PublicAudioTests(TestCase):
+    def test_opening_diagnostics_keep_digits_omissions_and_insertions_distinct(self):
+        clips = [("x", "speaker", phrase, None) for phrase in ("two", "please call", "please call", "hello", "hello")]
+        result = opening_words(clips, ["2", "well please call", "call", "", "hello"])
+        self.assertEqual(result, {"strict_match": 1, "digit_format_only": 1, "extra_leading_words": 1,
+                                  "number_of_extra_leading_tokens": 1, "opening_unmatched": 1, "empty": 1})
+
+    def test_mlx_run_requires_space_before_download_and_before_inference(self):
+        with mock.patch("speech_accuracy.public_audio_mlx.shutil.disk_usage") as usage:
+            usage.return_value.free = 20 * 1024**3 - 1
+            with self.assertRaisesRegex(ValueError, "20 GiB"):
+                available(".")
+            usage.return_value.free += 1
+            self.assertEqual(available("."), 20 * 1024**3)
+
     def test_whole_archive_response_is_rejected_before_read(self):
         with mock.patch("speech_accuracy.public_audio_eval.urlopen") as opened:
             response = opened.return_value.__enter__.return_value

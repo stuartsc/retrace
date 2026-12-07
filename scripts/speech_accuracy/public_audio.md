@@ -24,3 +24,14 @@ Critical-word recall counts aligned occurrences of the specified person/place/da
 Treat each cohort separately. Conditions include ordinary read speech, isolated vocabulary and synthetic attenuation of the same reference. The check supplies no evidence about model-training overlap, app streaming latency, open-speaker leakage, live input routes, double-talk, personal names in Stuart's conversations or automatic speaker-naming precision and recall. The two studio participants' scripts contain neither “approve” nor “disapprove”.
 
 The [7 December 2026 M1 Max measurement](../../docs/fixtures/release-validation/public-au-asr-20261207.json) includes both backend checks, model and corpus hashes, strict word errors, opening words and aligned critical-word counts.
+
+## Quality worker comparison
+
+The MLX run uses the quality worker's pinned multilingual large-v3 snapshot, automatic language detection, timed words and its normal decoding settings. It scores the same references, decodes the same verified files and checks each cohort's sample count against the earlier measurement. The model must already exist in the local cache. Temporary audio needs at least 20 GiB free on the scratch volume to proceed.
+
+```sh
+worker_python=$(PYTHONPATH=scripts python3 -c "from audio_worker.readiness import locked_runtime; print(locked_runtime()[0] / 'bin/python')")
+nice -n 15 "$worker_python" scripts/speech_accuracy/public_audio_mlx.py
+```
+
+The opening-word breakdown counts exact matches, digit-only formatting changes, inserted words preceding the aligned opening, and clips where the expected opening was unmatched or the recogniser returned nothing. These recordings all contain speech. False activations during silence and onset-to-screen latency require different inputs. The [quality recognition measurement](../../docs/fixtures/release-validation/public-au-mlx-20261207.json) reports denominators and language detection for each cohort.
