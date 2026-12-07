@@ -1,0 +1,245 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "1b4343f87685caeb635072b7c22c8e805d6bcf27",
+  "machine": "Apple M1 Max, macOS 26.1",
+  "pending": 500,
+  "qualityWorker": "modelLoadFailed",
+  "basis": "Scheduled authored dual-track input. First partial is at the production Live controller. No window was drawn.",
+  "modelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+  "runs": [
+    {
+      "mode": "full-recording",
+      "time": "2026-12-07T10:54:56Z",
+      "signedTestExecutable": {
+        "binarySHA256": "b706ae02c63ff046665d990f63656d819f214917891119f9097928d0b2f74c58",
+        "bundleVerifiedDeepStrict": true,
+        "teamIdentifier": "CC88WZ5SQ7"
+      },
+      "inference": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "receiptSHA256": "341962ef211b72b24e3a640a23d7a3de11e5b327e06df1b52b7cb712b6f14802",
+      "visibleDraws": 0,
+      "tracks": [
+        {
+          "source": "microphone",
+          "expected": 2,
+          "observed": 2,
+          "missing": 0,
+          "p95ToControllerSeconds": 1.308584083,
+          "sourceFrames": 240000,
+          "openings": [
+            {
+              "firstWord": "approve",
+              "firstWordsSeconds": 1.160711292,
+              "initialWordAssessment": "correct",
+              "referenceFirstWord": "approve",
+              "run": "cold"
+            },
+            {
+              "firstWord": "purple",
+              "firstWordsSeconds": 1.308584083,
+              "initialWordAssessment": "correct",
+              "referenceFirstWord": "purple",
+              "run": "warm"
+            }
+          ],
+          "result": "correctSourceSearchAndRecording",
+          "sourceCorrectPlayback": {
+            "otherTrackCosine": -0.03554169334331154,
+            "sourceCosine": 0.9991202891196703
+          },
+          "searchCommitUpperMS": 150.505417,
+          "provisional": true,
+          "savedFrames": 240000
+        },
+        {
+          "source": "system",
+          "expected": 2,
+          "observed": 2,
+          "missing": 0,
+          "p95ToControllerSeconds": 1.086480833,
+          "sourceFrames": 240000,
+          "openings": [
+            {
+              "firstWord": "disapprove",
+              "firstWordsSeconds": 1.086480833,
+              "initialWordAssessment": "correct",
+              "referenceFirstWord": "disapprove",
+              "run": "cold"
+            },
+            {
+              "firstWord": "7",
+              "firstWordsSeconds": 1.0184135,
+              "initialWordAssessment": "sameNumberFormatting",
+              "referenceFirstWord": "seven",
+              "run": "warm"
+            }
+          ],
+          "result": "correctSourceSearchAndRecording",
+          "sourceCorrectPlayback": {
+            "otherTrackCosine": -0.03509130597972397,
+            "sourceCosine": 0.9984563714805816
+          },
+          "searchCommitUpperMS": 296.903083,
+          "provisional": true,
+          "savedFrames": 240000
+        }
+      ]
+    },
+    {
+      "mode": "stop-at-first-window",
+      "time": "2026-12-07T10:54:51Z",
+      "signedTestExecutable": {
+        "binarySHA256": "34c22995e8763659e6b5d08f1b1642a4c2867d8f28b69c2da11f06b382b97c7d",
+        "bundleVerifiedDeepStrict": true,
+        "teamIdentifier": "CC88WZ5SQ7"
+      },
+      "inference": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "receiptSHA256": "9f5f15c8c25792b5db2d7a9f19e6cf17b3da55e158f3b3a727df63451a2588d2",
+      "visibleDraws": 0,
+      "tracks": [
+        {
+          "source": "microphone",
+          "expected": 1,
+          "observed": 1,
+          "missing": 0,
+          "p95ToControllerSeconds": 1.085884209,
+          "sourceFrames": 19200,
+          "openings": [
+            {
+              "firstWord": "approve",
+              "firstWordsSeconds": 1.085884209,
+              "initialWordAssessment": "correct",
+              "referenceFirstWord": "approve",
+              "run": "cold"
+            }
+          ],
+          "result": "confirmedLateWordsBecameSearchable",
+          "sourceCorrectPlayback": {
+            "otherTrackCosine": -0.06497510088466314,
+            "sourceCosine": 0.998842507036413
+          },
+          "searchCommitUpperMS": 387.71925,
+          "provisional": true,
+          "savedFrames": 19200
+        },
+        {
+          "source": "system",
+          "expected": 1,
+          "observed": 1,
+          "missing": 0,
+          "p95ToControllerSeconds": 1.137093584,
+          "sourceFrames": 19200,
+          "openings": [
+            {
+              "firstWord": "disapprove",
+              "firstWordsSeconds": 1.137093584,
+              "initialWordAssessment": "correct",
+              "referenceFirstWord": "disapprove",
+              "run": "cold"
+            }
+          ],
+          "result": "confirmedLateWordsBecameSearchable",
+          "sourceCorrectPlayback": {
+            "otherTrackCosine": -0.06487596581128362,
+            "sourceCosine": 0.997669435089292
+          },
+          "searchCommitUpperMS": 442.262292,
+          "provisional": true,
+          "savedFrames": 19200
+        }
+      ]
+    },
+    {
+      "mode": "revoke-at-first-window",
+      "time": "2026-12-07T10:55:15Z",
+      "signedTestExecutable": {
+        "binarySHA256": "40308e65e0bbca013c523e093a032bcb235cd129604c440556f88198f4ba919b",
+        "bundleVerifiedDeepStrict": true,
+        "teamIdentifier": "CC88WZ5SQ7"
+      },
+      "inference": {
+        "requestedFileDecoded": false,
+        "requestsMetal": true,
+        "route": "audioSettings",
+        "selectedConfiguredReplacement": false,
+        "state": "selected"
+      },
+      "receiptSHA256": "58696215adfc973c16b7bfca30396e7c40e1e0cc4a9a5b0937773d605d787d4e",
+      "visibleDraws": 0,
+      "tracks": [
+        {
+          "source": "microphone",
+          "expected": 1,
+          "observed": 0,
+          "missing": 1,
+          "p95ToControllerSeconds": null,
+          "sourceFrames": 19200,
+          "openings": [
+            {
+              "referenceFirstWord": "approve",
+              "run": "cold"
+            }
+          ],
+          "result": "stoppedWithReservedWindowAndEmptySearch",
+          "sourceCorrectPlayback": {
+            "otherTrackCosine": -0.06497510088466314,
+            "sourceCosine": 0.998842507036413
+          },
+          "searchCommitUpperMS": null,
+          "provisional": false,
+          "savedFrames": 19200
+        },
+        {
+          "source": "system",
+          "expected": 1,
+          "observed": 0,
+          "missing": 1,
+          "p95ToControllerSeconds": null,
+          "sourceFrames": 19200,
+          "openings": [
+            {
+              "referenceFirstWord": "disapprove",
+              "run": "cold"
+            }
+          ],
+          "result": "stoppedWithReservedWindowAndEmptySearch",
+          "sourceCorrectPlayback": {
+            "otherTrackCosine": -0.06487596581128362,
+            "sourceCosine": 0.997669435089292
+          },
+          "searchCommitUpperMS": null,
+          "provisional": false,
+          "savedFrames": 19200
+        }
+      ]
+    }
+  ],
+  "appleStreaming": {
+    "signedIdentity": "io.retrace.validation.live-preview",
+    "module": "supported",
+    "reserved": false,
+    "attempts": {
+      "microphone": "notRunExactModuleUnavailable",
+      "system": "notRunExactModuleUnavailable"
+    },
+    "visibleDraws": 0,
+    "receiptSHA256": "553cec59fd6e213de19cde86bf7140060fa8fa08be7904d306df756746e74cd4"
+  },
+  "previewCorrectionNeeded": "The early microphone draft rendered 'Approve the pain.' for 'Approve the payment.'",
+  "coverage": [
+    "Synthetic sound, two speaker tracks, normal commit, late arrived result, revocation before publication.",
+    "First paint, natural conversations, simultaneous analysis refusal on physical hardware and the installed identity remain unmeasured."
+  ]
+}

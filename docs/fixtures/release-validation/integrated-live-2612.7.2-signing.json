@@ -1,0 +1,86 @@
+{
+  "arm64TextSectionSHA256": "ce3f2a70915e4e6e95093d029439d4a83adea8598c43d66a1bcdaf3fabb4a743",
+  "bundleIdentifier": "io.retrace.app",
+  "candidateInfoPlistSHA256": "83a0a6270af88238a8cc9a48d21e0f220d46a3c95fe4372810dcdbb30b8c2559",
+  "candidateLaunched": false,
+  "deepStrictAllArchitectures": true,
+  "developerIDTeam": "CC88WZ5SQ7",
+  "disposableBundleRemoved": false,
+  "entitlementKeys": [
+    "com.apple.security.automation.apple-events",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.device.audio-input",
+    "com.apple.security.device.screen-recording"
+  ],
+  "hardenedRuntime": true,
+  "installed": false,
+  "installedBuildAtPreparation": "2611.13.2",
+  "installedExecutableAndPlistUnchanged": true,
+  "installedExecutableAtPreparationSHA256": "a8dda3648d2e2d48016043b68b20b2b455926f465c31ba127ee9e4cab3255200",
+  "installedInfoPlistAtPreparationSHA256": "db6f24df4232887bf0ac4179263853257bea36b56c9919079c91869da3037057",
+  "legacySpeechUsageKey": false,
+  "localBuildVersion": "2612.7.2",
+  "matchesInstalledDesignatedRequirement": true,
+  "nonSystemLoadCommandsResolved": 21,
+  "observedUTC": "2026-12-07T10:58:53+00:00",
+  "packageResources": {
+    "count": 16,
+    "iconSHA256": "c2dea512be229778a8e0f73ed360f5c344e174e3f2d5571d529be803b287a4cd",
+    "manifestSHA256": "af418c9f750de76ce87b50a57385c1ca79af25242d784b38040f07f51fdcd251",
+    "whisperLicenseSHA256": "e562a2ddfaf8280537795ac5ecd34e3012b6582a147ef69ba6a6a5c08c84757d"
+  },
+  "packagedBinarySHA256": "20617df97b98e3854a5d34a89af697d895bb0911867397c4f9e5d24a3591c1f3",
+  "permittedRunpaths": [
+    "/usr/lib/swift",
+    "@executable_path/../Frameworks",
+    "@executable_path/../lib",
+    "@loader_path"
+  ],
+  "rawReleaseBinarySHA256": "af6f19c9711e86841463c39978087841cc7249a4acace2cd434184110f10d093",
+  "releaseBuildLogSHA256": "489e21f9556ffe875c8276f64878f755b7e3ed77a98affb1142aa32cdb4fda87",
+  "removedVendorBuildRunpathCounts": {
+    "libggml-blas.dylib": 1,
+    "libggml-cpu.dylib": 1,
+    "libggml.dylib": 3
+  },
+  "retainedCandidate": true,
+  "runtimePermissionsQueried": false,
+  "sameMachineCodeAfterPackaging": true,
+  "schemaVersion": 1,
+  "scope": "Static packaging and signing of the real SwiftPM app. TCC grants, notarisation, UI and live device behaviour were not exercised.",
+  "signedEntitlementsMatchSource": true,
+  "sourceCommit": "1b4343f87685caeb635072b7c22c8e805d6bcf27",
+  "sourceEntitlementsSHA256": "f8b7aa1d1b9668363582c72bf50a34467576c50b8867af5561ea7345a005d3e1",
+  "sourcePlistSHA256": "8598bee87c1426789146796f618e91cfdeeab4f7ad6b2795bddc09981c9db890",
+  "sparkle": {
+    "archiveSHA256": "995f913935fe903d50b3be5344fc52a638f56b39ef7984bf7a44244786d28638",
+    "revision": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "treeSHA256": "2a7d50ac57b70b6ef2148995c022e63f66bccf2b00c596d7014016f2e01b69ad",
+    "version": "2.8.1"
+  },
+  "storeBuildVersionAssigned": false,
+  "usageDescriptionKeys": [
+    "NSMicrophoneUsageDescription",
+    "NSScreenCaptureUsageDescription",
+    "NSAppleEventsUsageDescription"
+  ],
+  "versionFromSource": [
+    "0.7.6",
+    "8"
+  ],
+  "whisperInputSHA256": {
+    "libggml-base.dylib": "86ae45cafc861c92f939bb28215a446a401d2cee63b947eea175f7676db4c650",
+    "libggml-blas.dylib": "b7f54577a21aba5a37b22518f60f9bc3b1f4c9438c1876759330e58fa15bb490",
+    "libggml-cpu.dylib": "f17e57d4d4df1a34a06f3b204ae4c5f762860eee2f7846c56d1d033a2792e10c",
+    "libggml-metal.dylib": "8eeb9f3ce2933635eaf370b7f845599b42e1dd4c66609bf390af680987a18b95",
+    "libggml.dylib": "a611b8585b2afd0ea2b72c50968115cd8384075091ca6da34ea2a3fedd07c53f",
+    "libwhisper.1.dylib": "8afb4558cb047ffced1b58e063b13b943c076118fc9ca21baa15e4afeb2ac35a"
+  },
+  "worker": {
+    "manifestSHA256": "5dcfa861b1ee0ecfd33c9ef9191ebc20a2f452a41036efbec7a7f575499337ac",
+    "runtimeLockSHA256": "b1f63aa1023502223f90d11cb140bbd0ac2638b7ff984ca870dc606a6deb86ad",
+    "verifiedFiles": 26,
+    "workerExecuted": false
+  }
+}
