@@ -1,0 +1,83 @@
+{
+  "observedUTC": "2026-12-07T11:06:12+00:00",
+  "schemaVersion": 1,
+  "branch": "repair/audio-delivery-20261113",
+  "candidateVersion": "2612.7.2",
+  "host": "Apple M1 Max, macOS 26.1",
+  "source": {
+    "commit": "1b4343f87685caeb635072b7c22c8e805d6bcf27",
+    "tree": "f5b21f5b2cf20cf97c832c80e0c97b486653cdaa",
+    "trackedFiles": 1172,
+    "lsTreeRawNulSHA256": "cedccc927039c932de54f6d6dd4f1c42c82f3db5976fd049512cae0dd9b4f2de"
+  },
+  "productIdentity": "io.retrace.app",
+  "signedExecutableSHA256": "20617df97b98e3854a5d34a89af697d895bb0911867397c4f9e5d24a3591c1f3",
+  "signingReceiptSHA256": "baf972604681f2ace436b217396b2b167987df358a501f54f795302e6bbc529b",
+  "cleanDebug": {
+    "cleanLogSHA256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "buildSeconds": 751.65,
+    "tests": 1999,
+    "skipped": 28,
+    "failures": 0,
+    "testSeconds": 433.001,
+    "logSHA256": "c3f66c68559f63421fc6f9f842c24abe99e513e82abc0927242f4395ea33686c"
+  },
+  "cleanOptimised": {
+    "cleanLogSHA256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "buildSeconds": 1022.56,
+    "logSHA256": "489e21f9556ffe875c8276f64878f755b7e3ed77a98affb1142aa32cdb4fda87"
+  },
+  "python": {
+    "companion": {
+      "tests": 76,
+      "logSHA256": "6e5647df54f814f8bda55fe0b54d03c9697b7282c5bef72332f36492fce725ef"
+    },
+    "worker": {
+      "tests": 26,
+      "logSHA256": "dc96e7aebe28d12d2b93217f99bc80446fb6c9fac9cc455d54ae93cfec782995"
+    },
+    "gateway": {
+      "tests": 31,
+      "logSHA256": "9a25e3319bd7f127bda9989cedac075cfc356670c60132170c81473e23f45856"
+    },
+    "accuracy": {
+      "tests": 24,
+      "logSHA256": "0a27ae18a3c9a48ff1a2bb589230d8c44ea5f3b278cb9f84ec040c7ba4a23dda"
+    },
+    "public-scores": {
+      "tests": 3,
+      "logSHA256": "e16cef9cbd8493246331a97e1e1292043f3d57692a1f1086d432b458a0963971"
+    },
+    "packaging": {
+      "tests": 16,
+      "logSHA256": "8a07807210bd132c13101b068b2e2ffd7f0f3266f9526315a24cab6562325633"
+    },
+    "blank": {
+      "tests": 8,
+      "logSHA256": "629f534e4cc14ade412f2cb6541caad6e2629801fd72db93e14e216a2f157e2a"
+    },
+    "hardware-checks": {
+      "tests": 57,
+      "logSHA256": "0eb53d8db34bbfd6867e5f33aedfb9f9820ff7e0b6574770462ea2f514c632df"
+    }
+  },
+  "stagedCompanionCapsule": {
+    "id": "fa468c9da157ece241dbde8fcfefdfc69e224c5295204f2ab8cb087659eeae66",
+    "fileCount": 26,
+    "manifestSHA256": "fa468c9da157ece241dbde8fcfefdfc69e224c5295204f2ab8cb087659eeae66",
+    "activated": false
+  },
+  "installedBuildAtCheck": "2611.13.2",
+  "installedGitAtCheck": "b495d4a8904fb221053e02369f80557cd4ca9538",
+  "candidateInstalledOrLaunchedOnPersonalLibraryByThisRun": false,
+  "newCompanionStartedOnManagedMac": false,
+  "personalHistoryModifiedByTests": false,
+  "independentAcceptance": {
+    "speechOnsetToPhysicalPaint": "pending",
+    "speakerNamingOnEnrolledHumanRoutes": "pending",
+    "roomSpeakersDoubleTalkAndDisplayExclusion": "pending physical session",
+    "pairedThreeHourRunsEachCondition": "pending",
+    "roomToneCodec": "withheld",
+    "historicalErasure": "no candidate authorised"
+  }
+}
