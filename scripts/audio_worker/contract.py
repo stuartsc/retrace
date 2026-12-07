@@ -363,6 +363,45 @@ def valid_review_reasons(reasons):
             and len(set(reasons)) == len(reasons))
 
 
+def quality_evidence_sha256(result: dict) -> str:
+    """Bind the published timing and identities to the exact media/model, independent of runtime cost."""
+    if "qualityEvidence" not in result or "repairDisposition" in result:
+        raise JobError("quality_evidence_unavailable")
+    evidence = {key: value for key, value in result.items()
+                if key not in ("totalSeconds", "processingSeconds", "processPeakResidentBytes")}
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _validate_quality_evidence(value, job):
+    from .speakers import align_words
+
+    evidence = _object(value["qualityEvidence"], {"averageLogprob", "turns", "continuity"})
+    score = evidence["averageLogprob"]
+    if score is not None and (type(score) not in (float, int) or not math.isfinite(score)):
+        raise JobError("invalid_quality_score")
+    turns, continuity = evidence["turns"], evidence["continuity"]
+    if not isinstance(turns, list) or len(turns) > 4096 or not isinstance(continuity, dict) or len(continuity) > 32:
+        raise JobError("invalid_quality_evidence")
+    clusters = set()
+    for turn in turns:
+        _object(turn, {"start", "end", "cluster", "personID", "candidateName", "score"})
+        if (not isinstance(turn["cluster"], str) or type(turn["end"]) not in (float, int)
+                or not 0 < turn["end"] <= job.sample_count / RATE):
+            raise JobError("invalid_quality_evidence")
+        clusters.add(turn["cluster"])
+    for cluster, mapping in continuity.items():
+        _object(mapping, {"continuitySpeakerID", "continuitySpeakerLabel"})
+        digest(mapping["continuitySpeakerID"])
+        if (cluster not in clusters or not isinstance(mapping["continuitySpeakerLabel"], str)
+                or not re.fullmatch(r"Speaker [A-Z]{1,2}", mapping["continuitySpeakerLabel"])):
+            raise JobError("invalid_quality_evidence")
+    if any("words" not in row for row in value["segments"]):
+        raise JobError("missing_quality_words")
+    words = [word for row in value["segments"] for word in row["words"]]
+    if align_words(words, turns, job_id=job.identifier, continuity=continuity) != value["segments"]:
+        raise JobError("quality_attribution_mismatch")
+
+
 def validate_result(value: Any, job: Job) -> None:
     expected = {
         "jobID": job.identifier,
@@ -416,6 +455,11 @@ def validate_result(value: Any, job: Job) -> None:
             raise JobError("invalid_repair_disposition")
         digest(value.get("repairBaselineSHA256"))
         required.update(("repairDisposition", "repairBaselineSHA256"))
+        if "repairQualityEvidenceSHA256" in value:
+            digest(value["repairQualityEvidenceSHA256"])
+            required.add("repairQualityEvidenceSHA256")
+    elif "qualityEvidence" in value:
+        required.add("qualityEvidence")
     _object(value, required)
     if value["models"] != json.loads(
         Path(__file__).with_name("runtime-pins.json").read_text()
@@ -532,6 +576,8 @@ def validate_result(value: Any, job: Job) -> None:
             text(row["personID"], 128, label=True)
         elif row["candidateName"] is not None or row["personID"] is not None:
             raise JobError("invalid_result_speaker")
+    if "qualityEvidence" in value:
+        _validate_quality_evidence(value, job)
 
 
 def initialize_directory(directory: Path) -> None:

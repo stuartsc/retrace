@@ -15,6 +15,7 @@ import math
 import os
 import sys
 import time
+from functools import cached_property
 from numbers import Real
 from pathlib import Path
 from typing import Any
@@ -174,26 +175,45 @@ class OutlookBackend:
         os.environ["PYANNOTE_METRICS_ENABLED"] = "0"
         sys.path.insert(0, str(outlook))
         configure_torch_runtime(threads)
+
+    @cached_property
+    def diarizer(self):
+        from src.intelligence.audio import retrace_diarizer
+
+        return retrace_diarizer
+
+    @cached_property
+    def voices(self):
+        from src.intelligence.audio import voice_match
+
+        return voice_match
+
+    @cached_property
+    def library(self):
+        return self.voices.load_voice_library()
+
+    @cached_property
+    def library_digest(self):
+        return library_fingerprint(self.library)
+
+    @cached_property
+    def pipeline(self):
+        """Only quality and the readiness fixture need speaker models or enrolled voices."""
         import torch
         from pyannote.audio import Pipeline
-        from src.intelligence.audio import retrace_diarizer, voice_match
-
-        self.diarizer = retrace_diarizer
-        self.voices = voice_match
-        self.library = voice_match.load_voice_library()
-        self.library_digest = library_fingerprint(self.library)
         # Outlook's singleton resolves mutable Hub IDs. Build from the same
         # verified config with all component paths bound to pinned snapshots.
-        self.pipeline = Pipeline.from_pretrained(
+        pipeline = Pipeline.from_pretrained(
             pinned_pipeline_config(self.pins, self.cache),
             token=False,
             cache_dir=str(self.cache),
         )
-        if self.pipeline is None:
+        if pipeline is None:
             raise JobError("pipeline_unavailable")
-        self.pipeline.to(
+        pipeline.to(
             torch.device("mps" if torch.backends.mps.is_available() else "cpu")
         )
+        return pipeline
 
     def repair(
         self, wav: Path, duration: float, original: dict[str, Any]
@@ -201,13 +221,19 @@ class OutlookBackend:
         """One ASR-only retry on conservatively normalised PCM; reuse existing speaker turns."""
         import mlx_whisper
         import numpy as np
+        import wave
 
-        waveform, sample_rate = self.diarizer._load_wav_tensor(wav)
-        if sample_rate != 16000:
-            raise JobError("invalid_repair_rate")
-        samples = np.asarray(waveform.squeeze().cpu().numpy(), dtype=np.float32)
-        if samples.ndim != 1 or not np.isfinite(samples).all():
+        # The worker's own decoder creates signed, 16-bit mono PCM. Repair does
+        # not need a diarizer, a torch waveform, or access to a voice library.
+        with wave.open(str(wav), "rb") as reader:
+            count = reader.getnframes()
+            if (reader.getparams()[:3] != (1, 2, 16000) or count != round(duration * 16000)
+                    or not 0 < count <= 960000):
+                raise JobError("invalid_repair_pcm")
+            pcm = reader.readframes(count)
+        if len(pcm) != count * 2:
             raise JobError("invalid_repair_pcm")
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         rms = float(np.sqrt(np.mean(samples**2)))
         # With no isolated playback reference in the job, amplification is only
         # defensible on single-voice system audio. A room microphone can carry echo.

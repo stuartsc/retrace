@@ -12,10 +12,12 @@ from pathlib import Path
 
 from audio_worker.contract import (
     Job,
+    JobError,
     decode_window,
     load_result,
     naming_fingerprint,
     publish_result,
+    quality_evidence_sha256,
     validate_result as validate_audio_result,
 )
 from audio_worker.outlook_backend import OutlookBackend
@@ -87,6 +89,12 @@ class Processor:
         if destination.exists():
             result = decode(read_private(destination, MAX_RESULT), MAX_RESULT)
             validate_result(result, job, job_id)
+            if job.get("processingStage") == "repair":
+                request = audio_request(job)
+                parsed = Job.parse(request, hashlib.sha256(encode(request)).hexdigest())
+                self.repair_baseline(job, parsed)
+                if result["speakerEnrichment"].get("qualityEvidenceSHA256") != job["repairQualityEvidenceSHA256"]:
+                    raise CompanionError("repair_baseline_mismatch")
             return result
         result = {
             "version": 1,
@@ -101,146 +109,127 @@ class Processor:
         validate_result(result, job, job_id)
         return result
 
+    def cache(self, stage):
+        recipe = hashlib.sha256(encode({
+            "stage": stage,
+            "recipe": "mlx-large-v3-pyannote-exclusive-voices-v5-exact-quality",
+            "pins": Path(__file__).parents[1].joinpath("audio_worker/runtime-pins.json").read_text(),
+        })).hexdigest()
+        return self.root / "audio-results" / recipe
+
+    def repair_baseline(self, job, parsed):
+        expected_text = job.get("repairBaselineSHA256")
+        expected_evidence = job.get("repairQualityEvidenceSHA256")
+        if not expected_text or not expected_evidence:
+            raise CompanionError("repair_baseline_unavailable")
+        try:
+            baseline = load_result(self.cache("quality") / (parsed.identifier + ".json"), parsed)
+            evidence = quality_evidence_sha256(baseline)
+        except (OSError, JobError) as error:
+            raise CompanionError("repair_baseline_unavailable") from error
+        if hashlib.sha256(baseline["text"].encode()).hexdigest() != expected_text or evidence != expected_evidence:
+            raise CompanionError("repair_baseline_mismatch")
+        return baseline
+
+    def quality(self, parsed, wav):
+        from .repair import review_reasons
+
+        started = time.monotonic()
+        prepared = self.audio.transcribe(wav, parsed.sample_count / 16000)
+        score = getattr(self.audio, "last_average_logprob", None)
+        reasons = review_reasons(prepared, score, faint=getattr(self.audio, "last_faint", False))
+        observations = {
+            label: (lo + parsed.start_sample, hi + parsed.start_sample, vector)
+            for label, (lo, hi, vector) in getattr(self.audio, "clean_embeddings", {}).items()
+        }
+        mappings = (self.speaker_link(observations) if self.speaker_link else
+                    self.continuity.resolve(scope_for(parsed, self.audio.pins), parsed.start_sample,
+                                            parsed.start_sample + parsed.sample_count, observations))
+        words = prepared.pop("words")
+        # Persist only the original intervals, suggestions and opaque continuity IDs.
+        fields = ("start", "end", "cluster", "candidateName", "personID", "score")
+        turns = [{k: turn.get(k) for k in fields} for turn in prepared.pop("turns")]
+        return {
+            "jobID": parsed.identifier, "storeID": parsed.store_id, "source": parsed.source, "status": "complete",
+            "startMilliseconds": parsed.start_ms, "endMilliseconds": parsed.end_ms, "sampleCount": parsed.sample_count,
+            "segments": align_words(words, turns, job_id=parsed.identifier, continuity=mappings),
+            "models": self.audio.pins, "automaticNamesCalibrated": False,
+            "totalSeconds": time.monotonic() - started,
+            "processPeakResidentBytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            **prepared, **parsed.result_identity, "reviewReasons": reasons,
+            "qualityEvidence": {"averageLogprob": score, "turns": turns, "continuity": mappings},
+        }
+
+    def repair(self, parsed, wav, baseline):
+        from .repair import accept_repair, overlaps
+
+        started = time.monotonic()
+        evidence = baseline["qualityEvidence"]
+        fields = ("text", "language", "unplacedWords", "processingSeconds")
+        original = {key: baseline[key] for key in fields}
+        original["words"] = [word.copy() for row in baseline["segments"] for word in row["words"]]
+        original["turns"] = evidence["turns"]
+        self.audio.permit_repair_gain = parsed.source == "system" and not overlaps(evidence["turns"])
+        candidate, score = self.audio.repair(wav, parsed.sample_count / 16000, original)
+        result = {key: value for key, value in baseline.items() if key != "qualityEvidence"}
+        accepted = bool(candidate.get("words")) and accept_repair(original, candidate, evidence["averageLogprob"], score)
+        if accepted:
+            result.update({key: candidate[key] for key in fields})
+            result["segments"] = align_words(candidate["words"], evidence["turns"], job_id=parsed.identifier,
+                                             continuity=evidence["continuity"])
+        result.update(
+            repairDisposition="accepted" if accepted else "retained",
+            repairBaselineSHA256=hashlib.sha256(baseline["text"].encode()).hexdigest(),
+            repairQualityEvidenceSHA256=quality_evidence_sha256(baseline),
+            totalSeconds=baseline["totalSeconds"] + time.monotonic() - started,
+            processPeakResidentBytes=max(baseline["processPeakResidentBytes"],
+                                         resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),
+        )
+        return result
+
     def speaker(self, job):
-        from .repair import accept_repair, overlaps, preview_disagrees, review_reasons
+        from .repair import preview_disagrees
 
         speaker = job["speaker"]
-        is_repair = job.get("processingStage") == "repair"
+        stage = job.get("processingStage", "quality")
         preview = speaker["firstPassText"] if speaker.get("firstPassSourceIdentity", speaker["sourceIdentity"]) == speaker["sourceIdentity"] else None
         request = audio_request(job)
         data = encode(request)
         audio_id = hashlib.sha256(data).hexdigest()
-        publish_file(self.root / "audio-jobs" / (audio_id + ".job.json"), data)
         parsed = Job.parse(request, audio_id)
-        recipe = hashlib.sha256(
-            encode(
-                {
-                    "stage": job.get("processingStage", "quality"),
-                    "recipe": "mlx-large-v3-pyannote-exclusive-voices-v4-review",
-                    "pins": Path(__file__)
-                    .parents[1]
-                    .joinpath("audio_worker/runtime-pins.json")
-                    .read_text(),
-                }
-            )
-        ).hexdigest()
-        cache = self.root / "audio-results" / recipe
+        baseline = self.repair_baseline(job, parsed) if stage == "repair" else None
+        publish_file(self.root / "audio-jobs" / (audio_id + ".job.json"), data)
+        cache = self.cache(stage)
         cache.mkdir(mode=0o700, exist_ok=True)
         destination = cache / (audio_id + ".json")
         if destination.exists():
             result = load_result(destination, parsed)
         else:
-            started = time.monotonic()
             with tempfile.TemporaryDirectory(prefix="retrace-companion-") as directory:
                 wav = Path(directory) / "window.wav"
                 decode_window(parsed, self.root / "objects", wav)
                 if self.audio is None:
-                    self.audio = OutlookBackend(
-                        self.outlook,
-                        local_governed=self.local_governed,
-                        threads=self.threads,
-                    )
-                prepared = self.audio.transcribe(wav, parsed.sample_count / 16000)
-                score = getattr(self.audio, "last_average_logprob", None)
-                reasons = review_reasons(prepared, score, faint=getattr(self.audio, "last_faint", False))
-                baseline = hashlib.sha256(prepared["text"].encode()).hexdigest()
-                disposition = "retained"
-                # A recovery job already carries the quality worker's decision. Compute
-                # the acoustic alternative independently of preview spelling or names.
-                if is_repair:
-                    quality = dict(prepared)
-                    try:
-                        self.audio.permit_repair_gain = (
-                            parsed.source == "system"
-                            and not overlaps(quality.get("turns", []))
-                        )
-                        repaired, repaired_score = self.audio.repair(
-                            wav, parsed.sample_count / 16000, quality
-                        )
-                        repair_key = hashlib.sha256(
-                            encode(
-                                {
-                                    "stage": "repair",
-                                    "recipe": "normalised-pcm-v1",
-                                    "audio": audio_id,
-                                    "qualityRecipe": recipe,
-                                }
-                            )
-                        ).hexdigest()
-                        publish_file(
-                            self.root / "audio-jobs" / (repair_key + ".candidate.json"),
-                            encode({"original": quality, "candidate": repaired}),
-                        )
-                        if accept_repair(quality, repaired, score, repaired_score):
-                            prepared = repaired
-                            disposition = "accepted"
-                    except Exception:
-                        prepared = quality
-                observations = {
-                    label: (lo + parsed.start_sample, hi + parsed.start_sample, vector)
-                    for label, (lo, hi, vector) in getattr(
-                        self.audio, "clean_embeddings", {}
-                    ).items()
-                }
-                if self.speaker_link:
-                    mappings = self.speaker_link(observations)
-                else:
-                    mappings = self.continuity.resolve(
-                        scope_for(parsed, self.audio.pins),
-                        parsed.start_sample,
-                        parsed.start_sample + parsed.sample_count,
-                        observations,
-                    )
-                turns = align_words(
-                    prepared.pop("words"),
-                    prepared.pop("turns"),
-                    job_id=audio_id,
-                    continuity=mappings,
-                )
-
-                result = {
-                    "jobID": audio_id,
-                    "storeID": parsed.store_id,
-                    "source": parsed.source,
-                    "status": "complete",
-                    "startMilliseconds": parsed.start_ms,
-                    "endMilliseconds": parsed.end_ms,
-                    "sampleCount": parsed.sample_count,
-                    "segments": turns,
-                    "models": self.audio.pins,
-                    "automaticNamesCalibrated": False,
-                    "totalSeconds": time.monotonic() - started,
-                    "processPeakResidentBytes": resource.getrusage(
-                        resource.RUSAGE_SELF
-                    ).ru_maxrss,
-                    **prepared,
-                    **parsed.result_identity,
-                    "reviewReasons": reasons,
-                    **({"repairDisposition": disposition, "repairBaselineSHA256": baseline} if is_repair else {}),
-                }
+                    self.audio = OutlookBackend(self.outlook, local_governed=self.local_governed, threads=self.threads)
+                result = self.repair(parsed, wav, baseline) if baseline is not None else self.quality(parsed, wav)
                 validate_audio_result(result, parsed)
                 publish_result(cache, audio_id, result)
         reasons = list(result["reviewReasons"])
-        if not is_repair and preview_disagrees(preview, result["text"]):
-            reasons.append("disagreement")
-        disposition = result.get("repairDisposition", "retained")
-        if job.get("repairBaselineSHA256") != result.get("repairBaselineSHA256"):
-            disposition = "retained"
+        if stage == "repair":
+            proof = job["repairQualityEvidenceSHA256"]
+            if result.get("repairQualityEvidenceSHA256") != proof or result.get("repairBaselineSHA256") != job["repairBaselineSHA256"]:
+                raise CompanionError("repair_baseline_mismatch")
+        else:
+            proof = quality_evidence_sha256(result)
+            if preview_disagrees(preview, result["text"]):
+                reasons.append("disagreement")
         return {
             "reviewReasons": reasons,
-            **({"repairDisposition": disposition} if is_repair else {}),
-            **(
-                {"source": job["speaker"]["source"]}
-                if "source" in job["speaker"]
-                else {}
-            ),
-            "sourceIdentity": job["speaker"]["sourceIdentity"],
-            "firstPassSHA256": hashlib.sha256(
-                job["speaker"]["firstPassText"].encode()
-            ).hexdigest(),
-            "enhancedText": result["text"],
-            "turns": result["segments"],
-            "automaticNamesCalibrated": False,
+            "qualityEvidenceSHA256": proof,
+            **({"repairDisposition": result["repairDisposition"]} if baseline is not None else {}),
+            **({"source": speaker["source"]} if "source" in speaker else {}),
+            "sourceIdentity": speaker["sourceIdentity"],
+            "firstPassSHA256": hashlib.sha256(speaker["firstPassText"].encode()).hexdigest(),
+            "enhancedText": result["text"], "turns": result["segments"], "automaticNamesCalibrated": False,
             "modelFingerprint": naming_fingerprint(result),
         }
 
@@ -302,25 +291,21 @@ def serve_queue(queue, outlook, once):
                     native = Job.parse(
                         request, hashlib.sha256(encode(request)).hexdigest()
                     )
-                    pins = decode(
-                        Path(__file__)
-                        .parents[1]
-                        .joinpath("audio_worker/runtime-pins.json")
-                        .read_bytes(),
-                        16384,
-                    )
-                    trial = processor.continuity.trial()
-                    with link(
-                        trial,
-                        scope_for(native, pins),
-                        native.start_sample,
-                        native.start_sample + native.sample_count,
-                    ) as descriptor:
-                        result = supervised(queue, work, outlook, speaker_fd=descriptor)
-                    queue.complete(work["jobID"], encode(result))
-                    # Rejected, revoked, crashed and cancelled attempts have no
-                    # effect on the acoustic context used by subsequent jobs.
-                    processor.continuity = trial
+                    if work["request"].get("processingStage") == "repair":
+                        # Expose absent/foreign evidence on this host's queue before
+                        # launching the leased child. The child rechecks at use.
+                        processor.repair_baseline(work["request"], native)
+                        result = supervised(queue, work, outlook)
+                        queue.complete(work["jobID"], encode(result))
+                    else:
+                        pins = decode(Path(__file__).parents[1].joinpath("audio_worker/runtime-pins.json").read_bytes(), 16384)
+                        trial = processor.continuity.trial()
+                        with link(trial, scope_for(native, pins), native.start_sample,
+                                  native.start_sample + native.sample_count) as descriptor:
+                            result = supervised(queue, work, outlook, speaker_fd=descriptor)
+                        queue.complete(work["jobID"], encode(result))
+                        # Only a completed quality claim teaches new continuity.
+                        processor.continuity = trial
                 else:
                     result = processor.process(work["jobID"], work["request"])
                     queue.complete(work["jobID"], encode(result))

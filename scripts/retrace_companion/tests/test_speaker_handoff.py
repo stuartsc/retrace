@@ -34,7 +34,7 @@ class SpeakerHandoffTests(unittest.TestCase):
         from pathlib import Path
         from types import SimpleNamespace
         import test_companion
-        from retrace_companion.contract import encode
+        from retrace_companion.contract import CompanionError, encode
         from retrace_companion.queue import CompanionQueue
         from retrace_companion.worker import Processor
         from audio_worker.readiness import HERE
@@ -95,12 +95,51 @@ class SpeakerHandoffTests(unittest.TestCase):
             self.assertNotIn(b"centroid", encode(answer))
 
             self.assertIn("lowConfidence", answer["speakerEnrichment"]["reviewReasons"])
-            processor.audio.repair = lambda wav, duration, original: (dict(original,
-                text="blue bird", words=[{"text":"blue", "start":0, "end":.3},
-                                        {"text":"bird", "start":.3, "end":.6}]), -.2)
-            retry = dict(job, processingStage="repair", repairBaselineSHA256=hashlib.sha256(b"blue").hexdigest())
+            proof = answer["speakerEnrichment"]["qualityEvidenceSHA256"]
+            self.assertRegex(proof, "^[a-f0-9]{64}$")
+            retry = dict(job, processingStage="repair", repairBaselineSHA256=hashlib.sha256(b"blue").hexdigest(),
+                         repairQualityEvidenceSHA256=proof)
+            # A new process has neither the old centroids nor the quality model's transient scores.
+            backend = processor.audio
+            processor = Processor(root, root)
+            processor.audio = backend
+            backend.transcribe = lambda *_: self.fail("Repair repeated transcription or diarisation")
+            backend.clean_embeddings = {}
+            backend.last_average_logprob = 0.0
+            processor.speaker_link = lambda *_: self.fail("Repair attempted a new voice identity")
+            def interrupted(*_):
+                raise OSError("authored interruption")
+            processor.audio.repair = interrupted
+            with self.assertRaises(OSError):
+                processor.process(hashlib.sha256(encode(retry)).hexdigest(), retry)
+            self.assertFalse(list(processor.cache("repair").glob("*.json")))
+            self.assertFalse(list(root.rglob("*.candidate.json")))
+            def retry_acoustic(wav, duration, original):
+                self.assertEqual(original["words"], [{"text":"blue","start":0,"end":.3}])
+                return (dict(original, text="blue bird", words=[{"text":"blue", "start":0, "end":.3},
+                                                                {"text":"bird", "start":.3, "end":.6}]), -.2)
+            processor.audio.repair = retry_acoustic
             corrected = processor.process(hashlib.sha256(encode(retry)).hexdigest(), retry)["speakerEnrichment"]
             self.assertEqual((corrected["repairDisposition"], corrected["enhancedText"]), ("accepted", "blue bird"))
-            divergent = dict(retry, repairBaselineSHA256=hashlib.sha256(b"other").hexdigest())
-            replay = processor.process(hashlib.sha256(encode(divergent)).hexdigest(), divergent)["speakerEnrichment"]
-            self.assertEqual(replay["repairDisposition"], "retained")
+            self.assertEqual(corrected["qualityEvidenceSHA256"], proof)
+            self.assertEqual(corrected["turns"][0]["continuitySpeakerID"], turns[0]["continuitySpeakerID"])
+            self.assertEqual([w["text"] for w in corrected["turns"][0]["words"]], ["blue","bird"])
+            backend.repair = lambda *_: self.fail("An accepted replay started a second acoustic retry")
+            self.assertEqual(processor.process(hashlib.sha256(encode(retry)).hexdigest(), retry)["speakerEnrichment"], corrected)
+            quality_file, = processor.cache("quality").glob("*.json")
+            quality = json.loads(quality_file.read_bytes())
+            self.assertEqual(quality["text"], "blue")
+            self.assertEqual(set(quality["qualityEvidence"]), {"turns","continuity","averageLogprob"})
+            self.assertNotIn(b"embedding", encode(quality["qualityEvidence"]).lower())
+            self.assertNotIn(encode([1.0] + [0.0] * 255), quality_file.read_bytes())
+            for field in ("repairBaselineSHA256", "repairQualityEvidenceSHA256"):
+                divergent = dict(retry, **{field:hashlib.sha256(b"other").hexdigest()})
+                with self.assertRaisesRegex(CompanionError, "repair_baseline_mismatch"):
+                    processor.process(hashlib.sha256(encode(divergent)).hexdigest(), divergent)
+            unproved = dict(retry)
+            del unproved["repairQualityEvidenceSHA256"]
+            with self.assertRaisesRegex(CompanionError, "repair_baseline_unavailable"):
+                processor.process(hashlib.sha256(encode(unproved)).hexdigest(), unproved)
+            quality_file.unlink()
+            with self.assertRaisesRegex(CompanionError, "repair_baseline_unavailable"):
+                processor.process(hashlib.sha256(encode(retry)).hexdigest(), retry)
