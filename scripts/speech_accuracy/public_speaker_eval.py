@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from audio_worker.contract import JobError
 from audio_worker.speaker_continuity import MODEL, RATE
 from speech_accuracy.public_audio_eval import HERE, ROOT, fail_unless, file_sha, member
 from speech_accuracy.public_audio_mlx import available
@@ -145,6 +146,30 @@ def summarise(acc):
             "at_0_55": claim_report(acc.suggestions, acc.coverage), "at_0_65": claim_report(acc.names, acc.coverage)}
 
 
+class ObserveSpeakerOutput:
+    """Observe the aggregate at the real model return boundary without replacing any predictions."""
+
+    def __init__(self, real):
+        self.real = real
+        self.aggregate_issue = None
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def __call__(self, *args, **kwargs):
+        import numpy as np
+        result = self.real(*args, **kwargs)
+        annotation, vectors = result if isinstance(result, tuple) else (result.speaker_diarization, result.speaker_embeddings)
+        labels = annotation.labels()
+        matrix = np.asarray(vectors)
+        self.aggregate_issue = None
+        if labels and matrix.shape != (len(labels), 256):
+            self.aggregate_issue = "wrong_aggregate_shape"
+        elif labels and not np.isfinite(matrix).all():
+            self.aggregate_issue = "nonfinite_aggregate_of_expected_shape"
+        return result
+
+
 def evaluate(scratch):
     import numpy as np
     from audio_worker.outlook_backend import speaker_suggestion
@@ -152,7 +177,9 @@ def evaluate(scratch):
     spec, files = source_rows()
     for name, (row, _, _) in files.items():
         fail_unless(file_sha(scratch / "media" / name) == row["sha256"], "Source changed before scoring")
+    worker_source = file_sha(ROOT / "scripts/audio_worker/outlook_backend.py")
     backend, _ = load_backend(scratch / "adapter", local=True, threads=1)
+    backend.pipeline = ObserveSpeakerOutput(backend.pipeline)
     backend.library = {}
     fail_unless(backend.voices.MATCH_THRESHOLD == 0.65 and backend.voices.LIKELY_THRESHOLD == 0.55,
                 "The prespecified outlook thresholds changed")
@@ -178,6 +205,8 @@ def evaluate(scratch):
         metrics, absent = Totals(), Totals()
         delta = 0
         unknown_long = 0
+        failures = Counter()
+        aggregate_issues = Counter()
         for name, (_, person, enrol) in files.items():
             if enrol:
                 continue
@@ -188,7 +217,20 @@ def evaluate(scratch):
             original = source_lengths.setdefault(name, count)
             delta = max(delta, abs(count - original))
             fail_unless(delta <= 2 and (count > 3 * RATE) == (original > 3 * RATE), "Transport changed turn timing")
-            result = backend.transcribe(wav, count / RATE)
+            try:
+                result = backend.transcribe(wav, count / RATE)
+            except JobError as error:
+                if str(error) != "invalid_speaker_embeddings":
+                    raise
+                failures["enrolled" if person in library else "unknown"] += 1
+                # A failed job contributes an abstention. Never reuse the previous clip's identities.
+                result = {"turns": []}
+            issue = backend.pipeline.aggregate_issue
+            if issue:
+                aggregate_issues[issue] += 1
+                if result["turns"] and backend.clean_embeddings:
+                    aggregate_issues["independent_clean_embeddings_returned"] += 1
+                print(f"{route} public fixture {name}: {issue}", file=sys.stderr, flush=True)
             wav.unlink()
             ref = Turn(Span(0, count), "enrolled" if person in library else "unknown",
                        person if person in library else None, True)
@@ -199,14 +241,16 @@ def evaluate(scratch):
                 others = {key: vector for key, vector in library.items() if key != person}
                 claims = {cluster: speaker_suggestion(backend.voices.match_embedding(np.asarray(vector, dtype="float32"),
                                                                                     library=others))
-                          for cluster, (_, _, vector) in backend.clean_embeddings.items()}
+                          for cluster, (_, _, vector) in (backend.clean_embeddings.items() if result["turns"] else ())}
                 account(absent, Turn(Span(0, count), "unknown", None, True), scored_segments(result, count, claims), threshold)
         cohorts[route] = {**summarise(metrics), "unknown_turns_over_three_seconds": unknown_long,
                           "max_sample_length_difference_from_studio": delta,
+                          "worker_rejected_embeddings": dict(failures), "observed_aggregate_issues": dict(aggregate_issues),
                           "australian_leave_own_voice_out": {k: v["unknown_false_claim_rate"]
                                                                for k, v in summarise(absent).items() if k.startswith("at_")}}
         print(f"{route}: scored {metrics.recordings} public turns", file=sys.stderr, flush=True)
     return {"model": MODEL, "model_sha256": backend.pins["models"][MODEL]["files"]["pytorch_model.bin"],
+            "worker_source_sha256": worker_source,
             "verified_outlook_matcher_sha256": backend.pins["outlook"]["voice_match.py"],
             "runtime_lock_sha256": file_sha(ROOT / "scripts/audio_worker/runtime-lock.json"),
             "split_sha256": file_sha(SPLIT), "base_manifest_sha256": file_sha(EXISTING),
