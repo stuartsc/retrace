@@ -247,6 +247,7 @@ class MacProcesses:
             "cpu_ticks": ticks,
             "cpu_ns": ticks * self.timebase["numer"] // self.timebase["denom"],
             "image_uuid": bytes(usage.ri_uuid).hex(),
+            "footprint_bytes": usage.footprint,
             "identity_source": "rusage_start_abstime",
             "counter_source": NATIVE_COUNTER,
             "cpu_display_quantum_ns": 0,
