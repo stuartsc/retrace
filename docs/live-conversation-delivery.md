@@ -36,6 +36,12 @@ The candidate checks both the saved marker and the time covered by a proposed ed
 
 Private SQLite, offscreen window and loopback HTTP regressions cover a pause during a write or response, moving a hidden note onto a visible date, and preserving markers outside the five-minute interval. Their results belong to the frozen integration run. Historical erasure and installation are verified separately.
 
+### Spoken markers recovered during transcription
+
+The quality worker can recover a missed “purple banana” on the microphone. To qualify, every sample from the first word through the last must have been captured while that exact rule revision was enabled and admitted by the playback and echo checks. New recordings save a small receipt alongside their file registration. Historical recordings without a receipt are ineligible. Each timed word must have an ASR probability of at least 0.95. That threshold is a conservative heuristic awaiting evaluation on human speech.
+
+Recovery attaches to an existing occurrence when timings overlap, respects Undo, and stays silent. Disjoint repetitions retain their own markers, including two phrases within one coarse Live interval. A phrase can span adjacent source-verified AAC files. A repair may add a missed occurrence when its accepted result matches the original quality evidence. The native regression uses a private SQLite store, authored AAC, real file registration, overlapping deliveries and a restart.
+
 ## 7 December · One conversation in Live
 
 Stuart found that even the revised dashboard made him compare a live caption,
