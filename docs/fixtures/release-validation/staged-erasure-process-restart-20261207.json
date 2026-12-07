@@ -1,0 +1,49 @@
+{
+  "implementation_commit": "a1f3257043eabd363c3b24d95d6f764f30d9a98d",
+  "failing_baseline_commit": "2063fb6",
+  "media": "Authored 240000-frame 16 kHz digital-zero microphone capture encoded as AAC.",
+  "storage": "Private APFS files and on-disk native recording and context databases.",
+  "native_tests_passed": 18,
+  "native_tests_failed": 0,
+  "reproduction_log_sha256": "2f0057929efc7d44ee2cdd61f3a4a69c3e4e358a846838f6f1dd640d54f061a4",
+  "passing_log_sha256": "f1979b3e34016e5717aa024c39584d4c85b33c8c681f3a18230db01339ce9220",
+  "separate_process_runs": [
+    {
+      "second_click_seconds_after_first": 5,
+      "producer_exit_status": 72,
+      "producer_pid": 95907,
+      "recovery_pid": 96316,
+      "recovery_exit_status": 0,
+      "retained_frame_count": 80000,
+      "sample_rate_hz": 16000,
+      "producer_log_sha256": "b60dfcc590a5942d90f9beb0200fe86d2f91580fda77d48aa25c0dd38657830a",
+      "recovery_log_sha256": "458739918363d19189c8ed9d80dbbcca32240c5ade1df05ea5fce2436146db2c",
+      "retained_source_frames_start_and_exclusive_end": [
+        160000,
+        240000
+      ]
+    },
+    {
+      "second_click_seconds_after_first": 299,
+      "producer_exit_status": 72,
+      "producer_pid": 96325,
+      "recovery_pid": 96829,
+      "recovery_exit_status": 0,
+      "retained_frame_count": 0,
+      "sample_rate_hz": 16000,
+      "producer_log_sha256": "ae91c82c1bbde440961a1c3c848ffc05df8ed289c82d6d44df922717f5e0ee2b",
+      "recovery_log_sha256": "9c6843efc2468dbf355d506107f3d506e413240f26ca5d643ff8a3853531c778",
+      "retained_source_frames_start_and_exclusive_end": []
+    }
+  ],
+  "verified": [
+    "Second confirmation followed publication of the first lossless replacement.",
+    "An independent hardlink prevented unlink on each generation.",
+    "Producer called _exit before normal database or media shutdown.",
+    "A fresh process rejected the foreign link, retired the superseded original and ALAC after release, and completed both exact erasure receipts.",
+    "The 80000-frame survivor played from its original source anchor and decoded to the exact expected 24-bit PCM.",
+    "The fully covered case left zero audio files."
+  ],
+  "installed_app_or_whole_host_reboot_exercised": false,
+  "completed_at": "2026-12-07T21:32:50+10:00"
+}
