@@ -216,4 +216,38 @@ final class StagedBlankErasureTests: XCTestCase {
         let receipt = try CompanionHTTPTransport.checkedErasureReceipt(reply, id: id, store: store, digest: digest, complete: true)
         XCTAssertEqual(receipt?.verified, true)
     }
+
+    func testUnpublishedRawRowsAreFencedByHardwareTimeAfterACivilClockStep() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: root) }
+        let db = DatabaseManager()
+        try await db.initialize()
+        let pointer = await db.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(pointer))
+        let writer = AudioSegmentWriter(storageRoot: root), boot = UUID()
+        let click = AudioPrivacyInstant(boot: boot, nanos: 900_000_000_000, date: Date(timeIntervalSince1970: 1_800_000_000))
+        let civilDate = click.date.addingTimeInterval(-86_400)
+        let format = try XCTUnwrap(OriginalZeroPCMFormat(sampleRate: 48_000, channels: 2))
+        let sample = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0, sampleCount: 240_000,
+            sampleRate: 16_000, approximateOrigin: civilDate)
+        func prepare() async throws -> ProspectiveBlankRecording {
+            let value = try await writer.prepareProspectiveBlank(audio: Data(count: 480_000), source: .system, start: civilDate,
+                end: civilDate.addingTimeInterval(15), proof: .init(track: .system, samples: sample, originalFormat: format),
+                ranges: [.init(source: sample, batchStartSample: 0)], enabledSince: civilDate.timeIntervalSince1970,
+                privacySampleMap: .init(boot: boot, packets: [.init(frame: 0, count: 240_000, nanos: 870_000_000_000, uncertainty: 0)]))
+            return try XCTUnwrap(value)
+        }
+        let committed = try await prepare(), retry = try await prepare(), id = UUID()
+        _ = try await queries.commitProspectiveBlank(committed)
+        _ = try await db.holdFiveMinutesOfAudio(id: id, clickedAt: click.date, clock: click)
+        _ = try await db.prepareAudioPrivacyMedia(id: id)
+        _ = try await db.confirmAudioErasure(id: id, peer: nil)
+        let inventory = try await db.pendingPrivacyMedia(id, after: nil)
+        XCTAssertEqual(inventory.map(\.original), [committed.relativePath])
+        do { _ = try await queries.commitProspectiveBlank(retry); XCTFail("Replaying a hidden recording must not recreate its raw row") }
+        catch { XCTAssertEqual(error as? AudioPrivacyIntervalError, .conflict) }
+        try await db.close()
+    }
 }

@@ -376,24 +376,45 @@ extension DatabaseManager {
     /// find samples even if a wall-clock correction put their legacy rows outside the displayed interval.
     public func registerAudioPrivacyClock(_ manifest: AudioMediaManifest) throws {
         guard let map=manifest.privacySampleMap else { return }
-        guard let db=getConnection(), let first=map.packets.first, let last=map.packets.last,
-              map.frames(in:0..<UInt64.max,boot:map.boot,frameCount:manifest.frameCount)==0..<manifest.frameCount,
-              first.nanos>=first.uncertainty, last.nanos<=UInt64(Int64.max)-last.uncertainty-UInt64(last.count)*62_500 else {
+        guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
+        try AudioPrivacySQL.transaction(db) {
+            try requireAudioPrivacyAccess(to: manifest)
+            try AudioPrivacySQL.registerClock(db, map: map, frames: manifest.frameCount, path: manifest.relativePath, digest: manifest.sha256)
+        }
+    }
+}
+
+extension AudioPrivacySQL {
+    static func requireAccessibleSamples(_ db: OpaquePointer, map: AudioPrivacySampleMap, frames: Int64) throws {
+        guard try PipelineSQL.integers(db, "SELECT count(*) FROM sqlite_schema WHERE name='retrace_audio_privacy_clock'") == [1] else { return }
+        let cuts = try PipelineSQL.integers(db, """
+            SELECT c.nanos FROM retrace_audio_privacy_clock c JOIN retrace_audio_privacy_interval i ON i.id=c.id
+            WHERE c.boot=? AND i.state IN ('held','deleted_interval')
+            """, [.text(map.boot.uuidString)])
+        for end in cuts {
+            guard end >= 300_000_000_000,
+                  let samples = map.frames(in: UInt64(end-300_000_000_000)..<UInt64(end), boot: map.boot, frameCount: frames),
+                  samples.isEmpty else { throw AudioPrivacyIntervalError.conflict }
+        }
+    }
+
+    /// Called inside the native writer transaction that owns the recording or its verified media registration.
+    static func registerClock(_ db: OpaquePointer, map: AudioPrivacySampleMap, frames: Int64, path: String, digest: String) throws {
+        guard let first = map.packets.first, let last = map.packets.last,
+              map.frames(in: 0..<UInt64.max, boot: map.boot, frameCount: frames) == 0..<frames,
+              first.nanos >= first.uncertainty, last.nanos <= UInt64(Int64.max)-last.uncertainty-UInt64(last.count)*62_500 else {
             throw AudioPrivacyIntervalError.conflict
         }
-        try AudioPrivacySQL.transaction(db) {
-            try requireAudioPrivacyAccess(to:manifest)
-            try PipelineSQL.execute(db,"""
-                CREATE TABLE IF NOT EXISTS retrace_registered_audio_clock(path TEXT PRIMARY KEY,boot TEXT NOT NULL,
-                   lo INTEGER NOT NULL,hi INTEGER NOT NULL,sha TEXT NOT NULL) WITHOUT ROWID
-                """)
-            try PipelineSQL.execute(db,"CREATE INDEX IF NOT EXISTS retrace_audio_clock_lookup ON retrace_registered_audio_clock(boot,lo,hi)")
-            let values: [PipelineSQL.Value]=[.text(manifest.relativePath),.text(map.boot.uuidString),
-                .integer(Int64(first.nanos-first.uncertainty)),.integer(Int64(last.nanos+last.uncertainty+UInt64(last.count)*62_500)),.text(manifest.sha256)]
-            try PipelineSQL.execute(db,"INSERT OR IGNORE INTO retrace_registered_audio_clock VALUES(?,?,?,?,?)",values)
-            guard try PipelineSQL.integers(db,"SELECT count(*) FROM retrace_registered_audio_clock WHERE path=? AND boot=? AND lo=? AND hi=? AND sha=?",values)==[1] else {
-                throw AudioPrivacyIntervalError.conflict
-            }
+        try PipelineSQL.execute(db, """
+            CREATE TABLE IF NOT EXISTS retrace_registered_audio_clock(path TEXT PRIMARY KEY,boot TEXT NOT NULL,
+                lo INTEGER NOT NULL,hi INTEGER NOT NULL,sha TEXT NOT NULL) WITHOUT ROWID
+            """)
+        try PipelineSQL.execute(db, "CREATE INDEX IF NOT EXISTS retrace_audio_clock_lookup ON retrace_registered_audio_clock(boot,lo,hi)")
+        let values: [PipelineSQL.Value] = [.text(path), .text(map.boot.uuidString), .integer(Int64(first.nanos-first.uncertainty)),
+            .integer(Int64(last.nanos+last.uncertainty+UInt64(last.count)*62_500)), .text(digest)]
+        try PipelineSQL.execute(db,"INSERT OR IGNORE INTO retrace_registered_audio_clock VALUES(?,?,?,?,?)", values)
+        guard try PipelineSQL.integers(db, "SELECT count(*) FROM retrace_registered_audio_clock WHERE path=? AND boot=? AND lo=? AND hi=? AND sha=?", values) == [1] else {
+            throw AudioPrivacyIntervalError.conflict
         }
     }
 }

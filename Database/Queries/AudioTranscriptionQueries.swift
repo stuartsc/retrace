@@ -651,11 +651,16 @@ public actor AudioTranscriptionQueries {
         return try AudioPrivacySQL.transaction(db) {
             let start = Schema.dateToTimestamp(recording.start), end = Schema.dateToTimestamp(recording.end)
             if try AudioPrivacySQL.installed(db) {
+                if let map = recording.privacySampleMap { try AudioPrivacySQL.requireAccessibleSamples(db, map: map, frames: proof.samples.sampleCount) }
                 let deny = try PipelineSQL.integers(db, """
                     SELECT EXISTS(SELECT 1 FROM retrace_audio_privacy_interval WHERE state='held'
                        OR (state='deleted_interval' AND (media_ready=0 OR (start_ms<? AND end_ms>?))))
                     """, [.integer(end), .integer(start)]).first
                 guard deny == 0 else { throw AudioPrivacyIntervalError.conflict }
+            }
+            if let map = recording.privacySampleMap {
+                // The first privacy click can now find this raw row even if the process dies before linking the AAC.
+                try AudioPrivacySQL.registerClock(db, map: map, frames: proof.samples.sampleCount, path: recording.relativePath, digest: recording.sha256)
             }
             try PipelineSQL.execute(db, """
                 CREATE TABLE IF NOT EXISTS retrace_verified_blank(
