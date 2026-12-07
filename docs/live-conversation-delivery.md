@@ -53,6 +53,14 @@ check read two pages of retained speaker turns from private SQLite with the
 companion disconnected. Physical mouse, VoiceOver and live first-paint timing
 require a visible session. [Native dashboard preview](fixtures/live-transcript-reading/live-transcript-reading.png)
 
+The first full test run used a private 3.5 GiB memory volume because the recording
+disk was already below its 20 GiB reserve. Seven quality-routing tests encountered
+the real reserve before reaching the lease and worker conditions they were testing.
+Their private fixtures now supply a free-space reading. One byte below the
+reserve, the transport must keep the original AAC and refuse the new quality
+job. At the reserve, it can publish the same AAC byte for byte. The app continues
+to read free space from the destination filesystem.
+
 ## How a recording becomes searchable
 
 ```mermaid

@@ -6,8 +6,32 @@ import XCTest
 @testable import App
 
 /// Real private spool/catalogue and AAC files; the test seam controls only remote
-/// availability, monotonic time and the expensive inference admission boundary.
+/// availability, reported free space, monotonic time and the expensive inference admission boundary.
 final class CompanionFallbackTransportTests: XCTestCase {
+    func testNewAudioWaitsBelowTheReserveAndCanBePublishedWhenSpaceRecovers() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let reserve: UInt64 = 20 * 1024 * 1024 * 1024
+        let digest = CompanionWire.digest(fixture.media)
+        let retained = fixture.routing.appendingPathComponent("objects/\(digest).m4a")
+        let remote = LeaseRemote(), clock = TestClock()
+        let execute: CompanionFallbackTransport.Execute = { _, _, _, _ in throw CompanionError.unavailable }
+
+        let low = fixture.transport(remote: remote, clock: clock, freeBytes: reserve - 1, execute: execute)
+        do {
+            try await low.publishObject(sha256: digest, data: fixture.media)
+            XCTFail("New speaker work must preserve the recording reserve")
+        } catch CompanionError.capacityExceeded {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: retained.path))
+        XCTAssertEqual(try Data(contentsOf: fixture.original), fixture.media)
+        await low.close()
+
+        let recovered = fixture.transport(remote: remote, clock: clock, freeBytes: reserve, execute: execute)
+        try await recovered.publishObject(sha256: digest, data: fixture.media)
+        XCTAssertEqual(try Data(contentsOf: retained), fixture.media)
+        await recovered.close()
+    }
+
     func testBrokenButReachableWorkerCannotClaimAndLocalFaultIsVisibleBeforeAnyLocalClaim() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.remove() }
@@ -294,8 +318,10 @@ final class CompanionFallbackTransportTests: XCTestCase {
             try CompanionWire.validate(decoded, request: request, id: id)
             return .init(root: root, native: native, original: original, media: media, request: bytes, result: result, id: id)
         }
-        func transport(remote: any CompanionLeaseTransport, clock: TestClock, execute: @escaping CompanionFallbackTransport.Execute) -> CompanionFallbackTransport {
-            CompanionFallbackTransport(remote: remote, root: routing, nativeStoreID: native, execute: execute, now: { clock.now })
+        func transport(remote: any CompanionLeaseTransport, clock: TestClock, freeBytes: UInt64 = 24 * 1024 * 1024 * 1024,
+                       execute: @escaping CompanionFallbackTransport.Execute) -> CompanionFallbackTransport {
+            CompanionFallbackTransport(remote: remote, root: routing, nativeStoreID: native, execute: execute,
+                                       now: { clock.now }, availableBytes: { _ in freeBytes })
         }
         func publish(_ transport: CompanionFallbackTransport) async throws {
             try await transport.publishObject(sha256: CompanionWire.digest(media), data: media)

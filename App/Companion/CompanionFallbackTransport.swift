@@ -28,6 +28,7 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
     private let root: URL
     private let execute: Execute
     private let now: @Sendable () -> ContinuousClock.Instant
+    private let availableBytes: @Sendable (URL) throws -> UInt64
     private let spool: CompanionSpool
     private var assignments: [String: Assignment] = [:]
     private var leaseDeadlines: [String: ContinuousClock.Instant] = [:]
@@ -50,11 +51,17 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
             try await local.execute(root: root, jobID: id, onAdmitted: onAdmitted, admission: admission)
         }
         now = { .now }
+        availableBytes = { root in
+            let attributes = try FileManager.default.attributesOfFileSystem(forPath: root.path)
+            return (attributes[.systemFreeSize] as? NSNumber)?.uint64Value ?? 0
+        }
         spool = CompanionSpool(root: root, nativeStoreID: nativeStoreID)
     }
     init(remote: any CompanionLeaseTransport, root: URL, nativeStoreID: UUID,
-         execute: @escaping Execute, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+         execute: @escaping Execute, now: @escaping @Sendable () -> ContinuousClock.Instant,
+         availableBytes: @escaping @Sendable (URL) throws -> UInt64) {
         self.remote = remote; self.root = root; self.execute = execute; self.now = now
+        self.availableBytes = availableBytes
         spool = CompanionSpool(root: root, nativeStoreID: nativeStoreID)
     }
     private func initialize() throws {
@@ -149,8 +156,8 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
             let objects = try FileManager.default.contentsOfDirectory(at: root.appendingPathComponent("objects"), includingPropertiesForKeys: [.fileSizeKey])
             guard objects.count < 4096 else { throw CompanionError.capacityExceeded }
             let bytes = try objects.reduce(0) { try $0 + ($1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) }
-            let free = try FileManager.default.attributesOfFileSystem(forPath: root.path)[.systemFreeSize] as? NSNumber
-            guard bytes + data.count <= 1024 * 1024 * 1024, (free?.uint64Value ?? 0) >= 20 * 1024 * 1024 * 1024 else { throw CompanionError.capacityExceeded }
+            let free = try availableBytes(root)
+            guard bytes + data.count <= 1024 * 1024 * 1024, free >= 20 * 1024 * 1024 * 1024 else { throw CompanionError.capacityExceeded }
         }
         try spool.publishObject(.init(sha256: sha256, data: data))
         unassignedObjects.insert(sha256)
