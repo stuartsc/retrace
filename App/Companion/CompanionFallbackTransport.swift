@@ -10,7 +10,7 @@ protocol CompanionLeaseTransport: CompanionTransport {
 /// Durable remote-first audio routing. A lease is issued before any remote job
 /// publication; local takeover waits for revocation/join or the bounded grant expiry.
 /// Legacy context requests retain their existing remote transport.
-public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerReporting {
+public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerReporting, CompanionQualityCacheRetaining {
     private struct Assignment: Codable {
         let attempt: String
         var submitted = false
@@ -147,6 +147,29 @@ public actor CompanionFallbackTransport: CompanionTransport, CompanionWorkerRepo
         owner.knownUnpublished = true; owner.publicationAttempted = false
         owner.provenanceCatalogueID = catalogueID; owner.provenanceNativeStoreID = spool.nativeStoreID
         try save(owner, id: id)
+    }
+    func retainLocalQualityInputs(qualityID: String, repair: Data) throws {
+        try initialize(); try CompanionBounds.digest(qualityID)
+        let retry = try CompanionWire.decode(CompanionJobRequest.self, data: repair, limit: 768 * 1024)
+        try retry.validate()
+        guard retry.kind == .speaker, retry.processingStage == .repair,
+              retry.sourceStoreID == spool.nativeStoreID, retry.repairQualityEvidenceSHA256 != nil else { throw CompanionError.invalidPayload }
+        let successor = path("request-archive", CompanionWire.digest(repair))
+        if spool.exists(successor) {
+            guard try spool.read(successor, limit: 768 * 1024) == repair else { throw CompanionError.conflictingPublication }
+            return
+        }
+        let prior = path("request-archive", qualityID)
+        guard spool.exists(prior), try assignment(qualityID).local else { return }
+        let data = try spool.read(prior, limit: 768 * 1024)
+        var expected = try CompanionWire.decode(CompanionJobRequest.self, data: data, limit: 768 * 1024)
+        guard CompanionWire.digest(data) == qualityID, expected.processingStage != .repair else { throw CompanionError.staleEvidence }
+        expected.processingStage = .repair; expected.repairBaselineSHA256 = retry.repairBaselineSHA256
+        expected.repairQualityEvidenceSHA256 = retry.repairQualityEvidenceSHA256
+        guard expected == retry else { throw CompanionError.conflictingPublication }
+        // The predecessor is still present here. Its acknowledgement retires that one slot.
+        guard try FileManager.default.contentsOfDirectory(atPath: prior.deletingLastPathComponent().path).count <= 256 else { throw CompanionError.capacityExceeded }
+        try spool.publish(repair, to: successor)
     }
     public func publishObject(sha256: String, data: Data) async throws {
         try initialize(); try CompanionBounds.digest(sha256)

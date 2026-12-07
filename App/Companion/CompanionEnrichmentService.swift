@@ -3,6 +3,12 @@ import Darwin
 import Shared
 import Database
 
+/// A local fallback may own the only copy of the exact acoustic baseline. Hand the
+/// transfer copy to its attested retry before acknowledging and collecting the quality job.
+protocol CompanionQualityCacheRetaining: Sendable {
+    func retainLocalQualityInputs(qualityID: String, repair: Data) async throws
+}
+
 public protocol CompanionTransport: Sendable {
     func bindCatalogue(_ id: UUID) async throws
     /// Called only before a new native catalogue insert, never when recovering
@@ -301,16 +307,23 @@ public actor CompanionEnrichmentService {
             retry.repairBaselineSHA256 = CompanionWire.digest(Data(enhancement.enhancedText.utf8))
             retry.repairQualityEvidenceSHA256 = evidence
             try await revalidate(retry); try Task.checkCancellation()
-            let bytes = try CompanionWire.encode(retry), retryID = CompanionWire.digest(bytes)
-            if try await catalog.record(jobID: retryID, includeResult: false) == nil {
-                try await transport.registerUnpublishedJob(id: retryID, data: bytes)
+            let bytes = try CompanionWire.encode(retry)
+            if let local = transport as? any CompanionQualityCacheRetaining {
+                try await local.retainLocalQualityInputs(qualityID: id, repair: bytes)
             }
             repairPayload = bytes
         }
         let permit = try await validatedTransmission(request)
         try await CompanionTransportAdmission.$current.withValue(permit) { try await transport.acknowledge(id: id, resultSHA256: CompanionWire.digest(resultData)) }
         try Task.checkCancellation()
-        if let repairPayload { try await catalog.acknowledgeWithRepair(qualityID: id, payload: repairPayload) }
+        if let repairPayload {
+            let retryID = CompanionWire.digest(repairPayload)
+            try await revalidate(request); try Task.checkCancellation()
+            if try await catalog.record(jobID: retryID, includeResult: false) == nil {
+                try await transport.registerUnpublishedJob(id: retryID, data: repairPayload)
+            }
+            try await catalog.acknowledgeWithRepair(qualityID: id, payload: repairPayload)
+        }
         else { try await catalog.transition(jobID: id, stage: .acknowledged) }
         return true
     }

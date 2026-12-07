@@ -1,0 +1,17 @@
+{
+  "disposition": "retained",
+  "encodedSHA256": "04f77ccf8e951391da174dc1461ee7b9998b7a9b86ced01a0f5442e4f92cc003",
+  "fixtureSHA256": "219f45e81868debd31b2d248fa6769facdae1f4b069212724421c18ae41ffbed",
+  "knownWordsFound": 3,
+  "qualitySeconds": 30.285,
+  "repairSeconds": 7.18,
+  "requiredWords": 3,
+  "sameQualityEvidence": true,
+  "samples": 48000,
+  "secondSpeakerModelLoaded": false,
+  "syntheticAudio": true,
+  "timedSpeakerTurns": 1,
+  "timedWords": 12,
+  "workerSourceCommit": "83fab1a959f82bc4c0054434749189f585060e2d",
+  "test": "Original authored AAC, MLX Whisper and pyannote quality, then a fresh worker running one ASR-only retry. Code-only Outlook adapter with an empty library. Offline M1 Max."
+}

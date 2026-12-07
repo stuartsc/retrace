@@ -233,6 +233,37 @@ final class CompanionFallbackTransportTests: XCTestCase {
         try await imported.close(); await second.close()
     }
 
+    func testAcknowledgingLocalQualityRetainsItsExactRetryInputsAcrossRestart() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let remote = LeaseRemote(), clock = TestClock(), execution = ExecutionProbe()
+        let first = fixture.transport(remote: remote, clock: clock) { root, id, admitted, admission in
+            try await admitted(); try admission(); execution.enter()
+            try fixture.writeResult(root: root, id: id)
+            return fixture.result
+        }
+        try await fixture.publish(first)
+        try await fixture.startFailover(first, remote: remote, clock: clock)
+        try await eventually { execution.entered && FileManager.default.fileExists(atPath: fixture.output.path) }
+        var retry = try CompanionWire.decode(CompanionJobRequest.self, data: fixture.request, limit: 768 * 1024)
+        retry.processingStage = .repair
+        retry.repairBaselineSHA256 = CompanionWire.digest(Data("working transcript".utf8))
+        retry.repairQualityEvidenceSHA256 = CompanionWire.digest(Data("authored exact speaker timings".utf8))
+        let bytes = try CompanionWire.encode(retry)
+        let cache = fixture.routing.appendingPathComponent("audio-results/authored-baseline")
+        try Data("authored private cache".utf8).write(to: cache)
+        try await first.retainLocalQualityInputs(qualityID: fixture.id, repair: bytes)
+        await first.close()
+        let second = fixture.transport(remote: remote, clock: clock) { _, _, _, _ in throw CompanionError.unavailable }
+        try await second.acknowledge(id: fixture.id, resultSHA256: CompanionWire.digest(fixture.result))
+        try await second.retainLocalQualityInputs(qualityID: fixture.id, repair: bytes)
+        XCTAssertEqual(try Data(contentsOf: cache), Data("authored private cache".utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.object.path))
+        let next = fixture.routing.appendingPathComponent("request-archive/\(CompanionWire.digest(bytes)).json")
+        XCTAssertEqual(try Data(contentsOf: next), bytes)
+        await second.close()
+    }
+
     func testAcknowledgementCancelsAndJoinsLocalReaderBeforeCollectingInputs() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.remove() }
