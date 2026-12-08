@@ -1,0 +1,157 @@
+{
+  "date": "2026-12-08",
+  "pairedRecordingAppBuild": "2612.8.1",
+  "timezone": "Australia/Brisbane",
+  "managedRole": "HTTPS receiver and primary quality worker",
+  "productCommit": "0e3f67699b14a1057de0a61bd4ff389f111fcd78",
+  "installedServiceCapsuleSHA256": "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a",
+  "previousServiceCapsuleSHA256": "30a629bd3172a28ece3fe73a60fa601eb89bd4681699778f49fd499e0c1c685e",
+  "offlinePrepared": {
+    "frozenSource": "0e3f67699b14a1057de0a61bd4ff389f111fcd78",
+    "capsule": "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a",
+    "changedProductFiles": [
+      "scripts/audio_worker/outlook_backend.py"
+    ],
+    "originalLaunchSettingsVerified": true,
+    "modelAndDependencyPinsIdentical": true
+  },
+  "separateIsolatedPhysicalHostInference": [
+    {
+      "phase": "complete",
+      "seconds": 11.13,
+      "capsule": "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a",
+      "frames": 171707,
+      "expectedWords": 32,
+      "recognisedWords": 32,
+      "exactAuthoredWords": true,
+      "timedWords": 32,
+      "allTimedWordsWithinCapture": true,
+      "negationAndPaymentRetained": true,
+      "speakerTurns": 1
+    },
+    {
+      "phase": "complete",
+      "seconds": 9.37,
+      "capsule": "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a",
+      "frames": 240000,
+      "expectedWords": 32,
+      "recognisedWords": 32,
+      "exactAuthoredWords": true,
+      "timedWords": 32,
+      "allTimedWordsWithinCapture": true,
+      "negationAndPaymentRetained": true,
+      "speakerTurns": 1
+    }
+  ],
+  "switch": {
+    "receiverStoppedUTC": "2026-12-08T01:37:18.520+00:00",
+    "bootstrappedUTC": "2026-12-08T01:37:18.555+00:00",
+    "readyUTC": "2026-12-08T01:38:06.211+00:00",
+    "jobsInFlightBefore": 0,
+    "acknowledgedBefore": 9,
+    "acknowledgedAfter": 9,
+    "priorArchivesVerified": 9,
+    "observedReadiness": [
+      [
+        "checking",
+        ""
+      ],
+      [
+        "ready",
+        ""
+      ]
+    ],
+    "ledgerSchemaAfter": 2,
+    "expiredAuthoredRequestPreserved": true
+  },
+  "productionAuthoredClips": {
+    "samePreviouslyRejectedRequest": {
+      "startedUTC": "2026-12-08T01:38:07.645+00:00",
+      "completedUTC": "2026-12-08T01:39:02.361+00:00",
+      "durationSeconds": 54.717,
+      "fixtureWAVSHA256": "271a49fc227c083978627f4ea436d4f5c155514542d9089390a6885182c3cd00",
+      "authoredAACSHA256": "10dc01053dcf222a25e9d6f4d1ecfcc3c39ad5e8faebff8d7a4ea4d5f96c09e6",
+      "sourceSamples": 171707,
+      "sampleRate": 16000,
+      "referenceWordCount": 32,
+      "recognisedWordCount": 32,
+      "wordErrors": 0,
+      "exactNormalisedWords": true,
+      "timedWords": 32,
+      "speakerTurns": 1,
+      "enrichmentSourceMatched": true,
+      "allTimedWordsWithinCapture": true,
+      "negatedInstructionRetained": true,
+      "grantedSeconds": 120,
+      "grantsIssued": 2,
+      "observedRunningWithEnforcedLease": true,
+      "priorExecutionAttempts": 2,
+      "successfulNewExecutions": 1,
+      "executionAttempts": 3,
+      "acknowledged": true,
+      "resultDigestReplayMatched": true,
+      "readinessHeartbeatAgeSeconds": 0.741,
+      "httpsTLSValidated": true,
+      "httpUnauthenticatedStatus": 401,
+      "laptopOriginatedTailnetConnection": true
+    },
+    "independentFull15SecondWindow": {
+      "startedUTC": "2026-12-08T01:39:03.353+00:00",
+      "completedUTC": "2026-12-08T01:41:09.262+00:00",
+      "durationSeconds": 125.909,
+      "fixtureWAVSHA256": "271a49fc227c083978627f4ea436d4f5c155514542d9089390a6885182c3cd00",
+      "authoredAACSHA256": "6d51031d81a13ec803dbad48ff8f0d018cdefe0657d24b250e0d30c9634615a5",
+      "sourceSamples": 240000,
+      "sampleRate": 16000,
+      "referenceWordCount": 32,
+      "recognisedWordCount": 32,
+      "wordErrors": 0,
+      "exactNormalisedWords": true,
+      "timedWords": 32,
+      "speakerTurns": 1,
+      "enrichmentSourceMatched": true,
+      "allTimedWordsWithinCapture": true,
+      "negatedInstructionRetained": true,
+      "grantedSeconds": 120,
+      "grantsIssued": 4,
+      "observedRunningWithEnforcedLease": true,
+      "priorExecutionAttempts": 0,
+      "successfulNewExecutions": 1,
+      "executionAttempts": 1,
+      "acknowledged": true,
+      "resultDigestReplayMatched": true,
+      "readinessHeartbeatAgeSeconds": 0.873,
+      "httpsTLSValidated": true,
+      "httpUnauthenticatedStatus": 401,
+      "laptopOriginatedTailnetConnection": true
+    }
+  },
+  "finalState": {
+    "readUTC": "2026-12-08T01:41:15+00:00",
+    "services": {
+      "receiver": {
+        "running": true,
+        "pinnedLink": true,
+        "installedConfigurationSHA256": "ed3a8409b0ece98843f2813047c2d2e5744f292ea8ac81cb566b2789a8a5e45d",
+        "priorConfigurationSHA256": "2a09c7c16501e96f825aefa45a7aecc174b938f3b68f41d2fcb6d0c2356bea05"
+      },
+      "worker": {
+        "running": true,
+        "pinnedLink": true,
+        "installedConfigurationSHA256": "b0deed36f63aa934c8224225e3250d5c8356c61a6711bd77c8e22c7d832a9dcf",
+        "priorConfigurationSHA256": "e79e708fb1b0e9caed71edffca96d8850dc82f8a272df4cbb5b67bf54171bf78"
+      }
+    },
+    "workerHealth": "ready",
+    "heartbeatAgeSeconds": 0.037,
+    "originalAcknowledgedRequestsAndResultsWithUnchangedSHA256": 8,
+    "serviceLedgerVersion": 2,
+    "queueCounts": {
+      "acknowledged": 11
+    },
+    "diskFreeBytes": 30774120448,
+    "desktopApplicationInstalled": false,
+    "recordingProcesses": 0
+  },
+  "qualityScope": "One authored Australian-English script with a single synthetic speaker and two durations. These results do not establish live preview latency or automatic speaker naming accuracy."
+}
