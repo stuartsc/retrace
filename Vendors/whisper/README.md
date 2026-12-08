@@ -44,9 +44,11 @@ On the M1 Max, CPU decoding requested zero shader compilations and two
 concurrent GPU contexts requested one. Eight authored windows produced the
 same text before and after the change on CPU, and separately on Metal.
 The [native receipt](tests/lazy-metal-validation.json) records the file hashes,
-words, timings and limits of the comparison. Windowed preview uses CPU by
-default. The independent `livePreviewMetalTrialEnabled` setting requests
-Metal for provisional windowed previews.
+words, timings and limits of the comparison. When both preview preferences
+are unset and the app includes a compatible `ggml-tiny.bin`, provisional
+windowed previews request Metal with that model. Without the bundled model,
+the default uses the configured model on CPU. An explicit decoder or model
+choice in Settings takes precedence.
 
 ## Rebuild the native libraries
 
