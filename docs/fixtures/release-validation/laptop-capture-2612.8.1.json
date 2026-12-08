@@ -1,0 +1,110 @@
+{
+  "hostRole": "Recording laptop, M1 Max",
+  "priorBuild": "2612.7.3",
+  "installedBuild": "2612.8.1",
+  "measuredAt": "2026-12-08T11:43:40.487+10:00",
+  "before": {
+    "measuredAt": "2026-12-08T11:37:23.642+10:00",
+    "microphoneCaptureEnabled": true,
+    "macAudioCaptureEnabled": false,
+    "recordingsFromThenRunningGenerationIn20MinuteLookback": {
+      "savedMicrophoneRecordings": 98,
+      "withCompletedText": 6,
+      "withPublishedDraftText": 1,
+      "withAnySavedWords": 7,
+      "currentRecordingStatusCounts": {
+        "needs_repair": 4,
+        "pending": 72,
+        "probable_silence": 14,
+        "rawRowUnavailable": 2,
+        "transcribed": 6
+      }
+    },
+    "latestSavedMicrophoneCoverageEnded": "2026-12-08T11:37:20.352+10:00",
+    "savedMacAudioRecordingsIn20MinuteLookback": 0
+  },
+  "restart": {
+    "lastPriorMicrophoneAAC": {
+      "recordingStart": "2026-12-08T11:39:25.422+10:00",
+      "recordingEnd": "2026-12-08T11:39:34.455+10:00",
+      "fileLastWritten": "2026-12-08T11:39:34.513+10:00",
+      "sampleRateHz": 16000,
+      "frames": 144523,
+      "bytes": 28102
+    },
+    "firstInstalledMicrophoneAAC": {
+      "recordingStart": "2026-12-08T11:39:40.416+10:00",
+      "recordingEnd": "2026-12-08T11:39:55.423+10:00",
+      "fileLastWritten": "2026-12-08T11:39:55.485+10:00",
+      "sampleRateHz": 16000,
+      "frames": 240117,
+      "bytes": 47854
+    },
+    "appleAudioFileHeaderConfirmedAACAtBothEdges": true,
+    "recordingGenerationChanged": true,
+    "sourceContinuityChanged": true,
+    "observedWallTimeGapMilliseconds": 5961,
+    "measurement": "Canonical recording start and registered frame count divided by sample rate, rounded to wall-clock milliseconds. Filesystem modification time is reported separately."
+  },
+  "after": {
+    "microphoneCaptureEnabled": true,
+    "macAudioCaptureEnabled": false,
+    "newMicrophone": {
+      "savedMicrophoneRecordings": 23,
+      "withCompletedText": 0,
+      "withPublishedDraftText": 0,
+      "withAnySavedWords": 0,
+      "currentRecordingStatusCounts": {
+        "pending": 23
+      }
+    },
+    "latestMicrophoneAAC": {
+      "recordingStart": "2026-12-08T11:43:20.535+10:00",
+      "recordingEnd": "2026-12-08T11:43:35.540+10:00",
+      "fileLastWritten": "2026-12-08T11:43:35.593+10:00",
+      "sampleRateHz": 16000,
+      "frames": 240085,
+      "bytes": 47610
+    },
+    "newMacAudioRecordings": 0,
+    "otherWallTimeGapsBetweenObservedMicrophoneFilesMilliseconds": [],
+    "firstRecordingWithAnySavedWordsBegan": null,
+    "savedTextScope": "Per recorded file, counting current saved nonempty words and excluding silence, hallucination and decode-error sentinels. The first recording timestamp refers to microphone coverage. The time taken to publish individual words was not measured."
+  },
+  "contentFreeLivePreviewStateChanges": [
+    {
+      "when": "2026-12-08T11:39:40.424+10:00",
+      "source": "microphone",
+      "state": "waitingForMicrophone"
+    },
+    {
+      "when": "2026-12-08T11:39:40.424+10:00",
+      "source": "system",
+      "state": "disabled"
+    },
+    {
+      "when": "2026-12-08T11:39:40.791+10:00",
+      "source": "microphone",
+      "state": "interrupted",
+      "reason": "discontinuity"
+    },
+    {
+      "when": "2026-12-08T11:39:40.852+10:00",
+      "source": "microphone",
+      "state": "windowedPreview"
+    }
+  ],
+  "processResourceObservation": {
+    "start": "2026-12-08T11:40:13.523+10:00",
+    "finish": "2026-12-08T11:41:13.857+10:00",
+    "measurementSeconds": 60.32,
+    "appCPUPercentOfOneCore": 46.37,
+    "maxSampledAppResidentMiB": 2072.4,
+    "observations": 13,
+    "scope": "Cumulative app process CPU time divided by elapsed monotonic time. Maximum resident memory sampled every five seconds. This single post-restart window excludes helper processes and does not establish energy, latency or matched performance."
+  },
+  "limits": [
+    "No phrase was elicited and no transcript text was retrieved. Spoken-word accuracy, native streaming, on-screen paint and speaker identification were not accepted by this check.",
+    "Mac audio was disabled in the saved capture choices across the restart."
+  ]
+}
