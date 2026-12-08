@@ -1,6 +1,14 @@
 # Local Live conversation update
 
-## Installed on both managed Macs on 8 December
+## Build 2612.8.1 on both managed Macs
+
+At 11:39 am Brisbane time on 8 December, the recording laptop reopened signed build `2612.8.1` in the background. The last microphone recording before this restart ended at 11:39:34.455. The first new one began at 11:39:40.416, leaving **5.961 seconds** of missing microphone coverage. Both files had valid AAC headers. The app also registered 37 new screen frames with video references by 11:42. The signed updater preserved the recording database and kept the previous signed app for rollback. [Running app and database checks](fixtures/release-validation/operational-install-2612.8.1.json) · [Microphone measurements](fixtures/release-validation/laptop-capture-2612.8.1.json)
+
+The companion started the matching quality worker at 11:37 am and reported ready at 11:38. It processed the same 10.73-second recording that had failed twice, then processed a separate full 15-second window. Each returned all 32 expected words with individual timings and one speaker turn. The quality results took 55 and 126 seconds over private HTTPS. All eight records present before this installation retained their original request and result hashes. [Companion verification](fixtures/release-validation/companion-install-2612.8.1.json)
+
+At installation, microphone capture was enabled and Mac-audio capture was off. The acceptance recordings sent to the companion were authored test material. Sending personal recordings and marker context is a separate choice in **Settings → Audio → Private companion**. The laptop used its local short-window preview. The app averaged 46.37% of one CPU core over a 60-second sample. Physical caption latency, accuracy of speaker names on real calls and sustained CPU use still need measurement. [Signed update, tests and rollback](local-worker-padding-update.md)
+
+## Initial installation of build 2612.7.3
 
 The companion receiver and worker were ready before the recording laptop restarted. Its previous eight completed jobs retained their original results. A test recording sent from the laptop over private HTTPS received a renewable lease and returned timed words and a speaker turn. The source for both installations is `dcf51c8`.
 
@@ -22,7 +30,9 @@ On 7 December 2026, the signed Live reader from source `5b2083c` was prepared as
 
 A private APFS rehearsal installed the actual signed pair, retried installation, restored the previous app and retried rollback. An authored SQLite recording retained its inode, timestamps, bytes and readable text. The old companion catalogue identity query and its V1 schema continued working with the added search tables. All six installer checks passed. A separate HFS+ rehearsal found that filesystem refused directory exchange. Preparation now detects that before a recorder is asked to quit. Installed speech latency, screen permissions and capture continuity still require observations after the live update. [Rehearsal receipt](fixtures/release-validation/local-reader-2612.7.1-rehearsal.json)
 
-## Operating the prepared update
+## Operating the earlier November-to-December update
+
+For the installed `2612.8.1` build, use the signed December pair and its recovery directory. [Current installation and recovery commands](local-worker-padding-update.md#app-only-install-and-recovery)
 
 Use the repair checkout and a Python 3.11 or later interpreter. The paths below apply to this laptop.
 

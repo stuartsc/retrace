@@ -1,0 +1,51 @@
+{
+  "operationalDate": "2026-12-08",
+  "previousBuild": "2612.7.3",
+  "laptop": {
+    "laptopBuild": "2612.8.1",
+    "sourceCommit": "0e3f67699b14a1057de0a61bd4ff389f111fcd78",
+    "packagedBinarySHA256": "058b633b858ec429dc3e752db14ee85b2e49e94fa02c260599d4fbcbbcd68b4b",
+    "infoPlistSHA256": "b0496e6b79e62c4408b8bdc7a7a4cadda0abbfad9870a66b8038d3e77b3dc167",
+    "workerModuleSHA256": "cc8d4883edbd717c15ba5b29dc2a291fab7ba6f154150435a7d7cbb143fc75aa",
+    "verifiedManifestFiles": 26,
+    "runningProcessMapsSignedExecutable": true,
+    "rollbackBundleVerified": true,
+    "nativeMachineCodeMatchesSignedPredecessor": true,
+    "originalQuitPreferenceRestored": true,
+    "recordingDatabaseMetadataPreservedDuringSwap": true,
+    "launchRequestedInBackground": true,
+    "utcTimes": {
+      "gracefulQuitRequested": "2026-12-08T01:39:34.392+00:00",
+      "oldProcessExited": "2026-12-08T01:39:34.947+00:00",
+      "signedAppExchanged": "2026-12-08T01:39:38.111+00:00",
+      "backgroundLaunchRequested": "2026-12-08T01:39:38.208+00:00",
+      "newProcessSeen": "2026-12-08T01:39:38.229+00:00"
+    }
+  },
+  "postRestartScreenCapture": {
+    "observedUTC": "2026-12-08T01:42:37.160+00:00",
+    "postRestartScreenFrameRowsObservedUpTo200": 37,
+    "framesWithVideoAndFrameReferences": 37,
+    "latestScreenFrameUTC": "2026-12-08T01:42:30.005+00:00",
+    "scope": "Count of saved screen frame rows, limited to 200. No images, OCR or app names read."
+  },
+  "companion": {
+    "deployment": "Existing managed HTTPS receiver and primary quality worker on the networked Mac.",
+    "sourceCommit": "0e3f67699b14a1057de0a61bd4ff389f111fcd78",
+    "capsuleSHA256": "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a",
+    "archivedPreExistingRequestsAndResultsPreserved": 8,
+    "authoredHTTPSJobsVerified": 2,
+    "authoredFixtureWords": 32,
+    "reference": "companion-install-2612.8.1.json"
+  },
+  "recordingCoverage": "laptop-capture-2612.8.1.json",
+  "selectionAtInstall": {
+    "microphone": true,
+    "macAudio": false,
+    "applicationCompanionKeychainItemPresent": false,
+    "personalMediaSentForAcceptance": false
+  },
+  "predecessorOperationalReceipt": "operational-install-2612.7.3.json",
+  "physicalFirstWordLatencyAndRealCallNamingVerified": false,
+  "matchedEnergyPerformanceRun": false
+}
