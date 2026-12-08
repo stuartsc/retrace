@@ -360,6 +360,82 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         #endif
     }
 
+    func testReadingOverlappingRecordingsShowsOnePassageAndTheAlternateEndingPlaysItsOwnAAC() async throws {
+        let store = UUID(), generation = UUID(), continuity = UUID()
+        let origin = Date().addingTimeInterval(-200)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("retrace-overlap-reading-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = AudioSegmentWriter(storageRoot: root)
+        var recordings: [AudioTranscription] = [], anchors: [Int64: ConversationAudioAnchor] = [:]
+        let scripts = ["Where is the envelope?", "Where is the envelope? The courier has it.", "The courier has it.",
+                       "Please label the transcript more than one.", "Transcripts more than once."]
+        for (index, words) in scripts.enumerated() {
+            let start = Int64([0, 160_080, 320_160, 1_600_000, 1_760_080][index])
+            let id = Int64(index + 1), count: Int64 = 240_080
+            let clip = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: start,
+                                               sampleCount: count, sampleRate: 16_000, approximateOrigin: origin)
+            let at = origin.addingTimeInterval(Double(start) / 16_000), end = at.addingTimeInterval(Double(count) / 16_000)
+            let path: String
+            if index == scripts.count - 1 {
+                let tone = (0..<Int(count)).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16_000) * 3_000) }
+                path = try await writer.writeFullBatch(audioData: tone.withUnsafeBytes { Data($0) }, timestamp: at, source: .microphone).filePath
+            } else { path = "audio/authored-\(id).m4a" }
+            recordings.append(.init(id: id, sessionID: nil, text: words, startTime: at, endTime: end, source: .microphone,
+                                    confidence: nil, createdAt: end, audioPath: path, batchAudioPath: path))
+            anchors[id] = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: clip,
+                                                              samples: start..<(start + count), recognisedRanges: []))
+        }
+        let page = AudioContextPage(entries: recordings.reversed(), nextCursor: nil)
+        let byID = Dictionary(uniqueKeysWithValues: recordings.map { ($0.id, $0) }), savedAnchors = anchors
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in page }, loadScreens: { _ in .init(rows: [], hasMore: false) },
+            readEntry: { byID[$0] }, readConversationSources: { _ in (store, savedAnchors) })
+        let evidence = EvidenceViewModel(client: .live(service: { throw EvidenceUnavailableReason.unsupported }))
+        let played = ReadingPlaybackWitness()
+        let playback = TranscriptAudioPlayback(resolve: { request in
+            await played.requested(request)
+            let clip = try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: root)
+            await played.resolved(clip)
+            return clip
+        }, isMuted: true)
+        let view = LiveContextWorkspaceView(model: model, evidence: evidence, playback: playback, isActive: true, isRecording: true,
+            validateScreen: { _ in false }, openEvidence: { _ in XCTFail("Reading a recording should stay in the conversation") })
+        _ = NSApplication.shared
+        let content = view.padding(16).environment(\.colorScheme, .dark)
+        #if DEBUG
+        let controller = NSHostingController(rootView: content.environment(\.observesTranscriptControlActions, true))
+        #else
+        let controller = NSHostingController(rootView: content)
+        #endif
+        let size = NSSize(width: 980, height: 660)
+        let window = HiddenTranscriptWindow(contentRect: .init(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.setContentSize(size)
+        defer {
+            model.setActive(false); playback.stop(reason: .closed); evidence.closeEvidence()
+            XCTAssertFalse(window.isVisible)
+            window.contentViewController = nil; window.close()
+        }
+        let surface = ReadingSurface(host: controller.view)
+        model.setActive(true)
+        await model.refresh(forceAfterJoin: true)
+        try await surface.wait("two conversation paragraphs represent five overlapping files") {
+            model.presentationReady && surface.conversationRows.count == 2
+        }
+        let words = try surface.words()
+        XCTAssertEqual(words.components(separatedBy: "where is the envelope").count - 1, 1, words)
+        XCTAssertEqual(words.components(separatedBy: "the courier has it").count - 1, 1, words)
+        XCTAssertTrue(words.contains("overlapping recordings") && words.contains("other ending") && words.contains("once"), words)
+        #if DEBUG
+        let ending = try XCTUnwrap(model.conversationReading.rows(live: []).flatMap(\.alternatives).first { $0.otherEnding != nil })
+        try surface.trigger("live-play-\(ending.passage.id)", in: window)
+        try await surface.wait("the alternate ending opens its separate AAC") { played.clip != nil }
+        XCTAssertEqual(played.requests.map(\.id), [5])
+        XCTAssertEqual(played.clip?.url.lastPathComponent, try XCTUnwrap(recordings.last?.audioPath).split(separator: "/").last.map(String.init))
+        #endif
+    }
+
     private func waitingRun(in model: LiveContextWorkspaceModel) -> String? {
         model.transcriptFeed.rows.compactMap { row -> String? in
             guard case .waiting(let run) = row, run.recordings.contains(where: { $0.id == ReadingFixture.pendingID }) else { return nil }
