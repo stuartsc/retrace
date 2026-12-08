@@ -1,0 +1,27 @@
+{
+  "debug": {
+    "buildAndTestElapsedSeconds": 633.79,
+    "failures": 0,
+    "fileLoggingDisabled": true,
+    "headlessValidation": true,
+    "logSHA256": "0530a169a3de69b64f22a1ccfa8477feba5e82886292f0adef27143f30e7f779",
+    "passedNonSkipped": 1986,
+    "processExit": 0,
+    "reportedTests": 2016,
+    "skipped": 30,
+    "unexpectedFailures": 0
+  },
+  "frozenSourceCleanAfterValidation": true,
+  "observedUTC": "2026-12-08T04:32:55Z",
+  "optimised": {
+    "architecture": "arm64",
+    "elapsedSeconds": 392.37,
+    "logSHA256": "083a088ad6c0265a2e71b6cc0d28bb39e298272db4f82d2d780efc4581791678",
+    "processExit": 0,
+    "rawExecutableSHA256": "515943420a9aa771e04e09a95bfb708456916e1ada68c7105d6691079f6be27a"
+  },
+  "releaseCandidateSignedOrInstalled": false,
+  "scope": "Clean headless debug and optimised validation of the corrected native Live preview source.",
+  "separatePrivateScratchForEachConfiguration": true,
+  "sourceCommit": "7f2b3d2732102612de89b3e7e385531dbae99a77"
+}
