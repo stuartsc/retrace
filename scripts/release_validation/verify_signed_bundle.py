@@ -111,8 +111,8 @@ def latency_update_sources(changes):
                       "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift",
                       "UI/Views/Settings/LivePreviewDecoderSettingsView.swift"}
     validation = ("docs/", "App/Tests/", "UI/Tests/", "scripts/release_validation/", "scripts/live_preview_benchmark/")
-    native = sorted(path for path in changes if not path.startswith(validation)
-                    and path not in {"README.md", "CHANGELOG.md", "UI/AGENTS.md"})
+    documentation = {"README.md", "CHANGELOG.md", "UI/AGENTS.md", "Vendors/whisper/README.md"}
+    native = sorted(path for path in changes if not path.startswith(validation) and path not in documentation)
     require(set(native) <= allowed_native and {"App/Audio/WhisperConfigLoader.swift", "App/ResourceProcessingPolicy.swift"} <= set(native),
             "A source outside the verified Live preview and presentation changes differs from 2612.8.1")
     return native

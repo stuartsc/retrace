@@ -7,7 +7,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
     def testCompatibleRollbackRequiresTheSameSchemasPrivacyAndWorkerContracts(self):
         live = ["App/Audio/WhisperConfigLoader.swift", "App/ResourceProcessingPolicy.swift",
                 "UI/ViewModels/LiveContextWorkspaceModel.swift"]
-        validated = live + ["UI/Tests/LiveContextWorkspaceTests.swift", "CHANGELOG.md",
+        validated = live + ["UI/Tests/LiveContextWorkspaceTests.swift", "CHANGELOG.md", "Vendors/whisper/README.md",
                             "scripts/live_preview_benchmark/run_signed.py"]
         self.assertEqual(latency_update_sources(validated), sorted(live))
         for path in ("Database/Migrations/V39_NewContract.swift", "App/AudioPrivacyController.swift",
