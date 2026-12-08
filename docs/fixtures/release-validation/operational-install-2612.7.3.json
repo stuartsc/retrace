@@ -1,0 +1,36 @@
+{
+  "installedLocalDate": "2026-12-08",
+  "build": "2612.7.3",
+  "previousBuild": "2611.13.2",
+  "sourceCommit": "dcf51c81ab0909f9a4324fd7b08d2f5bc26f0a43",
+  "installation": "Developer ID signed recording application on the laptop and private receiver and quality worker on the companion Mac.",
+  "installedExecutableSHA256": "953ec5a2b43a98a852f320ac484d20cd11b18e93986ce3d42af6b046c05f2f65",
+  "signedInfoPlistSHA256": "bceffcc11828f48a67ac9394c4d209de7b275215294d33c12f904d8a25b5cd0c",
+  "previousExecutableSHA256InPreparedRecovery": "a8dda3648d2e2d48016043b68b20b2b455926f465c31ba127ee9e4cab3255200",
+  "actualRunningProcessVnodeMatchesSignedBinary": true,
+  "gracefulNormalQuit": true,
+  "originalQuitPreferenceRestored": true,
+  "launchedWithoutRequestingFocus": true,
+  "utcTimes": {
+    "gracefulQuitRequested": "2026-12-08T01:20:49.934+00:00",
+    "oldProcessExited": "2026-12-08T01:20:51.356+00:00",
+    "signedAppExchanged": "2026-12-08T01:20:53.051+00:00",
+    "backgroundLaunchRequested": "2026-12-08T01:20:53.116+00:00",
+    "newProcessSeen": "2026-12-08T01:20:53.132+00:00"
+  },
+  "updater": {
+    "readerInstalled": true,
+    "changed": true,
+    "originalAtAlternate": true,
+    "databaseMetadataUnchanged": true
+  },
+  "appProcessResourceCheck": {
+    "durationSeconds": 30.06,
+    "appCPUPercentOfOneCore": 102.5,
+    "peakSampledResidentMiB": 3323.1,
+    "scope": "Short passive installation check, application process only. No matched workload or energy measurement."
+  },
+  "laptopCaptureObservation": "laptop-capture-2612.7.3.json",
+  "companionVerification": "companion-install-2612.7.3.json",
+  "scope": "Private operational installation. Physical end-to-end caption latency, identified speakers on real calls, and three matched hour-long comparisons remain open. No historical deletion or codec conversion was requested."
+}

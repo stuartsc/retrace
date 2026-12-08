@@ -1,14 +1,14 @@
 # Live conversation delivery
 
-7 December 2026
+8 December 2026
 
 The first release must show words from the microphone and permitted Mac audio
 while recording continues. A broken quality worker or a long transcription
 queue must not delay either preview. Speaker-labelled history is independently switchable. Recent erasure and verified-blank storage have separate opt-ins. Floating captions and vocabulary hints are optional.
 
-The audio repair has three separate release decisions. The results on this page describe the repair branch. Build 2611.13.2 is installed on Stuart's Mac.
+**Installed on 8 December.** The recording laptop runs `2612.7.3` and the companion Mac runs its matching worker. The first new microphone recording started at 11:20:54 Brisbane time, 5.09 seconds after the last recording from the previous version ended. The remote receiver and worker accepted an authored recording, issued a lease and returned timed words. [Installation record](local-live-reader-update.md)
 
-**7 December signed candidate `2612.7.3`.** The app and its staged companion worker contain the same source revision, `dcf51c8`. The app signature, entitlements and bundled 77.7 MB optional preview model were verified. The installed laptop app and running companion still use their earlier releases. [Signature and exact source](fixtures/release-validation/integrated-live-2612.7.3-signing.json)
+**7 December signed candidate `2612.7.3`.** The app and its staged companion worker contain the same source revision, `dcf51c8`. The app signature, entitlements and bundled 77.7 MB optional preview model were verified before installation. [Signature and exact source](fixtures/release-validation/integrated-live-2612.7.3-signing.json)
 
 The clean debug suite reported 2,012 Swift tests, 28 skipped and zero failures. All 247 Python checks passed. An independent optimised build passed signing. During compilation an older Swift process continued after its build had stopped. Its 109 intermediate files were removed before the final app target began. The signer verified that the new build regenerated all 107 app object files and four module files. The local quality worker also passed a real inference check with its locked runtime. The private APFS update rehearsal installed the signed app, protected held and erased history from an unsafe rollback, then restored the November app on a disposable library. The prepared recovery copy occupies 146.6 MiB. [Full validation and source manifest](fixtures/release-validation/integrated-validation-2612.7.3.json) · [Installation and rollback rehearsal](fixtures/release-validation/integrated-live-2612.7.3-rehearsal.json)
 
@@ -17,7 +17,7 @@ In the headless replay, the packaged model produced both microphone and both Mac
 | Release | What Stuart can expect from the candidate | What still needs delivery or measurement |
 |---|---|---|
 | Live conversation | Both permitted tracks can produce words while the quality worker is offline. Live and the optional captions panel share revisions. | Physical first-paint latency, open-speaker double-talk and panel exclusion across displays and Spaces need a supervised run. |
-| Speaker-labelled history | A quality pass returns timed speaker turns. A targeted retry can improve uncertain wording. The same paragraph keeps manual edits and playback. | Automatic names need verified results with enrolled and unknown voices across microphone, calls and Bluetooth. The networked worker needs its new release. |
+| Speaker-labelled history | A quality pass returns timed speaker turns. A targeted retry can improve uncertain wording. The same paragraph keeps manual edits and playback. | Automatic names need verified results with enrolled and unknown voices across microphone, calls and Bluetooth. |
 | Privacy and storage | A reversible five-minute hold precedes confirmation. Retained audio at each boundary is verified sample by sample. New digitally silent recordings can share disk blocks. | Two-Mac erasure under the installed identities and physical playback still need acceptance. Current history has no original per-channel readings to prove silence. |
 
 The speaker test used two enrolled Australian readers and two unfamiliar readers. At the preselected naming threshold, the corrected worker recognised the right voice on 13 of 13 eligible studio clips, 12 of 13 simulated VoIP clips and three of 13 narrowband telephone clips. It assigned no name to the 12 unfamiliar clips in each condition. The narrowband result misses the 75% recall requirement. Suggested names and manual corrections remain available. [Held-out speaker measurements](fixtures/release-validation/public-speaker-matching-20261207.json)

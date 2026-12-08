@@ -1,6 +1,20 @@
 # Local Live conversation update
 
-Build `2612.7.3` from `dcf51c8` is prepared for this laptop. Its signed package passed installation and rollback on private APFS history. Held and erased intervals kept the privacy-aware app in place. Cancelling the hold permitted the original November app to return. All 13 updater tests passed, including rejecting a signing receipt relabelled for a different build. The prepared recovery directory uses 146.6 MiB. The final status check found build `2611.13.2` still installed. [Signing receipt](fixtures/release-validation/integrated-live-2612.7.3-signing.json) · [Rehearsal and preparation](fixtures/release-validation/integrated-live-2612.7.3-rehearsal.json)
+## Installed on both managed Macs on 8 December
+
+The companion receiver and worker were ready before the recording laptop restarted. Its previous eight completed jobs retained their original results. A test recording sent from the laptop over private HTTPS received a renewable lease and returned timed words and a speaker turn. The source for both installations is `dcf51c8`.
+
+The laptop quit normally at 11:20:51 Brisbane time and launched `2612.7.3` in the background at 11:20:53. The running process mapped the verified executable. The updater checked the recording database before and after exchanging the app bundles. The previous signed app remains in the private recovery directory. For this restart Retrace used its ordinary Quit option and then restored the existing confirmation preference. [Installed app, signature and timing](fixtures/release-validation/operational-install-2612.7.3.json)
+
+The final microphone recording from the earlier build ended at 11:20:49.735. The new build began its first microphone recording at 11:20:54.828. Its first AAC contained 240,117 frames at 16 kHz and was saved at 11:21:09.857. The coverage gap was **5.093 seconds**. Mac audio was switched off at installation. The microphone entered local short-window preview. [Laptop capture measurements](fixtures/release-validation/laptop-capture-2612.7.3.json) · [Companion installation and speech check](fixtures/release-validation/companion-install-2612.7.3.json)
+
+By 11:31 the new build had saved 60 microphone recordings. Three had completed text and a fourth had saved draft words. Retrace paused preview for 7.27 seconds under resource pressure and resumed it. The saved microphone audio covered that entire pause. The running app averaged 94.24% of one CPU core from 11:23:45 to 11:24:45. Its peak sampled resident memory in that minute was 3,119.9 MiB. These checks measure persistence and resource use. On-screen word latency and matched performance measurements remain open.
+
+A second test on the companion exposed a defect on a 10.73-second recording. The worker recognised 32 words, then rejected them because its speaker model returned an extra 34-millisecond turn beyond the end of the audio. The same words in a full 15-second window passed. The companion receipt records both outcomes.
+
+## Preparation and earlier rehearsals
+
+Build `2612.7.3` from `dcf51c8` was prepared for this laptop on 7 December. Its signed package passed installation and rollback on private APFS history. Held and erased intervals kept the privacy-aware app in place. Cancelling the hold permitted the original November app to return. All 13 updater tests passed, including rejecting a signing receipt relabelled for a different build. The prepared recovery directory used 146.6 MiB. The final preparation check found build `2611.13.2` still installed. [Signing receipt](fixtures/release-validation/integrated-live-2612.7.3-signing.json) · [Rehearsal and preparation](fixtures/release-validation/integrated-live-2612.7.3-rehearsal.json)
 
 The integrated candidate `2612.7.2` from `1b4343f` passed a signed APFS install and rollback rehearsal on 7 December. The installer refused to return to November while a fixture privacy hold or confirmed erasure was present. Cancelling the hold permitted rollback to the original signed bundle. The prepared recovery directory used 72.3 MiB. Its status check found the November build still installed. [Integrated rehearsal and preparation](fixtures/release-validation/integrated-live-2612.7.2-rehearsal.json)
 

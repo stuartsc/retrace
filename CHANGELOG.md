@@ -1,8 +1,12 @@
 # Updates and changelog
 
-Last updated 7 December 2026.
+Last updated 8 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Local trial · 8 December 2026 · 2612.7.3
+
+Installed the signed conversation reader on the recording laptop and activated the matching worker on the companion Mac. The laptop resumed recording after 5.09 seconds of missing microphone coverage. The companion preserved its eight acknowledged jobs and returned timed words for an authored recording over the private connection. [Deployment and recording checks](docs/local-live-reader-update.md)
 
 ## Unreleased
 
