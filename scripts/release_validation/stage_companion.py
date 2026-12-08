@@ -190,6 +190,48 @@ def validate(capsule, *, allow_working=False):
     return manifest
 
 
+def configuration_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def installed_configuration(target, service, *, managed_release=OLD_RELEASE):
+    original = target.lstat()
+    source = target
+    if stat.S_ISLNK(original.st_mode):
+        require(re.fullmatch(r"[a-f0-9]{64}", managed_release), "Invalid managed release")
+        managed = private(private(service / "launchd") / managed_release) / target.name
+        require(
+            original.st_uid == os.getuid() and original.st_nlink == 1
+            and target.readlink() == managed
+            and managed.resolve(strict=True) == managed,
+            "Unexpected launch agent link",
+        )
+        source = managed
+    info = source.lstat()
+    limit = 64 * 1024
+    require(
+        stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+        and info.st_nlink == 1 and not (info.st_mode & 0o022)
+        and 0 < info.st_size <= limit,
+        "Unexpected launch agent file",
+    )
+    identity = configuration_identity(info)
+    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as reader:
+        require(configuration_identity(os.fstat(reader.fileno())) == identity,
+                "Launch agent changed before reading")
+        data = reader.read(limit + 1)
+        require(len(data) == info.st_size
+                and configuration_identity(os.fstat(reader.fileno())) == identity
+                and configuration_identity(source.lstat()) == identity
+                and source.resolve(strict=True) == source
+                and configuration_identity(target.lstat()) == configuration_identity(original)
+                and (source == target or target.readlink() == source),
+                "Launch agent changed while reading")
+    return data
+
+
 def prepare_on_host(capsule, expected, user, minimum_free=RESERVE):
     """Create a new release and save original/proposed service settings. Never touch the running service."""
     require(
@@ -223,10 +265,7 @@ def prepare_on_host(capsule, expected, user, minimum_free=RESERVE):
     for suffix, (mode, checksum) in AGENTS.items():
         label = "com.retrace.companion-" + suffix
         target = user / "Library/LaunchAgents" / (label + ".plist")
-        require(
-            target.is_file() and not target.is_symlink(), "Unexpected launch agent path"
-        )
-        original = target.read_bytes()
+        original = installed_configuration(target, service)
         require(
             sha(original) == checksum,
             "Launch agent changed since the read-only inventory",

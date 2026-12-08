@@ -3,6 +3,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 import plistlib
+import os
 
 import stage_companion as release
 import stage_worker_wheels as wheels
@@ -28,6 +29,82 @@ class CompanionReleaseTests(TestCase):
         module.write_bytes(b"# different payload")
         with self.assertRaisesRegex(ValueError, "differ"):
             release.validate(capsule, allow_working=True)
+
+    def test_only_owned_exact_versioned_launch_agent_link_is_accepted(self):
+        service = self.private(self.root / "service")
+        releases = self.private(service / "launchd")
+        old = self.private(releases / release.OLD_RELEASE)
+        agent = self.private(self.root / "agents") / "com.retrace.companion-worker.plist"
+        managed = old / agent.name
+        managed.write_bytes(b"pinned configuration")
+        agent.symlink_to(managed)
+        self.assertEqual(release.installed_configuration(agent, service), managed.read_bytes())
+        agent.unlink()
+        other = self.root / "same-bytes-elsewhere"
+        other.write_bytes(managed.read_bytes())
+        agent.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "Unexpected launch agent link"):
+            release.installed_configuration(agent, service)
+        agent.unlink()
+        agent.symlink_to(managed)
+        managed.unlink()
+        managed.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "Unexpected launch agent link"):
+            release.installed_configuration(agent, service)
+
+    def test_launch_agent_inode_substitution_before_open_is_refused(self):
+        agent = self.root / "agent.plist"
+        other = self.root / "new.plist"
+        agent.write_bytes(b"original")
+        other.write_bytes(b"original")
+        open_file = os.open
+
+        def substitute(path, flags):
+            other.replace(path)
+            return open_file(path, flags)
+
+        with patch.object(release.os, "open", side_effect=substitute):
+            with self.assertRaisesRegex(ValueError, "changed before reading"):
+                release.installed_configuration(agent, self.root)
+
+    def test_link_replaced_during_read_is_refused(self):
+        service = self.private(self.root / "service")
+        managed = self.private(self.private(service / "launchd") / release.OLD_RELEASE)
+        agent = self.root / "agent.plist"
+        file = managed / agent.name
+        file.write_bytes(b"original")
+        agent.symlink_to(file)
+        wrong = self.root / "other.plist"
+        wrong.write_bytes(b"original")
+        replacement = self.root / "different-link"
+        replacement.symlink_to(wrong)
+        real_fstat = os.fstat
+        calls = 0
+
+        def change_link(fd):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                replacement.replace(agent)
+            return real_fstat(fd)
+
+        with patch.object(release.os, "fstat", side_effect=change_link):
+            with self.assertRaisesRegex(ValueError, "changed while reading"):
+                release.installed_configuration(agent, service)
+
+    def test_excessively_large_writable_and_multiply_linked_files_are_refused(self):
+        agent = self.root / "agent.plist"
+        agent.write_bytes(b"x" * 65537)
+        with self.assertRaisesRegex(ValueError, "Unexpected launch agent file"):
+            release.installed_configuration(agent, self.root)
+        agent.write_bytes(b"x")
+        agent.chmod(0o620)
+        with self.assertRaisesRegex(ValueError, "Unexpected launch agent file"):
+            release.installed_configuration(agent, self.root)
+        agent.chmod(0o600)
+        os.link(agent, self.root / "another-link")
+        with self.assertRaisesRegex(ValueError, "Unexpected launch agent file"):
+            release.installed_configuration(agent, self.root)
 
     def test_old_receiver_launch_agents_are_backed_up_without_touching_data(self):
         account = self.private(self.root / "private-account")
