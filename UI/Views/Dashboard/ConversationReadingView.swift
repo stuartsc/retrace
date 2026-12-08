@@ -241,6 +241,35 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if !passage.alternatives.isEmpty {
+                ForEach(passage.alternatives) { alternate in
+                    if let ending = alternate.otherEnding {
+                        HStack(spacing: 8) {
+                            Text("Other ending").foregroundStyle(.secondary)
+                            Text(ending).textSelection(.enabled)
+                            Spacer(minLength: 4)
+                            rowActions(alternate.passage).foregroundStyle(.secondary)
+                        }
+                        .font(.callout)
+                    }
+                }
+                DisclosureGroup("Overlapping recordings (\(passage.alternatives.count))") {
+                    ForEach(passage.alternatives) { alternate in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Text(alternate.passage.startedAt, format: .dateTime.hour().minute().second())
+                                Spacer(minLength: 4)
+                                if alternate.otherEnding == nil { rowActions(alternate.passage) }
+                            }
+                            .font(.caption).foregroundStyle(.secondary)
+                            Text(alternate.passage.text).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+                .font(.callout).padding(.top, 3)
+            }
         }
         .padding(.vertical, 9)
         .accessibilityElement(children: .contain)

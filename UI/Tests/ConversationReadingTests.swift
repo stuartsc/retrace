@@ -80,6 +80,113 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertFalse(PreparedTranscriptProjection.sameClockOrigin(stored.addingTimeInterval(0.001), source.approximateOrigin))
     }
 
+    func testOverlappingUntimedLeadingAndTrailingRecordingsReadOnceWithEveryOriginalAction() throws {
+        let left = try window(1, at: 0, text: "Where is the envelope?")
+        let centre = try window(2, at: 160_080, text: "Where is the envelope? The courier has it.")
+        let right = try window(3, at: 320_160, text: "THE COURIER has it!")
+        let initially = readWindows([left])
+        let initialSlot = try XCTUnwrap(initially.rows(live: []).only?.id)
+        let twoFiles = readWindows([centre, left], previous: initially)
+        XCTAssertEqual(twoFiles.rows(live: []).only?.id, initialSlot)
+        XCTAssertEqual(twoFiles.recordingPassageIDs, [left.row.id: initialSlot, centre.row.id: initialSlot])
+        let page = readWindows([right, centre, left], previous: twoFiles)
+        let rows = page.rows(live: [])
+        XCTAssertEqual(rows.count, 1)
+        let passage = try XCTUnwrap(rows.first)
+        XCTAssertEqual(passage.text, centre.row.text)
+        XCTAssertEqual(passage.item?.recording, centre.row)
+        XCTAssertEqual(passage.alternatives.map { $0.passage.item?.recording }, [left.row, right.row])
+        XCTAssertTrue(passage.alternatives.allSatisfy { $0.otherEnding == nil })
+        XCTAssertEqual(passage.id, initialSlot)
+        XCTAssertEqual(Set([passage.id] + passage.alternatives.map(\.id)).count, 3)
+        XCTAssertEqual(page.recordingPassageIDs, [left.row.id: initialSlot, centre.row.id: initialSlot, right.row.id: initialSlot])
+        // A withdrawn underlying record never survives via a stale grouping or reused view identity.
+        let refreshed = readWindows([right, centre], previous: page).rows(live: [])
+        XCTAssertEqual(refreshed.only?.alternatives.only?.passage.item?.recording, right.row)
+        XCTAssertFalse(refreshed.flatMap(\.alternatives).contains { $0.passage.item?.recording == left.row })
+        XCTAssertTrue(rows.first?.traceID == nil)
+    }
+
+    func testAlternativeEndingRemainsVisibleAndPlaysItsOwnFile() throws {
+        let earlier = try window(7, at: 0, text: "Please file each receipt and copy the transcript more than one.")
+        let later = try window(8, at: 160_080, text: "Transcripts more than once.")
+        let passage = try XCTUnwrap(readWindows([later, earlier]).rows(live: []).only)
+        XCTAssertEqual(passage.text, earlier.row.text)
+        let alternative = try XCTUnwrap(passage.alternatives.only)
+        XCTAssertEqual(alternative.otherEnding, "once.")
+        XCTAssertEqual(alternative.passage.text, later.row.text)
+        XCTAssertEqual(alternative.passage.item?.recording?.audioPath, later.row.audioPath)
+        XCTAssertNotEqual(alternative.passage.item?.recording?.audioPath, passage.item?.recording?.audioPath)
+    }
+
+    func testIndependentOrAmbiguousSpeechRemainsInTheConversation() throws {
+        let a = "Where is the envelope?", b = "The courier has it."
+        let left = try window(1, at: 0, text: a)
+        let centre = try window(2, at: 160_080, text: a + " " + b)
+        let right = try window(3, at: 320_160, text: b)
+        for other in [
+            try window(4, at: 320_160, text: b, track: .system),
+            try window(4, at: 320_160, text: b, storeID: UUID()),
+            try window(4, at: 320_160, text: b, continuity: UUID()),
+            try window(4, at: 320_160, text: b, clockShift: 1),
+            try window(4, at: 320_161, text: b),
+            try window(4, at: 320_160, text: b, pass: 2)
+        ] {
+            let rows = readWindows([other, centre, left]).rows(live: [])
+            XCTAssertEqual(rows.count, 2)
+            XCTAssertTrue(rows.contains { $0.item?.recording == other.row && $0.alternatives.isEmpty })
+        }
+        let repeated = try window(5, at: 160_080, text: a + " " + a + " " + b)
+        let rows = readWindows([right, repeated, left]).rows(live: [])
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertTrue(rows.contains { $0.item?.recording == left.row && $0.alternatives.isEmpty })
+        let sameWords = try window(5, at: 160_080, text: a)
+        XCTAssertEqual(readWindows([sameWords, left]).rows(live: []).count, 2)
+        let disputed = try window(6, at: 160_080, text: "The other shop opens.")
+        XCTAssertEqual(readWindows([disputed, left]).rows(live: []).count, 2)
+        let prefix = try window(7, at: 0, text: "Yes, yes, yes, yes.")
+        let longer = try window(8, at: 160_080, text: "Yes, yes, yes, yes. Let's go.")
+        XCTAssertEqual(readWindows([longer, prefix]).rows(live: []).count, 2)
+        let leftWithUniqueWords = try window(9, at: 0, text: "Ring the bell. " + a)
+        XCTAssertEqual(readWindows([centre, leftWithUniqueWords]).rows(live: []).count, 2)
+    }
+
+    func testIdenticalTimedWordsRequireTheSameOriginalSamples() throws {
+        let first = try window(1, at: 0, text: "Yes.", timed: 182_000..<192_000)
+        let repeated = try window(2, at: 160_080, text: "Yes.", timed: 195_000..<205_000)
+        XCTAssertEqual(readWindows([repeated, first]).rows(live: []).count, 2)
+        let same = try window(2, at: 160_080, text: "YES", timed: 182_000..<192_000)
+        let single = try XCTUnwrap(readWindows([same, first]).rows(live: []).only)
+        XCTAssertEqual(single.alternatives.only?.passage.item?.recording, same.row)
+        // A concurrent live line at different samples stays separately readable.
+        let live = preview("Yes.", 194_000..<205_000)
+        XCTAssertEqual(readWindows([same, first]).rows(live: [live]).count, 2)
+    }
+
+    private typealias Window = (row: AudioTranscription, anchor: ConversationAudioAnchor)
+
+    private func window(_ id: Int64, at start: Int64, text: String, track: AudioSource = .microphone,
+                        storeID: UUID? = nil, continuity: UUID? = nil, clockShift: TimeInterval = 0,
+                        pass: Int = 1, timed: Range<Int64>? = nil) throws -> Window {
+        let clip = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: continuity ?? source.continuityID,
+            startSample: start, sampleCount: 240_080, sampleRate: source.sampleRate,
+            approximateOrigin: source.approximateOrigin.addingTimeInterval(clockShift))
+        let range = timed ?? start..<(start + clip.sampleCount)
+        let at = clip.approximateOrigin.addingTimeInterval(Double(range.lowerBound) / Double(clip.sampleRate))
+        let end = clip.approximateOrigin.addingTimeInterval(Double(range.upperBound) / Double(clip.sampleRate))
+        let path = "audio/authored-window-\(id).m4a"
+        let row = AudioTranscription(id: id, sessionID: nil, text: text, startTime: at, endTime: end, source: track,
+                                     confidence: nil, createdAt: at, audioPath: path, batchAudioPath: path, transcriptionPass: pass)
+        let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: storeID ?? store, source: track, identity: clip,
+                                                         samples: range, recognisedRanges: timed.map { [$0] } ?? []))
+        return (row, anchor)
+    }
+
+    private func readWindows(_ windows: [Window], previous: ConversationReading? = nil) -> ConversationReading {
+        ConversationReading(feed: .init(items: windows.map { .recording($0.row) }),
+            anchors: Dictionary(uniqueKeysWithValues: windows.map { ($0.row.id, $0.anchor) }), previous: previous)
+    }
+
     func testLocalQualityAndManualSpeakerRevisionKeepOneHistoryPassage() throws {
         let input = recording(5, "Go to the pier.")
         let local = recording(6, "Go to the pier, please.", pass: 3)
@@ -122,4 +229,8 @@ final class ConversationReadingTests: XCTestCase {
               createdAt: source.approximateOrigin, audioPath: "audio/fixture.m4a", batchAudioPath: "audio/fixture.m4a",
               transcriptionPass: pass)
     }
+}
+
+private extension Collection {
+    var only: Element? { count == 1 ? first : nil }
 }

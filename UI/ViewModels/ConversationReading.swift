@@ -11,12 +11,20 @@ struct ConversationPassage: Identifiable {
     let speaker: String?
     let item: LiveTranscriptItem?
     let traceID: UUID?
+    var alternatives: [ConversationAlternative] = []
     var isLive: Bool { item == nil }
 
     fileprivate func identified(by id: String) -> Self {
         .init(id: id, startedAt: startedAt, source: source, text: text,
-              speaker: speaker, item: item, traceID: traceID)
+              speaker: speaker, item: item, traceID: traceID, alternatives: alternatives)
     }
+}
+
+struct ConversationAlternative: Identifiable {
+    let passage: ConversationPassage
+    let anchor: ConversationAudioAnchor
+    let otherEnding: String?
+    var id: String { passage.id }
 }
 
 /// Only the few live insertions change as the recogniser revises its words.
@@ -100,10 +108,13 @@ final class ConversationReading {
     init(feed: LiveTranscriptFeed = .init(), anchors: [Int64: ConversationAudioAnchor] = [:],
          previous: ConversationReading? = nil, restoredPassageIDs: [Int64: String] = [:]) {
         recentPreviews = previous?.recentPreviews ?? []
-        saved = Self.highestRevisions(feed.items.compactMap { Self.passage($0, anchors: anchors) })
+        saved = Self.groupOverlappingRecordings(Self.highestRevisions(feed.items.compactMap { Self.passage($0, anchors: anchors) }))
         for index in saved.indices {
             let item = saved[index]
             byItem[item.canonicalID] = index
+            for alternative in item.passage.alternatives {
+                if let itemID = alternative.passage.item?.id { byItem[itemID] = index }
+            }
             guard let anchor = item.anchor else { continue }
             let key = ConversationBounds(anchor)
             byRecording[key, default: []].append(index)
@@ -121,6 +132,11 @@ final class ConversationReading {
             var inherited = previous.flatMap { Self.predecessor(of: item, previous: $0) }
             if let row = item.passage.item?.recording, let restored = restoredPassageIDs[row.id] {
                 inherited = restored
+            } else if inherited == nil {
+                let priorSlots = Set(item.passage.alternatives.compactMap { alternate in
+                    alternate.passage.item?.recording.flatMap { restoredPassageIDs[$0.id] }
+                })
+                if priorSlots.count == 1 { inherited = priorSlots.first }
             }
             if inherited == nil, let anchor = item.anchor {
                 let certain = earlier[index]?.map(\.1) ?? []
@@ -141,12 +157,35 @@ final class ConversationReading {
         paragraphIndices = Dictionary(uniqueKeysWithValues: paragraphs.indices.map { (paragraphs[$0].id, $0) })
         for passage in paragraphs {
             if let row = passage.item?.recording { recordingPassageIDs[row.id] = passage.id }
+            for alternative in passage.alternatives {
+                if let row = alternative.passage.item?.recording { recordingPassageIDs[row.id] = passage.id }
+            }
         }
     }
 
     private struct LocatedPassage: Hashable {
         let recording: ConversationBounds
         let samples: Range<Int64>
+    }
+
+    private static func groupOverlappingRecordings(_ source: [SavedPassage]) -> [SavedPassage] {
+        let recordings = source.indices.compactMap { index in
+            ConversationRecordingOverlap.Recording(index: index, row: source[index].passage.item?.recording,
+                                                   anchor: source[index].anchor)
+        }
+        let groups = ConversationRecordingOverlap.groups(in: recordings)
+        guard !groups.isEmpty else { return source }
+        var rows = source, folded = Set<Int>()
+        for (primary, alternatives) in groups {
+            for alternative in alternatives {
+                let original = source[alternative.index]
+                guard let anchor = original.anchor else { continue }
+                let passage = original.passage.identified(by: "alternative:" + original.canonicalID)
+                rows[primary].passage.alternatives.append(.init(passage: passage, anchor: anchor, otherEnding: alternative.otherEnding))
+                folded.insert(alternative.index)
+            }
+        }
+        return rows.indices.compactMap { folded.contains($0) ? nil : rows[$0] }
     }
 
     /// The local refiner and the speaker worker can publish independently. A
@@ -186,13 +225,22 @@ final class ConversationReading {
     }
 
     private static func predecessor(of item: SavedPassage, previous: ConversationReading) -> String? {
-        if let index = previous.byItem[item.canonicalID] {
-            if let current = item.anchor, let old = previous.saved[index].anchor {
+        func earlierSlot(for id: String, anchor: ConversationAudioAnchor?) -> String? {
+            guard let index = previous.byItem[id] else { return nil }
+            let prior = previous.saved[index]
+            let priorAnchor = prior.canonicalID == id ? prior.anchor :
+                prior.passage.alternatives.first(where: { $0.passage.item?.id == id })?.anchor
+            if let current = anchor, let old = priorAnchor {
                 guard ConversationBounds(current) == ConversationBounds(old),
                       PreparedTranscriptProjection.sameClockOrigin(current.identity.approximateOrigin, old.identity.approximateOrigin) else { return nil }
             }
-            return previous.saved[index].passage.id
+            return prior.passage.id
         }
+        if let slot = earlierSlot(for: item.canonicalID, anchor: item.anchor) { return slot }
+        let priorSlots = Set(item.passage.alternatives.compactMap { alternative in
+            alternative.passage.item.flatMap { earlierSlot(for: $0.id, anchor: alternative.anchor) }
+        })
+        if priorSlots.count == 1 { return priorSlots.first }
         if let anchor = item.anchor, let candidates = previous.byRecording[ConversationBounds(anchor)] {
             let prior = candidates.filter { previous.saved[$0].anchor.map {
                 PreparedTranscriptProjection.sameClockOrigin($0.identity.approximateOrigin, anchor.identity.approximateOrigin)
