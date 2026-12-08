@@ -655,6 +655,40 @@ extension ContextDatabase {
             sql: "SELECT payload FROM audio_media_manifests WHERE relative_path=? LIMIT 1", bindings: [.text(relativePath)]).first
     }
 
+    /// Batch indexed lookups for one admitted reader page. Omit per-packet capture
+    /// telemetry from the result so scrolling never materialises it in Swift.
+    public func conversationRecordingAnchors(_ requests: [ConversationAudioLineage.RecordingRequest]) throws -> [Int64: ConversationAudioAnchor] {
+        try requireInitialized()
+        guard !requests.isEmpty else { return [:] }
+        guard requests.count <= 512 else { throw ContextStoreError.invalidInput }
+        let grouped = Dictionary(grouping: requests, by: \.path)
+        let paths = grouped.keys.sorted()
+        let parameters = Array(repeating: "?", count: paths.count).joined(separator: ",")
+        let manifests = try readMany(AudioMediaManifest.self, sql: """
+            SELECT json_remove(CAST(payload AS TEXT),'$.privacySampleMap','$.originalZeroCoverage')
+            FROM audio_media_manifests WHERE relative_path IN (\(parameters))
+            AND relative_path = json_extract(CAST(payload AS TEXT),'$.relativePath')
+            AND json_array_length(CAST(payload AS TEXT),'$.sourceRanges')=1
+            """, bindings: paths.map(Binding.text))
+        var result = [Int64: ConversationAudioAnchor]()
+        for manifest in manifests {
+            guard manifest.nativeStoreID == nativeStoreID, manifest.sourceRanges.count == 1,
+                  let range = manifest.sourceRanges.first, range.batchStartSample == 0,
+                  range.source.isValid, range.source.sampleRate == manifest.sampleRate,
+                  range.source.sampleCount == manifest.frameCount else { continue }
+            let identity = range.source
+            let duration = Double(manifest.frameCount) / Double(manifest.sampleRate)
+            let samples = identity.startSample..<(identity.startSample + identity.sampleCount)
+            for request in grouped[manifest.relativePath] ?? [] where request.source == manifest.source {
+                // Both database endpoints were truncated to integer milliseconds.
+                guard abs(request.duration - duration) <= 0.001_001 else { continue }
+                result[request.id] = ConversationAudioAnchor(storeID: nativeStoreID, source: request.source,
+                    identity: identity, samples: samples, recognisedRanges: [])
+            }
+        }
+        return result
+    }
+
     public func audioManifests(intersecting anchor: SpokenMarkerAnchor, limit: Int) throws -> [AudioMediaManifest] {
         try requireInitialized()
         try validateAnchor(anchor)

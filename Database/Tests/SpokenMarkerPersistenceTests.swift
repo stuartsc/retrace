@@ -27,6 +27,39 @@ final class SpokenMarkerPersistenceTests: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
+    func testRestoredConversationUsesWholeRecordingClocksAndNoInventedWordTimes() async throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/2026/12/08/batch_1800000000000_microphone_A3_11111111.m4a"
+        let samples = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
+            startSample: 80_000, sampleCount: 240_005, sampleRate: 16_000, approximateOrigin: origin)
+        let original = AudioMediaManifest(nativeStoreID: nativeID, source: .microphone, relativePath: path,
+            sha256: String(repeating: "a", count: 64), frameCount: samples.sampleCount,
+            sourceRanges: [.init(source: samples, batchStartSample: 0)])
+        _ = try await database.registerAudioManifest(original)
+        try await reopen()
+        func row(_ id: Int64, file: String = path, offset: Double = 0, duration: Double = 15,
+                 track: AudioSource = .microphone, pass: Int = 1) -> AudioTranscription {
+            .init(id: id, sessionID: nil, text: "A complete authored phrase.", startTime: start.addingTimeInterval(offset),
+                  endTime: start.addingTimeInterval(offset + duration), source: track, confidence: nil, createdAt: start,
+                  audioPath: file, batchAudioPath: file, transcriptionPass: pass)
+        }
+        let lineage = ConversationAudioLineage()
+        let requests = lineage.missingRecordingRequests(for: [
+            row(1), row(2, duration: 5), row(3, offset: 2), row(4, track: .system), row(5, pass: 2),
+            row(6, file: "audio/2026/12/08/batch_1800000000000_microphone_B2_22222222.m4a")
+        ])
+        let result = try await database.conversationRecordingAnchors(requests)
+        XCTAssertEqual(Set(result.keys), [1])
+        let anchor = try XCTUnwrap(result[1])
+        XCTAssertEqual(anchor.storeID, nativeID)
+        XCTAssertEqual(anchor.identity, samples)
+        XCTAssertEqual(anchor.samples, 80_000..<320_005)
+        XCTAssertTrue(anchor.recognisedRanges.isEmpty)
+        lineage.register(original, rawID: 123)
+        XCTAssertTrue(lineage.missingRecordingRequests(for: [row(1)]).isEmpty,
+                      "Current or conflicted live registrations must take precedence over recovered whole-file ranges")
+    }
+
     func testManualTitleAndNoteSurviveRecognitionRevisionWithoutChangingVerbatimExplanation() async throws {
         let partial = try await database.applySpokenObservation(observation(status: .provisional))
         let edited = try await database.updateMarker(.init(id: partial.marker.id, expectedRevision: partial.marker.revision,

@@ -20,6 +20,39 @@ public final class ConversationAudioLineage: @unchecked Sendable {
 
     public init() {}
 
+    /// These rows contain a transcription of a whole recording. Nothing in the row
+    /// tells us which sample contains a particular word. Only the recording's
+    /// original clock may be recovered from the separate manifest store.
+    public struct RecordingRequest: Sendable {
+        let id: Int64
+        let path: String
+        let source: AudioSource
+        let duration: TimeInterval
+
+        init?(_ row: AudioTranscription) {
+            guard row.id > 0, row.source.isNativeCaptureTrack, row.transcriptionPass == 1,
+                  row.transcriptStatus == "transcribed", row.audioVariant == "raw",
+                  let path = row.audioPath, path == row.batchAudioPath,
+                  path.utf8.count <= 1024, path.hasPrefix("audio/"), path.hasSuffix(".m4a"),
+                  let name = path.split(separator: "/").last else { return nil }
+            let fields = name.split(separator: "_", maxSplits: 3)
+            guard fields.count == 4, fields[0] == "batch", fields[2] == row.source.rawValue,
+                  let startMS = Int64(fields[1]), startMS > 0,
+                  abs(row.startTime.timeIntervalSince1970 * 1000 - Double(startMS)) < 0.5 else { return nil }
+            let duration = row.endTime.timeIntervalSince(row.startTime)
+            guard duration.isFinite, duration > 0 else { return nil }
+            self.id = row.id; self.path = path; self.source = row.source; self.duration = duration
+        }
+    }
+
+    public func missingRecordingRequests(for rows: [AudioTranscription]) -> [RecordingRequest] {
+        let registered = lock.withLock { Set(byPath.keys) }
+        return rows.prefix(512).compactMap { row in
+            guard let path = row.audioPath, !registered.contains(path) else { return nil }
+            return RecordingRequest(row)
+        }
+    }
+
     public func register(_ manifest: AudioMediaManifest, rawID: Int64) {
         guard rawID > 0, manifest.source.isNativeCaptureTrack, manifest.sourceRanges.count == 1,
               let slice = manifest.sourceRanges.first, slice.batchStartSample == 0, slice.source.isValid,

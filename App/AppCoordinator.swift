@@ -1006,10 +1006,22 @@ public actor AppCoordinator {
     public func conversationAudioSources(for rows: [AudioTranscription]) async throws -> (UUID, [Int64: ConversationAudioAnchor]) {
         guard !commandAccessClosed else { throw RetraceCommandError.unavailable }
         try Task.checkCancellation()
+        let fence = try services.audioPrivacyOutput.permit()
         let store = try await services.database.activityStoreID()
+        let lineage = services.conversationLineage
+        var anchors = lineage.anchors(for: rows, storeID: store)
+        let requests = lineage.missingRecordingRequests(for: rows)
+        if !requests.isEmpty {
+            // Missing or unavailable historical metadata leaves the original rows
+            // independently readable. Check cancellation/privacy again below.
+            if let markers = try? await timelineMarkers(),
+               let restored = try? await markers.conversationRecordingAnchors(requests) {
+                anchors.merge(restored.filter { $0.value.storeID == store }) { current, _ in current }
+            }
+        }
         guard !commandAccessClosed else { throw RetraceCommandError.unavailable }
         try Task.checkCancellation()
-        return (store, services.conversationLineage.anchors(for: rows, storeID: store))
+        return try fence.withAdmission { (store, anchors) }
     }
 
     public func liveSpellingSettings() -> LiveSpellingSettings { .current() }
