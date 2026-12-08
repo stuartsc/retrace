@@ -105,6 +105,8 @@ def preview_decoder_defaults(repo, commit, model, scratch):
 
 LIVE_SCHEDULER_SOURCE = "7f2b3d2732102612de89b3e7e385531dbae99a77"
 OVERLAP_READERS = {"UI/ViewModels/ConversationReading.swift", "UI/ViewModels/ConversationRecordingOverlap.swift"}
+MANIFEST_READERS = {"App/AppCoordinator.swift", "App/TimelineMarkerService.swift", "Database/Context/ContextDatabase.swift",
+                    "Database/Queries/ConversationAudioLineage.swift"}
 
 
 def latency_update_sources(changes):
@@ -113,8 +115,8 @@ def latency_update_sources(changes):
                       "Shared/Protocols/BackgroundProcessingProtocol.swift", "Shared/Logging.swift",
                       "UI/ViewModels/LiveContextWorkspaceModel.swift", "UI/Views/Dashboard/ConversationReadingView.swift",
                       "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift",
-                      "UI/Views/Settings/LivePreviewDecoderSettingsView.swift"} | OVERLAP_READERS
-    validation = ("docs/", "App/Tests/", "UI/Tests/", "scripts/release_validation/", "scripts/live_preview_benchmark/")
+                      "UI/Views/Settings/LivePreviewDecoderSettingsView.swift"} | OVERLAP_READERS | MANIFEST_READERS
+    validation = ("docs/", "App/Tests/", "UI/Tests/", "Database/Tests/", "scripts/release_validation/", "scripts/live_preview_benchmark/")
     documentation = {"README.md", "CHANGELOG.md", "UI/AGENTS.md", "Vendors/whisper/README.md"}
     native = sorted(path for path in changes if not path.startswith(validation) and path not in documentation)
     require(set(native) <= allowed_native and {"App/Audio/WhisperConfigLoader.swift", "App/ResourceProcessingPolicy.swift"} <= set(native),
@@ -141,8 +143,12 @@ def check_latency_predecessor(repo, commit, installed, binary_and_plist):
     names = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", source, commit, raw=True)
     reader = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", LIVE_SCHEDULER_SOURCE, commit,
                  "--", *sorted(OVERLAP_READERS), raw=True)
-    return {"changedProductionSources": latency_update_sources(names.decode().split("\0")[:-1]),
-            "changedOverlapReaderSources": combined_reader_changes(reader.decode().split("\0")[:-1]),
+    native = latency_update_sources(names.decode().split("\0")[:-1])
+    overlap = combined_reader_changes(reader.decode().split("\0")[:-1])
+    require(MANIFEST_READERS.issubset(native), "The combined reader is missing original recording manifest lookups")
+    return {"changedProductionSources": native,
+            "changedOverlapReaderSources": overlap,
+            "manifestReaderSourceSHA256": {path: sha(tracked_bytes(repo, commit, path)) for path in sorted(MANIFEST_READERS)},
             "liveSchedulerSource": LIVE_SCHEDULER_SOURCE}
 
 

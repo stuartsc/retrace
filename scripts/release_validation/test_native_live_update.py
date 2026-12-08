@@ -1,6 +1,6 @@
 import unittest
 
-from verify_signed_bundle import combined_reader_changes, latency_update_sources
+from verify_signed_bundle import MANIFEST_READERS, combined_reader_changes, latency_update_sources
 
 
 class NativeLiveUpdateTests(unittest.TestCase):
@@ -18,6 +18,9 @@ class NativeLiveUpdateTests(unittest.TestCase):
         validated = live + ["UI/Tests/LiveContextWorkspaceTests.swift", "CHANGELOG.md", "Vendors/whisper/README.md",
                             "scripts/live_preview_benchmark/run_signed.py"]
         self.assertEqual(latency_update_sources(validated), sorted(live))
+        readback = [*MANIFEST_READERS, "UI/ViewModels/ConversationRecordingOverlap.swift"]
+        self.assertEqual(latency_update_sources([*validated, *readback, "Database/Tests/SpokenMarkerPersistenceTests.swift"]),
+                         sorted([*live, *readback]))
         for path in ("Database/Migrations/V39_NewContract.swift", "App/AudioPrivacyController.swift",
                      "Storage/Audio/ExactAudioDecoder.swift", "scripts/audio_worker/contract.py",
                      "App/ServiceContainer.swift", "Vendors/whisper/lib/libwhisper.1.dylib", "Package.swift"):
