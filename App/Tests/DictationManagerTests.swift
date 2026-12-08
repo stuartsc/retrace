@@ -26,6 +26,9 @@ final class DictationManagerTests: XCTestCase {
         _ = await manager.beginDictation(at: time, targetContext: nil)
         let ending = Task { try await manager.endDictation(at: time.addingTimeInterval(1)) }
         await fulfillment(of: [entered], timeout: 3)
+        let observedAdmission = await insertion.observedAdmission
+        let originalAdmission = try XCTUnwrap(observedAdmission)
+        XCTAssertNoThrow(try originalAdmission.withAdmission {})
         let disabling = Task { await manager.setMicrophoneAllowed(false) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while await buffer.slice(from: time, to: time.addingTimeInterval(1)) != nil, ContinuousClock.now < deadline {
@@ -35,10 +38,17 @@ final class DictationManagerTests: XCTestCase {
         XCTAssertNil(cleared)
         // A new enabled generation must not make the queued old paste valid.
         await manager.setMicrophoneAllowed(true)
+        XCTAssertFalse(Task.isCancelled)
+        XCTAssertThrowsError(try originalAdmission.withAdmission {}) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
         await gate.release()
         await disabling.value
         let result = try await ending.value
-        XCTAssertEqual(result.status, .cancelled)
+        // Secure Input has precedence at the native paste boundary. The same
+        // revoked permit and private clipboard guarantees apply in either case.
+        let secureInputRefusedPaste = await insertion.secureInputRefusedPaste
+        XCTAssertEqual(result.status, secureInputRefusedPaste ? .blockedSecureInput : .cancelled)
         XCTAssertEqual(probe.posts, 0)
         XCTAssertEqual(pasteboard.string(forType: .string), "Authored previous clipboard")
     }
@@ -288,14 +298,23 @@ private final class DictationPasteProbe { var posts = 0 }
 /// reaches the real clipboard mutation instead of relying on Task cancellation.
 private actor UncancelledClipboardInsertionService: DictationInsertionServicing {
     private let native: ClipboardDictationInsertionService
+    private(set) var observedAdmission: NativeMutationFence?
+    private(set) var secureInputRefusedPaste = false
+
     init(_ native: ClipboardDictationInsertionService) { self.native = native }
     func insert(text: String, method: DictationInsertionMethod, restoreDelay: TimeInterval,
                 admission: NativeMutationFence) async throws {
+        observedAdmission = admission
         let native = native
         let work = Task.detached {
             try await native.insert(text: text, method: method, restoreDelay: restoreDelay, admission: admission)
         }
-        try await work.value
+        do {
+            try await work.value
+        } catch DictationInsertionError.secureInputEnabled {
+            secureInputRefusedPaste = true
+            throw DictationInsertionError.secureInputEnabled
+        }
     }
 }
 
