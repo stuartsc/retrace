@@ -1,0 +1,28 @@
+{
+  "actualAppStoppedOrInstalled": false,
+  "actualRecordingLibraryOpened": false,
+  "authoredHistoryPreserved": true,
+  "candidateInfoPlistSHA256": "b0496e6b79e62c4408b8bdc7a7a4cadda0abbfad9870a66b8038d3e77b3dc167",
+  "fixtureFilesystem": "APFS",
+  "heldAndErasedIntervalsPreservedThroughCompatibleRollback": true,
+  "localBuildVersion": "2612.8.1",
+  "observedUTC": "2026-12-08T01:39:57Z",
+  "packagedBinarySHA256": "058b633b858ec429dc3e752db14ee85b2e49e94fa02c260599d4fbcbbcd68b4b",
+  "prepared": true,
+  "preparedStatus": {
+    "changed": false,
+    "readerInstalled": false
+  },
+  "priorBuild": "2612.7.3",
+  "privateSignedSwapAndRollback": true,
+  "recoveryAllocatedKiBAtPreparation": 150100,
+  "recoveryDirectoryMode": "0700",
+  "signedResourceSpeakerBoundaryTests": {
+    "passed": 11,
+    "skipped": 0,
+    "usedAuthoredModelOutputs": true,
+    "usedLockedLaptopRuntime": true
+  },
+  "sourceCommit": "0e3f67699b14a1057de0a61bd4ff389f111fcd78",
+  "updaterAndPackageTestsOnPrivateAPFS": 17
+}

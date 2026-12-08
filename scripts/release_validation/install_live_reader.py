@@ -29,6 +29,12 @@ INTEGRATED_RELEASES = {
                  "953ec5a2b43a98a852f320ac484d20cd11b18e93986ce3d42af6b046c05f2f65",
                  "bceffcc11828f48a67ac9394c4d209de7b275215294d33c12f904d8a25b5cd0c"),
 }
+# Worker-only releases require the exact integrated predecessor as well as the signed successor.
+WORKER_RELEASES = {
+    "2612.8.1": ("0e3f67699b14a1057de0a61bd4ff389f111fcd78",
+                 "058b633b858ec429dc3e752db14ee85b2e49e94fa02c260599d4fbcbbcd68b4b",
+                 "b0496e6b79e62c4408b8bdc7a7a4cadda0abbfad9870a66b8038d3e77b3dc167"),
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -41,14 +47,23 @@ DATABASE_FILES = ("retrace.db", "retrace.db-wal", "retrace.db-journal")
 def read_receipt(path):
     receipt = json.loads(path.read_bytes())
     version = receipt.get("localBuildVersion")
-    pinned = (version == "2612.7.1" and receipt.get("sourceCommit") == READER) or (
-        isinstance(version, str) and version in INTEGRATED_RELEASES and
-        (receipt.get("sourceCommit"), receipt.get("packagedBinarySHA256"), receipt.get("candidateInfoPlistSHA256")) == INTEGRATED_RELEASES[version])
+    require(isinstance(version, str), "Missing verified release version")
+    candidate = (receipt.get("sourceCommit"), receipt.get("packagedBinarySHA256"), receipt.get("candidateInfoPlistSHA256"))
+    older = receipt.get("installedBuildAtPreparation")
+    if version in WORKER_RELEASES:
+        pinned = (older == "2612.7.3" and candidate == WORKER_RELEASES[version] and
+                  (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
+                   receipt.get("installedInfoPlistAtPreparationSHA256")) == INTEGRATED_RELEASES[older] and
+                  receipt.get("completeUnsignedMachOMatches") is True and
+                  receipt.get("packagingMethod") == "worker_resource_update_from_signed_application")
+    else:
+        pinned = (older == "2611.13.2" and ((version == "2612.7.1" and candidate[0] == READER)
+                                            or candidate == INTEGRATED_RELEASES.get(version)))
     require(receipt.get("retainedCandidate") is True and receipt.get("installed") is False
-            and pinned and receipt.get("installedBuildAtPreparation") == "2611.13.2"
+            and pinned
             and receipt.get("developerIDTeam") == TEAM and receipt.get("matchesInstalledDesignatedRequirement") is True
             and receipt.get("signedEntitlementsMatchSource") is True and receipt.get("sameMachineCodeAfterPackaging") is True,
-            "This installer requires the verified November-to-December Live reader update")
+            "This installer requires a verified, pinned Retrace release pair")
     return receipt
 
 
@@ -58,9 +73,13 @@ def verify_bundle(app, receipt, candidate):
     require(app.is_dir() and app.resolve(strict=True) == app and info_file.resolve(strict=True) == info_file
             and executable.resolve(strict=True) == executable, "Unexpected application bundle path")
     info = plistlib.loads(info_file.read_bytes())
-    expected = (receipt["localBuildVersion"], receipt["sourceCommit"], receipt["candidateInfoPlistSHA256"], receipt["packagedBinarySHA256"]) if candidate else (
-        receipt["installedBuildAtPreparation"], BASELINE, receipt["installedInfoPlistAtPreparationSHA256"],
-        receipt["installedExecutableAtPreparationSHA256"])
+    if candidate:
+        expected = (receipt["localBuildVersion"], receipt["sourceCommit"],
+                    receipt["candidateInfoPlistSHA256"], receipt["packagedBinarySHA256"])
+    else:
+        source = INTEGRATED_RELEASES["2612.7.3"][0] if receipt["localBuildVersion"] in WORKER_RELEASES else BASELINE
+        expected = (receipt["installedBuildAtPreparation"], source,
+                    receipt["installedInfoPlistAtPreparationSHA256"], receipt["installedExecutableAtPreparationSHA256"])
     require(info.get("CFBundleIdentifier") == "io.retrace.app" and info.get("CFBundleVersion") == expected[0]
             and info.get("RetraceSourceCommit") == info.get("RetraceBuildGitRevision") == expected[1]
             and digest(info_file) == expected[2] and digest(executable) == expected[3], "Application differs from the signed release")
@@ -248,8 +267,10 @@ def change(mode, installed, recovery, library, guard=quiescent):
             return {"readerInstalled": current, "changed": False}
         guard(library)
         before_db = database_metadata(library)
+        check_legacy = not wanted and receipt["installedBuildAtPreparation"] == "2611.13.2"
         if not wanted:
-            verify_november_rollback(library)
+            if check_legacy:
+                verify_november_rollback(library)
             guard(library)
             require(database_metadata(library) == before_db, "Recording-library state changed during rollback checks")
         require((installed.stat().st_dev, installed.stat().st_ino) == before_app
@@ -261,7 +282,8 @@ def change(mode, installed, recovery, library, guard=quiescent):
             require(actual == wanted and (after_app, after_other) == (before_other, before_app), "Inspect both applications after swap")
             require(database_metadata(library) == before_db, "Database changed during app swap; verify writer ownership before launch")
             if not wanted:
-                verify_november_rollback(library)
+                if check_legacy:
+                    verify_november_rollback(library)
                 guard(library)
         except Exception:
             # A late privacy or work transition must leave the privacy-aware reader in place.
@@ -318,20 +340,36 @@ def rehearse(installed, candidate, receipt_file, parent, free_bytes=lambda path:
             else:
                 raise ValueError("A private recording interval was exposed during rehearsal")
             require(checked_swap("status")["readerInstalled"], "A refused rollback replaced the candidate")
-        sql("INSERT INTO retrace_audio_privacy_interval VALUES('held')")
-        require_privacy_refusal()
-        sql("UPDATE retrace_audio_privacy_interval SET state='cancelled'")
-        require(checked_swap("rollback")["changed"] and verify_bundle(app, receipt, False) == fixture_old,
-                "The exact November app was not restored")
-        require(checked_swap("install")["changed"], "The signed candidate did not reinstall")
-        sql("INSERT INTO retrace_audio_privacy_interval VALUES('deleted_interval')")
-        require_privacy_refusal()
+        legacy = receipt["installedBuildAtPreparation"] == "2611.13.2"
+        if legacy:
+            sql("INSERT INTO retrace_audio_privacy_interval VALUES('held')")
+            require_privacy_refusal()
+            sql("UPDATE retrace_audio_privacy_interval SET state='cancelled'")
+            require(checked_swap("rollback")["changed"] and verify_bundle(app, receipt, False) == fixture_old,
+                    "The exact November app was not restored")
+            require(checked_swap("install")["changed"], "The signed candidate did not reinstall")
+            sql("INSERT INTO retrace_audio_privacy_interval VALUES('deleted_interval')")
+            require_privacy_refusal()
+            privacy = {"heldAndErasedIntervalsPreventedRollback": True, "cancelledHoldAllowedRollback": True}
+        else:
+            for state in ("held", "deleted_interval"):
+                with closing(sqlite3.connect(db)) as handle:
+                    with handle:
+                        handle.execute("INSERT INTO retrace_audio_privacy_interval VALUES(?)", (state,))
+                states = sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid")
+                require(checked_swap("rollback")["changed"] and verify_bundle(app, receipt, False) == fixture_old,
+                        "The original signed privacy-aware app was not restored")
+                require(sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid") == states,
+                        "The compatible rollback changed a private interval")
+                require(checked_swap("install")["changed"] and
+                        sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid") == states,
+                        "Reinstalling the worker update changed a private interval")
+            privacy = {"heldAndErasedIntervalsPreservedThroughCompatibleRollback": True}
         require(sql("SELECT id FROM authored_recordings") == [(37,)], "The neighbouring fixture history changed")
     require(verify_bundle(installed, receipt, False) == original, "The installed source app changed during rehearsal")
     return {"localBuildVersion": receipt["localBuildVersion"], "sourceCommit": receipt["sourceCommit"],
             "packagedBinarySHA256": receipt["packagedBinarySHA256"], "fixtureFilesystem": "APFS",
-            "privateSignedSwapAndRollback": True, "heldAndErasedIntervalsPreventedRollback": True,
-            "cancelledHoldAllowedRollback": True, "authoredHistoryPreserved": True,
+            "privateSignedSwapAndRollback": True, **privacy, "authoredHistoryPreserved": True,
             "actualAppStoppedOrInstalled": False, "actualRecordingLibraryOpened": False}
 
 

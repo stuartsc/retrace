@@ -76,6 +76,24 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.receipt_path.write_text(json.dumps(self.receipt))
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
+    def worker_pair(self):
+        pins = {}
+        for build, bundle, source in (("2612.7.3", self.installed, "3" * 40), ("2612.8.1", self.candidate, "8" * 40)):
+            path = bundle / "Contents/Info.plist"
+            info = plistlib.loads(path.read_bytes())
+            info.update(CFBundleVersion=build, RetraceSourceCommit=source, RetraceBuildGitRevision=source)
+            path.write_bytes(plistlib.dumps(info))
+            pins[build] = (source, installer.digest(bundle / "Contents/MacOS/Retrace"), installer.digest(path))
+        old, new = pins["2612.7.3"], pins["2612.8.1"]
+        self.enterContext(patch.dict(installer.INTEGRATED_RELEASES, {"2612.7.3": old}))
+        self.enterContext(patch.dict(installer.WORKER_RELEASES, {"2612.8.1": new}))
+        self.receipt.update(localBuildVersion="2612.8.1", sourceCommit=new[0], installedBuildAtPreparation="2612.7.3",
+                            installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
+                            installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
+                            candidateInfoPlistSHA256=new[2], completeUnsignedMachOMatches=True,
+                            packagingMethod="worker_resource_update_from_signed_application")
+        self.receipt_path.write_text(json.dumps(self.receipt))
+
     def requireExchange(self):
         try:
             installer.check_exchange_support(self.root)
@@ -145,6 +163,32 @@ class LiveReaderInstallTests(unittest.TestCase):
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, "verified"):
                     installer.read_receipt(self.receipt_path)
 
+    def testWorkerUpdateRequiresBothExactSignedAppsAndNativeIdentity(self):
+        self.worker_pair()
+        self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+        for field in ("sourceCommit", "packagedBinarySHA256", "candidateInfoPlistSHA256", "localBuildVersion",
+                      "installedBuildAtPreparation", "installedSourceAtPreparation", "installedExecutableAtPreparationSHA256",
+                      "installedInfoPlistAtPreparationSHA256", "completeUnsignedMachOMatches", "packagingMethod"):
+            with self.subTest(field=field):
+                self.receipt_path.write_text(json.dumps(dict(self.receipt, **{field: "wrong"})))
+                with self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
+
+    def testCompatibleWorkerRollbackPreservesHoldTombstoneAndReadsNoHistory(self):
+        self.requireExchange()
+        self.worker_pair()
+        self.sql("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+        self.sql("INSERT INTO retrace_audio_privacy_interval VALUES('held'),('deleted_interval')")
+        before = installer.database_metadata(self.library)
+        old_app = self.installed.stat().st_ino
+        self.prepare()
+        with patch.object(installer, "verify_november_rollback", side_effect=AssertionError("wrong contract")):
+            self.assertTrue(self.change("install")["changed"])
+            self.assertTrue(self.change("rollback")["changed"])
+        self.assertEqual(self.installed.stat().st_ino, old_app)
+        self.assertEqual(before, installer.database_metadata(self.library))
+        self.assertEqual(self.sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid"), [("held",), ("deleted_interval",)])
+
     def testRegisteredBuildsCannotExchangeTheirSignedPackageReceipts(self):
         for version, pin in installer.INTEGRATED_RELEASES.items():
             payload = dict(self.receipt, localBuildVersion=version, sourceCommit=pin[0],
@@ -165,7 +209,8 @@ class LiveReaderInstallTests(unittest.TestCase):
                 result = installer.rehearse(self.installed, self.candidate, self.receipt_path, self.root,
                                             free_bytes=lambda _: installer.RESERVE + 10_000_000)
             except ValueError as error:
-                if "requires an APFS fixture" in str(error): self.skipTest("Run on an APFS fixture volume")
+                if "requires an APFS fixture" in str(error):
+                    self.skipTest("Run on an APFS fixture volume")
                 raise
             self.assertTrue(result["privateSignedSwapAndRollback"])
             self.assertTrue(result["heldAndErasedIntervalsPreventedRollback"])
