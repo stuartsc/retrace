@@ -47,5 +47,13 @@
   },
   "predecessorOperationalReceipt": "operational-install-2612.7.3.json",
   "physicalFirstWordLatencyAndRealCallNamingVerified": false,
-  "matchedEnergyPerformanceRun": false
+  "matchedEnergyPerformanceRun": false,
+  "lastBoundedSavedWordRead": {
+    "at": "2026-12-08T11:46:12.829+10:00",
+    "newFiles": 38,
+    "completed": 0,
+    "savedDraft": 0,
+    "withAnySavedWords": 0,
+    "newest": "2026-12-08T11:46:05.620+10:00"
+  }
 }
