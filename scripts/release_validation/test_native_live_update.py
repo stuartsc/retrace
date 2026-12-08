@@ -1,9 +1,17 @@
 import unittest
 
-from verify_signed_bundle import latency_update_sources
+from verify_signed_bundle import combined_reader_changes, latency_update_sources
 
 
 class NativeLiveUpdateTests(unittest.TestCase):
+    def testSpeedOnlyAndDocumentationChangesCannotBePackagedAsTheCombinedUpdate(self):
+        reader = "UI/ViewModels/ConversationReading.swift"
+        self.assertEqual(combined_reader_changes([reader, "UI/Tests/ConversationReadingTests.swift"]), [reader])
+        for changes in ([], ["App/BackgroundProcessingGovernor.swift"], ["docs/conversation.md"],
+                        ["UI/Views/Dashboard/ConversationReadingView.swift"]):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "no saved-conversation overlap"):
+                combined_reader_changes(changes)
+
     def testCompatibleRollbackRequiresTheSameSchemasPrivacyAndWorkerContracts(self):
         live = ["App/Audio/WhisperConfigLoader.swift", "App/ResourceProcessingPolicy.swift",
                 "UI/ViewModels/LiveContextWorkspaceModel.swift"]

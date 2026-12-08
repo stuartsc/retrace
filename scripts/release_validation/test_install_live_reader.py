@@ -99,6 +99,8 @@ class LiveReaderInstallTests(unittest.TestCase):
                             candidateInfoPlistSHA256=new[2])
         if native:
             self.receipt.update(packagingMethod="clean_optimised_swiftpm_build", compatiblePredecessorBuild=older,
+                                liveSchedulerSource=installer.LIVE_SCHEDULER_SOURCE,
+                                changedOverlapReaderSources=["UI/ViewModels/ConversationReading.swift"],
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
         else:
             self.receipt.update(completeUnsignedMachOMatches=True, packagingMethod="worker_resource_update_from_signed_application")
@@ -204,7 +206,8 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
         for key in ("installedBuildAtPreparation", "installedSourceAtPreparation", "installedExecutableAtPreparationSHA256",
                     "installedInfoPlistAtPreparationSHA256", "sourceCommit", "packagedBinarySHA256", "candidateInfoPlistSHA256",
-                    "packagingMethod", "compatiblePredecessorBuild", "optionalLivePreview"):
+                    "packagingMethod", "compatiblePredecessorBuild", "optionalLivePreview", "liveSchedulerSource",
+                    "changedOverlapReaderSources"):
             with self.subTest(key=key):
                 self.receipt_path.write_text(json.dumps(dict(self.receipt, **{key: "incorrect"})))
                 with self.assertRaisesRegex(ValueError, "verified"):
@@ -212,6 +215,10 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.receipt_path.write_text(json.dumps(dict(self.receipt, optionalLivePreview={"defaultEnabled": False, "explicitCPUChoicePreserved": True})))
         with self.assertRaisesRegex(ValueError, "verified"):
             installer.read_receipt(self.receipt_path)
+        for sources in ([], ["UI/Tests/Fake.swift"], [[]]):
+            self.receipt_path.write_text(json.dumps(dict(self.receipt, changedOverlapReaderSources=sources)))
+            with self.subTest(sources=sources), self.assertRaisesRegex(ValueError, "verified"):
+                installer.read_receipt(self.receipt_path)
 
     def testNativeLiveRollbackPreservesBothIntervalsAndExactPreviousApp(self):
         self.requireExchange()

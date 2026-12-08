@@ -103,19 +103,29 @@ def preview_decoder_defaults(repo, commit, model, scratch):
             "explicitCPUChoicePreserved": True, "selectorSourceSHA256": digest(selector)}
 
 
+LIVE_SCHEDULER_SOURCE = "7f2b3d2732102612de89b3e7e385531dbae99a77"
+OVERLAP_READERS = {"UI/ViewModels/ConversationReading.swift", "UI/ViewModels/ConversationRecordingOverlap.swift"}
+
+
 def latency_update_sources(changes):
     allowed_native = {"App/Audio/WhisperConfigLoader.swift", "App/ResourceProcessingPolicy.swift", "App/LiveTranscriptionController.swift",
                       "App/BackgroundProcessingGovernor.swift", "App/LocalWindowedPreviewRecognizer.swift",
                       "Shared/Protocols/BackgroundProcessingProtocol.swift", "Shared/Logging.swift",
                       "UI/ViewModels/LiveContextWorkspaceModel.swift", "UI/Views/Dashboard/ConversationReadingView.swift",
                       "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift",
-                      "UI/Views/Settings/LivePreviewDecoderSettingsView.swift"}
+                      "UI/Views/Settings/LivePreviewDecoderSettingsView.swift"} | OVERLAP_READERS
     validation = ("docs/", "App/Tests/", "UI/Tests/", "scripts/release_validation/", "scripts/live_preview_benchmark/")
     documentation = {"README.md", "CHANGELOG.md", "UI/AGENTS.md", "Vendors/whisper/README.md"}
     native = sorted(path for path in changes if not path.startswith(validation) and path not in documentation)
     require(set(native) <= allowed_native and {"App/Audio/WhisperConfigLoader.swift", "App/ResourceProcessingPolicy.swift"} <= set(native),
             "A source outside the verified Live preview and presentation changes differs from 2612.8.1")
     return native
+
+
+def combined_reader_changes(names):
+    changes = sorted(OVERLAP_READERS.intersection(names))
+    require(changes, "The speed-only source has no saved-conversation overlap reader update")
+    return changes
 
 
 def check_latency_predecessor(repo, commit, installed, binary_and_plist):
@@ -127,8 +137,13 @@ def check_latency_predecessor(repo, commit, installed, binary_and_plist):
             and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
             "The Live latency release requires the exact signed 2612.8.1 app")
     run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", source, commit)
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", LIVE_SCHEDULER_SOURCE, commit)
     names = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", source, commit, raw=True)
-    return latency_update_sources(names.decode().rstrip("\0").split("\0"))
+    reader = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", LIVE_SCHEDULER_SOURCE, commit,
+                 "--", *sorted(OVERLAP_READERS), raw=True)
+    return {"changedProductionSources": latency_update_sources(names.decode().split("\0")[:-1]),
+            "changedOverlapReaderSources": combined_reader_changes(reader.decode().split("\0")[:-1]),
+            "liveSchedulerSource": LIVE_SCHEDULER_SOURCE}
 
 
 def tracked(repo, commit, name):
@@ -454,8 +469,7 @@ def main():
                 **preview_decoder_defaults(repo, expected, resources / "LivePreview/ggml-tiny.bin", tmp)}
         if native_updates is not None:
             require(receipt["optionalLivePreview"]["defaultEnabled"], "The frozen Live fallback did not select the included model")
-            receipt.update(packagingMethod="clean_optimised_swiftpm_build", changedProductionSources=native_updates,
-                           compatiblePredecessorBuild="2612.8.1")
+            receipt.update(packagingMethod="clean_optimised_swiftpm_build", compatiblePredecessorBuild="2612.8.1", **native_updates)
         check_freeze()
         require(installed_before == (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist")),
                 "Installed executable or plist changed concurrently")

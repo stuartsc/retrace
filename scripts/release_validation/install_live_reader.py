@@ -15,7 +15,9 @@ import subprocess
 import tempfile
 from contextlib import closing
 
-from verify_signed_bundle import designated_requirement, digest, rename_exclusive, require, run, signature
+from verify_signed_bundle import (
+    LIVE_SCHEDULER_SOURCE, OVERLAP_READERS, designated_requirement, digest, rename_exclusive, require, run, signature,
+)
 
 
 BASELINE = "b495d4a8904fb221053e02369f80557cd4ca9538"
@@ -56,9 +58,13 @@ def read_receipt(path):
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
     if version in LATENCY_RELEASES:
         preview = receipt.get("optionalLivePreview")
+        readers = receipt.get("changedOverlapReaderSources")
         pinned = (older == "2612.8.1" and predecessor == WORKER_RELEASES[older] and candidate == LATENCY_RELEASES[version]
                   and receipt.get("compatiblePredecessorBuild") == older
                   and receipt.get("packagingMethod") == "clean_optimised_swiftpm_build"
+                  and receipt.get("liveSchedulerSource") == LIVE_SCHEDULER_SOURCE
+                  and isinstance(readers, list) and bool(readers) and all(
+                      isinstance(path, str) and path in OVERLAP_READERS for path in readers)
                   and isinstance(preview, dict) and preview.get("defaultEnabled") is True
                   and preview.get("explicitCPUChoicePreserved") is True)
     elif version in WORKER_RELEASES:
