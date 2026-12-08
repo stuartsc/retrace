@@ -76,22 +76,32 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.receipt_path.write_text(json.dumps(self.receipt))
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
-    def worker_pair(self):
+    def december_pair(self, native=False):
+        if native:
+            older, newer = "2612.8.1", "2612.8.2"
+            old_pins, new_pins = installer.WORKER_RELEASES, installer.LATENCY_RELEASES
+        else:
+            older, newer = "2612.7.3", "2612.8.1"
+            old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
         pins = {}
-        for build, bundle, source in (("2612.7.3", self.installed, "3" * 40), ("2612.8.1", self.candidate, "8" * 40)):
+        for build, bundle, source in ((older, self.installed, "3" * 40), (newer, self.candidate, "8" * 40)):
             path = bundle / "Contents/Info.plist"
             info = plistlib.loads(path.read_bytes())
             info.update(CFBundleVersion=build, RetraceSourceCommit=source, RetraceBuildGitRevision=source)
             path.write_bytes(plistlib.dumps(info))
             pins[build] = (source, installer.digest(bundle / "Contents/MacOS/Retrace"), installer.digest(path))
-        old, new = pins["2612.7.3"], pins["2612.8.1"]
-        self.enterContext(patch.dict(installer.INTEGRATED_RELEASES, {"2612.7.3": old}))
-        self.enterContext(patch.dict(installer.WORKER_RELEASES, {"2612.8.1": new}))
-        self.receipt.update(localBuildVersion="2612.8.1", sourceCommit=new[0], installedBuildAtPreparation="2612.7.3",
+        old, new = pins[older], pins[newer]
+        self.enterContext(patch.dict(old_pins, {older: old}))
+        self.enterContext(patch.dict(new_pins, {newer: new}))
+        self.receipt.update(localBuildVersion=newer, sourceCommit=new[0], installedBuildAtPreparation=older,
                             installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
                             installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
-                            candidateInfoPlistSHA256=new[2], completeUnsignedMachOMatches=True,
-                            packagingMethod="worker_resource_update_from_signed_application")
+                            candidateInfoPlistSHA256=new[2])
+        if native:
+            self.receipt.update(packagingMethod="clean_optimised_swiftpm_build", compatiblePredecessorBuild=older,
+                                optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
+        else:
+            self.receipt.update(completeUnsignedMachOMatches=True, packagingMethod="worker_resource_update_from_signed_application")
         self.receipt_path.write_text(json.dumps(self.receipt))
 
     def requireExchange(self):
@@ -164,7 +174,7 @@ class LiveReaderInstallTests(unittest.TestCase):
                     installer.read_receipt(self.receipt_path)
 
     def testWorkerUpdateRequiresBothExactSignedAppsAndNativeIdentity(self):
-        self.worker_pair()
+        self.december_pair()
         self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
         for field in ("sourceCommit", "packagedBinarySHA256", "candidateInfoPlistSHA256", "localBuildVersion",
                       "installedBuildAtPreparation", "installedSourceAtPreparation", "installedExecutableAtPreparationSHA256",
@@ -176,7 +186,7 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def testCompatibleWorkerRollbackPreservesHoldTombstoneAndReadsNoHistory(self):
         self.requireExchange()
-        self.worker_pair()
+        self.december_pair()
         self.sql("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
         self.sql("INSERT INTO retrace_audio_privacy_interval VALUES('held'),('deleted_interval')")
         before = installer.database_metadata(self.library)
@@ -187,6 +197,32 @@ class LiveReaderInstallTests(unittest.TestCase):
             self.assertTrue(self.change("rollback")["changed"])
         self.assertEqual(self.installed.stat().st_ino, old_app)
         self.assertEqual(before, installer.database_metadata(self.library))
+        self.assertEqual(self.sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid"), [("held",), ("deleted_interval",)])
+
+    def testNativeLivePreviewRequiresBothFingerprintsAndTheVerifiedDefault(self):
+        self.december_pair(native=True)
+        self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+        for key in ("installedBuildAtPreparation", "installedSourceAtPreparation", "installedExecutableAtPreparationSHA256",
+                    "installedInfoPlistAtPreparationSHA256", "sourceCommit", "packagedBinarySHA256", "candidateInfoPlistSHA256",
+                    "packagingMethod", "compatiblePredecessorBuild", "optionalLivePreview"):
+            with self.subTest(key=key):
+                self.receipt_path.write_text(json.dumps(dict(self.receipt, **{key: "incorrect"})))
+                with self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
+        self.receipt_path.write_text(json.dumps(dict(self.receipt, optionalLivePreview={"defaultEnabled": False, "explicitCPUChoicePreserved": True})))
+        with self.assertRaisesRegex(ValueError, "verified"):
+            installer.read_receipt(self.receipt_path)
+
+    def testNativeLiveRollbackPreservesBothIntervalsAndExactPreviousApp(self):
+        self.requireExchange()
+        self.december_pair(native=True)
+        self.sql("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+        self.sql("INSERT INTO retrace_audio_privacy_interval VALUES('held'),('deleted_interval')")
+        before, original = installer.database_metadata(self.library), self.installed.stat().st_ino
+        self.prepare()
+        self.assertTrue(self.change("install")["changed"])
+        self.assertTrue(self.change("rollback")["changed"])
+        self.assertEqual((installer.database_metadata(self.library), self.installed.stat().st_ino), (before, original))
         self.assertEqual(self.sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid"), [("held",), ("deleted_interval",)])
 
     def testRegisteredBuildsCannotExchangeTheirSignedPackageReceipts(self):

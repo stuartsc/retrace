@@ -34,8 +34,8 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def run(*args, raw=False):
-    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+def run(*args, raw=False, timeout=90):
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{Path(args[0]).name}: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout if raw else (result.stdout + result.stderr).decode().strip()
@@ -71,6 +71,64 @@ def tree(folder):
 
 def tracked_bytes(repo, commit, name):
     return run("/usr/bin/git", "-C", repo, "show", f"{commit}:{name}", raw=True)
+
+
+def preview_decoder_defaults(repo, commit, model, scratch):
+    """Exercise the frozen Swift selection code without opening Retrace or reading its preferences."""
+    probe = scratch / "preview-defaults-probe"
+    probe.mkdir()
+    shared = probe / "AppPaths.swift"
+    selector = probe / "WhisperConfigLoader.swift"
+    shared.write_bytes(tracked_bytes(repo, commit, "Shared/AppPaths.swift"))
+    selector.write_bytes(tracked_bytes(repo, commit, "App/Audio/WhisperConfigLoader.swift"))
+    driver = probe / "main.swift"
+    shutil.copyfile(Path(__file__).with_name("live_preview_defaults_probe.swift"), driver)
+    module = probe / "Shared.swiftmodule"
+    obj = probe / "Shared.o"
+    run("/usr/bin/xcrun", "swiftc", "-j1", "-parse-as-library", "-module-name", "Shared",
+        "-emit-module", "-emit-module-path", module, "-emit-object", shared, "-o", obj, timeout=300)
+    executable = probe / "preview-defaults"
+    included = ["-D", "CAN_SELECT_BUNDLED_MODEL"] if "static let includedModelURL" in selector.read_text() else []
+    run("/usr/bin/xcrun", "swiftc", "-j1", "-I", probe, *included, selector, driver, obj, "-o", executable, timeout=300)
+    configured = probe / "configured-model.bin"
+    configured.write_bytes(b"lmgg")
+    def evaluate(mode):
+        return json.loads(run(executable, model, configured, mode, raw=True))
+    automatic, cpu = evaluate("unmodified"), evaluate("explicitCPU")
+    active = automatic["selectedIncludedModel"]
+    require(automatic == {"selectedIncludedModel": active, "selectedConfiguredModel": not active, "requestsMetal": active}
+            and cpu == {"selectedIncludedModel": False, "selectedConfiguredModel": True, "requestsMetal": False},
+            "Unexpected native Live decoder preference behaviour")
+    return {"defaultEnabled": active, "defaultScope": "localFallbackDecoderWithUnmodifiedDecoderPreferences",
+            "explicitCPUChoicePreserved": True, "selectorSourceSHA256": digest(selector)}
+
+
+def latency_update_sources(changes):
+    allowed_native = {"App/Audio/WhisperConfigLoader.swift", "App/ResourceProcessingPolicy.swift", "App/LiveTranscriptionController.swift",
+                      "App/BackgroundProcessingGovernor.swift", "App/LocalWindowedPreviewRecognizer.swift",
+                      "Shared/Protocols/BackgroundProcessingProtocol.swift", "Shared/Logging.swift",
+                      "UI/ViewModels/LiveContextWorkspaceModel.swift", "UI/Views/Dashboard/ConversationReadingView.swift",
+                      "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift",
+                      "UI/Views/Settings/LivePreviewDecoderSettingsView.swift"}
+    validation = ("docs/", "App/Tests/", "UI/Tests/", "scripts/release_validation/", "scripts/live_preview_benchmark/")
+    native = sorted(path for path in changes if not path.startswith(validation)
+                    and path not in {"README.md", "CHANGELOG.md", "UI/AGENTS.md"})
+    require(set(native) <= allowed_native and {"App/Audio/WhisperConfigLoader.swift", "App/ResourceProcessingPolicy.swift"} <= set(native),
+            "A source outside the verified Live preview and presentation changes differs from 2612.8.1")
+    return native
+
+
+def check_latency_predecessor(repo, commit, installed, binary_and_plist):
+    receipt = json.loads(tracked_bytes(repo, "996434defcc8d3b7577e9ff86a2b95f965dce226",
+                                       "docs/fixtures/release-validation/worker-overlay-2612.8.1-signing.json"))
+    source = receipt["sourceCommit"]
+    info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
+    require(info["CFBundleVersion"] == "2612.8.1" and info["RetraceSourceCommit"] == info["RetraceBuildGitRevision"] == source
+            and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
+            "The Live latency release requires the exact signed 2612.8.1 app")
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", source, commit)
+    names = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", source, commit, raw=True)
+    return latency_update_sources(names.decode().rstrip("\0").split("\0"))
 
 
 def tracked(repo, commit, name):
@@ -270,6 +328,10 @@ def main():
             "Installed identity is not a hardened Retrace Developer ID")
     installed_proof = designated_requirement(a.installed)
     installed_before = (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist"))
+    native_updates = None
+    if a.local_build_version == "2612.8.2":
+        require(a.preview_model, "This Live preview release requires its included model")
+        native_updates = check_latency_predecessor(repo, expected, a.installed, installed_before)
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))
     perms = plistlib.loads(tracked_bytes(repo, expected, "UI/Retrace.entitlements"))
     require(all(isinstance(info.get(key), str) and info[key].strip() for key in USAGE) and
@@ -388,14 +450,21 @@ def main():
             require(digest(resources / "LivePreview/ggml-tiny.bin") == PREVIEW_MODEL_SHA256,
                     "Signed preview model differs from the validated decoder")
             receipt["optionalLivePreview"] = {"modelSHA256": PREVIEW_MODEL_SHA256, "modelBytes": PREVIEW_MODEL_BYTES,
-                                             "licenseSHA256": digest(resources / "LivePreview/LICENSE"), "defaultEnabled": False}
+                "licenseSHA256": digest(resources / "LivePreview/LICENSE"),
+                **preview_decoder_defaults(repo, expected, resources / "LivePreview/ggml-tiny.bin", tmp)}
+        if native_updates is not None:
+            require(receipt["optionalLivePreview"]["defaultEnabled"], "The frozen Live fallback did not select the included model")
+            receipt.update(packagingMethod="clean_optimised_swiftpm_build", changedProductionSources=native_updates,
+                           compatiblePredecessorBuild="2612.8.1")
         check_freeze()
         require(installed_before == (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist")),
                 "Installed executable or plist changed concurrently")
         receipt["installedExecutableAndPlistUnchanged"] = True
         if stage:
+            prior_info = plistlib.loads((a.installed / "Contents/Info.plist").read_bytes())
             receipt.update(localBuildVersion=a.local_build_version, retainedCandidate=True,
-                           installedBuildAtPreparation=plistlib.loads((a.installed / "Contents/Info.plist").read_bytes())["CFBundleVersion"],
+                           installedBuildAtPreparation=prior_info["CFBundleVersion"],
+                           installedSourceAtPreparation=prior_info.get("RetraceSourceCommit"),
                            installedExecutableAtPreparationSHA256=installed_before[0], installedInfoPlistAtPreparationSHA256=installed_before[1],
                            candidateInfoPlistSHA256=digest(contents / "Info.plist"))
             rename_exclusive(app, stage / "Retrace.app")

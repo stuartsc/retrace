@@ -35,6 +35,8 @@ WORKER_RELEASES = {
                  "058b633b858ec429dc3e752db14ee85b2e49e94fa02c260599d4fbcbbcd68b4b",
                  "b0496e6b79e62c4408b8bdc7a7a4cadda0abbfad9870a66b8038d3e77b3dc167"),
 }
+# Filled only after a clean native build has a verified, signed receipt.
+LATENCY_RELEASES = {}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -50,10 +52,18 @@ def read_receipt(path):
     require(isinstance(version, str), "Missing verified release version")
     candidate = (receipt.get("sourceCommit"), receipt.get("packagedBinarySHA256"), receipt.get("candidateInfoPlistSHA256"))
     older = receipt.get("installedBuildAtPreparation")
-    if version in WORKER_RELEASES:
+    predecessor = (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
+                   receipt.get("installedInfoPlistAtPreparationSHA256"))
+    if version in LATENCY_RELEASES:
+        preview = receipt.get("optionalLivePreview")
+        pinned = (older == "2612.8.1" and predecessor == WORKER_RELEASES[older] and candidate == LATENCY_RELEASES[version]
+                  and receipt.get("compatiblePredecessorBuild") == older
+                  and receipt.get("packagingMethod") == "clean_optimised_swiftpm_build"
+                  and isinstance(preview, dict) and preview.get("defaultEnabled") is True
+                  and preview.get("explicitCPUChoicePreserved") is True)
+    elif version in WORKER_RELEASES:
         pinned = (older == "2612.7.3" and candidate == WORKER_RELEASES[version] and
-                  (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
-                   receipt.get("installedInfoPlistAtPreparationSHA256")) == INTEGRATED_RELEASES[older] and
+                  predecessor == INTEGRATED_RELEASES[older] and
                   receipt.get("completeUnsignedMachOMatches") is True and
                   receipt.get("packagingMethod") == "worker_resource_update_from_signed_application")
     else:
@@ -77,7 +87,7 @@ def verify_bundle(app, receipt, candidate):
         expected = (receipt["localBuildVersion"], receipt["sourceCommit"],
                     receipt["candidateInfoPlistSHA256"], receipt["packagedBinarySHA256"])
     else:
-        source = INTEGRATED_RELEASES["2612.7.3"][0] if receipt["localBuildVersion"] in WORKER_RELEASES else BASELINE
+        source = BASELINE if receipt["installedBuildAtPreparation"] == "2611.13.2" else receipt["installedSourceAtPreparation"]
         expected = (receipt["installedBuildAtPreparation"], source,
                     receipt["installedInfoPlistAtPreparationSHA256"], receipt["installedExecutableAtPreparationSHA256"])
     require(info.get("CFBundleIdentifier") == "io.retrace.app" and info.get("CFBundleVersion") == expected[0]
@@ -363,7 +373,7 @@ def rehearse(installed, candidate, receipt_file, parent, free_bytes=lambda path:
                         "The compatible rollback changed a private interval")
                 require(checked_swap("install")["changed"] and
                         sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid") == states,
-                        "Reinstalling the worker update changed a private interval")
+                        "Reinstalling the compatible update changed a private interval")
             privacy = {"heldAndErasedIntervalsPreservedThroughCompatibleRollback": True}
         require(sql("SELECT id FROM authored_recordings") == [(37,)], "The neighbouring fixture history changed")
     require(verify_bundle(installed, receipt, False) == original, "The installed source app changed during rehearsal")
