@@ -6,7 +6,7 @@ The first release must show words from the microphone and permitted Mac audio
 while recording continues. A broken quality worker or a long transcription
 queue must not delay either preview. Speaker-labelled history is independently switchable. Recent erasure and verified-blank storage have separate opt-ins. Floating captions and vocabulary hints are optional.
 
-**Installed on 8 December.** The recording laptop runs `2612.8.1` and the companion Mac runs its matching quality worker. During the initial installation, a short recording exposed a speaker turn past the end of the audio. The fix preserved all 32 timed words in that recording and in a full 15-second window sent over the private connection. The two laptop restarts caused measured microphone gaps of 5.09 and 5.96 seconds. The laptop resumed saving microphone and screen recordings. [Installation record](local-live-reader-update.md)
+**Installed on 8 December.** The recording laptop runs `2612.8.2`. The reader brings overlapping speech into one passage and retains each original recording. The companion Mac reported ready with the matching worker. Across the three laptop updates that day, measured microphone restart gaps were 5.09, 5.96 and 5.84 seconds. [Installation record](local-live-reader-update.md) · [Repeated speech investigation](live-transcript-overlap.md)
 
 **7 December signed candidate `2612.7.3`.** The app and its staged companion worker contain the same source revision, `dcf51c8`. The app signature, entitlements and bundled 77.7 MB optional preview model were verified before installation. [Signature and exact source](fixtures/release-validation/integrated-live-2612.7.3-signing.json)
 

@@ -4,7 +4,11 @@ Last updated 8 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
-## Local trial · 8 December 2026 · 2612.8.1
+## Local trial · 8 December 2026 · 2612.8.2
+
+Fixed a Live reader regression that displayed the same speech from overlapping recordings in separate paragraphs. Five speech entries in the reported example now read as two passages. Each original still opens, including the later recording that caught a different final word. The laptop also gives fresh speech priority over saved transcription and uses the bundled fast model for local preview when Apple streaming is unavailable. The signed app is installed. Microphone capture resumed after a 5.843-second restart gap. [Overlap investigation](docs/live-transcript-overlap.md) · [Installation checks](docs/local-live-reader-update.md)
+
+## Earlier local trial · 8 December 2026 · 2612.8.1
 
 Fixed a fault that discarded an entire transcript when the speaker model placed a turn beyond the end of a short recording. Installed the signed fix on the recording laptop and its companion worker. Both the previously rejected 10.73-second recording and a full 15-second window returned all 32 expected timed words through the running companion service. The laptop resumed microphone capture after a 5.96-second gap during this restart. [Installation and recordings](docs/local-live-reader-update.md) · [Companion results](docs/fixtures/release-validation/companion-install-2612.8.1.json)
 

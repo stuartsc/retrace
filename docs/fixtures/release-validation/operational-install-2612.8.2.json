@@ -1,0 +1,89 @@
+{
+  "operationalDate": "2026-12-08",
+  "previousBuild": "2612.8.1",
+  "laptop": {
+    "laptopBuild": "2612.8.2",
+    "sourceCommit": "5ed880a573e41be7e3704952c71b6a3975be1be2",
+    "packagedBinarySHA256": "0940969e58e45efb79dd6d83e9ee128f250147cebc8230fe3eba1884a63d88e4",
+    "infoPlistSHA256": "8be6e1daaeae16ffff8da9b5f08e58670d2a0e3923bb9551027d8d3bac1b9b60",
+    "workerModuleSHA256": "cc8d4883edbd717c15ba5b29dc2a291fab7ba6f154150435a7d7cbb143fc75aa",
+    "verifiedManifestFiles": 26,
+    "runningProcessMapsSignedExecutable": true,
+    "rollbackBundleVerified": true,
+    "sameReleaseMachineCodeAfterPackaging": true,
+    "originalQuitPreferenceRestored": true,
+    "recordingDatabaseMetadataPreservedDuringSwap": true,
+    "launchRequestedInBackground": true,
+    "utcTimes": {
+      "gracefulQuitRequested": "2026-12-08T08:43:38.594+00:00",
+      "oldProcessExited": "2026-12-08T08:43:40.975+00:00",
+      "signedAppExchanged": "2026-12-08T08:43:42.555+00:00",
+      "backgroundLaunchRequested": "2026-12-08T08:43:42.615+00:00",
+      "newProcessSeen": "2026-12-08T08:43:42.638+00:00"
+    }
+  },
+  "capture": {
+    "laptopBuild": "2612.8.2",
+    "observedAt": "2026-12-08T18:46:28.841+10:00",
+    "priorMicrophoneEnd": "2026-12-08T18:43:38.417+10:00",
+    "newMicrophoneStart": "2026-12-08T18:43:44.260+10:00",
+    "restartGapSeconds": 5.843,
+    "postRestartMicrophoneFiles": 15,
+    "anySavedWords": 0,
+    "sampleRate": 16000,
+    "downstreamGapsOver10ms": 0,
+    "newestVerifiedFileEnd": "2026-12-08T18:46:19.342+10:00",
+    "postRestartScreenFrames": 0,
+    "screenFramesWithVideoReferences": 0,
+    "microphoneEnabled": true,
+    "macAudioEnabled": false,
+    "actualDrawSummaries": [],
+    "microphonePreviewStates": [
+      "interrupted",
+      "resourcePressure",
+      "waitingForMicrophone",
+      "windowedPreview"
+    ],
+    "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement."
+  },
+  "desktopObservation": {
+    "at": "2026-12-08T08:46:28+00:00",
+    "consoleLocked": true,
+    "physicalSpeechOnsetToVisibleWordsMeasured": false
+  },
+  "companion": {
+    "readUTC": "2026-12-08T08:41:12+00:00",
+    "services": {
+      "receiver": {
+        "running": true,
+        "pinnedLink": true,
+        "installedConfigurationSHA256": "ed3a8409b0ece98843f2813047c2d2e5744f292ea8ac81cb566b2789a8a5e45d",
+        "priorConfigurationSHA256": "2a09c7c16501e96f825aefa45a7aecc174b938f3b68f41d2fcb6d0c2356bea05"
+      },
+      "worker": {
+        "running": true,
+        "pinnedLink": true,
+        "installedConfigurationSHA256": "b0deed36f63aa934c8224225e3250d5c8356c61a6711bd77c8e22c7d832a9dcf",
+        "priorConfigurationSHA256": "e79e708fb1b0e9caed71edffca96d8850dc82f8a272df4cbb5b67bf54171bf78"
+      }
+    },
+    "workerHealth": "ready",
+    "capsule": "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a",
+    "workerPackageManifestIdenticalToPreviousLaptopRelease": true,
+    "companionReinstallationRequired": false
+  },
+  "initialCleanSuite": {
+    "tests": 2021,
+    "skipped": 30,
+    "failed": 1,
+    "failure": "An unchanged dictation test expected cancellation while macOS Secure Input had already refused the paste."
+  },
+  "correctedFocusedSafetyTest": {
+    "testChangeCommit": "f010179",
+    "sameFrozenApplicationObjects": true,
+    "failures": 0,
+    "secureInputOverridden": false,
+    "privatePasteboardTextPreserved": true,
+    "postedPasteEvents": 0
+  }
+}

@@ -1,0 +1,168 @@
+{
+  "sourceCommit": "5ed880a573e41be7e3704952c71b6a3975be1be2",
+  "validationDate": "2026-12-08",
+  "recordings": {
+    "spokenRows": 5,
+    "fullyTranscribedOriginalFiles": 5,
+    "sharedSamplesAtEachBoundary": [
+      80000,
+      80000,
+      80000
+    ],
+    "sampleRateHz": 16000,
+    "sharedWaveformCosine": [
+      0.992637,
+      0.988608,
+      0.989536
+    ],
+    "sharedPhrasesIndependentlyRecognised": true,
+    "lastChangedEndingExtendsOutsideOverlap": true,
+    "changedOriginals": 0
+  },
+  "nativeReader": {
+    "priorReaderSourceCommit": "7f2b3d2732102612de89b3e7e385531dbae99a77",
+    "inputRowsIncludingTwoOtherSounds": 7,
+    "priorMainRows": 7,
+    "newMainRows": 4,
+    "additionalOriginalActions": 3,
+    "everyOriginalCanBeLoadedAsAnAVAsset": true,
+    "bothOtherSoundsRemainVisible": true,
+    "mainActionsResolveOwnRecordings": true,
+    "privateHistoryPlayedOutLoud": false,
+    "historicalInput": "Seven entries visible in the reported interval, opened read-only. Raw text, personal media and recording identities are excluded from this receipt."
+  },
+  "hiddenAppKitReader": {
+    "renderedPassageAndAlternateEndingRecognisedWithVision": true,
+    "testLogSHA256": "bff5769d18c4cd172ad2bc6ccb015e9c482b0d24b1907ddc235b573876730d93",
+    "pressingAlternatePlayResolvedOwnAACWithMutedPlayback": true
+  },
+  "authoredPreview": {
+    "distinctUtterancesPerTrack": 2,
+    "independentRuns": 3,
+    "publishedEndpoint": "Audited authored acoustic onset to production Live controller publication. No window draws or physical mic.",
+    "rawFixtureBinarySHA256": "758d7a29dd1419ca9492fe55918831e968997fe0f93060893d63e91d80622e38",
+    "modelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+    "perTrack": {
+      "microphone": {
+        "all": {
+          "expected": 6,
+          "observed": 6,
+          "missing": 0,
+          "underTwo": 6,
+          "correctFirstWords": 6,
+          "range": [
+            0.928,
+            1.352
+          ],
+          "nearestRankP95Seconds": 1.352
+        },
+        "cold": {
+          "expected": 3,
+          "observed": 3,
+          "missing": 0,
+          "underTwo": 3,
+          "correctFirstWords": 3,
+          "range": [
+            0.928,
+            0.979
+          ],
+          "nearestRankP95Seconds": 0.979
+        },
+        "warm": {
+          "expected": 3,
+          "observed": 3,
+          "missing": 0,
+          "underTwo": 3,
+          "correctFirstWords": 3,
+          "range": [
+            1.275,
+            1.352
+          ],
+          "nearestRankP95Seconds": 1.352
+        }
+      },
+      "system": {
+        "all": {
+          "expected": 6,
+          "observed": 6,
+          "missing": 0,
+          "underTwo": 6,
+          "correctFirstWords": 6,
+          "range": [
+            0.941,
+            1.124
+          ],
+          "nearestRankP95Seconds": 1.124
+        },
+        "cold": {
+          "expected": 3,
+          "observed": 3,
+          "missing": 0,
+          "underTwo": 3,
+          "correctFirstWords": 3,
+          "range": [
+            0.941,
+            1.014
+          ],
+          "nearestRankP95Seconds": 1.014
+        },
+        "warm": {
+          "expected": 3,
+          "observed": 3,
+          "missing": 0,
+          "underTwo": 3,
+          "correctFirstWords": 3,
+          "range": [
+            1.051,
+            1.124
+          ],
+          "nearestRankP95Seconds": 1.124
+        }
+      }
+    },
+    "runs": [
+      {
+        "run": 1,
+        "initialPendingRecordings": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "visibleDraws": 0,
+        "decoder": {
+          "requestedFileDecoded": true,
+          "requestsMetal": true,
+          "route": "bundledDefaults",
+          "selectedConfiguredReplacement": false,
+          "state": "decoded"
+        },
+        "inputAndReceiptSHA256": "cfc4f29714218577f44a10f18146dbe720345ad5d7b4f7b299295656fde9ac21"
+      },
+      {
+        "run": 2,
+        "initialPendingRecordings": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "visibleDraws": 0,
+        "decoder": {
+          "requestedFileDecoded": true,
+          "requestsMetal": true,
+          "route": "bundledDefaults",
+          "selectedConfiguredReplacement": false,
+          "state": "decoded"
+        },
+        "inputAndReceiptSHA256": "27a3b835f8d1b241e64688ea2c5990fd41d6af647a02fdcecc87d955201c87a3"
+      },
+      {
+        "run": 3,
+        "initialPendingRecordings": 500,
+        "qualityModelLoad": "modelLoadFailed",
+        "visibleDraws": 0,
+        "decoder": {
+          "requestedFileDecoded": true,
+          "requestsMetal": true,
+          "route": "bundledDefaults",
+          "selectedConfiguredReplacement": false,
+          "state": "decoded"
+        },
+        "inputAndReceiptSHA256": "f367cbb214033361ed042db3dab248840df3ba99aa79659f77f2fb803d6f3d00"
+      }
+    ]
+  }
+}

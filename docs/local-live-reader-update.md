@@ -1,5 +1,11 @@
 # Local Live conversation update
 
+## Laptop build 2612.8.2
+
+At 6:43 pm Brisbane time on 8 December the signed app reopened in the background. The running process mapped the verified executable from `5ed880a`. The previous signed app is available for rollback. The updater checked that the recording database was preserved during the exchange. The last microphone recording before quit ended at 18:43:38.417. The first new one began at 18:43:44.260, a **5.843-second gap**. Mac-audio recording was off in the existing settings. The Mac was locked during the initial check for new screen frames. [Operational verification](fixtures/release-validation/operational-install-2612.8.2.json)
+
+The laptop reader now shows five overlapping speech entries from the reported incident as two passages. Both neighbouring sound descriptions and all seven original recordings were available in a headless read of the same saved entries. In a separate hidden-window test, clicking the alternate ending opened its own AAC recording. The companion worker has the same manifest as the preceding package. At 6:41 pm both companion services were running and the worker reported ready. [Overlap and speed tests](fixtures/release-validation/live-reader-overlap-2612.8.2.json) · [Signing and rollback rehearsal](fixtures/release-validation/live-latency-2612.8.2-rehearsal.json)
+
 ## Build 2612.8.1 on both managed Macs
 
 At 11:39 am Brisbane time on 8 December, the recording laptop reopened signed build `2612.8.1` in the background. The last microphone recording before this restart ended at 11:39:34.455. The first new one began at 11:39:40.416, leaving **5.961 seconds** of missing microphone coverage. Both files had valid AAC headers. The app also registered 37 new screen frames with video references by 11:42. The signed updater preserved the recording database and kept the previous signed app for rollback. [Running app and database checks](fixtures/release-validation/operational-install-2612.8.1.json) · [Microphone measurements](fixtures/release-validation/laptop-capture-2612.8.1.json)
