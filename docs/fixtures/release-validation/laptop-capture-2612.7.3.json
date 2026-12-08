@@ -1,5 +1,5 @@
 {
-  "measuredAt": "2026-12-08T11:27:53.222+10:00",
+  "measuredAt": "2026-12-08T11:31:09.253+10:00",
   "hostRole": "Recording laptop, M1 Max",
   "priorBuild": "2611.13.2",
   "installedBuild": "2612.7.3",
@@ -52,28 +52,33 @@
     "scope": "File start from the canonical filename, duration from registered frame count and sample rate. Measured at millisecond wall-clock resolution across two recording generations."
   },
   "captureAfter": {
-    "verifiedMicrophoneFilesFromInstalledGeneration": 41,
-    "filesWithSavedTranscribedWords": 0,
-    "filesWithPublishedProvisionalWords": 0,
-    "filesWithAnyNonemptySavedWords": 0,
-    "firstAvailableWordBearingRecordingStart": null,
+    "verifiedMicrophoneFilesFromInstalledGeneration": 60,
+    "filesWithSavedTranscribedWords": 3,
+    "filesWithPublishedProvisionalWords": 1,
+    "filesWithAnyNonemptySavedWords": 4,
+    "firstAvailableWordBearingRecordingStart": "2026-12-08T11:28:35.075+10:00",
     "latestMicrophoneFile": {
-      "recordingStart": "2026-12-08T11:27:35.043+10:00",
-      "recordingEnd": "2026-12-08T11:27:50.048+10:00",
-      "fileLastWritten": "2026-12-08T11:27:50.077+10:00",
+      "recordingStart": "2026-12-08T11:30:45.144+10:00",
+      "recordingEnd": "2026-12-08T11:31:00.149+10:00",
+      "fileLastWritten": "2026-12-08T11:31:00.177+10:00",
       "sampleRateHz": 16000,
-      "frames": 240086,
-      "fileBytes": 48382
+      "frames": 240085,
+      "fileBytes": 46328
     },
     "nativeRecordingStatusCounts": {
-      "pending": 23,
+      "pending": 37,
+      "rawRowUnavailable": 2,
+      "transcribed": 3,
       "probable_silence": 14,
       "needs_repair": 4
     },
     "newMacAudioFiles": 0,
     "offeredPhraseAcknowledgedSpokenAtCheck": false,
     "knownPhraseFoundInSavedMicrophoneRecording": false,
-    "knownPhraseRecordingStart": null
+    "knownPhraseRecordingStart": null,
+    "earliestRecordingWithPublishedProvisionalWords": "2026-12-08T11:30:15.128+10:00",
+    "firstObservedNonemptyCompletedTranscription": "2026-12-08T11:30:39.264+10:00",
+    "scope": "Only the presence and provenance of saved words were measured, with no judgement of their accuracy and no transcript text in this receipt."
   },
   "livePreview": {
     "observedChanges": [
@@ -128,7 +133,16 @@
     ],
     "sampleToDrawSummarySeen": false,
     "physicalDisplayInspected": false,
-    "scope": "An active short-window recogniser establishes the engine state. Scoring a new spoken phrase and measuring when it is painted are separate checks."
+    "scope": "An active short-window recogniser establishes the engine state. Scoring a new spoken phrase and measuring when it is painted are separate checks.",
+    "observedMicrophonePressurePauses": [
+      {
+        "from": "2026-12-08 11:25:54.110759+1000",
+        "until": "2026-12-08 11:26:01.377702+1000",
+        "durationSeconds": 7.267,
+        "followingState": "windowedPreview",
+        "wholePauseCoveredByRegisteredAAC": true
+      }
+    ]
   },
   "processObservation": {
     "first": {
