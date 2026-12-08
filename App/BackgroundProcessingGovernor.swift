@@ -45,7 +45,7 @@ protocol BackgroundActivityScheduling: Sendable {
 
 /// One owner for automatic expensive work. Initialization starts no observers or tasks.
 /// Durable queues remain in their source owners; this queue holds at most 64 suspended callers.
-public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
+public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private struct Waiter {
         let id: UUID
         let kind: BackgroundProcessingKind
@@ -62,8 +62,10 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
     private var active: BackgroundProcessingPermit?
     private var activeKind: BackgroundProcessingKind?
     private var activeExplicitRequest = false
-    /// After yielding to live words, allow one saved first pass to finish before interrupting another.
-    private var savedPassYieldedToPreview = false
+    // Two ordinary 1.2-second speech windows. The existing governor monitor wakes parked
+    // saved work after a pause, including when the audio source has stopped sending packets.
+    static let liveSpeechQuietSeconds: TimeInterval = 2.4
+    private var savedAudioMayResumeAt: TimeInterval = 0
     private var processNow = false
     private var originalSpoolUnderPressure = false
     private var closed = false
@@ -141,6 +143,14 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
         return permit
     }
 
+    public func livePreviewSpeechWindowArrived() {
+        guard !processNow, mayProcess(kind: .livePreview, explicitRequest: false) else { return }
+        savedAudioMayResumeAt = monotonicNow() + Self.liveSpeechQuietSeconds
+        if !activeExplicitRequest, activeKind?.isFirstPass == true {
+            active?.cancellation.cancel()
+        }
+    }
+
     public func acquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
@@ -163,10 +173,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
                 if kind.isFresh, !activeExplicitRequest, !(kind == .livePreview && processNow),
                    mayProcess(kind: kind, explicitRequest: false) {
                     if kind == .livePreview, activeKind?.isFirstPass == true {
-                        if !savedPassYieldedToPreview, let active, !active.cancellation.isCancelled {
-                            savedPassYieldedToPreview = true
-                            active.cancellation.cancel()
-                        }
+                        livePreviewSpeechWindowArrived()
                     } else if activeKind?.isFresh != true && !(kind == .livePreview && activeKind == .historicalOCR) {
                         active?.cancellation.cancel()
                     }
@@ -186,9 +193,6 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
         // time grant. Otherwise an empty manual lane could end every scheduler
         // window before the historical lane gets a chance to claim its work.
         let usedScheduledWindow = activeUsesScheduledWindow
-        if activeKind?.isFirstPass == true && !permit.cancellation.isCancelled {
-            savedPassYieldedToPreview = false
-        }
         if activeKind == .overdueTranscription { nextOverdueAdmission = monotonicNow() + 30 }
         active = nil
         activeKind = nil
@@ -282,7 +286,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
         activeUsesScheduledWindow = false
         nextOverdueAdmission = 0
         nextFreshOCRAdmission = 0
-        savedPassYieldedToPreview = false
+        savedAudioMayResumeAt = 0
         lastDenialLog = nil
         lastDenialReason = nil
         memoryPressure = nil
@@ -317,6 +321,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
     private func mayProcess(kind: BackgroundProcessingKind?, explicitRequest: Bool) -> Bool {
         guard !closed, environment.pressureAllowsProcessing else { return false }
         if processNow || explicitRequest { return true }
+        if kind?.isFirstPass == true && monotonicNow() < savedAudioMayResumeAt { return false }
         // Recording itself can exceed the app-only soft target. First-pass text
         // must still progress; host load, unknown measurements and native pressure
         // continue to block it. Fresh OCR shares that exemption but is paced to one
@@ -341,6 +346,8 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
         if !environment.pressureAllowsProcessing { return .resourcePressure }
         if processNow || activeExplicitRequest { return nil }
         if let reason = resourcePolicy.reason, reason != .cpuBudget { return reason }
+        if !waiters.isEmpty && waiters.allSatisfy({ $0.kind.isFirstPass }) &&
+            monotonicNow() < savedAudioMayResumeAt { return .audioPacing }
         if !quietWindowAvailable && monotonicNow() < nextOverdueAdmission &&
             !waiters.contains(where: { $0.kind.isFresh }) &&
             waiters.contains(where: { $0.kind == .overdueTranscription }) { return .audioPacing }
@@ -434,11 +441,18 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
             } else if !mayProcess {
                 logDenialIfDue()
                 return
-            } else if consecutiveSpeech >= 3, let other = waiters.firstIndex(where: { $0.kind != .ambientSpeech }) {
+            } else if consecutiveSpeech >= 3, let other = waiters.firstIndex(where: {
+                $0.kind != .ambientSpeech && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+            }) {
                 index = other
             } else if consecutiveSpeech < 3, let speech = waiters.firstIndex(where: { $0.kind == .ambientSpeech }) {
                 index = speech
-            } else { index = 0 }
+            } else if let eligible = waiters.firstIndex(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }) {
+                index = eligible
+            } else {
+                logDenialIfDue()
+                return
+            }
             let waiter = waiters.remove(at: index)
             guard !waiter.cancellation.isCancelled else {
                 waiter.continuation.resume(throwing: CancellationError())

@@ -856,7 +856,7 @@ private final class HeldMonitorGovernorResources: ResourceUsageProviding, @unche
     }
 }
 
-private final class ConsumableBackgroundGrant: BackgroundActivityScheduling, @unchecked Sendable {
+final class ConsumableBackgroundGrant: BackgroundActivityScheduling, @unchecked Sendable {
     private let lock = NSLock()
     private var available = true
     var allowsProcessing: Bool { lock.withLock { available } }
@@ -866,7 +866,7 @@ private final class ConsumableBackgroundGrant: BackgroundActivityScheduling, @un
     func invalidate() { finish(deferred: true) }
 }
 
-private final class QuietGrantClock: @unchecked Sendable {
+final class QuietGrantClock: @unchecked Sendable {
     private let lock = NSLock()
     private var value: TimeInterval = 0
     var now: TimeInterval { lock.withLock { value } }

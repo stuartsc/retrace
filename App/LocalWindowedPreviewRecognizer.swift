@@ -292,18 +292,18 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 frame += take
                 if let complete = window, complete.pcm.count == windowFrames * 2 {
                     window = nil
-                    quietTail = offer(complete, quietTail: quietTail, into: pending)
+                    quietTail = await offer(complete, quietTail: quietTail, into: pending)
                 }
             }
         }
         try Task.checkCancellation()
-        if let tail = window { _ = offer(tail, quietTail: quietTail, into: pending) }
+        if let tail = window { _ = await offer(tail, quietTail: quietTail, into: pending) }
     }
 
     /// On the next speech-like window replay the final 400 ms of quiet PCM once.
     /// Real-time overload may displace waiting previews. Originals remain saved.
     private func offer(_ window: Window, quietTail: Window?,
-                       into pending: AsyncThrowingStream<Window, Error>.Continuation) -> Window? {
+                       into pending: AsyncThrowingStream<Window, Error>.Continuation) async -> Window? {
         let activity = AudioSpeechActivityPolicy.evaluate(window.pcm, sampleRate: 16_000, channels: 1)
         if activity.isProbablySilence {
             metrics.quietWindows += 1
@@ -325,8 +325,14 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         }
         switch pending.yield(audible) {
         case .dropped(let displaced): displaced.completion?(nil); metrics.supersededPendingWindows += 1
-        case .terminated: audible.completion?(nil)
+        case .terminated: audible.completion?(nil); return nil
         default: break
+        }
+        // Arrival, including while the decoder is busy. This is the independent preview
+        // subscription; recording never waits on inference or its scheduler.
+        if !Task.isCancelled, let scheduler = governor as? any LivePreviewSpeechScheduling,
+           audible.first.systemAudioAdmission.map({ (try? $0.withAdmission { true }) == true }) ?? true {
+            await scheduler.livePreviewSpeechWindowArrived()
         }
         return nil
     }

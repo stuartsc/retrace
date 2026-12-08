@@ -42,3 +42,8 @@ public protocol BackgroundProcessingProtocol: Sendable {
 public extension BackgroundProcessingProtocol {
     func tryAcquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit? { nil }
 }
+
+/// Real speech arriving from an authorised capture stream may defer a saved audio pass.
+public protocol LivePreviewSpeechScheduling: BackgroundProcessingProtocol {
+    func livePreviewSpeechWindowArrived() async
+}

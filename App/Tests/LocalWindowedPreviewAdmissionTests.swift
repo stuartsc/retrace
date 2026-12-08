@@ -54,48 +54,74 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
-    func testLiveSpeechInterruptsOneSavedPassAndItsRetryCanFinish() async throws {
-        let governor = BackgroundProcessingGovernor(observeSystem: false)
-        await governor.updateEnvironment(.init(idleSeconds: 0))
+    func testConsecutiveLiveSpeechParksSavedWorkUntilQuietAndCanInterruptItsRetry() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let environment = BackgroundProcessingEnvironment(idleSeconds: 600)
+        await governor.updateEnvironment(environment)
         let model = RecordingWindowModel()
         let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: .microphone,
                                                         windowFrames: 16_000, admissionTimeout: .milliseconds(200))
         let identity = (UUID(), UUID(), Date())
-        func window(_ offset: Int64) -> AsyncStream<CapturedAudio> {
-            let input = packet(offset, value: 5_000, ids: identity, source: .microphone)
+        func window(_ offset: Int64, value: Int16 = 5_000) -> AsyncStream<CapturedAudio> {
+            let input = packet(offset, value: value, ids: identity, source: .microphone)
             return AsyncStream { $0.yield(input); $0.finish() }
+        }
+        func interrupt(_ permit: BackgroundProcessingPermit, with input: AsyncStream<CapturedAudio>) async throws {
+            let before = await model.windows.count
+            let preview = Task { try await recognizer.run(input: input) { _ in } }
+            // Keep the saved native operation held until its callback sees cancellation.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while !permit.cancellation.isCancelled, await recognizer.metrics.admissionDeferred == 0,
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            XCTAssertTrue(permit.cancellation.isCancelled)
+            let held = await governor.snapshot()
+            XCTAssertEqual(held.activeKind, .freshTranscription)
+            let beforeReturn = await model.windows.count
+            XCTAssertEqual(beforeReturn, before, "Preview cannot enter until native work has returned")
+            await governor.release(permit)
+            try await preview.value
         }
 
         let saved = try await governor.acquire(.freshTranscription)
-        let input = window(0)
-        let preview = Task { try await recognizer.run(input: input) { _ in } }
-        // Hold the saved native operation open even after its abort callback sees cancellation.
-        // Preview must wait for that operation to actually return before entering the decoder.
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while !saved.cancellation.isCancelled, await recognizer.metrics.admissionDeferred == 0,
-              ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(2))
+        try await interrupt(saved, with: window(0))
+        let retry = Task { try await governor.acquire(.freshTranscription) }
+        let queuedDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await governor.snapshot().waitingCount == 0, ContinuousClock.now < queuedDeadline { await Task.yield() }
+        for offset in 1...4 {
+            clock.advance(1.2)
+            await governor.updateEnvironment(environment)
+            let parked = await governor.snapshot()
+            XCTAssertNil(parked.activeKind)
+            XCTAssertEqual(parked.waitingCount, 1, "One parked retry, even on an otherwise idle Mac")
+            try await recognizer.run(input: window(Int64(offset * 16_000))) { _ in }
         }
-        XCTAssertTrue(saved.cancellation.isCancelled)
-        let held = await governor.snapshot()
-        XCTAssertEqual(held.activeKind, .freshTranscription)
-        let beforeReturn = await model.windows.count
-        XCTAssertEqual(beforeReturn, 0)
-        await governor.release(saved)
-        try await preview.value
-        let afterHandoff = await recognizer.metrics
-        XCTAssertEqual(afterHandoff.submittedResults, 1)
-        XCTAssertEqual(afterHandoff.admissionDeferred, 0)
-
-        // A continuously talking user cannot abort every retry of the saved recording.
-        let retry = try await governor.acquire(.freshTranscription)
-        try await recognizer.run(input: window(16_000)) { _ in }
-        XCTAssertFalse(retry.cancellation.isCancelled)
-        await governor.release(retry)
-        try await recognizer.run(input: window(32_000)) { _ in }
+        clock.advance(BackgroundProcessingGovernor.liveSpeechQuietSeconds - 0.1)
+        try await recognizer.run(input: window(80_000, value: 0)) { _ in }
+        await governor.updateEnvironment(environment)
+        let beforeQuiet = await governor.snapshot()
+        XCTAssertNil(beforeQuiet.activeKind)
+        clock.advance(0.2)
+        await governor.updateEnvironment(environment)
+        let afterQuiet = await governor.snapshot()
+        guard afterQuiet.activeKind == .freshTranscription else {
+            retry.cancel(); _ = try? await retry.value
+            await governor.close()
+            return XCTFail("Quiet PCM must allow the waiting saved recording to resume")
+        }
+        let resumed = try await retry.value
+        try await interrupt(resumed, with: window(96_000))
         let final = await recognizer.metrics
-        XCTAssertEqual(final.submittedResults, 2)
-        XCTAssertEqual(final.admissionDeferred, 1)
+        XCTAssertEqual(final.quietWindows, 1)
+        XCTAssertEqual(final.submittedResults, 6)
+        XCTAssertEqual(final.admissionDeferred, 0)
+        clock.advance(BackgroundProcessingGovernor.liveSpeechQuietSeconds + 0.1)
+        let lastRetry = try await governor.tryAcquire(.freshTranscription)
+        let completed = try XCTUnwrap(lastRetry)
+        XCTAssertFalse(completed.cancellation.isCancelled)
+        await governor.release(completed)
         await governor.close()
     }
 
