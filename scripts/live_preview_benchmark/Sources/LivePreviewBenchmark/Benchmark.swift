@@ -177,8 +177,8 @@ actor Observations {
         let requestedFileDecoded: Bool?
         let selectedConfiguredReplacement: Bool
 
-        init(_ runtime: LivePreviewDecoderRuntime, requested: URL?, throughSettings: Bool) {
-            route = throughSettings ? "audioSettings" : "fixtureOverride"
+        init(_ runtime: LivePreviewDecoderRuntime, requested: URL?, route: String) {
+            self.route = route
             state = runtime.state.rawValue
             requestsMetal = runtime.requestsMetal
             requestedFileDecoded = requested.map {
@@ -226,16 +226,30 @@ actor Observations {
             FileHandle.standardError.write(Data("Usage: RetraceLivePreviewBenchmark /path/to/oracle.json [--windowed|--conversation]\n".utf8))
             throw FixtureError.invalidInput
         }
-        let metal = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_METAL"] == "1"
-        let model = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"].map { URL(fileURLWithPath: $0) }
+        let environment = ProcessInfo.processInfo.environment
+        let bundledDefaults = environment["RETRACE_LIVE_PREVIEW_BUNDLED_DEFAULTS"] == "1"
+        let metalOverride = environment["RETRACE_LIVE_PREVIEW_FIXTURE_METAL"] == "1"
+        let modelOverride = environment["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"].map { URL(fileURLWithPath: $0) }
         // Only this disposable process reads these trial defaults. A replay never changes the installed app.
         let requestedExcerpts = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_EXCERPTS"]
         let excerptMode = requestedExcerpts.flatMap(ExcerptReplayMode.init(rawValue:))
         guard requestedExcerpts == nil || (conversation && excerptMode != nil) else { throw FixtureError.invalidInput }
-        UserDefaults.standard.setVolatileDomain([LivePreviewDecoderSelection.metalTrialKey: metal,
-            LivePreviewDecoderSelection.localModelKey: metal ? (model?.path ?? "") : "",
-            "liveMicrophoneDraftTrialEnabled": true, WindowedRecordingExcerpts.preferenceKey: excerptMode != nil],
-            forName: UserDefaults.argumentDomain)
+        var preferences: [String: Any] = ["liveMicrophoneDraftTrialEnabled": true,
+            WindowedRecordingExcerpts.preferenceKey: excerptMode != nil]
+        if bundledDefaults {
+            guard conversation, excerptMode != nil, !metalOverride, modelOverride == nil,
+                  LivePreviewDecoderSelection.includedModelURL != nil,
+                  UserDefaults.standard.object(forKey: LivePreviewDecoderSelection.metalTrialKey) == nil,
+                  UserDefaults.standard.object(forKey: LivePreviewDecoderSelection.localModelKey) == nil else {
+                throw FixtureError.invalidInput
+            }
+        } else {
+            preferences[LivePreviewDecoderSelection.metalTrialKey] = metalOverride
+            preferences[LivePreviewDecoderSelection.localModelKey] = metalOverride ? (modelOverride?.path ?? "") : ""
+        }
+        UserDefaults.standard.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
+        let metal = bundledDefaults ? LivePreviewDecoderSelection.current().requestsMetal : metalOverride
+        let model = bundledDefaults ? LivePreviewDecoderSelection.includedModelURL : modelOverride
         let oracleURL = URL(fileURLWithPath: args[0])
         let oracle = try JSONDecoder().decode(Oracle.self, from: Data(contentsOf: oracleURL))
         let original = try load(oracle, at: oracleURL.deletingLastPathComponent())
@@ -254,7 +268,8 @@ actor Observations {
         var decoder: DecoderReceipt?
         if fallback || conversation {
             (reports, workload, decoder) = try await controllerReplay(pcm, oracle: oracle, forcedMacRefusal: fallback,
-                                                                      metal: metal, model: model, excerptMode: excerptMode)
+                                                                      metal: metal, model: model, bundledDefaults: bundledDefaults,
+                                                                      excerptMode: excerptMode)
         } else { reports = await withTaskGroup(of: TrackReport.self) { group in
             for (channel, track) in tracks.enumerated() {
                 group.addTask {
@@ -289,7 +304,7 @@ actor Observations {
         FileHandle.standardOutput.write(Data([0x0a]))
     }
 
-    static func controllerReplay(_ pcm: [Data], oracle: Oracle, forcedMacRefusal: Bool, metal: Bool, model: URL?,
+    static func controllerReplay(_ pcm: [Data], oracle: Oracle, forcedMacRefusal: Bool, metal: Bool, model: URL?, bundledDefaults: Bool,
                                  excerptMode: ExcerptReplayMode?) async throws
         -> ([TrackReport], PreviewWorkloadReceipt?, DecoderReceipt?) {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
@@ -304,7 +319,7 @@ actor Observations {
             throw error
         }
         let owner: LiveTranscriptionController
-        let fixtureModel = metal ? nil : model
+        let fixtureModel = (metal || bundledDefaults) ? nil : model
         if forcedMacRefusal {
             owner = LiveTranscriptionController(previewGovernor: governor, previewModelURL: fixtureModel, sourceIdleTimeout: .seconds(75),
                 retryInterval: .seconds(120), changed: {}, makeSystemRecognizer: { RefusedNative() })
@@ -327,7 +342,8 @@ actor Observations {
             let reports = try await replayTogether(owner: owner, sources: sources, pcm: pcm,
                                                    oracle: oracle, workload: workload)
             let runtime = await owner.windowedDecoderStatus()
-            let decoder = runtime.map { DecoderReceipt($0, requested: model, throughSettings: fixtureModel == nil) }
+            let route = bundledDefaults ? "bundledDefaults" : (fixtureModel == nil ? "audioSettings" : "fixtureOverride")
+            let decoder = runtime.map { DecoderReceipt($0, requested: model, route: route) }
             let load = try await workload?.finish(snapshot: await owner.snapshot())
             await owner.close()
             await governor.close()

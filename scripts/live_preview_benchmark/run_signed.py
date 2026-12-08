@@ -14,6 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 LIBS = ROOT / "Vendors/whisper/lib"
 ORACLE = ROOT / "docs/fixtures/live-preview-onset/oracle.json"
+INCLUDED_TINY_SHA256 = "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b"
 
 
 def run(args, **kwargs):
@@ -130,11 +131,11 @@ def check_excerpt_track(track, frames, stopped):
     return search
 
 
-def checked_receipt(receipt, mode, metal, model_digest, excerpt_mode=None):
+def checked_receipt(receipt, mode, metal, model_digest, excerpt_mode=None, *, bundled_defaults=False):
     engines = {"native": "nativeStreaming", "windowed": "localWindowedWhisperForcedRefusal",
                "conversation": "productionDualSource"}
     expected_engine = "dualSourceWindowedExcerptReplay" if excerpt_mode else engines[mode]
-    if (not isinstance(receipt, dict) or {"previewModelSHA256", "requestedPreviewModelSHA256", "signing"} & receipt.keys()
+    if (not isinstance(receipt, dict) or {"previewModelSHA256", "requestedPreviewModelSHA256", "bundledPreviewModelSHA256", "signing"} & receipt.keys()
             or receipt.get("schemaVersion") != 3 or receipt.get("engine") != expected_engine
             or receipt.get("windowedMetalRequested") is not metal):
         raise ValueError("Replay receipt does not match the requested controls")
@@ -164,13 +165,18 @@ def checked_receipt(receipt, mode, metal, model_digest, excerpt_mode=None):
     elif excerpts is not None:
         raise ValueError("Unrequested recording excerpt workload")
     decoder = receipt.get("windowedDecoder")
+    if bundled_defaults and (model_digest != INCLUDED_TINY_SHA256 or not metal or not isinstance(decoder, dict)
+                             or decoder.get("state") != "decoded" or decoder.get("requestedFileDecoded") is not True):
+        raise ValueError("The default path did not decode with the sealed preview model")
     if decoder is not None:
         route = "fixtureOverride" if model_digest and not metal else "audioSettings"
+        if bundled_defaults:
+            route = "bundledDefaults"
         if (not isinstance(decoder, dict) or mode == "native" or decoder.get("requestsMetal") is not metal or decoder.get("route") != route
                 or decoder.get("state") not in {"selected", "decoded", "unavailable"}):
             raise ValueError("Decoder receipt does not match the requested controls")
     if model_digest:
-        receipt["requestedPreviewModelSHA256"] = model_digest
+        receipt["bundledPreviewModelSHA256" if bundled_defaults else "requestedPreviewModelSHA256"] = model_digest
         if decoder and decoder.get("state") == "decoded" and decoder.get("requestedFileDecoded") is True:
             receipt["previewModelSHA256"] = model_digest
     return receipt
@@ -188,6 +194,7 @@ def main():
     parser.add_argument("--metal-preview", action="store_true",
                         help="Opt the isolated windowed recogniser into its native Metal trial")
     parser.add_argument("--preview-model", type=Path, help="Existing local GGML file for the fallback comparison")
+    parser.add_argument("--bundled-default", type=Path, metavar="MODEL", help="Bundle the shipped tiny model and exercise untouched decoder preferences")
     parser.add_argument("--recording-excerpts", choices=("full-recording", "stop-at-first-window", "revoke-at-first-window"),
                         help="Measure provisional search after a full recording, an authorised tail flush, or explicit capture stop")
     args = parser.parse_args()
@@ -199,6 +206,8 @@ def main():
         parser.error("Native Apple recognition does not use a Whisper model or the Metal trial")
     if args.preview_model and not args.preview_model.is_file():
         parser.error("The preview model must be an existing regular file")
+    if args.bundled_default and (not args.recording_excerpts or args.metal_preview or args.preview_model or not args.bundled_default.is_file()):
+        parser.error("The default comparison requires an existing shipped model and a recording excerpt workload without decoder overrides")
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="retrace-preview-fixture-") as tmp:
         model_snapshot = Path(tmp) / "preview-model.bin"
@@ -207,6 +216,12 @@ def main():
         contents = app / "Contents"
         binary = contents / "MacOS/LivePreviewBenchmark"
         binary.parent.mkdir(parents=True)
+        if args.bundled_default:
+            included = contents / "Resources/LivePreview/ggml-tiny.bin"
+            included.parent.mkdir(parents=True)
+            model_digest = snapshot_model(args.bundled_default, included)
+            if model_digest != INCLUDED_TINY_SHA256:
+                raise ValueError("The bundled default must match the model shipped with Retrace")
         if args.inventory_only:
             source = Path(__file__).with_name("asset_inventory.swift")
             run(["/usr/bin/xcrun", "swiftc", "-parse-as-library", "-target",
@@ -255,7 +270,9 @@ def main():
                 env.update(RETRACE_TEST_DISABLE_FILE_LOGGING="1",
                            RETRACE_LIVE_PREVIEW_FIXTURE_REPORT=str(generated),
                            RETRACE_LIVE_PREVIEW_FIXTURE_METAL="1" if args.metal_preview and mode_name != "native" else "0")
-                if model_digest and mode_name != "native":
+                if args.bundled_default:
+                    env["RETRACE_LIVE_PREVIEW_BUNDLED_DEFAULTS"] = "1"
+                elif model_digest and mode_name != "native":
                     env["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"] = str(model_snapshot)
                 if args.recording_excerpts:
                     env["RETRACE_LIVE_PREVIEW_FIXTURE_EXCERPTS"] = args.recording_excerpts
@@ -267,8 +284,9 @@ def main():
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                     raise SystemExit(f"{mode_name} replay failed to finish") from None
                 receipt = checked_receipt(json.loads(generated.read_bytes()), mode_name,
-                                          args.metal_preview and mode_name != "native",
-                                          model_digest if mode_name != "native" else None, args.recording_excerpts)
+                                          bool(args.bundled_default or args.metal_preview) and mode_name != "native",
+                                          model_digest if mode_name != "native" else None, args.recording_excerpts,
+                                          bundled_defaults=bool(args.bundled_default))
             receipt["signing"] = {"teamIdentifier": team, "binarySHA256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                                   "bundleVerifiedDeepStrict": True}
             with report.open("x") as fh:

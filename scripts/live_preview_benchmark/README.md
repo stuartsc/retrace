@@ -6,6 +6,8 @@ Each authored utterance has a separate waveform. The oracle records its first no
 
 ## Run on a Mac
 
+For the microphone and Mac-audio fallback that a fresh installation selects, run the signed conversation replay with `--only conversation --recording-excerpts full-recording --bundled-default /Applications/Retrace.app/Contents/Resources/LivePreview/ggml-tiny.bin`. The runner checks the shipped model hash, seals it into the validation app and leaves both decoder preferences unset. The receipt verifies that the normal selector actually decoded with that model. Times in this replay end at recognition delivery. A visible draw in the installed reader must be measured separately.
+
 Build the fixture from the repository root using the same Swift toolchain and package dependencies as Retrace. An installed en-AU timed speech model enables native recognition. The windowed run uses the already-configured Retrace Whisper model. Both runs leave capture devices and production recordings alone.
 
 ```sh

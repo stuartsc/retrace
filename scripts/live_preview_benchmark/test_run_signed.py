@@ -2,12 +2,25 @@ from copy import deepcopy
 import json
 import unittest
 
-from run_signed import ORACLE, checked_receipt
+from run_signed import INCLUDED_TINY_SHA256, ORACLE, checked_receipt
 
 
 class ReceiptTests(unittest.TestCase):
     def replay(self, **changes):
         return {"schemaVersion": 3, "engine": "productionDualSource", "windowedMetalRequested": True, **changes}
+
+    def test_untouched_defaults_require_an_actual_decode_with_the_signed_bundled_model(self):
+        decoder = {"route": "bundledDefaults", "state": "decoded", "requestsMetal": True, "requestedFileDecoded": True}
+        def check(data=decoder, digest=INCLUDED_TINY_SHA256):
+            return checked_receipt(self.replay(windowedDecoder=data), "conversation", True, digest, bundled_defaults=True)
+        result = check()
+        self.assertEqual(result["previewModelSHA256"], INCLUDED_TINY_SHA256)
+        self.assertNotIn("requestedPreviewModelSHA256", result)
+        with self.assertRaises(ValueError):
+            check(digest="wrong")
+        for changed in (None, dict(decoder, state="selected"), dict(decoder, requestedFileDecoded=False), dict(decoder, route="audioSettings")):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                check(changed)
 
     def test_only_a_confirmed_decode_attests_the_requested_file(self):
         for state, matched in [("selected", False), ("decoded", True), ("decoded", False), ("unavailable", False)]:
