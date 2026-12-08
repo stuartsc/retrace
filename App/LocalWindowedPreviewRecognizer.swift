@@ -396,7 +396,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     private func acquireForPreview() async throws -> BackgroundProcessingPermit? {
         let governor = self.governor, timeout = admissionTimeout
         let deadline = ContinuousClock.now.advanced(by: timeout)
-        let acquire = Task { try await governor.acquire(.freshTranscription) }
+        let acquire = Task { try await governor.acquire(.livePreview) }
         let timer = Task {
             do { try await Task.sleep(for: timeout) } catch { return }
             acquire.cancel()

@@ -62,6 +62,8 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
     private var active: BackgroundProcessingPermit?
     private var activeKind: BackgroundProcessingKind?
     private var activeExplicitRequest = false
+    /// After yielding to live words, allow one saved first pass to finish before interrupting another.
+    private var savedPassYieldedToPreview = false
     private var processNow = false
     private var originalSpoolUnderPressure = false
     private var closed = false
@@ -132,7 +134,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
         activeKind = kind
         activeExplicitRequest = explicitRequest
         beginScheduledWindowIfNeeded(kind: kind, explicitRequest: explicitRequest)
-        consecutiveSpeech = kind == .ambientSpeech || kind == .freshTranscription ? min(consecutiveSpeech + 1, 3) : 0
+        consecutiveSpeech = kind == .ambientSpeech || kind.isFreshAudio ? min(consecutiveSpeech + 1, 3) : 0
         consecutiveFreshOCR = kind == .freshOCR ? min(consecutiveFreshOCR + 1, 3) : 0
         consecutivePreferred = kind.isFresh || kind == .ambientSpeech ? min(consecutivePreferred + 1, 3) : 0
         if kind == .freshOCR { nextFreshOCRAdmission = monotonicNow() + Self.freshOCRPaceSeconds }
@@ -158,9 +160,16 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
                 waiters.append(Waiter(id: id, kind: kind, explicitRequest: explicitRequest,
                                       continuation: continuation, cancellation: cancellation))
                 if explicitRequest && !activeExplicitRequest { active?.cancellation.cancel() }
-                if kind.isFresh, !activeExplicitRequest, activeKind?.isFresh != true,
+                if kind.isFresh, !activeExplicitRequest, !(kind == .livePreview && processNow),
                    mayProcess(kind: kind, explicitRequest: false) {
-                    active?.cancellation.cancel()
+                    if kind == .livePreview, activeKind?.isFirstPass == true {
+                        if !savedPassYieldedToPreview, let active, !active.cancellation.isCancelled {
+                            savedPassYieldedToPreview = true
+                            active.cancellation.cancel()
+                        }
+                    } else if activeKind?.isFresh != true && !(kind == .livePreview && activeKind == .historicalOCR) {
+                        active?.cancellation.cancel()
+                    }
                 }
                 admit()
             }
@@ -177,6 +186,9 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
         // time grant. Otherwise an empty manual lane could end every scheduler
         // window before the historical lane gets a chance to claim its work.
         let usedScheduledWindow = activeUsesScheduledWindow
+        if activeKind?.isFirstPass == true && !permit.cancellation.isCancelled {
+            savedPassYieldedToPreview = false
+        }
         if activeKind == .overdueTranscription { nextOverdueAdmission = monotonicNow() + 30 }
         active = nil
         activeKind = nil
@@ -270,6 +282,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
         activeUsesScheduledWindow = false
         nextOverdueAdmission = 0
         nextFreshOCRAdmission = 0
+        savedPassYieldedToPreview = false
         lastDenialLog = nil
         lastDenialReason = nil
         memoryPressure = nil
@@ -310,7 +323,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
         // admission per 2 s while over budget; refinement and backfill keep the CPU policy.
         let cpuOnly = resourcePolicy.reason == .cpuBudget
         guard resourcePolicy.reason == nil ||
-                (cpuOnly && (kind?.isFirstPass == true || kind == .freshOCR)) else { return false }
+                (cpuOnly && (kind?.isFirstPass == true || kind?.isFresh == true)) else { return false }
         if kind == .freshOCR && cpuOnly && monotonicNow() < nextFreshOCRAdmission { return false }
         if kind?.isFresh == true { return true }
         if kind == .overdueTranscription {
@@ -334,7 +347,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
         if let reason = resourcePolicy.reason {
             // Only first-pass audio and fresh OCR progress over the CPU budget. Any other
             // waiting kind is genuinely blocked by it, so that reason stays visible.
-            func exempt(_ kind: BackgroundProcessingKind) -> Bool { kind.isFirstPass || kind == .freshOCR }
+            func exempt(_ kind: BackgroundProcessingKind) -> Bool { kind.isFirstPass || kind.isFresh }
             if reason != .cpuBudget || waiters.contains(where: { !exempt($0.kind) }) { return reason }
             let activeExempt = activeKind.map { exempt($0) } ?? false
             if !activeExempt && waiters.isEmpty { return reason }
@@ -352,7 +365,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
 
     private func threadCount(for kind: BackgroundProcessingKind) -> Int {
         if kind == .overdueTranscription { return 1 }
-        if kind == .freshTranscription { return environment.lowPowerMode ? 1 : 2 }
+        if kind.isFreshAudio { return environment.lowPowerMode ? 1 : 2 }
         return environment.lowPowerMode ? 2 : 4
     }
 
@@ -404,7 +417,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
                 // budget and starve historical OCR or other queued work.
                 index = other
             } else if let fresh = waiters.firstIndex(where: {
-                $0.kind == .freshTranscription && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                $0.kind.isFreshAudio && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
             }), consecutiveSpeech < 3 || !waiters.contains(where: {
                 $0.kind == .freshOCR && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
             }) {
@@ -431,7 +444,7 @@ public actor BackgroundProcessingGovernor: BackgroundProcessingProtocol {
                 waiter.continuation.resume(throwing: CancellationError())
                 continue
             }
-            consecutiveSpeech = waiter.kind == .ambientSpeech || waiter.kind == .freshTranscription ? min(consecutiveSpeech + 1, 3) : 0
+            consecutiveSpeech = waiter.kind == .ambientSpeech || waiter.kind.isFreshAudio ? min(consecutiveSpeech + 1, 3) : 0
             consecutiveFreshOCR = waiter.kind == .freshOCR ? min(consecutiveFreshOCR + 1, 3) : 0
             consecutivePreferred = waiter.kind.isFresh || waiter.kind == .ambientSpeech
                 ? min(consecutivePreferred + 1, 3) : 0
