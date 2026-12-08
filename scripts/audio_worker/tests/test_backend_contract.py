@@ -4,6 +4,7 @@ import unittest
 import json
 import tempfile
 import sys
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,78 @@ from audio_worker.outlook_backend import (
 
 
 class BackendContractTests(unittest.TestCase):
+    @contextmanager
+    def decoded_recording(self, turns, frames=171707):
+        try:
+            import numpy as np
+            import torch
+        except ImportError:
+            self.skipTest("requires the locked audio worker runtime")
+        labels = sorted({label for _, _, label in turns})
+        tracks = [(SimpleNamespace(start=start, end=end), 0, label) for start, end, label in turns]
+        annotation = SimpleNamespace(labels=lambda: labels, itertracks=lambda **_: tracks)
+        pipeline = Mock(return_value=(annotation, np.zeros((len(labels), 256))))
+        pipeline._embedding.min_num_samples = 24_000
+        pipeline._embedding.return_value = np.ones((1, 256), dtype="float32")
+        backend = object.__new__(OutlookBackend)
+        backend.pins, backend.cache, backend.library, backend.pipeline = {}, Path("."), [], pipeline
+        waveform = torch.zeros((1, frames))
+        backend.diarizer = SimpleNamespace(_load_wav_tensor=lambda _: (waveform, 16_000))
+        backend.voices = Mock()
+        backend.voices.match_embedding.return_value = SimpleNamespace(
+            is_match=True, canonical_name="Fixture voice", person_id="fixture", confidence=0.8)
+        first_word = {"word": "Approve", "start": 0.1, "end": 0.6}
+        recognition = {"text": "Approve", "segments": [{"words": [first_word]}], "language": "en"}
+        with (
+            patch.dict(sys.modules, {"mlx_whisper": SimpleNamespace(transcribe=Mock(return_value=recognition))}),
+            patch("audio_worker.outlook_backend.model_snapshot", return_value=Path(".")),
+        ):
+            yield backend
+
+    def test_wholly_padded_turns_leave_real_turn_timing_and_recognised_words_intact(self):
+        real = (0.03096875, 10.72971875)
+        turns = [(*real, "original"), (10.93221875, 10.96596875, "after")]
+        with self.decoded_recording(turns) as backend:
+            result = backend.transcribe(Path("fixture.wav"), 171707 / 16000)
+            self.assertEqual(result["words"], [{"text": "Approve", "start": 0.1, "end": 0.6}])
+            self.assertEqual([(t["start"], t["end"]) for t in result["turns"]], [real])
+            self.assertEqual(result["turns"][0]["candidateName"], "Fixture voice")
+            self.assertEqual(set(backend.clean_embeddings), {result["turns"][0]["cluster"]})
+            backend.voices.match_embedding.assert_called_once()
+
+    def test_crossing_turns_use_only_the_original_sample_range(self):
+        turns = [(-4.0, 0.25, "first"), (2.5, 7.0, "second")]
+        for frames, duration, expected_end in ((48_000, 4.0, 3.0), (64_000, 3.0, 3.0)):
+            with self.subTest(frames=frames), self.decoded_recording(turns, frames) as backend:
+                result = backend.transcribe(Path("fixture.wav"), duration)
+                self.assertEqual([(t["start"], t["end"]) for t in result["turns"]],
+                                 [(0.0, 0.25), (2.5, expected_end)])
+                self.assertTrue(all(t["candidateName"] is None for t in result["turns"]))
+                backend.pipeline._embedding.assert_not_called()
+                backend.voices.match_embedding.assert_not_called()
+
+    def test_recognised_words_survive_when_no_turn_overlaps_a_recorded_sample(self):
+        turns = [(-1.0, 0.0, "first"), (10.7316875, 11.9, "second"), (0.0, 0.000001, "third")]
+        with self.decoded_recording(turns) as backend:
+            result = backend.transcribe(Path("fixture.wav"), 171707 / 16000)
+            self.assertEqual(result["text"], "Approve")
+            self.assertEqual(result["words"], [{"text": "Approve", "start": 0.1, "end": 0.6}])
+            self.assertEqual(result["turns"], [])
+            self.assertFalse(backend.clean_embeddings)
+            backend.voices.match_embedding.assert_not_called()
+
+    def test_invalid_turns_are_rejected_even_outside_the_recorded_audio(self):
+        for start, end in ((0.0, float("inf")), (float("nan"), 0.5), (14.0, 13.0),
+                           (-1.0, -1.0), (None, 1.0), (False, 0.5)):
+            with self.subTest(start=start, end=end), self.decoded_recording([(start, end, "a")]) as backend:
+                with self.assertRaisesRegex(JobError, "invalid_diarization_turn"):
+                    backend.transcribe(Path("fixture.wav"), 171707 / 16000)
+
+    def test_discarded_model_turns_count_towards_the_input_limit(self):
+        with self.decoded_recording([(20.0, 21.0, "a")] * 4097) as backend:
+            with self.assertRaisesRegex(JobError, "invalid_diarization_turn"):
+                backend.transcribe(Path("fixture.wav"), 171707 / 16000)
+
     def test_empty_aggregate_keeps_words_and_uses_only_an_independent_clean_voice(self):
         try:
             import numpy as np

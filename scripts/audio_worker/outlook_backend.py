@@ -342,11 +342,22 @@ class OutlookBackend:
         if sample_rate != 16000 or waveform.shape[0] != 1:
             raise JobError("invalid_speaker_pcm")
         letters = {label: display_letters(index) for index, label in enumerate(labels)}
+        # Pyannote's analysis windows can extend beyond the decoded recording.
+        # Matching and published turns must use the same real audio interval.
+        audio_end = min(duration, waveform.shape[-1] / sample_rate)
         activity = []
-        for segment, _, label in annotation.itertracks(yield_label=True):
-            if label not in letters or len(activity) >= 4096:
+        for index, (segment, _, label) in enumerate(annotation.itertracks(yield_label=True)):
+            start, end = segment.start, segment.end
+            if (index >= 4096 or label not in letters
+                    or not isinstance(start, Real) or isinstance(start, bool)
+                    or not isinstance(end, Real) or isinstance(end, bool)
+                    or not math.isfinite(start) or not math.isfinite(end) or start >= end):
                 raise JobError("invalid_diarization_turn")
-            activity.append((float(segment.start), float(segment.end), letters[label]))
+            if end <= 0 or start >= audio_end:
+                continue
+            start, end = max(0.0, float(start)), min(audio_end, float(end))
+            if math.ceil(start * sample_rate) < math.floor(end * sample_rate):
+                activity.append((start, end, letters[label]))
         rms = float(waveform.square().mean().sqrt())
         self.last_faint = 0 < rms < 0.006
         clips = clean_clips(activity, waveform.shape[-1])
@@ -371,12 +382,10 @@ class OutlookBackend:
             )
         turns = []
         for start, end, cluster in activity:
-            if start >= duration:
-                continue
             turns.append(
                 {
                     "start": start,
-                    "end": min(end, duration),
+                    "end": end,
                     "cluster": cluster,
                     **matches.get(
                         cluster,
