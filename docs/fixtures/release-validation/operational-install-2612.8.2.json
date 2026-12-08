@@ -24,15 +24,15 @@
   },
   "capture": {
     "laptopBuild": "2612.8.2",
-    "observedAt": "2026-12-08T18:46:28.841+10:00",
+    "observedAt": "2026-12-08T18:53:46.868+10:00",
     "priorMicrophoneEnd": "2026-12-08T18:43:38.417+10:00",
     "newMicrophoneStart": "2026-12-08T18:43:44.260+10:00",
     "restartGapSeconds": 5.843,
-    "postRestartMicrophoneFiles": 15,
+    "postRestartMicrophoneFiles": 59,
     "anySavedWords": 0,
     "sampleRate": 16000,
     "downstreamGapsOver10ms": 0,
-    "newestVerifiedFileEnd": "2026-12-08T18:46:19.342+10:00",
+    "newestVerifiedFileEnd": "2026-12-08T18:53:39.576+10:00",
     "postRestartScreenFrames": 0,
     "screenFramesWithVideoReferences": 0,
     "microphoneEnabled": true,
@@ -47,7 +47,7 @@
     "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement."
   },
   "desktopObservation": {
-    "at": "2026-12-08T08:46:28+00:00",
+    "at": "2026-12-08T08:53:46+00:00",
     "consoleLocked": true,
     "physicalSpeechOnsetToVisibleWordsMeasured": false
   },
@@ -85,5 +85,14 @@
     "secureInputOverridden": false,
     "privatePasteboardTextPreserved": true,
     "postedPasteEvents": 0
+  },
+  "finalCleanSuite": {
+    "reported": 2021,
+    "passed": 1991,
+    "skipped": 30,
+    "failures": 0,
+    "exit": 0,
+    "changedFixture": "f010179",
+    "otherTrackedPathsIdenticalToSignedSource": 1209
   }
 }
