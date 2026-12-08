@@ -1,0 +1,137 @@
+{
+  "measuredAt": "2026-12-08T11:25:45.507+10:00",
+  "hostRole": "Recording laptop, M1 Max",
+  "priorBuild": "2611.13.2",
+  "installedBuild": "2612.7.3",
+  "settingsAtBaseline": {
+    "microphone": true,
+    "macAudio": false,
+    "liveMicrophoneDrafts": true,
+    "metalPreviewTrial": false,
+    "explicitAlternateModel": false,
+    "saveWindowedPreviewExcerpts": false
+  },
+  "settingsStillMatchedAtVerification": true,
+  "captureBefore": {
+    "verifiedAt": "2026-12-08T11:17:58.743+10:00",
+    "latest20MinutesMicrophoneFiles": 118,
+    "latest20MinutesMicrophoneFilesWithSavedTranscribedWords": 3,
+    "latest20MinutesMacAudioFiles": 0
+  },
+  "restart": {
+    "lastVerifiedFileFromPriorGeneration": {
+      "recordingStart": "2026-12-08T11:20:37.641+10:00",
+      "recordingEnd": "2026-12-08T11:20:49.735+10:00",
+      "fileLastWritten": "2026-12-08T11:20:50.172+10:00",
+      "sampleRateHz": 16000,
+      "frames": 193505,
+      "fileBytes": 38004
+    },
+    "firstVerifiedFileFromInstalledGeneration": {
+      "recordingStart": "2026-12-08T11:20:54.828+10:00",
+      "recordingEnd": "2026-12-08T11:21:09.835+10:00",
+      "fileLastWritten": "2026-12-08T11:21:09.857+10:00",
+      "sampleRateHz": 16000,
+      "frames": 240117,
+      "fileBytes": 46196
+    },
+    "observedWallTimeGapMilliseconds": 5093,
+    "nativeGenerationChanged": true,
+    "nativeContinuityChanged": true,
+    "scope": "File start from the canonical filename, duration from registered frame count and sample rate. Measured at millisecond wall-clock resolution across two recording generations."
+  },
+  "captureAfter": {
+    "verifiedMicrophoneFilesFromInstalledGeneration": 28,
+    "filesWithSavedTranscribedWords": 0,
+    "firstAvailableWordBearingRecordingStart": null,
+    "latestMicrophoneFile": {
+      "recordingStart": "2026-12-08T11:25:24.974+10:00",
+      "recordingEnd": "2026-12-08T11:25:39.979+10:00",
+      "fileLastWritten": "2026-12-08T11:25:40.002+10:00",
+      "sampleRateHz": 16000,
+      "frames": 240085,
+      "fileBytes": 46820
+    },
+    "nativeRecordingStatusCounts": {
+      "probable_silence": 14,
+      "pending": 10,
+      "needs_repair": 4
+    },
+    "newMacAudioFiles": 0,
+    "offeredPhraseAcknowledgedSpokenAtCheck": false,
+    "knownPhraseFoundInSavedMicrophoneRecording": false,
+    "knownPhraseRecordingStart": null
+  },
+  "livePreview": {
+    "observedChanges": [
+      {
+        "timestamp": "2026-12-08 11:20:54.835505+1000",
+        "fields": [
+          "microphone",
+          "waitingForMicrophone",
+          null
+        ]
+      },
+      {
+        "timestamp": "2026-12-08 11:20:54.835537+1000",
+        "fields": [
+          "system",
+          "disabled",
+          null
+        ]
+      },
+      {
+        "timestamp": "2026-12-08 11:20:54.962081+1000",
+        "fields": [
+          "microphone",
+          "interrupted",
+          "discontinuity"
+        ]
+      },
+      {
+        "timestamp": "2026-12-08 11:20:54.984153+1000",
+        "fields": [
+          "microphone",
+          "windowedPreview",
+          null
+        ]
+      }
+    ],
+    "sampleToDrawSummarySeen": false,
+    "physicalDisplayInspected": false,
+    "scope": "An active short-window recogniser establishes the engine state. Scoring a new spoken phrase and measuring when it is painted are separate checks."
+  },
+  "processObservation": {
+    "first": {
+      "sampleWindowSeconds": 30.089,
+      "appCpuPercentOneCore": 95.78,
+      "appPeakResidentSampledMiB": 3640.9,
+      "samples": 7,
+      "scope": "Short observation immediately after startup; no helper CPU or whole-system energy comparison."
+    },
+    "later": {
+      "started": "2026-12-08T11:23:45+10:00",
+      "end": "2026-12-08T11:24:45+10:00",
+      "sampleWindowSeconds": 60.176,
+      "appCpuPercentOneCore": 94.24,
+      "appPeakResidentSampledMiB": 3119.9,
+      "samples": 13
+    },
+    "singleBriefStackSample": {
+      "durationRequestedSeconds": 1,
+      "intervalRequestedMs": 10,
+      "threadRoots": 30,
+      "threadStackLeavesByCategory": {
+        "waiting": 1640,
+        "screenAndUI": 2,
+        "other": 4,
+        "sqlite": 6
+      },
+      "whisperSymbolsAnywhereInSample": false,
+      "visionOcrSymbolsAnywhereInSample": false,
+      "scope": "Wall-time thread stacks include sleeping threads and cannot assign CPU cost over the longer observation."
+    },
+    "scope": "App-only CPU and sampled resident memory while recording. This was neither a matched workload nor a performance acceptance run."
+  },
+  "evidenceScope": "Bounded, read-only SQL lookups, actual regular AAC file size and timestamp, receipt frame count, exact media-to-transcript links and categorical unified-log messages. No conversation text, file identifiers, device names, process arguments or private credentials are present in this receipt."
+}
