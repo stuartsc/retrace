@@ -239,6 +239,7 @@ public enum Log {
         valueMs: Double,
         category: Category = .app,
         summaryEvery: Int = 10,
+        reportFirstSample: Bool = false,
         warningThresholdMs: Double? = nil,
         criticalThresholdMs: Double? = nil
     ) {
@@ -261,7 +262,7 @@ public enum Log {
             )
         }
 
-        guard snapshot.shouldEmitSummary else { return }
+        guard snapshot.shouldEmitSummary || (reportFirstSample && snapshot.totalCount == 1) else { return }
 
         info(
             "[PERF] \(metric) n=\(snapshot.sampleCount) total=\(snapshot.totalCount) latest=\(String(format: "%.1f", snapshot.latestMs))ms p50=\(String(format: "%.1f", snapshot.p50Ms))ms p95=\(String(format: "%.1f", snapshot.p95Ms))ms min=\(String(format: "%.1f", snapshot.minMs))ms max=\(String(format: "%.1f", snapshot.maxMs))ms",

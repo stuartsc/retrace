@@ -489,7 +489,7 @@ public actor LiveTranscriptionController {
             func measure(_ label: String, _ start: UInt64?, _ end: UInt64?) {
                 guard let start, let end, end >= start else { return }
                 Log.recordLatency("audio.live.\(source).\(run).\(label)_ms", valueMs: Double(end - start) / 1_000_000,
-                                  category: .app, summaryEvery: 20)
+                                  category: .app, summaryEvery: 20, reportFirstSample: true)
             }
             measure("sample_to_callback", timing.tapContinuousNanos, timing.callbackContinuousNanos)
             measure("sample_to_append", timing.tapContinuousNanos, timing.appendContinuousNanos)
