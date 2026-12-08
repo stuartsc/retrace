@@ -87,6 +87,16 @@ final class ResourceProcessingPolicyTests: XCTestCase {
         await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(2, cpu: 40, system: 85)))
         let overloaded = try await governor.tryAcquire(.freshTranscription)
         XCTAssertNil(overloaded, "System overload still prevents admission")
+        for time in 3...17 {
+            await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(Double(time), cpu: 46, system: 55)))
+        }
+        let premature = try await governor.tryAcquire(.freshTranscription)
+        XCTAssertNil(premature)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(18, cpu: 46, system: 55)))
+        let recovered = try await governor.tryAcquire(.freshTranscription)
+        await governor.release(try XCTUnwrap(recovered, "Live text must resume when host load has recovered even while recording is above the app-only CPU budget"))
+        let history = try await governor.tryAcquire(.refinement)
+        XCTAssertNil(history)
         await governor.updateEnvironment(.init(idleSeconds: 0, pressureAllowsProcessing: false))
         let pressure = try await governor.tryAcquire(.freshTranscription)
         XCTAssertNil(pressure)

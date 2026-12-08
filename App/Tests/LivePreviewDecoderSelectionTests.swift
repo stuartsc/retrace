@@ -23,12 +23,40 @@ final class LivePreviewDecoderSelectionTests: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
-    func testDisabledByDefaultUsesConfiguredCPUDespiteSavedAlternative() {
+    func testExistingAlternativeWithoutMetalStillUsesConfiguredCPU() {
         let value = selection()
         XCTAssertFalse(value.requestsMetal)
         XCTAssertEqual(value.modelURL, configured)
         XCTAssertFalse(value.selectedFileUnavailable)
         XCTAssertTrue(value.modelIsReadable)
+    }
+
+    func testUnchangedPreferencesUseTheIncludedModelWithoutOverridingExistingChoices() throws {
+        typealias Selection = LivePreviewDecoderSelection
+        func current() -> Selection {
+            Selection.read(from: defaults, configuredPath: configured.path, includedModel: alternate)
+        }
+        defaults.removeObject(forKey: Selection.localModelKey)
+        XCTAssertTrue(current().requestsMetal)
+        XCTAssertEqual(current().modelURL, alternate)
+        XCTAssertEqual(current().modelChoice, Selection.includedModelChoice)
+        XCTAssertNil(defaults.object(forKey: Selection.metalTrialKey))
+        XCTAssertNil(defaults.object(forKey: Selection.localModelKey))
+
+        defaults.set(false, forKey: Selection.metalTrialKey)
+        XCTAssertFalse(current().requestsMetal)
+        XCTAssertEqual(current().modelURL, configured)
+        defaults.set(true, forKey: Selection.metalTrialKey)
+        XCTAssertEqual(current().modelURL, configured, "Respect an existing Metal selection with the configured model")
+        defaults.removeObject(forKey: Selection.metalTrialKey)
+        defaults.set("", forKey: Selection.localModelKey)
+        XCTAssertEqual(current().modelURL, configured)
+        XCTAssertFalse(current().requestsMetal)
+
+        defaults.removeObject(forKey: Selection.localModelKey)
+        try FileManager.default.removeItem(at: alternate)
+        XCTAssertFalse(current().requestsMetal)
+        XCTAssertEqual(current().modelURL, configured)
     }
 
     func testOptInUsesSelectedFileAndFallsBackWhenItDisappears() throws {

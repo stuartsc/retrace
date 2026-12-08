@@ -21,9 +21,26 @@ public enum BackgroundProcessingWaitReason: String, Sendable {
 /// Initial responsiveness-first thresholds. They govern automatic admission,
 /// not capture or explicit foreground operations, and are not a hard CPU cap.
 struct ResourceProcessingPolicy {
-    private var appThrottled = false
-    private var systemThrottled = false
-    private var recoveryStarted: Double?
+    private struct LoadLimit {
+        var exceeded = false
+        var recoveryStarted: Double?
+
+        mutating func update(aboveLimit: Bool, belowRecovery: Bool, at time: Double) {
+            if aboveLimit { exceeded = true }
+            guard exceeded, belowRecovery else {
+                recoveryStarted = nil
+                return
+            }
+            let since = recoveryStarted ?? time
+            recoveryStarted = since
+            if time - since >= 15 {
+                exceeded = false
+                recoveryStarted = nil
+            }
+        }
+    }
+    private var appLoad = LoadLimit()
+    private var systemLoad = LoadLimit()
     private var previousSample: Double?
     private(set) var reason: BackgroundProcessingWaitReason?
 
@@ -32,31 +49,22 @@ struct ResourceProcessingPolicy {
               let app = sample.oneMinute.cpuPercent, app.isFinite, app >= 0,
               let system = sample.systemFiveSecondCPUPercent, system.isFinite, system >= 0, system <= 100 else {
             reason = .measurementsUnavailable
-            recoveryStarted = nil
+            appLoad.recoveryStarted = nil
+            systemLoad.recoveryStarted = nil
             previousSample = nil
             return
         }
         if let previousSample, time < previousSample || time - previousSample > 3 {
-            recoveryStarted = nil
+            appLoad.recoveryStarted = nil
+            systemLoad.recoveryStarted = nil
         }
         previousSample = time
         let active = !idleSeconds.isFinite || idleSeconds < 300
-        if !active { appThrottled = false }
-        if active && app > 20 { appThrottled = true; recoveryStarted = nil }
-        if system > 80 { systemThrottled = true; recoveryStarted = nil }
-        if appThrottled || systemThrottled {
-            // Capture and durable writes are never throttled and can themselves
-            // use 15–20% of a core. Recover below the actual target for fifteen
-            // continuous seconds; a lower release threshold can latch forever.
-            if (!active || app < 20) && system < 70 {
-                if recoveryStarted == nil { recoveryStarted = time }
-                if time - (recoveryStarted ?? time) >= 15 {
-                    appThrottled = false
-                    systemThrottled = false
-                    recoveryStarted = nil
-                }
-            } else { recoveryStarted = nil }
-        }
-        reason = systemThrottled ? .systemBusy : (appThrottled ? .cpuBudget : nil)
+        if active { appLoad.update(aboveLimit: app > 20, belowRecovery: app < 20, at: time) }
+        else { appLoad = LoadLimit() }
+        // Fresh text is allowed over the app-only budget. A past host spike
+        // must not block it indefinitely while recording itself exceeds 20%.
+        systemLoad.update(aboveLimit: system > 80, belowRecovery: system < 70, at: time)
+        reason = systemLoad.exceeded ? .systemBusy : (appLoad.exceeded ? .cpuBudget : nil)
     }
 }

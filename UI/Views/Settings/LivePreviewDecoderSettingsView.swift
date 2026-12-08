@@ -5,8 +5,6 @@ import UniformTypeIdentifiers
 
 struct LivePreviewDecoderSettingsView: View {
     let coordinator: AppCoordinator
-    @AppStorage(LivePreviewDecoderSelection.metalTrialKey, store: .standard) private var metalTrial = false
-    @AppStorage(LivePreviewDecoderSelection.localModelKey, store: .standard) private var localModelPath = ""
     @AppStorage(WindowedRecordingExcerpts.preferenceKey, store: .standard) private var saveExcerpts = true
     @State private var changingExcerpts = false
     @State private var selection: LivePreviewDecoderSelection?
@@ -19,6 +17,8 @@ struct LivePreviewDecoderSettingsView: View {
     @State private var applyingSpelling = false
     @State private var inputError: String?
     @State private var refreshID = UUID()
+    private var metalEnabled: Bool { selection?.requestsMetal == true }
+    private var modelChoice: String { selection?.modelChoice ?? "" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -33,20 +33,17 @@ struct LivePreviewDecoderSettingsView: View {
                 .disabled(changingExcerpts)
             Text("While Live is on, Retrace can save a short draft with each new recording. Search opens the whole recording. Full transcription continues in the background.")
                 .font(.caption).foregroundStyle(.secondary)
-            Toggle("Request Metal for local previews (trial)", isOn: Binding(
-                get: { metalTrial }, set: { enabled in
-                    metalTrial = enabled
-                    applyChange()
+            Toggle("Use Metal for local previews", isOn: Binding(
+                get: { metalEnabled }, set: { enabled in
+                    chooseDecoder(metal: enabled, model: modelChoice)
                 }))
-                .disabled(applying)
+                .disabled(applying || selection == nil)
             Text("Live uses Apple Speech when available. These settings apply to the local Whisper fallback.")
                 .font(.caption).foregroundStyle(.secondary)
-            if LivePreviewDecoderSelection.includedModelURL != nil,
-               !metalTrial || localModelPath != LivePreviewDecoderSelection.includedModelChoice {
+            if selection != nil, LivePreviewDecoderSelection.includedModelURL != nil,
+               !metalEnabled || modelChoice != LivePreviewDecoderSelection.includedModelChoice {
                 Button("Use included fast preview model") {
-                    localModelPath = LivePreviewDecoderSelection.includedModelChoice
-                    metalTrial = true
-                    applyChange()
+                    chooseDecoder(metal: true, model: LivePreviewDecoderSelection.includedModelChoice)
                 }
                 .disabled(applying)
                 .help("Use the included on-device model for draft words when Apple Speech is unavailable.")
@@ -70,11 +67,11 @@ struct LivePreviewDecoderSettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if metalTrial {
+            if metalEnabled {
                 HStack {
                     Button("Choose local model…") { choosingModel = true }
-                    if !localModelPath.isEmpty {
-                        Button("Use configured model") { localModelPath = ""; applyChange() }
+                    if !modelChoice.isEmpty {
+                        Button("Use configured model") { chooseDecoder(metal: true, model: "") }
                     }
                 }
                 .disabled(applying)
@@ -115,15 +112,14 @@ struct LivePreviewDecoderSettingsView: View {
         .fileImporter(isPresented: $choosingModel, allowedContentTypes: [UTType(filenameExtension: "bin") ?? .data]) { result in
             guard case .success(let url) = result else { return }
             Task { @MainActor in
-                guard metalTrial, !applying else { return }
+                guard metalEnabled, !applying else { return }
                 applying = true
                 guard await Task.detached(priority: .utility, operation: { LivePreviewDecoderSelection.isLocalModel(url) }).value else {
                     inputError = "Choose a readable GGML .bin file on local storage."
                     applying = false
                     return
                 }
-                localModelPath = url.path
-                applyChange()
+                chooseDecoder(metal: true, model: url.path)
             }
         }
     }
@@ -161,7 +157,9 @@ struct LivePreviewDecoderSettingsView: View {
         }
     }
 
-    @MainActor private func applyChange() {
+    @MainActor private func chooseDecoder(metal: Bool, model: String) {
+        UserDefaults.standard.set(model, forKey: LivePreviewDecoderSelection.localModelKey)
+        UserDefaults.standard.set(metal, forKey: LivePreviewDecoderSelection.metalTrialKey)
         refreshID = UUID()
         inputError = nil
         applying = true

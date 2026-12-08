@@ -9,6 +9,7 @@ public struct LivePreviewDecoderSelection: Sendable {
     public static let includedModelURL = Bundle.main.url(forResource: "ggml-tiny", withExtension: "bin", subdirectory: "LivePreview")
 
     public let requestsMetal: Bool
+    public let modelChoice: String?
     public let modelURL: URL
     let configuredURL: URL
     let selectedURL: URL?
@@ -20,14 +21,21 @@ public struct LivePreviewDecoderSelection: Sendable {
     }
 
     static func read(from defaults: UserDefaults, configuredPath: String, includedModel: URL? = nil) -> Self {
-        let choice = defaults.string(forKey: localModelKey)
+        let savedChoice = defaults.string(forKey: localModelKey)
+        // A new or upgraded installation can use the packaged fast decoder without a download.
+        // Leave explicit CPU, configured-model, and custom-file selections intact.
+        let automatic = defaults.object(forKey: metalTrialKey) == nil && savedChoice == nil &&
+            includedModel.map(isLocalModel) == true
+        let choice = automatic ? includedModelChoice : savedChoice
         // Store a choice rather than the install path so moving/updating the signed app still finds its model.
         let selected = choice == includedModelChoice ? (includedModel?.path ?? includedModelChoice) : choice
-        return Self(requestsMetal: defaults.bool(forKey: metalTrialKey), selectedPath: selected, configuredPath: configuredPath)
+        return Self(requestsMetal: automatic || defaults.bool(forKey: metalTrialKey), modelChoice: choice,
+                    selectedPath: selected, configuredPath: configuredPath)
     }
 
-    private init(requestsMetal: Bool, selectedPath: String?, configuredPath: String) {
+    private init(requestsMetal: Bool, modelChoice: String?, selectedPath: String?, configuredPath: String) {
         self.requestsMetal = requestsMetal
+        self.modelChoice = modelChoice
         let configured = URL(fileURLWithPath: (configuredPath as NSString).expandingTildeInPath)
         configuredURL = configured
         selectedURL = requestsMetal ? selectedPath.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil } : nil
