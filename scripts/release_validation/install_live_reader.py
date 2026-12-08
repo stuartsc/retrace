@@ -37,8 +37,12 @@ WORKER_RELEASES = {
                  "058b633b858ec429dc3e752db14ee85b2e49e94fa02c260599d4fbcbbcd68b4b",
                  "b0496e6b79e62c4408b8bdc7a7a4cadda0abbfad9870a66b8038d3e77b3dc167"),
 }
-# Filled only after a clean native build has a verified, signed receipt.
-LATENCY_RELEASES = {}
+# The combined scheduler and saved-conversation reader, from the verified clean native build.
+LATENCY_RELEASES = {
+    "2612.8.2": ("5ed880a573e41be7e3704952c71b6a3975be1be2",
+                 "0940969e58e45efb79dd6d83e9ee128f250147cebc8230fe3eba1884a63d88e4",
+                 "8be6e1daaeae16ffff8da9b5f08e58670d2a0e3923bb9551027d8d3bac1b9b60"),
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"

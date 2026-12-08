@@ -1,0 +1,27 @@
+{
+  "actualAppStoppedOrInstalled": false,
+  "actualRecordingLibraryOpened": false,
+  "authoredHistoryPreserved": true,
+  "candidateInfoPlistSHA256": "8be6e1daaeae16ffff8da9b5f08e58670d2a0e3923bb9551027d8d3bac1b9b60",
+  "changedOverlapReaderSources": [
+    "UI/ViewModels/ConversationReading.swift",
+    "UI/ViewModels/ConversationRecordingOverlap.swift"
+  ],
+  "fixtureFilesystem": "APFS",
+  "heldAndErasedIntervalsPreservedThroughCompatibleRollback": true,
+  "localBuildVersion": "2612.8.2",
+  "observedUTC": "2026-12-08T08:28:51Z",
+  "packagedBinarySHA256": "0940969e58e45efb79dd6d83e9ee128f250147cebc8230fe3eba1884a63d88e4",
+  "prepared": true,
+  "preparedStatus": {
+    "changed": false,
+    "readerInstalled": false
+  },
+  "priorAndCurrentWorkerManifestSHA256": "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb",
+  "priorBuild": "2612.8.1",
+  "privateSignedSwapAndRollback": true,
+  "recoveryAllocatedKiBAtPreparation": 150324,
+  "recoveryDirectoryMode": "0700",
+  "sourceCommit": "5ed880a573e41be7e3704952c71b6a3975be1be2",
+  "updaterAndPackageTestsOnPrivateAPFS": 21
+}
