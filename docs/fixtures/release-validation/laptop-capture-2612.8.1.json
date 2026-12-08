@@ -2,7 +2,7 @@
   "hostRole": "Recording laptop, M1 Max",
   "priorBuild": "2612.7.3",
   "installedBuild": "2612.8.1",
-  "measuredAt": "2026-12-08T11:43:40.487+10:00",
+  "measuredAt": "2026-12-08T11:44:29.358+10:00",
   "before": {
     "measuredAt": "2026-12-08T11:37:23.642+10:00",
     "microphoneCaptureEnabled": true,
@@ -50,21 +50,21 @@
     "microphoneCaptureEnabled": true,
     "macAudioCaptureEnabled": false,
     "newMicrophone": {
-      "savedMicrophoneRecordings": 23,
+      "savedMicrophoneRecordings": 28,
       "withCompletedText": 0,
       "withPublishedDraftText": 0,
       "withAnySavedWords": 0,
       "currentRecordingStatusCounts": {
-        "pending": 23
+        "pending": 28
       }
     },
     "latestMicrophoneAAC": {
-      "recordingStart": "2026-12-08T11:43:20.535+10:00",
-      "recordingEnd": "2026-12-08T11:43:35.540+10:00",
-      "fileLastWritten": "2026-12-08T11:43:35.593+10:00",
+      "recordingStart": "2026-12-08T11:44:10.562+10:00",
+      "recordingEnd": "2026-12-08T11:44:25.567+10:00",
+      "fileLastWritten": "2026-12-08T11:44:25.604+10:00",
       "sampleRateHz": 16000,
-      "frames": 240085,
-      "bytes": 47610
+      "frames": 240086,
+      "bytes": 48618
     },
     "newMacAudioRecordings": 0,
     "otherWallTimeGapsBetweenObservedMicrophoneFilesMilliseconds": [],
