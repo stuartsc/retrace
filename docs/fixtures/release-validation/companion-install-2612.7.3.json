@@ -1,0 +1,124 @@
+{
+  "release": "2612.7.3",
+  "serviceRole": "Managed receiver and quality worker",
+  "primaryDesktopAppInstalled": false,
+  "primaryDesktopRecorderObserved": false,
+  "implementationGitCommit": "dcf51c81ab0909f9a4324fd7b08d2f5bc26f0a43",
+  "capsuleSHA256": "30a629bd3172a28ece3fe73a60fa601eb89bd4681699778f49fd499e0c1c685e",
+  "dependencyLockSHA256": "b1f63aa1023502223f90d11cb140bbd0ac2638b7ff984ca870dc606a6deb86ad",
+  "wheels": 102,
+  "wheelhouseBytes": 307960138,
+  "remoteOfflineFixture": {
+    "code": 0,
+    "seconds": 84.239,
+    "isolatedUVVersion": "0.13.9",
+    "isolatedUVSHA256": "0e17c316d23b33b4e840669f516f5cb7f5c1faa816ebd3824052ab50082ecefb"
+  },
+  "activation": {
+    "receiverStoppedUTC": "2026-12-08T01:17:46.973+00:00",
+    "bootstrappedUTC": "2026-12-08T01:17:47.010+00:00",
+    "readyUTC": "2026-12-08T01:20:11.735+00:00",
+    "acknowledgedBefore": 8,
+    "acknowledgedAfter": 8,
+    "jobsInFlightBefore": 0,
+    "observedReadiness": [
+      [
+        "checking",
+        ""
+      ],
+      [
+        "ready",
+        ""
+      ]
+    ],
+    "priorArchivesVerified": 8,
+    "priorLedgerSchema": 2,
+    "ledgerSchemaAfter": 2
+  },
+  "newReceiverAndWorkerRunning": true,
+  "rollbackConfigurationAndOriginalLinkTargetsPreserved": true,
+  "authenticatedLaunchSettings": {
+    "checkerSHA256": "d735e01afb2a46b05f271419ffa7ddbb7827ebdfa84469b393d5b99e860636b2",
+    "services": {
+      "receiver": {
+        "priorPlistSHA256": "06293cce599cb2e25e0c5827658b9cf0704dbccc5a0efa677ac70d7823393ecf",
+        "installedPlistSHA256": "2a09c7c16501e96f825aefa45a7aecc174b938f3b68f41d2fcb6d0c2356bea05",
+        "installedLinkMatchesRelease": true,
+        "priorVersionedDestinationPresent": true,
+        "launchdArgumentsMatch": true
+      },
+      "worker": {
+        "priorPlistSHA256": "2cb7f21de8593dd8e1d310e02c8fbb11c858fd771a799b424f17d59149761a00",
+        "installedPlistSHA256": "e79e708fb1b0e9caed71edffca96d8850dc82f8a272df4cbb5b67bf54171bf78",
+        "installedLinkMatchesRelease": true,
+        "priorVersionedDestinationPresent": true,
+        "launchdArgumentsMatch": true
+      }
+    }
+  },
+  "firstSyntheticProductionJob": {
+    "startedUTC": "2026-12-08T01:20:11.922+00:00",
+    "completedUTC": "2026-12-08T01:21:53.046+00:00",
+    "durationSeconds": 101.123,
+    "fixtureWAVSHA256": "219f45e81868debd31b2d248fa6769facdae1f4b069212724421c18ae41ffbed",
+    "authoredAACSHA256": "abe51e75b958db870082e01f9293bd85ae5ee0471a82186286a8933adf920629",
+    "sourceSamples": 48000,
+    "sampleRate": 16000,
+    "expectedWords": 3,
+    "expectedWordsFoundInOrder": 3,
+    "timedWords": 12,
+    "speakerTurns": 1,
+    "enrichmentSourceMatched": true,
+    "grantedSeconds": 120,
+    "grantsIssued": 3,
+    "observedRunningWithEnforcedLease": true,
+    "executionAttempts": 1,
+    "priorStateTransitions": [
+      "pending",
+      "running"
+    ],
+    "acknowledged": true,
+    "resultDigestReplayMatched": true,
+    "finalQueueCounts": {
+      "acknowledged": 9
+    },
+    "readinessHeartbeatAgeSeconds": 0.894,
+    "syntheticAudioOnly": true,
+    "runtimeCreatedPersonalVoices": false,
+    "httpsTLSValidated": true,
+    "httpUnauthenticatedStatus": 401,
+    "laptopOriginatedTailnetConnection": true
+  },
+  "firstFixtureIsAnExcerpt": true,
+  "requiredWordCountIsNotAWordErrorRate": true,
+  "initialSupplementaryWholeRecording": {
+    "frames": 171707,
+    "decodedSeconds": 10.7316875,
+    "state": "worker rejected the speaker model output before publication",
+    "attempts": 2,
+    "secondsRemainingOnLeaseAtLastFailure": 14.95,
+    "asrTimedWordsBeforeSpeakerValidation": 32,
+    "validTurnSeconds": [
+      0.03096875,
+      10.72971875
+    ],
+    "whollyBeyondRecordingSeconds": [
+      10.93221875,
+      10.965968750000002
+    ],
+    "diagnosedReason": "invalid_diarization_turn",
+    "isolated15SecondBaseline": {
+      "phase": "complete",
+      "seconds": 10.55,
+      "tokens": 32,
+      "exactAuthoredWords": true,
+      "negationAndPaymentRetained": true,
+      "speakerTurns": 1
+    }
+  },
+  "historicalIntegrity": {
+    "preExistingAcknowledgedRequestAndResultPairsWithIdenticalSHA256": 8,
+    "onDiskLedgerVersion": 2
+  },
+  "current15SecondWindowAndShortFixtureAreSeparateFromLivePreviewAndNamingAcceptance": true
+}
