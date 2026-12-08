@@ -727,7 +727,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
     /// Called only by visible trailing rows/the lazy footer. Duplicate visible
     /// rows share one continuation; hiding or changing scope cancels its owner.
     func loadOlderIfNeeded(near itemID: String? = nil) async {
-        guard active, presentationReady,
+        guard !Task.isCancelled, active, presentationReady,
               (nextCursor != nil && audioError == nil) || (speakerCursor != nil && speakerError == nil) else { return }
         if let itemID, !transcriptItems.suffix(10).contains(where: { $0.id == itemID }) { return }
         pauseFollowing()

@@ -56,11 +56,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     .help("Open recording and transcription details")
                 }
                 if !workspace.followingLive {
-                    LiveTranscriptButton("live-return-to-live") {
-                        pinnedLiveIDs = []
-                        position = nil
-                        returnToLive()
-                    } label: {
+                    LiveTranscriptButton("live-return-to-live", action: resumeLive) {
                         Label("Return to live", systemImage: "arrow.up.to.line")
                     }
                     .buttonStyle(.borderless).font(.callout.weight(.medium))
@@ -175,7 +171,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         }
                         .buttonStyle(.borderless).font(.callout).padding(.vertical, 14)
                         .task(id: requestedOlder) {
-                            guard requestedOlder, active else { return }
+                            guard requestedOlder, active, !workspace.followingLive else { return }
                             await workspace.loadOlderIfNeeded()
                             if !Task.isCancelled { requestedOlder = false }
                         }
@@ -190,6 +186,9 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
             .focusable(active)
             .background(LiveContextScrollInteractionObserver(isActive: { active },
                 shouldInitiallyFollow: { active && workspace.followingLive },
+                onReturnToNewest: {
+                    if !workspace.followingLive && workspace.range != .custom { resumeLive() }
+                },
                 onScroll: {
                     pauseReading(live: live)
                     if workspace.canLoadOlder { requestedOlder = true }
@@ -212,6 +211,13 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
         guard workspace.followingLive else { return }
         pinnedLiveIDs = Set(live.map(\.id))
         workspace.pauseFollowing()
+    }
+
+    private func resumeLive() {
+        requestedOlder = false
+        pinnedLiveIDs = []
+        position = nil
+        returnToLive()
     }
 
     private func paragraph(_ passage: ConversationPassage) -> some View {

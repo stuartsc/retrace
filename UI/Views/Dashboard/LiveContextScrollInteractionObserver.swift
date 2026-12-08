@@ -73,12 +73,14 @@ struct TranscriptControlActionWitness: NSViewRepresentable {
 struct LiveContextScrollInteractionObserver: NSViewRepresentable {
     var isActive: @MainActor () -> Bool = { true }
     var shouldInitiallyFollow: (@MainActor () -> Bool)? = nil
+    var onReturnToNewest: (@MainActor () -> Void)? = nil
     let onScroll: @MainActor () -> Void
 
     func makeNSView(context: Context) -> ObserverView {
         let view = ObserverView()
         view.isActive = isActive
         view.onScroll = onScroll
+        view.onReturnToNewest = onReturnToNewest
         view.shouldInitiallyFollow = shouldInitiallyFollow
         return view
     }
@@ -86,6 +88,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
     func updateNSView(_ view: ObserverView, context: Context) {
         view.isActive = isActive
         view.onScroll = onScroll
+        view.onReturnToNewest = onReturnToNewest
         view.shouldInitiallyFollow = shouldInitiallyFollow
         view.scheduleInitialFollow()
     }
@@ -94,9 +97,12 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
     final class ObserverView: NSView {
         var isActive: @MainActor () -> Bool = { true }
         var onScroll: (@MainActor () -> Void)?
+        var onReturnToNewest: (@MainActor () -> Void)?
         var shouldInitiallyFollow: (@MainActor () -> Bool)?
         private var monitor: Any?
         private weak var attachedWindow: NSWindow?
+        private weak var cachedScroll: NSScrollView?
+        private var readingWork: DispatchWorkItem?
         private var initialFollowWork: DispatchWorkItem?
         private var initialFollowGeneration = UUID()
         private var initialFollowAttempts = 0
@@ -122,8 +128,12 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
                 // Ignore its input before touching the pending initial follow.
                 guard let self, self.isActive() else { return event }
                 if self.isReadingInteraction(event) {
-                    self.cancelInitialFollow()
-                    self.onScroll?()
+                    if self.onReturnToNewest != nil {
+                        self.observeReadingMovement()
+                    } else {
+                        self.cancelInitialFollow()
+                        self.onScroll?()
+                    }
                 }
                 return event
             }
@@ -176,6 +186,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         }
 
         private func transcriptScrollView() -> NSScrollView? {
+            if let cachedScroll, cachedScroll.window === window, contains(cachedScroll) { return cachedScroll }
             guard let content = window?.contentView else { return nil }
             // Breadth first avoids walking the entire eager document before
             // reaching its enclosing scroll view. Geometry and row ownership
@@ -184,11 +195,45 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
             while visited < pending.count, visited < 5_000 {
                 let view = pending[visited]
                 visited += 1
-                if let scroll = view as? NSScrollView,
-                   contains(scroll), hasTranscriptRow(in: scroll) { return scroll }
+                if let scroll = view as? NSScrollView, contains(scroll), hasTranscriptRow(in: scroll) {
+                    cachedScroll = scroll
+                    return scroll
+                }
                 pending.append(contentsOf: view.subviews)
             }
             return nil
+        }
+
+        // A local monitor sees input *before* AppKit scrolls. Pressing Home,
+        // brushing the trackpad at the top, or scrolling the outer dashboard
+        // must not pin this reader and suppress the next live utterance.
+        private func observeReadingMovement() {
+            guard readingWork == nil, let owner = window,
+                  let scroll = transcriptScrollView(), let document = scroll.documentView else { return }
+            func distanceFromNewest() -> CGFloat {
+                let visible = scroll.documentVisibleRect
+                return max(0, document.isFlipped ? visible.minY - document.bounds.minY : document.bounds.maxY - visible.maxY)
+            }
+            let before = distanceFromNewest()
+            invalidateInitialFollowWork()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.readingWork = nil
+                guard self.window === owner, scroll.documentView === document, self.isActive() else { return }
+                let after = distanceFromNewest()
+                // Ignore elastic overscroll and fractional-pixel layout rounding at the head.
+                if abs(after - before) > 0.01 {
+                    if after > 2 {
+                        self.cancelInitialFollow()
+                        self.onScroll?()
+                    } else if before > 2 {
+                        self.onReturnToNewest?()
+                    }
+                }
+                self.scheduleInitialFollow()
+            }
+            readingWork = work
+            DispatchQueue.main.async(execute: work)
         }
 
         private func hasTranscriptRow(in scroll: NSScrollView) -> Bool {
@@ -270,12 +315,16 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
 
         func stop() {
             attachedWindow = nil
+            cachedScroll = nil
+            readingWork?.cancel()
+            readingWork = nil
             cancelInitialFollow()
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
         }
 
         deinit {
+            readingWork?.cancel()
             initialFollowWork?.cancel()
             if let monitor { NSEvent.removeMonitor(monitor) }
         }

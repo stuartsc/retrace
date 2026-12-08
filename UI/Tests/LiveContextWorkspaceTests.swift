@@ -677,6 +677,26 @@ final class LiveContextWorkspaceTests: XCTestCase {
         try await fixture.database.close()
     }
 
+    func testCancelledOlderFooterCannotPinTheReaderAfterReturningToLive() async throws {
+        let fixture = try await makePaginationFixture()
+        let model = makeModel { interval, cursor in
+            try await fixture.queries.getContextPage(from: interval.start, to: interval.end, limit: 2, before: cursor)
+        }
+        model.setActive(true)
+        await model.refresh(now: now)
+        XCTAssertTrue(model.canLoadOlder)
+        model.pauseFollowing()
+        // A disappearing lazy footer can be cancelled before its task gets the main actor.
+        let staleFooter = Task { @MainActor in await model.loadOlderIfNeeded() }
+        staleFooter.cancel()
+        model.returnToLive()
+        await staleFooter.value
+        XCTAssertTrue(model.followingLive)
+        XCTAssertEqual(model.transcripts.map(\.id), Array(fixture.ids.prefix(2)))
+        model.setActive(false)
+        try await fixture.database.close()
+    }
+
     func testLazyAudioHistoryContinuesWhenOptionalSpeakerReadFails() async throws {
         let fixture = try await makePaginationFixture()
         let model = LiveContextWorkspaceModel(loadAudio: { interval, cursor, query in

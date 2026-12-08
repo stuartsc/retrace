@@ -4,6 +4,60 @@ import XCTest
 
 @MainActor
 final class LiveContextScrollInteractionTests: XCTestCase {
+    func testConversationFollowsTheActualLiveEdgeAndPreservesDeliberateReading() async throws {
+        _ = NSApplication.shared
+        let bounds = NSRect(x: 0, y: 0, width: 360, height: 240)
+        let window = HiddenTranscriptWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let scroll = NSScrollView(frame: bounds)
+        let document = NativeLiveScrollFixture.ReadingDocument(frame: NSRect(x: 0, y: 0, width: 340, height: 2_000))
+        scroll.hasVerticalScroller = true
+        scroll.documentView = document
+        let observer = LiveContextScrollInteractionObserver.ObserverView(frame: bounds)
+        var following = true
+        observer.onScroll = { following = false }
+        observer.onReturnToNewest = { following = true }
+        window.contentView?.addSubview(scroll)
+        window.contentView?.addSubview(observer)
+        XCTAssertTrue(window.makeFirstResponder(document))
+        window.contentView?.layoutSubtreeIfNeeded()
+        defer {
+            observer.stop()
+            XCTAssertFalse(window.isVisible)
+            XCTAssertFalse(window.isKeyWindow)
+            window.close()
+        }
+        func position(_ y: CGFloat) {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        func read(_ keyCode: UInt16) async throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode))
+            let deliveries = document.receivedReadingKeys
+            NSApp.sendEvent(event)
+            // An unordered window receives local event monitoring but may not get key delivery.
+            // Route that same key to its authored responder without activating a window.
+            if document.receivedReadingKeys == deliveries { document.keyDown(with: event) }
+            await withCheckedContinuation { next in DispatchQueue.main.async { next.resume() } }
+        }
+        position(0)
+        try await read(115) // Home at the newest paragraph.
+        XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+        XCTAssertTrue(following, "A reading key that moved nothing must leave new speech visible")
+        try await read(121) // Page Down into older conversation.
+        XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 2)
+        XCTAssertFalse(following)
+        position(0)
+        await Task.yield()
+        XCTAssertFalse(following, "A layout or programmatic scroll must not pull a pinned reader back to Live")
+        position(420)
+        try await read(115)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+        XCTAssertTrue(following, "Scrolling back to the newest paragraph should follow new words again")
+    }
+
     func testGenericReadingOwnerSurvivesSameWindowReparentAndStopsOnDetach() async throws {
         let fixture = NativeLiveScrollFixture(enablesInitialFollow: true)
         defer { fixture.close() }

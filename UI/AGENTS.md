@@ -65,8 +65,10 @@ history stability and audio-only intervals. Native render fixtures use authored
 private SQLite/AAC and retained speaker results. The optional debug-only
 `RETRACE_TEST_NATIVE_LIVE_CONTEXT_AX_PROBE=1` holds a visible nonactivating test
 panel for 30 seconds for external AX inspection; ordinary runs do not wait.
-Native wheel, focused reading keys and scrollbar interactions pause following;
-programmatic scrolling does not. The Voice markers action opens the existing Audio
+The Conversation reader pauses when native wheel, keyboard or scrollbar input
+moves its viewport into older words. Returning to the newest edge resumes live
+words. A gesture at the top and a programmatic scroll leave following unchanged.
+The Voice markers action opens the existing Audio
 settings editor at both widths. Copy shares App's total reference limit across all
 sources and reports omitted-source counts in both preview and copied text.
 
