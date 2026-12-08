@@ -1,0 +1,156 @@
+{
+  "debug": {
+    "correctedCleanBuildAndFocusedTest": {
+      "elapsedSeconds": 274.59,
+      "failures": 0,
+      "logSHA256": "794c7699feeb169c1984404222d1ee83e6a1e1a1a0f844c17d9a4bbf4d9c5541",
+      "passedNonSkipped": 1,
+      "processExit": 0,
+      "reportedTests": 1,
+      "skipped": 0,
+      "skippedByTestClass": {},
+      "testElapsedSeconds": 0.02,
+      "testSuite": "Selected tests",
+      "unexpectedFailures": 0
+    },
+    "correctedFullSuiteOnSameCleanDebugBuild": {
+      "elapsedSeconds": 392.05,
+      "failures": 0,
+      "logSHA256": "271cdacc02c63e853b0676032059a7a668416586b1c9789fe1378c9eb6acd474",
+      "passedNonSkipped": 1991,
+      "processExit": 0,
+      "reportedTests": 2021,
+      "skipped": 30,
+      "skippedByTestClass": {
+        "AccessibilityInspectorTest": 1,
+        "AccessibilityTests": 2,
+        "BackgroundProcessingGovernorTests": 1,
+        "CompanionPrivateTransportAcceptanceTests": 1,
+        "CompanionTurnPlaybackTests": 1,
+        "DashboardSavedRecordingsTests": 1,
+        "InstalledActivityAdapterTests": 1,
+        "LiveContextNativeViewTests": 5,
+        "LiveContextScrollInteractionTests": 2,
+        "LiveContextSettingsNativeTests": 1,
+        "LiveTranscriptionNativeTests": 5,
+        "MarkerAudioMediaTests": 1,
+        "NativeSpeechTranscriptionServiceTests": 2,
+        "NativeSpokenMarkerValidationTests": 1,
+        "RetracePrivateTransportAcceptanceTests": 1,
+        "RoomToneCodecBenchmarkTests": 1,
+        "WhisperModelResidencyTests": 3
+      },
+      "testElapsedSeconds": 388.075,
+      "testSuite": "All tests",
+      "unexpectedFailures": 0
+    },
+    "fileLoggingDisabled": true,
+    "headlessValidation": true,
+    "independentCorrectedFocusedRunOnOriginalCompiledObjects": {
+      "failures": 0,
+      "fixtureSourceSHA256": "6a5680b9603bf5ed217913a304c283c0345c94b7d37ceaffdaa8960a803bc15e",
+      "logSHA256": "7c29575745edfbddbc94089f6537a253eb6390c82d0275b0cf1ee406ba668479",
+      "reportedTests": 1,
+      "testElapsedSeconds": 0.021
+    },
+    "originalCleanBuildAndSuite": {
+      "elapsedSeconds": 641.95,
+      "failures": 1,
+      "logSHA256": "39f700af18d167a7e54e321e75aa215690eae8badd03cc26f5b77129e2c069f3",
+      "passedNonSkipped": 1990,
+      "processExit": 1,
+      "reportedTests": 2021,
+      "skipped": 30,
+      "skippedByTestClass": {
+        "AccessibilityInspectorTest": 1,
+        "AccessibilityTests": 2,
+        "BackgroundProcessingGovernorTests": 1,
+        "CompanionPrivateTransportAcceptanceTests": 1,
+        "CompanionTurnPlaybackTests": 1,
+        "DashboardSavedRecordingsTests": 1,
+        "InstalledActivityAdapterTests": 1,
+        "LiveContextNativeViewTests": 5,
+        "LiveContextScrollInteractionTests": 2,
+        "LiveContextSettingsNativeTests": 1,
+        "LiveTranscriptionNativeTests": 5,
+        "MarkerAudioMediaTests": 1,
+        "NativeSpeechTranscriptionServiceTests": 2,
+        "NativeSpokenMarkerValidationTests": 1,
+        "RetracePrivateTransportAcceptanceTests": 1,
+        "RoomToneCodecBenchmarkTests": 1,
+        "WhisperModelResidencyTests": 3
+      },
+      "testElapsedSeconds": 384.855,
+      "testSuite": "All tests",
+      "unexpectedFailures": 0
+    },
+    "originalFailures": [
+      "The test expected cancelled when macOS Secure Input blocked the paste before the app checked its revoked permit."
+    ],
+    "testOnlyCorrection": {
+      "allOtherTrackedInputsAtBothRevisions": {
+        "paths": 1209,
+        "sha256": "c105220cd56763ed1c1c2d81be72fb34ca9f7cfede92788a7813d717edb88d01"
+      },
+      "basedOnSource": "5ed880a573e41be7e3704952c71b6a3975be1be2",
+      "checkedExactStatusAgainstRealInsertionError": true,
+      "checkedOriginalPermitRefusedInUncancelledTestAfterReenable": true,
+      "checkedOriginalPermitValidBeforeDisable": true,
+      "checkedZeroPostEventsAndUnchangedNamedTestPasteboard": true,
+      "cleanDebugTestExecutableSHA256": "22b3cc6a33c1bef77a3be947e7ffb1ac5af3d50d69e5c970939212ade4addd9f",
+      "comparisonMethod": "SHA-256 over the NUL-separated git ls-tree -rz --full-tree entries for every tracked path other than the changed test",
+      "observedSystemSecureInput": {
+        "completedSuite": {
+          "enabled": true,
+          "measuredUTC": "2026-12-08T08:52:59+00:00"
+        },
+        "focusedFinished": {
+          "enabled": true,
+          "measuredUTC": "2026-12-08T08:46:27+00:00"
+        },
+        "focusedStarted": {
+          "enabled": true,
+          "measuredUTC": "2026-12-08T08:41:52+00:00"
+        }
+      },
+      "onlyChangedPath": "App/Tests/DictationManagerTests.swift",
+      "onlyFixtureAdjustedOnOtherwiseFrozenSource": true,
+      "originalDebugTestExecutableSHA256": "ea1b6691bbc488db76b2e4f741077c8d370b091beef20345bb33db94a3507f90",
+      "publishedTestSourceSHA256Method": "SHA-256 of App/Tests/DictationManagerTests.swift",
+      "secureInputPrecedesPastePermitAtTheProductionBoundary": true,
+      "testCommitOnDeliveryBranch": "f010179b4beab59e78aadee3cbd67099136a23be",
+      "testSourceSHA256": "6a5680b9603bf5ed217913a304c283c0345c94b7d37ceaffdaa8960a803bc15e",
+      "usedNativeSecureInputWithoutChangingIt": true
+    },
+    "untouchedOriginalFocusedReproduction": {
+      "elapsedSeconds": 4.96,
+      "failures": 1,
+      "logSHA256": "153051c0d77d3573dd984c67b50c93e787dfa964452aba0f22941997ed6d38b9",
+      "passedNonSkipped": 0,
+      "processExit": 1,
+      "reportedTests": 1,
+      "skipped": 0,
+      "skippedByTestClass": {},
+      "testElapsedSeconds": 0.057,
+      "testSuite": "Selected tests",
+      "unexpectedFailures": 0
+    }
+  },
+  "localBuildVersion": "2612.8.2",
+  "observedUTC": "2026-12-08T08:53:34Z",
+  "optimised": {
+    "architecture": "arm64",
+    "elapsedSeconds": 398.8,
+    "logSHA256": "0efe770c485a0d2692c1eaf157ce4c765fafd7d539248c94bc24046841939a48",
+    "processExit": 0,
+    "rawExecutableSHA256": "563d31edaacc1a8c8ffe63f2f5401c916ddd09cf0c31de9127fd10ce53c2df6a"
+  },
+  "privateScratchTreesForOptimisedOriginalAndCorrectedDebug": true,
+  "retainedCandidateSigningReceiptSHA256": "29396967f29cdeaf6caccaed41235d24a27db1c2b33c60bb89db43d96016b50f",
+  "scope": "Headless native validation of the Live scheduler and saved conversation reader. The test-only correction keeps the original failure reproducible and isolates the operating system's Secure Input response.",
+  "signedInfoPlistSHA256": "8be6e1daaeae16ffff8da9b5f08e58670d2a0e3923bb9551027d8d3bac1b9b60",
+  "signedMachineCodeSectionSHA256": "440c0a9aac3dd4e0d67e36c04353ec7e54429b84fbdd819fe17d3c05f322f237",
+  "signedPackagedExecutableSHA256": "0940969e58e45efb79dd6d83e9ee128f250147cebc8230fe3eba1884a63d88e4",
+  "sourceCommit": "5ed880a573e41be7e3704952c71b6a3975be1be2",
+  "verifiedDeepStrictAllArchitecturesAfterDebugValidation": true
+}
