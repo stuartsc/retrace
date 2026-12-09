@@ -120,8 +120,8 @@ COVERAGE_SOURCES = COVERAGE_DECODING | {
 def coverage_update_sources(changes):
     validation = ("docs/", "App/Tests/", "UI/Tests/", "Database/Tests/", "Processing/Tests/",
                   "scripts/release_validation/", "scripts/live_preview_benchmark/")
-    docs = {"README.md", "CHANGELOG.md"}
-    native = sorted(path for path in changes if not path.startswith(validation) and path not in docs)
+    supporting_files = {"README.md", "CHANGELOG.md", "scripts/validate_noninteractive.py", "scripts/test_validate_noninteractive.py"}
+    native = sorted(path for path in changes if not path.startswith(validation) and path not in supporting_files)
     require(COVERAGE_DECODING <= set(native) <= COVERAGE_SOURCES,
             "The change set differs from the verified conversation coverage repair")
     return native

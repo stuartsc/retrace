@@ -6,7 +6,9 @@ from verify_signed_bundle import COVERAGE_DECODING, MANIFEST_READERS, combined_r
 class NativeLiveUpdateTests(unittest.TestCase):
     def testCoverageUpdateRequiresBothDecodingAndPublicationAndPreservesTheStoreContract(self):
         expected = sorted(COVERAGE_DECODING | {"UI/Views/Dashboard/ConversationReadingView.swift"})
-        self.assertEqual(coverage_update_sources([*expected, "App/Tests/Coverage.swift", "docs/installation.md"]), expected)
+        supporting = ["App/Tests/Coverage.swift", "docs/installation.md", "scripts/validate_noninteractive.py",
+                      "scripts/test_validate_noninteractive.py"]
+        self.assertEqual(coverage_update_sources([*expected, *supporting]), expected)
         for paths in (["App/LocalWindowedPreviewRecognizer.swift"], [*expected, "Database/Migrations/New.swift"],
                       [*expected, "scripts/audio_worker/worker.py"], [*expected, "App/AudioPrivacyController.swift"],
                       [*expected, "Vendors/whisper/lib/libwhisper.1.dylib"], [*expected, "UI/Retrace.entitlements"]):
