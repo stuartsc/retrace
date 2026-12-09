@@ -1,0 +1,148 @@
+{
+  "report": "December 9 microphone speech coverage",
+  "predecessor": "2612.8.2",
+  "candidate": "2612.9.1",
+  "capture": {
+    "files": 6,
+    "filesMatchedRegisteredSHA256": 6,
+    "sampleRateHz": 16000,
+    "overlapSamplesByNeighbour": [
+      80000,
+      80000,
+      80000,
+      80000,
+      80000
+    ],
+    "uniqueSourceSeconds": 65.032,
+    "allDecode": true
+  },
+  "atInspection": {
+    "pending": 6,
+    "savedWindowedExcerpts": 4,
+    "qualityRows": 0,
+    "savedTranscribedFirstPass": 0,
+    "companionCandidatesForRegisteredFiles": 0
+  },
+  "reference": {
+    "comparison": "Ordered token match on supplied wording. Contractions expanded, punctuation/case ignored, sea shells and sea shore joined. This is incident evidence, not a labelled-corpus WER. Two independent 25 s excerpts are used for the full comparison.",
+    "referenceCanonicalWordCount": 49,
+    "screenshotSixTestRows": {
+      "count": 24,
+      "orderedReferenceWordsMatched": 17,
+      "fullTongueTwister": false
+    },
+    "savedTextOverSixOriginals": {
+      "count": 17,
+      "orderedReferenceWordsMatched": 14,
+      "fullTongueTwister": false
+    },
+    "blind": {
+      "tiny": {
+        "twoNonOverlappingBroaderContexts": {
+          "count": 54,
+          "orderedReferenceWordsMatched": 44,
+          "fullTongueTwister": false
+        },
+        "singleTongueTwisterOriginal": {
+          "count": 18,
+          "orderedReferenceWordsMatched": 18,
+          "fullTongueTwister": true
+        }
+      },
+      "turbo": {
+        "twoNonOverlappingBroaderContexts": {
+          "count": 51,
+          "orderedReferenceWordsMatched": 48,
+          "fullTongueTwister": true
+        },
+        "singleTongueTwisterOriginal": {
+          "count": 18,
+          "orderedReferenceWordsMatched": 18,
+          "fullTongueTwister": true
+        }
+      }
+    }
+  },
+  "pacedControllerReplay": {
+    "referenceWordCount": 49,
+    "sourceWAVFrames": 1040512,
+    "commonProbeReadFrames": 1040362,
+    "sourceDurationSeconds": 65.032,
+    "measuredInputSeconds": 65.022625,
+    "conditions": "Six overlapping AAC originals joined on exact clock, 16 kHz mono PCM. Both probes made the same native file read, which returned 150 fewer samples (9.375 ms) at the tail. Same wave sequence paced at original rate. No expected vocabulary, on-device tiny model, one microphone track, two seconds zero tail. Controller observations; no visible window.",
+    "wordScoring": "Last published hypothesis for each microphone start sample, in sample order. Case and punctuation ignored, contractions expanded, sea shells/sea shore joined. Ordered reference words are the longest common subsequence of 49 supplied tokens.",
+    "before": {
+      "probeBinarySHA256": "62d4c9326a28e54b654a28ba859cc3a277757899b53cedbd570daa0d02035390",
+      "observedRevisions": 17,
+      "distinctSampleStarts": 17,
+      "frames": 1040362,
+      "accumulatedLatest": {
+        "recognisedWords": 56,
+        "orderedReferenceWords": 35,
+        "consecutiveWholeTongueTwister": false,
+        "orderedTongueTwisterWords": 5
+      },
+      "finalSnapshot": {
+        "recognisedWords": 34,
+        "orderedReferenceWords": 19,
+        "consecutiveWholeTongueTwister": false,
+        "orderedTongueTwisterWords": 5
+      },
+      "firstObservedSecondsFromClipStart": 14.557,
+      "firstRecognisedWindowStartSeconds": 12.8,
+      "firstWindowStartToControllerSeconds": 1.757,
+      "firstMatchingOpeningFromClipStartSeconds": 14.557,
+      "firstCompleteTongueTwisterFromClipStartSeconds": null,
+      "nativeCounters": {
+        "privacyRevoked": 0,
+        "governorCancelled": 0,
+        "inferenceStarted": 30,
+        "admissionDeferred": 0,
+        "submittedResults": 17,
+        "speechLikeWindows": 30,
+        "blankResults": 13,
+        "supersededPendingWindows": 0,
+        "maximumInferenceMilliseconds": 352.407041,
+        "quietWindows": 25,
+        "inferenceCompleted": 30
+      }
+    },
+    "after": {
+      "probeBinarySHA256": "30509fd059144862044bb20b366e30ea61b578099e6d6ce11b7d568852acf1ae",
+      "observedRevisions": 19,
+      "distinctSampleStarts": 5,
+      "frames": 1040362,
+      "accumulatedLatest": {
+        "recognisedWords": 52,
+        "orderedReferenceWords": 46,
+        "consecutiveWholeTongueTwister": true,
+        "orderedTongueTwisterWords": 6
+      },
+      "finalSnapshot": {
+        "recognisedWords": 37,
+        "orderedReferenceWords": 31,
+        "consecutiveWholeTongueTwister": true,
+        "orderedTongueTwisterWords": 6
+      },
+      "firstObservedSecondsFromClipStart": 14.525,
+      "firstRecognisedWindowStartSeconds": 12.8,
+      "firstWindowStartToControllerSeconds": 1.725,
+      "firstMatchingOpeningFromClipStartSeconds": 14.525,
+      "firstCompleteTongueTwisterFromClipStartSeconds": 49.353,
+      "nativeCounters": {
+        "submittedResults": 19,
+        "blankResults": 13,
+        "supersededPendingWindows": 0,
+        "inferenceCompleted": 32,
+        "governorCancelled": 0,
+        "inferenceStarted": 32,
+        "maximumInferenceMilliseconds": 442.688583,
+        "speechLikeWindows": 32,
+        "admissionDeferred": 0,
+        "privacyRevoked": 0,
+        "quietWindows": 25
+      }
+    },
+    "timestamp": "2026-12-09T16:44:03+10:00"
+  }
+}
