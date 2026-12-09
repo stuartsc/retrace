@@ -340,9 +340,10 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
             for await _ in gate.stream { break }
         }
         let recognizer = LocalWindowedPreviewRecognizer(service: decoder, governor: governor, source: .microphone, windowFrames: 16_000)
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
         await recognizer.observeWindows { _, samples, _, _ in
             guard samples.upperBound == 32_000 else { return nil }
-            return { result in
+            return .init(grant: grant) { result in
                 XCTAssertNil(result)
                 discarded.fulfill()
             }
