@@ -108,6 +108,39 @@ OVERLAP_READERS = {"UI/ViewModels/ConversationReading.swift", "UI/ViewModels/Con
 MANIFEST_READERS = {"App/AppCoordinator.swift", "App/TimelineMarkerService.swift", "Database/Context/ContextDatabase.swift",
                     "Database/Queries/ConversationAudioLineage.swift"}
 
+COVERAGE_DECODING = {"App/LocalWindowedPreviewRecognizer.swift", "App/WindowedRecordingExcerpts.swift"}
+COVERAGE_SOURCES = COVERAGE_DECODING | {
+    "Shared/Models/WindowedRecordingExcerpt.swift",
+    "Processing/Audio/AudioProcessingManager.swift", "Database/Queries/AudioTranscriptionQueries.swift",
+    "UI/ViewModels/ConversationReading.swift", "UI/Views/Dashboard/ConversationReadingView.swift",
+    "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
+}
+
+
+def coverage_update_sources(changes):
+    validation = ("docs/", "App/Tests/", "UI/Tests/", "Database/Tests/", "Processing/Tests/",
+                  "scripts/release_validation/", "scripts/live_preview_benchmark/")
+    docs = {"README.md", "CHANGELOG.md"}
+    native = sorted(path for path in changes if not path.startswith(validation) and path not in docs)
+    require(COVERAGE_DECODING <= set(native) <= COVERAGE_SOURCES,
+            "The change set differs from the verified conversation coverage repair")
+    return native
+
+
+def check_coverage_predecessor(repo, commit, installed, binary_and_plist):
+    receipt = json.loads(tracked_bytes(repo, "09f90028df6ae62e26f6f9b2d88d19c4a62e1082",
+                                       "docs/fixtures/release-validation/live-latency-2612.8.2-signing.json"))
+    info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
+    source = receipt["sourceCommit"]
+    require(info["CFBundleVersion"] == "2612.8.2" and info["RetraceSourceCommit"] == info["RetraceBuildGitRevision"] == source
+            and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
+            "The conversation coverage repair requires the exact signed 2612.8.2 app")
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", source, commit)
+    paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", source, commit, raw=True)
+    native = coverage_update_sources([os.fsdecode(path) for path in paths.split(b"\0") if path])
+    return {"compatiblePredecessorBuild": info["CFBundleVersion"], "changedProductionSources": native,
+            "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
+
 
 def latency_update_sources(changes):
     allowed_native = {"App/Audio/WhisperConfigLoader.swift", "App/ResourceProcessingPolicy.swift", "App/LiveTranscriptionController.swift",
@@ -146,7 +179,7 @@ def check_latency_predecessor(repo, commit, installed, binary_and_plist):
     native = latency_update_sources(names.decode().split("\0")[:-1])
     overlap = combined_reader_changes(reader.decode().split("\0")[:-1])
     require(MANIFEST_READERS.issubset(native), "The combined reader is missing original recording manifest lookups")
-    return {"changedProductionSources": native,
+    return {"compatiblePredecessorBuild": info["CFBundleVersion"], "changedProductionSources": native,
             "changedOverlapReaderSources": overlap,
             "manifestReaderSourceSHA256": {path: sha(tracked_bytes(repo, commit, path)) for path in sorted(MANIFEST_READERS)},
             "liveSchedulerSource": LIVE_SCHEDULER_SOURCE}
@@ -350,9 +383,10 @@ def main():
     installed_proof = designated_requirement(a.installed)
     installed_before = (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist"))
     native_updates = None
-    if a.local_build_version == "2612.8.2":
+    if a.local_build_version in ("2612.8.2", "2612.9.1"):
         require(a.preview_model, "This Live preview release requires its included model")
-        native_updates = check_latency_predecessor(repo, expected, a.installed, installed_before)
+        check_prior = check_coverage_predecessor if a.local_build_version == "2612.9.1" else check_latency_predecessor
+        native_updates = check_prior(repo, expected, a.installed, installed_before)
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))
     perms = plistlib.loads(tracked_bytes(repo, expected, "UI/Retrace.entitlements"))
     require(all(isinstance(info.get(key), str) and info[key].strip() for key in USAGE) and
@@ -475,7 +509,10 @@ def main():
                 **preview_decoder_defaults(repo, expected, resources / "LivePreview/ggml-tiny.bin", tmp)}
         if native_updates is not None:
             require(receipt["optionalLivePreview"]["defaultEnabled"], "The frozen Live fallback did not select the included model")
-            receipt.update(packagingMethod="clean_optimised_swiftpm_build", compatiblePredecessorBuild="2612.8.1", **native_updates)
+            if "predecessorWorkerManifestSHA256" in native_updates:
+                require(workers["manifestSHA256"] == native_updates["predecessorWorkerManifestSHA256"],
+                        "The coverage repair changes the companion worker")
+            receipt.update(packagingMethod="clean_optimised_swiftpm_build", **native_updates)
         check_freeze()
         require(installed_before == (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist")),
                 "Installed executable or plist changed concurrently")

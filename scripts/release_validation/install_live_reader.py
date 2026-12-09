@@ -16,7 +16,8 @@ import tempfile
 from contextlib import closing
 
 from verify_signed_bundle import (
-    LIVE_SCHEDULER_SOURCE, OVERLAP_READERS, designated_requirement, digest, rename_exclusive, require, run, signature,
+    COVERAGE_DECODING, COVERAGE_SOURCES, LIVE_SCHEDULER_SOURCE, OVERLAP_READERS,
+    designated_requirement, digest, rename_exclusive, require, run, signature,
 )
 
 
@@ -43,6 +44,7 @@ LATENCY_RELEASES = {
                  "0940969e58e45efb79dd6d83e9ee128f250147cebc8230fe3eba1884a63d88e4",
                  "8be6e1daaeae16ffff8da9b5f08e58670d2a0e3923bb9551027d8d3bac1b9b60"),
 }
+COVERAGE_RELEASES = {}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -60,7 +62,20 @@ def read_receipt(path):
     older = receipt.get("installedBuildAtPreparation")
     predecessor = (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
-    if version in LATENCY_RELEASES:
+    if version in COVERAGE_RELEASES:
+        sources = receipt.get("changedProductionSources")
+        preview = receipt.get("optionalLivePreview")
+        worker = receipt.get("worker")
+        pinned = (older == "2612.8.2" and predecessor == LATENCY_RELEASES[older] and candidate == COVERAGE_RELEASES[version]
+                  and receipt.get("compatiblePredecessorBuild") == older
+                  and receipt.get("packagingMethod") == "clean_optimised_swiftpm_build"
+                  and isinstance(sources, list) and all(isinstance(path, str) for path in sources)
+                  and sources == sorted(set(sources)) and COVERAGE_DECODING <= set(sources) <= COVERAGE_SOURCES
+                  and isinstance(worker, dict) and receipt.get("predecessorWorkerManifestSHA256")
+                  == worker.get("manifestSHA256") == "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
+                  and isinstance(preview, dict) and preview.get("defaultEnabled") is True
+                  and preview.get("explicitCPUChoicePreserved") is True)
+    elif version in LATENCY_RELEASES:
         preview = receipt.get("optionalLivePreview")
         readers = receipt.get("changedOverlapReaderSources")
         pinned = (older == "2612.8.1" and predecessor == WORKER_RELEASES[older] and candidate == LATENCY_RELEASES[version]

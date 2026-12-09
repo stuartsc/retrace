@@ -76,8 +76,11 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.receipt_path.write_text(json.dumps(self.receipt))
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
-    def december_pair(self, native=False):
-        if native:
+    def december_pair(self, native=False, coverage=False):
+        if coverage:
+            older, newer = "2612.8.2", "2612.9.1"
+            old_pins, new_pins = installer.LATENCY_RELEASES, installer.COVERAGE_RELEASES
+        elif native:
             older, newer = "2612.8.1", "2612.8.2"
             old_pins, new_pins = installer.WORKER_RELEASES, installer.LATENCY_RELEASES
         else:
@@ -97,7 +100,13 @@ class LiveReaderInstallTests(unittest.TestCase):
                             installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
                             installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
                             candidateInfoPlistSHA256=new[2])
-        if native:
+        if coverage:
+            worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
+            self.receipt.update(packagingMethod="clean_optimised_swiftpm_build", compatiblePredecessorBuild=older,
+                                changedProductionSources=sorted(installer.COVERAGE_DECODING),
+                                predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
+                                optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
+        elif native:
             self.receipt.update(packagingMethod="clean_optimised_swiftpm_build", compatiblePredecessorBuild=older,
                                 liveSchedulerSource=installer.LIVE_SCHEDULER_SOURCE,
                                 changedOverlapReaderSources=["UI/ViewModels/ConversationReading.swift"],
@@ -231,6 +240,22 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.assertTrue(self.change("rollback")["changed"])
         self.assertEqual((installer.database_metadata(self.library), self.installed.stat().st_ino), (before, original))
         self.assertEqual(self.sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid"), [("held",), ("deleted_interval",)])
+
+    def testCoverageReleaseRequiresTheExactUpdatePairAndSameWorker(self):
+        self.december_pair(coverage=True)
+        self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+        for key in ("installedBuildAtPreparation", "installedSourceAtPreparation", "installedExecutableAtPreparationSHA256",
+                    "installedInfoPlistAtPreparationSHA256", "sourceCommit", "packagedBinarySHA256", "candidateInfoPlistSHA256",
+                    "compatiblePredecessorBuild", "predecessorWorkerManifestSHA256", "worker", "packagingMethod",
+                    "optionalLivePreview", "changedProductionSources"):
+            with self.subTest(key=key):
+                self.receipt_path.write_text(json.dumps(dict(self.receipt, **{key: "incorrect"})))
+                with self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
+        for invalid in ([], [[]], [*sorted(installer.COVERAGE_DECODING), "Database/Migrations/Unexpected.swift"]):
+            self.receipt_path.write_text(json.dumps(dict(self.receipt, changedProductionSources=invalid)))
+            with self.subTest(sources=invalid), self.assertRaisesRegex(ValueError, "verified"):
+                installer.read_receipt(self.receipt_path)
 
     def testRegisteredBuildsCannotExchangeTheirSignedPackageReceipts(self):
         for version, pin in installer.INTEGRATED_RELEASES.items():

@@ -1,9 +1,18 @@
 import unittest
 
-from verify_signed_bundle import MANIFEST_READERS, combined_reader_changes, latency_update_sources
+from verify_signed_bundle import COVERAGE_DECODING, MANIFEST_READERS, combined_reader_changes, coverage_update_sources, latency_update_sources
 
 
 class NativeLiveUpdateTests(unittest.TestCase):
+    def testCoverageUpdateRequiresBothDecodingAndPublicationAndPreservesTheStoreContract(self):
+        expected = sorted(COVERAGE_DECODING | {"UI/Views/Dashboard/ConversationReadingView.swift"})
+        self.assertEqual(coverage_update_sources([*expected, "App/Tests/Coverage.swift", "docs/installation.md"]), expected)
+        for paths in (["App/LocalWindowedPreviewRecognizer.swift"], [*expected, "Database/Migrations/New.swift"],
+                      [*expected, "scripts/audio_worker/worker.py"], [*expected, "App/AudioPrivacyController.swift"],
+                      [*expected, "Vendors/whisper/lib/libwhisper.1.dylib"], [*expected, "UI/Retrace.entitlements"]):
+            with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "coverage repair"):
+                coverage_update_sources(paths)
+
     def testSpeedOnlyAndDocumentationChangesCannotBePackagedAsTheCombinedUpdate(self):
         reader = "UI/ViewModels/ConversationReading.swift"
         self.assertEqual(combined_reader_changes([reader, "UI/Tests/ConversationReadingTests.swift"]), [reader])
