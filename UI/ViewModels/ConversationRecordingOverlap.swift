@@ -55,7 +55,9 @@ enum ConversationRecordingOverlap {
         init?(index: Int, row: AudioTranscription?, anchor: ConversationAudioAnchor?) {
             guard let row, let original = WindowedExcerptAudioSelection(row), let anchor, let grant = anchor.excerptGrant,
                   anchor.source == row.source, anchor.requiresExactPreviewRange,
-                  anchor.recognisedRanges == [anchor.samples] else { return nil }
+                  anchor.recognisedRanges.first?.lowerBound == anchor.samples.lowerBound,
+                  anchor.recognisedRanges.last?.upperBound == anchor.samples.upperBound,
+                  zip(anchor.recognisedRanges, anchor.recognisedRanges.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound }) else { return nil }
             self.index = index
             self.original = original
             self.anchor = anchor
@@ -88,18 +90,23 @@ enum ConversationRecordingOverlap {
     /// A fallback window can grow beyond the end of its first AAC. Both archived
     /// texts and actions survive, while the wider input owns the paragraph.
     static func groups(of excerpts: [Excerpt]) -> [Int: [Alternative]] {
-        let starts = Dictionary(grouping: excerpts) { Edge($0.anchor, at: $0.anchor.samples.lowerBound) }
+        let inputs = excerpts.flatMap { original in original.anchor.recognisedRanges.map { (original: original, samples: $0) } }
+        let starts = Dictionary(grouping: inputs) { Edge($0.original.anchor, at: $0.samples.lowerBound) }
         var result = [Int: [Alternative]]()
-        for matches in starts.values where matches.count == 2 {
-            let a = matches[0], b = matches[1]
-            guard a.grant == b.grant, a.original.path != b.original.path, a.original.rowID != b.original.rowID,
-                  a.anchor.identity.startSample != b.anchor.identity.startSample,
-                  PreparedTranscriptProjection.sameClockOrigin(a.anchor.identity.approximateOrigin, b.anchor.identity.approximateOrigin),
-                  a.anchor.samples.upperBound != b.anchor.samples.upperBound else { continue }
-            // Each anchor was validated inside its own original. The shared
-            // first sample therefore proves the files overlap at this utterance.
-            let (longer, shorter) = a.anchor.samples.upperBound > b.anchor.samples.upperBound ? (a, b) : (b, a)
-            result[longer.index] = [Alternative(index: shorter.index, otherEnding: nil)]
+        // Only fold a single input. An aggregate can contain independent words
+        // elsewhere in its original, with no individual word timings to split it.
+        for shorter in excerpts where shorter.anchor.recognisedRanges.count == 1 {
+            let range = shorter.anchor.samples
+            guard let matches = starts[Edge(shorter.anchor, at: range.lowerBound)], matches.count == 2,
+                  let longer = matches.first(where: { $0.samples.upperBound > range.upperBound })?.original,
+                  shorter.grant == longer.grant, shorter.original.path != longer.original.path,
+                  shorter.original.rowID != longer.original.rowID,
+                  shorter.anchor.identity.startSample != longer.anchor.identity.startSample,
+                  PreparedTranscriptProjection.sameClockOrigin(shorter.anchor.identity.approximateOrigin, longer.anchor.identity.approximateOrigin)
+            else { continue }
+            // The shared first sample proves both originals contain the passage.
+            // Keep the other inputs of the longer original intact as one paragraph.
+            result[longer.index, default: []].append(Alternative(index: shorter.index, otherEnding: nil))
         }
         return result
     }

@@ -358,6 +358,27 @@ final class ConversationReading {
         return candidates.count == 1 ? candidates[0] : nil
     }
 
+    /// A final quiet buffer can extend the same decoder input without changing
+    /// a word. The entire saved paragraph and its other inputs are still current.
+    private func unchangedFinalExcerpt(for span: ConversationSpan, grant: ConversationExcerptGrant?, words: String) -> Int? {
+        guard span.isWindowedPreview, let grant else { return nil }
+        let bucket = Bucket(clock: span.clock, number: span.samples.lowerBound / Bucket.size)
+        let candidates = (bySample[bucket] ?? []).filter { index in
+            guard let anchor = saved[index].anchor, anchor.requiresExactPreviewRange, anchor.excerptGrant == grant,
+                  anchor.recognisedRanges.count > 1, let last = anchor.recognisedRanges.last,
+                  last.lowerBound == span.samples.lowerBound, last.upperBound < span.samples.upperBound,
+                  span.samples.upperBound <= anchor.identity.startSample + anchor.identity.sampleCount,
+                  PreparedTranscriptProjection.sameClockOrigin(anchor.identity.approximateOrigin, span.origin),
+                  let recording = saved[index].passage.item?.recording else { return false }
+            return WindowedExcerptAudioSelection(recording) != nil
+        }
+        guard candidates.count == 1, let index = candidates.first, let anchor = saved[index].anchor,
+              let recording = saved[index].passage.item?.recording,
+              let lastWords = anchor.recognisedText(at: anchor.recognisedRanges.count - 1, in: recording.text),
+              lastWords.utf8.elementsEqual(words.utf8) else { return nil }
+        return index
+    }
+
     func rows(live: [LiveConversationLine], includeSaved: Bool = true) -> ConversationPassages {
         var pending: [(passage: ConversationPassage, span: ConversationSpan?, covered: Int?, growing: Int?)] = []
         for line in live {
@@ -375,7 +396,8 @@ final class ConversationReading {
             }
             let passage = ConversationPassage(id: id, startedAt: line.approximateStart, source: line.source,
                                               text: words, speaker: nil, item: nil, traceID: update.previewTraceID)
-            let covered = includeSaved ? span.flatMap(uniqueSavedIndex) : nil
+            let covered = includeSaved ? span.flatMap { uniqueSavedIndex(for: $0) ??
+                unchangedFinalExcerpt(for: $0, grant: update.excerptGrant, words: words) } : nil
             let growing = includeSaved && covered == nil ? span.flatMap(extendingExcerpt) : nil
             pending.append((passage, span, covered, growing))
         }

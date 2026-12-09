@@ -132,7 +132,39 @@ final class ConversationReadingTests: XCTestCase {
         }
     }
 
-    func testDifferentGrantsClocksAndAdditionalUnalignedPassagesKeepBothOriginalTexts() throws {
+    func testSavedShorterPassageReadsOnceWithItsExtensionAndTheOtherWordsInTheLaterRecording() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: NativeMutationFence())
+        let earlierRange: Range<Int64> = 488_160..<556_800
+        let inputs: [Range<Int64>] = [488_160..<559_920, 559_920..<631_920, 631_920..<711_840]
+        let earlier = try window(53, at: 320_100, text: "Green ticket", excerpts: [earlierRange], grant: grant)
+        let later = try window(54, at: 480_180, text: "Green ticket. Pack the kettle. Someone is at the door.", excerpts: inputs, grant: grant)
+        let saved = readWindows([earlier])
+        let slot = try XCTUnwrap(saved.rows(live: []).only?.id)
+        for order in [[earlier, later], [later, earlier]] {
+            let reader = readWindows(order, previous: saved)
+            let earlyDraft = preview(earlier.row.text, earlierRange, identity: earlier.anchor.identity, windowed: true)
+            let laterDraft = preview("Someone is at the door.", inputs[2], identity: later.anchor.identity, windowed: true)
+            for live in [[laterDraft, earlyDraft], []] {
+                let paragraph = try XCTUnwrap(reader.rows(live: live).only)
+                XCTAssertEqual(paragraph.id, slot)
+                XCTAssertEqual(paragraph.text, later.row.text)
+                XCTAssertEqual(paragraph.actionItem?.recording, later.row)
+                let alternate = try XCTUnwrap(paragraph.alternatives.only)
+                XCTAssertEqual(alternate.passage.text, earlier.row.text)
+                XCTAssertEqual(alternate.passage.actionItem?.recording, earlier.row)
+            }
+        }
+        let middle = try window(57, at: 400_000, text: "Pack the", excerpts: [559_920..<599_920], grant: grant)
+        XCTAssertEqual(readWindows([middle, later]).rows(live: []).only?.alternatives.only?.passage.actionItem?.recording, middle.row)
+        let unrelated = try window(55, at: 320_100, text: "Keep the red ticket as well. Green ticket.",
+                                   excerpts: [432_000..<451_200, earlierRange], grant: grant)
+        XCTAssertEqual(Set(readWindows([later, unrelated]).rows(live: []).map(\.text)), [later.row.text, unrelated.row.text])
+        let differentGrant = try window(56, at: 320_100, text: earlier.row.text, excerpts: [earlierRange],
+                                        grant: .init(lane: NativeMutationFence(), output: nil, feature: NativeMutationFence()))
+        XCTAssertEqual(readWindows([later, differentGrant]).rows(live: []).count, 2)
+    }
+
+    func testDifferentGrantsClocksAndUnrelatedInputRangesKeepBothOriginalTexts() throws {
         let lane = NativeMutationFence(), feature = NativeMutationFence()
         let grant = ConversationExcerptGrant(lane: lane, output: nil, feature: feature)
         let short = try window(49, at: 0, text: "Open the door", excerpts: [192_000..<224_000], grant: grant)
@@ -148,7 +180,7 @@ final class ConversationReadingTests: XCTestCase {
             try window(50, at: 160_080, text: words, continuity: UUID(), excerpts: wider, grant: grant),
             try window(50, at: 160_080, text: words, excerpts: [192_001..<272_000], grant: grant),
             try window(50, at: 160_080, text: words, excerpts: [192_000..<224_000], grant: grant),
-            try window(50, at: 160_080, text: words + " Keep the keys.", excerpts: wider + [304_000..<336_000], grant: grant)
+            try window(50, at: 160_080, text: words + " Keep the keys.", excerpts: [165_000..<180_000, 304_000..<336_000], grant: grant)
         ]
         for other in others {
             let rows = readWindows([other, short]).rows(live: [])
@@ -160,6 +192,36 @@ final class ConversationReadingTests: XCTestCase {
         let macB = try window(52, at: 160_080, text: words, track: .system, excerpts: wider,
                               grant: .init(lane: lane, output: NativeMutationFence(), feature: feature))
         XCTAssertEqual(readWindows([macA, macB]).rows(live: []).count, 2)
+    }
+
+    func testLongerLiveTailAlreadySavedWordForWordIsShownOnceAndNewWordsRemainVisible() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: NativeMutationFence())
+        let texts = ["The café is open.", "Pack the kettle.", "Ring the front bell."]
+        let inputs: [Range<Int64>] = [488_160..<559_920, 559_920..<631_920, 631_920..<710_400]
+        let liveRange: Range<Int64> = 631_920..<711_840
+        let saved = try window(61, at: 481_120, text: texts.joined(separator: " "), excerpts: inputs,
+                               grant: grant, lengths: texts.map { $0.utf8.count })
+        let reader = readWindows([saved])
+        func draft(_ words: String, _ samples: Range<Int64> = 631_920..<711_840,
+                   _ permission: ConversationExcerptGrant? = nil, windowed: Bool = true) -> LiveConversationLine {
+            preview(words, samples, identity: saved.anchor.identity, windowed: windowed, grant: permission)
+        }
+        let identical = draft(texts[2], liveRange, grant)
+        let finished = try XCTUnwrap(reader.rows(live: [identical]).only)
+        XCTAssertEqual(finished.text, saved.row.text)
+        XCTAssertEqual(finished.actionItem?.recording, saved.row)
+        for independent in [draft(texts[2] + " Twice.", liveRange, grant), draft(texts[0], liveRange, grant),
+                            draft(texts[2], 632_080..<711_840, grant), draft(texts[2], 631_920..<740_000, grant),
+                            draft(texts[2], liveRange, grant, windowed: false), draft(texts[2]),
+                            draft(texts[2], liveRange, .init(lane: NativeMutationFence(), output: nil, feature: nil))] {
+            let rows = reader.rows(live: [independent])
+            XCTAssertEqual(rows.count, 2)
+            XCTAssertTrue(rows.contains { $0.isLive && $0.text == independent.update.text })
+        }
+        let missingProof = try window(62, at: 481_120, text: saved.row.text, excerpts: inputs, grant: grant)
+        XCTAssertEqual(readWindows([missingProof]).rows(live: [identical]).count, 2)
+        let disputed = try window(63, at: 481_119, text: saved.row.text, excerpts: inputs, grant: grant, lengths: texts.map { $0.utf8.count })
+        XCTAssertEqual(readWindows([saved, disputed]).rows(live: [identical]).count, 3)
     }
 
     func testSavedExcerptCannotDisplaceUncoveredSpeechOrBorrowAnotherRecordingsRange() throws {
@@ -307,7 +369,7 @@ final class ConversationReadingTests: XCTestCase {
     private func window(_ id: Int64, at start: Int64, text: String, track: AudioSource = .microphone,
                         storeID: UUID? = nil, continuity: UUID? = nil, clockShift: TimeInterval = 0,
                         pass: Int = 1, timed: Range<Int64>? = nil, excerpts: [Range<Int64>]? = nil,
-                        grant: ConversationExcerptGrant? = nil) throws -> Window {
+                        grant: ConversationExcerptGrant? = nil, lengths: [Int] = []) throws -> Window {
         let clip = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: continuity ?? source.continuityID,
             startSample: start, sampleCount: 240_080, sampleRate: source.sampleRate,
             approximateOrigin: source.approximateOrigin.addingTimeInterval(clockShift))
@@ -321,7 +383,8 @@ final class ConversationReadingTests: XCTestCase {
                                      qualityFlags: excerpts == nil ? nil : AudioPreparationMetadata.windowedExcerpt, transcriptionPass: pass)
         let range = (excerpts?.first?.lowerBound ?? recorded.lowerBound)..<(excerpts?.last?.upperBound ?? recorded.upperBound)
         let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: storeID ?? store, source: track, identity: clip,
-            samples: range, recognisedRanges: excerpts ?? timed.map { [$0] } ?? [], requiresExactPreviewRange: excerpts != nil, excerptGrant: grant))
+            samples: range, recognisedRanges: excerpts ?? timed.map { [$0] } ?? [], requiresExactPreviewRange: excerpts != nil,
+            excerptGrant: grant, recognisedUTF8Lengths: lengths))
         return (row, anchor)
     }
 
@@ -363,9 +426,9 @@ final class ConversationReadingTests: XCTestCase {
     }
     private func preview(_ text: String, _ samples: Range<Int64>, track: AudioSource = .microphone,
                          trace: UUID = UUID(), nativeStore: UUID? = nil, identity: LiveAudioSampleIdentity? = nil,
-                         windowed: Bool = false) -> LiveConversationLine {
+                         windowed: Bool = false, grant: ConversationExcerptGrant? = nil) -> LiveConversationLine {
         .init(source: track, update: .init(source: identity ?? source, startSample: samples.lowerBound, endSample: samples.upperBound,
-            text: text, tokens: [], isFinal: false, previewTraceID: trace), storeID: nativeStore ?? store, isWindowedPreview: windowed)
+            text: text, tokens: [], isFinal: false, previewTraceID: trace, excerptGrant: grant), storeID: nativeStore ?? store, isWindowedPreview: windowed)
     }
     private func recording(_ id: Int64, _ text: String, pass: Int = 1, path: String = "audio/fixture.m4a") -> AudioTranscription {
         .init(id: id, sessionID: nil, text: text, startTime: source.approximateOrigin,
