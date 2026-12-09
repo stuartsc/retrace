@@ -1,0 +1,394 @@
+{
+  "applicationBuildOfExistingObjects": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+  "candidateExecutableSHA256": "a68fe8977b3d5348823ade151730160abe11bf2a3b554e417d6c005be5f57b26",
+  "endpoint": "Audited authored acoustic onset to production Live controller publication. No window draws or physical mic.",
+  "frozenDebugObjectCount": 823,
+  "modelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+  "perRun": [
+    {
+      "decoder": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "bundledDefaults",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "inputAndReceiptSHA256": "74a6974fbebf00be8e11f44f27513e18ec1c388738298f002f703756f7911cd4",
+      "pending": 500,
+      "qualityModelLoad": "modelLoadFailed",
+      "run": 1,
+      "tracks": {
+        "microphone": {
+          "controllerSeconds": [
+            {
+              "firstCorrectOpeningSeconds": 1.787406083,
+              "firstWordsSeconds": 1.787406083,
+              "initialWordAssessment": "correct",
+              "run": "cold"
+            },
+            {
+              "firstCorrectOpeningSeconds": 1.371311542,
+              "firstWordsSeconds": 1.371311542,
+              "initialWordAssessment": "correct",
+              "run": "warm"
+            }
+          ],
+          "expected": 2,
+          "missing": 0,
+          "observed": 2,
+          "savedSearch": {
+            "actualSearchTerm": "approve",
+            "commitToExactSearchLowerMilliseconds": 13.469417,
+            "commitToExactSearchMilliseconds": 29.809125,
+            "commitToExactSearchUpperMilliseconds": 199.735417,
+            "matchedReferenceTerm": "approve",
+            "otherSourceCosine": -0.03554169334331154,
+            "outcome": "correctSourceSearchAndRecording",
+            "passStage": "preview",
+            "provisional": true,
+            "recordedFrames": 240000,
+            "sameSourceCosine": 0.9991202891196703
+          },
+          "savedWordCoverage": {
+            "matchingReferenceWordsInOrder": 7,
+            "referenceWords": 8,
+            "savedWords": 8,
+            "wordEditDistance": 1,
+            "wordErrorRate": 0.125
+          }
+        },
+        "system": {
+          "controllerSeconds": [
+            {
+              "firstCorrectOpeningSeconds": 1.856971583,
+              "firstWordsSeconds": 1.856971583,
+              "initialWordAssessment": "correct",
+              "run": "cold"
+            },
+            {
+              "firstCorrectOpeningSeconds": 1.201389625,
+              "firstWordsSeconds": 1.201389625,
+              "initialWordAssessment": "sameNumberFormatting",
+              "run": "warm"
+            }
+          ],
+          "expected": 2,
+          "missing": 0,
+          "observed": 2,
+          "savedSearch": {
+            "actualSearchTerm": "disapprove",
+            "commitToExactSearchLowerMilliseconds": 13.844333,
+            "commitToExactSearchMilliseconds": 20.974458,
+            "commitToExactSearchUpperMilliseconds": 395.013167,
+            "matchedReferenceTerm": "disapprove",
+            "otherSourceCosine": -0.03509130597972397,
+            "outcome": "correctSourceSearchAndRecording",
+            "passStage": "preview",
+            "provisional": true,
+            "recordedFrames": 240000,
+            "sameSourceCosine": 0.9984563714805816
+          },
+          "savedWordCoverage": {
+            "matchingReferenceWordsInOrder": 6,
+            "referenceWords": 7,
+            "savedWords": 7,
+            "wordEditDistance": 1,
+            "wordErrorRate": 0.1429
+          }
+        }
+      },
+      "visibleDraws": 0
+    },
+    {
+      "decoder": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "bundledDefaults",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "inputAndReceiptSHA256": "7f4913b4ce3f7343ca51d3be63a350b1d0bcb1871f78d14a00cc2d86e56cfdcc",
+      "pending": 500,
+      "qualityModelLoad": "modelLoadFailed",
+      "run": 2,
+      "tracks": {
+        "microphone": {
+          "controllerSeconds": [
+            {
+              "firstCorrectOpeningSeconds": 1.115279167,
+              "firstWordsSeconds": 1.115279167,
+              "initialWordAssessment": "correct",
+              "run": "cold"
+            },
+            {
+              "firstCorrectOpeningSeconds": 1.344860417,
+              "firstWordsSeconds": 1.344860417,
+              "initialWordAssessment": "correct",
+              "run": "warm"
+            }
+          ],
+          "expected": 2,
+          "missing": 0,
+          "observed": 2,
+          "savedSearch": {
+            "actualSearchTerm": "approve",
+            "commitToExactSearchLowerMilliseconds": 12.054667,
+            "commitToExactSearchMilliseconds": 42.939,
+            "commitToExactSearchUpperMilliseconds": 211.477792,
+            "matchedReferenceTerm": "approve",
+            "otherSourceCosine": -0.03554169334331154,
+            "outcome": "correctSourceSearchAndRecording",
+            "passStage": "preview",
+            "provisional": true,
+            "recordedFrames": 240000,
+            "sameSourceCosine": 0.9991202891196703
+          },
+          "savedWordCoverage": {
+            "matchingReferenceWordsInOrder": 7,
+            "referenceWords": 8,
+            "savedWords": 8,
+            "wordEditDistance": 1,
+            "wordErrorRate": 0.125
+          }
+        },
+        "system": {
+          "controllerSeconds": [
+            {
+              "firstCorrectOpeningSeconds": 1.169215709,
+              "firstWordsSeconds": 1.169215709,
+              "initialWordAssessment": "correct",
+              "run": "cold"
+            },
+            {
+              "firstCorrectOpeningSeconds": 1.055040375,
+              "firstWordsSeconds": 1.055040375,
+              "initialWordAssessment": "sameNumberFormatting",
+              "run": "warm"
+            }
+          ],
+          "expected": 2,
+          "missing": 0,
+          "observed": 2,
+          "savedSearch": {
+            "actualSearchTerm": "disapprove",
+            "commitToExactSearchLowerMilliseconds": 10.02075,
+            "commitToExactSearchMilliseconds": 18.036791,
+            "commitToExactSearchUpperMilliseconds": 347.572958,
+            "matchedReferenceTerm": "disapprove",
+            "otherSourceCosine": -0.03509130597972397,
+            "outcome": "correctSourceSearchAndRecording",
+            "passStage": "preview",
+            "provisional": true,
+            "recordedFrames": 240000,
+            "sameSourceCosine": 0.9984563714805816
+          },
+          "savedWordCoverage": {
+            "matchingReferenceWordsInOrder": 6,
+            "referenceWords": 7,
+            "savedWords": 7,
+            "wordEditDistance": 1,
+            "wordErrorRate": 0.1429
+          }
+        }
+      },
+      "visibleDraws": 0
+    },
+    {
+      "decoder": {
+        "requestedFileDecoded": true,
+        "requestsMetal": true,
+        "route": "bundledDefaults",
+        "selectedConfiguredReplacement": false,
+        "state": "decoded"
+      },
+      "inputAndReceiptSHA256": "07204bdbfa972df3e6df738d6f9b4c2a7513c6e569a35d87a7926e2d582033f4",
+      "pending": 500,
+      "qualityModelLoad": "modelLoadFailed",
+      "run": 3,
+      "tracks": {
+        "microphone": {
+          "controllerSeconds": [
+            {
+              "firstCorrectOpeningSeconds": 1.058323167,
+              "firstWordsSeconds": 1.058323167,
+              "initialWordAssessment": "correct",
+              "run": "cold"
+            },
+            {
+              "firstCorrectOpeningSeconds": 1.322914084,
+              "firstWordsSeconds": 1.322914084,
+              "initialWordAssessment": "correct",
+              "run": "warm"
+            }
+          ],
+          "expected": 2,
+          "missing": 0,
+          "observed": 2,
+          "savedSearch": {
+            "actualSearchTerm": "approve",
+            "commitToExactSearchLowerMilliseconds": 8.237958,
+            "commitToExactSearchMilliseconds": 19.818166,
+            "commitToExactSearchUpperMilliseconds": 157.796125,
+            "matchedReferenceTerm": "approve",
+            "otherSourceCosine": -0.03554169334331154,
+            "outcome": "correctSourceSearchAndRecording",
+            "passStage": "preview",
+            "provisional": true,
+            "recordedFrames": 240000,
+            "sameSourceCosine": 0.9991202891196703
+          },
+          "savedWordCoverage": {
+            "matchingReferenceWordsInOrder": 7,
+            "referenceWords": 8,
+            "savedWords": 8,
+            "wordEditDistance": 1,
+            "wordErrorRate": 0.125
+          }
+        },
+        "system": {
+          "controllerSeconds": [
+            {
+              "firstCorrectOpeningSeconds": 1.098908084,
+              "firstWordsSeconds": 1.098908084,
+              "initialWordAssessment": "correct",
+              "run": "cold"
+            },
+            {
+              "firstCorrectOpeningSeconds": 1.028619125,
+              "firstWordsSeconds": 1.028619125,
+              "initialWordAssessment": "sameNumberFormatting",
+              "run": "warm"
+            }
+          ],
+          "expected": 2,
+          "missing": 0,
+          "observed": 2,
+          "savedSearch": {
+            "actualSearchTerm": "disapprove",
+            "commitToExactSearchLowerMilliseconds": 8.948417,
+            "commitToExactSearchMilliseconds": 11.382917,
+            "commitToExactSearchUpperMilliseconds": 292.060125,
+            "matchedReferenceTerm": "disapprove",
+            "otherSourceCosine": -0.03509130597972397,
+            "outcome": "correctSourceSearchAndRecording",
+            "passStage": "preview",
+            "provisional": true,
+            "recordedFrames": 240000,
+            "sameSourceCosine": 0.9984563714805816
+          },
+          "savedWordCoverage": {
+            "matchingReferenceWordsInOrder": 6,
+            "referenceWords": 7,
+            "savedWords": 7,
+            "wordEditDistance": 1,
+            "wordErrorRate": 0.1429
+          }
+        }
+      },
+      "visibleDraws": 0
+    }
+  ],
+  "perTrack": {
+    "microphone": {
+      "all": {
+        "correctFirstWords": 6,
+        "expected": 6,
+        "missing": 0,
+        "nearestRankP95Seconds": 1.787,
+        "observed": 6,
+        "range": [
+          1.058,
+          1.787
+        ],
+        "underTwo": 6
+      },
+      "cold": {
+        "correctFirstWords": 3,
+        "expected": 3,
+        "missing": 0,
+        "nearestRankP95Seconds": 1.787,
+        "observed": 3,
+        "range": [
+          1.058,
+          1.787
+        ],
+        "underTwo": 3
+      },
+      "warm": {
+        "correctFirstWords": 3,
+        "expected": 3,
+        "missing": 0,
+        "nearestRankP95Seconds": 1.371,
+        "observed": 3,
+        "range": [
+          1.323,
+          1.371
+        ],
+        "underTwo": 3
+      }
+    },
+    "system": {
+      "all": {
+        "correctFirstWords": 6,
+        "expected": 6,
+        "missing": 0,
+        "nearestRankP95Seconds": 1.857,
+        "observed": 6,
+        "range": [
+          1.029,
+          1.857
+        ],
+        "underTwo": 6
+      },
+      "cold": {
+        "correctFirstWords": 3,
+        "expected": 3,
+        "missing": 0,
+        "nearestRankP95Seconds": 1.857,
+        "observed": 3,
+        "range": [
+          1.099,
+          1.857
+        ],
+        "underTwo": 3
+      },
+      "warm": {
+        "correctFirstWords": 3,
+        "expected": 3,
+        "missing": 0,
+        "nearestRankP95Seconds": 1.201,
+        "observed": 3,
+        "range": [
+          1.029,
+          1.201
+        ],
+        "underTwo": 3
+      }
+    }
+  },
+  "rawFixtureBinarySHA256": "09cf0c9141e7ddc5114124f8ed2ae9384e66a6a52b8a8103513cba62483918be",
+  "savedWordEvidence": {
+    "byTrack": {
+      "microphone": {
+        "matchingReferenceWordsInOrder": 21,
+        "referenceWords": 24,
+        "savedWords": 24,
+        "wordEditDistance": 3,
+        "wordErrorRate": 0.125
+      },
+      "system": {
+        "matchingReferenceWordsInOrder": 18,
+        "referenceWords": 21,
+        "savedWords": 21,
+        "wordEditDistance": 3,
+        "wordErrorRate": 0.1429
+      }
+    },
+    "comparison": "Saved-word coverage uses longest common subsequence. WER uses token Levenshtein distance.",
+    "normalisation": "Case and punctuation ignored; seven, 7 and seven dollars written as $7 use the same spoken tokens. Proper names retain their spelling.",
+    "source": "Final saved text returned by Timeline exact search for each authored recording in each run."
+  },
+  "scope": "Authored dual-track WAV, private SQLite and AAC, production controller and Timeline exact search. No personal recording or UI automation.",
+  "signedValidationBundleID": "io.retrace.validation.live-preview",
+  "sourceCommit": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63"
+}
