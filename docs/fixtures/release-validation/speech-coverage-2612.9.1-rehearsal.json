@@ -1,0 +1,64 @@
+{
+  "actualAppStoppedOrInstalled": false,
+  "actualRecordingLibraryOpened": false,
+  "authoredHistoryPreserved": true,
+  "candidateInfoPlistSHA256": "c74fd32c841781f5c51a958e84f021d42fa437a0839cdd649a39dfac8a7cce27",
+  "changedProductionSources": [
+    "App/LiveTranscriptionController.swift",
+    "App/LocalWindowedPreviewRecognizer.swift",
+    "App/WindowedRecordingExcerpts.swift",
+    "Database/Queries/AudioTranscriptionQueries.swift",
+    "Database/Queries/ConversationAudioLineage.swift",
+    "Processing/Audio/AudioProcessingManager.swift",
+    "Shared/Models/ConversationAudioAnchor.swift",
+    "Shared/Models/VoiceRecognition.swift",
+    "Shared/Models/WindowedRecordingExcerpt.swift",
+    "UI/ViewModels/ConversationReading.swift",
+    "UI/ViewModels/ConversationRecordingOverlap.swift",
+    "UI/ViewModels/LiveConversationModel.swift",
+    "UI/Views/Dashboard/ConversationReadingView.swift",
+    "UI/Views/Dashboard/LiveContextWorkspaceView.swift"
+  ],
+  "fixtureFilesystem": "APFS",
+  "heldAndErasedIntervalsPreservedThroughCompatibleRollback": true,
+  "localBuildVersion": "2612.9.1",
+  "managedCompanion": {
+    "capsule": "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a",
+    "checkedUTC": "2026-12-09T06:51:02+00:00",
+    "heartbeatAgeSeconds": 0.174,
+    "mediaTransferred": false,
+    "packageChanged": false,
+    "recordingsAccessed": false,
+    "services": {
+      "receiver": {
+        "configuredPlistSHA256": "ed3a8409b0ece98843f2813047c2d2e5744f292ea8ac81cb566b2789a8a5e45d",
+        "pinnedReleaseLink": true,
+        "running": true,
+        "runtimeArgumentsMatch": true
+      },
+      "worker": {
+        "configuredPlistSHA256": "b0deed36f63aa934c8224225e3250d5c8356c61a6711bd77c8e22c7d832a9dcf",
+        "pinnedReleaseLink": true,
+        "running": true,
+        "runtimeArgumentsMatch": true
+      }
+    },
+    "verifiedPackageFiles": 26,
+    "workerHealth": "ready"
+  },
+  "observedUTC": "2026-12-09T07:40:48Z",
+  "packagedBinarySHA256": "a68fe8977b3d5348823ade151730160abe11bf2a3b554e417d6c005be5f57b26",
+  "predecessorAndCandidateWorkerResourcesVerified": true,
+  "prepared": true,
+  "preparedStatus": {
+    "changed": false,
+    "readerInstalled": false
+  },
+  "priorAndCurrentWorkerManifestSHA256": "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb",
+  "priorBuild": "2612.8.2",
+  "privateSignedSwapAndRollback": true,
+  "recoveryAllocatedKiBAtPreparation": 150452,
+  "recoveryDirectoryMode": "0700",
+  "sourceCommit": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+  "updaterAndPackageTestsOnPrivateAPFS": 23
+}

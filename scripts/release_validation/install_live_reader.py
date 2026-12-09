@@ -44,7 +44,11 @@ LATENCY_RELEASES = {
                  "0940969e58e45efb79dd6d83e9ee128f250147cebc8230fe3eba1884a63d88e4",
                  "8be6e1daaeae16ffff8da9b5f08e58670d2a0e3923bb9551027d8d3bac1b9b60"),
 }
-COVERAGE_RELEASES = {}
+COVERAGE_RELEASES = {
+    "2612.9.1": ("22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+                 "a68fe8977b3d5348823ade151730160abe11bf2a3b554e417d6c005be5f57b26",
+                 "c74fd32c841781f5c51a958e84f021d42fa437a0839cdd649a39dfac8a7cce27"),
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
