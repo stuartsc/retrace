@@ -185,7 +185,7 @@ public actor AudioProcessingManager {
     private var windowedExcerptProvider: WindowedExcerptProvider?
     private var awaitWindowedExcerpt: AwaitWindowedExcerpt?
     private var latePublications: [Int64: (source: AudioSource, task: Task<Void, Never>)] = [:]
-    private var publishingLate = Set<Int64>()
+    private var publishingLate: [Int64: AsyncStream<Void>] = [:]
     private var fullAttempt: (id: Int64, finished: AsyncStream<Void>)?
     private var windowedDraftsRequested: @Sendable () -> Bool = { false }
     private var pendingWindowPublications = Set<Int64>()
@@ -569,41 +569,56 @@ public actor AudioProcessingManager {
             pending.arrival.cancel()
             return
         }
-        let enabled = windowedDraftsRequested
         let task = Task(priority: .utility) {
             defer { self.latePublications[row.id] = nil }
-            guard let excerpt = await pending.arrival.result(), !Task.isCancelled, enabled(),
-                  excerpt.recording == pending.recording, excerpt.matchesRegisteredMedia(pending.manifest) else { return }
-            // Only the bounded media verification leaves the manager. A slow AAC
-            // read cannot hold the recorder actor or a model/governor permit.
-            let check = Task.detached(priority: .utility) {
-                guard !Task.isCancelled, SavedAACVersion(url) == pending.version,
-                      Self.nativeFileDigest(url) == pending.recording.encodedSHA256,
-                      let decoded = try? AudioFileDecoder.decodeToPCM(fileURL: url),
-                      decoded.sampleRate == pending.recording.range.source.sampleRate,
-                      decoded.data.count == pending.recording.frameCount * 2 else { return false }
-                return !Task.isCancelled && SavedAACVersion(url) == pending.version
-            }
-            let current = await withTaskCancellationHandler { await check.value } onCancel: { check.cancel() }
-            guard current else { return }
-            // A prepared full pass wins if it succeeds. If the recogniser throws,
-            // an unchanged, still-permitted recording can keep its returned words.
-            while let attempt = self.fullAttempt, attempt.id == row.id, !Task.isCancelled, Date() < excerpt.expiresAt {
-                await withTaskGroup(of: Void.self) { group in
-                    group.addTask { for await _ in attempt.finished {} }
-                    group.addTask { try? await Task.sleep(for: .seconds(max(0, excerpt.expiresAt.timeIntervalSinceNow)), clock: .continuous) }
-                    _ = await group.next(); group.cancelAll()
+            await pending.arrival.withResults { updates in
+                var previous: WindowedRecordingExcerpt?
+                for await excerpt in updates {
+                    guard !Task.isCancelled, self.windowedDraftsRequested(), excerpt.recording == pending.recording,
+                          excerpt.matchesRegisteredMedia(pending.manifest) else { return }
+                    if previous == nil {
+                        // Decode once away from the recorder actor. Every subsequent
+                        // revision rechecks this same file version in its transaction.
+                        let check = Task.detached(priority: .utility) {
+                            guard !Task.isCancelled, SavedAACVersion(url) == pending.version,
+                                  Self.nativeFileDigest(url) == pending.recording.encodedSHA256,
+                                  let decoded = try? AudioFileDecoder.decodeToPCM(fileURL: url),
+                                  decoded.sampleRate == pending.recording.range.source.sampleRate,
+                                  decoded.data.count == pending.recording.frameCount * 2 else { return false }
+                            return !Task.isCancelled && SavedAACVersion(url) == pending.version
+                        }
+                        let valid = await withTaskCancellationHandler { await check.value } onCancel: { check.cancel() }
+                        guard valid else { return }
+                    }
+                    guard await self.publishLateExcerpt(excerpt, replacing: previous, row: row, pending: pending,
+                                                        url: url, queries: queries) else { return }
+                    previous = excerpt
                 }
-            }
-            guard !Task.isCancelled, Date() < excerpt.expiresAt, enabled() else { return }
-            self.publishingLate.insert(row.id)
-            defer { self.publishingLate.remove(row.id) }
-            if (try? await queries.publishWindowedExcerpt(excerpt, for: row, registeredMedia: pending.manifest,
-                    mediaIsCurrent: { SavedAACVersion(url) == pending.version })) == true {
-                NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
             }
         }
         latePublications[row.id] = (row.source, task)
+    }
+
+    private func publishLateExcerpt(_ excerpt: WindowedRecordingExcerpt, replacing previous: WindowedRecordingExcerpt?,
+                                    row: UntranscribedBatch, pending: AwaitingWindowedExcerpt,
+                                    url: URL, queries: AudioTranscriptionQueries) async -> Bool {
+        // The full recogniser waits only for an outstanding SQLite commit. Waiting
+        // for the entire stream here would deadlock against a full pass in progress.
+        while let attempt = fullAttempt, attempt.id == row.id, !Task.isCancelled, Date() < excerpt.expiresAt {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { for await _ in attempt.finished {} }
+                group.addTask { try? await Task.sleep(for: .seconds(max(0, excerpt.expiresAt.timeIntervalSinceNow)), clock: .continuous) }
+                _ = await group.next(); group.cancelAll()
+            }
+        }
+        guard !Task.isCancelled, windowedDraftsRequested(), Date() < excerpt.expiresAt else { return false }
+        let commit = AsyncStream<Void>.makeStream()
+        publishingLate[row.id] = commit.stream
+        defer { publishingLate[row.id] = nil; commit.continuation.finish() }
+        let published = (try? await queries.publishWindowedExcerpt(excerpt, for: row, registeredMedia: pending.manifest,
+            replacing: previous, mediaIsCurrent: { SavedAACVersion(url) == pending.version })) == true
+        if published { NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil) }
+        return published
     }
 
     private func persistRawBatch(_ batch: AudioBatch) async -> PersistedAudioBatch {
@@ -691,12 +706,12 @@ public actor AudioProcessingManager {
                 // AAC. A missing/failed registration leaves the original queued.
                 if let manifest = try await registerPersistedBatch?(receipt), windowedDraftsRequested(),
                    let recorded = proof(for: rawBatchID, path: path, sha256: manifest.sha256) {
-                    if let candidate = windowedExcerptProvider?(recorded, batch.audioData),
-                       candidate.recording == recorded, candidate.matchesRegisteredMedia(manifest) {
-                        windowedExcerpt = .init(excerpt: candidate, manifest: manifest)
-                    } else if governor != nil, let version = SavedAACVersion(fileURL), version.size == fileSize,
-                              let arrival = awaitWindowedExcerpt?(recorded, batch.audioData) {
+                    if governor != nil, let version = SavedAACVersion(fileURL), version.size == fileSize,
+                       let arrival = awaitWindowedExcerpt?(recorded, batch.audioData) {
                         awaitingWindow = .init(recording: recorded, manifest: manifest, version: version, arrival: arrival)
+                    } else if let candidate = windowedExcerptProvider?(recorded, batch.audioData),
+                              candidate.recording == recorded, candidate.matchesRegisteredMedia(manifest) {
+                        windowedExcerpt = .init(excerpt: candidate, manifest: manifest)
                     }
                 }
             } catch {
@@ -1018,10 +1033,10 @@ public actor AudioProcessingManager {
         if governor != nil {
             try await service.initialize()
             try BackgroundProcessingContext.checkCancellation()
-            if awaitWindowedExcerpt != nil, let row = persistedBatch.pendingRecord, row.windowedExcerpt == nil {
+            if awaitWindowedExcerpt != nil, let row = persistedBatch.pendingRecord {
                 // Only join a SQLite write already in progress. The full recogniser
                 // never waits for a preview model. New late writes await this attempt.
-                if publishingLate.contains(row.id), let late = latePublications[row.id]?.task { await late.value }
+                if let commit = publishingLate[row.id] { for await _ in commit {} }
                 if latePublications[row.id] != nil {
                     let completion = AsyncStream<Void>.makeStream()
                     fullCompletion = completion.continuation

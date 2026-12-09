@@ -141,27 +141,41 @@ public actor AudioTranscriptionQueries {
         return committed
     }
 
-    /// Only the original empty pass-one placeholder can become a recording-level
-    /// excerpt. A changed row, newer quality text, privacy erasure or changed store
-    /// wins the race. The FTS triggers run in this same transaction.
+    /// Only the original empty placeholder or the exact prior draft from this
+    /// publication can change. A full pass, edit or privacy change wins the race.
     public func publishWindowedExcerpt(_ excerpt: WindowedRecordingExcerpt, for batch: UntranscribedBatch,
-                                       registeredMedia: AudioMediaManifest, mediaIsCurrent: @Sendable () -> Bool) throws -> Bool {
+                                       registeredMedia: AudioMediaManifest, replacing previous: WindowedRecordingExcerpt? = nil,
+                                       mediaIsCurrent: @escaping @Sendable () -> Bool) throws -> Bool {
         let proof = excerpt.recording
         guard excerpt.matchesRegisteredMedia(registeredMedia),
               proof.rawBatchID == batch.id, proof.relativePath == batch.audioPath, proof.source == batch.source,
               batch.windowedExcerpt == nil, batch.retainedFirstPass == nil else { return false }
-        let committed = try mutatePendingRawBatch(batch, cancellation: nil, excerpt: excerpt, mediaIsCurrent: mediaIsCurrent) {
+        var expected = batch
+        if let previous {
+            guard excerpt.extends(previous) else { return false }
+            expected = UntranscribedBatch(id: batch.id, startTime: batch.startTime, endTime: batch.endTime,
+                source: batch.source, audioPath: batch.audioPath, audioSize: batch.audioSize,
+                startTimeMilliseconds: batch.startTimeMilliseconds, endTimeMilliseconds: batch.endTimeMilliseconds,
+                windowedExcerpt: .init(text: previous.text, rawAttempted: false))
+        }
+        let media = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: registeredMedia, isCurrent: mediaIsCurrent)
+        let flags = previous == nil ? "(quality_flags IS NULL OR quality_flags=?)" : "quality_flags=?"
+        let expectedFlag = previous == nil ? AudioPreparationMetadata.lowEnergyPending : AudioPreparationMetadata.windowedExcerpt
+        let committed = try mutatePendingRawBatch(expected, cancellation: nil, excerpt: excerpt,
+                                                   verifiedExcerptMedia: media, mediaIsCurrent: mediaIsCurrent) {
             try PipelineSQL.execute(db, """
                 UPDATE audio_captures SET text=?, quality_flags=?
-                WHERE id=? AND transcript_status='pending' AND text='' AND transcription_pass=1
+                WHERE id=? AND transcript_status='pending' AND text=? AND transcription_pass=1
                 AND batch_audio_path IS NULL AND detected_language IS NULL AND session_id IS NULL
-                AND confidence IS NULL AND audio_variant='raw' AND (quality_flags IS NULL OR quality_flags=?)
+                AND confidence IS NULL AND audio_variant='raw' AND \(flags)
                 AND NOT EXISTS (SELECT 1 FROM audio_captures other
                     WHERE other.batch_audio_path=? AND other.id != audio_captures.id)
                 """, [.text(excerpt.text), .text(AudioPreparationMetadata.windowedExcerpt), .integer(batch.id),
-                      .text(AudioPreparationMetadata.lowEnergyPending), .text(batch.audioPath)])
+                      .text(previous?.text ?? ""), .text(expectedFlag), .text(batch.audioPath)])
             guard sqlite3_changes(db) == 1 else { throw WindowedExcerptConflict.changedRow }
-            recordPreparationMetric(outcome: "windowed_excerpt_saved", source: batch.source)
+            if previous == nil {
+                recordPreparationMetric(outcome: "windowed_excerpt_saved", source: batch.source)
+            }
         }
         if committed { conversationLineage?.savedExcerpt(excerpt, manifest: registeredMedia) }
         return committed

@@ -24,12 +24,19 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
     private struct Reservation {
         let recording: NativeFirstPassBatch
         let continuation: AsyncStream<WindowedRecordingExcerpt>.Continuation
+        var last: WindowedRecordingExcerpt?
     }
     private struct Track {
         let identity: LiveAudioSampleIdentity
         var windows: [Window] = []
-        var reservedThrough: Int64 = 0
+        var lastPublished: Range<Int64>?
         var reservations: [UUID: Reservation] = [:]
+
+        func canPublish(_ range: Range<Int64>) -> Bool {
+            guard let lastPublished else { return true }
+            return range.lowerBound >= lastPublished.upperBound ||
+                (range.lowerBound == lastPublished.lowerBound && range.upperBound > lastPublished.upperBound)
+        }
 
         mutating func finishReservation(_ id: UUID) {
             reservations.removeValue(forKey: id)?.continuation.finish()
@@ -87,7 +94,7 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
                 lane: NativeMutationFence, output: NativeMutationFence?, now: Date = Date()) -> Completion? {
         guard let grant = lock.withLock({ feature }), source.isNativeCaptureTrack, (source == .system) == (output != nil), output !== lane,
               identity.isValid, samples.lowerBound >= identity.startSample, !samples.isEmpty,
-              samples.count <= 38_400, pcm.count == samples.count * 2 else { return nil }
+              samples.count <= LocalWindowedPreviewRecognizer.maximumPassageSamples, pcm.count == samples.count * 2 else { return nil }
         let end = identity.approximateOrigin.addingTimeInterval(Double(samples.upperBound) / Double(identity.sampleRate))
         let window = Window(samples: samples, digest: SHA256.hash(data: pcm),
             expires: min(now, end).addingTimeInterval(lifetime), lane: lane, output: output)
@@ -96,14 +103,16 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             guard feature === grant, window.admitted else { return nil }
             var track = tracks[source] ?? Track(identity: identity)
             if !Self.sameStream(track.identity, identity) { track.finishAll(); track = Track(identity: identity) }
-            guard samples.lowerBound >= track.reservedThrough else { return nil }
-            // A new submission supersedes any overlapping previous revision.
-            track.windows.removeAll { $0.expires <= now || $0.samples.overlaps(samples) || $0.lane !== lane }
-            track.windows.append(window)
-            track.windows.sort { $0.samples.lowerBound < $1.samples.lowerBound }
-            if track.windows.count > 64, let unowned = track.windows.firstIndex(where: { $0.owner == nil }) {
-                track.windows.remove(at: unowned)
+            guard track.canPublish(samples) else { return nil }
+            // A pending expansion can fail or extend past the end of a saved
+            // recording. Keep its shorter returned hypothesis until a file proves
+            // the larger input. Only that verified file can publish its words.
+            track.windows.removeAll { $0.expires <= now || $0.lane !== lane || $0.output !== output }
+            if track.windows.count >= 64 {
+                guard let oldest = track.windows.firstIndex(where: { $0.owner == nil }) else { return nil }
+                track.windows.remove(at: oldest)
             }
+            track.windows.append(window)
             finishIfEmpty(&track)
             tracks[source] = track
             return { [weak self] value in self?.complete(window.id, source: source, value: value, now: Date()) }
@@ -120,8 +129,12 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         lock.withLock {
             guard let feature, var track = tracks[source], let i = track.windows.firstIndex(where: { $0.id == id }),
                   track.windows[i].text == nil else { return }
-            defer { finishIfEmpty(&track); tracks[source] = track }
             let window = track.windows[i]
+            defer {
+                if let id = window.owner { publishReservation(id, in: &track, feature: feature, now: now) }
+                finishIfEmpty(&track)
+                tracks[source] = track
+            }
             guard let value, window.expires > now, window.admitted,
                   Self.sameStream(track.identity, value.source), value.startSample == window.samples.lowerBound,
                   value.endSample == window.samples.upperBound, !value.isFinal, value.tokens.isEmpty,
@@ -129,24 +142,18 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             let words = value.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !words.isEmpty else { track.windows.remove(at: i); return }
             track.windows[i].text = words
-            // Lane inference emits in submission order. A late attachment contains
-            // one whole, pre-approved window. Later words never append to the row.
-            if let owner = window.owner, let reservation = track.reservations[owner],
-               let excerpt = WindowedRecordingExcerpt(storeID: storeID, recording: reservation.recording,
-                    text: words, expiresAt: window.expires, lane: window.lane, output: window.output, feature: feature,
-                    sourceWindows: [window.samples]) {
-                reserve(through: window.samples.upperBound, track: &track)
-                reservation.continuation.yield(excerpt)
-                track.finishReservation(owner)
-            }
         }
     }
 
-    private func reserve(through end: Int64, track: inout Track) {
-        track.reservedThrough = max(track.reservedThrough, end)
-        // An earlier file retains its already-proven in-flight window even when
-        // a later overlapping file has published its own newer ready text.
-        track.windows.removeAll { $0.owner == nil && $0.samples.lowerBound < track.reservedThrough }
+    private func reserve(_ excerpt: WindowedRecordingExcerpt, track: inout Track) {
+        guard let last = excerpt.sourceWindows.last,
+              last.upperBound > (track.lastPublished?.upperBound ?? -1) else { return }
+        track.lastPublished = last
+        // Preserve owned inputs and the next longer revision of this same passage.
+        track.windows.removeAll { window in
+            window.owner == nil && window.samples.lowerBound < last.upperBound &&
+                !(window.samples.lowerBound == last.lowerBound && window.samples.upperBound > last.upperBound)
+        }
     }
 
     /// Match complete, in-bounds windows against the exact converted signal in this
@@ -155,7 +162,8 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         let source = recording.range.source
         guard Self.sameStream(track.identity, source), pcm.count == Int(recording.frameCount) * 2 else { return [] }
         return track.windows.filter { window in
-            guard window.owner == nil, !onlyReturned || window.text != nil, window.expires > now, window.samples.lowerBound >= max(source.startSample, track.reservedThrough),
+            guard window.owner == nil, !onlyReturned || window.text != nil, window.expires > now,
+                  track.canPublish(window.samples), window.samples.lowerBound >= source.startSample,
                   window.samples.upperBound <= source.startSample + source.sampleCount, window.admitted else { return false }
             let lower = pcm.startIndex + Int(window.samples.lowerBound - source.startSample) * 2
             let upper = pcm.startIndex + Int(window.samples.upperBound - source.startSample) * 2
@@ -163,39 +171,57 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         }
     }
 
-    private func ready(_ windows: [Window], track: inout Track, recording: NativeFirstPassBatch,
+    private func ready(_ windows: [Window], recording: NativeFirstPassBatch,
                        feature: NativeMutationFence) -> WindowedRecordingExcerpt? {
-        var selected: [Window] = [], run: [Window] = []
-        var selectedFrames: Int64 = 0, size = 0
-        for window in windows {
-            guard let text = window.text else { continue }
-            if let previous = run.last, previous.samples.upperBound != window.samples.lowerBound ||
-                previous.lane !== window.lane || previous.output !== window.output || size + 1 + text.utf8.count > 16_384 {
-                run.removeAll(keepingCapacity: true); size = 0
-            }
-            size += text.utf8.count + (run.isEmpty ? 0 : 1)
-            run.append(window)
-            if let first = run.first, window.samples.upperBound - first.samples.lowerBound > selectedFrames {
-                selected = run; selectedFrames = window.samples.upperBound - first.samples.lowerBound
-            }
+        // For each passage use its longest returned, verified revision. Later
+        // submissions win ties. Never count the unrecognised audio between runs.
+        var byStart: [Int64: Window] = [:]
+        for window in windows where window.text != nil {
+            let start = window.samples.lowerBound
+            if let prior = byStart[start], prior.samples.upperBound > window.samples.upperBound { continue }
+            byStart[start] = window
         }
-        guard let first = selected.first, let last = selected.last, let expires = selected.map(\.expires).min(),
-              let excerpt = WindowedRecordingExcerpt(storeID: storeID, recording: recording,
-                text: selected.compactMap(\.text).joined(separator: " "), expiresAt: expires,
-                lane: first.lane, output: first.output, feature: feature,
-                sourceWindows: selected.map(\.samples)) else { return nil }
-        reserve(through: last.samples.upperBound, track: &track)
-        return excerpt
+        var selected: [Window] = []
+        var bytes = 0
+        for window in byStart.values.sorted(by: { $0.samples.lowerBound < $1.samples.lowerBound }) {
+            guard let text = window.text, window.admitted else { continue }
+            if let previous = selected.last {
+                guard previous.samples.upperBound <= window.samples.lowerBound, previous.lane === window.lane,
+                      previous.output === window.output else { continue }
+            }
+            bytes += text.utf8.count + (selected.isEmpty ? 0 : 1)
+            guard bytes <= 16_384 else { break }
+            selected.append(window)
+        }
+        guard let first = selected.first, let expires = selected.map(\.expires).min() else { return nil }
+        return WindowedRecordingExcerpt(storeID: storeID, recording: recording,
+            text: selected.compactMap(\.text).joined(separator: " "), expiresAt: expires,
+            lane: first.lane, output: first.output, feature: feature, sourceWindows: selected.map(\.samples))
     }
 
-    /// One recording can take the longest contiguous returned run, earliest on a tie.
+    /// Publish all returned, independently verified passages that fit the recording.
     public func take(for recording: NativeFirstPassBatch, originalPCM: Data, now: Date = Date()) -> WindowedRecordingExcerpt? {
         lock.withLock {
             guard let feature, var track = tracks[recording.source] else { return nil }
             defer { tracks[recording.source] = track }
-            return ready(eligible(track, recording: recording, pcm: originalPCM, now: now, onlyReturned: true), track: &track,
-                         recording: recording, feature: feature)
+            let matches = eligible(track, recording: recording, pcm: originalPCM, now: now, onlyReturned: true)
+            guard let excerpt = ready(matches, recording: recording, feature: feature) else { return nil }
+            reserve(excerpt, track: &track)
+            return excerpt
         }
+    }
+
+    private func publishReservation(_ id: UUID, in track: inout Track, feature: NativeMutationFence, now: Date) {
+        guard var reservation = track.reservations[id] else { return }
+        let owned = track.windows.filter { $0.owner == id && $0.expires > now && $0.admitted }
+        if let excerpt = ready(owned, recording: reservation.recording, feature: feature),
+           reservation.last.map({ excerpt.extends($0) }) ?? true {
+            reserve(excerpt, track: &track)
+            reservation.continuation.yield(excerpt)
+            reservation.last = excerpt
+            track.reservations[id] = reservation
+        }
+        if !owned.contains(where: { $0.text == nil }) { track.finishReservation(id) }
     }
 
     /// At commit only, pre-authorise already submitted model inputs using the same
@@ -207,17 +233,13 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             track.windows.removeAll { $0.expires <= now }; finishIfEmpty(&track)
             guard track.reservations.count < 8, !track.reservations.values.contains(where: { $0.recording == recording }) else { return nil }
             let matches = eligible(track, recording: recording, pcm: originalPCM, now: now)
-            guard let expires = matches.map(\.expires).max() else { return nil }
+            guard matches.contains(where: { $0.text == nil }), let expires = matches.map(\.expires).max() else { return nil }
             let reservationID = UUID()
             let delivery = AsyncStream<WindowedRecordingExcerpt>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            // Cover a result returned between the immediate lookup and registration.
-            if let arrived = ready(matches, track: &track, recording: recording, feature: feature) {
-                delivery.continuation.yield(arrived); delivery.continuation.finish()
-            } else {
-                let approved = Set(matches.map(\.id))
-                for i in track.windows.indices where approved.contains(track.windows[i].id) { track.windows[i].owner = reservationID }
-                track.reservations[reservationID] = .init(recording: recording, continuation: delivery.continuation)
-            }
+            let approved = Set(matches.map(\.id))
+            for i in track.windows.indices where approved.contains(track.windows[i].id) { track.windows[i].owner = reservationID }
+            track.reservations[reservationID] = .init(recording: recording, continuation: delivery.continuation)
+            publishReservation(reservationID, in: &track, feature: feature, now: now)
             return WindowedExcerptArrival(stream: delivery.stream, expiresAt: expires) { [weak self] in
                 self?.lock.withLock {
                     self?.tracks[recording.source]?.finishReservation(reservationID)

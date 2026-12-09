@@ -140,7 +140,11 @@ final class WindowedExcerptReplay: @unchecked Sendable {
 
     func reserve(_ recording: NativeFirstPassBatch, originalPCM: Data) -> WindowedExcerptArrival? {
         let reservation = ledger.awaitWindow(for: recording, originalPCM: originalPCM)
-        lock.withLock { lateDecisions[recording.rawBatchID] = reservation != nil }
+        let decision = Lookup(recording: recording, text: nil, finished: AudioCaptureClock.nowNanos())
+        lock.withLock {
+            lateDecisions[recording.rawBatchID] = reservation != nil
+            if reservation != nil { observations[recording.rawBatchID, default: []].append(decision) }
+        }
         return reservation
     }
 

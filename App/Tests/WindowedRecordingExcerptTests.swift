@@ -148,7 +148,7 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         await preview.close(); await dispatcher.close(); try await markers.close(); await adapter.shutdown(); try await db.close()
     }
 
-    func testWholeWindowsLatestRevisionOriginalPCMAndContiguousRange() throws {
+    func testWholeWindowsIncludeEveryVerifiedRunAcrossPausesAndKeepExactRanges() throws {
         let store = UUID(), lane = NativeMutationFence(), now = Date()
         let ledger = WindowedRecordingExcerpts(storeID: store)
         let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
@@ -171,16 +171,110 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         XCTAssertNil(ledger.take(for: try proof(source: .system), originalPCM: pcm))
         XCTAssertNil(ledger.take(for: try proof(), originalPCM: pcm, now: now.addingTimeInterval(61)))
         let result = try XCTUnwrap(ledger.take(for: try proof(5, 85), originalPCM: Data(pcm[10..<180])))
-        XCTAssertEqual(result.text, "Current revision")
-        XCTAssertEqual(result.sourceWindows, [10..<30, 30..<50])
+        XCTAssertEqual(result.text, "Current revision disjoint")
+        XCTAssertEqual(result.sourceWindows, [10..<30, 30..<50, 70..<85])
         XCTAssertEqual(result.storeID, store)
         receive(22, 40, "Late replacement")
         let overlapping = try XCTUnwrap(ledger.take(for: try proof(), originalPCM: pcm))
-        XCTAssertEqual(overlapping.text, "disjoint cut right")
-        XCTAssertEqual(overlapping.sourceWindows, [70..<85, 85..<98])
+        XCTAssertEqual(overlapping.text, "cut right")
+        XCTAssertEqual(overlapping.sourceWindows, [85..<98])
         XCTAssertNil(ledger.take(for: try proof(), originalPCM: pcm))
         lane.invalidate()
         XCTAssertThrowsError(try result.withPublicationAdmission {})
+    }
+
+    func testOverlappingOriginalsRetainAReadyPrefixAndItsLaterCrossingRevision() throws {
+        let origin = Date(), lane = NativeMutationFence()
+        let ledger = WindowedRecordingExcerpts(storeID: UUID())
+        let generation = UUID(), continuity = UUID()
+        func identity(_ start: Int64, _ count: Int64) -> LiveAudioSampleIdentity {
+            .init(recordingGeneration: generation, continuityID: continuity, startSample: start,
+                  sampleCount: count, sampleRate: 16_000, approximateOrigin: origin)
+        }
+        func recording(_ id: Int64, starting start: Int64) throws -> NativeFirstPassBatch {
+            try XCTUnwrap(NativeFirstPassBatch(rawBatchID: id, relativePath: "audio/batch_\(id).m4a",
+                encodedSHA256: String(repeating: "a", count: 64), frameCount: 160, source: .microphone,
+                sampleRate: 16_000, channels: 1, ranges: [.init(source: identity(start, 160), batchStartSample: 0)],
+                mappingIncomplete: false))
+        }
+        let stream = identity(0, 240)
+        func send(through end: Int64) throws -> WindowedRecordingExcerpts.Completion {
+            try XCTUnwrap(ledger.submit(identity: stream, samples: 100..<end,
+                pcm: Data(repeating: 7, count: Int(end - 100) * 2), source: .microphone, lane: lane, output: nil))
+        }
+        func words(through end: Int64, _ text: String) -> VoiceRecognitionUpdate {
+            .init(source: stream, startSample: 100, endSample: end, text: text, tokens: [], isFinal: false)
+        }
+        let pcm = Data(repeating: 7, count: 320)
+        let first = try recording(1, starting: 0), next = try recording(2, starting: 80)
+        try send(through: 145)(words(through: 145, "first words"))
+        let finish = try send(through: 185)
+        XCTAssertNil(ledger.awaitWindow(for: first, originalPCM: pcm))
+        XCTAssertEqual(ledger.take(for: first, originalPCM: pcm)?.sourceWindows, [100..<145])
+        finish(words(through: 185, "first words and the ending"))
+        XCTAssertEqual(ledger.take(for: next, originalPCM: pcm)?.text, "first words and the ending")
+        XCTAssertNil(ledger.take(for: next, originalPCM: pcm))
+    }
+
+    func testPendingWindowsExtendOneSearchableDraftWithoutOverwritingAnEdit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = DatabaseManager(databasePath: ":memory:")
+        try await db.initialize()
+        let connection = await db.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let store = try await db.activityStoreID()
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
+        let ledger = WindowedRecordingExcerpts(storeID: store), lane = NativeMutationFence()
+        let manager = AudioProcessingManager(transcriptionService: MockTranscriptionService(),
+            transcriptionQueries: queries, audioWriter: AudioSegmentWriter(storageRoot: root),
+            governor: ExcerptGovernor(open: false), config: .init(maxBufferDuration: 0.5))
+        _ = await manager.setPersistedBatchRegistration { try await media.register($0) }
+        _ = await manager.setWindowedExcerptProvider(late: { ledger.awaitWindow(for: $0, originalPCM: $1) }) {
+            ledger.take(for: $0, originalPCM: $1)
+        }
+        let packet = packet(.microphone, start: 0, origin: Date(), ids: (UUID(), UUID()), output: .init())
+        let identity = try XCTUnwrap(packet.sampleIdentity)
+        func prepare(_ range: Range<Int64>, _ words: String) throws -> () -> Void {
+            let pcm = packet.audioData.subdata(in: (Int(range.lowerBound) * 2)..<(Int(range.upperBound) * 2))
+            let finish = try XCTUnwrap(ledger.submit(identity: identity, samples: range, pcm: pcm,
+                                                     source: .microphone, lane: lane, output: nil))
+            return { finish(.init(source: identity, startSample: range.lowerBound, endSample: range.upperBound,
+                                  text: words, tokens: [], isFinal: false)) }
+        }
+        try prepare(0..<1_000, "Send")()
+        let longer = try prepare(0..<2_500, "Send the envelope.")
+        let afterPause = try prepare(3_500..<5_000, "The courier is waiting.")
+        let afterEdit = try prepare(6_000..<7_500, "Later words.")
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let run = Task { await manager.startProcessing(audioStream: input.stream) }
+        do {
+            input.continuation.yield(packet)
+            try await wait { try await queries.searchTranscriptions(query: "Send").count == 1 }
+            let matches = try await queries.searchTranscriptions(query: "Send")
+            let row = try XCTUnwrap(matches.first)
+            XCTAssertEqual(row.text, "Send")
+            longer()
+            try await wait { try await queries.getContextEntry(id: row.id)?.text == "Send the envelope." }
+            afterPause()
+            try await wait { try await queries.searchTranscriptions(query: "courier").map(\.id) == [row.id] }
+            let revised = try await queries.getContextEntry(id: row.id)
+            XCTAssertEqual(revised?.text, "Send the envelope. The courier is waiting.")
+            XCTAssertEqual(revised?.transcriptStatus, "pending")
+            try await queries.updateTranscriptionText(id: row.id, text: "My correction.")
+            afterEdit()
+            input.continuation.finish(); await run.value
+            let edited = try await queries.getContextEntry(id: row.id)
+            XCTAssertEqual(edited?.text, "My correction.")
+            XCTAssertEqual(edited?.audioPath, row.audioPath)
+        } catch {
+            input.continuation.finish(); await manager.stopProcessing(); await run.value
+            try await markers.close(); try await db.close()
+            throw error
+        }
+        try await markers.close(); try await db.close()
     }
 
     func testLiveSettingFencesOutstandingWindowsWithoutRestartingNativeOrLocalRecognition() async throws {
@@ -530,10 +624,10 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         let manager = AudioProcessingManager(transcriptionService: MockTranscriptionService(), transcriptionQueries: queries,
             audioWriter: AudioSegmentWriter(storageRoot: root), governor: ExcerptGovernor(open: false), config: .init(maxBufferDuration: 15))
         _ = await manager.setPersistedBatchRegistration { try await media.register($0) }
-        _ = await manager.setWindowedExcerptProvider(late: { ledger.awaitWindow(for: $0, originalPCM: $1) }) { recording, pcm in
+        _ = await manager.setWindowedExcerptProvider(late: { recording, pcm in
             captures.add(recording)
-            return ledger.take(for: recording, originalPCM: pcm)
-        }
+            return ledger.awaitWindow(for: recording, originalPCM: pcm)
+        }) { ledger.take(for: $0, originalPCM: $1) }
         await live.setSystemAudioEnabled(source == .system); await live.setEnabled(true); await live.setRecording(true)
         let stream = AsyncStream<CapturedAudio>.makeStream()
         let run = Task { await manager.startProcessing(audioStream: stream.stream) }

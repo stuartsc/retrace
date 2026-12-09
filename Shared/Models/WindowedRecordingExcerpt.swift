@@ -13,6 +13,9 @@ public struct WindowedRecordingExcerpt: Sendable {
     private let lane: NativeMutationFence
     private let output: NativeMutationFence?
     private let feature: NativeMutationFence?
+    public var conversationGrant: ConversationExcerptGrant {
+        .init(lane: lane, output: output, feature: feature)
+    }
 
     public init?(storeID: UUID, recording: NativeFirstPassBatch, text: String, expiresAt: Date,
                  lane: NativeMutationFence, output: NativeMutationFence?, feature: NativeMutationFence? = nil,
@@ -23,7 +26,7 @@ public struct WindowedRecordingExcerpt: Sendable {
         let original = recording.range.source
         guard sourceWindows.count <= 128, sourceWindows.allSatisfy({ !$0.isEmpty && $0.lowerBound >= original.startSample &&
                 $0.upperBound <= original.startSample + original.sampleCount }),
-              zip(sourceWindows, sourceWindows.dropFirst()).allSatisfy({ $0.upperBound == $1.lowerBound }) else { return nil }
+              zip(sourceWindows, sourceWindows.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound }) else { return nil }
         self.sourceWindows = sourceWindows
         self.storeID = storeID
         self.recording = recording
@@ -43,6 +46,17 @@ public struct WindowedRecordingExcerpt: Sendable {
             manifest.sourceRanges == [recording.range]
     }
 
+    /// Every earlier decoder input must still be represented. A longer revision
+    /// starts at the same sample as the earlier passage. Gaps grant no coverage.
+    public func extends(_ previous: WindowedRecordingExcerpt) -> Bool {
+        storeID == previous.storeID && recording == previous.recording &&
+        lane === previous.lane && output === previous.output && feature === previous.feature &&
+        !previous.sourceWindows.isEmpty && sourceWindows != previous.sourceWindows &&
+        previous.sourceWindows.allSatisfy { earlier in
+            sourceWindows.contains { $0.lowerBound == earlier.lowerBound && $0.upperBound >= earlier.upperBound }
+        }
+    }
+
     /// Reserve both original grants for commit without blocking ordinary audio callbacks.
     public func withPublicationAdmission<T>(_ operation: () throws -> T) throws -> T {
         try lane.withJoinedAdmission {
@@ -60,8 +74,8 @@ public struct WindowedRecordingExcerpt: Sendable {
     }
 }
 
-/// One already-registered local result may arrive before this recording's grant
-/// expires. Cancellation finishes the waiter and clears its source reservation.
+/// Only windows verified against the original PCM at commit may publish. Each
+/// update contains the complete draft available from those windows so far.
 public struct WindowedExcerptArrival: Sendable {
     private let stream: AsyncStream<WindowedRecordingExcerpt>
     private let expiresAt: Date
@@ -73,18 +87,24 @@ public struct WindowedExcerptArrival: Sendable {
         self.cancel = cancel
     }
 
-    public func result() async -> WindowedRecordingExcerpt? {
-        defer { cancel() }
-        guard !Task.isCancelled, expiresAt > Date() else { return nil }
-        return await withTaskGroup(of: WindowedRecordingExcerpt?.self) { group in
-            group.addTask { for await result in stream { return result }; return nil }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(min(60, max(0, expiresAt.timeIntervalSinceNow))), clock: .continuous)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+    public func withResults(_ read: (AsyncStream<WindowedRecordingExcerpt>) async -> Void) async {
+        let expiry = Task {
+            do { try await Task.sleep(for: .seconds(min(60, max(0, expiresAt.timeIntervalSinceNow))), clock: .continuous) }
+            catch { return }
+            cancel()
         }
+        defer { expiry.cancel(); cancel() }
+        await withTaskCancellationHandler { await read(stream) } onCancel: { cancel() }
+    }
+
+    public func result() async -> WindowedRecordingExcerpt? {
+        var first: WindowedRecordingExcerpt?
+        await withResults { updates in
+            for await update in updates where !Task.isCancelled && Date() < update.expiresAt {
+                first = update
+                break
+            }
+        }
+        return first
     }
 }
