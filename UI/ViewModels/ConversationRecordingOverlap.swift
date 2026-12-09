@@ -46,6 +46,23 @@ enum ConversationRecordingOverlap {
         let otherEnding: String?
     }
 
+    struct Excerpt {
+        let index: Int
+        fileprivate let original: WindowedExcerptAudioSelection
+        fileprivate let anchor: ConversationAudioAnchor
+        fileprivate let grant: ConversationExcerptGrant
+
+        init?(index: Int, row: AudioTranscription?, anchor: ConversationAudioAnchor?) {
+            guard let row, let original = WindowedExcerptAudioSelection(row), let anchor, let grant = anchor.excerptGrant,
+                  anchor.source == row.source, anchor.requiresExactPreviewRange,
+                  anchor.recognisedRanges == [anchor.samples] else { return nil }
+            self.index = index
+            self.original = original
+            self.anchor = anchor
+            self.grant = grant
+        }
+    }
+
     private struct Edge: Hashable {
         let store: UUID
         let source: AudioSource
@@ -55,7 +72,10 @@ enum ConversationRecordingOverlap {
         let sample: Int64
 
         init(_ record: Recording, at sample: Int64) {
-            let anchor = record.anchor
+            self.init(record.anchor, at: sample)
+        }
+
+        init(_ anchor: ConversationAudioAnchor, at sample: Int64) {
             store = anchor.storeID
             source = anchor.source
             generation = anchor.identity.recordingGeneration
@@ -63,6 +83,25 @@ enum ConversationRecordingOverlap {
             rate = anchor.identity.sampleRate
             self.sample = sample
         }
+    }
+
+    /// A fallback window can grow beyond the end of its first AAC. Both archived
+    /// texts and actions survive, while the wider input owns the paragraph.
+    static func groups(of excerpts: [Excerpt]) -> [Int: [Alternative]] {
+        let starts = Dictionary(grouping: excerpts) { Edge($0.anchor, at: $0.anchor.samples.lowerBound) }
+        var result = [Int: [Alternative]]()
+        for matches in starts.values where matches.count == 2 {
+            let a = matches[0], b = matches[1]
+            guard a.grant == b.grant, a.original.path != b.original.path, a.original.rowID != b.original.rowID,
+                  a.anchor.identity.startSample != b.anchor.identity.startSample,
+                  PreparedTranscriptProjection.sameClockOrigin(a.anchor.identity.approximateOrigin, b.anchor.identity.approximateOrigin),
+                  a.anchor.samples.upperBound != b.anchor.samples.upperBound else { continue }
+            // Each anchor was validated inside its own original. The shared
+            // first sample therefore proves the files overlap at this utterance.
+            let (longer, shorter) = a.anchor.samples.upperBound > b.anchor.samples.upperBound ? (a, b) : (b, a)
+            result[longer.index] = [Alternative(index: shorter.index, otherEnding: nil)]
+        }
+        return result
     }
 
     static func groups(in recordings: [Recording]) -> [Int: [Alternative]] {

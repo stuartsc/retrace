@@ -98,6 +98,70 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(Set(saved.rows(live: [native]).map(\.text)), [row.text, native.update.text])
     }
 
+    func testGrowingExcerptAcrossTwoSavedOriginalsStaysOnePassageAfterLiveExpires() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: NativeMutationFence())
+        let a = try window(47, at: 0, text: "She packs", excerpts: [192_000..<224_000], grant: grant)
+        let b = try window(48, at: 160_080, text: "She packed the turquoise vase for Tuesday.",
+                           excerpts: [192_000..<272_000], grant: grant)
+        let trace = UUID(), live = ConversationReading()
+        let early = preview(a.row.text, 192_000..<224_000, trace: trace, windowed: true)
+        let slot = try XCTUnwrap(live.rows(live: [early]).only?.id)
+        let first = readWindows([a], previous: live)
+        XCTAssertEqual(first.rows(live: [early]).only?.id, slot)
+        let longer = preview(b.row.text, 192_000..<272_000, trace: trace, windowed: true)
+        let growing = preview("She packed the turquoise vase for Tuesday morning.", 192_000..<304_000, trace: trace, windowed: true)
+        for order in [[b, a], [a, b]] {
+            let reader = readWindows(order, previous: first)
+            for current in [[longer], []] {
+                let shown = try XCTUnwrap(reader.rows(live: current).only)
+                XCTAssertEqual(shown.id, slot)
+                XCTAssertEqual(shown.text, b.row.text)
+                XCTAssertEqual(shown.actionItem?.recording, b.row)
+                let earlier = try XCTUnwrap(shown.alternatives.only)
+                XCTAssertEqual(earlier.passage.text, a.row.text)
+                XCTAssertEqual(earlier.passage.actionItem?.recording, a.row)
+                XCTAssertEqual(earlier.anchor, a.anchor)
+                XCTAssertNotEqual(earlier.passage.actionItem?.recording?.audioPath, shown.actionItem?.recording?.audioPath)
+            }
+            let next = try XCTUnwrap(reader.rows(live: [growing]).only)
+            XCTAssertEqual(next.text, growing.update.text)
+            XCTAssertEqual(next.actionItem?.recording, b.row)
+            XCTAssertEqual(next.alternatives.only?.passage.actionItem?.recording, a.row)
+            XCTAssertEqual(reader.recordingPassageIDs, [a.row.id: slot, b.row.id: slot])
+            XCTAssertEqual(readWindows(order).rows(live: []).only?.actionItem?.recording, b.row)
+        }
+    }
+
+    func testDifferentGrantsClocksAndAdditionalUnalignedPassagesKeepBothOriginalTexts() throws {
+        let lane = NativeMutationFence(), feature = NativeMutationFence()
+        let grant = ConversationExcerptGrant(lane: lane, output: nil, feature: feature)
+        let short = try window(49, at: 0, text: "Open the door", excerpts: [192_000..<224_000], grant: grant)
+        let wider = [192_000..<272_000] as [Range<Int64>]
+        let words = "Open the door after the bell."
+        let others = [
+            try window(50, at: 160_080, text: words, excerpts: wider),
+            try window(50, at: 160_080, text: words, excerpts: wider, grant: .init(lane: NativeMutationFence(), output: nil, feature: feature)),
+            try window(50, at: 160_080, text: words, excerpts: wider, grant: .init(lane: lane, output: nil, feature: NativeMutationFence())),
+            try window(50, at: 160_080, text: words, storeID: UUID(), excerpts: wider, grant: grant),
+            try window(50, at: 160_080, text: words, track: .system, excerpts: wider, grant: grant),
+            try window(50, at: 160_080, text: words, clockShift: 1, excerpts: wider, grant: grant),
+            try window(50, at: 160_080, text: words, continuity: UUID(), excerpts: wider, grant: grant),
+            try window(50, at: 160_080, text: words, excerpts: [192_001..<272_000], grant: grant),
+            try window(50, at: 160_080, text: words, excerpts: [192_000..<224_000], grant: grant),
+            try window(50, at: 160_080, text: words + " Keep the keys.", excerpts: wider + [304_000..<336_000], grant: grant)
+        ]
+        for other in others {
+            let rows = readWindows([other, short]).rows(live: [])
+            XCTAssertEqual(Set(rows.map(\.text)), [short.row.text, other.row.text])
+            XCTAssertTrue(rows.allSatisfy { $0.alternatives.isEmpty })
+        }
+        let macA = try window(51, at: 0, text: short.row.text, track: .system, excerpts: [192_000..<224_000],
+                              grant: .init(lane: lane, output: NativeMutationFence(), feature: feature))
+        let macB = try window(52, at: 160_080, text: words, track: .system, excerpts: wider,
+                              grant: .init(lane: lane, output: NativeMutationFence(), feature: feature))
+        XCTAssertEqual(readWindows([macA, macB]).rows(live: []).count, 2)
+    }
+
     func testSavedExcerptCannotDisplaceUncoveredSpeechOrBorrowAnotherRecordingsRange() throws {
         let row = recordingExcerpt("Mail the papers. Ring the bell.", id: 42)
         let receipt = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: source,
@@ -242,18 +306,22 @@ final class ConversationReadingTests: XCTestCase {
 
     private func window(_ id: Int64, at start: Int64, text: String, track: AudioSource = .microphone,
                         storeID: UUID? = nil, continuity: UUID? = nil, clockShift: TimeInterval = 0,
-                        pass: Int = 1, timed: Range<Int64>? = nil) throws -> Window {
+                        pass: Int = 1, timed: Range<Int64>? = nil, excerpts: [Range<Int64>]? = nil,
+                        grant: ConversationExcerptGrant? = nil) throws -> Window {
         let clip = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: continuity ?? source.continuityID,
             startSample: start, sampleCount: 240_080, sampleRate: source.sampleRate,
             approximateOrigin: source.approximateOrigin.addingTimeInterval(clockShift))
-        let range = timed ?? start..<(start + clip.sampleCount)
-        let at = clip.approximateOrigin.addingTimeInterval(Double(range.lowerBound) / Double(clip.sampleRate))
-        let end = clip.approximateOrigin.addingTimeInterval(Double(range.upperBound) / Double(clip.sampleRate))
+        let recorded = timed ?? start..<(start + clip.sampleCount)
+        let at = clip.approximateOrigin.addingTimeInterval(Double(recorded.lowerBound) / Double(clip.sampleRate))
+        let end = clip.approximateOrigin.addingTimeInterval(Double(recorded.upperBound) / Double(clip.sampleRate))
         let path = "audio/authored-window-\(id).m4a"
         let row = AudioTranscription(id: id, sessionID: nil, text: text, startTime: at, endTime: end, source: track,
-                                     confidence: nil, createdAt: at, audioPath: path, batchAudioPath: path, transcriptionPass: pass)
+                                     confidence: nil, createdAt: at, audioPath: path, batchAudioPath: excerpts == nil ? path : nil,
+                                     transcriptStatus: excerpts == nil ? "transcribed" : "pending",
+                                     qualityFlags: excerpts == nil ? nil : AudioPreparationMetadata.windowedExcerpt, transcriptionPass: pass)
+        let range = (excerpts?.first?.lowerBound ?? recorded.lowerBound)..<(excerpts?.last?.upperBound ?? recorded.upperBound)
         let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: storeID ?? store, source: track, identity: clip,
-                                                         samples: range, recognisedRanges: timed.map { [$0] } ?? []))
+            samples: range, recognisedRanges: excerpts ?? timed.map { [$0] } ?? [], requiresExactPreviewRange: excerpts != nil, excerptGrant: grant))
         return (row, anchor)
     }
 

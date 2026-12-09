@@ -181,7 +181,12 @@ final class ConversationReading {
             ConversationRecordingOverlap.Recording(index: index, row: source[index].passage.item?.recording,
                                                    anchor: source[index].anchor)
         }
-        let groups = ConversationRecordingOverlap.groups(in: recordings)
+        let excerpts = source.indices.compactMap { index in
+            ConversationRecordingOverlap.Excerpt(index: index, row: source[index].passage.item?.recording,
+                                                 anchor: source[index].anchor)
+        }
+        var groups = ConversationRecordingOverlap.groups(in: recordings)
+        for (primary, alternatives) in ConversationRecordingOverlap.groups(of: excerpts) { groups[primary] = alternatives }
         guard !groups.isEmpty else { return source }
         var rows = source, folded = Set<Int>()
         for (primary, alternatives) in groups {
@@ -392,6 +397,7 @@ final class ConversationReading {
             if let index = row.growing, extending[index] == 1 {
                 var passage = row.passage.identified(by: saved[index].passage.id)
                 passage.liveOriginal = saved[index].passage.item?.recording
+                passage.alternatives = saved[index].passage.alternatives
                 replacements[index] = passage
                 continue
             }
