@@ -50,6 +50,7 @@ struct ExcerptSearchObservation: Encodable {
 struct SavedExcerptReplayReceipt: Encodable {
     struct Track: Encodable {
         let search: ExcerptSearchObservation
+        let revisedSearch: ExcerptSearchObservation?
         let outcome: String
         let decodedAudioMatch: ExcerptAudioMatch
         let nonemptyWindowsReturnedAfterLookup: Int
@@ -272,6 +273,7 @@ final class WindowedExcerptReplay: @unchecked Sendable {
 
     func finish(entries: [PersistedAudioBatchReceipt], early: [AudioSource: ExcerptSearchObservation],
                 decodedAudio: [AudioSource: ExcerptAudioMatch],
+                lastCaptureOffers: [AudioSource: UInt64],
                 snapshot: LiveTranscriptionSnapshot, queries: AudioTranscriptionQueries) async throws -> SavedExcerptReplayReceipt {
         guard Set(entries.map(\.source)) == [.microphone, .system], entries.count == 2 else { throw FixtureError.incompleteRecording }
         var tracks: [SavedExcerptReplayReceipt.Track] = []
@@ -279,14 +281,24 @@ final class WindowedExcerptReplay: @unchecked Sendable {
             let lookup = try lookup(for: entry)
             guard let search = early[entry.source], let audio = decodedAudio[entry.source],
                   let current = try await queries.getContextEntry(id: entry.rawBatchID),
-                  current.text == (search.savedText ?? ""), current.audioPath == entry.relativePath else { throw FixtureError.invalidInput }
+                  current.audioPath == entry.relativePath else { throw FixtureError.invalidInput }
+            var revised: ExcerptSearchObservation?
+            if current.text != (search.savedText ?? "") {
+                guard lock.withLock({ lateDecisions[entry.rawBatchID] == true }),
+                      AudioPreparationMetadata.isWindowedExcerpt(current.qualityFlags),
+                      let offer = lastCaptureOffers[entry.source] else { throw FixtureError.invalidInput }
+                let latest = try await self.search(entry, queries: queries, lastCaptureOffer: offer)
+                guard latest.savedText == current.text, latest.actualSearchTerm != nil else { throw FixtureError.invalidInput }
+                revised = latest
+            }
             let range = lookup.recording.range.source
             let late = (snapshot.sources[entry.source]?.spans ?? []).filter {
                 !$0.text.isEmpty && !$0.isFinal && $0.source.recordingGeneration == range.recordingGeneration &&
                     $0.source.continuityID == range.continuityID && $0.startSample >= range.startSample &&
                     $0.endSample <= range.startSample + range.sampleCount && ($0.timing?.partialContinuousNanos ?? 0) > lookup.finished
             }
-            if search.savedText == nil {
+            let latestSearch = revised ?? search
+            if latestSearch.savedText == nil {
                 // Query the words actually returned, including a wrong first word.
                 let oracle = entry.source == .microphone ? ["approve", "purple", "courier"] : ["disapprove", "invoice", "7"]
                 let tokens = Set(oracle + late.flatMap { normalized($0.text) })
@@ -297,26 +309,26 @@ final class WindowedExcerptReplay: @unchecked Sendable {
             }
             let firstLate = late.compactMap { $0.timing?.partialContinuousNanos }.min()
             let controls = lock.withLock { (lateDecisions[entry.rawBatchID] == true, stoppedAt, savedBeforeStop[entry.rawBatchID]) }
-            let matching = late.filter { $0.text == search.savedText }
-            // One late reservation publishes one window. Duplicate text in
-            // separate intervals cannot identify which inference returned it.
+            let matching = late.filter { $0.text == latestSearch.savedText }
+            // A saved draft can combine several returned passages. Attribute a
+            // timing only when it matches one observed inference unambiguously.
             var nativeToSearch: Double?
             if lookup.text == nil, matching.count == 1, let returned = matching[0].timing?.partialContinuousNanos,
-               let selected = search.exactSelectionNanos, returned <= selected {
+               let selected = latestSearch.exactSelectionNanos, returned <= selected {
                 nativeToSearch = Double(selected - returned) / 1_000_000
             }
             let outcome: String
-            if search.actualSearchTerm != nil {
+            if latestSearch.actualSearchTerm != nil {
                 if controls.1 != nil && controls.2 != true { outcome = "publicationOrderAtStopUnresolved" }
                 else if lookup.text != nil { outcome = "correctSourceSearchAndRecording" }
                 else if nativeToSearch != nil { outcome = "confirmedLateWordsBecameSearchable" }
                 else { outcome = "reservedWordsSearchableWithoutUniqueNativeReturn" }
-            } else if search.savedText != nil { outcome = "savedTextMissingFromIndex" }
+            } else if latestSearch.savedText != nil { outcome = "savedTextMissingFromIndex" }
             else if controls.1 != nil && controls.0 { outcome = "stoppedWithReservedWindowAndEmptySearch" }
             else if !late.isEmpty { outcome = "lateWordsStayedLiveOnly" }
             else { outcome = "noEligibleOrObservedLateWindow" }
             let stopInterval = controls.1.map { Double($0 - lookup.finished) / 1_000_000 }
-            tracks.append(.init(search: search, outcome: outcome, decodedAudioMatch: audio, nonemptyWindowsReturnedAfterLookup: late.count,
+            tracks.append(.init(search: search, revisedSearch: revised, outcome: outcome, decodedAudioMatch: audio, nonemptyWindowsReturnedAfterLookup: late.count,
                 firstLateWindowMilliseconds: firstLate.map { Double($0 - lookup.finished) / 1_000_000 },
                 initialSnapshotHadWords: lookup.text != nil, acceptedLateReservation: controls.0,
                 stopRequestedAfterLookupMilliseconds: stopInterval, savedBeforeStopObserved: controls.2,

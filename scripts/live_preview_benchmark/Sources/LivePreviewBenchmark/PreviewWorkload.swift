@@ -160,7 +160,7 @@ final class PreviewWorkload {
         let (frames, matches) = try await files.decode(referencePCM: referencePCM)
         guard frames == expectedFrames else { throw FixtureError.incompleteRecording }
         let savedExcerpts = try await excerpts?.finish(entries: await files.entries, early: earlySearch, decodedAudio: matches,
-            snapshot: snapshot, queries: queries)
+            lastCaptureOffers: lastCaptureOffer, snapshot: snapshot, queries: queries)
         let receipt = PreviewWorkloadReceipt(initialPending: initialPending, finalPending: finalPending,
                                              qualityModelLoad: "modelLoadFailed", recordedFrames: frames, savedExcerpts: savedExcerpts)
         try await excerpts?.close()
