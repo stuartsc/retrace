@@ -144,5 +144,43 @@
       }
     },
     "timestamp": "2026-12-09T16:44:03+10:00"
+  },
+  "finalSavedConversationReplay": {
+    "source": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+    "relativeLagMs": 300,
+    "originals": 6,
+    "freshReads": 3,
+    "freshParagraphs": 3,
+    "freshLiveParagraphs": 0,
+    "shortIsAvailableAsAlternative": true,
+    "allConstituentsVerified": true,
+    "extraMs": 90.0,
+    "rawSavedLiveLastIdentical": true,
+    "liveGrantMatches": true,
+    "bothSavedGrantsMatch": true,
+    "allClocksBound": true,
+    "wholeSentenceReturnedByRecognisedSpelling": true,
+    "finalSourceCleanLinkedObjects": 1003,
+    "savedWords": {
+      "segments": 3,
+      "tokens": 52,
+      "orderedReferenceWords": 46,
+      "completeTongueTwister": true
+    },
+    "savedPlusLiveWords": {
+      "segments": 3,
+      "tokens": 52,
+      "orderedReferenceWords": 46,
+      "completeTongueTwister": true
+    },
+    "exactOpeningSearchSelections": 1,
+    "exactEndingSearchSelections": 1,
+    "exactCompoundEndingSearchSelections": 0,
+    "openingVerifiedDecodedFrames": [
+      240320
+    ],
+    "endingVerifiedDecodedFrames": [
+      240320
+    ]
   }
 }

@@ -29,3 +29,13 @@ Feeding the same recording to each version at its original speed produced the fo
 | First words from the start of the recognised sample range | 1.76 s | 1.73 s |
 
 Coverage uses the latest revision for every passage observed during playback. The transient recent snapshot had expired some earlier words by the end of the test. These single-utterance timings end at the Live controller. Physical display latency and the 95th percentile across both sources need separate measurements. [Aggregate evidence](fixtures/release-validation/live-speech-coverage-2612.9.1.json)
+
+## Reading a delayed result
+
+A paced end-to-end replay also exercised the normal AAC writer, media registration, SQLite search and conversation reader. In the previous reader, a 300 ms delivery delay let a Live result grow by 90 ms past the last recognition input in a saved paragraph. Both results contained exactly the same 68 bytes of text. The reader repeated all 14 words. A separate two-word opening in a neighbouring original also appeared as its own paragraph.
+
+The reader now compares the actual model-input ranges, the permissions at recognition time and the exact saved constituent. It folds the shorter original into the longer paragraph and keeps both playback choices. A changed ending or an independent repetition stays visible. The per-input byte counts live alongside recent sample ranges in memory. After a restart or eviction, pending older excerpts without that proof can still appear separately. A completed transcription uses its normal saved history.
+
+The search test found and opened the opening phrase and the entire ending at their respective original recordings. Literal search matched the recogniser's two-word spellings. Compound spellings are a separate search-quality limitation.
+
+On the final reader, the same recording with 300 ms of delivery lag produced three paragraphs. Across three fresh reads the saved conversation and the combined Live view both matched 46 of the 49 reference words in order. The complete tongue twister appeared once. The earlier two-word recording remained available as an alternative. All six original AACs were present, and search at both ends opened and decoded the expected original. [Final replay measurements](fixtures/release-validation/live-speech-coverage-2612.9.1.json)
