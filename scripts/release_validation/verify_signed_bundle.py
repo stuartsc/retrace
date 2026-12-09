@@ -110,9 +110,10 @@ MANIFEST_READERS = {"App/AppCoordinator.swift", "App/TimelineMarkerService.swift
 
 COVERAGE_DECODING = {"App/LocalWindowedPreviewRecognizer.swift", "App/WindowedRecordingExcerpts.swift"}
 COVERAGE_SOURCES = COVERAGE_DECODING | {
-    "Shared/Models/WindowedRecordingExcerpt.swift",
+    "App/LiveTranscriptionController.swift", "Shared/Models/ConversationAudioAnchor.swift",
+    "Shared/Models/WindowedRecordingExcerpt.swift", "Database/Queries/ConversationAudioLineage.swift",
     "Processing/Audio/AudioProcessingManager.swift", "Database/Queries/AudioTranscriptionQueries.swift",
-    "UI/ViewModels/ConversationReading.swift", "UI/ViewModels/LiveConversationModel.swift",
+    "UI/ViewModels/ConversationReading.swift", "UI/ViewModels/ConversationRecordingOverlap.swift", "UI/ViewModels/LiveConversationModel.swift",
     "UI/Views/Dashboard/ConversationReadingView.swift", "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
 }
 
