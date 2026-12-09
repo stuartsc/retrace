@@ -1,0 +1,110 @@
+{
+  "debug": {
+    "correctedFullSuite": {
+      "allOtherTrackedInputs": {
+        "paths": 1212,
+        "sha256": "c21abe613b0bbaa91b719572fdc34cfa7de6d773328d088c9eee33b5c8c929aa"
+      },
+      "buildLogSHA256": "47f8bfdc0f34a86d5901d3694af86ce675f401a6e208395d13bac50df88fee86",
+      "compiledTestModules": [
+        "AppTests",
+        "RetraceTests"
+      ],
+      "completedUTC": "2026-12-09T07:54:46+00:00",
+      "correctedTestInputs": {
+        "App/Tests/LivePreviewDecoderSelectionTests.swift": {
+          "correctedSHA256": "67e0fb0fa7441ef06488c33de4d8968f4aa233c447938d1ed575fed7df357ce9",
+          "originalSHA256": "2c2b043de73917c328c5d61f2eeebd9bd3c179ad20aec8930bb8a861bc182dd2"
+        },
+        "App/Tests/LocalWindowedPreviewAdmissionTests.swift": {
+          "correctedSHA256": "9faf2b80c2ccb5003fe0033366f5dabd78eb69dcd3466cf8e5f12510d792c31e",
+          "originalSHA256": "daf70bba4d9d89715580f8802d5e7b5b8ab1d6434b7fb6d8e6a904ae672db519"
+        },
+        "UI/Tests/LiveContextScrollInteractionTests.swift": {
+          "correctedSHA256": "75cf12f5814309aa89780c8e896ebd0b104059d255c0a4df5120aa4b6ba06e64",
+          "originalSHA256": "46adddae62478996c67b62d5ebf686b81989e7cf01c60f26e7407c5e68456e50"
+        }
+      },
+      "earlierFullSuiteAborted": true,
+      "earlierFullSuiteFailureLogSHA256": "3a6c5ad8dfab4887558ca17d015e8e5ee4da08caf2313464db5dcfa0ebd4dc80",
+      "earlierNativeLayoutIsolatedRetrySHA256": "5f7a631842a031dd90f9b251ee7a2b797403c0bb747c5261220968fc55d23f55",
+      "earlierSingleCorrection": "c86b0bfcc33b83b0d2a73a274582fc884ef47aa4",
+      "elapsedSeconds": 650.22,
+      "failures": 0,
+      "fullAuthenticatedXCTestBinarySHA256": "e0265a4541fc386db3460549e24c749e534929f499a1e0cf0606a89ae4d1b14a",
+      "logSHA256": "4438fd2ceb55647df44c49558289f7bd9aa4394791d8bf7fe7ca0e16e57e7bf9",
+      "originalCompilerFailure": "Old test observer returned a closure after production began returning a completion carrying a permission grant. The original suite could not start.",
+      "originalFailureLogSHA256": "f5a3239d596d72e1de0c21fb1dc9b499b200aff34809761f16428fc2428b7df8",
+      "passedNonSkipped": 2007,
+      "reportedTests": 2036,
+      "signedSource": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+      "skipped": 29,
+      "sourceRemapSHA256": "2fff866851c3076af9d1055df3f10d945d40cf2d1859b49e543f96611089e5b3",
+      "targetedTests": {
+        "failures": 0,
+        "logSHA256": "4b80003a7f9c61e703e81c24d7263254d3ba3b852ddce7fce35bfbc5502bbf7e",
+        "reportedTests": 3,
+        "skipped": 0
+      },
+      "testSeconds": 520.31,
+      "testSource": "e3faee84b20f0f22def848b6a5f65959322f2987",
+      "uncompiledReceiptDocumentationAndInstallerPins": [
+        "docs/fixtures/release-validation/live-speech-coverage-2612.9.1.json",
+        "docs/fixtures/release-validation/speech-coverage-2612.9.1-rehearsal.json",
+        "docs/fixtures/release-validation/speech-coverage-2612.9.1-signing.json",
+        "docs/live-speech-coverage.md",
+        "scripts/release_validation/install_live_reader.py"
+      ],
+      "unexpectedFailures": 0,
+      "usedCleanFrozenProductionObjects": true
+    },
+    "fileLoggingDisabled": true,
+    "frozenApplicationProduct": {
+      "elapsedSeconds": 543.107,
+      "exit": 0,
+      "rawBinarySHA256": "08f642d51ed8ed312a4aa376f6a39d9607b0bc655acde910b9c2871ff6590ee6",
+      "scope": "Link the frozen application with the independently generated clean debug production objects; no changed test code is in this product.",
+      "sourceCommit": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63"
+    },
+    "headlessValidation": true,
+    "originalCleanDebugAttempt": {
+      "elapsedSeconds": 471.94,
+      "exit": 1,
+      "fixtureCompileFailure": true,
+      "initialSource": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+      "logSHA256": "f5a3239d596d72e1de0c21fb1dc9b499b200aff34809761f16428fc2428b7df8",
+      "mode": "qa",
+      "sourceStillFrozen": true,
+      "suiteStarted": false
+    }
+  },
+  "localBuildVersion": "2612.9.1",
+  "observedUTC": "2026-12-09T07:54:47+00:00",
+  "optimised": {
+    "architecture": "arm64",
+    "elapsedSeconds": 1636.92,
+    "logSHA256": "c3ba85021285e31610354d0620b64b5a9cb96e6a783d4b84cf69340d6f0f8a23",
+    "processExit": 0,
+    "rawExecutableSHA256": "403f16cacfc0153fbc262470ad3f199aa00892cfea45e2358fa417cd1cf154eb",
+    "sourceCommit": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63"
+  },
+  "separatePrivateScratchForEachConfiguration": true,
+  "signedPackagedExecutableSHA256": "a68fe8977b3d5348823ade151730160abe11bf2a3b554e417d6c005be5f57b26",
+  "signingReceiptSHA256": "8af316bc910c0c66bc4b13858d947f315766990d3aa33b17306e72ef50006c8a",
+  "sourceCommit": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+  "withdrawnValidationCleanup": {
+    "allocatedBlockUnitBytes": 512,
+    "checkedUTC": "2026-12-09T07:54:56+00:00",
+    "observedAPFSFreeBytesAfter": 45639401472,
+    "observedAPFSFreeBytesBefore": 44470915072,
+    "observedAPFSFreeDeltaBytes": 1168486400,
+    "removedTemporaryCompilerProductsAllocatedBytes": {
+      "optimised": 423940096,
+      "qa": 983388160
+    },
+    "scope": "Withdrawn validation compiler directories only. APFS clone sharing and concurrent usage affect the observed free-space delta.",
+    "selectedFinal": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+    "sumAllocatedBytesRemoved": 1407328256,
+    "withdrawnBuild": "b6f4299ae39ede4ef2784ac566e0135a5902193c"
+  }
+}
