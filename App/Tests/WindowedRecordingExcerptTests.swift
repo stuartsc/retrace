@@ -173,6 +173,7 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         let result = try XCTUnwrap(ledger.take(for: try proof(5, 85), originalPCM: Data(pcm[10..<180])))
         XCTAssertEqual(result.text, "Current revision disjoint")
         XCTAssertEqual(result.sourceWindows, [10..<30, 30..<50, 70..<85])
+        XCTAssertEqual(result.sourceUTF8Lengths, [7, 8, 8])
         XCTAssertEqual(result.storeID, store)
         receive(22, 40, "Late replacement")
         let overlapping = try XCTUnwrap(ledger.take(for: try proof(), originalPCM: pcm))
@@ -214,6 +215,20 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         finish(words(through: 185, "first words and the ending"))
         XCTAssertEqual(ledger.take(for: next, originalPCM: pcm)?.text, "first words and the ending")
         XCTAssertNil(ledger.take(for: next, originalPCM: pcm))
+    }
+
+    func testExactConstituentsHandleUnicodeAndRejectUnprovenBoundaries() throws {
+        let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 100, sampleRate: 16_000, approximateOrigin: Date())
+        let parts = ["café", "two  words", "🦘"]
+        let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: UUID(), source: .microphone, identity: source,
+            samples: 0..<90, recognisedRanges: [0..<20, 25..<38, 70..<90], requiresExactPreviewRange: true,
+            recognisedUTF8Lengths: parts.map { $0.utf8.count }))
+        let stored = parts.joined(separator: " ")
+        for index in parts.indices { XCTAssertEqual(anchor.recognisedText(at: index, in: stored), parts[index]) }
+        XCTAssertNil(anchor.recognisedText(at: 0, in: "café two  words-🦘"))
+        XCTAssertNil(anchor.recognisedText(at: 2, in: "café two words 🦘"))
+        XCTAssertNil(anchor.recognisedText(at: 3, in: stored))
     }
 
     func testPendingWindowsExtendOneSearchableDraftWithoutOverwritingAnEdit() async throws {

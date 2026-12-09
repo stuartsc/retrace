@@ -28,15 +28,21 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
     public let recognisedRanges: [Range<Int64>]
     public let requiresExactPreviewRange: Bool
     public let excerptGrant: ConversationExcerptGrant?
+    /// Lengths of the decoder results joined with one space when the draft was saved.
+    public let recognisedUTF8Lengths: [Int]
 
     public init?(storeID: UUID, source: AudioSource, identity: LiveAudioSampleIdentity, samples: Range<Int64>,
                  recognisedRanges: [Range<Int64>]? = nil, requiresExactPreviewRange: Bool = false,
-                 excerptGrant: ConversationExcerptGrant? = nil) {
+                 excerptGrant: ConversationExcerptGrant? = nil, recognisedUTF8Lengths: [Int] = []) {
         guard source.isNativeCaptureTrack, identity.isValid, !samples.isEmpty,
               samples.lowerBound >= identity.startSample,
               samples.upperBound <= identity.startSample + identity.sampleCount else { return nil }
         let ranges = recognisedRanges ?? [samples]
         guard ranges.count <= 128, ranges.allSatisfy({ !$0.isEmpty && samples.lowerBound <= $0.lowerBound && $0.upperBound <= samples.upperBound }) else { return nil }
+        guard recognisedUTF8Lengths.isEmpty || (recognisedUTF8Lengths.count == ranges.count &&
+            recognisedUTF8Lengths.allSatisfy { (1...16_384).contains($0) } &&
+            recognisedUTF8Lengths.reduce(0, +) + ranges.count - 1 <= 16_384) else { return nil }
+        self.recognisedUTF8Lengths = recognisedUTF8Lengths
         self.recognisedRanges = ranges
         self.requiresExactPreviewRange = requiresExactPreviewRange
         self.excerptGrant = excerptGrant
@@ -44,5 +50,25 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
         self.source = source
         self.identity = identity
         self.samples = samples
+    }
+
+    /// Resolve one model result against the exact saved row with all intervening
+    /// separators checked. No copy of the recognised words lives in the lineage cache.
+    public func recognisedText(at index: Int, in rawText: String) -> String? {
+        guard recognisedUTF8Lengths.indices.contains(index),
+              rawText.utf8.count == recognisedUTF8Lengths.reduce(0, +) + recognisedUTF8Lengths.count - 1 else { return nil }
+        let bytes = Array(rawText.utf8)
+        var offset = 0
+        var selected: Range<Int>?
+        for (part, length) in recognisedUTF8Lengths.enumerated() {
+            if part > 0 {
+                guard bytes[offset] == 0x20 else { return nil }
+                offset += 1
+            }
+            let end = offset + length
+            if part == index { selected = offset..<end }
+            offset = end
+        }
+        return selected.flatMap { String(bytes: bytes[$0], encoding: .utf8) }
     }
 }

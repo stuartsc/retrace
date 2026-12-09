@@ -5,7 +5,11 @@ import Shared
 /// A store-bound record of exact local model inputs. Each track retains at most
 /// 64 range fingerprints and eight recording reservations. No PCM is retained.
 public final class WindowedRecordingExcerpts: @unchecked Sendable {
-    typealias Completion = @Sendable (VoiceRecognitionUpdate?) -> Void
+    struct Completion: Sendable {
+        let grant: ConversationExcerptGrant
+        let finish: @Sendable (VoiceRecognitionUpdate?) -> Void
+        func callAsFunction(_ update: VoiceRecognitionUpdate?) { finish(update) }
+    }
     private struct Window {
         let id = UUID()
         let samples: Range<Int64>
@@ -115,7 +119,9 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             track.windows.append(window)
             finishIfEmpty(&track)
             tracks[source] = track
-            return { [weak self] value in self?.complete(window.id, source: source, value: value, now: Date()) }
+            return Completion(grant: .init(lane: lane, output: output, feature: grant)) { [weak self] value in
+                self?.complete(window.id, source: source, value: value, now: Date())
+            }
         }
     }
 
@@ -194,9 +200,11 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             selected.append(window)
         }
         guard let first = selected.first, let expires = selected.map(\.expires).min() else { return nil }
+        let parts = selected.compactMap(\.text)
         return WindowedRecordingExcerpt(storeID: storeID, recording: recording,
-            text: selected.compactMap(\.text).joined(separator: " "), expiresAt: expires,
-            lane: first.lane, output: first.output, feature: feature, sourceWindows: selected.map(\.samples))
+            text: parts.joined(separator: " "), expiresAt: expires,
+            lane: first.lane, output: first.output, feature: feature, sourceWindows: selected.map(\.samples),
+            sourceUTF8Lengths: parts.map { $0.utf8.count })
     }
 
     /// Publish all returned, independently verified passages that fit the recording.

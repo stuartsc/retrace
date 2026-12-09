@@ -9,6 +9,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let manifest: AudioMediaManifest
         let identity: LiveAudioSampleIdentity
         var sourceWindows: [Range<Int64>] = []
+        var sourceUTF8Lengths: [Int] = []
         var excerptGrant: ConversationExcerptGrant?
         var conflicted = false
         var nativeRanges: [Range<Int64>] = []
@@ -83,6 +84,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             guard let existing = byPath[path], existing.manifest == manifest,
                   existing.rawID == excerpt.recording.rawBatchID else { return }
             byPath[path]?.sourceWindows = excerpt.sourceWindows
+            byPath[path]?.sourceUTF8Lengths = excerpt.sourceUTF8Lengths
             byPath[path]?.excerptGrant = excerpt.conversationGrant
         }
     }
@@ -156,7 +158,8 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             else { continue }
             result[row.id] = ConversationAudioAnchor(storeID: storeID, source: row.source, identity: identity,
                                                     samples: samples, recognisedRanges: recognised, requiresExactPreviewRange: requiresExact,
-                                                    excerptGrant: requiresExact ? recording.excerptGrant : nil)
+                                                    excerptGrant: requiresExact ? recording.excerptGrant : nil,
+                                                    recognisedUTF8Lengths: requiresExact ? recording.sourceUTF8Lengths : [])
         }
         return result
     }

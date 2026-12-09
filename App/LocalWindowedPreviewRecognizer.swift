@@ -559,6 +559,6 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         // This range describes the submitted original media, never token-level
         // timing, a spoken action or complete first-pass coverage.
         return .init(source: source, startSample: start, endSample: start + Int64(window.pcm.count / 2),
-                     text: text, tokens: [], isFinal: false, timing: timing)
+                     text: text, tokens: [], isFinal: false, timing: timing, excerptGrant: window.completion?.grant)
     }
 }

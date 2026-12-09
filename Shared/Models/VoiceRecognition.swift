@@ -26,14 +26,18 @@ public struct VoiceRecognitionUpdate: Sendable, Equatable {
     /// Never use a callback wall date as a substitute for an absent hardware timestamp.
     public var timing: LivePreviewRecognitionTiming?
     public var previewTraceID: UUID?
+    /// Source and permission identity captured when this local model input was submitted.
+    public var excerptGrant: ConversationExcerptGrant?
     /// The first newly published range after crossing a native session boundary.
     public var afterRollover: Bool = false
     public init(source: LiveAudioSampleIdentity, startSample: Int64, endSample: Int64,
                 text: String, tokens: [VoiceTimedToken], isFinal: Bool,
-                timing: LivePreviewRecognitionTiming? = nil, previewTraceID: UUID? = nil) {
+                timing: LivePreviewRecognitionTiming? = nil, previewTraceID: UUID? = nil,
+                excerptGrant: ConversationExcerptGrant? = nil) {
         self.source = source; self.startSample = startSample; self.endSample = endSample
         self.text = text; self.tokens = tokens; self.isFinal = isFinal
         self.timing = timing; self.previewTraceID = previewTraceID
+        self.excerptGrant = excerptGrant
     }
 }
 

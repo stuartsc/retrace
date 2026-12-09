@@ -9,6 +9,7 @@ public struct WindowedRecordingExcerpt: Sendable {
     public let text: String
     /// Enclosing decoder input for this ephemeral publication, not word timing.
     public let sourceWindows: [Range<Int64>]
+    public let sourceUTF8Lengths: [Int]
     public let expiresAt: Date
     private let lane: NativeMutationFence
     private let output: NativeMutationFence?
@@ -19,7 +20,7 @@ public struct WindowedRecordingExcerpt: Sendable {
 
     public init?(storeID: UUID, recording: NativeFirstPassBatch, text: String, expiresAt: Date,
                  lane: NativeMutationFence, output: NativeMutationFence?, feature: NativeMutationFence? = nil,
-                 sourceWindows: [Range<Int64>] = []) {
+                 sourceWindows: [Range<Int64>] = [], sourceUTF8Lengths: [Int] = []) {
         guard !text.isEmpty, text.utf8.count <= 16_384, !text.contains("\0"),
               (recording.source == .system) == (output != nil), output !== lane,
               feature == nil || (feature !== lane && feature !== output) else { return nil }
@@ -27,7 +28,11 @@ public struct WindowedRecordingExcerpt: Sendable {
         guard sourceWindows.count <= 128, sourceWindows.allSatisfy({ !$0.isEmpty && $0.lowerBound >= original.startSample &&
                 $0.upperBound <= original.startSample + original.sampleCount }),
               zip(sourceWindows, sourceWindows.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound }) else { return nil }
+        guard sourceUTF8Lengths.isEmpty || (sourceUTF8Lengths.count == sourceWindows.count &&
+            sourceUTF8Lengths.allSatisfy { (1...16_384).contains($0) } &&
+            sourceUTF8Lengths.reduce(0, +) + sourceUTF8Lengths.count - 1 == text.utf8.count) else { return nil }
         self.sourceWindows = sourceWindows
+        self.sourceUTF8Lengths = sourceUTF8Lengths
         self.storeID = storeID
         self.recording = recording
         self.text = text
