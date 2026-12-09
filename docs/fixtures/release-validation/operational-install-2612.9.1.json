@@ -78,5 +78,29 @@
     },
     "workerHealth": "ready",
     "heartbeatAgeSeconds": 0.311
+  },
+  "captureFollowUp": {
+    "laptopBuild": "2612.9.1",
+    "observedAt": "2026-12-09T17:59:59.497+10:00",
+    "priorMicrophoneEnd": "2026-12-09T17:56:09.005+10:00",
+    "newMicrophoneStart": "2026-12-09T17:56:15.575+10:00",
+    "restartGapSeconds": 6.57,
+    "postRestartMicrophoneFiles": 21,
+    "anySavedWords": 4,
+    "sampleRate": 16000,
+    "downstreamGapsOver10ms": 0,
+    "newestVerifiedFileEnd": "2026-12-09T17:59:50.689+10:00",
+    "postRestartScreenFrames": 60,
+    "screenFramesWithVideoReferences": 60,
+    "microphoneEnabled": true,
+    "macAudioEnabled": false,
+    "actualDrawSummaries": [],
+    "microphonePreviewStates": [
+      "interrupted",
+      "resourcePressure",
+      "waitingForMicrophone",
+      "windowedPreview"
+    ],
+    "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement."
   }
 }
