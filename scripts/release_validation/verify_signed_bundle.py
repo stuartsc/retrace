@@ -112,8 +112,8 @@ COVERAGE_DECODING = {"App/LocalWindowedPreviewRecognizer.swift", "App/WindowedRe
 COVERAGE_SOURCES = COVERAGE_DECODING | {
     "Shared/Models/WindowedRecordingExcerpt.swift",
     "Processing/Audio/AudioProcessingManager.swift", "Database/Queries/AudioTranscriptionQueries.swift",
-    "UI/ViewModels/ConversationReading.swift", "UI/Views/Dashboard/ConversationReadingView.swift",
-    "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
+    "UI/ViewModels/ConversationReading.swift", "UI/ViewModels/LiveConversationModel.swift",
+    "UI/Views/Dashboard/ConversationReadingView.swift", "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
 }
 
 
