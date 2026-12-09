@@ -117,7 +117,9 @@ final class LivePreviewDecoderSelectionTests: XCTestCase {
         let first = expectation(description: "The selected decoder returned words before its file disappeared")
         let micRun = Task { try await mic.run(input: micInput.stream) { event in
             if case .ready = event { ready.fulfill() }
-            if case .update(let words) = event, words.startSample == 0 { first.fulfill() }
+            if case .update(let words) = event, words.startSample == 0, words.endSample == 16_000 {
+                first.fulfill()
+            }
         } }
         let macRun = Task { try await mac.run(input: macInput.stream) { if case .ready = $0 { ready.fulfill() } } }
         await fulfillment(of: [ready], timeout: 3)

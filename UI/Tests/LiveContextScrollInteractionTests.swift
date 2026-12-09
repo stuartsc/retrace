@@ -109,9 +109,11 @@ final class LiveContextScrollInteractionTests: XCTestCase {
     }
 
     private func settleNativeLayout() async {
-        let settled = expectation(description: "Native layout callbacks settle")
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120)) { settled.fulfill() }
-        await fulfillment(of: [settled], timeout: 1)
+        // Assert the resulting scroll position after AppKit has run its delayed
+        // callbacks, including when a busy host services the main queue late.
+        await withCheckedContinuation { (settled: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120)) { settled.resume() }
+        }
     }
 
     func testInactiveMountedObserverIgnoresReadingKeysUntilLiveResumes() throws {
