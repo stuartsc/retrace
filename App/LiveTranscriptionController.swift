@@ -155,21 +155,28 @@ public actor LiveTranscriptionController {
     }
 
     func useSavedWindows(_ ledger: WindowedRecordingExcerpts?) async {
-        if savedWindows !== ledger { savedWindows?.setEnabled(false) }
+        let replacingLedger = savedWindows !== ledger
+        if replacingLedger { savedWindows?.setEnabled(false) }
         savedWindows = ledger
         let local = [mic, mac].filter { $0.windowed }
-        for lane in local { lane.packets.setSavesWindows(ledger?.isEnabled == true) }
-        guard let ledger else { return }
+        for lane in local {
+            if replacingLedger { lane.packets.setSavesWindows(false) }
+            lane.packets.setSavesWindows(ledger?.isEnabled == true)
+        }
         for lane in local {
             if let recognizer = lane.recognizer as? LocalWindowedPreviewRecognizer {
-                await recognizer.observeWindows(Self.windowObserver(ledger, packets: lane.packets, source: lane.source))
+                await Self.observeSavedWindows(ledger, on: recognizer, packets: lane.packets, source: lane.source)
             }
         }
     }
 
-    private static func windowObserver(_ ledger: WindowedRecordingExcerpts, packets: LiveDraftPacketQueue,
-                                       source: AudioSource) -> LocalWindowedPreviewRecognizer.WindowObserver {
-        { identity, samples, pcm, output in
+    private static func observeSavedWindows(_ ledger: WindowedRecordingExcerpts?, on recognizer: LocalWindowedPreviewRecognizer,
+                                            packets: LiveDraftPacketQueue, source: AudioSource) async {
+        guard let ledger else { await recognizer.observeWindows(nil); return }
+        await recognizer.observeWindows(grant: { identity, output in
+            let packet = identity.startSample..<(identity.startSample + identity.sampleCount)
+            return packets.windowAdmission(identity, samples: packet, output: output)
+        }) { identity, samples, pcm, output in
             guard let grant = packets.windowAdmission(identity, samples: samples, output: output) else { return nil }
             return ledger.submit(identity: identity, samples: samples, pcm: pcm, source: source, lane: grant, output: output)
         }
@@ -397,7 +404,7 @@ public actor LiveTranscriptionController {
                 var failure: Error?
                 do {
                     if let local = recognizer as? LocalWindowedPreviewRecognizer, let savedWindows {
-                        await local.observeWindows(Self.windowObserver(savedWindows, packets: packets, source: source))
+                        await Self.observeSavedWindows(savedWindows, on: local, packets: packets, source: source)
                     }
                     try await recognizer.run(input: stream) { [weak self] event in
                         guard let self else { throw CancellationError() }

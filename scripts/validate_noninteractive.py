@@ -43,13 +43,17 @@ def main():
                         help="Compare authored Australian speech using installed on-device assets")
     parser.add_argument("--room-tone-model", type=Path,
                         help="Compare AAC, Opus and HE-AAC on authored audio with this local Whisper model")
+    parser.add_argument("--sustained-preview-model", type=Path,
+                        help="Replay sustained authored speech on both Live tracks with the pinned local tiny model")
     args = parser.parse_args()
-    if sum((args.native_draft or args.native_coverage, args.spelling_comparison, args.room_tone_model is not None)) > 1:
+    if sum((args.native_draft or args.native_coverage, args.spelling_comparison,
+            args.room_tone_model is not None, args.sustained_preview_model is not None)) > 1:
         parser.error("Run each native benchmark separately")
-    if args.filter and (args.spelling_comparison or args.room_tone_model):
+    if args.filter and (args.spelling_comparison or args.room_tone_model or args.sustained_preview_model):
         parser.error("Each native benchmark selects its own filter")
     if args.mode == "release" and (
         args.filter or args.skip_build or args.native_draft or args.native_coverage or args.spelling_comparison or args.room_tone_model
+        or args.sustained_preview_model
     ):
         parser.error("release builds do not accept test-only arguments")
     root = Path(__file__).resolve().parent.parent
@@ -84,6 +88,11 @@ def main():
         command += ["--filter", "RoomToneCodecBenchmarkTests"]
         environment["RETRACE_CODEC_EVALUATION"] = "1"
         environment["RETRACE_CODEC_TEST_MODEL"] = str(args.room_tone_model.resolve())
+    if args.sustained_preview_model:
+        if not args.sustained_preview_model.is_file():
+            parser.error("The pinned tiny model must already exist")
+        command += ["--filter", "SustainedLivePreviewTests"]
+        environment["RETRACE_SUSTAINED_PREVIEW_MODEL"] = str(args.sustained_preview_model.resolve())
     return subprocess.call(command, cwd=root, env=environment)
 
 

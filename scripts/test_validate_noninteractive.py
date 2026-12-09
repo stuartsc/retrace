@@ -14,6 +14,7 @@ class NoninteractiveValidationTests(unittest.TestCase):
                 "RETRACE_TEST_NATIVE_LIVE_CONTEXT_VISIBLE": "1",
                 "RETRACE_TEST_NATIVE_LIVE_CONTEXT_INPUT": "1",
                 "RETRACE_OCR_QUALITY_EXPORT": "/live/path",
+                "RETRACE_SUSTAINED_PREVIEW_MODEL": "/personal/model.bin",
                 "RUN_INTERACTIVE_ACCESSIBILITY_INSPECTOR": "1",
                 "AX_VERBOSE": "1",
                 "TEST_SCREENSHOT_PATH": "/live/screenshot.png",
@@ -64,6 +65,19 @@ class NoninteractiveValidationTests(unittest.TestCase):
                     run.call_args.args[0][-2:],
                     ["--filter", "LiveTranscriptionNativeTests"],
                 )
+
+    def test_sustained_preview_reads_only_the_explicit_model_in_its_own_suite(self):
+        argv = ["validate_noninteractive.py", "debug", "--sustained-preview-model", __file__]
+        with (
+            patch("sys.argv", argv),
+            patch("shutil.disk_usage", return_value=SimpleNamespace(free=100 * 1024**3)),
+            patch("subprocess.call", return_value=0) as run,
+            patch.dict("os.environ", {"RETRACE_SUSTAINED_PREVIEW_MODEL": "/personal/model.bin"}),
+        ):
+            self.assertEqual(main(), 0)
+        self.assertEqual(run.call_args.args[0][-2:], ["--filter", "SustainedLivePreviewTests"])
+        self.assertEqual(run.call_args.kwargs["env"]["RETRACE_SUSTAINED_PREVIEW_MODEL"], __file__)
+        self.assertEqual(run.call_args.kwargs["env"]["RETRACE_TEST_NONINTERACTIVE"], "1")
 
 
 if __name__ == "__main__":

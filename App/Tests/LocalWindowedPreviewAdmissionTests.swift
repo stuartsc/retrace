@@ -157,7 +157,7 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
-    func testSlowColdModelKeepsDrainingCaptureAndOnlyNewestTwoWaitingSpeechWindows() async throws {
+    func testSlowColdModelKeepsFastOpeningAndCoversEverySampleOfSustainedSpeech() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
         let gate = AsyncStream<Void>.makeStream()
@@ -185,12 +185,79 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         }
         gate.continuation.finish()
         try await inference.value
-        let firstSamples = await model.windows.compactMap { $0.pcm.withUnsafeBytes { $0.loadUnaligned(as: Int16.self) } }
-        XCTAssertEqual(firstSamples, [1_000, 4_000, 5_000])
+        let decoded = await model.windows.map(\.pcm)
+        var original = Data()
+        for index in 0..<5 {
+            let offset = Int64(index) * 16_000
+            let level = Int16((index + 1) * 1_000)
+            let next = packet(offset, value: level, ids: identity)
+            original.append(next.audioData)
+        }
+        let first = packet(0, value: 1_000, ids: identity).audioData
+        XCTAssertEqual(decoded.first, first,
+                       "First words still reach the decoder after the first activity block")
+        XCTAssertEqual(decoded.last, original, "The next draft must contain the middle of the sentence as well as the ending")
         let metrics = await recognizer.metrics
         XCTAssertEqual(metrics.speechLikeWindows, 5)
-        XCTAssertEqual(metrics.supersededPendingWindows, 2)
-        XCTAssertEqual(metrics.submittedResults, 3)
+        XCTAssertEqual(metrics.supersededPendingWindows, 3)
+        XCTAssertEqual(metrics.submittedResults, 2)
+        await governor.close()
+    }
+
+    func testPassageEndsInsideTheSampledPauseAndPreservesTheExactFollowingAudioAndClock() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let model = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let events = AsyncStream<VoiceRecognitionUpdate>.makeStream()
+        let firstClock: UInt64 = 10_000_000_000
+        let origin = Date(), generation = UUID(), continuity = UUID()
+        let quiet = 72_000..<75_200, length = 112_370, packetFrames = 517
+        let samples = (0..<length).map { index -> Int16 in
+            quiet.contains(index) ? 0 : Int16(5_000 + index % 173)
+        }
+        let original = samples.withUnsafeBytes { Data($0) }
+        let run = Task {
+            try await recognizer.run(input: input.stream) { event in
+                if case .update(let words) = event { events.continuation.yield(words) }
+            }
+        }
+        for offset in stride(from: 0, to: length, by: packetFrames) {
+            let count = min(packetFrames, length - offset)
+            let stamp = AudioCaptureClockAnchor(sampleContinuousNanos: firstClock + UInt64(offset) * 62_500,
+                callbackContinuousNanos: firstClock + UInt64(offset + count) * 62_500, uncertaintyNanos: 19,
+                nativePresentationValue: Int64(offset), nativePresentationTimescale: 16_000,
+                nativeSampleRate: 16_000, nativeFrameCount: count)
+            input.continuation.yield(.init(timestamp: origin, audioData: original.subdata(in: offset * 2..<(offset + count) * 2),
+                duration: Double(count) / 16_000, source: .system, sampleIdentity: .init(recordingGeneration: generation,
+                    continuityID: continuity, startSample: Int64(offset), sampleCount: Int64(count), sampleRate: 16_000,
+                    approximateOrigin: origin), clockAnchor: stamp, systemAudioAdmission: fixtureAdmission))
+        }
+        input.continuation.finish()
+        try await run.value
+        events.continuation.finish()
+        let windows = await model.windows
+        var index = 0, newest = [Int64: VoiceRecognitionUpdate]()
+        for await update in events.stream {
+            XCTAssertEqual(update.source.recordingGeneration, generation)
+            XCTAssertEqual(update.source.continuityID, continuity)
+            XCTAssertLessThanOrEqual(update.endSample - update.startSample, Int64(LocalWindowedPreviewRecognizer.maximumPassageSamples))
+            XCTAssertFalse(update.isFinal)
+            let expectedPCM = original.subdata(in: Int(update.startSample) * 2..<Int(update.endSample) * 2)
+            XCTAssertEqual(windows[index].pcm, expectedPCM, "Each revision must use exactly its own contiguous original samples")
+            XCTAssertEqual(update.timing?.tapContinuousNanos, firstClock + UInt64(update.startSample) * 62_500)
+            if let previous = newest[update.startSample] { XCTAssertGreaterThan(update.endSample, previous.endSample) }
+            newest[update.startSample] = update
+            index += 1
+        }
+        let passages = newest.values.sorted { $0.startSample < $1.startSample }
+        XCTAssertEqual(passages.count, 2)
+        let opening = try XCTUnwrap(passages.first), ending = try XCTUnwrap(passages.last)
+        XCTAssertEqual(opening.startSample, 0)
+        XCTAssertTrue(quiet.contains(Int(opening.endSample)), "A sampled 200 ms pause is available before the hard size limit")
+        XCTAssertEqual(ending.startSample, opening.endSample)
+        XCTAssertEqual(ending.endSample, Int64(length), "EOF must flush the remaining speech")
         await governor.close()
     }
 
@@ -259,6 +326,47 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         } catch is CancellationError {}
         let windows = await service.windows
         XCTAssertTrue(windows.isEmpty)
+        await governor.close()
+    }
+
+    func testSampleGapWithdrawsPendingAndInFlightRevisionsBeforeTheyCanPublish() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let started = expectation(description: "First decode is in flight")
+        let discarded = expectation(description: "Gap discards the pending cumulative revision")
+        let gate = AsyncStream<Void>.makeStream()
+        let decoder = RecordingWindowModel {
+            started.fulfill()
+            for await _ in gate.stream { break }
+        }
+        let recognizer = LocalWindowedPreviewRecognizer(service: decoder, governor: governor, source: .microphone, windowFrames: 16_000)
+        await recognizer.observeWindows { _, samples, _, _ in
+            guard samples.upperBound == 32_000 else { return nil }
+            return { result in
+                XCTAssertNil(result)
+                discarded.fulfill()
+            }
+        }
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let identity = (UUID(), UUID(), Date())
+        let run = Task {
+            try await recognizer.run(input: input.stream) { event in
+                if case .update = event { XCTFail("A decode from before the broken sample clock escaped") }
+            }
+        }
+        input.continuation.yield(packet(0, value: 4_000, ids: identity, source: .microphone))
+        await fulfillment(of: [started], timeout: 3)
+        input.continuation.yield(packet(16_000, value: 4_000, ids: identity, source: .microphone))
+        input.continuation.yield(packet(32_001, value: 4_000, ids: identity, source: .microphone))
+        input.continuation.finish()
+        await fulfillment(of: [discarded], timeout: 3)
+        gate.continuation.finish()
+        do {
+            try await run.value
+            XCTFail("A missing sample must establish a new continuity interval")
+        } catch VoiceRecognitionError.discontinuity {}
+        let status = await governor.snapshot()
+        XCTAssertNil(status.activeKind)
         await governor.close()
     }
 

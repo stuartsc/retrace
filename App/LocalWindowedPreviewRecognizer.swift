@@ -182,8 +182,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     private let windowFrames: Int
     private let admissionTimeout: Duration
     typealias WindowObserver = @Sendable (LiveAudioSampleIdentity, Range<Int64>, Data, NativeMutationFence?) -> WindowedRecordingExcerpts.Completion?
+    typealias WindowGrant = @Sendable (LiveAudioSampleIdentity, NativeMutationFence?) -> NativeMutationFence?
     private var windowObserver: WindowObserver?
-    func observeWindows(_ observer: @escaping WindowObserver) { windowObserver = observer }
+    private var windowGrant: WindowGrant?
+    func observeWindows(grant: WindowGrant? = nil, _ observer: WindowObserver?) {
+        windowGrant = grant
+        windowObserver = observer
+    }
     private(set) var metrics = LocalWindowedPreviewMetrics()
 
     init(model: LocalWindowedPreviewModel, governor: any BackgroundProcessingProtocol, source: AudioSource,
@@ -206,49 +211,146 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         return LocalWindowedPreviewRecognizer(model: model, governor: governor, source: source)
     }
 
-    private struct Position: Sendable {
+    // Any five-second passage fits completely in at least one of the recorder's
+    // fifteen-second files, even when it crosses the ten-second write stride.
+    static let maximumPassageSamples = 80_000
+
+    private struct Position {
         let packet: CapturedAudio
-        let offset: Int64
+        let identity: LiveAudioSampleIdentity
+        let offset: Int
+        var sample: Int64 { identity.startSample + Int64(offset) }
     }
 
     private struct Window: Sendable {
-        var pcm = Data()
+        var pcm: Data
         let first: CapturedAudio
+        let identity: LiveAudioSampleIdentity
         let offset: Int64
-        var lookbackStart: Position? = nil
         var completion: WindowedRecordingExcerpts.Completion?
+
+        var frames: Int { pcm.count / 2 }
+        var start: Int64 { identity.startSample + offset }
+        var end: Int64 { start + Int64(frames) }
+    }
+
+    /// Keep the original packet anchors only for the current activity block.
+    /// Splitting at a pause keeps the hardware clock of each resulting onset.
+    private struct Block {
+        var pcm = Data()
+        var positions: [Position] = []
+        var frames: Int { pcm.count / 2 }
+
+        mutating func append(_ packet: CapturedAudio, identity: LiveAudioSampleIdentity, from offset: Int, frames: Int) {
+            positions.append(Position(packet: packet, identity: identity, offset: offset))
+            let first = packet.audioData.startIndex + offset * 2
+            pcm.append(packet.audioData[first..<(first + frames * 2)])
+        }
+
+        func slice(_ range: Range<Int>) -> Window {
+            let first = positions[0]
+            let sample = first.sample + Int64(range.lowerBound)
+            let position = positions.last { $0.sample <= sample } ?? first
+            return Window(pcm: pcm.subdata(in: (range.lowerBound * 2)..<(range.upperBound * 2)),
+                          first: position.packet, identity: position.identity, offset: sample - position.identity.startSample)
+        }
+
+        /// Cut between words when a measured pause is available near the bound.
+        /// Otherwise select the quietest short interval in the newest audio. A
+        /// published prefix is never shortened or attributed to the next passage.
+        func cut(remaining: Int, cadence: Int) -> Int? {
+            let upper = min(remaining, frames)
+            guard upper > 0 else { return 0 }
+            let lower = max(0, remaining - cadence / 2)
+            guard lower < upper else { return remaining <= frames ? upper : nil }
+            let step = 160 // 10 ms at 16 kHz
+            var best = upper
+            var energy = Double.greatestFiniteMagnitude
+            pcm.withUnsafeBytes { bytes in
+                let samples = bytes.bindMemory(to: Int16.self)
+                var end = upper
+                while end >= lower + step {
+                    let region = (end - step)..<end
+                    let value = region.reduce(0.0) { sum, index in
+                        let sample = Double(samples[index])
+                        return sum + sample * sample
+                    } / Double(step)
+                    if value < energy {
+                        energy = value
+                        best = end - step / 2
+                    }
+                    end -= step
+                }
+            }
+            // At equal energy a continuous sound has no preferred boundary.
+            // Keep the latest endpoint unless there is a suitably quiet trough.
+            if energy <= 64 * 64 { return best }
+            if remaining <= frames { return energy.isFinite && best < upper - step ? best : upper }
+            return nil
+        }
+    }
+
+    /// One pending revision per passage. A newer cumulative hypothesis covers
+    /// the older one's samples. It cannot evict a different completed passage
+    /// merely because the decoder is still returning a previous revision.
+    private final class PendingWindows {
+        var windows: [Window] = []
+        var failed = false
+        let wake = AsyncThrowingStream<Void, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+        func put(_ window: Window) -> Window? {
+            let displaced: Window?
+            if let previous = windows.last, previous.start == window.start {
+                displaced = windows.removeLast()
+            } else {
+                displaced = windows.count == 2 ? windows.removeFirst() : nil
+            }
+            windows.append(window)
+            wake.continuation.yield(())
+            return displaced
+        }
+
+        func discard() {
+            failed = true
+            for window in windows { window.completion?(nil) }
+            windows.removeAll()
+        }
     }
 
     func run(input: AsyncStream<CapturedAudio>,
              receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
         try await model.acquire()
-        // Whisper cold start can take many seconds. Drain the capture subscription
-        // during inference so model latency cannot overflow and invalidate its cursor.
-        let work = AsyncThrowingStream<Window, Error>.makeStream(bufferingPolicy: .bufferingNewest(2))
+        let work = PendingWindows()
+        let signal = work.wake.continuation
         let assembly = Task {
             do {
-                try await assemble(input, into: work.continuation)
-                work.continuation.finish()
+                try await assemble(input, into: work)
+                signal.finish()
             } catch {
-                work.continuation.finish(throwing: error)
+                work.discard()
+                signal.finish(throwing: error)
             }
         }
         do {
             try await withTaskCancellationHandler {
                 try Task.checkCancellation()
                 try await receive(.ready)
-                for try await window in work.stream {
-                    try Task.checkCancellation()
-                    try await process(window, receive: receive)
+                for try await _ in work.wake.stream {
+                    while !work.windows.isEmpty {
+                        try Task.checkCancellation()
+                        let next = work.windows.removeFirst()
+                        try await process(next, pending: work, receive: receive)
+                    }
                 }
+                try Task.checkCancellation()
             } onCancel: {
                 assembly.cancel()
-                work.continuation.finish(throwing: CancellationError())
+                signal.finish(throwing: CancellationError())
             }
-            try Task.checkCancellation()
         } catch {
             assembly.cancel()
-            work.continuation.finish()
+            work.discard()
+            signal.finish()
             await assembly.value
             await model.release()
             throw error
@@ -257,12 +359,58 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         await model.release()
     }
 
-    private func assemble(_ input: AsyncStream<CapturedAudio>,
-                          into pending: AsyncThrowingStream<Window, Error>.Continuation) async throws {
-        var window: Window?
+    private func assemble(_ input: AsyncStream<CapturedAudio>, into work: PendingWindows) async throws {
+        var block = Block()
+        var passage: Window?
         var quietTail: Window?
+        var submittedThrough: Int64?
         var previous: LiveAudioSampleIdentity?
         var priorAdmission: NativeMutationFence?
+        var priorWindowGrant: NativeMutationFence?
+
+        func submitPassage() {
+            guard var output = passage, output.end != submittedThrough, !work.failed else { return }
+            submittedThrough = output.end
+            metrics.speechLikeWindows += 1
+            output.completion = windowObserver?(output.identity, output.start..<output.end, output.pcm,
+                                                output.first.systemAudioAdmission)
+            if let displaced = work.put(output) {
+                displaced.completion?(nil)
+                metrics.supersededPendingWindows += 1
+            }
+        }
+
+        func append(_ window: Window) {
+            if passage == nil { passage = window } else { passage?.pcm.append(window.pcm) }
+        }
+
+        func consume(_ block: Block) async {
+            let activity = AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1)
+            if activity.isProbablySilence {
+                metrics.quietWindows += 1
+                submitPassage()
+                passage = nil
+                let retained = min(block.frames, Int(LiveDraftLookback.frameLimit))
+                quietTail = block.slice((block.frames - retained)..<block.frames)
+                return
+            }
+            if let prefix = quietTail { append(prefix); quietTail = nil }
+            let remaining = Self.maximumPassageSamples - (passage?.frames ?? 0)
+            if let cut = block.cut(remaining: remaining, cadence: windowFrames) {
+                if cut > 0 { append(block.slice(0..<cut)) }
+                submitPassage()
+                passage = nil
+                if cut < block.frames { append(block.slice(cut..<block.frames)) }
+            } else {
+                append(block.slice(0..<block.frames))
+            }
+            if let passage, passage.frames >= windowFrames { submitPassage() }
+            if !Task.isCancelled, let scheduler = governor as? any LivePreviewSpeechScheduling,
+               block.positions.first?.packet.systemAudioAdmission.map({ (try? $0.withAdmission { true }) == true }) ?? true {
+                await scheduler.livePreviewSpeechWindowArrived()
+            }
+        }
+
         for await packet in input {
             try Task.checkCancellation()
             guard packet.source == self.source, self.source.isNativeCaptureTrack,
@@ -275,66 +423,33 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             if let previous, previous.recordingGeneration != source.recordingGeneration ||
                previous.continuityID != source.continuityID || previous.approximateOrigin != source.approximateOrigin ||
                previous.startSample + previous.sampleCount != source.startSample { throw VoiceRecognitionError.discontinuity }
+            // Opting in starts permission at the next captured packet. Finish the
+            // earlier Live passage and start a fresh one, including its lookback.
+            // Reinstalling the observer with the same capture grant has no effect.
+            let currentWindowGrant = windowGrant?(source, fence)
+            if previous != nil, currentWindowGrant !== priorWindowGrant {
+                if block.frames > 0 { await consume(block); block = Block() }
+                submitPassage()
+                passage = nil
+                quietTail = nil
+                submittedThrough = nil
+            }
+            priorWindowGrant = currentWindowGrant
             previous = source
             var frame = 0
             while frame < source.sampleCount {
-                if window == nil { window = Window(first: packet, offset: Int64(frame)) }
-                let count = (window?.pcm.count ?? 0) / 2
-                let take = min(windowFrames - count, Int(source.sampleCount) - frame)
-                let lookbackFrame = max(0, windowFrames - Int(LiveDraftLookback.frameLimit))
-                if (count..<(count + take)).contains(lookbackFrame) {
-                    // The suffix may begin several callbacks after the first packet.
-                    // Retain its actual tap and callback pair for the downstream trace.
-                    window?.lookbackStart = Position(packet: packet, offset: Int64(frame + lookbackFrame - count))
-                }
-                let offset = packet.audioData.startIndex + frame * 2
-                window?.pcm.append(packet.audioData[offset..<(offset + take * 2)])
+                let take = min(windowFrames - block.frames, Int(source.sampleCount) - frame)
+                block.append(packet, identity: source, from: frame, frames: take)
                 frame += take
-                if let complete = window, complete.pcm.count == windowFrames * 2 {
-                    window = nil
-                    quietTail = await offer(complete, quietTail: quietTail, into: pending)
+                if block.frames == windowFrames {
+                    await consume(block)
+                    block = Block()
                 }
             }
         }
         try Task.checkCancellation()
-        if let tail = window { _ = await offer(tail, quietTail: quietTail, into: pending) }
-    }
-
-    /// On the next speech-like window replay the final 400 ms of quiet PCM once.
-    /// Real-time overload may displace waiting previews. Originals remain saved.
-    private func offer(_ window: Window, quietTail: Window?,
-                       into pending: AsyncThrowingStream<Window, Error>.Continuation) async -> Window? {
-        let activity = AudioSpeechActivityPolicy.evaluate(window.pcm, sampleRate: 16_000, channels: 1)
-        if activity.isProbablySilence {
-            metrics.quietWindows += 1
-            let frames = window.pcm.count / 2
-            let keep = min(frames, Int(LiveDraftLookback.frameLimit))
-            guard let start = window.lookbackStart else { return nil }
-            return Window(pcm: Data(window.pcm.suffix(keep * 2)), first: start.packet, offset: start.offset)
-        }
-        metrics.speechLikeWindows += 1
-        var audible: Window
-        if var prefix = quietTail {
-            prefix.pcm.append(window.pcm)
-            audible = prefix
-        } else { audible = window }
-        if let identity = audible.first.sampleIdentity, let windowObserver {
-            let start = identity.startSample + audible.offset
-            audible.completion = windowObserver(identity, start..<(start + Int64(audible.pcm.count / 2)),
-                                                audible.pcm, audible.first.systemAudioAdmission)
-        }
-        switch pending.yield(audible) {
-        case .dropped(let displaced): displaced.completion?(nil); metrics.supersededPendingWindows += 1
-        case .terminated: audible.completion?(nil); return nil
-        default: break
-        }
-        // Arrival, including while the decoder is busy. This is the independent preview
-        // subscription; recording never waits on inference or its scheduler.
-        if !Task.isCancelled, let scheduler = governor as? any LivePreviewSpeechScheduling,
-           audible.first.systemAudioAdmission.map({ (try? $0.withAdmission { true }) == true }) ?? true {
-            await scheduler.livePreviewSpeechWindowArrived()
-        }
-        return nil
+        if block.frames > 0 { await consume(block) }
+        submitPassage()
     }
 
     private func admission(for packet: CapturedAudio) throws -> NativeMutationFence? {
@@ -347,14 +462,14 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         return nil
     }
 
-    private func process(_ audible: Window,
+    private func process(_ audible: Window, pending: PendingWindows,
                          receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
         defer { audible.completion?(nil) }
         let update = try await model.withTurn(for: source) {
             try await self.infer(audible)
         }
         try Task.checkCancellation()
-        guard let update else { return }
+        guard let update, !pending.failed else { return }
         if let fence = audible.first.systemAudioAdmission, (try? fence.withAdmission { true }) != true {
             metrics.privacyRevoked += 1
             return
@@ -429,7 +544,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     }
 
     private func recognize(_ window: Window) async throws -> VoiceRecognitionUpdate? {
-        guard let source = window.first.sampleIdentity else { throw VoiceRecognitionError.invalidInput }
+        let source = window.identity
         let appended = AudioCaptureClock.nowNanos()
         let result = try await model.transcribe(window.pcm, admission: window.first.systemAudioAdmission)
         let returned = AudioCaptureClock.nowNanos()
