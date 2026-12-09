@@ -50,6 +50,81 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(Set(all.map(\.id)).count, all.count)
     }
 
+    func testSavedShortExcerptAndGrowingDraftKeepOneParagraphInEitherArrivalOrder() throws {
+        let row = recordingExcerpt("The train", id: 41)
+        let receipt = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: source,
+            samples: 1_600..<20_000, recognisedRanges: [1_600..<20_000], requiresExactPreviewRange: true))
+        let feed = LiveTranscriptFeed(items: [.recording(row)])
+        let trace = UUID()
+        let initial = preview("The train", 1_600..<20_000, trace: trace, windowed: true)
+        let extended = preview("The train reaches Winton before noon.", 1_600..<68_800, trace: trace, windowed: true)
+        for prior in [initial, extended] {
+            let live = ConversationReading()
+            let originalID = try XCTUnwrap(live.rows(live: [prior]).only?.id)
+            let saved = ConversationReading(feed: feed, anchors: [row.id: receipt], previous: live)
+            let update = try XCTUnwrap(saved.rows(live: [extended]).only)
+            XCTAssertEqual(update.id, originalID)
+            XCTAssertEqual(update.text, extended.update.text)
+            XCTAssertEqual(update.traceID, trace)
+            XCTAssertTrue(update.isLive)
+            XCTAssertTrue(update.isRecordingExcerpt)
+            XCTAssertEqual(update.actionItem?.recording, row, "The full original remains playable while its words grow")
+            XCTAssertEqual(saved.rows(live: []).only?.text, row.text)
+        }
+        let openedAfterCommit = ConversationReading(feed: feed, anchors: [row.id: receipt])
+        let current = try XCTUnwrap(openedAfterCommit.rows(live: [extended]).only)
+        XCTAssertEqual(current.id, openedAfterCommit.rows(live: []).only?.id)
+        XCTAssertEqual(current.actionItem?.recording, row)
+        let finished = recording(46, "The train reaches Winton before noon.", pass: 2, path: try XCTUnwrap(row.audioPath))
+        let complete = ConversationReading(feed: .init(items: [.recording(finished)]), anchors: [finished.id: try anchor(1_600..<68_800)],
+                                           previous: openedAfterCommit)
+        let settled = try XCTUnwrap(complete.rows(live: [extended]).only)
+        XCTAssertFalse(settled.isLive)
+        XCTAssertFalse(settled.isRecordingExcerpt)
+        XCTAssertEqual(settled.actionItem?.recording, finished)
+        XCTAssertEqual(settled.id, current.id)
+    }
+
+    func testSavedWiderWindowsSupersedeTheirShorterFallbackInputsAndKeepOtherSpeech() throws {
+        let row = recordingExcerpt("She selected seats. The tickets are here.", id: 45)
+        let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: source,
+            samples: 0..<128_000, recognisedRanges: [0..<48_000, 80_000..<128_000], requiresExactPreviewRange: true))
+        let saved = ConversationReading(feed: .init(items: [.recording(row)]), anchors: [row.id: anchor])
+        let first = preview("She selected", 0..<20_000, windowed: true)
+        let second = preview("The tickets", 80_000..<96_000, windowed: true)
+        let uncovered = preview("Look outside.", 48_000..<72_000, windowed: true)
+        XCTAssertEqual(Set(saved.rows(live: [first, second, uncovered]).map(\.text)), [row.text, uncovered.update.text])
+        let native = preview("Words from another recogniser", 0..<20_000)
+        XCTAssertEqual(Set(saved.rows(live: [native]).map(\.text)), [row.text, native.update.text])
+    }
+
+    func testSavedExcerptCannotDisplaceUncoveredSpeechOrBorrowAnotherRecordingsRange() throws {
+        let row = recordingExcerpt("Mail the papers. Ring the bell.", id: 42)
+        let receipt = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: source,
+            samples: 0..<104_000, recognisedRanges: [0..<24_000, 80_000..<104_000], requiresExactPreviewRange: true))
+        let saved = ConversationReading(feed: .init(items: [.recording(row)]), anchors: [row.id: receipt])
+        let gap = preview("The door is open.", 32_000..<64_000, windowed: true)
+        let initial = preview("Mail the papers", 0..<24_000, windowed: true)
+        let extended = preview("Mail the papers on Friday.", 0..<48_000, windowed: true)
+        XCTAssertEqual(Set(saved.rows(live: [gap, initial]).map(\.text)), [row.text, gap.update.text])
+        XCTAssertEqual(Set(saved.rows(live: [extended]).map(\.text)), [row.text, extended.update.text])
+        let single = recordingExcerpt("The train", id: 43)
+        let prefix = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: source,
+            samples: 34_000..<60_000, requiresExactPreviewRange: true))
+        let singleSaved = ConversationReading(feed: .init(items: [.recording(single)]), anchors: [single.id: prefix])
+        for unrelated in [preview("Another speaker", 39_000..<96_000, windowed: true),
+                          preview("Another store", 34_000..<76_000, nativeStore: UUID(), windowed: true),
+                          preview("Mac playback", 34_000..<76_000, track: .system, windowed: true),
+                          preview("The file ends before these words", 34_000..<256_000, windowed: true),
+                          preview("A native streaming utterance", 34_000..<76_000)] {
+            XCTAssertEqual(Set(singleSaved.rows(live: [unrelated]).map(\.text)), [single.text, unrelated.update.text])
+        }
+        let disputed = recordingExcerpt("A separate reading", id: 44)
+        let competing = ConversationReading(feed: .init(items: [.recording(single), .recording(disputed)]),
+                                           anchors: [single.id: prefix, disputed.id: prefix])
+        XCTAssertEqual(competing.rows(live: [preview("Still speaking", 34_000..<76_000, windowed: true)]).count, 3)
+    }
+
     func testBroadUntimedOrAmbiguousEvidenceDoesNotEraseDistinctUtterances() throws {
         let row = recording(3, "A saved recording")
         let a = preview("First", 10..<70), b = preview("Second", 100..<150), c = preview("Third", 180..<240)
@@ -219,15 +294,23 @@ final class ConversationReadingTests: XCTestCase {
                                               samples: samples, recognisedRanges: ranges))
     }
     private func preview(_ text: String, _ samples: Range<Int64>, track: AudioSource = .microphone,
-                         trace: UUID = UUID(), nativeStore: UUID? = nil, identity: LiveAudioSampleIdentity? = nil) -> LiveConversationLine {
+                         trace: UUID = UUID(), nativeStore: UUID? = nil, identity: LiveAudioSampleIdentity? = nil,
+                         windowed: Bool = false) -> LiveConversationLine {
         .init(source: track, update: .init(source: identity ?? source, startSample: samples.lowerBound, endSample: samples.upperBound,
-            text: text, tokens: [], isFinal: false, previewTraceID: trace), storeID: nativeStore ?? store)
+            text: text, tokens: [], isFinal: false, previewTraceID: trace), storeID: nativeStore ?? store, isWindowedPreview: windowed)
     }
-    private func recording(_ id: Int64, _ text: String, pass: Int = 1) -> AudioTranscription {
+    private func recording(_ id: Int64, _ text: String, pass: Int = 1, path: String = "audio/fixture.m4a") -> AudioTranscription {
         .init(id: id, sessionID: nil, text: text, startTime: source.approximateOrigin,
               endTime: source.approximateOrigin.addingTimeInterval(15), source: .microphone, confidence: nil,
-              createdAt: source.approximateOrigin, audioPath: "audio/fixture.m4a", batchAudioPath: "audio/fixture.m4a",
+              createdAt: source.approximateOrigin, audioPath: path, batchAudioPath: path,
               transcriptionPass: pass)
+    }
+
+    private func recordingExcerpt(_ text: String, id: Int64) -> AudioTranscription {
+        .init(id: id, sessionID: nil, text: text, startTime: source.approximateOrigin,
+              endTime: source.approximateOrigin.addingTimeInterval(15), source: .microphone, confidence: nil,
+              createdAt: source.approximateOrigin, audioPath: "audio/authored-excerpt.m4a",
+              transcriptStatus: "pending", qualityFlags: AudioPreparationMetadata.windowedExcerpt)
     }
 }
 

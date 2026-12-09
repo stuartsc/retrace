@@ -1,8 +1,10 @@
 import AVFoundation
+import AppKit
 import Foundation
 import Processing
 import Shared
 import Storage
+import SwiftUI
 import XCTest
 @testable import App
 @testable import Database
@@ -10,6 +12,73 @@ import XCTest
 
 @MainActor
 final class WindowedExcerptPlaybackTests: XCTestCase {
+    func testGrowingConversationShowsPartialTextAndPlaysTheWholeOriginal() async throws {
+        let fixture = try await Fixture.make(origin: Date().addingTimeInterval(-30))
+        addTeardownBlock {
+            try await fixture.close()
+            try FileManager.default.removeItem(at: fixture.root)
+        }
+        let recording = fixture.row, manifest = fixture.manifest
+        let identity = try XCTUnwrap(manifest.sourceRanges.first?.source)
+        let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: manifest.nativeStoreID, source: recording.source,
+            identity: identity, samples: 0..<16_000, requiresExactPreviewRange: true))
+        let (updates, writer) = AsyncStream<LiveTranscriptionSnapshot>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer { writer.finish() }
+        let conversation = LiveConversationModel(subscribe: { updates })
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in .init(entries: [recording], nextCursor: nil) },
+            loadScreens: { _ in .init(rows: [], hasMore: false) }, readEntry: { $0 == recording.id ? recording : nil },
+            readConversationSources: { _ in (manifest.nativeStoreID, [recording.id: anchor]) }, conversation: conversation)
+        let evidence = EvidenceViewModel(client: .live(service: { throw EvidenceUnavailableReason.unsupported }))
+        let playback = TranscriptAudioPlayback(coordinator: fixture.coordinator, surface: .live, isMuted: true)
+        let view = LiveContextWorkspaceView(model: model, evidence: evidence, playback: playback,
+            isActive: true, isRecording: true, validateScreen: { _ in false }, openEvidence: { _ in XCTFail("Unexpected navigation") })
+        _ = NSApplication.shared
+        let content = view.padding(16).environment(\.colorScheme, .dark)
+        #if DEBUG
+        let controller = NSHostingController(rootView: content.environment(\.observesTranscriptControlActions, true))
+        #else
+        let controller = NSHostingController(rootView: content)
+        #endif
+        let size = NSSize(width: 960, height: 420)
+        let window = HiddenTranscriptWindow(contentRect: .init(origin: .zero, size: size), styleMask: [.borderless],
+                                            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.setContentSize(size)
+        defer {
+            model.setActive(false); conversation.setActive(false)
+            evidence.closeEvidence(); playback.stop(reason: .closed)
+            XCTAssertFalse(window.isVisible)
+            window.contentViewController = nil; window.close()
+        }
+        let surface = ReadingSurface(host: controller.view)
+        model.setActive(true)
+        conversation.setActive(true)
+        await model.refresh(forceAfterJoin: true)
+        try await surface.wait("saved excerpt rendered") { surface.conversationRows.count == 1 }
+        let id = try XCTUnwrap(surface.conversationRows.first?.id)
+        XCTAssertTrue(try surface.words().contains("partial transcript"))
+        var snapshot = LiveTranscriptionSnapshot()
+        snapshot.enabled = true
+        snapshot.nativeStoreID = manifest.nativeStoreID
+        snapshot.sources[recording.source] = .init(source: recording.source, state: .windowedPreview, spans: [
+            .init(source: identity, startSample: 0, endSample: 48_000, text: "Private authored excerpt followed by the afternoon timetable.",
+                  tokens: [], isFinal: false, previewTraceID: UUID())])
+        writer.yield(snapshot)
+        try await surface.wait("growing words and the original playback share one paragraph") {
+            guard surface.conversationRows.map(\.id) == [id], let words = try? surface.words() else { return false }
+            return words.contains("afternoon timetable") && words.contains("partial transcript")
+        }
+        #if DEBUG
+        try surface.trigger("live-play-\(id)", in: window)
+        try await surface.wait("the full verified recording is playing") { playback.state.phase == .playing }
+        let original = try XCTUnwrap(playback.excerptPlayer)
+        XCTAssertEqual(original.data, fixture.original)
+        XCTAssertEqual(original.duration, 4, accuracy: 0.1)
+        XCTAssertEqual(original.volume, 0)
+        #endif
+    }
+
     func testLiveAndTimelinePlayTheVerifiedBytesAndWithholdFinderAfterReplacement() async throws {
         let fixture = try await Fixture.make()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -209,10 +278,11 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
         let services: ServiceContainer
         let coordinator: AppCoordinator
         let row: AudioTranscription
+        let manifest: AudioMediaManifest
         let url: URL
         let original, replacement: Data
 
-        static func make() async throws -> Self {
+        static func make(origin: Date = Date(timeIntervalSince1970: 1_800_000_000)) async throws -> Self {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                    attributes: [.posixPermissions: 0o700])
@@ -230,7 +300,6 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
             let coordinator = AppCoordinator(services: services)
             let reader = await coordinator.getAudioTranscriptionQueries()
             let queries = try XCTUnwrap(reader)
-            let origin = Date(timeIntervalSince1970: 1_800_000_000)
             let end = origin.addingTimeInterval(4)
             let writer = AudioSegmentWriter(storageRoot: root)
             func recording(_ hertz: Double) async throws -> (filePath: String, fileSize: Int64) {
@@ -248,12 +317,12 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
             let row = try XCTUnwrap(current)
             let url = root.appendingPathComponent(encoded.filePath)
             let media = try await services.registeredAudioReader()
-            try await media.register(.init(rawBatchID: id, relativePath: encoded.filePath, fileURL: url,
+            let manifest = try await media.register(.init(rawBatchID: id, relativePath: encoded.filePath, fileURL: url,
                 fileSize: encoded.fileSize, frameCount: 64_000, sampleRate: 16_000, channels: 1, source: .system,
                 startTimestamp: origin, endTimestamp: end, sourceRanges: [
                     .init(source: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
                         sampleCount: 64_000, sampleRate: 16_000, approximateOrigin: origin), batchStartSample: 0)]))
-            return Self(root: root, database: database, services: services, coordinator: coordinator, row: row, url: url,
+            return Self(root: root, database: database, services: services, coordinator: coordinator, row: row, manifest: manifest, url: url,
                         original: try Data(contentsOf: url), replacement: try Data(contentsOf: root.appendingPathComponent(other.filePath)))
         }
 

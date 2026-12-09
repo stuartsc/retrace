@@ -338,12 +338,13 @@ struct LiveContextWorkspaceView: View {
     }
 
     @ViewBuilder private func readingActions(for passage: ConversationPassage) -> some View {
-        switch passage.item {
+        switch passage.actionItem {
         case .recording(let recording):
             let request = TranscriptAudioRequest(transcription: recording)
             let active = playback.state.request == request && [.playing, .loading].contains(playback.state.phase)
             if request.hasAudioPath {
-                passageAction("live-play-\(passage.id)", active ? "Pause recording" : "Play recording",
+                let playTitle = request.requiresVerifiedExcerpt ? "Play full recording" : "Play recording"
+                passageAction("live-play-\(passage.id)", active ? "Pause recording" : playTitle,
                               active ? "pause.fill" : "play.fill") { togglePlayback(recording) }
             }
             passageAction("live-screens-\(passage.id)", "Show screens at this time", "rectangle.on.rectangle") {

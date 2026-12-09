@@ -167,6 +167,7 @@ struct LiveConversationLine: Identifiable, Equatable {
     let source: AudioSource
     let update: VoiceRecognitionUpdate
     var storeID: UUID? = nil
+    var isWindowedPreview = false
 
     var id: ID {
         let location = update.source
@@ -187,9 +188,11 @@ struct LiveConversationLine: Identifiable, Equatable {
         guard let snapshot, snapshot.enabled else { return [] }
         let sources: [AudioSource] = [.microphone, .system]
         let lines = sources.flatMap { source -> [Self] in
-            (snapshot.sources[source]?.spans ?? []).compactMap { update in
+            guard let track = snapshot.sources[source] else { return [] }
+            return track.spans.compactMap { update in
                 guard update.source.isValid, !update.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                return Self(source: source, update: update, storeID: snapshot.nativeStoreID)
+                return Self(source: source, update: update, storeID: snapshot.nativeStoreID,
+                            isWindowedPreview: track.state == .windowedPreview)
             }
         }
         // Use one ordering basis across the batch. Mixing a per-pair fallback

@@ -228,6 +228,11 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                 Text(speaker).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                 Text(passage.startedAt, format: .dateTime.hour().minute())
                     .monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                if passage.isRecordingExcerpt {
+                    Text("Partial transcript")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .help("These words cover part of the saved recording.")
+                }
                 Spacer(minLength: 4)
                 rowActions(passage).foregroundStyle(.secondary)
             }
