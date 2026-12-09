@@ -1,0 +1,82 @@
+{
+  "operationalDate": "2026-12-09",
+  "previousBuild": "2612.8.2",
+  "laptop": {
+    "laptopBuild": "2612.9.1",
+    "sourceCommit": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+    "packagedBinarySHA256": "a68fe8977b3d5348823ade151730160abe11bf2a3b554e417d6c005be5f57b26",
+    "infoPlistSHA256": "c74fd32c841781f5c51a958e84f021d42fa437a0839cdd649a39dfac8a7cce27",
+    "workerModuleSHA256": "cc8d4883edbd717c15ba5b29dc2a291fab7ba6f154150435a7d7cbb143fc75aa",
+    "verifiedManifestFiles": 26,
+    "runningProcessMapsSignedExecutable": true,
+    "rollbackBundleVerified": true,
+    "sameReleaseMachineCodeAfterPackaging": true,
+    "originalQuitPreferenceRestored": true,
+    "recordingDatabaseMetadataPreservedDuringSwap": true,
+    "launchRequestedInBackground": true,
+    "utcTimes": {
+      "gracefulQuitRequested": "2026-12-09T07:56:08.973+00:00",
+      "oldProcessExited": "2026-12-09T07:56:10.412+00:00",
+      "signedAppExchanged": "2026-12-09T07:56:12.292+00:00",
+      "backgroundLaunchRequested": "2026-12-09T07:56:12.381+00:00",
+      "newProcessSeen": "2026-12-09T07:56:12.411+00:00"
+    }
+  },
+  "capture": {
+    "laptopBuild": "2612.9.1",
+    "observedAt": "2026-12-09T17:58:39.096+10:00",
+    "priorMicrophoneEnd": "2026-12-09T17:56:09.005+10:00",
+    "newMicrophoneStart": "2026-12-09T17:56:15.575+10:00",
+    "restartGapSeconds": 6.57,
+    "postRestartMicrophoneFiles": 13,
+    "anySavedWords": 0,
+    "sampleRate": 16000,
+    "downstreamGapsOver10ms": 0,
+    "newestVerifiedFileEnd": "2026-12-09T17:58:30.646+10:00",
+    "postRestartScreenFrames": 32,
+    "screenFramesWithVideoReferences": 32,
+    "microphoneEnabled": true,
+    "macAudioEnabled": false,
+    "actualDrawSummaries": [],
+    "microphonePreviewStates": [
+      "interrupted",
+      "resourcePressure",
+      "waitingForMicrophone",
+      "windowedPreview"
+    ],
+    "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement."
+  },
+  "reportedOriginalsAfterRestart": {
+    "at": "2026-12-09T17:56:30.938880+10:00",
+    "registered": 6,
+    "rawStates": {
+      "pending": 6
+    },
+    "flags": {
+      "windowed_recording_excerpt_v1": 4,
+      "none": 2
+    },
+    "linkedSentencesWithWords": 0
+  },
+  "companion": {
+    "checkedUTC": "2026-12-09T07:57:36+00:00",
+    "capsule": "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a",
+    "verifiedPackageFiles": 26,
+    "services": {
+      "receiver": {
+        "running": true,
+        "runtimeArgumentsMatch": true,
+        "configuredPlistSHA256": "ed3a8409b0ece98843f2813047c2d2e5744f292ea8ac81cb566b2789a8a5e45d",
+        "pinnedReleaseLink": true
+      },
+      "worker": {
+        "running": true,
+        "runtimeArgumentsMatch": true,
+        "configuredPlistSHA256": "b0deed36f63aa934c8224225e3250d5c8356c61a6711bd77c8e22c7d832a9dcf",
+        "pinnedReleaseLink": true
+      }
+    },
+    "workerHealth": "ready",
+    "heartbeatAgeSeconds": 0.311
+  }
+}

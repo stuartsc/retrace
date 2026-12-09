@@ -39,3 +39,5 @@ The reader now compares the actual model-input ranges, the permissions at recogn
 The search test found and opened the opening phrase and the entire ending at their respective original recordings. Literal search matched the recogniser's two-word spellings. Compound spellings are a separate search-quality limitation.
 
 On the final reader, the same recording with 300 ms of delivery lag produced three paragraphs. Across three fresh reads the saved conversation and the combined Live view both matched 46 of the 49 reference words in order. The complete tongue twister appeared once. The earlier two-word recording remained available as an alternative. All six original AACs were present, and search at both ends opened and decoded the expected original. [Final replay measurements](fixtures/release-validation/live-speech-coverage-2612.9.1.json)
+
+Signed build `2612.9.1` is now running on the recording laptop. New microphone audio was saved after the restart. The six earlier entries were still waiting for full transcription when checked. [Installation and capture checks](local-live-reader-update.md#laptop-build-261291)
