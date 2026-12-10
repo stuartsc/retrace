@@ -8,19 +8,37 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
     func testRoomToneSkipsInferenceAndFourHundredMillisecondsReturnAtSpeechOnset() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0, lowPowerMode: true, systemAllowsProcessing: false))
+        let saved = try await governor.acquire(.freshTranscription)
         let model = RecordingWindowModel()
-        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, windowFrames: 16_000)
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
         let identity = (UUID(), UUID(), Date())
-        let quiet = packet(0, value: 14, ids: identity)
-        let loud = packet(16_000, value: 7_500, ids: identity)
-        let sourceBytes = quiet.audioData + loud.audioData
-        let stream = AsyncStream<CapturedAudio> { $0.yield(quiet); $0.yield(loud); $0.finish() }
-        try await recognizer.run(input: stream) { _ in }
+        // A short probe can exceed the full-block RMS floor without meeting
+        // the active-window threshold or making the whole block audible.
+        let faint = packet(0, value: 115, ids: identity, frames: 4_000)
+        let roomTone = packet(4_000, value: 14, ids: identity, frames: 15_200)
+        let quietPCM = faint.audioData + roomTone.audioData
+        let loud = packet(19_200, value: 7_500, ids: identity)
+        let sourceBytes = quietPCM + loud.audioData
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let run = Task { try await recognizer.run(input: input.stream) { _ in } }
+        input.continuation.yield(faint)
+        input.continuation.yield(roomTone)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while await recognizer.metrics.quietWindows == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let quietWindows = await recognizer.metrics.quietWindows
+        XCTAssertEqual(quietWindows, 1)
+        XCTAssertFalse(saved.cancellation.isCancelled, "A faint 250 ms transient in a quiet block must leave saved work alone")
+        await governor.release(saved)
+        input.continuation.yield(loud)
+        input.continuation.finish()
+        try await run.value
         let inputs = await model.windows
         XCTAssertEqual(inputs.count, 1)
-        XCTAssertEqual(inputs.first?.pcm, quiet.audioData.suffix(6_400 * 2) + loud.audioData)
+        XCTAssertEqual(inputs.first?.pcm, quietPCM.suffix(6_400 * 2) + loud.audioData)
         XCTAssertEqual(inputs.first?.threads, 1, "The actual Low Power fresh governor grant allows one thread")
-        XCTAssertEqual(quiet.audioData + loud.audioData, sourceBytes)
+        XCTAssertEqual(faint.audioData + roomTone.audioData + loud.audioData, sourceBytes)
         let completed = await governor.snapshot()
         XCTAssertNil(completed.activeKind)
         await governor.close()
@@ -51,6 +69,40 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         XCTAssertEqual(processed.count, 1)
         let drained = await governor.snapshot()
         XCTAssertNil(drained.activeKind)
+        await governor.close()
+    }
+
+    func testAudibleOpeningGivesSavedDecoderTimeToReleaseBeforeFirstLiveWindow() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let savedPermit = try await governor.acquire(.freshTranscription)
+        let model = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: .microphone)
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let identity = (UUID(), UUID(), Date())
+        let run = Task { try await recognizer.run(input: input.stream) { _ in } }
+        let opening = packet(0, value: 5_000, ids: identity, source: .microphone, frames: 4_000)
+        input.continuation.yield(opening)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while !savedPermit.cancellation.isCancelled, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(savedPermit.cancellation.isCancelled, "The first 250 ms of speech should preempt automatic saved work")
+        let inputsBeforeFullWindow = await model.windows
+        XCTAssertTrue(inputsBeforeFullWindow.isEmpty, "The decoder still needs the full opening window")
+        let held = await governor.snapshot()
+        XCTAssertEqual(held.activeKind, .freshTranscription, "Cancellation must wait for the native owner to return")
+        await governor.release(savedPermit)
+
+        let rest = packet(4_000, value: 6_000, ids: identity, source: .microphone, frames: 15_200)
+        input.continuation.yield(rest)
+        input.continuation.finish()
+        try await run.value
+        let decoded = await model.windows
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded.first?.pcm, opening.audioData + rest.audioData)
+        let deferred = await recognizer.metrics.admissionDeferred
+        XCTAssertEqual(deferred, 0)
         await governor.close()
     }
 
@@ -449,11 +501,12 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         XCTAssertTrue(waiting.contains(source))
     }
 
-    private func packet(_ offset: Int64, value: Int16, ids: (UUID, UUID, Date), source: AudioSource = .system) -> CapturedAudio {
-        let samples = [Int16](repeating: value, count: 16_000)
-        return .init(timestamp: ids.2, audioData: samples.withUnsafeBytes { Data($0) }, duration: 1, source: source,
+    private func packet(_ offset: Int64, value: Int16, ids: (UUID, UUID, Date), source: AudioSource = .system,
+                        frames: Int = 16_000) -> CapturedAudio {
+        let samples = [Int16](repeating: value, count: frames)
+        return .init(timestamp: ids.2, audioData: samples.withUnsafeBytes { Data($0) }, duration: Double(frames) / 16_000, source: source,
             sampleIdentity: .init(recordingGeneration: ids.0, continuityID: ids.1, startSample: offset,
-                                  sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: ids.2),
+                                  sampleCount: Int64(frames), sampleRate: 16_000, approximateOrigin: ids.2),
             systemAudioAdmission: source == .system ? fixtureAdmission : nil)
     }
 }

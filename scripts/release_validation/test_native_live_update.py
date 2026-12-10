@@ -1,9 +1,33 @@
 import unittest
 
-from verify_signed_bundle import COVERAGE_DECODING, MANIFEST_READERS, combined_reader_changes, coverage_update_sources, latency_update_sources
+from verify_signed_bundle import (
+    COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
+    combined_reader_changes, coverage_update_sources, latency_update_sources, live_repair_update_sources,
+)
 
 
 class NativeLiveUpdateTests(unittest.TestCase):
+    def testLiveRepairPreservesTheCaptureAndStorageContract(self):
+        expected = sorted(LIVE_REPAIR_REQUIRED | {"App/LiveTranscriptionController.swift"})
+        self.assertEqual(live_repair_update_sources([*expected, "App/Tests/LiveConversationStreamingTests.swift"]), expected)
+        for paths in (["docs/installation.md"], [*expected, "Database/Migrations/New.swift"],
+                      [*expected, "App/AudioPrivacyController.swift"], [*expected, "Capture/Audio/AudioCaptureManager.swift"],
+                      [*expected, "Package.resolved"], [*expected, "scripts/audio_worker/worker.py"]):
+            with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "outside the verified"):
+                live_repair_update_sources(paths)
+
+    def testCleanLiveRepairRequiresExactFrozenSourceAndProduct(self):
+        sources = sorted(LIVE_REPAIR_REQUIRED)
+        commit, binary, log = "1" * 40, "2" * 64, "3" * 64
+        receipt = dict(sourceCommit=commit, cleanNativeBuild=True,
+                       rawReleaseBinarySHA256=binary, releaseBuildLogSHA256=log, changedProductionSources=sources,
+                       sourceStillFrozen=True)
+        check_live_repair_build(receipt, commit, binary, log, sources)
+        for changes in ({"sourceStillFrozen": False}, {"releaseBuildLogSHA256": "5" * 64},
+                        {"cleanNativeBuild": False}, {"sourceCommit": "0" * 40}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "requires the verified clean build"):
+                check_live_repair_build({**receipt, **changes}, commit, binary, log, sources)
+
     def testCoverageUpdateRequiresBothDecodingAndPublicationAndPreservesTheStoreContract(self):
         expected = sorted(COVERAGE_DECODING | {"UI/Views/Dashboard/ConversationReadingView.swift", "Shared/Models/VoiceRecognition.swift"})
         supporting = ["App/Tests/Coverage.swift", "docs/installation.md", "scripts/validate_noninteractive.py",

@@ -14,6 +14,7 @@ public struct LocalWindowedPreviewMetrics: Encodable, Sendable {
     public fileprivate(set) var submittedResults = 0
     public fileprivate(set) var governorCancelled = 0
     public fileprivate(set) var privacyRevoked = 0
+    public fileprivate(set) var pausedFrames: Int64 = 0
     public fileprivate(set) var maximumInferenceMilliseconds: Double?
 }
 
@@ -185,11 +186,25 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     typealias WindowGrant = @Sendable (LiveAudioSampleIdentity, NativeMutationFence?) -> NativeMutationFence?
     private var windowObserver: WindowObserver?
     private var windowGrant: WindowGrant?
+    private var pendingWindows: PendingWindows?
+    private var pressureRevision = 0
+    private var pausedForPressure = false
+    private var activePermit: BackgroundProcessingPermit?
     func observeWindows(grant: WindowGrant? = nil, _ observer: WindowObserver?) {
         windowGrant = grant
         windowObserver = observer
     }
     private(set) var metrics = LocalWindowedPreviewMetrics()
+
+    func setResourcePressure(_ pressured: Bool) {
+        guard pausedForPressure != pressured else { return }
+        pausedForPressure = pressured
+        pressureRevision &+= 1
+        if pressured {
+            pendingWindows?.clear()
+            activePermit?.cancellation.cancel()
+        }
+    }
 
     init(model: LocalWindowedPreviewModel, governor: any BackgroundProcessingProtocol, source: AudioSource,
          windowFrames: Int = 19_200, admissionTimeout: Duration = .milliseconds(200)) {
@@ -239,12 +254,29 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     private struct Block {
         var pcm = Data()
         var positions: [Position] = []
+        private var probedFrames = 0
+        private(set) var detectedSpeech = false
         var frames: Int { pcm.count / 2 }
 
         mutating func append(_ packet: CapturedAudio, identity: LiveAudioSampleIdentity, from offset: Int, frames: Int) {
             positions.append(Position(packet: packet, identity: identity, offset: offset))
             let first = packet.audioData.startIndex + offset * 2
             pcm.append(packet.audioData[first..<(first + frames * 2)])
+        }
+
+        mutating func detectSpeech(probeFrames: Int) -> Bool {
+            guard !detectedSpeech else { return false }
+            while frames - probedFrames >= probeFrames {
+                let end = probedFrames + probeFrames
+                let probe = pcm.subdata(in: (probedFrames * 2)..<(end * 2))
+                probedFrames = end
+                let activity = AudioSpeechActivityPolicy.evaluate(probe, sampleRate: 16_000, channels: 1)
+                if activity.activeDuration > 0 {
+                    detectedSpeech = true
+                    return true
+                }
+            }
+            return false
         }
 
         func slice(_ range: Range<Int>) -> Window {
@@ -312,6 +344,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
         func discard() {
             failed = true
+            clear()
+        }
+
+        func clear() {
             for window in windows { window.completion?(nil) }
             windows.removeAll()
         }
@@ -321,6 +357,8 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
              receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
         try await model.acquire()
         let work = PendingWindows()
+        pendingWindows = work
+        defer { pendingWindows = nil }
         let signal = work.wake.continuation
         let assembly = Task {
             do {
@@ -360,6 +398,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     }
 
     private func assemble(_ input: AsyncStream<CapturedAudio>, into work: PendingWindows) async throws {
+        let scheduler = governor as? any LivePreviewSpeechScheduling
+        // Match the speech activity policy's 250 ms RMS window. Give an
+        // automatic saved decoder time to return its permit while PCM builds.
+        let probeFrames = min(windowFrames, 4_000)
         var block = Block()
         var passage: Window?
         var quietTail: Window?
@@ -367,9 +409,19 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         var previous: LiveAudioSampleIdentity?
         var priorAdmission: NativeMutationFence?
         var priorWindowGrant: NativeMutationFence?
+        var assemblyRevision = pressureRevision
+        var pressureTail = LiveDraftLookback()
+
+        func resetPassage() {
+            block = Block()
+            passage = nil
+            quietTail = nil
+            submittedThrough = nil
+        }
 
         func submitPassage() {
-            guard var output = passage, output.end != submittedThrough, !work.failed else { return }
+            guard assemblyRevision == pressureRevision, !pausedForPressure,
+                  var output = passage, output.end != submittedThrough, !work.failed else { return }
             submittedThrough = output.end
             metrics.speechLikeWindows += 1
             output.completion = windowObserver?(output.identity, output.start..<output.end, output.pcm,
@@ -384,6 +436,14 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             if passage == nil { passage = window } else { passage?.pcm.append(window.pcm) }
         }
 
+        func notifyScheduler(_ block: Block) async {
+            guard let scheduler, assemblyRevision == pressureRevision, !pausedForPressure,
+                  !Task.isCancelled, !work.failed else { return }
+            if let fence = block.positions.first?.packet.systemAudioAdmission,
+               (try? fence.withAdmission { true }) != true { return }
+            await scheduler.livePreviewSpeechWindowArrived()
+        }
+
         func consume(_ block: Block) async {
             let activity = AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1)
             if activity.isProbablySilence {
@@ -393,6 +453,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 let retained = min(block.frames, Int(LiveDraftLookback.frameLimit))
                 quietTail = block.slice((block.frames - retained)..<block.frames)
                 return
+            }
+            if !block.detectedSpeech {
+                // A short final block can become audible before a full probe.
+                await notifyScheduler(block)
             }
             if let prefix = quietTail { append(prefix); quietTail = nil }
             let remaining = Self.maximumPassageSamples - (passage?.frames ?? 0)
@@ -405,10 +469,6 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 append(block.slice(0..<block.frames))
             }
             if let passage, passage.frames >= windowFrames { submitPassage() }
-            if !Task.isCancelled, let scheduler = governor as? any LivePreviewSpeechScheduling,
-               block.positions.first?.packet.systemAudioAdmission.map({ (try? $0.withAdmission { true }) == true }) ?? true {
-                await scheduler.livePreviewSpeechWindowArrived()
-            }
         }
 
         for await packet in input {
@@ -427,20 +487,40 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             // earlier Live passage and start a fresh one, including its lookback.
             // Reinstalling the observer with the same capture grant has no effect.
             let currentWindowGrant = windowGrant?(source, fence)
+            if assemblyRevision != pressureRevision {
+                resetPassage()
+                assemblyRevision = pressureRevision
+            }
             if previous != nil, currentWindowGrant !== priorWindowGrant {
-                if block.frames > 0 { await consume(block); block = Block() }
+                if block.frames > 0 { await consume(block) }
                 submitPassage()
-                passage = nil
-                quietTail = nil
-                submittedThrough = nil
+                resetPassage()
+                pressureTail = LiveDraftLookback()
             }
             priorWindowGrant = currentWindowGrant
             previous = source
+            if pausedForPressure {
+                pressureTail.append(packet)
+                metrics.pausedFrames += source.sampleCount
+                continue
+            }
+            // Replay the last 400 ms once, on the still-authorised capture
+            // clock. Paused middle audio remains in the original recording.
+            if let prefix = pressureTail.packet(), let identity = prefix.sampleIdentity {
+                let count = min(Int(identity.sampleCount), windowFrames - 1)
+                if count > 0 {
+                    block.append(prefix, identity: identity, from: Int(identity.sampleCount) - count, frames: count)
+                }
+                pressureTail = LiveDraftLookback()
+            }
             var frame = 0
-            while frame < source.sampleCount {
+            while frame < source.sampleCount, assemblyRevision == pressureRevision, !pausedForPressure {
                 let take = min(windowFrames - block.frames, Int(source.sampleCount) - frame)
                 block.append(packet, identity: source, from: frame, frames: take)
                 frame += take
+                if scheduler != nil, block.detectSpeech(probeFrames: probeFrames) {
+                    await notifyScheduler(block)
+                }
                 if block.frames == windowFrames {
                     await consume(block)
                     block = Block()
@@ -465,11 +545,12 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     private func process(_ audible: Window, pending: PendingWindows,
                          receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
         defer { audible.completion?(nil) }
+        let revision = pressureRevision
         let update = try await model.withTurn(for: source) {
-            try await self.infer(audible)
+            try await self.infer(audible, revision: revision)
         }
         try Task.checkCancellation()
-        guard let update, !pending.failed else { return }
+        guard revision == pressureRevision, !pausedForPressure, let update, !pending.failed else { return }
         if let fence = audible.first.systemAudioAdmission, (try? fence.withAdmission { true }) != true {
             metrics.privacyRevoked += 1
             return
@@ -479,13 +560,20 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         metrics.submittedResults += 1
     }
 
-    private func infer(_ audible: Window) async throws -> VoiceRecognitionUpdate? {
+    private func infer(_ audible: Window, revision: Int) async throws -> VoiceRecognitionUpdate? {
+        guard revision == pressureRevision, !pausedForPressure else { return nil }
         let fence: NativeMutationFence?
         do { fence = try admission(for: audible.first) } catch {
             metrics.privacyRevoked += 1
             return nil
         }
         guard let permit = try await acquireForPreview() else { metrics.admissionDeferred += 1; return nil }
+        guard revision == pressureRevision, !pausedForPressure else {
+            await governor.release(permit)
+            return nil
+        }
+        activePermit = permit
+        defer { activePermit = nil }
         metrics.inferenceStarted += 1
         let began = AudioCaptureClock.nowNanos()
         let update: VoiceRecognitionUpdate?

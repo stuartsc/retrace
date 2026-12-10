@@ -327,6 +327,13 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         // continue to block it. Fresh OCR shares that exemption but is paced to one
         // admission per 2 s while over budget; refinement and backfill keep the CPU policy.
         let cpuOnly = resourcePolicy.reason == .cpuBudget
+        // Let a short live window resume at a safe measured host load without
+        // waiting for the background queue's continuous recovery interval.
+        if kind == .livePreview, resourcePolicy.reason == .systemBusy,
+           let snapshot = environment.resourceUsage, snapshot.isCurrent,
+           let cpu = snapshot.systemFiveSecondCPUPercent, cpu < ResourceProcessingPolicy.hostRecoveryCPUPercent {
+            return true
+        }
         guard resourcePolicy.reason == nil ||
                 (cpuOnly && (kind?.isFirstPass == true || kind?.isFresh == true)) else { return false }
         if kind == .freshOCR && cpuOnly && monotonicNow() < nextFreshOCRAdmission { return false }

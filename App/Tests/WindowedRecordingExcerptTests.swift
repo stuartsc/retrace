@@ -350,6 +350,75 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         await owner.close()
     }
 
+    func testPreviewPressureKeepsReturnedWordsAndExactRecordingGrantsUntilRecordingStops() async throws {
+        let pressure = ExcerptPressure()
+        let releaseDecode = AsyncStream<Void>.makeStream()
+        let model = ExcerptModel("An authorised opening", next: "The next passage", second: {
+            for await _ in releaseDecode.stream {}
+            XCTAssertTrue(BackgroundProcessingContext.permit?.cancellation.isCancelled == true)
+        })
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        let local = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: .microphone, windowFrames: 8_000)
+        let ledger = WindowedRecordingExcerpts(storeID: UUID())
+        let owner = LiveTranscriptionController(savedWindows: ledger, underPressure: { await pressure.active }, changed: {},
+            makeMicrophoneWindowedRecognizer: { local }, makeRecognizer: { ExcerptRefused() })
+        let now = Date().addingTimeInterval(-2), ids = (UUID(), UUID())
+        let first = packet(.microphone, start: 0, origin: now, ids: ids, output: .init())
+        let cancelled = packet(.microphone, start: 8_000, origin: now, ids: ids, output: .init())
+        let pausedHead = packet(.microphone, start: 16_000, origin: now, ids: ids, output: .init())
+        let pausedTail = packet(.microphone, start: 24_000, origin: now, ids: ids, output: .init())
+        let resumed = packet(.microphone, start: 32_000, origin: now, ids: ids, output: .init())
+        do {
+            await owner.setEnabled(true)
+            await owner.setRecording(true)
+            try await wait { (await owner.snapshot()).state == .windowedPreview }
+            owner.input.offer(first)
+            try await wait { (await owner.snapshot()).spans.count == 1 }
+            let original = await owner.snapshot().spans
+            owner.input.offer(cancelled)
+            try await wait { await model.inputs.count == 2 }
+            await pressure.set(true)
+            await owner.checkConditions()
+            let paused = await owner.snapshot()
+            XCTAssertEqual(paused.state, .resourcePressure)
+            XCTAssertEqual(paused.spans, original)
+            releaseDecode.continuation.finish()
+            try await wait { await local.metrics.governorCancelled == 1 }
+            owner.input.offer(pausedHead)
+            owner.input.offer(pausedTail)
+            try await wait { await local.metrics.pausedFrames == 16_000 }
+            let decodeCountUnderPressure = await model.inputs.count
+            XCTAssertEqual(decodeCountUnderPressure, 2)
+
+            await pressure.set(false)
+            await owner.checkConditions()
+            owner.input.offer(resumed)
+            try await wait { (await owner.snapshot()).spans.count == 2 }
+            let identity = LiveAudioSampleIdentity(recordingGeneration: ids.0, continuityID: ids.1, startSample: 0,
+                sampleCount: 40_000, sampleRate: 16_000, approximateOrigin: now)
+            let recording = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: 3, relativePath: "audio/batch_pressure.m4a",
+                encodedSHA256: String(repeating: "3", count: 64), frameCount: 40_000, source: .microphone,
+                sampleRate: 16_000, channels: 1, ranges: [.init(source: identity, batchStartSample: 0)], mappingIncomplete: false))
+            var originalPCM = first.audioData
+            for packet in [cancelled, pausedHead, pausedTail, resumed] { originalPCM.append(packet.audioData) }
+            let verified = try XCTUnwrap(ledger.take(for: recording, originalPCM: originalPCM))
+            XCTAssertEqual(verified.text, "An authorised opening The next passage")
+            XCTAssertEqual(verified.sourceWindows, [0..<8_000, 25_600..<33_600])
+            try verified.withPublicationAdmission {}
+            await owner.setRecording(false)
+            let stopped = await owner.snapshot()
+            XCTAssertTrue(stopped.spans.isEmpty)
+            XCTAssertThrowsError(try verified.withPublicationAdmission {})
+        } catch {
+            releaseDecode.continuation.finish()
+            await owner.close()
+            await governor.close()
+            throw error
+        }
+        await owner.close()
+        await governor.close()
+    }
+
     func testSQLitePublicationReservationLeavesCaptureAdmissionAvailableAndRevocationJoins() throws {
         let capture = NativeMutationFence(), admitted = DispatchSemaphore(value: 0)
         let finish = DispatchSemaphore(value: 0), published = DispatchSemaphore(value: 0)
@@ -808,6 +877,10 @@ final class WindowedRecordingExcerptTests: XCTestCase {
 }
 
 private enum ExcerptTestError: Error { case timeout }
+private actor ExcerptPressure {
+    private(set) var active = false
+    func set(_ value: Bool) { active = value }
+}
 private actor ExcerptRefused: VoiceRecognitionProtocol {
     func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
         throw VoiceRecognitionError.missingAssets
@@ -820,8 +893,10 @@ private actor ExcerptModel: TranscriptionProtocol {
     private let language: String?
     private(set) var inputs: [Data] = []
     private let first: (@Sendable () async -> Void)?
-    init(_ text: String, language: String? = "en", next: String? = nil, fail: Bool = false, first: (@Sendable () async -> Void)? = nil) {
-        self.text = text; self.language = language; self.next = next; self.fail = fail; self.first = first
+    private let second: (@Sendable () async -> Void)?
+    init(_ text: String, language: String? = "en", next: String? = nil, fail: Bool = false,
+         second: (@Sendable () async -> Void)? = nil, first: (@Sendable () async -> Void)? = nil) {
+        self.text = text; self.language = language; self.next = next; self.fail = fail; self.first = first; self.second = second
     }
     func initialize() {}
     func cleanup() {}
@@ -829,6 +904,7 @@ private actor ExcerptModel: TranscriptionProtocol {
     func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?) async throws -> DetailedTranscriptionResult {
         inputs.append(pcm)
         if inputs.count == 1 { await first?() }
+        if inputs.count == 2 { await second?() }
         if fail { throw ExcerptTestError.timeout }
         return .init(text: inputs.count == 1 ? text : (next ?? text), words: [], language: language, duration: Double(pcm.count) / 32_000)
     }

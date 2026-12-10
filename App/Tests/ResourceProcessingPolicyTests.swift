@@ -103,6 +103,28 @@ final class ResourceProcessingPolicyTests: XCTestCase {
         await governor.close()
     }
 
+    func testLivePreviewResumesAfterMeasuredHostRecoveryWhileSavedWorkWaits() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(1, cpu: 40, system: 86)))
+        let overloaded = try await governor.tryAcquire(.livePreview)
+        XCTAssertNil(overloaded)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(2, cpu: 40, system: 72)))
+        let stillBusy = try await governor.tryAcquire(.livePreview)
+        XCTAssertNil(stillBusy)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(3, cpu: 40, system: 69)))
+        let saved = try await governor.tryAcquire(.freshTranscription)
+        XCTAssertNil(saved)
+        let recovered = try await governor.tryAcquire(.livePreview)
+        let preview = try XCTUnwrap(recovered)
+        await governor.updateEnvironment(.init(idleSeconds: 0, pressureAllowsProcessing: false,
+                                               resourceUsage: sample(4, cpu: 40, system: 69)))
+        XCTAssertTrue(preview.cancellation.isCancelled, "Thermal and memory pressure still cancel an admitted preview")
+        await governor.release(preview)
+        let blocked = try await governor.tryAcquire(.livePreview)
+        XCTAssertNil(blocked)
+        await governor.close()
+    }
+
     private func sample(_ time: Double, cpu: Double, system: Double = 50) -> ResourceUsageSnapshot {
         .init(observedAt: Date(), sampleUptime: time, cpuPercent: cpu,
               systemCPUPercent: system, systemFiveSecondCPUPercent: system,

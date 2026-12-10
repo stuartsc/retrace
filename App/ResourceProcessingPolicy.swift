@@ -21,6 +21,8 @@ public enum BackgroundProcessingWaitReason: String, Sendable {
 /// Initial responsiveness-first thresholds. They govern automatic admission,
 /// not capture or explicit foreground operations, and are not a hard CPU cap.
 struct ResourceProcessingPolicy {
+    static let hostRecoveryCPUPercent = 70.0
+
     private struct LoadLimit {
         var exceeded = false
         var recoveryStarted: Double?
@@ -64,7 +66,7 @@ struct ResourceProcessingPolicy {
         else { appLoad = LoadLimit() }
         // Fresh text is allowed over the app-only budget. A past host spike
         // must not block it indefinitely while recording itself exceeds 20%.
-        systemLoad.update(aboveLimit: system > 80, belowRecovery: system < 70, at: time)
+        systemLoad.update(aboveLimit: system > 80, belowRecovery: system < Self.hostRecoveryCPUPercent, at: time)
         reason = systemLoad.exceeded ? .systemBusy : (appLoad.exceeded ? .cpuBudget : nil)
     }
 }

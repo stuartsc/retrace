@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import sqlite3
 import stat
@@ -17,6 +18,7 @@ from contextlib import closing
 
 from verify_signed_bundle import (
     COVERAGE_DECODING, COVERAGE_SOURCES, LIVE_SCHEDULER_SOURCE, OVERLAP_READERS,
+    LIVE_REPAIR_BUILD, LIVE_REPAIR_PACKAGING, LIVE_REPAIR_REQUIRED, LIVE_REPAIR_SOURCES,
     designated_requirement, digest, rename_exclusive, require, run, signature,
 )
 
@@ -49,6 +51,7 @@ COVERAGE_RELEASES = {
                  "a68fe8977b3d5348823ade151730160abe11bf2a3b554e417d6c005be5f57b26",
                  "c74fd32c841781f5c51a958e84f021d42fa437a0839cdd649a39dfac8a7cce27"),
 }
+LIVE_REPAIR_RELEASES = {}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -66,7 +69,22 @@ def read_receipt(path):
     older = receipt.get("installedBuildAtPreparation")
     predecessor = (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
-    if version in COVERAGE_RELEASES:
+    if version == LIVE_REPAIR_BUILD:
+        sources = receipt.get("changedProductionSources")
+        preview = receipt.get("optionalLivePreview")
+        worker = receipt.get("worker")
+        pinned = (older == "2612.9.1" and predecessor == COVERAGE_RELEASES[older]
+                  and candidate == LIVE_REPAIR_RELEASES.get(version)
+                  and receipt.get("compatiblePredecessorBuild") == older
+                  and receipt.get("packagingMethod") == LIVE_REPAIR_PACKAGING
+                  and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("cleanBuildReceiptSHA256")))
+                  and isinstance(sources, list) and all(isinstance(path, str) for path in sources)
+                  and sources == sorted(set(sources)) and LIVE_REPAIR_REQUIRED <= set(sources) <= LIVE_REPAIR_SOURCES
+                  and isinstance(worker, dict) and receipt.get("predecessorWorkerManifestSHA256")
+                  == worker.get("manifestSHA256") == "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
+                  and isinstance(preview, dict) and preview.get("defaultEnabled") is True
+                  and preview.get("explicitCPUChoicePreserved") is True)
+    elif version in COVERAGE_RELEASES:
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")

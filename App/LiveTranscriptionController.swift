@@ -434,11 +434,13 @@ public actor LiveTranscriptionController {
         if nativeFirstPassEnabled && !lane.windowed { try lane.coverage.receive(event) }
         switch event {
         case .ready:
+            guard lane.snapshot.state != .resourcePressure else { return }
             setState(lane, lane.windowed ? .windowedPreview : .listening)
             if lane === mic { await startMacWhenReady() }
         case .discontinuity: throw VoiceRecognitionError.discontinuity
         case .finalized: return
         case .update(var update):
+            guard lane.snapshot.state != .resourcePressure else { return }
             guard update.source.isValid, update.startSample >= update.source.startSample,
                   update.endSample > update.startSample, update.text.utf8.count <= 8_192 else {
                 throw VoiceRecognitionError.invalidInput
@@ -583,6 +585,20 @@ public actor LiveTranscriptionController {
                 setState(lane, .waitingForMicrophone)
                 await join(lane)
                 guard version == lane.revision else { continue }
+            } else if let local = lane.recognizer as? LocalWindowedPreviewRecognizer,
+                      pressured || lane.snapshot.state == .resourcePressure {
+                // Stop expensive work while keeping the exact input grant for
+                // words that already returned. A route/privacy change still
+                // tears down the whole stream and revokes those grants.
+                if pressured {
+                    guard lane.snapshot.state != .resourcePressure else { continue }
+                    setState(lane, .resourcePressure)
+                }
+                let version = lane.revision
+                await local.setResourcePressure(pressured)
+                if !pressured, lane.revision == version, !terminal {
+                    setState(lane, .windowedPreview)
+                }
             } else if pressured, lane.task != nil {
                 _ = invalidate(lane)
                 setState(lane, .resourcePressure)
