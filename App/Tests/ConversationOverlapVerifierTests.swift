@@ -1,3 +1,4 @@
+import Database
 import Foundation
 import Processing
 import Shared
@@ -23,6 +24,28 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         XCTAssertTrue(ConversationOverlapVerifier.corroborates(seven, in: words("bring timber lanterns towards an orchard gate")))
         XCTAssertTrue(ConversationOverlapVerifier.repeats(target, in: words("lanterns mark the trail")))
         XCTAssertFalse(ConversationOverlapVerifier.repeats(target, in: words("then walk home")))
+    }
+
+    func testDistinctiveNumericAnchorRequiresTheSameValue() {
+        let target = words("we have 22 lanterns to set aside")
+        XCTAssertTrue(ConversationOverlapVerifier.corroborates(target, in: words("we have 22 lanterns for set aside")))
+        XCTAssertFalse(ConversationOverlapVerifier.corroborates(target, in: words("we have 24 lanterns to set aside")))
+        let ordinal = words("bring 5th timber lantern towards orchard gate")
+        XCTAssertTrue(ConversationOverlapVerifier.corroborates(ordinal, in: words("bring fifth timber lantern towards orchard gate")))
+        XCTAssertFalse(ConversationOverlapVerifier.corroborates(ordinal, in: words("bring fourth timber lantern towards orchard gate")))
+    }
+
+    func testLanguageRequiresBothSavedRowsToAgreeOnAWhisperCode() {
+        func row(_ language: String?) -> AudioTranscription {
+            let time = Date(timeIntervalSince1970: 1_800_000_000)
+            return .init(id: 1, sessionID: nil, text: "silver lantern", startTime: time, endTime: time + 15,
+                source: .microphone, confidence: nil, createdAt: time, detectedLanguage: language)
+        }
+        XCTAssertEqual(ConversationOverlapVerifier.trustedLanguage(earlier: row("en"), later: row("EN")), "en")
+        XCTAssertNil(ConversationOverlapVerifier.trustedLanguage(earlier: row("en"), later: row("es")))
+        XCTAssertNil(ConversationOverlapVerifier.trustedLanguage(earlier: row("en"), later: row(nil)))
+        XCTAssertNil(ConversationOverlapVerifier.trustedLanguage(earlier: row("auto"), later: row("auto")))
+        XCTAssertNil(ConversationOverlapVerifier.trustedLanguage(earlier: row("silver lantern"), later: row("silver lantern")))
     }
 
     func testNativeAACChecksDisjointPaddedIntervalsAndVetoesAnExclusiveRepeat() async throws {
@@ -52,6 +75,25 @@ final class ConversationOverlapVerifierTests: XCTestCase {
             try await repeated.recognise(pcm)
         }
         XCTAssertNil(refused)
+        let laterShared = pcmB.subdata(in: 0..<160_000)
+        let fallbackInputs = [inputs[0], laterShared, inputs[1], inputs[2]]
+        let fallback = RecognitionFixture(expected: fallbackInputs,
+            text: ["silver lamp", "silver lantern", "along the road", "near a stone wall"])
+        let supported = try await ConversationOverlapVerifier.verifyRecordedAudio(candidate, earlierAAC: aacA, laterAAC: aacB) { pcm in
+            try await fallback.recognise(pcm)
+        }
+        XCTAssertEqual(supported?.candidate, candidate)
+        let fallbackWithRepeat = RecognitionFixture(expected: fallbackInputs,
+            text: ["silver lamp", "silver lantern", "along the road", "another silver lantern"])
+        let separate = try await ConversationOverlapVerifier.verifyRecordedAudio(candidate, earlierAAC: aacA, laterAAC: aacB) { pcm in
+            try await fallbackWithRepeat.recognise(pcm)
+        }
+        XCTAssertNil(separate)
+        let ambiguous = RecognitionFixture(expected: [inputs[0]], text: ["silver lantern silver lantern"])
+        let twoInTheOverlap = try await ConversationOverlapVerifier.verifyRecordedAudio(candidate, earlierAAC: aacA, laterAAC: aacB) { pcm in
+            try await ambiguous.recognise(pcm)
+        }
+        XCTAssertNil(twoInTheOverlap)
         XCTAssertThrowsError(try ExactAudioDecoder.decodeRegisteredAAC(aacA, expectedFrames: 240_084))
     }
 
@@ -111,6 +153,10 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         func recognise(_ pcm: Data) throws -> ConversationSegmentRecognition {
             let next = index
             index += 1
+            guard expected.indices.contains(next) else {
+                XCTFail("The verifier decoded an unneeded interval")
+                throw TranscriptionError.transcriptionFailed
+            }
             XCTAssertEqual(pcm.count, expected[next].count)
             XCTAssertTrue(pcm == expected[next], "Recognition must receive the exact priming-adjusted split only")
             return .init(text: text[next], hasConfidentSpeech: true)

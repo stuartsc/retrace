@@ -162,6 +162,46 @@ final class ResourceProcessingPolicyTests: XCTestCase {
         await governor.close()
     }
 
+    func testVisibleOverlapGetsATurnAmidQueuedSavedWork() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(1, cpu: 42)))
+        let firstSaved = try await governor.acquire(.freshTranscription)
+        let overlap = Task { try await governor.acquire(.conversationOverlap) }
+        defer { overlap.cancel() }
+        try await waitForOverlapQueue(governor, count: 1)
+        var saved: [Task<BackgroundProcessingPermit, Error>] = []
+        defer { saved.forEach { $0.cancel() } }
+        for count in 2...4 {
+            saved.append(Task { try await governor.acquire(.freshTranscription) })
+            try await waitForOverlapQueue(governor, count: count)
+        }
+        await governor.release(firstSaved)
+        await governor.release(try await saved[0].value)
+        await governor.release(try await saved[1].value)
+        let active = await governor.snapshot()
+        XCTAssertEqual(active.activeKind, .conversationOverlap)
+        XCTAssertEqual(active.waitingCount, 1)
+        guard active.activeKind == .conversationOverlap else {
+            await governor.release(try await saved[2].value)
+            await governor.release(try await overlap.value)
+            await governor.close()
+            return
+        }
+        let proof = try await overlap.value
+        XCTAssertEqual(proof.threadCount, 1)
+        await governor.release(proof)
+        await governor.release(try await saved[2].value)
+        await governor.close()
+    }
+
+    private func waitForOverlapQueue(_ governor: BackgroundProcessingGovernor, count: Int) async throws {
+        for _ in 0..<1_000 {
+            if await governor.snapshot().waitingCount == count { return }
+            await Task.yield()
+        }
+        throw CocoaError(.userCancelled)
+    }
+
     private func sample(_ time: Double, cpu: Double, system: Double = 50) -> ResourceUsageSnapshot {
         .init(observedAt: Date(), sampleUptime: time, cpuPercent: cpu,
               systemCPUPercent: system, systemFiveSecondCPUPercent: system,

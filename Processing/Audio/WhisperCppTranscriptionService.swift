@@ -250,8 +250,16 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         scheduleIdleUnloadIfNeeded()
     }
 
+    /// Accept a decoder vocabulary code, never a phrase from a saved transcript.
+    public nonisolated static func conversationLanguage(_ value: String?) -> String? {
+        guard let language = normalizedLanguageHint(value), (2...3).contains(language.utf8.count),
+              language.utf8.allSatisfy({ (97...122).contains($0) }),
+              language.withCString({ whisper_lang_id($0) }) >= 0 else { return nil }
+        return language
+    }
+
     /// Corroborates an existing reading without ever passing its words as a prompt.
-    public func recogniseConversationSegment(_ pcm: Data) async throws -> ConversationSegmentRecognition {
+    public func recogniseConversationSegment(_ pcm: Data, languageHint: String? = nil) async throws -> ConversationSegmentRecognition {
         guard (2...352_000).contains(pcm.count), pcm.count.isMultiple(of: 2) else {
             throw TranscriptionError.transcriptionFailed
         }
@@ -267,7 +275,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         params.print_realtime = false
         params.print_timestamps = false
         let result = try await runWhisper(ctx: context, params: &params, samples: convertToFloat32(pcm),
-                                          initialPrompt: nil, languageHint: nil)
+                                          initialPrompt: nil, languageHint: Self.conversationLanguage(languageHint))
         guard result == 0 else { throw TranscriptionError.transcriptionFailed }
         var text = ""
         var confident = false

@@ -445,6 +445,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             } else if originalSpoolUnderPressure, mayProcess,
                       let extraction = waiters.firstIndex(where: { $0.kind == .historicalOCR }) {
                 index = extraction
+            } else if let visible = readyConversationOverlap() {
+                index = waiters.firstIndex(where: {
+                    $0.kind == .livePreview && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                }) ?? visible
             } else if consecutivePreferred >= 3, let other = waiters.firstIndex(where: {
                 !$0.kind.isFresh && $0.kind != .ambientSpeech &&
                     mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
@@ -501,6 +505,18 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             waiter.continuation.resume(returning: permit)
             return
         }
+    }
+
+    private func readyConversationOverlap() -> Int? {
+        guard let visible = waiters.firstIndex(where: {
+            $0.kind == .conversationOverlap && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+        }) else { return nil }
+        // Yield to up to three ordinary capture jobs, then give the paragraph
+        // the next safe turn. Live speech and explicit work stay ahead of it.
+        let captureWaiting = waiters.contains(where: {
+            ($0.kind.isFirstPass || $0.kind == .freshOCR) && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+        })
+        return !captureWaiting || consecutivePreferred >= 3 ? visible : nil
     }
 
     /// Log only a real reason, when it changed or the repeat interval has passed.

@@ -1,5 +1,6 @@
 import Database
 import Foundation
+import Metal
 import Processing
 import Shared
 import Storage
@@ -24,6 +25,12 @@ actor ConversationOverlapVerifier {
         let proof: ConversationOverlapProof?
     }
 
+    private struct Decoder {
+        let url: URL
+        let usesMetal: Bool
+        let service: WhisperCppTranscriptionService
+    }
+
     private struct Request {
         let id = UUID()
         let candidate: ConversationOverlapCandidate
@@ -34,7 +41,8 @@ actor ConversationOverlapVerifier {
 
     private var active: Request?
     private var cache: [Verdict] = []
-    private var fallback: WhisperCppTranscriptionService?
+    private var ownedDecoder: Decoder?
+    private var metalFailure: (url: URL, retryAfter: ContinuousClock.Instant)?
     private var closed = false
 
     func verify(_ candidate: ConversationOverlapCandidate, services: ServiceContainer,
@@ -86,8 +94,8 @@ actor ConversationOverlapVerifier {
         _ = await request?.task.result
         if active?.id == request?.id { active = nil }
         if close {
-            await fallback?.cleanup()
-            fallback = nil
+            await ownedDecoder?.service.cleanup()
+            ownedDecoder = nil
         }
     }
 
@@ -107,9 +115,7 @@ actor ConversationOverlapVerifier {
         }
 
         let governor = services.backgroundProcessing
-        guard let permit = try await governor.tryAcquire(.conversationOverlap) else {
-            throw ConversationOverlapVerificationError.deferred
-        }
+        let permit = try await governor.acquire(.conversationOverlap)
         let proof: ConversationOverlapProof?
         do {
             proof = try await withTaskCancellationHandler {
@@ -118,11 +124,9 @@ actor ConversationOverlapVerifier {
                     try fence.withAdmission {}
                     let earlier = try await media.verifiedBytes(for: current.earlierMedia, recordMetrics: false)
                     let later = try await media.verifiedBytes(for: current.laterMedia, recordMetrics: false)
-                    guard let decoder = try await decoder(using: services) else { return nil }
-                    return try await Self.verifyRecordedAudio(candidate, earlierAAC: earlier, laterAAC: later) { pcm in
-                        try fence.withAdmission {}
-                        return try await decoder.recogniseConversationSegment(pcm)
-                    }
+                    return try await verifyWithLocalModel(candidate, earlierAAC: earlier, laterAAC: later,
+                        languageHint: Self.trustedLanguage(earlier: current.earlier, later: current.later),
+                        services: services, fence: fence)
                 }
             } onCancel: { permit.cancellation.cancel() }
         } catch {
@@ -202,37 +206,62 @@ actor ConversationOverlapVerifier {
         return bounds.contains(candidate.earlierFile.sampleCount) && bounds.contains(candidate.laterFile.sampleCount)
     }
 
-    private func decoder(using services: ServiceContainer) async throws -> WhisperCppTranscriptionService? {
+    static func trustedLanguage(earlier: AudioTranscription, later: AudioTranscription) -> String? {
+        guard let language = WhisperCppTranscriptionService.conversationLanguage(earlier.detectedLanguage),
+              WhisperCppTranscriptionService.conversationLanguage(later.detectedLanguage) == language else { return nil }
+        return language
+    }
+
+    private func verifyWithLocalModel(_ candidate: ConversationOverlapCandidate, earlierAAC: Data, laterAAC: Data,
+                                      languageHint: String?, services: ServiceContainer,
+                                      fence: NativeMutationFence) async throws -> ConversationOverlapProof? {
         let installed = await services.conversationOverlapWhisper()
+        let settings = LivePreviewDecoderSelection.read(from: .standard,
+            configuredPath: installed?.modelPath ?? WhisperConfigLoader.defaultModelPath,
+            includedModel: LivePreviewDecoderSelection.includedModelURL)
+        let usesMetal = settings.requestsMetal && MTLCreateSystemDefaultDevice() != nil
         let preferred = URL(fileURLWithPath: WhisperConfigLoader.defaultModelPath.expandingTilde)
-        let configured = installed.map { URL(fileURLWithPath: $0.modelPath.expandingTilde) }
         var checked = Set<URL>()
-        let candidates = [preferred, configured, LivePreviewDecoderSelection.includedModelURL].compactMap { $0 }
-            .filter { checked.insert($0).inserted }
-        for candidate in candidates {
+        let candidates = [preferred, settings.configuredURL, settings.selectedURL, LivePreviewDecoderSelection.includedModelURL]
+            .compactMap { $0?.standardizedFileURL }.filter { checked.insert($0).inserted }
+        for url in candidates {
             try BackgroundProcessingContext.checkCancellation()
-            let name = candidate.lastPathComponent
-            guard ["ggml-small", "ggml-base", "ggml-tiny"].contains(where: { name.hasPrefix($0) }),
-                  LivePreviewDecoderSelection.isLocalModel(candidate),
-                  let bytes = try? candidate.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]).fileSize,
+            guard ["ggml-small", "ggml-base", "ggml-tiny"].contains(where: { url.lastPathComponent.hasPrefix($0) }),
+                  LivePreviewDecoderSelection.isLocalModel(url),
+                  let bytes = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]).fileSize,
                   (1...512_000_000).contains(bytes) else { continue }
-            if candidate == configured, let installed {
-                // The saved-audio service already owns this model and its idle timeout.
-                do { try await installed.prepareConversationModel(); return installed }
-                catch is CancellationError { throw CancellationError() }
-                catch { continue }
+            let metalAllowed = usesMetal && !(metalFailure?.url == url &&
+                metalFailure.map { $0.retryAfter > ContinuousClock.now } == true)
+            for accelerated in metalAllowed ? [true, false] : [false] {
+                try fence.withAdmission {}
+                let service = await decoder(at: url, useMetal: accelerated, installed: installed)
+                do {
+                    try await service.prepareConversationModel()
+                    return try await Self.verifyRecordedAudio(candidate, earlierAAC: earlierAAC, laterAAC: laterAAC) { pcm in
+                        try fence.withAdmission {}
+                        return try await service.recogniseConversationSegment(pcm, languageHint: languageHint)
+                    }
+                } catch is TranscriptionError {
+                    try BackgroundProcessingContext.checkCancellation()
+                    if accelerated { metalFailure = (url, ContinuousClock.now + .seconds(60)) }
+                }
             }
-            if let fallback, fallback.modelPath == candidate.path { return fallback }
-            await fallback?.cleanup()
-            fallback = nil
-            let service = WhisperCppTranscriptionService(modelPath: candidate.path, modelResidency: .onDemand(idleTimeout: .seconds(45)))
-            do { try await service.prepareConversationModel() }
-            catch is CancellationError { throw CancellationError() }
-            catch { continue }
-            fallback = service
-            return service
         }
         return nil
+    }
+
+    private func decoder(at url: URL, useMetal: Bool, installed: WhisperCppTranscriptionService?) async -> WhisperCppTranscriptionService {
+        if let ownedDecoder, ownedDecoder.url == url, ownedDecoder.usesMetal == useMetal { return ownedDecoder.service }
+        await ownedDecoder?.service.cleanup()
+        ownedDecoder = nil
+        if !useMetal, let installed, URL(fileURLWithPath: installed.modelPath.expandingTilde).standardizedFileURL == url {
+            // The saved-audio service already owns this CPU model and its idle lifetime.
+            return installed
+        }
+        let service = WhisperCppTranscriptionService(modelPath: url.path, useGPU: useMetal,
+            modelResidency: .onDemand(idleTimeout: .seconds(45)))
+        ownedDecoder = Decoder(url: url, usesMetal: useMetal, service: service)
+        return service
     }
 
     /// Shared by production and the local recorded-audio audit. The caller verifies
@@ -246,12 +275,24 @@ actor ConversationOverlapVerifier {
         func slice(_ pcm: Data, _ identity: LiveAudioSampleIdentity, _ samples: Range<Int64>) -> Data {
             pcm.subdata(in: Int((samples.lowerBound - identity.startSample) * 2)..<Int((samples.upperBound - identity.startSample) * 2))
         }
-        let shared = slice(earlier, candidate.earlierFile, candidate.samples)
-        guard hasVoiceEnergy(shared) else { return nil }
-        try BackgroundProcessingContext.checkCancellation()
-        let sharedRecognition = try await recognise(shared)
-        guard sharedRecognition.hasConfidentSpeech,
-              corroborates(candidate.words, in: ConversationOverlapCandidate.normalisedWords(sharedRecognition.text)) else { return nil }
+        // The two encoders can render the same edge differently. Retry only an uncertain
+        // decode against the other file's exact same sample interval, never a neighbour.
+        let shared = [slice(earlier, candidate.earlierFile, candidate.samples),
+                      slice(later, candidate.laterFile, candidate.samples)]
+        var sharedConfirmed = false
+        for pcm in shared where hasVoiceEnergy(pcm) {
+            try BackgroundProcessingContext.checkCancellation()
+            let recognition = try await recognise(pcm)
+            guard recognition.hasConfidentSpeech else { continue }
+            let words = ConversationOverlapCandidate.normalisedWords(recognition.text)
+            switch sharedOccurrence(of: candidate.words, in: words) {
+            case .ambiguous: return nil
+            case .confirmed: sharedConfirmed = true
+            case .uncertain: continue
+            }
+            break
+        }
+        guard sharedConfirmed else { return nil }
         let early = slice(earlier, candidate.earlierFile, candidate.earlierExclusive)
         let late = slice(later, candidate.laterFile, candidate.laterExclusive)
         for pcm in [early, late] {
@@ -290,26 +331,43 @@ actor ConversationOverlapVerifier {
         }
     }
 
+    private enum SharedOccurrence { case confirmed, uncertain, ambiguous }
+
     static func corroborates(_ target: [String], in words: [String]) -> Bool {
-        guard (2...24).contains(target.count), (target.count - 4...128).contains(words.count) else { return false }
-        if target.count <= 6 { return matches(target, in: words).count == 1 }
+        sharedOccurrence(of: target, in: words) == .confirmed
+    }
+
+    private static func sharedOccurrence(of target: [String], in words: [String]) -> SharedOccurrence {
+        guard (2...24).contains(target.count), (target.count - 4...128).contains(words.count) else { return .uncertain }
+        if target.count <= 6 {
+            switch matches(target, in: words).count {
+            case 0: return .uncertain
+            case 1: return .confirmed
+            default: return .ambiguous
+            }
+        }
         // At seven words a four-token anchor is still distinctive when at least six words agree in order.
         let minimum = target.count == 7 ? 4 : (7 * target.count + 9) / 10
         let anchors = target.indices.dropLast(minimum - 1).flatMap { index -> [Range<Int>] in
             let run = Array(target[index..<(index + minimum)])
-            guard Set(run.filter(isDistinguishing)).count >= 2 else { return [] }
+            guard hasDistinctiveWords(run) else { return [] }
             return matches(run, in: words)
         }.sorted { $0.lowerBound < $1.lowerBound }
-        guard let first = anchors.first else { return false }
+        guard let first = anchors.first else { return .uncertain }
         var upper = first.upperBound
         for anchor in anchors.dropFirst() {
-            guard anchor.lowerBound < upper else { return false }
+            guard anchor.lowerBound < upper else { return .ambiguous }
             upper = max(upper, anchor.upperBound)
         }
         // Keep ordered agreement close to the verified contiguous anchor.
         let padding = target.count - minimum + 2
         let neighbourhood = Array(words[max(0, first.lowerBound - padding)..<min(words.count, upper + padding)])
-        return 5 * orderedAgreement(target, in: neighbourhood) >= 4 * target.count
+        let quantities = target.filter(isQuantity)
+        if !quantities.isEmpty {
+            let observed = neighbourhood.filter(isQuantity)
+            if observed != quantities { return observed.isEmpty ? .uncertain : .ambiguous }
+        }
+        return 5 * orderedAgreement(target, in: neighbourhood) >= 4 * target.count ? .confirmed : .uncertain
     }
 
     static func repeats(_ target: [String], in words: [String]) -> Bool {
@@ -317,7 +375,7 @@ actor ConversationOverlapVerifier {
         let minimum = max(2, (target.count + 1) / 2)
         if target.count >= 3, target.indices.dropLast(minimum - 1).contains(where: { index in
             let run = Array(target[index..<(index + minimum)])
-            return Set(run.filter(isDistinguishing)).count >= 2 && !matches(run, in: words).isEmpty
+            return hasDistinctiveWords(run) && !matches(run, in: words).isEmpty
         }) { return true }
         if target.count <= 3 { return false }
         return 5 * orderedAgreement(target, in: words) >= 4 * target.count
@@ -348,8 +406,18 @@ actor ConversationOverlapVerifier {
         "could", "from", "have", "here", "into", "just", "like", "more", "only", "should", "some", "than", "that", "them",
         "then", "there", "these", "they", "this", "those", "very", "want", "what", "when", "where", "which", "will", "with", "would", "your"]
 
-    private static func isDistinguishing(_ word: String) -> Bool {
-        word.count >= 3 && !commonWords.contains(word)
+    private static let ordinals: Set<String> = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+        "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth",
+        "eighteenth", "nineteenth", "twentieth"]
+
+    private static func isQuantity(_ word: String) -> Bool {
+        ordinals.contains(word) || ((1...8).contains(word.utf8.count) && word.utf8.allSatisfy { (48...57).contains($0) })
+    }
+
+    private static func hasDistinctiveWords(_ run: [String]) -> Bool {
+        let content = Set(run.filter { $0.count >= 3 && $0.contains(where: { $0.isLetter }) &&
+            !commonWords.contains($0) && !isQuantity($0) })
+        return content.count >= 2 || (content.count == 1 && run.contains { $0.count >= 2 && isQuantity($0) })
     }
 }
 
