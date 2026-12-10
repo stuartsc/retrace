@@ -1,8 +1,9 @@
 import unittest
 
 from verify_signed_bundle import (
-    COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
-    combined_reader_changes, coverage_update_sources, latency_update_sources, live_repair_update_sources,
+    CONVERSATION_OVERLAP_SOURCES, COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
+    combined_reader_changes, conversation_overlap_update_sources, coverage_update_sources, latency_update_sources,
+    live_repair_update_sources,
 )
 
 
@@ -15,6 +16,14 @@ class NativeLiveUpdateTests(unittest.TestCase):
                       [*expected, "Package.resolved"], [*expected, "scripts/audio_worker/worker.py"]):
             with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "outside the verified"):
                 live_repair_update_sources(paths)
+
+    def testConversationOverlapRequiresTheExactReviewScope(self):
+        readers = sorted(CONVERSATION_OVERLAP_SOURCES)
+        self.assertEqual(conversation_overlap_update_sources(readers + ["Database/Tests/Overlap.swift"]), readers)
+        for paths in (readers[:-1], readers[1:], readers + ["Database/Migrations/V99_New.swift"],
+                      readers + ["App/LiveTranscriptionController.swift"], readers + ["Package.resolved"]):
+            with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "reader scope"):
+                conversation_overlap_update_sources(paths)
 
     def testCleanLiveRepairRequiresExactFrozenSourceAndProduct(self):
         sources = sorted(LIVE_REPAIR_REQUIRED)

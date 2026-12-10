@@ -76,8 +76,11 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.receipt_path.write_text(json.dumps(self.receipt))
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
-    def december_pair(self, native=False, coverage=False, live_repair=False):
-        if live_repair:
+    def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False):
+        if overlap:
+            older, newer = installer.LIVE_REPAIR_BUILD, installer.CONVERSATION_OVERLAP_BUILD
+            old_pins, new_pins = installer.LIVE_REPAIR_RELEASES, installer.CONVERSATION_OVERLAP_RELEASES
+        elif live_repair:
             older, newer = "2612.9.1", installer.LIVE_REPAIR_BUILD
             old_pins, new_pins = installer.COVERAGE_RELEASES, installer.LIVE_REPAIR_RELEASES
         elif coverage:
@@ -103,14 +106,15 @@ class LiveReaderInstallTests(unittest.TestCase):
                             installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
                             installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
                             candidateInfoPlistSHA256=new[2])
-        if coverage or live_repair:
+        if coverage or live_repair or overlap:
             worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
             self.receipt.update(compatiblePredecessorBuild=older,
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
-            if live_repair:
+            if live_repair or overlap:
+                sources = installer.CONVERSATION_OVERLAP_SOURCES if overlap else installer.LIVE_REPAIR_REQUIRED
                 self.receipt.update(packagingMethod=installer.LIVE_REPAIR_PACKAGING, cleanBuildReceiptSHA256="7" * 64,
-                                    changedProductionSources=sorted(installer.LIVE_REPAIR_REQUIRED))
+                                    changedProductionSources=sorted(sources))
             else:
                 self.receipt.update(packagingMethod="clean_optimised_swiftpm_build",
                                     changedProductionSources=sorted(installer.COVERAGE_DECODING))
@@ -282,6 +286,21 @@ class LiveReaderInstallTests(unittest.TestCase):
         for change in ({"installedExecutableAtPreparationSHA256": "4" * 64}, {"packagedBinarySHA256": "5" * 64},
                        {"cleanBuildReceiptSHA256": None}, {"changedProductionSources": ["App/Other.swift"]},
                        {"packagingMethod": "verified_incremental_optimised_swiftpm_plan"}):
+            self.receipt_path.write_text(json.dumps({**self.receipt, **change}))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):
+                installer.read_receipt(self.receipt_path)
+
+    def testConversationOverlapPinsTheCleanBuildAndCompatibleReaderPair(self):
+        self.december_pair(overlap=True)
+        self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+        for change in (
+            {"installedBuildAtPreparation": "2612.9.1"},
+            {"installedInfoPlistAtPreparationSHA256": "4" * 64},
+            {"packagedBinarySHA256": "5" * 64},
+            {"cleanBuildReceiptSHA256": None},
+            {"changedProductionSources": self.receipt["changedProductionSources"][1:]},
+            {"changedProductionSources": ["App/Other.swift", *self.receipt["changedProductionSources"]]},
+        ):
             self.receipt_path.write_text(json.dumps({**self.receipt, **change}))
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):
                 installer.read_receipt(self.receipt_path)

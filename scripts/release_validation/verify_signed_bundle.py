@@ -123,6 +123,41 @@ LIVE_REPAIR_SOURCES = LIVE_REPAIR_REQUIRED | {
     "App/ResourceProcessingPolicy.swift", "UI/ViewModels/LiveConversationModel.swift",
 }
 LIVE_REPAIR_PACKAGING = "clean_optimised_swiftpm_build"
+CONVERSATION_OVERLAP_BUILD = "2612.10.2"
+CONVERSATION_OVERLAP_SOURCES = OVERLAP_READERS | {
+    "App/AppCoordinator.swift", "App/BackgroundProcessingGovernor.swift", "App/ConversationOverlapVerifier.swift",
+    "App/ServiceContainer.swift", "App/TimelineMarkerService.swift", "App/TranscriptPreparation.swift",
+    "App/VoiceMarkers/MarkerAudioMediaService.swift", "Database/Queries/ConversationAudioLineage.swift",
+    "Processing/Audio/WhisperCppTranscriptionService.swift", "Shared/Models/ConversationOverlapEvidence.swift",
+    "Shared/Protocols/BackgroundProcessingProtocol.swift", "Storage/Audio/ExactAudioDecoder.swift",
+    "UI/ViewModels/LiveContextWorkspaceModel.swift", "UI/Views/Dashboard/ConversationReadingView.swift",
+}
+
+
+def conversation_overlap_update_sources(changes):
+    supporting = ("docs/", "Database/Tests/", "UI/Tests/", "App/Tests/",
+                  "scripts/release_validation/", "scripts/live_preview_benchmark/")
+    native = sorted(path for path in set(changes) - {"README.md", "CHANGELOG.md", "AGENTS.md"}
+                    if not path.startswith(supporting))
+    require(set(native) == CONVERSATION_OVERLAP_SOURCES,
+            "The Conversation overlap repair changes a file outside the verified reader scope")
+    return native
+
+
+def check_conversation_overlap_predecessor(repo, commit, installed, binary_and_plist):
+    receipt = json.loads(tracked_bytes(repo, "3f46961027037ad03ca17ad44fce105a02efebc2",
+                                       "docs/fixtures/release-validation/live-repair-2612.10.1-signing.json"))
+    info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
+    source = receipt["sourceCommit"]
+    require(info["CFBundleVersion"] == LIVE_REPAIR_BUILD
+            and info["RetraceSourceCommit"] == info["RetraceBuildGitRevision"] == source
+            and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
+            "The Conversation overlap repair requires the exact signed 2612.10.1 app")
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", source, commit)
+    paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", source, commit, raw=True)
+    native = conversation_overlap_update_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
+    return {"compatiblePredecessorBuild": info["CFBundleVersion"], "changedProductionSources": native,
+            "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
 
 
 def live_repair_update_sources(changes):
@@ -388,7 +423,7 @@ def main():
     p.add_argument("--commit", required=True, help="Full independently recorded Git SHA")
     p.add_argument("--binary-sha256", required=True, help="Independently recorded raw clean-build product hash")
     p.add_argument("--release-log", required=True, type=Path)
-    p.add_argument("--clean-build-receipt", type=Path, help="Verified clean SwiftPM build for the Live repair")
+    p.add_argument("--clean-build-receipt", type=Path, help="Verified clean SwiftPM build for the selected repair")
     p.add_argument("--installed", type=Path, default=Path("/Applications/Retrace.app"))
     p.add_argument("--sparkle-archive", type=Path)
     p.add_argument("--preview-model", type=Path, help="Existing, checksum-pinned tiny model for the optional local preview")
@@ -424,16 +459,22 @@ def main():
     installed_proof = designated_requirement(a.installed)
     installed_before = (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist"))
     native_updates = None
-    if a.local_build_version in ("2612.8.2", "2612.9.1", LIVE_REPAIR_BUILD):
+    predecessor_checks = {"2612.8.2": check_latency_predecessor, "2612.9.1": check_coverage_predecessor,
+                          LIVE_REPAIR_BUILD: check_live_repair_predecessor,
+                          CONVERSATION_OVERLAP_BUILD: check_conversation_overlap_predecessor}
+    if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
-        check_prior = {"2612.8.2": check_latency_predecessor, "2612.9.1": check_coverage_predecessor,
-                       LIVE_REPAIR_BUILD: check_live_repair_predecessor}[a.local_build_version]
+        check_prior = predecessor_checks[a.local_build_version]
         native_updates = check_prior(repo, expected, a.installed, installed_before)
     build = None
-    if a.local_build_version == LIVE_REPAIR_BUILD:
-        require(a.clean_build_receipt, "Provide the exact clean build receipt for this Live repair")
+    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD):
+        require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build = json.loads(a.clean_build_receipt.read_bytes())
         check_live_repair_build(build, expected, a.binary_sha256, sha(logs), native_updates["changedProductionSources"])
+        if a.local_build_version == CONVERSATION_OVERLAP_BUILD:
+            require(build.get("exit") == 0 and build.get("firstPartyArtifactsReused") is False
+                    and build.get("packageLockSHA256") == sha(tracked_bytes(repo, expected, "Package.resolved")),
+                    "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))
     perms = plistlib.loads(tracked_bytes(repo, expected, "UI/Retrace.entitlements"))
     require(all(isinstance(info.get(key), str) and info[key].strip() for key in USAGE) and

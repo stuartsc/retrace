@@ -17,6 +17,7 @@ import tempfile
 from contextlib import closing
 
 from verify_signed_bundle import (
+    CONVERSATION_OVERLAP_BUILD, CONVERSATION_OVERLAP_SOURCES,
     COVERAGE_DECODING, COVERAGE_SOURCES, LIVE_SCHEDULER_SOURCE, OVERLAP_READERS,
     LIVE_REPAIR_BUILD, LIVE_REPAIR_PACKAGING, LIVE_REPAIR_REQUIRED, LIVE_REPAIR_SOURCES,
     designated_requirement, digest, rename_exclusive, require, run, signature,
@@ -56,6 +57,7 @@ LIVE_REPAIR_RELEASES = {
                   "6475152df5bb7594b3d8fe5c1f1e426997bc5bac73fd48e9b799f6923bb5161c",
                   "ac22125a0324751b6750bd9a930e9299dc9220ad9048abe96b814612bb18f640"),
 }
+CONVERSATION_OVERLAP_RELEASES = {}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -73,17 +75,23 @@ def read_receipt(path):
     older = receipt.get("installedBuildAtPreparation")
     predecessor = (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
-    if version == LIVE_REPAIR_BUILD:
+    if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD):
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")
-        pinned = (older == "2612.9.1" and predecessor == COVERAGE_RELEASES[older]
-                  and candidate == LIVE_REPAIR_RELEASES.get(version)
+        overlap = version == CONVERSATION_OVERLAP_BUILD
+        old_version, old_pins, new_pins = (
+            (LIVE_REPAIR_BUILD, LIVE_REPAIR_RELEASES, CONVERSATION_OVERLAP_RELEASES) if overlap else
+            ("2612.9.1", COVERAGE_RELEASES, LIVE_REPAIR_RELEASES)
+        )
+        required, allowed = ((CONVERSATION_OVERLAP_SOURCES, CONVERSATION_OVERLAP_SOURCES) if overlap else
+                             (LIVE_REPAIR_REQUIRED, LIVE_REPAIR_SOURCES))
+        pinned = (older == old_version and predecessor == old_pins[older] and candidate == new_pins.get(version)
                   and receipt.get("compatiblePredecessorBuild") == older
                   and receipt.get("packagingMethod") == LIVE_REPAIR_PACKAGING
                   and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("cleanBuildReceiptSHA256")))
                   and isinstance(sources, list) and all(isinstance(path, str) for path in sources)
-                  and sources == sorted(set(sources)) and LIVE_REPAIR_REQUIRED <= set(sources) <= LIVE_REPAIR_SOURCES
+                  and sources == sorted(set(sources)) and required <= set(sources) <= allowed
                   and isinstance(worker, dict) and receipt.get("predecessorWorkerManifestSHA256")
                   == worker.get("manifestSHA256") == "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
                   and isinstance(preview, dict) and preview.get("defaultEnabled") is True
