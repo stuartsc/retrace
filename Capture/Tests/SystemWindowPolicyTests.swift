@@ -29,8 +29,8 @@ final class SystemWindowPolicyTests: XCTestCase {
     func testWindowServerChromeIsNotAPrivacyRedaction() async throws {
         let windows = [entry(5, pid: windowServerPID, owner: "Window Server", layer: 25),
                        entry(6, pid: windowServerPID, owner: "Window Server", layer: Int(Int32.max) - 17)]
-        let policy = try XCTUnwrap(await source().computeWindowPolicy(config: rules, displayBounds: display,
-                                                                      windowList: windows))
+        let result = await source().computeWindowPolicy(config: rules, displayBounds: display, windowList: windows)
+        let policy = try XCTUnwrap(result)
         XCTAssertTrue(policy.redactedWindowIDs.isEmpty, "system chrome must not mark the frame redacted")
         XCTAssertTrue(policy.redactionWindowOrder.isEmpty)
         // Still never composited into retained pixels.
@@ -41,8 +41,8 @@ final class SystemWindowPolicyTests: XCTestCase {
         let windows = [entry(7, pid: windowServerPID, owner: "Window Server", layer: 0),
                        entry(8, pid: impostorPID, owner: "Window Server", layer: 25),
                        entry(9, pid: impostorPID, owner: "Mystery", layer: 0)]
-        let policy = try XCTUnwrap(await source().computeWindowPolicy(config: rules, displayBounds: display,
-                                                                      windowList: windows))
+        let result = await source().computeWindowPolicy(config: rules, displayBounds: display, windowList: windows)
+        let policy = try XCTUnwrap(result)
         XCTAssertEqual(policy.redactedWindowIDs, [7, 8, 9], "unknown owners stay fail-closed")
         XCTAssertTrue(policy.permitted.isEmpty)
     }
