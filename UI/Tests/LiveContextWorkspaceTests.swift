@@ -560,7 +560,7 @@ final class LiveContextWorkspaceTests: XCTestCase {
         XCTAssertNotEqual(originals[0].bytes, originals[1].bytes)
 
         func assertHistory(lineage: ConversationAudioLineage, catalogue: ContextDatabase, markers: TimelineMarkerService,
-                           statuses: [String], expected: [String]) async throws {
+                           statuses: [String], expected: [String], needsVerification: Bool = false) async throws {
             let reader = LiveAudioContextReader(database: database)
             addTeardownBlock { await reader.close() }
             let playbackMedia = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
@@ -572,6 +572,11 @@ final class LiveContextWorkspaceTests: XCTestCase {
                    let restored = try await catalogue.conversationRecordingAnchors(lineage.missingRecordingRequests(for: rows))
                    anchors.merge(restored) { current, _ in current }
                    return (store, anchors)
+               }, verifyConversationOverlap: { candidate in
+                   // The model integration supplies a deterministic receipt. The
+                   // separate App verifier tests exercise the recognition boundary.
+                   ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+                       checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive)
                })
             model.setActive(true)
             defer { model.setActive(false) }
@@ -582,9 +587,18 @@ final class LiveContextWorkspaceTests: XCTestCase {
             XCTAssertEqual(model.transcripts.map(\.transcriptStatus), statuses)
             XCTAssertFalse(model.canLoadOlder)
             XCTAssertEqual(model.transcripts.map(\.audioPath), originals.reversed().map(\.manifest.relativePath))
+            if needsVerification {
+                let unverified = model.conversationReading.rows(live: [])
+                XCTAssertEqual(unverified.map(\.text), model.transcripts.map(\.text))
+                let pinned = try XCTUnwrap(unverified.first?.id)
+                model.noteReadingPosition(pinned)
+                model.noteVisibleConversationPassage(pinned, visible: true)
+                try await waitForWorkspace { model.conversationReading.rows(live: []).map(\.text) == expected }
+                XCTAssertEqual(model.conversationReading.rows(live: []).first?.id, pinned)
+            }
             let rows = model.conversationReading.rows(live: [])
             XCTAssertEqual(rows.map(\.text), expected)
-            if statuses == ["pending", "pending"] {
+            if !needsVerification {
                 let alternate = try XCTUnwrap(rows.first?.alternatives.first)
                 XCTAssertEqual(alternate.otherEnding, "mat.")
                 XCTAssertEqual(alternate.passage.text, lateText)
@@ -620,7 +634,7 @@ final class LiveContextWorkspaceTests: XCTestCase {
         addTeardownBlock { try await reopenedMarkers.close() }
         try await reopened.initialize()
         try await assertHistory(lineage: ConversationAudioLineage(), catalogue: reopened, markers: reopenedMarkers,
-                                statuses: ["pending", "pending"], expected: [earlyText])
+                                statuses: ["pending", "pending"], expected: ["mat.", earlyText], needsVerification: true)
 
         let continuation = "Take the striped umbrella."
         let pending = try await writer.getUntranscribedBatches()
@@ -635,9 +649,178 @@ final class LiveContextWorkspaceTests: XCTestCase {
             XCTAssertTrue(completed)
         }
         try await assertHistory(lineage: ConversationAudioLineage(), catalogue: reopened, markers: reopenedMarkers,
-                                statuses: ["needs_review", "transcribed"], expected: [continuation, earlyText])
+                                statuses: ["needs_review", "transcribed"], expected: ["mat. " + continuation, earlyText], needsVerification: true)
     }
     #endif
+
+    func testOverlapWorkStartsAtVisibleRowsAndCachesNegativeResults() async throws {
+        let older = try overlapFixture(firstID: 1, offset: -160)
+        let newer = try overlapFixture(firstID: 3, offset: -60, store: older.store)
+        let rows = newer.rows + older.rows
+        let anchors = older.anchors.merging(newer.anchors) { first, _ in first }
+        let requests = LiveContextReadGate()
+        addTeardownBlock { await requests.open() }
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in .init(entries: rows, nextCursor: nil) },
+            loadScreens: { _ in .init(rows: [], hasMore: false) },
+            readConversationSources: { _ in (older.store, anchors) }, verifyConversationOverlap: { candidate in
+                XCTAssertEqual(candidate.earlierRowID, older.rows.last?.id)
+                await requests.wait()
+                return nil
+            })
+        model.setActive(true)
+        defer { model.setActive(false) }
+        await model.refresh(now: now)
+        XCTAssertEqual(model.conversationReading.overlapCandidates.count, 2)
+        XCTAssertEqual(model.conversationReading.rows(live: []).map(\.text), rows.map(\.text))
+        try await Task.sleep(for: .milliseconds(120))
+        let idleCalls = await requests.attempts
+        XCTAssertEqual(idleCalls, 0)
+        let olderID = try XCTUnwrap(model.conversationReading.recordingPassageIDs[older.rows[0].id])
+        model.noteVisibleConversationPassage(olderID, visible: true)
+        try await waitForWorkspace { await requests.attempts == 1 }
+        let originalReading = model.conversationReading
+        model.pauseFollowing()
+        await model.refresh(now: now.addingTimeInterval(8))
+        XCTAssertTrue(model.conversationReading === originalReading, "A pending check must not block or rebuild saved words")
+        await requests.open()
+        model.noteVisibleConversationPassage(olderID, visible: true)
+        for tick in 2...4 { await model.refresh(now: now.addingTimeInterval(Double(tick * 8))) }
+        try await Task.sleep(for: .milliseconds(120))
+        let total = await requests.attempts
+        XCTAssertEqual(total, 1)
+        XCTAssertTrue(model.conversationReading === originalReading, "A completed negative must keep both readings visible")
+    }
+
+    func testAnOffscreenOrRevisedPairCannotPublishItsHeldProof() async throws {
+        let fixture = try overlapFixture(firstID: 1, offset: -60)
+        let revision = AudioTranscription(id: fixture.rows[0].id, sessionID: nil, text: "The umbrella is on the shelf.",
+            startTime: fixture.rows[0].startTime, endTime: fixture.rows[0].endTime, source: .microphone,
+            confidence: nil, createdAt: fixture.rows[0].createdAt, audioPath: fixture.rows[0].audioPath,
+            batchAudioPath: fixture.rows[0].batchAudioPath)
+        for hide in [true, false] {
+            let requests = LiveContextReadGate(), finish = LiveContextReadGate(), loads = LiveContextReadCounter()
+            addTeardownBlock { await requests.open(); await finish.open() }
+            let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in
+                let load = await loads.recordAndReturn()
+                return .init(entries: load == 1 ? fixture.rows : [revision, fixture.rows[1]], nextCursor: nil)
+            }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readConversationSources: { _ in (fixture.store, fixture.anchors) },
+               verifyConversationOverlap: { candidate in
+                   await requests.wait()
+                   XCTAssertTrue(Task.isCancelled, "A departed or revised row must cancel the pending verifier")
+                   await finish.open()
+                   return ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+                       checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive)
+               })
+            model.setActive(true)
+            await model.refresh(now: now)
+            let id = try XCTUnwrap(model.conversationReading.recordingPassageIDs[fixture.rows[0].id])
+            model.noteVisibleConversationPassage(id, visible: true)
+            try await waitForWorkspace { await requests.attempts == 1 }
+            if hide { model.setActive(false) }
+            else { await model.refresh(now: now.addingTimeInterval(8)) }
+            let current = model.conversationReading
+            await requests.open()
+            await finish.wait()
+            await Task.yield()
+            XCTAssertTrue(model.conversationReading === current)
+            XCTAssertEqual(model.conversationReading.rows(live: []).map(\.text),
+                           hide ? fixture.rows.map(\.text) : [revision.text, fixture.rows[1].text])
+            model.setActive(false)
+        }
+    }
+
+    func testVisibleVerificationResumesAfterSpeechPreemptionWithoutAnotherHistoryRead() async throws {
+        let fixture = try overlapFixture(firstID: 1, offset: -60)
+        let requests = LiveContextReadCounter(), reads = LiveContextReadCounter()
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in
+            await reads.record()
+            return .init(entries: fixture.rows, nextCursor: nil)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readConversationSources: { _ in (fixture.store, fixture.anchors) },
+           verifyConversationOverlap: { candidate in
+               if await requests.recordAndReturn() == 1 { throw CancellationError() }
+               return ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+                   checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive)
+           })
+        model.setActive(true)
+        defer { model.setActive(false) }
+        await model.refresh(now: now)
+        let pinned = try XCTUnwrap(model.conversationReading.recordingPassageIDs[fixture.rows[0].id])
+        model.noteReadingPosition(pinned)
+        model.pauseFollowing()
+        let started = ContinuousClock.now
+        model.noteVisibleConversationPassage(pinned, visible: true)
+        try await waitForWorkspace { await requests.count == 1 }
+        XCTAssertEqual(model.conversationReading.rows(live: []).map(\.text), fixture.rows.map(\.text))
+        try await waitForWorkspace(timeout: .seconds(8)) {
+            model.conversationReading.rows(live: []).first?.text == "Bring a scarf."
+        }
+        let elapsed = started.duration(to: .now)
+        let count = await reads.count
+        XCTAssertGreaterThanOrEqual(elapsed, .seconds(3))
+        XCTAssertEqual(count, 1, "The quiet retry should not read the saved transcript again")
+        XCTAssertEqual(model.pinnedReadingID, pinned)
+        XCTAssertEqual(model.conversationReading.recordingPassageIDs[fixture.rows[0].id], pinned)
+        print("Visible Conversation resumed after pre-emption in \(elapsed) without a new history read")
+    }
+
+    func testUnchangedHeadAndSpeakerPollsPreserveTheReadingAcrossEightThousandRows() async throws {
+        let history: [AudioTranscription] = (0..<8_000).map { index in
+            let offset = -Double(index) * 18 - 20
+            return row(id: Int64(index) + 1, text: "Authored passage \(index)", offset: offset)
+        }
+        let reads = LiveContextReadCounter()
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in
+            let read = await reads.recordAndReturn()
+            return .init(entries: read == 1 ? history : Array(history.prefix(100)), nextCursor: nil)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) })
+        model.setActive(true)
+        defer { model.setActive(false) }
+        await model.refresh(now: now)
+        let pinned = try XCTUnwrap(model.conversationReading.recordingPassageIDs[history[4_000].id])
+        model.noteReadingPosition(pinned)
+        model.pauseFollowing()
+        let snapshot = model.conversationReading, revision = model.transcriptRevision
+        let start = ContinuousClock.now
+        for tick in 1...10 { await model.refresh(now: now.addingTimeInterval(Double(tick * 8))) }
+        let elapsed = start.duration(to: ContinuousClock.now)
+        XCTAssertTrue(model.conversationReading === snapshot)
+        XCTAssertEqual(model.transcriptRevision, revision)
+        XCTAssertEqual(model.transcripts.count, 8_000)
+        XCTAssertEqual(model.pinnedReadingID, pinned)
+        print("Ten unchanged polls across 8,000 retained rows: \(elapsed)")
+    }
+
+    func testWholeOriginalPromotionKeepsPinnedSlotFromAnExcerpt() async throws {
+        let fixture = try overlapFixture(firstID: 1, offset: -60)
+        let prior = fixture.rows[1], entire = try XCTUnwrap(fixture.anchors[prior.id])
+        let raw = AudioTranscription(id: prior.id, sessionID: nil, text: "A shorter draft.", startTime: prior.startTime,
+            endTime: prior.endTime, source: .microphone, confidence: nil, createdAt: prior.createdAt, audioPath: prior.audioPath,
+            transcriptStatus: "pending", qualityFlags: AudioPreparationMetadata.windowedExcerpt)
+        let preview = try XCTUnwrap(ConversationAudioAnchor(storeID: fixture.store, source: .microphone, identity: entire.identity,
+            samples: 112_000..<184_000, requiresExactPreviewRange: true))
+        let promoted = AudioTranscription(id: 93, sessionID: nil, text: "All the words from the original are available.",
+            startTime: prior.startTime, endTime: prior.endTime, source: .microphone, confidence: nil, createdAt: now,
+            audioPath: prior.audioPath, batchAudioPath: prior.batchAudioPath)
+        let reads = LiveContextReadCounter()
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in
+            let read = await reads.recordAndReturn()
+            return .init(entries: [read == 1 ? raw : promoted], nextCursor: nil)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readConversationSources: { rows in
+            let id = rows[0].id
+            return (fixture.store, [id: id == raw.id ? preview : entire])
+        })
+        model.setActive(true)
+        defer { model.setActive(false) }
+        await model.refresh(now: now)
+        let pinned = try XCTUnwrap(model.conversationReading.recordingPassageIDs[raw.id])
+        model.noteReadingPosition(pinned)
+        model.selectAudio(raw)
+        await model.refresh(now: now.addingTimeInterval(8))
+        XCTAssertEqual(model.transcripts, [promoted])
+        XCTAssertEqual(model.selectedAudio, promoted)
+        XCTAssertEqual(model.conversationReading.recordingPassageIDs[promoted.id], pinned)
+        XCTAssertEqual(model.pinnedReadingID, pinned)
+    }
 
     func testScopedSQLiteScreenMutationPreservesPinnedTranscriptIdentityAndInterval() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("live-scoped-mutation-\(UUID())")
@@ -1078,7 +1261,41 @@ final class LiveContextWorkspaceTests: XCTestCase {
             endTime: now.addingTimeInterval(offset + 3), source: .microphone, confidence: nil,
             createdAt: now, transcriptStatus: text.isEmpty ? "pending" : "transcribed")
     }
+
+    private func overlapFixture(firstID: Int64, offset: TimeInterval, store: UUID = UUID()) throws
+        -> (store: UUID, rows: [AudioTranscription], anchors: [Int64: ConversationAudioAnchor]) {
+        let origin = now.addingTimeInterval(offset), generation = UUID(), continuity = UUID()
+        let texts = ["Find the new lantern beside the garden gate.", "Beside the garden gate. Bring a scarf."]
+        var rows: [AudioTranscription] = [], anchors: [Int64: ConversationAudioAnchor] = [:]
+        for (index, text) in texts.enumerated() {
+            let start = origin.addingTimeInterval(Double(index * 10)), id = firstID + Int64(index)
+            let samples = Int64(index * 160_000)..<Int64(index * 160_000 + 240_000)
+            let path = "audio/authored-\(id).m4a"
+            let row = AudioTranscription(id: id, sessionID: nil, text: text, startTime: start,
+                endTime: start.addingTimeInterval(15), source: .microphone, confidence: nil, createdAt: start,
+                audioPath: path, batchAudioPath: path)
+            let identity = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
+                startSample: samples.lowerBound, sampleCount: 240_000, sampleRate: 16_000, approximateOrigin: origin)
+            anchors[id] = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: identity,
+                                                              samples: samples, recognisedRanges: []))
+            rows.append(row)
+        }
+        return (store, rows.reversed(), anchors)
+    }
+
+    private func waitForWorkspace(timeout: Duration = .seconds(3), file: StaticString = #filePath, line: UInt = #line,
+                                  _ condition: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Conversation workspace condition timed out", file: file, line: line)
+        throw WorkspaceTestFailure.conditionTimedOut
+    }
 }
+
+private enum WorkspaceTestFailure: Error { case conditionTimedOut }
 
 private actor LiveContextReadCounter {
     private(set) var count = 0

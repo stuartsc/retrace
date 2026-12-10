@@ -125,10 +125,18 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private var eventRefreshID = UUID()
     private var eventRefreshPending = false
 
-    @Published private(set) var transcripts: [AudioTranscription] = []
+    @Published private(set) var transcripts: [AudioTranscription] = [] {
+        didSet {
+            transcriptIndices = Dictionary(transcripts.indices.map { (transcripts[$0].id, $0) },
+                                           uniquingKeysWith: { first, _ in first })
+            retainedAudioPaths = Set(transcripts.compactMap(\.audioPath))
+        }
+    }
+    private var transcriptIndices: [Int64: Int] = [:]
+    private var retainedAudioPaths: Set<String> = []
     @Published private(set) var speakers: [CompanionSpeakerPresentation] = []
     @Published private(set) var transcriptFeed = LiveTranscriptFeed()
-    private(set) var conversationReading = ConversationReading()
+    @Published private(set) var conversationReading = ConversationReading()
     private var conversationAnchors: [Int64: ConversationAudioAnchor] = [:]
     private(set) var pinnedReadingID: String?
     /// Navigation metadata only. A mutation removes text, playback and screen
@@ -156,13 +164,19 @@ final class LiveContextWorkspaceModel: ObservableObject {
         }
 
         func isSuccessor(_ row: AudioTranscription, _ current: ConversationAudioAnchor?) -> Bool {
-            guard let anchor, let current, row.source == source, row.transcriptionPass >= pass else { return false }
+            guard let anchor, let current, row.source == source, row.transcriptionPass >= pass,
+                  let file, row.audioPath == file else { return false }
             let lhs = anchor.identity, rhs = current.identity
-            return anchor.storeID == current.storeID && anchor.source == current.source &&
+            guard anchor.storeID == current.storeID && anchor.source == current.source &&
                 lhs.recordingGeneration == rhs.recordingGeneration && lhs.continuityID == rhs.continuityID &&
                 lhs.sampleRate == rhs.sampleRate && lhs.startSample == rhs.startSample && lhs.sampleCount == rhs.sampleCount &&
-                PreparedTranscriptProjection.sameClockOrigin(lhs.approximateOrigin, rhs.approximateOrigin) &&
-                anchor.samples == current.samples
+                PreparedTranscriptProjection.sameClockOrigin(lhs.approximateOrigin, rhs.approximateOrigin) else { return false }
+            if anchor.samples == current.samples { return true }
+            // A provisional excerpt can acquire the full original's words. Only
+            // the same canonical original and its complete bounds own the slot.
+            return anchor.requiresExactPreviewRange && !current.requiresExactPreviewRange &&
+                batch == nil && row.batchAudioPath == file && row.startTime == start && row.endTime == end &&
+                current.samples == rhs.startSample..<(rhs.startSample + rhs.sampleCount)
         }
     }
 
@@ -176,7 +190,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private var restoredPassageIDs: [Int64: String] = [:]
     private var pinnedStoreID: UUID?
     func noteReadingPosition(_ value: String?) {
-        if let value { pinnedReadingID = value }
+        if let value, pinnedReadingID != value {
+            pinnedReadingID = value
+            scheduleOverlapVerification()
+        }
     }
     var transcriptItems: [LiveTranscriptItem] { transcriptFeed.items }
     @Published private(set) var isFindingEarlierSavedWords = false
@@ -238,6 +255,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private var hasPublishedTranscript = false
     private var needsResumeValidation = false
     private var recordingReferences: [V23TranscriptReference] = []
+    private var retryHeadReferences = false
+    private var projectedInterval: DateInterval?
     /// Keep only the identity needed to reread a corrected job outside the newest page.
     private struct PendingSpeakerRead {
         let store: UUID
@@ -250,6 +269,22 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private let recordOlderPage: @Sendable (Int, Bool) async -> Void
     private let referenceRecordings: @Sendable ([AudioTranscription]) async throws -> [V23TranscriptReference]
     private let readConversationSources: @Sendable ([AudioTranscription]) async throws -> (UUID?, [Int64: ConversationAudioAnchor])
+    private let verifyConversationOverlap: (@Sendable (ConversationOverlapCandidate) async throws -> ConversationOverlapProof?)?
+    private enum OverlapResult {
+        case verified(ConversationOverlapProof)
+        case rejected
+        case deferred(attempts: Int, retryAfter: ContinuousClock.Instant, waitsForCapacity: Bool)
+
+        var proof: ConversationOverlapProof? {
+            if case .verified(let proof) = self { return proof }
+            return nil
+        }
+    }
+    private var visibleConversationPassages: [String] = []
+    private var overlapResults: [(candidate: ConversationOverlapCandidate, result: OverlapResult)] = []
+    private var overlapVerification: (id: UUID, candidate: ConversationOverlapCandidate, task: Task<Void, Never>)?
+    private var overlapRetry: (deadline: ContinuousClock.Instant, task: Task<Void, Never>)?
+    private var overlapAwaitingHead = false
 
     var selectedAudio: AudioTranscription? { selectedExternalAudio ?? transcripts.first { $0.id == selectedAudioID } }
     var selectedScreen: DashboardScreenshotRow? { screens.first { $0.id == selectedScreenID } }
@@ -281,7 +316,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
          readConversationSources: (@Sendable ([AudioTranscription]) async throws -> (UUID, [Int64: ConversationAudioAnchor]))? = nil,
          recordOlderPage: @escaping @Sendable (Int, Bool) async -> Void = { _, _ in },
          conversation: LiveConversationModel? = nil,
-         readPreparationStatus: @escaping @Sendable () async -> AudioPreparationStatus? = { nil }) {
+         readPreparationStatus: @escaping @Sendable () async -> AudioPreparationStatus? = { nil },
+         verifyConversationOverlap: (@Sendable (ConversationOverlapCandidate) async throws -> ConversationOverlapProof?)? = nil) {
         self.loadAudio = loadAudio
         self.loadScreens = loadScreens
         self.readEntry = readEntry
@@ -295,12 +331,15 @@ final class LiveContextWorkspaceModel: ObservableObject {
         self.recordOlderPage = recordOlderPage
         self.conversation = conversation ?? LiveConversationModel()
         self.readPreparationStatus = readPreparationStatus
+        self.verifyConversationOverlap = verifyConversationOverlap
     }
 
     deinit {
         eventRefreshTask?.cancel()
         earlierWordsTask?.cancel()
         task?.cancel()
+        overlapVerification?.task.cancel()
+        overlapRetry?.task.cancel()
         if let observationID { observationOwner?.removeInvalidationObserver(observationID) }
         if let speakerObservationID { speakerObservationOwner?.removeSpeakerChangeObserver(speakerObservationID) }
     }
@@ -344,7 +383,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
                recordCaptionAction: { action in
                    try? await coordinator.recordMetricEvent(metricType: .liveCaptions, metadata: action)
                }),
-              readPreparationStatus: { await coordinator.audioPreparationStatus() })
+              readPreparationStatus: { await coordinator.audioPreparationStatus() },
+              verifyConversationOverlap: { try await coordinator.verifyConversationOverlap($0) })
     }
 
     func refreshPreparationStatus() async {
@@ -388,6 +428,9 @@ final class LiveContextWorkspaceModel: ObservableObject {
         active = value
         presentationReady = false
         if !value {
+            let hadProofs = overlapResults.contains { $0.result.proof != nil }
+            clearOverlapVerification()
+            if hadProofs { projectConversation() }
             conversation.setActive(false)
             eventRefreshTask?.cancel()
             eventRefreshTask = nil
@@ -431,6 +474,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
         selectedScreenID = nil
         screens = []
         invalidate(clear: false)
+        scheduleOverlapVerification()
     }
 
     func selectTurn(_ reference: CompanionTurnReference) async throws {
@@ -464,6 +508,9 @@ final class LiveContextWorkspaceModel: ObservableObject {
         selectedExternalAudio = nil
         selectedScreenID = nil
         hasNewerContent = false
+        overlapAwaitingHead = true
+        overlapVerification?.task.cancel()
+        cancelOverlapRetry()
         invalidate(clear: false)
     }
 
@@ -495,6 +542,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
         earlierWordsTask?.cancel()
         isLoading = active
         if clear {
+            clearOverlapVerification()
             clearPinnedRecovery()
             pinnedStoreID = nil
             presentationReady = false
@@ -506,6 +554,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
             conversationReading = ConversationReading()
             hasPublishedTranscript = false
             recordingReferences = []
+            retryHeadReferences = false
+            projectedInterval = nil
             pendingSpeakerReads = [:]
             audioScanIncomplete = false
             speakerError = nil; turnsTruncated = false; speakerCoverageIncomplete = false
@@ -562,7 +612,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 }
                 return
             }
-            self.interval = window
+            if self.interval != window { self.interval = window }
             // A fresh head reports arrivals without changing a pinned interval,
             // its visible row identities or its pagination cursor.
             let audioWindow: DateInterval
@@ -613,39 +663,57 @@ final class LiveContextWorkspaceModel: ObservableObject {
                             return
                         }
                         self.pinnedStoreID = storeID
-                        if !loadOlder { self.latestTranscriptAt = LiveContextPresentation.latestTranscriptDate(page.entries) }
+                        if !loadOlder {
+                            self.overlapAwaitingHead = false
+                            let latest = LiveContextPresentation.latestTranscriptDate(page.entries)
+                            if self.latestTranscriptAt != latest { self.latestTranscriptAt = latest }
+                        }
+                        var changed = !self.hasPublishedTranscript
                         if loadOlder {
                             self.followingLive = false
-                            let existing = Set(self.transcripts.map(\.id))
-                            let additions = page.entries.filter { !existing.contains($0.id) }
-                            self.transcripts += additions
+                            let additions = page.entries.filter { self.transcriptIndices[$0.id] == nil }
+                            if !additions.isEmpty { self.transcripts += additions; changed = true }
                             proofRows = additions
                             self.nextCursor = page.nextCursor
                             self.audioScanIncomplete = page.scanIncomplete
                         } else if replaceVisible {
-                            self.transcripts = page.entries
-                            self.conversationAnchors.removeAll(keepingCapacity: true)
-                            let retainedIDs = Set(self.transcripts.map(\.id))
-                            self.recordingReferences.removeAll { !retainedIDs.contains($0.rowID) }
-                            proofRows = self.transcripts
+                            if self.transcripts != page.entries {
+                                let priorIndices = self.transcriptIndices
+                                let priorRows = self.transcripts
+                                proofRows = page.entries.filter { row in
+                                    priorIndices[row.id].map { priorRows[$0] != row } ?? true
+                                }
+                                self.transcripts = page.entries
+                                let revisedIDs = Set(proofRows.map(\.id))
+                                self.recordingReferences.removeAll { self.transcriptIndices[$0.rowID] == nil || revisedIDs.contains($0.rowID) }
+                                changed = true
+                            }
+                            let current = anchors.filter { self.transcriptIndices[$0.key] != nil }
+                            if current != self.conversationAnchors { self.conversationAnchors = current; changed = true }
+                            if self.retryHeadReferences { proofRows = page.entries }
                             self.nextCursor = page.nextCursor
                             self.audioScanIncomplete = page.scanIncomplete
                             self.hasNewerContent = false
                         } else {
-                            proofRows = self.refreshPinnedRows(from: page.entries, anchors: anchors)
+                            let revision = self.refreshPinnedRows(from: page.entries, anchors: anchors)
+                            proofRows = revision.rows
+                            changed = changed || revision.changed
                             if let head = page.entries.first,
                                self.transcripts.first.map({ head.startTime >= $0.startTime }) ?? true,
-                               !self.transcripts.contains(where: { $0.id == head.id }),
+                               self.transcriptIndices[head.id] == nil,
                                self.revokedPinnedRows[head.id] == nil,
                                !self.revokedPinnedRows.values.contains(where: { $0.isSuccessor(head, anchors[head.id]) }) {
                                 self.hasNewerContent = true
                             }
                         }
-                        let retained = Set(self.transcripts.map(\.id))
-                        self.conversationAnchors = self.conversationAnchors.filter { retained.contains($0.key) }
-                        self.conversationAnchors.merge(anchors.filter { retained.contains($0.key) }) { _, current in current }
+                        if loadOlder || !replaceVisible {
+                            for (key, anchor) in anchors where self.transcriptIndices[key] != nil && self.conversationAnchors[key] != anchor {
+                                self.conversationAnchors[key] = anchor
+                                changed = true
+                            }
+                        }
                         self.recordAudioReadOutcome(nil)
-                        self.projectTranscript()
+                        if changed || self.speakerProjectionChanged(in: window) { self.projectTranscript() }
                     case .audioUnavailable(let failure):
                         self.recordAudioReadOutcome(failure)
                     case .screens(let page):
@@ -659,7 +727,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
                         self.screenReadRevision &+= 1
                         self.screenError = "Recorded screens could not be read."
                     }
-                    self.presentationReady = true
+                    if !self.presentationReady { self.presentationReady = true }
+                    self.scheduleOverlapVerification()
                 }
             }
             guard self.canPublish(generation: generation, epoch: epoch) else { return }
@@ -672,19 +741,24 @@ final class LiveContextWorkspaceModel: ObservableObject {
             if readSpeakers { do {
                 let page = try await self.loadSpeakers(audioWindow, speakerBefore)
                 guard self.canPublish(generation: generation, epoch: epoch) else { return }
+                let changed: Bool
                 if loadOlder {
                     let existing = Set(self.speakers.map(\.jobID))
-                    self.speakers += page.items.filter { !existing.contains($0.jobID) }
+                    let additions = page.items.filter { !existing.contains($0.jobID) }
+                    changed = !additions.isEmpty
+                    if changed { self.speakers += additions }
                     self.speakerCursor = page.nextCursor
                 } else if replaceVisible {
-                    self.speakers = page.items
+                    changed = self.speakers.count != page.items.count ||
+                        !zip(self.speakers, page.items).allSatisfy(Self.sameSpeaker)
+                    if changed { self.speakers = page.items }
                     self.speakerCursor = page.nextCursor
                 } else {
-                    self.refreshPinnedSpeakers(from: page.items)
+                    changed = self.refreshPinnedSpeakers(from: page.items)
                 }
                 self.speakerCoverageIncomplete = page.incomplete
                 self.speakerError = nil
-                self.projectTranscript()
+                if changed || self.speakerProjectionChanged(in: window) { self.projectTranscript() }
             } catch {
                 guard self.canPublish(generation: generation, epoch: epoch) else { return }
                 self.speakerError = "Saved speaker turns could not be refreshed. Original recordings remain available."
@@ -709,12 +783,18 @@ final class LiveContextWorkspaceModel: ObservableObject {
             // original disclosure. Pending recordings need no deduplication proof.
             proofRows = proofRows.filter { $0.transcriptionPass == 1 && LiveTranscriptFeed.readableWords($0.text) != nil }
             if !proofRows.isEmpty {
-                let proofs = (try? await self.referenceRecordings(proofRows)) ?? []
+                let proofs = try? await self.referenceRecordings(proofRows)
                 guard self.canPublish(generation: generation, epoch: epoch) else { return }
-                let refreshedIDs = Set(proofRows.map(\.id))
-                self.recordingReferences.removeAll { refreshedIDs.contains($0.rowID) }
-                self.recordingReferences += proofs.filter { refreshedIDs.contains($0.rowID) }
-                self.projectTranscript()
+                if !loadOlder && replaceVisible { self.retryHeadReferences = proofs == nil }
+                if let proofs {
+                    let refreshedIDs = Set(proofRows.map(\.id))
+                    let current = proofs.filter { refreshedIDs.contains($0.rowID) }
+                    if self.recordingReferences.filter({ refreshedIDs.contains($0.rowID) }) != current {
+                        self.recordingReferences.removeAll { refreshedIDs.contains($0.rowID) }
+                        self.recordingReferences += current
+                        self.projectTranscript()
+                    }
+                }
             }
             if loadOlder, self.canPublish(generation: generation, epoch: epoch) {
                 await self.recordOlderPage(max(0, self.transcripts.count - countBefore), self.audioError != nil || self.speakerError != nil)
@@ -946,21 +1026,31 @@ final class LiveContextWorkspaceModel: ObservableObject {
         lhs.firstPassText == rhs.firstPassText && lhs.firstPassSourceIdentity == rhs.firstPassSourceIdentity &&
         lhs.enhancement == rhs.enhancement && lhs.corrections == rhs.corrections && lhs.wordingSnapshot == rhs.wordingSnapshot &&
         lhs.firstPassReferences == rhs.firstPassReferences && lhs.turnReferences == rhs.turnReferences &&
-        lhs.sourceDependencies == rhs.sourceDependencies && lhs.processingStage == rhs.processingStage
+        lhs.sourceDependencies == rhs.sourceDependencies && lhs.processingStage == rhs.processingStage &&
+        lhs.wordingRevisions == rhs.wordingRevisions && lhs.linkedVoices == rhs.linkedVoices &&
+        lhs.pendingWording == rhs.pendingWording && lhs.turnSamples == rhs.turnSamples
     }
 
-    private func refreshPinnedRows(from page: [AudioTranscription], anchors: [Int64: ConversationAudioAnchor]) -> [AudioTranscription] {
+    private func refreshPinnedRows(from page: [AudioTranscription], anchors: [Int64: ConversationAudioAnchor])
+        -> (rows: [AudioTranscription], changed: Bool) {
+        let potentialChanges = page.filter { current in
+            if let index = transcriptIndices[current.id] { return transcripts[index] != current }
+            return anchors[current.id] != nil && current.audioPath.map(retainedAudioPaths.contains) == true &&
+                LiveTranscriptFeed.readableWords(current.text) != nil
+        }
+        guard !potentialChanges.isEmpty else { return ([], false) }
         let head = Dictionary(page.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let existing = Set(transcripts.map(\.id))
-        let successors = page.filter { !existing.contains($0.id) && anchors[$0.id] != nil && LiveTranscriptFeed.readableWords($0.text) != nil }
+        let successorsByPath = Dictionary(grouping: potentialChanges.filter { transcriptIndices[$0.id] == nil }, by: \.audioPath)
         var revised: [AudioTranscription] = []
-        transcripts = transcripts.compactMap { retained in
+        var changed = false
+        let updated = transcripts.compactMap { retained -> AudioTranscription? in
             let current: AudioTranscription
             if let refreshed = head[retained.id] {
                 guard refreshed != retained else { return retained }
                 current = refreshed
-            } else if let original = conversationAnchors[retained.id] {
-                let matches = successors.filter { $0.transcriptionPass >= retained.transcriptionPass && anchors[$0.id] == original }
+            } else if let successors = successorsByPath[retained.audioPath], let original = conversationAnchors[retained.id] {
+                let slot = PinnedRecording(retained, anchor: original, passageID: conversationReading.recordingPassageIDs[retained.id])
+                let matches = successors.filter { slot.isSuccessor($0, anchors[$0.id]) }
                 guard matches.count == 1, let replacement = matches.first,
                       !revised.contains(where: { $0.id == replacement.id }) else { return retained }
                 // A committed pass may allocate a new row. Only the identical
@@ -968,9 +1058,12 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 conversationAnchors.removeValue(forKey: retained.id)
                 recordingReferences.removeAll { $0.rowID == retained.id }
                 if selectedAudioID == retained.id { selectedAudioID = replacement.id; selectedScreenID = nil; screens = [] }
+                restoredPassageIDs[replacement.id] = slot.passageID
                 revised.append(replacement)
+                changed = true
                 return replacement
             } else { return retained }
+            changed = true
             conversationAnchors.removeValue(forKey: retained.id)
             recordingReferences.removeAll { $0.rowID == retained.id }
             guard LiveContextPresentation.sameRecordedInterval(current, retained) else {
@@ -980,21 +1073,40 @@ final class LiveContextWorkspaceModel: ObservableObject {
             revised.append(current)
             return current
         }
-        return revised
+        if changed { transcripts = updated }
+        return (revised, changed)
     }
 
-    private func refreshPinnedSpeakers(from page: [CompanionSpeakerPresentation]) {
+    private func refreshPinnedSpeakers(from page: [CompanionSpeakerPresentation]) -> Bool {
+        guard !page.isEmpty else { return false }
         var known = Dictionary(speakers.enumerated().map { ($0.element.jobID, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        var changed = false
         for current in page {
             if let index = known[current.jobID], Self.sameSpeakerSource(current, speakers[index]) {
-                speakers[index] = current
+                if !Self.sameSpeaker(current, speakers[index]) { speakers[index] = current; changed = true }
             } else if current.hasMatchingTrackReferences,
                       current.firstPassReferences.allSatisfy(recordingReferences.contains) {
                 // This is a newer reading of words already on the pinned page.
                 // Other newly arriving turns wait behind Return to live.
                 if let index = known[current.jobID] { speakers[index] = current }
                 else { known[current.jobID] = speakers.count; speakers.append(current) }
+                changed = true
             } else { hasNewerContent = true }
+        }
+        return changed
+    }
+
+    private func speakerProjectionChanged(in window: DateInterval) -> Bool {
+        guard !speakers.isEmpty, let previous = projectedInterval, previous != window else { return false }
+        return speakers.contains { speaker in
+            let source = speaker.enhancement.sourceIdentity
+            guard source.isValid else { return false }
+            let origin = source.approximateOrigin.addingTimeInterval(Double(source.startSample) / Double(source.sampleRate))
+            return speaker.enhancement.turns.contains { turn in
+                guard turn.start.isFinite, turn.end.isFinite else { return false }
+                let start = origin.addingTimeInterval(turn.start), end = origin.addingTimeInterval(turn.end)
+                return (start < previous.end && end > previous.start) != (start < window.end && end > window.start)
+            }
         }
     }
 
@@ -1004,17 +1116,145 @@ final class LiveContextWorkspaceModel: ObservableObject {
             recordingReferences: recordingReferences,
             maximumTurns: max(500, speakers.reduce(0) { $0 + $1.enhancement.turns.count }))
         transcriptFeed = LiveTranscriptFeed(items: projection.items, previous: transcriptFeed)
-        conversationReading = ConversationReading(feed: transcriptFeed, anchors: conversationAnchors,
-            previous: conversationReading, restoredPassageIDs: restoredPassageIDs)
-        restoredPassageIDs.removeAll(keepingCapacity: true)
+        projectedInterval = interval
+        projectConversation()
         turnsTruncated = projection.truncated
         hasPublishedTranscript = true
         transcriptRevision &+= 1
     }
 
+    private func projectConversation() {
+        conversationReading = ConversationReading(feed: transcriptFeed, anchors: conversationAnchors,
+            previous: conversationReading, restoredPassageIDs: restoredPassageIDs,
+            overlapProofs: overlapResults.compactMap { $0.result.proof },
+            preferredPassageID: followingLive ? nil : pinnedReadingID)
+        restoredPassageIDs.removeAll(keepingCapacity: true)
+        overlapResults.removeAll { !isCurrentOverlap($0.candidate) }
+        scheduleOverlapVerification()
+    }
+
+    /// The lazy Conversation rows are the source of demand. The retained
+    /// transcript can contain many pages outside the reading viewport.
+    func noteVisibleConversationPassage(_ id: String, visible: Bool) {
+        guard verifyConversationOverlap != nil else { return }
+        if visible {
+            guard active, !visibleConversationPassages.contains(id) else { return }
+            if visibleConversationPassages.count == 32 { visibleConversationPassages.removeFirst() }
+            visibleConversationPassages.append(id)
+        } else {
+            visibleConversationPassages.removeAll { $0 == id }
+        }
+        scheduleOverlapVerification()
+    }
+
+    private func clearOverlapVerification() {
+        overlapVerification?.task.cancel()
+        cancelOverlapRetry()
+        visibleConversationPassages.removeAll()
+        overlapResults.removeAll()
+        overlapAwaitingHead = false
+    }
+
+    private func isCurrentOverlap(_ candidate: ConversationOverlapCandidate) -> Bool {
+        guard let passageID = conversationReading.recordingPassageIDs[candidate.earlierRowID] else { return false }
+        return conversationReading.overlapCandidates(forPassageID: passageID).contains(candidate)
+    }
+
+    private func visibleOverlaps() -> [ConversationOverlapCandidate] {
+        guard active, presentationReady, !overlapAwaitingHead, !visibleConversationPassages.isEmpty else { return [] }
+        let selected = selectedAudioID.flatMap { conversationReading.recordingPassageIDs[$0] }
+        let prioritised = [selected, pinnedReadingID].compactMap { $0 }.filter(visibleConversationPassages.contains)
+        var result: [ConversationOverlapCandidate] = []
+        for id in prioritised + visibleConversationPassages.reversed() {
+            for candidate in conversationReading.overlapCandidates(forPassageID: id) where !result.contains(candidate) {
+                result.append(candidate)
+            }
+        }
+        return result
+    }
+
+    private func scheduleOverlapVerification() {
+        guard let verifyConversationOverlap else { return }
+        let visible = visibleOverlaps()
+        if let operation = overlapVerification {
+            if !visible.contains(operation.candidate) { operation.task.cancel() }
+            return
+        }
+        let now = ContinuousClock.now
+        var nextRetry: ContinuousClock.Instant?
+        for candidate in visible {
+            let attempts: Int
+            switch overlapResults.first(where: { $0.candidate == candidate })?.result {
+            case nil: attempts = 0
+            case .deferred(let count, let retryAfter, let waitsForCapacity) where count < 3 || waitsForCapacity:
+                if now < retryAfter {
+                    nextRetry = min(nextRetry ?? retryAfter, retryAfter)
+                    continue
+                }
+                attempts = count
+            default: continue
+            }
+            cancelOverlapRetry()
+            let id = UUID()
+            let task = Task(priority: .utility) { [weak self] in
+                let result: OverlapResult
+                do {
+                    // Give the first transcript paint and scroll transitions priority.
+                    try await Task.sleep(for: .milliseconds(80))
+                    if let proof = try await verifyConversationOverlap(candidate), proof.candidate == candidate {
+                        result = .verified(proof)
+                    } else { result = .rejected }
+                } catch {
+                    // The capture governor may cancel its permit while the
+                    // view still needs the answer. Wait for quiet without
+                    // rereading the transcript or competing with live speech.
+                    let waitsForCapacity: Bool
+                    switch error {
+                    case ConversationOverlapVerificationError.deferred, is CancellationError: waitsForCapacity = true
+                    default: waitsForCapacity = false
+                    }
+                    let delay = [3, 8, 20, 30][attempts]
+                    result = .deferred(attempts: min(3, attempts + 1), retryAfter: ContinuousClock.now + .seconds(delay),
+                                       waitsForCapacity: waitsForCapacity)
+                }
+                self?.finishOverlapVerification(id: id, candidate: candidate, result: result)
+            }
+            overlapVerification = (id, candidate, task)
+            return
+        }
+        if overlapRetry?.deadline == nextRetry { return }
+        cancelOverlapRetry()
+        guard let nextRetry else { return }
+        let timer = Task(priority: .utility) { [weak self] in
+            do { try await ContinuousClock().sleep(until: nextRetry, tolerance: .milliseconds(100)) }
+            catch { return }
+            guard let self, self.overlapRetry?.deadline == nextRetry, !Task.isCancelled else { return }
+            self.overlapRetry = nil
+            self.scheduleOverlapVerification()
+        }
+        overlapRetry = (nextRetry, timer)
+    }
+
+    private func cancelOverlapRetry() {
+        overlapRetry?.task.cancel()
+        overlapRetry = nil
+    }
+
+    private func finishOverlapVerification(id: UUID, candidate: ConversationOverlapCandidate, result: OverlapResult) {
+        guard overlapVerification?.id == id else { return }
+        overlapVerification = nil
+        defer { scheduleOverlapVerification() }
+        guard !Task.isCancelled, visibleOverlaps().contains(candidate) else { return }
+        overlapResults.removeAll { $0.candidate == candidate }
+        let evicted = overlapResults.count == 64 ? overlapResults.removeFirst().result : nil
+        overlapResults.append((candidate, result))
+        if result.proof != nil || evicted?.proof != nil { projectConversation() }
+    }
+
     /// An explicit name correction may update its retained rows while history stays pinned.
     func replaceSpeaker(_ presentation: CompanionSpeakerPresentation) {
-        guard active, let index = speakers.firstIndex(where: { $0.jobID == presentation.jobID }) else { return }
+        guard active, let index = speakers.firstIndex(where: { $0.jobID == presentation.jobID }),
+              !Self.sameSpeaker(speakers[index], presentation) else { return }
         speakers[index] = presentation
         if selectedTurn?.reference.jobID == presentation.jobID { selectedTurn = nil; selectedScreenID = nil; screens = []; invalidate(clear: false) }
         projectTranscript()
@@ -1030,6 +1270,14 @@ final class LiveContextWorkspaceModel: ObservableObject {
         task?.cancel() // Every mutation fences reads already in progress.
         guard active else { return }
         if change.dependencies.all { clearRevokedSources(); return }
+        func affectsOverlap(_ candidate: ConversationOverlapCandidate) -> Bool {
+            [candidate.earlierRowID, candidate.laterRowID].contains { rowID in
+                guard let index = transcriptIndices[rowID] else { return true }
+                return change.affects(Self.dependencies(for: transcripts[index]))
+            }
+        }
+        if let operation = overlapVerification, affectsOverlap(operation.candidate) { operation.task.cancel() }
+        overlapResults.removeAll { affectsOverlap($0.candidate) }
         pendingSpeakerReads = pendingSpeakerReads.filter { !change.affects($0.value.dependencies) }
         let oldAudioCount = transcripts.count, oldSpeakerCount = speakers.count, oldScreenCount = screens.count
         if !followingLive {
