@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "installedAtReport": "2612.10.1",
+  "scope": "Aggregate measurements from the reported dashboard rows. No personal text, media, filenames or recording identifiers are included.",
+  "recordingsRead": 14,
+  "recordingsWithIndependentlyVerifiedAudio": 14,
+  "priorReader": {
+    "versionSource": "8c4b7a09453a599e81ceed7a33182a4f7a8b2ac6",
+    "nativeReplaySource": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+    "identicalSourceFiles": [
+      "UI/ViewModels/ConversationReading.swift",
+      "UI/ViewModels/ConversationRecordingOverlap.swift",
+      "UI/ViewModels/LiveTranscriptProjection.swift",
+      "UI/Views/Dashboard/ConversationReadingView.swift",
+      "App/PreparedTranscriptProjection.swift",
+      "Database/Queries/ConversationAudioLineage.swift",
+      "Database/Context/ContextDatabase.swift",
+      "Shared/Models/ConversationAudioAnchor.swift"
+    ],
+    "summary": {
+      "conversationParagraphs": 14,
+      "uniqueOriginalRecordingsReachable": 14,
+      "manifestAnchorsAfterReopen": 3,
+      "visibleBoundaryOccurrences": {
+        "earlierDraftTwelve": 2,
+        "picturedDraftSixteen": 2,
+        "picturedFirstPassFour": 2,
+        "picturedFirstPassThirteen": 2,
+        "picturedTwoWordEnding": 2
+      }
+    }
+  },
+  "independentLocalAudioCheck": {
+    "method": "The pinned local small Whisper model decoded the earlier unique audio, five shared seconds, and later unique audio separately. Both file hashes, source clocks and exact shared sample counts were checked first. Data stayed on the recording laptop.",
+    "pairs": {
+      "twelveWordDraft": {
+        "targetWords": 12,
+        "orderedInSharedAudio": 11,
+        "longestContiguousInSharedAudio": 11,
+        "longestContiguousInEarlierExclusiveAudio": 1,
+        "longestContiguousInLaterExclusiveAudio": 1
+      },
+      "ordinalVariant": {
+        "targetWords": 7,
+        "orderedInSharedAudio": 6,
+        "longestContiguousInSharedAudio": 4,
+        "longestContiguousInEarlierExclusiveAudio": 1,
+        "longestContiguousInLaterExclusiveAudio": 0
+      },
+      "sixteenWordDraft": {
+        "targetWords": 16,
+        "orderedInSharedAudio": 14,
+        "longestContiguousInSharedAudio": 14,
+        "longestContiguousInEarlierExclusiveAudio": 1,
+        "longestContiguousInLaterExclusiveAudio": 1
+      },
+      "thirteenWordFirstPass": {
+        "targetWords": 13,
+        "orderedInSharedAudio": 11,
+        "longestContiguousInSharedAudio": 10,
+        "longestContiguousInEarlierExclusiveAudio": 4,
+        "longestContiguousInLaterExclusiveAudio": 3
+      },
+      "fourWordContinuation": {
+        "targetWords": 4,
+        "orderedInSharedAudio": 4,
+        "longestContiguousInSharedAudio": 4,
+        "longestContiguousInEarlierExclusiveAudio": 0,
+        "longestContiguousInLaterExclusiveAudio": 0
+      },
+      "twoWordContinuation": {
+        "targetWords": 2,
+        "orderedInSharedAudio": 2,
+        "longestContiguousInSharedAudio": 2,
+        "longestContiguousInEarlierExclusiveAudio": 0,
+        "longestContiguousInLaterExclusiveAudio": 0
+      },
+      "differentShortOccurrences": {
+        "targetWords": 2,
+        "orderedInSharedAudio": 0,
+        "longestContiguousInSharedAudio": 0,
+        "longestContiguousInEarlierExclusiveAudio": 1,
+        "longestContiguousInLaterExclusiveAudio": 2
+      }
+    }
+  },
+  "acceptanceStatus": "Original problem reproduced. Candidate undergoing verification."
+}

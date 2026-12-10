@@ -1,5 +1,11 @@
 # Missing words during continuous speech
 
+## 10 December 2026 · Repeated passages in Conversation
+
+The main Conversation view repeated wording from adjacent draft recordings and completed first passes. Fourteen original microphone files in the two reports were verified against their media hashes. Their neighbouring files shared exactly 80,000 samples at 16 kHz. The old reader printed a 16-word passage twice and a 13-word passage twice. A separate local check of the shared and exclusive audio also found a short word spoken on two different occasions. The reader needs to preserve that distinction. [Aggregate replay and original-file checks](fixtures/release-validation/conversation-overlap-2612.10.2.json)
+
+The first candidate shortened the long passages correctly on this history. An authored recording exposed a separate failure. A phrase spoken twice, with silence in the five shared seconds, was also shortened. That candidate was held before signing. The next revision checks where the speech occurred before it combines the readings.
+
 ## 10 December 2026 · Live delay on the recording laptop
 
 At 10:23:09 am Brisbane time the installed `2612.9.1` app reported a real dashboard draw **4,249 ms** after the start of the microphone audio submitted for that update. The microphone callback took 5.6 ms. The recogniser started at 3,942.9 ms, returned words 261.1 ms later, and the visible text drew 45.0 ms after that. The audio start is the first sample of the submitted range. An independently labelled speech onset was unavailable for this observation.
