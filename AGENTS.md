@@ -2,7 +2,27 @@
 
 ## Codex model choices
 
-Use GPT-6.2 Astra at Max for diagnosis, design decisions, orchestration and release judgement. Delegate implementation, test writing and routine programming to GPT-6.2 Sol at Very High (`xhigh`). Give each worker a bounded task and reuse its results to conserve Stuart’s weekly credit.
+Use GPT-6.2 Astra for diagnosis, design decisions, orchestration and release judgement. Prefer GPT-6.2 Sol for implementation, test writing and routine programming. Apply the effort levels below to both models and reuse worker findings to conserve Stuart’s weekly credit.
+
+## Reasoning effort
+
+Match effort to what’s uncertain and what a wrong patch would cost.
+
+- Low: mechanical edits with an obvious verification step.
+- Medium: scoped features, reproducible bugs, and routine refactors.
+- High: a clear hypothesis that needs tracing across several components.
+- Extra High (`xhigh`): competing explanations, cross-service changes, or
+  changes to billing, permissions, or migrations where mistakes are costly.
+- Max: Extra High has narrowed the problem, but a consequential question
+  remains. State the question and what evidence would resolve it.
+
+Start with the cheapest check that could settle the issue. Escalate when
+the evidence warrants it. If subagents are available, delegate one specific
+investigation at the recommended effort while continuing independent work.
+Otherwise, tell me which setting to select and why, and carry on with any
+work you can verify.
+
+Finish with what you changed, what you tested, and anything still unverified.
 
 > **Standard**: This file follows the [AGENTS.md](https://agents.md) specification - a vendor-agnostic standard for AI agent guidance. For human-readable project information, see [README.md](README.md).
 
