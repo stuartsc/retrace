@@ -1,0 +1,110 @@
+{
+  "candidateCleanDebugPreviewRecognizerSHA256": "9cc4e5afabd1e319c979d59b28f957c2f5d886759ce69ef0684f639ea531595b",
+  "endpoint": "Authored speech onset to first correct words from the native controller",
+  "fixtureSpeechOnsetSeconds": 0.5,
+  "prior": {
+    "fixtureReceiptSHA256": "d1a48fb21eb9792f8edcfcfd00274a4326528d427ad4615dfbd225b7256d074d",
+    "fixtureSourceSHA256": "368ec0b47399768728007f7fab7f6bd007dc26bc2dfba61f9d4cce98bac48e20",
+    "fixtureWAVSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+    "heldSavedPermit": {
+      "cancelAfterPacingStartSeconds": 1.213577333,
+      "cancellationObserved": true,
+      "permitKind": "freshTranscription",
+      "realPermitAcquired": true,
+      "releaseAfterPacingStartSeconds": 1.62625625,
+      "syntheticUnwindSeconds": 0.412677667
+    },
+    "pendingAtStart": 500,
+    "previewModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+    "scope": "Signed isolated native debug replay to production controller and exact saved Transcript search. No visible screen draw or physical microphone.",
+    "sourceCommit": "22b79d0deb1af4e24cbdfb74e23c9c592d6a5e63",
+    "sources": {
+      "microphone": {
+        "exactSearchOutcome": "correctSourceSearchAndRecording",
+        "expected": 2,
+        "firstCorrectWords": [
+          2.401776791,
+          1.304254666
+        ],
+        "initialWordAssessments": [
+          "correct",
+          "correct"
+        ],
+        "matchingSavedWords": 7,
+        "missing": 0,
+        "recordedFrames": 240000,
+        "referenceWords": 8
+      },
+      "system": {
+        "exactSearchOutcome": "correctSourceSearchAndRecording",
+        "expected": 2,
+        "firstCorrectWords": [
+          2.49032275,
+          1.118015833
+        ],
+        "initialWordAssessments": [
+          "correct",
+          "sameNumberFormatting"
+        ],
+        "matchingSavedWords": 6,
+        "missing": 0,
+        "recordedFrames": 240000,
+        "referenceWords": 7
+      }
+    }
+  },
+  "repair": {
+    "fixtureReceiptSHA256": "be4ce9524036d82b285b5d2de3e406a4e8f7da2745b45b2118007d2e366e6aaa",
+    "fixtureSourceSHA256": "368ec0b47399768728007f7fab7f6bd007dc26bc2dfba61f9d4cce98bac48e20",
+    "fixtureWAVSHA256": "bbcca58c53e8a08b32168939c2f6535364cd6365f86e0453da9f53c613a6668a",
+    "heldSavedPermit": {
+      "cancelAfterPacingStartSeconds": 0.755200042,
+      "cancellationObserved": true,
+      "permitKind": "freshTranscription",
+      "realPermitAcquired": true,
+      "releaseAfterPacingStartSeconds": 1.157794458,
+      "syntheticUnwindSeconds": 0.402593333
+    },
+    "pendingAtStart": 500,
+    "previewModelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+    "scope": "Signed isolated native debug replay to production controller and exact saved Transcript search. No visible screen draw or physical microphone.",
+    "sourceCommit": "8c4b7a09453a599e81ceed7a33182a4f7a8b2ac6",
+    "sources": {
+      "microphone": {
+        "exactSearchOutcome": "correctSourceSearchAndRecording",
+        "expected": 2,
+        "firstCorrectWords": [
+          1.313928875,
+          1.304318416
+        ],
+        "initialWordAssessments": [
+          "correct",
+          "correct"
+        ],
+        "matchingSavedWords": 7,
+        "missing": 0,
+        "recordedFrames": 240000,
+        "referenceWords": 8
+      },
+      "system": {
+        "exactSearchOutcome": "correctSourceSearchAndRecording",
+        "expected": 2,
+        "firstCorrectWords": [
+          1.242663875,
+          1.120686958
+        ],
+        "initialWordAssessments": [
+          "correct",
+          "sameNumberFormatting"
+        ],
+        "matchingSavedWords": 6,
+        "missing": 0,
+        "recordedFrames": 240000,
+        "referenceWords": 7
+      }
+    }
+  },
+  "sampleScope": "One signed headless replay per build. Each build receives two independently authored utterances per source.",
+  "schemaVersion": 1,
+  "workload": "500 pre-existing pending recordings, missing quality model, and a genuinely acquired saved-transcription permit held until 400 ms after its native cancellation flag is set"
+}
