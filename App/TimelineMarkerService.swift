@@ -313,8 +313,8 @@ public actor TimelineMarkerService {
         try await perform(.listMedia) { try await $0.audioManifests(intersecting: range, limit: limit) }
     }
 
-    public func audioManifest(relativePath: String) async throws -> AudioMediaManifest? {
-        try await perform(.listMedia) { try await $0.audioManifest(relativePath: relativePath) }
+    public func audioManifest(relativePath: String, recordMetrics: Bool = true) async throws -> AudioMediaManifest? {
+        try await perform(.listMedia, recordMetrics: recordMetrics) { try await $0.audioManifest(relativePath: relativePath) }
     }
 
     func conversationRecordingAnchors(_ requests: [ConversationAudioLineage.RecordingRequest]) async throws -> [Int64: ConversationAudioAnchor] {

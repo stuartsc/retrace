@@ -3,6 +3,17 @@ import AVFoundation
 import Shared
 import CWhisper
 
+/// Independent unprompted recognition of one bounded recording interval.
+public struct ConversationSegmentRecognition: Sendable {
+    public let text: String
+    public let hasConfidentSpeech: Bool
+
+    public init(text: String, hasConfidentSpeech: Bool) {
+        self.text = text
+        self.hasConfidentSpeech = hasConfidentSpeech
+    }
+}
+
 /// Whisper.cpp-based local transcription service
 /// Uses whisper.cpp C library for on-device speech-to-text
 /// Owner: PROCESSING agent
@@ -27,7 +38,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     }
 
     private var whisperContext: OpaquePointer?
-    private let modelPath: String
+    public nonisolated let modelPath: String
     private let coreMLModelPath: String?
     private let samplingStrategy: SamplingStrategy
     private let modelResidency: ModelResidency
@@ -231,6 +242,53 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             duration: Double(samples.count) / 16000.0,
             wordTimingCoverage: withheldTiming && coverage == .complete ? .partial : coverage
         )
+    }
+
+    /// Check this installed decoder and retain it only for its normal idle lifetime.
+    public func prepareConversationModel() async throws {
+        _ = try await prepareForTranscription()
+        scheduleIdleUnloadIfNeeded()
+    }
+
+    /// Corroborates an existing reading without ever passing its words as a prompt.
+    public func recogniseConversationSegment(_ pcm: Data) async throws -> ConversationSegmentRecognition {
+        guard (2...352_000).contains(pcm.count), pcm.count.isMultiple(of: 2) else {
+            throw TranscriptionError.transcriptionFailed
+        }
+        let context = try await prepareForTranscription()
+        defer { scheduleIdleUnloadIfNeeded() }
+        var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
+        params.no_context = true
+        params.no_speech_thold = 0.6
+        params.suppress_blank = true
+        params.suppress_nst = true
+        params.temperature_inc = 0
+        params.print_progress = false
+        params.print_realtime = false
+        params.print_timestamps = false
+        let result = try await runWhisper(ctx: context, params: &params, samples: convertToFloat32(pcm),
+                                          initialPrompt: nil, languageHint: nil)
+        guard result == 0 else { throw TranscriptionError.transcriptionFailed }
+        var text = ""
+        var confident = false
+        let endOfText = whisper_token_eot(context)
+        for segment in 0..<whisper_full_n_segments(context) {
+            guard let native = whisper_full_get_segment_text(context, segment) else { continue }
+            text += String(cString: native)
+            var probability: Float = 0
+            var count: Float = 0
+            for token in 0..<whisper_full_n_tokens(context, segment) {
+                let data = whisper_full_get_token_data(context, segment, token)
+                guard data.id < endOfText else { continue }
+                probability += data.p
+                count += 1
+            }
+            if count > 0, probability / count >= 0.45,
+               whisper_full_get_segment_no_speech_prob(context, segment) < 0.6 {
+                confident = true
+            }
+        }
+        return .init(text: Self.stripControlTokens(text), hasConfidentSpeech: confident)
     }
 
     /// Transcribe with word-level timestamps and contextual initial prompt

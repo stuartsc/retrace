@@ -1048,6 +1048,10 @@ public actor ServiceContainer {
         return media
     }
 
+    func conversationOverlapWhisper() -> WhisperCppTranscriptionService? {
+        transcriptionService as? WhisperCppTranscriptionService
+    }
+
     func windowedQualityReader() -> WindowedExcerptQualityReader {
         WindowedExcerptQualityReader { [weak self] batch in
             guard let self else { throw MarkerAudioMediaError.unavailable }

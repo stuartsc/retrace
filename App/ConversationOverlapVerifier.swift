@@ -1,0 +1,358 @@
+import Database
+import Foundation
+import Processing
+import Shared
+import Storage
+
+public enum ConversationOverlapVerificationError: Error, Sendable {
+    case deferred
+}
+
+/// A single, local reader-side job. Its cache holds verdicts and immutable identities only.
+actor ConversationOverlapVerifier {
+    private struct Evidence: Equatable, Sendable {
+        let earlier: AudioTranscription
+        let later: AudioTranscription
+        let earlierMedia: AudioMediaManifest
+        let laterMedia: AudioMediaManifest
+    }
+
+    private struct Verdict {
+        let candidate: ConversationOverlapCandidate
+        let earlierMediaID: UUID
+        let laterMediaID: UUID
+        let proof: ConversationOverlapProof?
+    }
+
+    private struct Request {
+        let id = UUID()
+        let candidate: ConversationOverlapCandidate
+        let fence: NativeMutationFence
+        let task: Task<ConversationOverlapProof?, Error>
+        var waiters: Set<UUID>
+    }
+
+    private var active: Request?
+    private var cache: [Verdict] = []
+    private var fallback: WhisperCppTranscriptionService?
+    private var closed = false
+
+    func verify(_ candidate: ConversationOverlapCandidate, services: ServiceContainer,
+                fence: NativeMutationFence) async throws -> ConversationOverlapProof? {
+        try fence.withAdmission {}
+        guard !closed else { throw CancellationError() }
+        let caller = UUID()
+        let request: Request
+        if var current = active {
+            guard current.candidate == candidate, current.fence === fence, !current.task.isCancelled else {
+                throw ConversationOverlapVerificationError.deferred
+            }
+            current.waiters.insert(caller)
+            active = current
+            request = current
+        } else {
+            let task = Task(priority: .utility) {
+                try await self.verifyCurrent(candidate, services: services, fence: fence)
+            }
+            request = Request(candidate: candidate, fence: fence, task: task, waiters: [caller])
+            active = request
+        }
+        defer { if active?.id == request.id { active = nil } }
+        let proof = try await withTaskCancellationHandler {
+            try await request.task.value
+        } onCancel: {
+            Task { await self.removeWaiter(caller, from: request.id) }
+        }
+        return try fence.withAdmission { proof }
+    }
+
+    private func removeWaiter(_ caller: UUID, from id: UUID) {
+        guard active?.id == id else { return }
+        active?.waiters.remove(caller)
+        if active?.waiters.isEmpty == true { active?.task.cancel() }
+    }
+
+    func yieldToDictation() async {
+        let request = active
+        request?.task.cancel()
+        _ = await request?.task.result
+    }
+
+    func invalidate(close: Bool = false) async {
+        closed = closed || close
+        cache.removeAll()
+        let request = active
+        request?.task.cancel()
+        _ = await request?.task.result
+        if active?.id == request?.id { active = nil }
+        if close {
+            await fallback?.cleanup()
+            fallback = nil
+        }
+    }
+
+    private func verifyCurrent(_ candidate: ConversationOverlapCandidate, services: ServiceContainer,
+                               fence: NativeMutationFence) async throws -> ConversationOverlapProof? {
+        guard Self.hasRecordingWindows(candidate),
+              let current = try await evidence(for: candidate, services: services) else { return nil }
+        try fence.withAdmission {}
+        let media = try await services.registeredAudioReader()
+        if let verdict = cache.last(where: {
+            $0.candidate == candidate && $0.earlierMediaID == current.earlierMedia.id && $0.laterMediaID == current.laterMedia.id
+        }) {
+            _ = try await media.verifiedBytes(for: current.earlierMedia, recordMetrics: false)
+            _ = try await media.verifiedBytes(for: current.laterMedia, recordMetrics: false)
+            guard try await evidence(for: candidate, services: services) == current else { return nil }
+            return try fence.withAdmission { verdict.proof }
+        }
+
+        let governor = services.backgroundProcessing
+        guard let permit = try await governor.tryAcquire(.conversationOverlap) else {
+            throw ConversationOverlapVerificationError.deferred
+        }
+        let proof: ConversationOverlapProof?
+        do {
+            proof = try await withTaskCancellationHandler {
+                try await BackgroundProcessingContext.$permit.withValue(permit) {
+                    try BackgroundProcessingContext.checkCancellation()
+                    try fence.withAdmission {}
+                    let earlier = try await media.verifiedBytes(for: current.earlierMedia, recordMetrics: false)
+                    let later = try await media.verifiedBytes(for: current.laterMedia, recordMetrics: false)
+                    guard let decoder = try await decoder(using: services) else { return nil }
+                    return try await Self.verifyRecordedAudio(candidate, earlierAAC: earlier, laterAAC: later) { pcm in
+                        try fence.withAdmission {}
+                        return try await decoder.recogniseConversationSegment(pcm)
+                    }
+                }
+            } onCancel: { permit.cancellation.cancel() }
+        } catch {
+            await governor.release(permit)
+            throw error
+        }
+        await governor.release(permit)
+        try Task.checkCancellation()
+        guard !permit.cancellation.isCancelled else { throw CancellationError() }
+
+        // Reopen both exact named files and re-read both current rows. A cached certificate
+        // cannot survive a replaced file, revised row, or changed privacy generation.
+        _ = try await media.verifiedBytes(for: current.earlierMedia, recordMetrics: false)
+        _ = try await media.verifiedBytes(for: current.laterMedia, recordMetrics: false)
+        guard try await evidence(for: candidate, services: services) == current else { return nil }
+        return try fence.withAdmission {
+            if cache.count == 24 { cache.removeFirst() }
+            cache.append(.init(candidate: candidate, earlierMediaID: current.earlierMedia.id,
+                               laterMediaID: current.laterMedia.id, proof: proof))
+            return proof
+        }
+    }
+
+    private func evidence(for candidate: ConversationOverlapCandidate, services: ServiceContainer) async throws -> Evidence? {
+        let store = try await services.database.activityStoreID()
+        guard store == candidate.storeID else { return nil }
+        let reader = try await services.getLiveAudioContextReader()
+        guard let earlier = try await reader.getContextEntry(id: candidate.earlierRowID),
+              let later = try await reader.getContextEntry(id: candidate.laterRowID),
+              let earlierPath = Self.recordingPath(earlier, candidate: candidate, earlier: true),
+              let laterPath = Self.recordingPath(later, candidate: candidate, earlier: false),
+              earlierPath != laterPath else { return nil }
+        let markers = try await services.timelineMarkers()
+        guard let a = try await markers.audioManifest(relativePath: earlierPath, recordMetrics: false),
+              let b = try await markers.audioManifest(relativePath: laterPath, recordMetrics: false), a.id != b.id,
+              Self.matches(a, path: earlierPath, file: candidate.earlierFile, candidate: candidate),
+              Self.matches(b, path: laterPath, file: candidate.laterFile, candidate: candidate) else { return nil }
+        // The exact source clock and the row's UTC bounds are both privacy fences.
+        try await services.database.requireAudioPrivacyAccess(from: earlier.startTime.timeIntervalSince1970,
+                                                               to: earlier.endTime.timeIntervalSince1970)
+        try await services.database.requireAudioPrivacyAccess(from: later.startTime.timeIntervalSince1970,
+                                                               to: later.endTime.timeIntervalSince1970)
+        try await services.database.requireAudioPrivacyAccess(to: a)
+        try await services.database.requireAudioPrivacyAccess(to: b)
+        return Evidence(earlier: earlier, later: later, earlierMedia: a, laterMedia: b)
+    }
+
+    static func recordingPath(_ row: AudioTranscription, candidate: ConversationOverlapCandidate,
+                                      earlier: Bool) -> String? {
+        guard row.source == candidate.source, row.transcriptionPass == 1, row.audioVariant == "raw",
+              row.sessionID == nil, let path = row.audioPath, path.hasPrefix("audio/"), path.hasSuffix(".m4a"),
+              path.utf8.count <= 1_024, row.text.utf8.count <= 2_048, row.endTime >= row.startTime else { return nil }
+        if row.batchAudioPath == nil {
+            guard WindowedExcerptAudioSelection(row) != nil,
+                  ["pending", "needs_repair", "needs_review"].contains(row.transcriptStatus) else { return nil }
+        } else {
+            guard row.batchAudioPath == path, ["transcribed", "needs_review"].contains(row.transcriptStatus) else { return nil }
+        }
+        let textSHA = earlier ? candidate.earlierTextSHA256 : candidate.laterTextSHA256
+        let interval = earlier ? candidate.earlierWords : candidate.laterWords
+        let text = ConversationOverlapCandidate.normalisedWords(row.text)
+        guard ConversationOverlapCandidate.textSHA256(row.text) == textSHA,
+              interval.upperBound <= text.count, text[interval].elementsEqual(candidate.words) else { return nil }
+        return path
+    }
+
+    static func matches(_ manifest: AudioMediaManifest, path: String, file: LiveAudioSampleIdentity,
+                                candidate: ConversationOverlapCandidate) -> Bool {
+        manifest.nativeStoreID == candidate.storeID && manifest.source == candidate.source &&
+            manifest.relativePath == path && manifest.sampleRate == file.sampleRate &&
+            manifest.frameCount == file.sampleCount && manifest.sourceRanges == [.init(source: file, batchStartSample: 0)] &&
+            manifest.id == MarkerAudioMediaService.manifestID(storeID: candidate.storeID, path: path, hash: manifest.sha256)
+    }
+
+    private static func hasRecordingWindows(_ candidate: ConversationOverlapCandidate) -> Bool {
+        let bounds: ClosedRange<Int64> = (14 * 16_000)...(16 * 16_000)
+        return bounds.contains(candidate.earlierFile.sampleCount) && bounds.contains(candidate.laterFile.sampleCount)
+    }
+
+    private func decoder(using services: ServiceContainer) async throws -> WhisperCppTranscriptionService? {
+        let installed = await services.conversationOverlapWhisper()
+        let preferred = URL(fileURLWithPath: WhisperConfigLoader.defaultModelPath.expandingTilde)
+        let configured = installed.map { URL(fileURLWithPath: $0.modelPath.expandingTilde) }
+        var checked = Set<URL>()
+        let candidates = [preferred, configured, LivePreviewDecoderSelection.includedModelURL].compactMap { $0 }
+            .filter { checked.insert($0).inserted }
+        for candidate in candidates {
+            try BackgroundProcessingContext.checkCancellation()
+            let name = candidate.lastPathComponent
+            guard ["ggml-small", "ggml-base", "ggml-tiny"].contains(where: { name.hasPrefix($0) }),
+                  LivePreviewDecoderSelection.isLocalModel(candidate),
+                  let bytes = try? candidate.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  (1...512_000_000).contains(bytes) else { continue }
+            if candidate == configured, let installed {
+                // The saved-audio service already owns this model and its idle timeout.
+                do { try await installed.prepareConversationModel(); return installed }
+                catch is CancellationError { throw CancellationError() }
+                catch { continue }
+            }
+            if let fallback, fallback.modelPath == candidate.path { return fallback }
+            await fallback?.cleanup()
+            fallback = nil
+            let service = WhisperCppTranscriptionService(modelPath: candidate.path, modelResidency: .onDemand(idleTimeout: .seconds(45)))
+            do { try await service.prepareConversationModel() }
+            catch is CancellationError { throw CancellationError() }
+            catch { continue }
+            fallback = service
+            return service
+        }
+        return nil
+    }
+
+    /// Shared by production and the local recorded-audio audit. The caller verifies
+    /// manifest authorship and file hashes. AAC playback accounts for priming once.
+    static func verifyRecordedAudio(_ candidate: ConversationOverlapCandidate, earlierAAC: Data, laterAAC: Data,
+                                    recognise: @Sendable (Data) async throws -> ConversationSegmentRecognition) async throws -> ConversationOverlapProof? {
+        try BackgroundProcessingContext.checkCancellation()
+        guard Self.hasRecordingWindows(candidate) else { return nil }
+        let earlier = try ExactAudioDecoder.decodeRegisteredAAC(earlierAAC, expectedFrames: candidate.earlierFile.sampleCount)
+        let later = try ExactAudioDecoder.decodeRegisteredAAC(laterAAC, expectedFrames: candidate.laterFile.sampleCount)
+        func slice(_ pcm: Data, _ identity: LiveAudioSampleIdentity, _ samples: Range<Int64>) -> Data {
+            pcm.subdata(in: Int((samples.lowerBound - identity.startSample) * 2)..<Int((samples.upperBound - identity.startSample) * 2))
+        }
+        let shared = slice(earlier, candidate.earlierFile, candidate.samples)
+        guard hasVoiceEnergy(shared) else { return nil }
+        try BackgroundProcessingContext.checkCancellation()
+        let sharedRecognition = try await recognise(shared)
+        guard sharedRecognition.hasConfidentSpeech,
+              corroborates(candidate.words, in: ConversationOverlapCandidate.normalisedWords(sharedRecognition.text)) else { return nil }
+        let early = slice(earlier, candidate.earlierFile, candidate.earlierExclusive)
+        let late = slice(later, candidate.laterFile, candidate.laterExclusive)
+        for pcm in [early, late] {
+            try BackgroundProcessingContext.checkCancellation()
+            let recognition = try await recognise(pcm)
+            let recognised = ConversationOverlapCandidate.normalisedWords(recognition.text)
+            guard recognised.count <= 128, !repeats(candidate.words, in: recognised) else { return nil }
+            // An audible exclusive interval that yielded no interpretable reading is uncertain.
+            if recognised.isEmpty, hasVoiceEnergy(pcm) { return nil }
+        }
+        try BackgroundProcessingContext.checkCancellation()
+        return .init(candidate: candidate, recognisedSamples: candidate.samples,
+                     checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive)
+    }
+
+    /// Reject DC shifts and short clicks. Whisper independently assesses whether the signal is speech.
+    static func hasVoiceEnergy(_ pcm: Data) -> Bool {
+        guard pcm.count.isMultiple(of: 2) else { return false }
+        return pcm.withUnsafeBytes { data in
+            let frame = 320 // 20 ms at 16 kHz
+            var consecutive = 0
+            for begin in stride(from: 0, to: data.count / 2 - frame + 1, by: frame) {
+                var sum: Double = 0
+                var squares: Double = 0
+                for index in begin..<(begin + frame) {
+                    let sample = Double(Int16(littleEndian: data.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)))
+                    sum += sample
+                    squares += sample * sample
+                }
+                let mean = sum / Double(frame)
+                let variance = squares / Double(frame) - mean * mean
+                consecutive = variance >= 24 * 24 ? consecutive + 1 : 0
+                if consecutive >= 4 { return true }
+            }
+            return false
+        }
+    }
+
+    static func corroborates(_ target: [String], in words: [String]) -> Bool {
+        guard (2...24).contains(target.count), (target.count - 4...128).contains(words.count) else { return false }
+        if target.count <= 6 { return matches(target, in: words).count == 1 }
+        // At seven words a four-token anchor is still distinctive when at least six words agree in order.
+        let minimum = target.count == 7 ? 4 : (7 * target.count + 9) / 10
+        let anchors = target.indices.dropLast(minimum - 1).flatMap { index -> [Range<Int>] in
+            let run = Array(target[index..<(index + minimum)])
+            guard Set(run.filter(isDistinguishing)).count >= 2 else { return [] }
+            return matches(run, in: words)
+        }.sorted { $0.lowerBound < $1.lowerBound }
+        guard let first = anchors.first else { return false }
+        var upper = first.upperBound
+        for anchor in anchors.dropFirst() {
+            guard anchor.lowerBound < upper else { return false }
+            upper = max(upper, anchor.upperBound)
+        }
+        // Keep ordered agreement close to the verified contiguous anchor.
+        let padding = target.count - minimum + 2
+        let neighbourhood = Array(words[max(0, first.lowerBound - padding)..<min(words.count, upper + padding)])
+        return 5 * orderedAgreement(target, in: neighbourhood) >= 4 * target.count
+    }
+
+    static func repeats(_ target: [String], in words: [String]) -> Bool {
+        if !matches(target, in: words).isEmpty { return true }
+        let minimum = max(2, (target.count + 1) / 2)
+        if target.count >= 3, target.indices.dropLast(minimum - 1).contains(where: { index in
+            let run = Array(target[index..<(index + minimum)])
+            return Set(run.filter(isDistinguishing)).count >= 2 && !matches(run, in: words).isEmpty
+        }) { return true }
+        if target.count <= 3 { return false }
+        return 5 * orderedAgreement(target, in: words) >= 4 * target.count
+    }
+
+    static func matches(_ target: [String], in words: [String]) -> [Range<Int>] {
+        guard !target.isEmpty, target.count <= words.count else { return [] }
+        return (0...(words.count - target.count)).compactMap { start in
+            let range = start..<(start + target.count)
+            return words[range].elementsEqual(target) ? range : nil
+        }
+    }
+
+    private static func orderedAgreement(_ target: [String], in words: [String]) -> Int {
+        var best = Array(repeating: 0, count: target.count + 1)
+        for word in words {
+            var diagonal = 0
+            for (index, expected) in target.enumerated() {
+                let old = best[index + 1]
+                best[index + 1] = expected == word ? diagonal + 1 : max(best[index], old)
+                diagonal = old
+            }
+        }
+        return best[target.count]
+    }
+
+    private static let commonWords: Set<String> = ["about", "after", "also", "and", "because", "before", "been", "but", "can",
+        "could", "from", "have", "here", "into", "just", "like", "more", "only", "should", "some", "than", "that", "them",
+        "then", "there", "these", "they", "this", "those", "very", "want", "what", "when", "where", "which", "will", "with", "would", "your"]
+
+    private static func isDistinguishing(_ word: String) -> Bool {
+        word.count >= 3 && !commonWords.contains(word)
+    }
+}
+
+private extension String {
+    var expandingTilde: String { (self as NSString).expandingTildeInPath }
+}

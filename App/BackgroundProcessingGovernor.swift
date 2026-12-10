@@ -66,6 +66,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     // saved work after a pause, including when the audio source has stopped sending packets.
     static let liveSpeechQuietSeconds: TimeInterval = 2.4
     private var savedAudioMayResumeAt: TimeInterval = 0
+    private var nextConversationOverlapAdmission: TimeInterval = 0
     private var processNow = false
     private var originalSpoolUnderPressure = false
     private var closed = false
@@ -89,6 +90,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private var lastDenialLog: TimeInterval?
     private var lastDenialReason: BackgroundProcessingWaitReason?
     private static let freshOCRPaceSeconds: TimeInterval = 2
+    private static let conversationOverlapPaceSeconds: TimeInterval = 12
     private static let denialLogIntervalSeconds: TimeInterval = 600
     private var monotonicNow: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private static let scheduledWindowBudget: TimeInterval = 20
@@ -129,6 +131,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         guard !closed else { throw CancellationError() }
         let explicitRequest = BackgroundProcessingContext.explicitRequest
         finishExpiredScheduledWindowIfIdle()
+        if kind == .livePreview, activeKind == .conversationOverlap, mayProcess(kind: kind, explicitRequest: explicitRequest) {
+            livePreviewSpeechWindowArrived()
+        }
         guard active == nil, !waiters.contains(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }),
               mayProcess(kind: kind, explicitRequest: explicitRequest) else { return nil }
         let permit = BackgroundProcessingPermit(threadCount: threadCount(for: kind))
@@ -146,7 +151,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     public func livePreviewSpeechWindowArrived() {
         guard !processNow, mayProcess(kind: .livePreview, explicitRequest: false) else { return }
         savedAudioMayResumeAt = monotonicNow() + Self.liveSpeechQuietSeconds
-        if !activeExplicitRequest, activeKind?.isFirstPass == true {
+        if !activeExplicitRequest, activeKind?.isFirstPass == true || activeKind == .conversationOverlap {
             active?.cancellation.cancel()
         }
     }
@@ -170,9 +175,12 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
                 waiters.append(Waiter(id: id, kind: kind, explicitRequest: explicitRequest,
                                       continuation: continuation, cancellation: cancellation))
                 if explicitRequest && !activeExplicitRequest { active?.cancellation.cancel() }
+                // A visible transcript check may finish its bounded turn ahead of periodic
+                // OCR or saved-audio preparation. An actual live utterance can still revoke it.
                 if kind.isFresh, !activeExplicitRequest, !(kind == .livePreview && processNow),
+                   activeKind != .conversationOverlap || kind == .livePreview,
                    mayProcess(kind: kind, explicitRequest: false) {
-                    if kind == .livePreview, activeKind?.isFirstPass == true {
+                    if kind == .livePreview, activeKind?.isFirstPass == true || activeKind == .conversationOverlap {
                         livePreviewSpeechWindowArrived()
                     } else if activeKind?.isFresh != true && !(kind == .livePreview && activeKind == .historicalOCR) {
                         active?.cancellation.cancel()
@@ -194,6 +202,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         // window before the historical lane gets a chance to claim its work.
         let usedScheduledWindow = activeUsesScheduledWindow
         if activeKind == .overdueTranscription { nextOverdueAdmission = monotonicNow() + 30 }
+        if activeKind == .conversationOverlap && resourcePolicy.reason == .cpuBudget {
+            nextConversationOverlapAdmission = monotonicNow() + Self.conversationOverlapPaceSeconds
+        }
         active = nil
         activeKind = nil
         activeExplicitRequest = false
@@ -234,7 +245,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     public func setProcessNow(_ enabled: Bool) {
         guard !closed else { return }
         processNow = enabled
-        if !enabled && !activeExplicitRequest && activeKind?.isFresh != true { active?.cancellation.cancel() }
+        if enabled && activeKind == .conversationOverlap { active?.cancellation.cancel() }
+        if !enabled && !activeExplicitRequest && activeKind?.isFresh != true && activeKind != .conversationOverlap {
+            active?.cancellation.cancel()
+        }
         admit()
     }
 
@@ -287,6 +301,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         nextOverdueAdmission = 0
         nextFreshOCRAdmission = 0
         savedAudioMayResumeAt = 0
+        nextConversationOverlapAdmission = 0
         lastDenialLog = nil
         lastDenialReason = nil
         memoryPressure = nil
@@ -320,6 +335,12 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     private func mayProcess(kind: BackgroundProcessingKind?, explicitRequest: Bool) -> Bool {
         guard !closed, environment.pressureAllowsProcessing else { return false }
+        if kind == .conversationOverlap {
+            // Recording alone can exceed the app's soft budget throughout active use.
+            // One paced slot still honours host load, measurement, thermal and memory limits.
+            return !processNow && monotonicNow() >= max(savedAudioMayResumeAt, nextConversationOverlapAdmission)
+                && (resourcePolicy.reason == nil || resourcePolicy.reason == .cpuBudget)
+        }
         if processNow || explicitRequest { return true }
         if kind?.isFirstPass == true && monotonicNow() < savedAudioMayResumeAt { return false }
         // Recording itself can exceed the app-only soft target. First-pass text
@@ -378,7 +399,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     }
 
     private func threadCount(for kind: BackgroundProcessingKind) -> Int {
-        if kind == .overdueTranscription { return 1 }
+        if kind == .overdueTranscription || kind == .conversationOverlap { return 1 }
         if kind.isFreshAudio { return environment.lowPowerMode ? 1 : 2 }
         return environment.lowPowerMode ? 2 : 4
     }
@@ -394,7 +415,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     }
 
     private func beginScheduledWindowIfNeeded(kind: BackgroundProcessingKind, explicitRequest: Bool) {
-        activeUsesScheduledWindow = scheduler != nil && !kind.isFresh && !explicitRequest && !processNow && quietWindowAvailable
+        activeUsesScheduledWindow = scheduler != nil && !kind.isFresh && kind != .conversationOverlap &&
+            !explicitRequest && !processNow && quietWindowAvailable
         if activeUsesScheduledWindow && scheduledWindowStarted == nil { scheduledWindowStarted = monotonicNow() }
     }
 

@@ -201,9 +201,9 @@ public actor MarkerAudioMediaService {
 
     /// Companion transport and playback share this registered, hash-checked read.
     /// Caller-supplied manifests never confer authority to an arbitrary file.
-    public func verifiedBytes(for manifest: AudioMediaManifest) async throws -> Data {
+    public func verifiedBytes(for manifest: AudioMediaManifest, recordMetrics: Bool = true) async throws -> Data {
         let permit = try privacyOutput.permit()
-        try await requireRegistration(manifest)
+        try await requireRegistration(manifest, recordMetrics: recordMetrics)
         let bytes = try Self.readBytes(relativePath: manifest.relativePath, root: root)
         guard Self.hash(bytes) == manifest.sha256 else { throw MarkerAudioMediaError.invalidMedia }
         try Task.checkCancellation()
@@ -211,10 +211,10 @@ public actor MarkerAudioMediaService {
         return try permit.withAdmission { bytes }
     }
 
-    private func requireRegistration(_ manifest: AudioMediaManifest) async throws {
+    private func requireRegistration(_ manifest: AudioMediaManifest, recordMetrics: Bool = true) async throws {
         try await privacy(manifest)
         guard manifest.nativeStoreID == (try await nativeStoreID()),
-              try await markers.audioManifest(relativePath: manifest.relativePath) == manifest else {
+              try await markers.audioManifest(relativePath: manifest.relativePath, recordMetrics: recordMetrics) == manifest else {
             throw MarkerAudioMediaError.invalidMedia
         }
     }

@@ -304,6 +304,8 @@ public actor AppCoordinator {
     private var retentionCommandOwner: RetentionCommandService?
     private let recordingLifecycle = RecordingLifecycle()
     private var reviewingAudio = false
+    private let conversationOverlapVerifier = ConversationOverlapVerifier()
+    private var endingDictationCount = 0
     private var audioPrivacyReviewInProgress = false
     private var audioPrivacyMaintenance: Task<Void, Never>?
     private var masterCaptureRequested = false
@@ -646,6 +648,9 @@ public actor AppCoordinator {
     }
 
     public func endDictation() async -> DictationSession? {
+        endingDictationCount += 1
+        defer { endingDictationCount -= 1 }
+        await conversationOverlapVerifier.yieldToDictation()
         do {
             let context = await MainActor.run {
                 DictationTargetContextProvider.current()
@@ -832,6 +837,7 @@ public actor AppCoordinator {
         masterCaptureRequested = false
         saveRecordingState(false)
         services.audioPrivacyOutput.block()
+        async let overlapDrained: Void = conversationOverlapVerifier.invalidate()
         companionOwner?.invalidate()
         let pause = Task { try await self.stopPipeline() }
         let display = Task { @MainActor in NotificationCenter.default.post(name: .retraceAudioPrivacyChanged, object: nil) }
@@ -839,6 +845,7 @@ public actor AppCoordinator {
         do {
             let interval = try await services.database.holdFiveMinutesOfAudio(id: id, clickedAt: clickedAt, clock: clock)
             await display.value
+            await overlapDrained
             try await pause.value
             try await services.stopPrivacyAudioOutputs()
             try await companionOwner?.suspendForAudioPrivacy()
@@ -1022,6 +1029,16 @@ public actor AppCoordinator {
         guard !commandAccessClosed else { throw RetraceCommandError.unavailable }
         try Task.checkCancellation()
         return try fence.withAdmission { (store, anchors) }
+    }
+
+    /// On-device corroboration of two currently visible original recordings.
+    public func verifyConversationOverlap(_ candidate: ConversationOverlapCandidate) async throws -> ConversationOverlapProof? {
+        guard !commandAccessClosed, !reviewingAudio, !audioPrivacyReviewInProgress else { throw CancellationError() }
+        guard endingDictationCount == 0 else { throw ConversationOverlapVerificationError.deferred }
+        let fence = try services.audioPrivacyOutput.permit()
+        let proof = try await conversationOverlapVerifier.verify(candidate, services: services, fence: fence)
+        guard !commandAccessClosed, !reviewingAudio, !audioPrivacyReviewInProgress else { throw CancellationError() }
+        return try fence.withAdmission { proof }
     }
 
     public func liveSpellingSettings() -> LiveSpellingSettings { .current() }
@@ -1897,6 +1914,7 @@ public actor AppCoordinator {
     /// Fence future recording requests before awaiting termination work.
     public func prepareForShutdown() async {
         commandAccessClosed = true
+        await conversationOverlapVerifier.invalidate(close: true)
         audioPrivacyMaintenance?.cancel()
         await audioPrivacyMaintenance?.value
         exactOCRRepairOwner?.invalidate()

@@ -2,7 +2,7 @@ import Foundation
 
 /// Automatic work only. Recording, playback, explicit searches and dictation do not acquire a permit.
 public enum BackgroundProcessingKind: String, Sendable {
-    case livePreview, freshTranscription, overdueTranscription, ambientSpeech, ambientSilence, freshOCR, historicalOCR, refinement, indexing, localSummary
+    case livePreview, conversationOverlap, freshTranscription, overdueTranscription, ambientSpeech, ambientSilence, freshOCR, historicalOCR, refinement, indexing, localSummary
 
     /// Fresh capture preparation has a latency budget, not an inactivity requirement.
     public var isFreshAudio: Bool { self == .livePreview || self == .freshTranscription }

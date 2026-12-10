@@ -125,10 +125,54 @@ final class ResourceProcessingPolicyTests: XCTestCase {
         await governor.close()
     }
 
+    func testConversationOverlapRunsAtHighAppLoadWithPacingAndHardPressureLimits() async throws {
+        let clock = ConversationOverlapTestClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.time })
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(1, cpu: 42)))
+        let first = try await governor.tryAcquire(.conversationOverlap)
+        let permit = try XCTUnwrap(first)
+        XCTAssertEqual(permit.threadCount, 1)
+        let ocr = Task { try await governor.acquire(.freshOCR) }
+        for _ in 0..<1_000 {
+            if await governor.snapshot().waitingCount == 1 { break }
+            await Task.yield()
+        }
+        let beforeRelease = await governor.snapshot()
+        XCTAssertEqual(beforeRelease.waitingCount, 1)
+        XCTAssertFalse(permit.cancellation.isCancelled, "Periodic OCR must not restart a visible reader check")
+        await governor.release(permit)
+        let ocrPermit = try await ocr.value
+        await governor.release(ocrPermit)
+        let paced = try await governor.tryAcquire(.conversationOverlap)
+        XCTAssertNil(paced)
+        clock.advance(to: 13)
+        let afterPacing = try await governor.tryAcquire(.conversationOverlap)
+        let second = try XCTUnwrap(afterPacing)
+        await governor.updateEnvironment(.init(idleSeconds: 0, pressureAllowsProcessing: false,
+                                               resourceUsage: sample(2, cpu: 42)))
+        XCTAssertTrue(second.cancellation.isCancelled)
+        await governor.release(second)
+        clock.advance(to: 26)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(3, cpu: 42, system: 85)))
+        let hostBusy = try await governor.tryAcquire(.conversationOverlap)
+        XCTAssertNil(hostBusy)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: .unavailable))
+        let noMeasurement = try await governor.tryAcquire(.conversationOverlap)
+        XCTAssertNil(noMeasurement)
+        await governor.close()
+    }
+
     private func sample(_ time: Double, cpu: Double, system: Double = 50) -> ResourceUsageSnapshot {
         .init(observedAt: Date(), sampleUptime: time, cpuPercent: cpu,
               systemCPUPercent: system, systemFiveSecondCPUPercent: system,
               logicalCoreCount: 10, oneMinute: .init(cpuPercent: cpu, sampledSeconds: 60, elapsedSeconds: 60),
               isCurrent: true)
     }
+}
+
+private final class ConversationOverlapTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var now: TimeInterval = 0
+    var time: TimeInterval { lock.withLock { now } }
+    func advance(to time: TimeInterval) { lock.withLock { now = time } }
 }
