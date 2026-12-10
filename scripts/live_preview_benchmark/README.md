@@ -54,6 +54,20 @@ Use a new output directory with each short recording comparison. Both modes feed
 
 The timing receipts measure from the raw recording INSERT’s SQLite PROFILE callback and from a uniquely matched native decoder return to the first observed exact search selection. A five-millisecond poll and the exact selection checks add measurement overhead. The final capture offer and post-insert lookup also bracket the time from commit. The callback measurement for first words in Live is independent. This headless fixture covers one file per source.
 
+## Live speech while saved transcription holds a permit
+
+Add `--held-saved-permit` to the bundled full-recording replay. The existing governor grants the benchmark one automatic saved-transcription permit before playback starts. When live speech requests cancellation, the fixture waits 400 ms before releasing it to simulate a native decoder unwinding. The signed benchmark still uses the same authored WAV, shipped model, 500 waiting rows and verified recording searches. The extra workload runs only when requested.
+
+```sh
+python3 scripts/live_preview_benchmark/run_signed.py --binary "$benchmark_bin" \
+  --identity 'Developer ID Application: Your signing identity (TEAMID)' --output "$(mktemp -d)" \
+  --only conversation --recording-excerpts full-recording \
+  --bundled-default /Applications/Retrace.app/Contents/Resources/LivePreview/ggml-tiny.bin \
+  --held-saved-permit
+```
+
+Compare the two revisions using the same benchmark code and model. Read `heldSavedPermit` for the observed cancellation and release times from replay setup. The runner rejects a missing cancellation or a simulated unwind outside 400–650 ms. Compare `firstCorrectOpeningSeconds` against the authored onset on each track and check the exact recording search outcomes. The test measures recognition delivery in isolation. [Retained 10 December comparison](../../docs/fixtures/release-validation/live-repair-2612.10.1-signed-contention.json)
+
 ## Retained 3 December run
 
 The signed background executable on the M1 Max reported the exact en-AU timed Apple transcriber as `supported`. The Australian locale also appeared in Apple's installed-locale list. Neither source submitted frames to that unavailable module.

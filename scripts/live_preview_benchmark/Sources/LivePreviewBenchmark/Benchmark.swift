@@ -188,6 +188,15 @@ actor Observations {
         }
     }
 
+    struct SavedPermitContention: Encodable {
+        let permitKind = "freshTranscription"
+        let realPermitAcquired = true
+        let cancellationObserved: Bool
+        let syntheticUnwindSeconds: Double
+        let cancelAfterPacingStartSeconds: Double?
+        let releaseAfterPacingStartSeconds: Double
+    }
+
     struct Receipt: Encodable {
         let schemaVersion = 3
         let measuredAt: Date
@@ -208,6 +217,7 @@ actor Observations {
         let releaseLatencyGate = "Requires a separately observed in-window draw and a representative p95 population."
         let sources: [TrackReport]
         let workload: PreviewWorkloadReceipt?
+        let heldSavedPermit: SavedPermitContention?
     }
 
     static func main() async throws {
@@ -230,10 +240,14 @@ actor Observations {
         let bundledDefaults = environment["RETRACE_LIVE_PREVIEW_BUNDLED_DEFAULTS"] == "1"
         let metalOverride = environment["RETRACE_LIVE_PREVIEW_FIXTURE_METAL"] == "1"
         let modelOverride = environment["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"].map { URL(fileURLWithPath: $0) }
+        let holdSavedPermit = environment["RETRACE_LIVE_PREVIEW_FIXTURE_HOLD_SAVED_PERMIT"] == "1"
         // Only this disposable process reads these trial defaults. A replay never changes the installed app.
         let requestedExcerpts = ProcessInfo.processInfo.environment["RETRACE_LIVE_PREVIEW_FIXTURE_EXCERPTS"]
         let excerptMode = requestedExcerpts.flatMap(ExcerptReplayMode.init(rawValue:))
         guard requestedExcerpts == nil || (conversation && excerptMode != nil) else { throw FixtureError.invalidInput }
+        guard !holdSavedPermit || (conversation && bundledDefaults && excerptMode == .fullRecording) else {
+            throw FixtureError.invalidInput
+        }
         var preferences: [String: Any] = ["liveMicrophoneDraftTrialEnabled": true,
             WindowedRecordingExcerpts.preferenceKey: excerptMode != nil]
         if bundledDefaults {
@@ -266,10 +280,11 @@ actor Observations {
         let reports: [TrackReport]
         var workload: PreviewWorkloadReceipt?
         var decoder: DecoderReceipt?
+        var heldSavedPermit: SavedPermitContention?
         if fallback || conversation {
-            (reports, workload, decoder) = try await controllerReplay(pcm, oracle: oracle, forcedMacRefusal: fallback,
+            (reports, workload, decoder, heldSavedPermit) = try await controllerReplay(pcm, oracle: oracle, forcedMacRefusal: fallback,
                                                                       metal: metal, model: model, bundledDefaults: bundledDefaults,
-                                                                      excerptMode: excerptMode)
+                                                                      excerptMode: excerptMode, holdSavedPermit: holdSavedPermit)
         } else { reports = await withTaskGroup(of: TrackReport.self) { group in
             for (channel, track) in tracks.enumerated() {
                 group.addTask {
@@ -292,7 +307,8 @@ actor Observations {
                 (conversation ? "productionDualSource" : (fallback ? "localWindowedWhisperForcedRefusal" : "nativeStreaming")),
             windowedMetalRequested: metal, windowedDecoder: decoder,
             localeListedInstalled: installed,
-            localeReservedForIdentity: reserved, fixtureSHA256: oracle.fileSHA256, sampleRate: oracle.sampleRate, sources: reports, workload: workload)
+            localeReservedForIdentity: reserved, fixtureSHA256: oracle.fileSHA256, sampleRate: oracle.sampleRate,
+            sources: reports, workload: workload, heldSavedPermit: heldSavedPermit)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -305,8 +321,8 @@ actor Observations {
     }
 
     static func controllerReplay(_ pcm: [Data], oracle: Oracle, forcedMacRefusal: Bool, metal: Bool, model: URL?, bundledDefaults: Bool,
-                                 excerptMode: ExcerptReplayMode?) async throws
-        -> ([TrackReport], PreviewWorkloadReceipt?, DecoderReceipt?) {
+                                 excerptMode: ExcerptReplayMode?, holdSavedPermit: Bool) async throws
+        -> ([TrackReport], PreviewWorkloadReceipt?, DecoderReceipt?, SavedPermitContention?) {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         let thermal = ProcessInfo.processInfo.thermalState
         await governor.updateEnvironment(.init(idleSeconds: 0, lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
@@ -339,20 +355,55 @@ actor Observations {
             await owner.setRecording(true)
             await owner.setEnabled(true)
             let sources: [AudioSource] = forcedMacRefusal ? [.system] : [.microphone, .system]
-            let reports = try await replayTogether(owner: owner, sources: sources, pcm: pcm,
-                                                   oracle: oracle, workload: workload)
+            let release = holdSavedPermit ? try await holdAutomaticSavedPermit(governor) : nil
+            let reports: [TrackReport]
+            do {
+                reports = try await replayTogether(owner: owner, sources: sources, pcm: pcm, oracle: oracle, workload: workload)
+            } catch {
+                release?.cancel()
+                _ = await release?.value
+                throw error
+            }
+            let held = await release?.value
+            if let held, !held.cancellationObserved { throw FixtureError.timedOut }
             let runtime = await owner.windowedDecoderStatus()
             let route = bundledDefaults ? "bundledDefaults" : (fixtureModel == nil ? "audioSettings" : "fixtureOverride")
             let decoder = runtime.map { DecoderReceipt($0, requested: model, route: route) }
             let load = try await workload?.finish(snapshot: await owner.snapshot())
             await owner.close()
             await governor.close()
-            return (reports, load, decoder)
+            return (reports, load, decoder, held)
         } catch {
             await workload?.close()
             await owner.close()
             await governor.close()
             throw error
+        }
+    }
+
+    /// Hold the real permit while simulating 400 ms of native unwind after cancellation.
+    private static func holdAutomaticSavedPermit(_ governor: BackgroundProcessingGovernor) async throws
+        -> Task<SavedPermitContention, Never> {
+        guard let permit = try await governor.tryAcquire(.freshTranscription) else { throw FixtureError.invalidInput }
+        guard !permit.cancellation.isCancelled else {
+            await governor.release(permit)
+            throw FixtureError.invalidInput
+        }
+        let start = AudioCaptureClock.nowNanos()
+        return Task {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while !permit.cancellation.isCancelled, !Task.isCancelled, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            let cancelledAt = permit.cancellation.isCancelled ? AudioCaptureClock.nowNanos() : nil
+            let unwind = AudioCaptureClock.nowNanos()
+            try? await Task.sleep(for: .milliseconds(400))
+            await governor.release(permit)
+            let returnedAt = AudioCaptureClock.nowNanos()
+            return SavedPermitContention(cancellationObserved: cancelledAt != nil,
+                syntheticUnwindSeconds: Double(returnedAt - unwind) / 1e9,
+                cancelAfterPacingStartSeconds: cancelledAt.map { Double($0 - start) / 1e9 },
+                releaseAfterPacingStartSeconds: Double(returnedAt - start) / 1e9)
         }
     }
 

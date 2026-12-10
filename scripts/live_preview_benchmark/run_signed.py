@@ -131,7 +131,20 @@ def check_excerpt_track(track, frames, stopped):
     return search
 
 
-def checked_receipt(receipt, mode, metal, model_digest, excerpt_mode=None, *, bundled_defaults=False):
+def check_saved_permit_contention(held):
+    fields = {"permitKind", "realPermitAcquired", "cancellationObserved", "syntheticUnwindSeconds",
+              "cancelAfterPacingStartSeconds", "releaseAfterPacingStartSeconds"}
+    if (not isinstance(held, dict) or held.keys() != fields or held["permitKind"] != "freshTranscription"
+            or held["realPermitAcquired"] is not True or held["cancellationObserved"] is not True):
+        raise ValueError("A cancelled automatic saved-transcription permit is required")
+    unwind, cancelled, returned = (held[key] for key in ("syntheticUnwindSeconds", "cancelAfterPacingStartSeconds",
+                                                         "releaseAfterPacingStartSeconds"))
+    if not (all(map(finite, (unwind, cancelled, returned)))
+            and 0.4 <= unwind <= 0.65 and 0 <= cancelled < returned and returned - cancelled + 1e-9 >= unwind):
+        raise ValueError("Invalid held-permit timing")
+
+
+def checked_receipt(receipt, mode, metal, model_digest, excerpt_mode=None, *, bundled_defaults=False, held_saved_permit=False):
     engines = {"native": "nativeStreaming", "windowed": "localWindowedWhisperForcedRefusal",
                "conversation": "productionDualSource"}
     expected_engine = "dualSourceWindowedExcerptReplay" if excerpt_mode else engines[mode]
@@ -164,6 +177,12 @@ def checked_receipt(receipt, mode, metal, model_digest, excerpt_mode=None, *, bu
             raise ValueError("Recording excerpt results must identify the two saved sources")
     elif excerpts is not None:
         raise ValueError("Unrequested recording excerpt workload")
+    if held_saved_permit:
+        if mode != "conversation" or excerpt_mode != "full-recording" or not bundled_defaults:
+            raise ValueError("Held-permit comparison requires the bundled full-recording replay")
+        check_saved_permit_contention(receipt.get("heldSavedPermit"))
+    elif "heldSavedPermit" in receipt:
+        raise ValueError("Unrequested held-permit workload")
     decoder = receipt.get("windowedDecoder")
     if bundled_defaults and (model_digest != INCLUDED_TINY_SHA256 or not metal or not isinstance(decoder, dict)
                              or decoder.get("state") != "decoded" or decoder.get("requestedFileDecoded") is not True):
@@ -197,6 +216,8 @@ def main():
     parser.add_argument("--bundled-default", type=Path, metavar="MODEL", help="Bundle the shipped tiny model and exercise untouched decoder preferences")
     parser.add_argument("--recording-excerpts", choices=("full-recording", "stop-at-first-window", "revoke-at-first-window"),
                         help="Measure provisional search after a full recording, an authorised tail flush, or explicit capture stop")
+    parser.add_argument("--held-saved-permit", action="store_true",
+                        help="Hold automatic saved transcription during the bundled full-recording replay")
     args = parser.parse_args()
     if args.inventory_only and (args.only or args.metal_preview or args.preview_model):
         parser.error("Replay options require --binary")
@@ -208,6 +229,8 @@ def main():
         parser.error("The preview model must be an existing regular file")
     if args.bundled_default and (not args.recording_excerpts or args.metal_preview or args.preview_model or not args.bundled_default.is_file()):
         parser.error("The default comparison requires an existing shipped model and a recording excerpt workload without decoder overrides")
+    if args.held_saved_permit and (args.only != "conversation" or args.recording_excerpts != "full-recording" or not args.bundled_default):
+        parser.error("--held-saved-permit requires --only conversation, --recording-excerpts full-recording and --bundled-default")
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="retrace-preview-fixture-") as tmp:
         model_snapshot = Path(tmp) / "preview-model.bin"
@@ -276,6 +299,8 @@ def main():
                     env["RETRACE_LIVE_PREVIEW_FIXTURE_MODEL"] = str(model_snapshot)
                 if args.recording_excerpts:
                     env["RETRACE_LIVE_PREVIEW_FIXTURE_EXCERPTS"] = args.recording_excerpts
+                if args.held_saved_permit:
+                    env["RETRACE_LIVE_PREVIEW_FIXTURE_HOLD_SAVED_PERMIT"] = "1"
                 command = ["/usr/bin/nice", "-n", "15", str(binary), str(ORACLE)]
                 if mode_name != "native":
                     command.append("--" + mode_name)
@@ -286,7 +311,7 @@ def main():
                 receipt = checked_receipt(json.loads(generated.read_bytes()), mode_name,
                                           bool(args.bundled_default or args.metal_preview) and mode_name != "native",
                                           model_digest if mode_name != "native" else None, args.recording_excerpts,
-                                          bundled_defaults=bool(args.bundled_default))
+                                          bundled_defaults=bool(args.bundled_default), held_saved_permit=args.held_saved_permit)
             receipt["signing"] = {"teamIdentifier": team, "binarySHA256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                                   "bundleVerifiedDeepStrict": True}
             with report.open("x") as fh:

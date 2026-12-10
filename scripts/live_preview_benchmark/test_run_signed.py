@@ -2,7 +2,7 @@ from copy import deepcopy
 import json
 import unittest
 
-from run_signed import INCLUDED_TINY_SHA256, ORACLE, checked_receipt
+from run_signed import INCLUDED_TINY_SHA256, ORACLE, check_saved_permit_contention, checked_receipt
 
 
 class ReceiptTests(unittest.TestCase):
@@ -33,6 +33,18 @@ class ReceiptTests(unittest.TestCase):
     def test_native_conversation_can_complete_without_using_the_requested_local_model(self):
         receipt = checked_receipt(self.replay(), "conversation", True, "requested")
         self.assertNotIn("previewModelSHA256", receipt)
+
+    def test_held_saved_permit_requires_observed_cancellation_and_bounded_unwind(self):
+        held = {"permitKind": "freshTranscription", "realPermitAcquired": True, "cancellationObserved": True,
+                "syntheticUnwindSeconds": .41, "cancelAfterPacingStartSeconds": .8,
+                "releaseAfterPacingStartSeconds": 1.22}
+        check_saved_permit_contention(held)
+        for change in ({"permitKind": "livePreview"}, {"cancellationObserved": False}, {"syntheticUnwindSeconds": .7},
+                       {"cancelAfterPacingStartSeconds": float("nan")}, {"releaseAfterPacingStartSeconds": 1.1}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_saved_permit_contention(held | change)
+        with self.assertRaisesRegex(ValueError, "Unrequested held-permit"):
+            checked_receipt(self.replay(heldSavedPermit=held), "conversation", True, None)
 
     def excerpt_receipt(self):
         frames = 19_200
