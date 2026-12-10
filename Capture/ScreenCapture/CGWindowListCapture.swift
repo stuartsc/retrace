@@ -26,6 +26,12 @@ public actor CGWindowListCapture {
     private var refusalTracker = CaptureRefusalTracker()
     private let contextSource = ActivityContextSource.live
     private let samplingDiagnostics = CaptureSamplingDiagnostics()
+    private let processPath: @Sendable (pid_t) -> String?
+
+    /// `processPath` is replaceable only so tests can name a window's owner executable.
+    init(processPath: @escaping @Sendable (pid_t) -> String? = CGWindowListCapture.liveProcessPath) {
+        self.processPath = processPath
+    }
 
     /// Callback when frame is captured
     nonisolated(unsafe) var onFrameCaptured: (@Sendable (CapturedFrame) -> Void)?
@@ -368,6 +374,13 @@ public actor CGWindowListCapture {
                     pidsWithoutBundleID.insert(ownerPID)
                 }
             }
+            // WindowServer draws the menu bar, cursor and shields above every app and has no
+            // bundle. Its windows stay out of the pixels, as before, but they are not a privacy
+            // redaction: counting them as one stripped app and window context from every frame.
+            if bundleID == nil, (windowInfo[kCGWindowLayer as String] as? Int ?? 0) != 0,
+               isWindowServer(ownerPID) {
+                continue
+            }
             let browser = bundleID.map(BrowserURLExtractor.isBrowser) ?? PrivateWindowDetector.protectsBrowserOwner(ownerName)
             let unknownBundle = bundleID == nil && (!config.excludedAppBundleIDs.isEmpty ||
                 hasBrowserURLPatterns || (config.excludePrivateWindows && ownerName == "unknown"))
@@ -500,6 +513,22 @@ public actor CGWindowListCapture {
     private func bundleIDForPID(_ pid: pid_t) -> String? {
         guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
         return app.bundleIdentifier
+    }
+
+    private static let windowServerPath = URL(
+        fileURLWithPath: "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer"
+    ).resolvingSymlinksInPath().path
+
+    /// Identified by executable path, never by the spoofable owner name.
+    private func isWindowServer(_ pid: pid_t) -> Bool {
+        guard let path = processPath(pid) else { return false }
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath().path == Self.windowServerPath
+    }
+
+    static let liveProcessPath: @Sendable (pid_t) -> String? = { pid in
+        var bytes = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &bytes, UInt32(bytes.count)) > 0 else { return nil }
+        return String(cString: bytes)
     }
 
     private func shouldConsiderWindowForCapture(
