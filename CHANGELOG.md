@@ -1,10 +1,14 @@
 # Updates and changelog
 
-Last updated 9 December 2026.
+Last updated 10 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
-## Local trial · 9 December 2026 · 2612.9.1
+## Local trial · 10 December 2026 · 2612.10.1
+
+Live now asks an older transcription to yield as soon as it detects speech. A brief load spike keeps recognised words linked to their recording and preserves the last 400 ms of permitted audio for recovery. On the same busy-transcription test, the microphone's first correct word reached Live in 1.31 seconds, down from 2.40 seconds. The signed update is running on the recording laptop. Microphone capture resumed after a 5.254-second restart gap. [Investigation and replay](docs/live-speech-coverage.md) · [Installation checks](docs/local-live-reader-update.md)
+
+## Earlier local trial · 9 December 2026 · 2612.9.1
 
 Repaired missing words in Live and saved microphone transcripts. The fast recogniser now uses up to five seconds of surrounding speech as it revises a passage. The recording writer saves each recognised passage, including speech separated by a pause. Replaying the reported 65 seconds through the reader recovered 46 of 49 reference words in order and displayed the whole final phrase once. The signed app is installed on the recording laptop. Microphone capture resumed after a 6.57-second restart gap. [Incident and replay](docs/live-speech-coverage.md) · [Installation checks](docs/local-live-reader-update.md)
 

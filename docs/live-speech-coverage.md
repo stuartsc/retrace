@@ -1,5 +1,19 @@
 # Missing words during continuous speech
 
+## 10 December 2026 · Live delay on the recording laptop
+
+At 10:23:09 am Brisbane time the installed `2612.9.1` app reported a real dashboard draw **4,249 ms** after the start of the microphone audio submitted for that update. The microphone callback took 5.6 ms. The recogniser started at 3,942.9 ms, returned words 261.1 ms later, and the visible text drew 45.0 ms after that. The audio start is the first sample of the submitted range. An independently labelled speech onset was unavailable for this observation.
+
+The local preview paused for host load at 10:22:49 and 10:23:47, resuming after about 11 and 14 seconds. The microphone continued saving through these intervals. At 10:24:16 twelve microphone recordings had been saved in the preceding two minutes and one already contained draft text. The other recordings can include silence. The preceding release's 12 short headless tests timed first words at the controller with a worker that failed immediately. They did not exercise this delay on the installed Mac.
+
+The old fallback gave an older transcription only 200 ms to yield once a complete 1.2-second speech window was ready. A load pause also revoked the input grant that tied previously recognised words to their recording. The repair signals older transcription as soon as a 250 ms probe detects speech. During a pause it keeps recognised words linked to their audio, stops inference and retains a single 400 ms lookback for recovery. Source and permission changes revoke the old grant. Thermal and memory protections still apply.
+
+A signed replay held a real saved-transcription permit across speech onset and allowed 400 ms for its simulated cancellation to drain. Both versions used the same paced audio and decoder. The cold microphone opening reached Live in **2.402 seconds before** and **1.314 seconds after**. For Mac audio the figures were **2.490** and **1.243 seconds**. All four openings were correct on the repair. Search reopened the correct recording on both tracks. These are timings to the Live controller. [Paired timing, word coverage and original playback](fixtures/release-validation/live-repair-2612.10.1-signed-contention.json)
+
+The checked-in benchmark now supports `--held-saved-permit`. A repeat using that option delivered all four correct openings in 1.03–1.31 seconds. The clean debug regression run passed 84 tests and skipped one optional native soak. [Repeat the contention check](../scripts/live_preview_benchmark/README.md) · [Clean regression results](fixtures/release-validation/live-repair-2612.10.1-clean-debug.json)
+
+The signed update is installed on the recording laptop. Recording resumed after 5.254 seconds. The first 32 microphone files had continuous coverage. The dashboard was closed during the initial observation and no new physical draw timing was available. [Laptop recording, input level and display observations](local-live-reader-update.md#laptop-build-2612101)
+
 ## 9 December 2026
 
 On the recording laptop, build `2612.8.2` showed fragments of a spoken test lasting several sentences. All six microphone AAC originals for the test decoded, matched their registered digests and covered 65.032 seconds on a single 16 kHz sample clock. Each neighbouring pair shared exactly 80,000 samples. There was no recording gap in the reported interval.

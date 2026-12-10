@@ -1,0 +1,205 @@
+{
+  "operationalDate": "2026-12-10",
+  "previousBuild": "2612.9.1",
+  "previousPhysicalObservation": {
+    "sourceBuild": "2612.9.1",
+    "fromLocal": "2026-12-10T10:21:57+10:00",
+    "toLocal": "2026-12-10T10:24:16+10:00",
+    "states": [
+      [
+        "2026-12-10T10:21:58.766000+10:00",
+        "microphone",
+        "disabled",
+        null
+      ],
+      [
+        "2026-12-10T10:21:58.766000+10:00",
+        "system",
+        "disabled",
+        null
+      ],
+      [
+        "2026-12-10T10:21:58.993000+10:00",
+        "microphone",
+        "interrupted",
+        "discontinuity"
+      ],
+      [
+        "2026-12-10T10:21:59.034000+10:00",
+        "microphone",
+        "windowedPreview",
+        null
+      ],
+      [
+        "2026-12-10T10:22:48.970000+10:00",
+        "microphone",
+        "resourcePressure",
+        null
+      ],
+      [
+        "2026-12-10T10:23:00.264000+10:00",
+        "microphone",
+        "windowedPreview",
+        null
+      ],
+      [
+        "2026-12-10T10:23:47.239000+10:00",
+        "microphone",
+        "resourcePressure",
+        null
+      ],
+      [
+        "2026-12-10T10:24:01.638000+10:00",
+        "microphone",
+        "windowedPreview",
+        null
+      ]
+    ],
+    "loadDenials": [
+      [
+        "2026-12-10T10:21:58.780000+10:00",
+        "measurementsUnavailable",
+        "freshTranscription"
+      ],
+      [
+        "2026-12-10T10:22:13.045000+10:00",
+        "systemBusy",
+        "freshTranscription"
+      ],
+      [
+        "2026-12-10T10:23:10.098000+10:00",
+        "cpuBudget",
+        "historicalOCR,freshTranscription"
+      ],
+      [
+        "2026-12-10T10:23:47.282000+10:00",
+        "systemBusy",
+        "historicalOCR,freshOCR"
+      ]
+    ],
+    "timings": [
+      [
+        "2026-12-10T10:23:09.073000+10:00",
+        "microphone",
+        "windowedFallback",
+        "sample_to_callback",
+        1,
+        5.6
+      ],
+      [
+        "2026-12-10T10:23:09.073000+10:00",
+        "microphone",
+        "windowedFallback",
+        "sample_to_append",
+        1,
+        3942.9
+      ],
+      [
+        "2026-12-10T10:23:09.073000+10:00",
+        "microphone",
+        "windowedFallback",
+        "append_to_partial",
+        1,
+        261.1
+      ],
+      [
+        "2026-12-10T10:23:09.073000+10:00",
+        "microphone",
+        "windowedFallback",
+        "partial_to_draw",
+        1,
+        45.0
+      ],
+      [
+        "2026-12-10T10:23:09.073000+10:00",
+        "microphone",
+        "windowedFallback",
+        "sample_to_draw",
+        1,
+        4249.0
+      ]
+    ],
+    "attribution": "start of submitted audio range to real visible native text draw; independent voice onset unavailable"
+  },
+  "laptop": {
+    "laptopBuild": "2612.10.1",
+    "sourceCommit": "8c4b7a09453a599e81ceed7a33182a4f7a8b2ac6",
+    "packagedBinarySHA256": "6475152df5bb7594b3d8fe5c1f1e426997bc5bac73fd48e9b799f6923bb5161c",
+    "infoPlistSHA256": "ac22125a0324751b6750bd9a930e9299dc9220ad9048abe96b814612bb18f640",
+    "workerModuleSHA256": "cc8d4883edbd717c15ba5b29dc2a291fab7ba6f154150435a7d7cbb143fc75aa",
+    "verifiedManifestFiles": 26,
+    "runningProcessMapsSignedExecutable": true,
+    "rollbackBundleVerified": true,
+    "sameReleaseMachineCodeAfterPackaging": true,
+    "originalQuitPreferenceRestored": true,
+    "recordingDatabaseMetadataPreservedDuringSwap": true,
+    "launchRequestedInBackground": true,
+    "utcTimes": {
+      "gracefulQuitRequested": "2026-12-10T00:55:55.583+00:00",
+      "oldProcessExited": "2026-12-10T00:55:56.400+00:00",
+      "signedAppExchanged": "2026-12-10T00:55:58.267+00:00",
+      "backgroundLaunchRequested": "2026-12-10T00:55:58.387+00:00",
+      "newProcessSeen": "2026-12-10T00:55:58.419+00:00"
+    }
+  },
+  "firstCapture": {
+    "laptopBuild": "2612.10.1",
+    "observedAt": "2026-12-10T10:56:35.842+10:00",
+    "priorMicrophoneEnd": "2026-12-10T10:55:55.619+10:00",
+    "newMicrophoneStart": "2026-12-10T10:56:00.873+10:00",
+    "restartGapSeconds": 5.254,
+    "postRestartMicrophoneFiles": 2,
+    "anySavedWords": 0,
+    "sampleRate": 16000,
+    "downstreamGapsOver10ms": 0,
+    "newestVerifiedFileEnd": "2026-12-10T10:56:25.885+10:00",
+    "postRestartScreenFrames": 8,
+    "screenFramesWithVideoReferences": 8,
+    "microphoneEnabled": true,
+    "macAudioEnabled": false,
+    "actualDrawSummaries": [],
+    "microphonePreviewStates": [
+      "interrupted",
+      "waitingForMicrophone",
+      "windowedPreview"
+    ],
+    "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement."
+  },
+  "captureFollowUp": {
+    "laptopBuild": "2612.10.1",
+    "observedAt": "2026-12-10T11:01:33.810+10:00",
+    "priorMicrophoneEnd": "2026-12-10T10:55:55.619+10:00",
+    "newMicrophoneStart": "2026-12-10T10:56:00.873+10:00",
+    "restartGapSeconds": 5.254,
+    "postRestartMicrophoneFiles": 32,
+    "anySavedWords": 0,
+    "sampleRate": 16000,
+    "downstreamGapsOver10ms": 0,
+    "newestVerifiedFileEnd": "2026-12-10T11:01:26.045+10:00",
+    "postRestartScreenFrames": 63,
+    "screenFramesWithVideoReferences": 63,
+    "microphoneEnabled": true,
+    "macAudioEnabled": false,
+    "actualDrawSummaries": [],
+    "microphonePreviewStates": [
+      "interrupted",
+      "resourcePressure",
+      "waitingForMicrophone",
+      "windowedPreview"
+    ],
+    "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement."
+  },
+  "observedInputLevels": {
+    "files": 3,
+    "timeFrom": "2026-12-10T10:58:40.960+10:00",
+    "timeTo": "2026-12-10T10:59:15.975+10:00",
+    "filesReachingActiveQuarterSecondRMS": 0,
+    "highestQuarterSecondRMSdBFS": -49.5,
+    "scope": "Aggregate signal levels only. The activity threshold is a scheduling hint, not a speech label."
+  },
+  "microphoneRoute": {
+    "selection": "follows default input",
+    "observedMacDefault": "built-in microphone",
+    "inputVolumePercent": 45
+  }
+}

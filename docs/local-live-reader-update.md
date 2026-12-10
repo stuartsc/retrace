@@ -1,5 +1,13 @@
 # Local Live conversation update
 
+## Laptop build 2612.10.1
+
+The recording laptop reopened signed build `2612.10.1` in the background at 10:55:58 am Brisbane time on 10 December. The running process mapped the verified executable from `8c4b7a0`. The previous signed app is available for rollback. The installer checked the recording database during the exchange and restored the existing quit preference. The last microphone sample before the restart was at 10:55:55.619. The first new recording started at 10:56:00.873, a **5.254-second gap**. The next two microphone files covered 25 seconds with no further gap, and each of the first eight new screen frames had a video reference. [Installed app and recording observations](fixtures/release-validation/operational-install-2612.10.1.json)
+
+By 11:01:33 am the laptop had saved 32 new microphone recordings with no further gaps over 10 ms and 63 screen frames with video references. Those recordings had no saved words at that check. Retrace followed the built-in microphone at 45% input volume. Three overlapping recordings covered 35 seconds. Their highest quarter-second level was −49.5 dBFS, below the detector’s active-window threshold. Whether someone spoke during that interval is unknown. The dashboard was closed after the background restart, so an updated on-screen timing was still outstanding. Mac-audio capture was off. [Operational observations](fixtures/release-validation/operational-install-2612.10.1.json)
+
+The previous build took 4.249 seconds from captured microphone audio to an actual dashboard draw during the reported incident. In the paired headless replay, the new build delivered the first correct words to Live's controller in 1.314 seconds for microphone and 1.243 seconds for Mac audio with an older transcription already running. [Live delay investigation](live-speech-coverage.md) · [Signed replay](fixtures/release-validation/live-repair-2612.10.1-signed-contention.json) · [Signed rollback rehearsal](fixtures/release-validation/live-repair-2612.10.1-rehearsal.json)
+
 ## Laptop build 2612.9.1
 
 At 5:56 pm Brisbane time on 9 December, the recording laptop reopened signed build `2612.9.1` in the background. The running app mapped the verified executable from `22b79d0`. The previous signed app is available for rollback. The updater checked the recording database during the exchange and restored the original quit preference. The last microphone sample before restart was at 17:56:09.005. Fresh recording began at 17:56:15.575, a **6.570-second gap**. [Installed app and recording checks](fixtures/release-validation/operational-install-2612.9.1.json)
