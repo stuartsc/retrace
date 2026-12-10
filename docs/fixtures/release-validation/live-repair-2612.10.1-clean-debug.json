@@ -1,0 +1,38 @@
+{
+  "debugTestBinarySHA256": "a247025c165f4a822f79414e4d46418c336b0f3f66ed30cf4164c7014d8961ad",
+  "failures": 0,
+  "fileLoggingDisabledAtProcessLaunch": true,
+  "passed": 84,
+  "runs": [
+    {
+      "failures": 0,
+      "logSHA256": "444c40b29c466963bde223df3f8133601177ce355dbb6aa6491df282f16a36ff",
+      "passed": 46,
+      "reusedCleanTestBinary": false,
+      "skipped": 0,
+      "testSuites": [
+        "LiveConversationTests",
+        "LiveTranscriptReadingViewTests",
+        "LocalWindowedPreviewAdmissionTests",
+        "ResourceProcessingPolicyTests",
+        "WindowedRecordingExcerptTests"
+      ]
+    },
+    {
+      "failures": 0,
+      "logSHA256": "b96aa0858e285b10515d3fee8bbf2c43557bab6cfa314e628f58adea89e4fbdf",
+      "passed": 38,
+      "reusedCleanTestBinary": true,
+      "skipped": 1,
+      "testSuites": [
+        "BackgroundProcessingGovernorTests",
+        "LiveTranscriptionControllerTests"
+      ]
+    }
+  ],
+  "schemaVersion": 1,
+  "skipped": 1,
+  "skippedTest": "testNativeObserverSustainedWakeAndJoinedRestart requires an explicit timed soak",
+  "sourceCommit": "8c4b7a09453a599e81ceed7a33182a4f7a8b2ac6",
+  "swiftPackageCleanBeforeBuild": true
+}
