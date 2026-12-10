@@ -118,7 +118,7 @@ enum ConversationRecordingOverlap {
     }
 
     /// Same-start, same-grant model-input growth is a revision of one decoder
-    /// input. A unique text prefix confirms that the wider result retained it.
+    /// input. A unique prefix can retain a final-word correction as the input grows.
     static func groups(of excerpts: [Excerpt]) -> [Int: [Alternative]] {
         let inputs = excerpts.flatMap { original in
             original.anchor.recognisedRanges.enumerated().map { (original: original, index: $0.offset, samples: $0.element) }
@@ -135,11 +135,23 @@ enum ConversationRecordingOverlap {
                   shorter.anchor.identity.startSample != longer.anchor.identity.startSample,
                   PreparedTranscriptProjection.sameClockOrigin(shorter.anchor.identity.approximateOrigin, longer.anchor.identity.approximateOrigin),
                   let shortWords = shorter.words(at: 0), !shortWords.isEmpty,
-                  let longWords = longer.words(at: match.index), longWords.starts(with: shortWords),
-                  hasUniqueMatch(shortWords, in: longWords) else { continue }
+                  let longWords = longer.words(at: match.index), isGrowingInputReading(shortWords, in: longWords) else { continue }
             result[longer.index, default: []].append(Alternative(index: shorter.index))
         }
         return result
+    }
+
+    private static func isGrowingInputReading(_ earlier: [String], in later: [String]) -> Bool {
+        guard later.count >= earlier.count else { return false }
+        let prefix = Array(later.prefix(earlier.count))
+        if prefix == earlier { return hasUniqueMatch(prefix, in: later) }
+        // Only the last word of the shorter, already located input can be
+        // completed or corrected here. A different earlier phrase stays visible.
+        guard earlier.count > 1, earlier.dropLast().elementsEqual(prefix.dropLast()),
+              let oldEnding = earlier.last, let newEnding = prefix.last else { return false }
+        let stem = zip(oldEnding, newEnding).prefix { $0 == $1 }.count
+        guard stem >= 4, oldEnding.count - stem <= 1, newEnding.count - stem <= 2 else { return false }
+        return hasUniqueMatch(prefix, in: later)
     }
 
     fileprivate struct Pair: Hashable {

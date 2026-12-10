@@ -130,6 +130,9 @@ final class ConversationReadingTests: XCTestCase {
             XCTAssertEqual(reader.recordingPassageIDs, [a.row.id: slot, b.row.id: slot])
             XCTAssertEqual(readWindows(order).rows(live: []).only?.actionItem?.recording, b.row)
         }
+        let unrelated = try window(59, at: 160_080, text: "She carried the turquoise vase for Tuesday.",
+                                   excerpts: [192_000..<272_000], grant: grant)
+        XCTAssertEqual(Set(readWindows([unrelated, a]).rows(live: []).map(\.text)), [unrelated.row.text, a.row.text])
     }
 
     func testSavedShorterPassageReadsOnceWithItsExtensionAndTheOtherWordsInTheLaterRecording() throws {

@@ -129,11 +129,26 @@ final class LiveContextWorkspaceModel: ObservableObject {
         didSet {
             transcriptIndices = Dictionary(transcripts.indices.map { (transcripts[$0].id, $0) },
                                            uniquingKeysWith: { first, _ in first })
-            retainedAudioPaths = Set(transcripts.compactMap(\.audioPath))
         }
     }
     private var transcriptIndices: [Int64: Int] = [:]
-    private var retainedAudioPaths: Set<String> = []
+    private struct RecordingClock: Hashable {
+        let store: UUID
+        let source: AudioSource
+        let generation: UUID
+        let continuity: UUID
+        let sampleRate: Int
+        let start: Int64
+        let count: Int64
+
+        init(_ anchor: ConversationAudioAnchor) {
+            store = anchor.storeID; source = anchor.source
+            let identity = anchor.identity
+            generation = identity.recordingGeneration; continuity = identity.continuityID
+            sampleRate = identity.sampleRate; start = identity.startSample; count = identity.sampleCount
+        }
+    }
+    private var retainedRecordingClocks: Set<RecordingClock> = []
     @Published private(set) var speakers: [CompanionSpeakerPresentation] = []
     @Published private(set) var transcriptFeed = LiveTranscriptFeed()
     @Published private(set) var conversationReading = ConversationReading()
@@ -164,16 +179,14 @@ final class LiveContextWorkspaceModel: ObservableObject {
         }
 
         func isSuccessor(_ row: AudioTranscription, _ current: ConversationAudioAnchor?) -> Bool {
-            guard let anchor, let current, row.source == source, row.transcriptionPass >= pass,
-                  let file, row.audioPath == file else { return false }
+            guard let anchor, let current, row.source == source, row.transcriptionPass >= pass else { return false }
             let lhs = anchor.identity, rhs = current.identity
-            guard anchor.storeID == current.storeID && anchor.source == current.source &&
-                lhs.recordingGeneration == rhs.recordingGeneration && lhs.continuityID == rhs.continuityID &&
-                lhs.sampleRate == rhs.sampleRate && lhs.startSample == rhs.startSample && lhs.sampleCount == rhs.sampleCount &&
-                PreparedTranscriptProjection.sameClockOrigin(lhs.approximateOrigin, rhs.approximateOrigin) else { return false }
+            guard RecordingClock(anchor) == RecordingClock(current),
+                  PreparedTranscriptProjection.sameClockOrigin(lhs.approximateOrigin, rhs.approximateOrigin) else { return false }
             if anchor.samples == current.samples { return true }
             // A provisional excerpt can acquire the full original's words. Only
             // the same canonical original and its complete bounds own the slot.
+            guard let file, row.audioPath == file else { return false }
             return anchor.requiresExactPreviewRange && !current.requiresExactPreviewRange &&
                 batch == nil && row.batchAudioPath == file && row.startTime == start && row.endTime == end &&
                 current.samples == rhs.startSample..<(rhs.startSample + rhs.sampleCount)
@@ -551,6 +564,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
             transcripts = []; screens = []; nextCursor = nil
             speakers = []; speakerCursor = nil; transcriptFeed = LiveTranscriptFeed(); selectedTurn = nil
             conversationAnchors = [:]
+            retainedRecordingClocks = []
             conversationReading = ConversationReading()
             hasPublishedTranscript = false
             recordingReferences = []
@@ -1035,12 +1049,16 @@ final class LiveContextWorkspaceModel: ObservableObject {
         -> (rows: [AudioTranscription], changed: Bool) {
         let potentialChanges = page.filter { current in
             if let index = transcriptIndices[current.id] { return transcripts[index] != current }
-            return anchors[current.id] != nil && current.audioPath.map(retainedAudioPaths.contains) == true &&
-                LiveTranscriptFeed.readableWords(current.text) != nil
+            guard let anchor = anchors[current.id], retainedRecordingClocks.contains(RecordingClock(anchor)) else { return false }
+            return LiveTranscriptFeed.readableWords(current.text) != nil
         }
         guard !potentialChanges.isEmpty else { return ([], false) }
         let head = Dictionary(page.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let successorsByPath = Dictionary(grouping: potentialChanges.filter { transcriptIndices[$0.id] == nil }, by: \.audioPath)
+        let successors = potentialChanges.compactMap { row -> (clock: RecordingClock, row: AudioTranscription)? in
+            guard transcriptIndices[row.id] == nil, let anchor = anchors[row.id] else { return nil }
+            return (RecordingClock(anchor), row)
+        }
+        let successorsByClock = Dictionary(grouping: successors, by: \.clock)
         var revised: [AudioTranscription] = []
         var changed = false
         let updated = transcripts.compactMap { retained -> AudioTranscription? in
@@ -1048,10 +1066,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
             if let refreshed = head[retained.id] {
                 guard refreshed != retained else { return retained }
                 current = refreshed
-            } else if let successors = successorsByPath[retained.audioPath], let original = conversationAnchors[retained.id] {
+            } else if let original = conversationAnchors[retained.id], let successors = successorsByClock[RecordingClock(original)] {
                 let slot = PinnedRecording(retained, anchor: original, passageID: conversationReading.recordingPassageIDs[retained.id])
-                let matches = successors.filter { slot.isSuccessor($0, anchors[$0.id]) }
-                guard matches.count == 1, let replacement = matches.first,
+                let matches = successors.filter { slot.isSuccessor($0.row, anchors[$0.row.id]) }
+                guard matches.count == 1, let replacement = matches.first?.row,
                       !revised.contains(where: { $0.id == replacement.id }) else { return retained }
                 // A committed pass may allocate a new row. Only the identical
                 // store, track, generation and sample extent can take its slot.
@@ -1116,6 +1134,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
             recordingReferences: recordingReferences,
             maximumTurns: max(500, speakers.reduce(0) { $0 + $1.enhancement.turns.count }))
         transcriptFeed = LiveTranscriptFeed(items: projection.items, previous: transcriptFeed)
+        retainedRecordingClocks = Set(conversationAnchors.values.map(RecordingClock.init))
         projectedInterval = interval
         projectConversation()
         turnsTruncated = projection.truncated
