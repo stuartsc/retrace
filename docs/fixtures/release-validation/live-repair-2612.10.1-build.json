@@ -1,0 +1,18 @@
+{
+  "changedProductionSources": [
+    "App/BackgroundProcessingGovernor.swift",
+    "App/LiveTranscriptionController.swift",
+    "App/LocalWindowedPreviewRecognizer.swift",
+    "App/ResourceProcessingPolicy.swift",
+    "UI/ViewModels/LiveConversationModel.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 1098.7,
+  "exit": 0,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "aec0292a33eff06ccee8e1bee31e035eae7e76f113ed2b078cd976eb29aaf4ba",
+  "releaseBuildLogSHA256": "52f61ed4708ddac68bd7ac2fb8465d0544f11a98637f723eeffec1d8ef10c0ef",
+  "sdk": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+  "sourceCommit": "8c4b7a09453a599e81ceed7a33182a4f7a8b2ac6",
+  "sourceStillFrozen": true
+}

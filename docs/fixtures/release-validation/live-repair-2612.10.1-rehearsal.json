@@ -1,0 +1,29 @@
+{
+  "actualAppStoppedOrInstalled": false,
+  "actualRecordingLibraryOpened": false,
+  "authoredHistoryPreserved": true,
+  "candidateInfoPlistSHA256": "ac22125a0324751b6750bd9a930e9299dc9220ad9048abe96b814612bb18f640",
+  "changedProductionSources": [
+    "App/BackgroundProcessingGovernor.swift",
+    "App/LiveTranscriptionController.swift",
+    "App/LocalWindowedPreviewRecognizer.swift",
+    "App/ResourceProcessingPolicy.swift",
+    "UI/ViewModels/LiveConversationModel.swift"
+  ],
+  "fixtureFilesystem": "APFS",
+  "heldAndErasedIntervalsPreservedThroughCompatibleRollback": true,
+  "localBuildVersion": "2612.10.1",
+  "observedUTC": "2026-12-10T00:55:18+00:00",
+  "packagedBinarySHA256": "6475152df5bb7594b3d8fe5c1f1e426997bc5bac73fd48e9b799f6923bb5161c",
+  "predecessorAndCandidateWorkerResourcesVerified": true,
+  "prepared": true,
+  "preparedStatus": {
+    "changed": false,
+    "readerInstalled": false
+  },
+  "priorBuild": "2612.9.1",
+  "privateSignedSwapAndRollback": true,
+  "recoveryDirectoryMode": "0700",
+  "sourceCommit": "8c4b7a09453a599e81ceed7a33182a4f7a8b2ac6",
+  "updaterAndPackageTestsOnPrivateAPFS": 26
+}

@@ -51,7 +51,11 @@ COVERAGE_RELEASES = {
                  "a68fe8977b3d5348823ade151730160abe11bf2a3b554e417d6c005be5f57b26",
                  "c74fd32c841781f5c51a958e84f021d42fa437a0839cdd649a39dfac8a7cce27"),
 }
-LIVE_REPAIR_RELEASES = {}
+LIVE_REPAIR_RELEASES = {
+    "2612.10.1": ("8c4b7a09453a599e81ceed7a33182a4f7a8b2ac6",
+                  "6475152df5bb7594b3d8fe5c1f1e426997bc5bac73fd48e9b799f6923bb5161c",
+                  "ac22125a0324751b6750bd9a930e9299dc9220ad9048abe96b814612bb18f640"),
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
