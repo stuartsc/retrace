@@ -369,15 +369,17 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         let writer = AudioSegmentWriter(storageRoot: root)
         var recordings: [AudioTranscription] = [], anchors: [Int64: ConversationAudioAnchor] = [:]
         let scripts = ["Where is the envelope?", "Where is the envelope? The courier has it.", "The courier has it.",
-                       "Please label the transcript more than one.", "Transcripts more than once."]
+                       "Please label the transcript more than one.", "Transcripts more than once.",
+                       "The kettle is ready when the lanterns flicker beside the empty garden gate.",
+                       "When the lanterns shine beside the empty garden gate. Bring the blue blanket."]
         for (index, words) in scripts.enumerated() {
-            let start = Int64([0, 160_080, 320_160, 1_600_000, 1_760_080][index])
+            let start = Int64([0, 160_080, 320_160, 1_600_000, 1_760_080, 2_400_000, 2_560_080][index])
             let id = Int64(index + 1), count: Int64 = 240_080
             let clip = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: start,
                                                sampleCount: count, sampleRate: 16_000, approximateOrigin: origin)
             let at = origin.addingTimeInterval(Double(start) / 16_000), end = at.addingTimeInterval(Double(count) / 16_000)
             let path: String
-            if index == scripts.count - 1 {
+            if id == 5 {
                 let tone = (0..<Int(count)).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16_000) * 3_000) }
                 path = try await writer.writeFullBatch(audioData: tone.withUnsafeBytes { Data($0) }, timestamp: at, source: .microphone).filePath
             } else { path = "audio/authored-\(id).m4a" }
@@ -407,7 +409,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         #else
         let controller = NSHostingController(rootView: content)
         #endif
-        let size = NSSize(width: 980, height: 660)
+        let size = NSSize(width: 980, height: 760)
         let window = HiddenTranscriptWindow(contentRect: .init(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentViewController = controller
@@ -420,19 +422,23 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         let surface = ReadingSurface(host: controller.view)
         model.setActive(true)
         await model.refresh(forceAfterJoin: true)
-        try await surface.wait("two conversation paragraphs represent five overlapping files") {
-            model.presentationReady && surface.conversationRows.count == 2
+        try await surface.wait("four conversation paragraphs represent seven overlapping files") {
+            model.presentationReady && surface.conversationRows.count == 4
         }
         let words = try surface.words()
         XCTAssertEqual(words.components(separatedBy: "where is the envelope").count - 1, 1, words)
         XCTAssertEqual(words.components(separatedBy: "the courier has it").count - 1, 1, words)
+        XCTAssertEqual(words.components(separatedBy: "beside the empty garden gate").count - 1, 1, words)
+        XCTAssertTrue(words.contains("bring the blue blanket") && words.contains("other wording") && words.contains("shine"), words)
+        XCTAssertTrue(words.contains("original wording"), words)
         XCTAssertTrue(words.contains("overlapping recordings") && words.contains("other ending") && words.contains("once"), words)
         #if DEBUG
         let ending = try XCTUnwrap(model.conversationReading.rows(live: []).flatMap(\.alternatives).first { $0.otherEnding != nil })
         try surface.trigger("live-play-\(ending.passage.id)", in: window)
         try await surface.wait("the alternate ending opens its separate AAC") { played.clip != nil }
         XCTAssertEqual(played.requests.map(\.id), [5])
-        XCTAssertEqual(played.clip?.url.lastPathComponent, try XCTUnwrap(recordings.last?.audioPath).split(separator: "/").last.map(String.init))
+        let path = try XCTUnwrap(recordings.first { $0.id == 5 }?.audioPath)
+        XCTAssertEqual(played.clip?.url.lastPathComponent, path.split(separator: "/").last.map(String.init))
         #endif
     }
 

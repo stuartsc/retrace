@@ -246,12 +246,25 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let wording = passage.alternateWording {
+                HStack(spacing: 8) {
+                    Text("Other wording").foregroundStyle(.secondary)
+                    Text(wording).textSelection(.enabled)
+                }.font(.callout)
+            }
+            if let original = passage.originalRecordingWording {
+                DisclosureGroup("Original wording") {
+                    Text(original).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.callout).padding(.top, 3)
+            }
             if !passage.alternatives.isEmpty {
                 ForEach(passage.alternatives) { alternate in
-                    if let ending = alternate.otherEnding {
+                    if let wording = alternate.otherEnding ?? alternate.otherWording {
                         HStack(spacing: 8) {
-                            Text("Other ending").foregroundStyle(.secondary)
-                            Text(ending).textSelection(.enabled)
+                            Text(alternate.otherEnding != nil ? "Other ending" : "Other wording").foregroundStyle(.secondary)
+                            Text(wording).textSelection(.enabled)
                             Spacer(minLength: 4)
                             rowActions(alternate.passage).foregroundStyle(.secondary)
                         }
@@ -264,7 +277,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                             HStack(spacing: 8) {
                                 Text(alternate.passage.startedAt, format: .dateTime.hour().minute().second())
                                 Spacer(minLength: 4)
-                                if alternate.otherEnding == nil { rowActions(alternate.passage) }
+                                if alternate.otherEnding == nil, alternate.otherWording == nil { rowActions(alternate.passage) }
                             }
                             .font(.caption).foregroundStyle(.secondary)
                             Text(alternate.passage.text).textSelection(.enabled)

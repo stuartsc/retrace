@@ -364,14 +364,80 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(readWindows([same, first]).rows(live: [live]).count, 2)
     }
 
+    func testSharedFiveSecondTailReadsOnceAndRetainsBothFullRecordings() throws {
+        let earlier = try window(72, at: 0,
+            text: "The kettle is ready when the lanterns flicker beside the empty garden gate.",
+            sampleCount: 240_000)
+        let later = try window(73, at: 160_000,
+            text: "When the lanterns shine beside the empty garden gate. Bring the blue blanket.",
+            sampleCount: 240_000)
+        let page = readWindows([later])
+        let laterID = try XCTUnwrap(page.rows(live: []).only?.id)
+        for projection in [readWindows([later, earlier], previous: page), readWindows([later, earlier])] {
+            let rows = projection.rows(live: [])
+            XCTAssertEqual(rows.map(\.text), ["Bring the blue blanket.", earlier.row.text])
+            let continuation = try XCTUnwrap(rows.first)
+            XCTAssertEqual(continuation.actionItem?.recording, later.row)
+            XCTAssertEqual(continuation.originalRecordingWording, later.row.text)
+            XCTAssertEqual(continuation.alternateWording, "shine")
+            XCTAssertEqual(rows.last?.actionItem?.recording, earlier.row)
+        }
+        XCTAssertEqual(readWindows([later, earlier], previous: page).rows(live: []).first?.id, laterID)
+    }
+
+    func testSuccessiveOverlapsLeaveAllThreeOriginalsReachable() throws {
+        let earlier = try window(80, at: 0,
+            text: "The kettle is ready when the lanterns flicker beside the empty garden gate.", sampleCount: 240_000)
+        let middle = try window(81, at: 160_000,
+            text: "When the lanterns flicker beside the empty garden gate. Bring the blue blanket before we move the silver boxes into the shed.",
+            sampleCount: 240_000)
+        let later = try window(82, at: 320_000,
+            text: "Before we move the silver boxes into the shed. Turn off the heater.", sampleCount: 240_000)
+        let rows = readWindows([later, middle, earlier]).rows(live: [])
+        XCTAssertEqual(rows.map(\.text), ["Turn off the heater.",
+                                         "Bring the blue blanket before we move the silver boxes into the shed.", earlier.row.text])
+        XCTAssertEqual(rows.compactMap { $0.actionItem?.recording }, [later.row, middle.row, earlier.row])
+    }
+
+    func testMatchingLongPhrasesOutsideTheSharedSamplesOrOnDifferentTracksStayReadable() throws {
+        let phrase = "when the lanterns flicker beside the empty garden gate."
+        let earlyText = "Bring a scarf " + phrase
+        let lateText = "When the lanterns flicker beside the empty garden gate. Bring the blue blanket."
+        let earlier = try window(74, at: 0, text: earlyText, timed: 20_000..<150_000, sampleCount: 240_000)
+        let spokenAgain = try window(75, at: 160_000, text: lateText, timed: 253_000..<350_000,
+                                     sampleCount: 240_000)
+        let untimed = try window(74, at: 0, text: earlyText, sampleCount: 240_000)
+        let ambiguous = try window(79, at: 0, text: "Another observation from the older recording.",
+                                   sampleCount: 240_000)
+        let matching = try window(78, at: 160_000, text: lateText, sampleCount: 240_000)
+        let repeated = try window(85, at: 0, text: earlyText + " Remember " + phrase, sampleCount: 240_000)
+        let system = try window(76, at: 160_000, text: lateText, track: .system, sampleCount: 240_000)
+        let discontinuous = try window(77, at: 160_000, text: lateText, continuity: UUID(), sampleCount: 240_000)
+        for pair in [[spokenAgain, earlier], [system, untimed], [discontinuous, untimed], [matching, repeated],
+                     [matching, ambiguous, untimed]] {
+            let rows = readWindows(pair).rows(live: [])
+            XCTAssertEqual(Set(rows.map(\.text)), Set(pair.map(\.row.text)))
+            XCTAssertEqual(Set(rows.compactMap { $0.actionItem?.recording?.id }), Set(pair.map(\.row.id)))
+            XCTAssertTrue(rows.allSatisfy { $0.alternatives.isEmpty })
+        }
+    }
+
+    func testTwoWordEdgeDisagreementStaysReadable() throws {
+        let earlier = try window(83, at: 0, text: "They called back. All right.", sampleCount: 240_000)
+        let later = try window(84, at: 160_000, text: "All night. Leave the door open.", sampleCount: 240_000)
+        let rows = readWindows([later, earlier]).rows(live: [])
+        XCTAssertEqual(rows.map(\.text), [later.row.text, earlier.row.text])
+        XCTAssertTrue(rows.allSatisfy { $0.alternatives.isEmpty })
+    }
+
     private typealias Window = (row: AudioTranscription, anchor: ConversationAudioAnchor)
 
     private func window(_ id: Int64, at start: Int64, text: String, track: AudioSource = .microphone,
                         storeID: UUID? = nil, continuity: UUID? = nil, clockShift: TimeInterval = 0,
                         pass: Int = 1, timed: Range<Int64>? = nil, excerpts: [Range<Int64>]? = nil,
-                        grant: ConversationExcerptGrant? = nil, lengths: [Int] = []) throws -> Window {
+                        grant: ConversationExcerptGrant? = nil, lengths: [Int] = [], sampleCount: Int64 = 240_080) throws -> Window {
         let clip = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: continuity ?? source.continuityID,
-            startSample: start, sampleCount: 240_080, sampleRate: source.sampleRate,
+            startSample: start, sampleCount: sampleCount, sampleRate: source.sampleRate,
             approximateOrigin: source.approximateOrigin.addingTimeInterval(clockShift))
         let recorded = timed ?? start..<(start + clip.sampleCount)
         let at = clip.approximateOrigin.addingTimeInterval(Double(recorded.lowerBound) / Double(clip.sampleRate))

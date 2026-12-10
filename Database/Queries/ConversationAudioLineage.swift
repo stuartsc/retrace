@@ -22,9 +22,8 @@ public final class ConversationAudioLineage: @unchecked Sendable {
 
     public init() {}
 
-    /// These rows contain a transcription of a whole recording. Nothing in the row
-    /// tells us which sample contains a particular word. Only the recording's
-    /// original clock may be recovered from the separate manifest store.
+    /// These rows have the bounds of an original recording. Only its media clock
+    /// can be restored. Saved excerpts do not restore recogniser ranges or grants.
     public struct RecordingRequest: Sendable {
         let id: Int64
         let path: String
@@ -33,10 +32,18 @@ public final class ConversationAudioLineage: @unchecked Sendable {
 
         init?(_ row: AudioTranscription) {
             guard row.id > 0, row.source.isNativeCaptureTrack, row.transcriptionPass == 1,
-                  row.transcriptStatus == "transcribed", row.audioVariant == "raw",
-                  let path = row.audioPath, path == row.batchAudioPath,
+                  row.audioVariant == "raw", let path = row.audioPath,
                   path.utf8.count <= 1024, path.hasPrefix("audio/"), path.hasSuffix(".m4a"),
                   let name = path.split(separator: "/").last else { return nil }
+            if row.batchAudioPath == nil {
+                guard AudioPreparationMetadata.isWindowedExcerpt(row.qualityFlags),
+                      ["pending", "needs_repair", "needs_review"].contains(row.transcriptStatus),
+                      row.sessionID == nil, row.confidence == nil, row.detectedLanguage == nil,
+                      !row.text.isEmpty else { return nil }
+            } else {
+                guard row.batchAudioPath == path,
+                      ["transcribed", "needs_review"].contains(row.transcriptStatus) else { return nil }
+            }
             let fields = name.split(separator: "_", maxSplits: 3)
             guard fields.count == 4, fields[0] == "batch", fields[2] == row.source.rawValue,
                   let startMS = Int64(fields[1]), startMS > 0,

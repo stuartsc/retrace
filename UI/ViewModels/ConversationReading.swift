@@ -7,11 +7,13 @@ struct ConversationPassage: Identifiable {
     let id: String
     let startedAt: Date
     let source: AudioSource
-    let text: String
+    var text: String
     let speaker: String?
     let item: LiveTranscriptItem?
     let traceID: UUID?
     var alternatives: [ConversationAlternative] = []
+    var originalRecordingWording: String? = nil
+    var alternateWording: String? = nil
     /// A growing draft can still play a verified original that contains all its samples.
     var liveOriginal: AudioTranscription?
     var isLive: Bool { item == nil }
@@ -23,7 +25,8 @@ struct ConversationPassage: Identifiable {
 
     fileprivate func identified(by id: String) -> Self {
         .init(id: id, startedAt: startedAt, source: source, text: text,
-              speaker: speaker, item: item, traceID: traceID, alternatives: alternatives, liveOriginal: liveOriginal)
+              speaker: speaker, item: item, traceID: traceID, alternatives: alternatives,
+              originalRecordingWording: originalRecordingWording, alternateWording: alternateWording, liveOriginal: liveOriginal)
     }
 }
 
@@ -31,6 +34,7 @@ struct ConversationAlternative: Identifiable {
     let passage: ConversationPassage
     let anchor: ConversationAudioAnchor
     let otherEnding: String?
+    let otherWording: String?
     var id: String { passage.id }
 }
 
@@ -187,14 +191,21 @@ final class ConversationReading {
         }
         var groups = ConversationRecordingOverlap.groups(in: recordings)
         for (primary, alternatives) in ConversationRecordingOverlap.groups(of: excerpts) { groups[primary] = alternatives }
-        guard !groups.isEmpty else { return source }
+        let continuations = ConversationRecordingOverlap.continuations(in: recordings, alternatives: &groups)
+        guard !groups.isEmpty || !continuations.isEmpty else { return source }
         var rows = source, folded = Set<Int>()
+        for (index, continuation) in continuations {
+            rows[index].passage.originalRecordingWording = source[index].passage.text
+            rows[index].passage.text = continuation.text
+            rows[index].passage.alternateWording = continuation.otherWording
+        }
         for (primary, alternatives) in groups {
             for alternative in alternatives {
                 let original = source[alternative.index]
                 guard let anchor = original.anchor else { continue }
                 let passage = original.passage.identified(by: "alternative:" + original.canonicalID)
-                rows[primary].passage.alternatives.append(.init(passage: passage, anchor: anchor, otherEnding: alternative.otherEnding))
+                rows[primary].passage.alternatives.append(.init(passage: passage, anchor: anchor,
+                    otherEnding: alternative.otherEnding, otherWording: alternative.otherWording))
                 folded.insert(alternative.index)
             }
         }

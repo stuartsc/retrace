@@ -1,8 +1,8 @@
-import App
-import Database
 import Shared
 import Storage
 import XCTest
+@testable import App
+@testable import Database
 @testable import Retrace
 
 @MainActor
@@ -497,6 +497,147 @@ final class LiveContextWorkspaceTests: XCTestCase {
         try await database.setSourceMutationObserver(nil)
         await changes.close(); try await markers.close(); try await database.close()
     }
+
+    #if DEBUG
+    func testFiveSecondOverlapAcrossSavedPagesSurvivesReopeningAndQualityCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("conversation-overlap-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let database = DatabaseManager(testingUnencryptedDatabasePath: root.appendingPathComponent("recordings.db").path)
+        addTeardownBlock {
+            try await database.close()
+            try FileManager.default.removeItem(at: root)
+        }
+        try await database.initialize()
+        let connection = await database.getConnection()
+        let lineage = ConversationAudioLineage()
+        let writer = AudioTranscriptionQueries(db: try XCTUnwrap(connection), conversationLineage: lineage)
+        let store = try await database.activityStoreID()
+        let cataloguePath = root.appendingPathComponent("context.db").path
+        let catalogue = ContextDatabase(databasePath: cataloguePath, nativeStoreID: store)
+        let markers = TimelineMarkerService(factory: { catalogue })
+        addTeardownBlock { try await markers.close() }
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
+        let audioWriter = AudioSegmentWriter(storageRoot: root)
+        let origin = now.addingTimeInterval(-30), generation = UUID(), continuity = UUID()
+        let pcm = (0..<400_000).map { Int16($0 % 1_009 - 504) }
+        let earlyStart = "The kettle is ready"
+        let earlyOverlap = "when the lanterns flicker beside the empty garden gate remember to bring the old paperback map."
+        let earlyText = earlyStart + " " + earlyOverlap
+        let lateText = "When the lanterns flicker beside the empty garden gate remember to bring the old paperback mat."
+        let lane = NativeMutationFence(), feature = NativeMutationFence()
+        var originals: [(batch: UntranscribedBatch, manifest: AudioMediaManifest, bytes: Data)] = []
+        for (index, text) in [earlyText, lateText].enumerated() {
+            let startSample = index * 160_000, frameCount = 240_000
+            let start = origin.addingTimeInterval(Double(index * 10)), end = start.addingTimeInterval(15)
+            let samples = pcm[startSample..<(startSample + frameCount)]
+            let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+            let (path, size) = try await audioWriter.writeFullBatch(audioData: data, timestamp: start, source: .microphone)
+            let rawID = try await writer.insertRawBatch(startTime: start, endTime: end, source: .microphone,
+                                                        audioPath: path, audioSize: size)
+            let original = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
+                startSample: Int64(startSample), sampleCount: Int64(frameCount), sampleRate: 16_000, approximateOrigin: origin)
+            let source = AudioBatchSourceRange(source: original, batchStartSample: 0)
+            let url = root.appendingPathComponent(path)
+            let manifest = try await media.register(.init(rawBatchID: rawID, relativePath: path, fileURL: url,
+                fileSize: size, frameCount: Int64(frameCount), sampleRate: 16_000, channels: 1, source: .microphone,
+                startTimestamp: start, endTimestamp: end, sourceRanges: [source]))
+            lineage.register(manifest, rawID: rawID)
+            let recording = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: rawID, relativePath: path,
+                encodedSHA256: manifest.sha256, frameCount: manifest.frameCount, source: .microphone,
+                sampleRate: 16_000, channels: 1, ranges: [source], mappingIncomplete: false))
+            let batch = UntranscribedBatch(id: rawID, startTime: start, endTime: end, source: .microphone,
+                                           audioPath: path, audioSize: size)
+            let windows: [Range<Int64>] = index == 0 ? [88_000..<160_000, 160_000..<232_000] : [160_000..<232_000]
+            let textLengths = index == 0 ? [earlyStart.utf8.count, earlyOverlap.utf8.count] : [lateText.utf8.count]
+            let excerpt = try XCTUnwrap(WindowedRecordingExcerpt(storeID: store, recording: recording, text: text,
+                expiresAt: .distantFuture, lane: lane, output: nil, feature: feature,
+                sourceWindows: windows, sourceUTF8Lengths: textLengths))
+            let published = try await writer.publishWindowedExcerpt(excerpt, for: batch, registeredMedia: manifest, mediaIsCurrent: { true })
+            XCTAssertTrue(published)
+            originals.append((batch, manifest, try Data(contentsOf: url)))
+        }
+        XCTAssertNotEqual(originals[0].bytes, originals[1].bytes)
+
+        func assertHistory(lineage: ConversationAudioLineage, catalogue: ContextDatabase, markers: TimelineMarkerService,
+                           statuses: [String], expected: [String]) async throws {
+            let reader = LiveAudioContextReader(database: database)
+            addTeardownBlock { await reader.close() }
+            let playbackMedia = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
+            let model = LiveContextWorkspaceModel(loadAudio: { interval, cursor, query in
+                try await reader.getContextPage(from: interval.start, to: interval.end, limit: 1, before: cursor, query: query)
+            }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readEntry: { try await reader.getContextEntry(id: $0) },
+               readConversationSources: { rows in
+                   var anchors = lineage.anchors(for: rows, storeID: store)
+                   let restored = try await catalogue.conversationRecordingAnchors(lineage.missingRecordingRequests(for: rows))
+                   anchors.merge(restored) { current, _ in current }
+                   return (store, anchors)
+               })
+            model.setActive(true)
+            defer { model.setActive(false) }
+            await model.refresh(now: now)
+            XCTAssertEqual(model.transcripts.map(\.audioPath), [originals[1].manifest.relativePath])
+            XCTAssertTrue(model.canLoadOlder)
+            await model.loadOlderIfNeeded()
+            XCTAssertEqual(model.transcripts.map(\.transcriptStatus), statuses)
+            XCTAssertFalse(model.canLoadOlder)
+            XCTAssertEqual(model.transcripts.map(\.audioPath), originals.reversed().map(\.manifest.relativePath))
+            let rows = model.conversationReading.rows(live: [])
+            XCTAssertEqual(rows.map(\.text), expected)
+            if statuses == ["pending", "pending"] {
+                let alternate = try XCTUnwrap(rows.first?.alternatives.first)
+                XCTAssertEqual(alternate.otherEnding, "mat.")
+                XCTAssertEqual(alternate.passage.text, lateText)
+            }
+            let playable = rows.flatMap { row in [row] + row.alternatives.map(\.passage) }
+                .compactMap { $0.actionItem?.recording }
+            XCTAssertEqual(Set(playable.map(\.id)), Set(model.transcripts.map(\.id)))
+            for original in playable {
+                XCTAssertEqual(original, model.transcripts.first { $0.id == original.id })
+                let saved = try XCTUnwrap(originals.first { $0.manifest.relativePath == original.audioPath })
+                let request = TranscriptAudioRequest(transcription: original)
+                if let excerpt = request.excerpt {
+                    let bytes = try await WindowedExcerptAudio.read(excerpt, storeID: store, queries: writer,
+                                                                  markers: markers, media: playbackMedia)
+                    XCTAssertEqual(bytes, saved.bytes)
+                } else {
+                    let clip = try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: root)
+                    XCTAssertEqual(try Data(contentsOf: clip.url), saved.bytes)
+                    XCTAssertEqual(clip.startTime, 0, accuracy: 0.001)
+                    XCTAssertEqual(clip.endTime, 15, accuracy: 0.1)
+                }
+            }
+            let valid = await model.validateForAction(playable)
+            XCTAssertTrue(valid)
+            await reader.close()
+        }
+
+        try await assertHistory(lineage: lineage, catalogue: catalogue, markers: markers,
+                                statuses: ["pending", "pending"], expected: [earlyText])
+        try await markers.close()
+        let reopened = ContextDatabase(databasePath: cataloguePath, nativeStoreID: store)
+        let reopenedMarkers = TimelineMarkerService(factory: { reopened })
+        addTeardownBlock { try await reopenedMarkers.close() }
+        try await reopened.initialize()
+        try await assertHistory(lineage: ConversationAudioLineage(), catalogue: reopened, markers: reopenedMarkers,
+                                statuses: ["pending", "pending"], expected: [earlyText])
+
+        let continuation = "Take the striped umbrella."
+        let pending = try await writer.getUntranscribedBatches()
+        for (index, original) in originals.enumerated() {
+            let batch = try XCTUnwrap(pending.first { $0.id == original.batch.id })
+            let verified = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: original.manifest, isCurrent: { true })
+            let completed = try await writer.completePendingRawBatch(batch, with: [(sessionID: nil,
+                text: index == 0 ? earlyText : lateText + " " + continuation, startTime: batch.startTime, endTime: batch.endTime,
+                source: .microphone, confidence: nil, words: [], audioPath: batch.audioPath, transcriptionPass: 1,
+                batchAudioPath: batch.audioPath, transcriptStatus: index == 0 ? "transcribed" : "needs_review",
+                detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil)], verifiedExcerptMedia: verified)
+            XCTAssertTrue(completed)
+        }
+        try await assertHistory(lineage: ConversationAudioLineage(), catalogue: reopened, markers: reopenedMarkers,
+                                statuses: ["needs_review", "transcribed"], expected: [continuation, earlyText])
+    }
+    #endif
 
     func testScopedSQLiteScreenMutationPreservesPinnedTranscriptIdentityAndInterval() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("live-scoped-mutation-\(UUID())")
