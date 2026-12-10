@@ -327,6 +327,12 @@ final class ActivityAXNotificationRegressionTests: XCTestCase {
         XCTAssertEqual(initial.event.context?.windowID, navigated.event.context?.windowID)
         XCTAssertEqual(initial.event.context?.windowGeneration, navigated.event.context?.windowGeneration)
         XCTAssertNotEqual(initial.event.context?.documentID, navigated.event.context?.documentID)
+        // Capture borrows only the accepted enrichment of this visit, and never after a pause.
+        let lent = try XCTUnwrap(navigated.event.context)
+        XCTAssertNotNil(lent.safeURL)
+        try await waitUntil { CapturedDocumentEnrichment.shared.matching(lent)?.safeURL == lent.safeURL }
+        await monitor.stop()
+        XCTAssertNil(CapturedDocumentEnrichment.shared.matching(lent))
     }
 
     func testSameTitleTwoWindowRoundTripRetainsDistinctFocusVisits() async throws {
