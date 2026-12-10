@@ -65,6 +65,7 @@ Capture/
     ├── SemanticPixelDeduplicationTests.swift # Reviewed JPEG/native text edits, SIMD/noise/stride regressions and opt-in resolution benchmarks
     ├── TestLogger.swift
     ├── WindowChangeCapturePolicyTests.swift
+    ├── SystemWindowPolicyTests.swift # WindowServer chrome (non-zero layer, by executable path) stays out of pixels without counting as a privacy redaction
     └── _future/
         └── PrivateWindowDetectorTests.swift
 ```
