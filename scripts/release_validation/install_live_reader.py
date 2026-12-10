@@ -57,7 +57,11 @@ LIVE_REPAIR_RELEASES = {
                   "6475152df5bb7594b3d8fe5c1f1e426997bc5bac73fd48e9b799f6923bb5161c",
                   "ac22125a0324751b6750bd9a930e9299dc9220ad9048abe96b814612bb18f640"),
 }
-CONVERSATION_OVERLAP_RELEASES = {}
+CONVERSATION_OVERLAP_RELEASES = {
+    "2612.10.2": ("749a9628007a22ac03dd8fe4968d17f93c7cff54",
+                  "9cd2536684963e229c0cdabcc4344c7fa2f5089238d4cbdfb1f973e75bc747d4",
+                  "2d868752e32415eb8ee08c9a24d6a277291c8ae02ad1ae3830a879fd01f02e2d"),
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"

@@ -1,0 +1,38 @@
+{
+  "automaticDependencyResolutionEnabled": false,
+  "changedProductionSources": [
+    "App/AppCoordinator.swift",
+    "App/BackgroundProcessingGovernor.swift",
+    "App/ConversationOverlapVerifier.swift",
+    "App/ServiceContainer.swift",
+    "App/TimelineMarkerService.swift",
+    "App/TranscriptPreparation.swift",
+    "App/VoiceMarkers/MarkerAudioMediaService.swift",
+    "Database/Queries/ConversationAudioLineage.swift",
+    "Processing/Audio/WhisperCppTranscriptionService.swift",
+    "Shared/Models/ConversationOverlapEvidence.swift",
+    "Shared/Protocols/BackgroundProcessingProtocol.swift",
+    "Storage/Audio/ExactAudioDecoder.swift",
+    "UI/ViewModels/ConversationReading.swift",
+    "UI/ViewModels/ConversationRecordingOverlap.swift",
+    "UI/ViewModels/LiveContextWorkspaceModel.swift",
+    "UI/Views/Dashboard/ConversationReadingView.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 1766.9,
+  "exit": 0,
+  "firstPartyArtifactsReused": false,
+  "nice": 16,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "3594782b3af4abd08741f3d3660678b733c51b60e164da319aaaf8ca13709742",
+  "releaseBuildLogSHA256": "73b3c3a1867cc02ee644b6f883ee377ce026d6fa6842308f138d12ec8ffe61b4",
+  "resolvedDependencyRevisions": {
+    "sparkle": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "swift-sqlcipher": "02649e1dc7e3d8905eac2aaf2773bd220cb5cff2",
+    "swiftychrono": "e1bf3bde0f09112909157360b6bf39302f10ae5f"
+  },
+  "sdk": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+  "sourceCommit": "749a9628007a22ac03dd8fe4968d17f93c7cff54",
+  "sourceStillFrozen": true,
+  "swiftPMJobs": 2
+}
