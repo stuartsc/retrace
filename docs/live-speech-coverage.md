@@ -12,6 +12,8 @@ Two drafts can briefly repeat a phrase while the check runs. When the audio conf
 
 Only passages visible in Conversation request this check. Live speech and dictation take priority. During the incident replay, the same twelve-word passage took 8.6 seconds to check with Metal and 246.9 seconds with a single CPU thread on the busy laptop. These single observations measure the background check after admission. Live preview latency has its own measurement below. The app honours the existing decoder setting and can use an installed local CPU model if Metal is unavailable.
 
+The final source replay corrected five repeated passages and kept the separate short utterance. All fourteen originals were reachable through Conversation and Details. The signed update is running on the recording laptop. [Replay counts](fixtures/release-validation/conversation-overlap-2612.10.2.json) · [Laptop installation and resumed capture](local-live-reader-update.md#laptop-build-2612102)
+
 ## 10 December 2026 · Live delay on the recording laptop
 
 At 10:23:09 am Brisbane time the installed `2612.9.1` app reported a real dashboard draw **4,249 ms** after the start of the microphone audio submitted for that update. The microphone callback took 5.6 ms. The recogniser started at 3,942.9 ms, returned words 261.1 ms later, and the visible text drew 45.0 ms after that. The audio start is the first sample of the submitted range. An independently labelled speech onset was unavailable for this observation.

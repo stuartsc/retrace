@@ -1,5 +1,11 @@
 # Local Live conversation update
 
+## Laptop build 2612.10.2
+
+At 2:19 pm Brisbane time on 10 December, the recording laptop reopened signed build `2612.10.2` in the background. The running process mapped the verified executable from `749a962`. The installer verified the recording database during the app exchange and preserved the signed previous build for rollback. Microphone capture resumed after a **9.728-second gap**. The first four new microphone files covered 45 seconds with no further gaps over 10 ms. All seven new screen frames had video references. The four microphone files contained no saved words at that check. [Installation and fresh recordings](fixtures/release-validation/operational-install-2612.10.2.json)
+
+Fourteen original recordings from the reported passages went through the normal Conversation reader in a headless replay. Five shared passages appeared once and the separately spoken short ending remained. All fourteen original files decoded in full and retained their playback links. One disputed number kept both readings. The full clean Swift suite reported 2,060 tests, 29 skipped and zero failures. All 69 focused reader tests passed. Physical first-word latency remains unmeasured on this build. [Source replay](fixtures/release-validation/conversation-overlap-2612.10.2.json) · [Signed build](fixtures/release-validation/conversation-overlap-2612.10.2-signing.json) · [Rollback rehearsal](fixtures/release-validation/conversation-overlap-2612.10.2-rehearsal.json)
+
 ## Laptop build 2612.10.1
 
 The recording laptop reopened signed build `2612.10.1` in the background at 10:55:58 am Brisbane time on 10 December. The running process mapped the verified executable from `8c4b7a0`. The previous signed app is available for rollback. The installer checked the recording database during the exchange and restored the existing quit preference. The last microphone sample before the restart was at 10:55:55.619. The first new recording started at 10:56:00.873, a **5.254-second gap**. The next two microphone files covered 25 seconds with no further gap, and each of the first eight new screen frames had a video reference. [Installed app and recording observations](fixtures/release-validation/operational-install-2612.10.1.json)

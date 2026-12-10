@@ -1,0 +1,70 @@
+{
+  "operationalDate": "2026-12-10",
+  "previousBuild": "2612.10.1",
+  "runningSignedApp": {
+    "laptopBuild": "2612.10.2",
+    "sourceCommit": "749a9628007a22ac03dd8fe4968d17f93c7cff54",
+    "packagedBinarySHA256": "9cd2536684963e229c0cdabcc4344c7fa2f5089238d4cbdfb1f973e75bc747d4",
+    "infoPlistSHA256": "2d868752e32415eb8ee08c9a24d6a277291c8ae02ad1ae3830a879fd01f02e2d",
+    "workerModuleSHA256": "cc8d4883edbd717c15ba5b29dc2a291fab7ba6f154150435a7d7cbb143fc75aa",
+    "verifiedManifestFiles": 26,
+    "runningProcessMapsSignedExecutable": true,
+    "rollbackBundleVerified": true,
+    "sameReleaseMachineCodeAfterPackaging": true,
+    "originalQuitPreferenceRestored": true,
+    "recordingDatabaseMetadataPreservedDuringSwap": true,
+    "launchRequestedInBackground": true,
+    "utcTimes": {
+      "gracefulQuitRequested": "2026-12-10T04:19:43.111+00:00",
+      "oldProcessExited": "2026-12-10T04:19:46.489+00:00",
+      "signedAppExchanged": "2026-12-10T04:19:48.980+00:00",
+      "backgroundLaunchRequested": "2026-12-10T04:19:49.100+00:00",
+      "newProcessSeen": "2026-12-10T04:19:49.135+00:00"
+    }
+  },
+  "freshCapture": {
+    "laptopBuild": "2612.10.2",
+    "observedAt": "2026-12-10T14:20:38.757+10:00",
+    "priorMicrophoneEnd": "2026-12-10T14:19:43.132+10:00",
+    "newMicrophoneStart": "2026-12-10T14:19:52.860+10:00",
+    "restartGapSeconds": 9.728,
+    "postRestartMicrophoneFiles": 4,
+    "anySavedWords": 0,
+    "sampleRate": 16000,
+    "downstreamGapsOver10ms": 0,
+    "newestVerifiedFileEnd": "2026-12-10T14:20:37.883+10:00",
+    "postRestartScreenFrames": 7,
+    "screenFramesWithVideoReferences": 7,
+    "microphoneEnabled": true,
+    "macAudioEnabled": false,
+    "actualDrawSummaries": [],
+    "microphonePreviewStates": [
+      "interrupted",
+      "resourcePressure",
+      "waitingForMicrophone",
+      "windowedPreview"
+    ],
+    "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement."
+  },
+  "headlessDebug": {
+    "sourceCommit": "749a9628007a22ac03dd8fe4968d17f93c7cff54",
+    "scope": "clean full headless Swift debug suite",
+    "exit": 0,
+    "durationSeconds": 2280.2,
+    "summary": "Executed 2060 tests, with 29 tests skipped and 0 failures (0 unexpected) in 680.797 (681.410) seconds",
+    "logSHA256": "b2cf6d9e853d62f2cea606d177ac44de2815a0b9c28ee1d4fe10a50bf369996e"
+  },
+  "scope": "The recording laptop runs the dashboard. The managed companion runs the receiver and quality worker. The signed predecessor and candidate contained the same worker resources.",
+  "physicalDashboardObservation": "The reported saved passages were replayed through the source reader. Installation checks observed the signed running executable and new recording files. The dashboard was not brought to the foreground.",
+  "focusedReaderTests": {
+    "passedBySuite": {
+      "ConversationOverlapVerifierTests": 7,
+      "ConversationReadingTests": 22,
+      "LiveContextWorkspaceTests": 36,
+      "LiveTranscriptReadingViewTests": 4
+    },
+    "failed": 0,
+    "skipped": 0,
+    "logSHA256": "bbdeb70d7d41a2901fbca78947c2e1cdb168552f3efb759e0adc18e4ab38312b"
+  }
+}

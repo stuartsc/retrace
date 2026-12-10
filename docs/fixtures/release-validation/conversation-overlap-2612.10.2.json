@@ -84,7 +84,7 @@
       }
     }
   },
-  "acceptanceStatus": "Corrected source replay verified for the reported overlap. Installation and recording restart are recorded separately.",
+  "acceptanceStatus": "Reported shared passages verified through the native reader. Signed build 2612.10.2 installed on the recording laptop. The app resumed capture. Operational evidence is in operational-install-2612.10.2.json.",
   "correctedReader": {
     "sourceCommit": "749a9628007a22ac03dd8fe4968d17f93c7cff54",
     "method": "The regular read-only Dashboard query read the fourteen source rows. The registered-media reader opened each original by its verified file identity and the native AAC reader decoded every sample. The small local Whisper model independently checked the exact shared samples and the two exclusive intervals. The Conversation reader applied the resulting audio proofs; no windows were opened.",

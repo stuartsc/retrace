@@ -4,7 +4,11 @@ Last updated 10 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
-## Local trial · 10 December 2026 · 2612.10.1
+## Local trial · 10 December 2026 · 2612.10.2
+
+Conversation now checks the five seconds shared by neighbouring recordings before combining matching words. It checks the audio unique to each recording for genuine repetitions and keeps both readings when the words are uncertain. Each original recording still opens. Replaying the reported history removed five duplicated passages, including the 16-word and 13-word examples. One passage with a conflicting number kept both readings. The signed update is running on the recording laptop. [Audio verification](docs/live-speech-coverage.md) · [Installation and recording checks](docs/local-live-reader-update.md)
+
+## Earlier local trial · 10 December 2026 · 2612.10.1
 
 Live now asks an older transcription to yield as soon as it detects speech. A brief load spike keeps recognised words linked to their recording and preserves the last 400 ms of permitted audio for recovery. On the same busy-transcription test, the microphone's first correct word reached Live in 1.31 seconds, down from 2.40 seconds. The signed update is running on the recording laptop. Microphone capture resumed after a 5.254-second restart gap. [Investigation and replay](docs/live-speech-coverage.md) · [Installation checks](docs/local-live-reader-update.md)
 
