@@ -1,5 +1,9 @@
 # Retrace - Agent Guide
 
+## Codex model choices
+
+Use GPT-6.2 Astra at Max for diagnosis, design decisions, orchestration and release judgement. Delegate implementation, test writing and routine programming to GPT-6.2 Sol at Very High (`xhigh`). Give each worker a bounded task and reuse its results to conserve Stuart’s weekly credit.
+
 > **Standard**: This file follows the [AGENTS.md](https://agents.md) specification - a vendor-agnostic standard for AI agent guidance. For human-readable project information, see [README.md](README.md).
 
 Retrace is a local-first screen recording and search application for macOS, inspired by Rewind AI. It captures screens, extracts text via OCR, and makes everything searchable—all locally on-device.
