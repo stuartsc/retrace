@@ -6,6 +6,12 @@ The main Conversation view repeated wording from adjacent draft recordings and c
 
 The first candidate shortened the long passages correctly on this history. An authored recording exposed a separate failure. A phrase spoken twice, with silence in the five shared seconds, was also shortened. That candidate was held before signing. The next revision checks where the speech occurred before it combines the readings.
 
+When both recordings contain original words, the reader checks where their matching phrase was spoken before shortening either paragraph. The files encode their common five seconds separately. In the 12:34 example, the recogniser found six consecutive matching words at the end of the earlier file and fourteen at the start of the later file. The reader can use either rendering of those same samples. It also checks the parts unique to each recording for a second utterance. A conflicting number or uncertain repetition leaves both readings available.
+
+Two drafts can briefly repeat a phrase while the check runs. When the audio confirms a shared phrase, Conversation keeps one reading and both original playback links. In Details each recording still has its complete excerpt. Reading older speech keeps its place as the wording changes.
+
+Only passages visible in Conversation request this check. Live speech and dictation take priority. During the incident replay, the same twelve-word passage took 8.6 seconds to check with Metal and 246.9 seconds with a single CPU thread on the busy laptop. These single observations measure the background check after admission. Live preview latency has its own measurement below. The app honours the existing decoder setting and can use an installed local CPU model if Metal is unavailable.
+
 ## 10 December 2026 · Live delay on the recording laptop
 
 At 10:23:09 am Brisbane time the installed `2612.9.1` app reported a real dashboard draw **4,249 ms** after the start of the microphone audio submitted for that update. The microphone callback took 5.6 ms. The recogniser started at 3,942.9 ms, returned words 261.1 ms later, and the visible text drew 45.0 ms after that. The audio start is the first sample of the submitted range. An independently labelled speech onset was unavailable for this observation.

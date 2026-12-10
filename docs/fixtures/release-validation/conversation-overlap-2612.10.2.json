@@ -84,5 +84,60 @@
       }
     }
   },
-  "acceptanceStatus": "Original problem reproduced. Candidate undergoing verification."
+  "acceptanceStatus": "Corrected source replay verified for the reported overlap. Installation and recording restart are recorded separately.",
+  "correctedReader": {
+    "sourceCommit": "749a9628007a22ac03dd8fe4968d17f93c7cff54",
+    "method": "The regular read-only Dashboard query read the fourteen source rows. The registered-media reader opened each original by its verified file identity and the native AAC reader decoded every sample. The small local Whisper model independently checked the exact shared samples and the two exclusive intervals. The Conversation reader applied the resulting audio proofs; no windows were opened.",
+    "originalRows": 14,
+    "originalFilesDecodedInFull": 14,
+    "registeredAnchorsRestoredAfterReopen": 14,
+    "sourceRecordingsReachableFromConversation": 14,
+    "originalRowsInDetails": 14,
+    "displayedParagraphs": 13,
+    "confirmedSharedPassages": 5,
+    "distinctLaterShortUtterancePrinted": true,
+    "recogniserBackendRequested": "metal",
+    "nativeMetalBackendReported": true,
+    "occurrencesOfSameTextAcrossVisibleParagraphs": {
+      "earlierDraftTwelve": 1,
+      "picturedDraftSixteen": 1,
+      "picturedFirstPassFour": 1,
+      "picturedFirstPassThirteen": 1,
+      "picturedTwoWordEnding": 1
+    },
+    "trials": [
+      {
+        "candidateWords": 12,
+        "result": "confirmed"
+      },
+      {
+        "candidateWords": 7,
+        "result": "independent audio did not confirm"
+      },
+      {
+        "candidateWords": 16,
+        "result": "confirmed"
+      },
+      {
+        "candidateWords": 13,
+        "result": "confirmed"
+      },
+      {
+        "candidateWords": 4,
+        "result": "confirmed"
+      },
+      {
+        "candidateWords": 2,
+        "result": "confirmed"
+      }
+    ],
+    "liveStoreWrites": 0
+  },
+  "singleMatchedBackgroundCheck": {
+    "sampleSize": 1,
+    "words": 12,
+    "cpuOneThreadSeconds": 246.87,
+    "metalOneThreadSeconds": 8.6,
+    "scope": "Time to verify the same earlier and later audio while the laptop was busy. Live preview latency is measured separately. Whole-system load and temperature were not controlled."
+  }
 }
