@@ -77,7 +77,7 @@ struct AppInfoProvider: FrontmostMetadataProviding {
         AXUIElementSetMessagingTimeout(window, 0.1)
         var titleValue: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleValue) == .success,
-              CapturedURLPolicy.sanitizeLabel(titleValue as? String) == context.windowTitle,
+              Self.accessibilityTitle(titleValue as? String, matches: context),
               uniquelyMatchesCapturedWindow(window, context: context) else { return nil }
         var documentValue: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &documentValue) == .success,
@@ -97,6 +97,19 @@ struct AppInfoProvider: FrontmostMetadataProviding {
                                documentID: CapturedURLPolicy.navigationIdentity(raw), safeURL: safe,
                                adapter: context.adapter,
                                uncertainty: ["Document identity is URL-derived; pane and background execution unavailable"])
+    }
+
+    /// Chrome's AX window title appends " - Google Chrome[ – Profile]" to the WindowServer
+    /// title, so exact equality never held. Browsers may carry only that app-name suffix.
+    static func accessibilityTitle(_ raw: String?, matches context: ActivityContext) -> Bool {
+        guard let title = CapturedURLPolicy.sanitizeLabel(raw) else { return context.windowTitle == nil }
+        if title == context.windowTitle { return true }
+        guard BrowserURLExtractor.isBrowser(context.appBundleID),
+              let captured = context.windowTitle, !captured.isEmpty, !context.appName.isEmpty else { return false }
+        let suffix = title.dropFirst(captured.count)
+        let appSuffix = " - \(context.appName)"
+        return title.hasPrefix(captured) && suffix.hasPrefix(appSuffix)
+            && (suffix.count == appSuffix.count || suffix.dropFirst(appSuffix.count).hasPrefix(" "))
     }
 
     /// Public AX has no portable WindowServer ID attribute. Require exactly one

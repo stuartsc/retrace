@@ -30,6 +30,10 @@ Installed the signed conversation reader on the recording laptop and activated t
 
 ## Unreleased
 
+### 2026-12-10 — Chrome page addresses return
+
+Chrome page addresses stopped being recorded on 14 September. Retrace compared Chrome's accessibility window title with the WindowServer title, but Chrome appends " - Google Chrome" and the profile name, so the address read was always refused. Browsers may now differ by that suffix alone. Screenshots carry the address the activity monitor has already read for the same window visit, without another accessibility read during capture. The first screenshots after a page change can still lack the address until that read completes. Conversation addresses are still reduced to the site name by the existing privacy policy.
+
 ### 2026-12-07 — One conversation in Live
 
 Signed local candidate `2612.7.3` completed separate debug and optimised builds. The Swift suite reported 2,012 tests, 28 skipped and zero failures. The rehearsal installed and rolled back the signed app on private test history. Stuart's laptop was still running `2611.13.2`. [Build and test record](docs/fixtures/release-validation/integrated-validation-2612.7.3.json) · [Installation rehearsal](docs/fixtures/release-validation/integrated-live-2612.7.3-rehearsal.json)

@@ -50,4 +50,20 @@ final class ActivityContextPrivacyTests: XCTestCase {
                           "Scrubbing a URL cannot merge separately observed documents")
         XCTAssertFalse(CapturedURLPolicy.navigationIdentity(paths[0]).contains("8a78e29d"))
     }
+
+    func testBrowserAccessibilityTitleMayCarryOnlyTheAppNameSuffix() {
+        let chrome = ActivityContext(appBundleID: "com.google.Chrome", appName: "Google Chrome", processID: 11,
+                                     processGeneration: "chrome", windowID: 3, windowGeneration: "w", windowTitle: "Claude")
+        XCTAssertTrue(AppInfoProvider.accessibilityTitle("Claude", matches: chrome))
+        XCTAssertTrue(AppInfoProvider.accessibilityTitle("Claude - Google Chrome", matches: chrome))
+        XCTAssertTrue(AppInfoProvider.accessibilityTitle("Claude - Google Chrome \u{2013} Work (Profile)", matches: chrome))
+        XCTAssertFalse(AppInfoProvider.accessibilityTitle("Claude - Google Chromeish", matches: chrome))
+        XCTAssertFalse(AppInfoProvider.accessibilityTitle("Other - Google Chrome", matches: chrome))
+        XCTAssertFalse(AppInfoProvider.accessibilityTitle("Claude - Brave", matches: chrome))
+        XCTAssertFalse(AppInfoProvider.accessibilityTitle(nil, matches: chrome))
+        let editor = ActivityContext(appBundleID: "com.test.editor", appName: "Editor", processID: 12,
+                                     processGeneration: "editor", windowID: 4, windowGeneration: "w", windowTitle: "Notes")
+        XCTAssertFalse(AppInfoProvider.accessibilityTitle("Notes - Editor", matches: editor),
+                       "Only browsers may differ from the WindowServer title")
+    }
 }

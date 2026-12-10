@@ -119,10 +119,11 @@ struct ActivityContextSource: Sendable {
         guard let base = await window(app, true, config) else {
             return CapturedWindowSample(context: nil, failure: .windowUnavailable)
         }
-        // Optional AX document reads can outlast a stable capture interval.
-        // ActivityMonitor enriches its own observations; pixels retain this
-        // permitted window context without claiming an unobserved document.
-        let context = base
+        // Optional AX document reads can outlast a stable capture interval, so
+        // capture never awaits one. It reuses only ActivityMonitor's already
+        // accepted enrichment of this exact window visit; otherwise pixels keep
+        // the permitted window context without claiming an unobserved document.
+        let context = CapturedDocumentEnrichment.shared.matching(base) ?? base
         guard app == (await frontmost()) else {
             return CapturedWindowSample(context: nil, failure: .focusedApplicationChanged)
         }
@@ -199,4 +200,26 @@ final class ObservedWindowGenerations: @unchecked Sendable {
     }
 
     func reset() { noteNotification(resettingWindows: true) }
+}
+
+/// The activity monitor's latest accepted document enrichment, held so capture can
+/// reuse it without an AX read. Only an exact match of the current window visit
+/// (process, window and generation, title, display, adapter) lends its URL.
+final class CapturedDocumentEnrichment: @unchecked Sendable {
+    static let shared = CapturedDocumentEnrichment()
+    private let lock = NSLock()
+    private var latest: ActivityContext?
+
+    func record(_ enriched: ActivityContext) { lock.withLock { latest = enriched } }
+    func clear() { lock.withLock { latest = nil } }
+
+    func matching(_ base: ActivityContext) -> ActivityContext? {
+        guard let enriched = lock.withLock({ latest }), enriched.safeURL != nil,
+              base.windowID != nil, base.windowGeneration != nil,
+              enriched.appBundleID == base.appBundleID, enriched.processID == base.processID,
+              enriched.processGeneration == base.processGeneration, enriched.windowID == base.windowID,
+              enriched.windowGeneration == base.windowGeneration, enriched.windowTitle == base.windowTitle,
+              enriched.displayID == base.displayID, enriched.adapter == base.adapter else { return nil }
+        return enriched
+    }
 }

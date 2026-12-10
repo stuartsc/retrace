@@ -483,6 +483,7 @@ public actor ActivityMonitor {
     private func stopObservation(shutdown: Bool) async {
         guard let buffer else { return }
         buffer.suspend()
+        CapturedDocumentEnrichment.shared.clear()
         enrichmentTask?.cancel(); enrichmentTask = nil; enrichmentID = nil
         await bridge?.stop(); bridge = nil
         buffer.finish()
@@ -617,6 +618,7 @@ public actor ActivityMonitor {
                              relatedEventID: navigationChanged ? nil : signal.relatedEventID),
                buffer.permitsContent(generation: signal.generation) {
                 lastContext = enriched
+                CapturedDocumentEnrichment.shared.record(enriched)
                 if navigationChanged { lastFocusEventID = lastWrittenEventID }
             }
             return
@@ -634,6 +636,7 @@ public actor ActivityMonitor {
                                      ?? (fallback ? "two-second-reconciliation" : "sampled-window-after-notification")),
                    buffer.permitsContent(generation: signal.generation) {
                     lastContext = context; lastBaseContext = context; lastFocusEventID = lastWrittenEventID
+                    CapturedDocumentEnrichment.shared.clear()
                 }
             } else if lastEventTime.map({ signal.wallTime.timeIntervalSince($0) >= 30 }) ?? true {
                 _ = await persist(kind: .heartbeat, coverage: .uncertain, context: lastContext ?? context,
@@ -676,6 +679,7 @@ public actor ActivityMonitor {
                                 method: "workspace-app-notification"),
                   buffer.permitsContent(generation: signal.generation) else { return }
             lastContext = minimal; lastBaseContext = nil; lastFocusEventID = lastWrittenEventID
+            CapturedDocumentEnrichment.shared.clear()
         }
         guard app == currentApp else { return }
         let permission = source.permission()
@@ -719,6 +723,7 @@ public actor ActivityMonitor {
 
     private func resetContext() {
         lastContext = nil; lastBaseContext = nil; lastFocusEventID = nil; lastContextEvent = nil
+        CapturedDocumentEnrichment.shared.clear()
         ObservedWindowGenerations.shared.reset()
         enrichmentTask?.cancel(); enrichmentTask = nil; enrichmentID = nil
         enrichmentResamplePending = false

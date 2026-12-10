@@ -76,6 +76,42 @@ final class CaptureSamplingSourceTests: XCTestCase {
         }
     }
 
+    func testCaptureReusesOnlyTheAcceptedEnrichmentOfTheSameWindowVisit() async throws {
+        let base = windowContext()
+        let app = application(for: base)
+        let pixels = try renderedCaptureFixture()
+        let source = ActivityContextSource(frontmost: { app }, window: { _, _, _ in base }, document: { _, _ in
+            XCTFail("Capture must not start an AX document lookup")
+            return nil
+        }, permission: { true })
+        defer { CapturedDocumentEnrichment.shared.clear() }
+        func enriched(windowGeneration: String) -> ActivityContext {
+            ActivityContext(appBundleID: base.appBundleID, appName: base.appName, processID: base.processID,
+                processGeneration: base.processGeneration, windowID: base.windowID, windowGeneration: windowGeneration,
+                windowTitle: base.windowTitle, displayID: base.displayID, documentID: "navigation:fixture",
+                safeURL: "https://example.org/report", adapter: base.adapter, uncertainty: ["Document identity is URL-derived"])
+        }
+        func capture() async -> CapturedFrame? {
+            await CaptureSnapshotSequencer.capture(displayID: 42, readContext: {
+                await source.sampleCapture(config: CaptureConfig(), displayID: 42,
+                    readInventory: { _ in "authored-stable-inventory" })
+            }, capturePixels: { pixels })
+        }
+
+        let accepted = enriched(windowGeneration: try XCTUnwrap(base.windowGeneration))
+        CapturedDocumentEnrichment.shared.record(accepted)
+        let frame = await capture()
+        let matched = try XCTUnwrap(frame)
+        XCTAssertEqual(matched.metadata.browserURL, "https://example.org/report")
+        XCTAssertEqual(matched.metadata.captureContext, accepted)
+
+        CapturedDocumentEnrichment.shared.record(enriched(windowGeneration: "earlier-window-visit"))
+        let otherVisit = await capture()
+        let unmatched = try XCTUnwrap(otherVisit)
+        XCTAssertNil(unmatched.metadata.browserURL, "Another window visit's document cannot be borrowed")
+        XCTAssertEqual(unmatched.metadata.captureContext, base)
+    }
+
     private func windowContext() -> ActivityContext {
         ActivityContext(appBundleID: "com.test.capture", appName: "Capture fixture",
             processID: 101, processGeneration: "fixture-process", windowID: 7,
