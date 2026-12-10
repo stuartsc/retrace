@@ -65,7 +65,7 @@ public enum TranscriptPreparation {
             return row.transcriptStatus == "pending" ? "Text pending" : "Audio saved · no readable text"
         }
         if row.qualityFlags == AudioPreparationMetadata.windowedExcerpt {
-            return row.transcriptStatus == "needs_repair" ? "Draft excerpt · full recording in repair" : "Draft excerpt · full recording pending"
+            return row.transcriptStatus == "needs_repair" ? "Draft excerpt · full transcript being checked" : "Draft excerpt · full transcript pending"
         }
         if row.qualityFlags == AudioPreparationMetadata.reviewedWindowedExcerpt {
             return "Draft excerpt · no full transcript available"

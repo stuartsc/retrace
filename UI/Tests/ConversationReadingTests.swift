@@ -137,7 +137,9 @@ final class ConversationReadingTests: XCTestCase {
         let earlierRange: Range<Int64> = 488_160..<556_800
         let inputs: [Range<Int64>] = [488_160..<559_920, 559_920..<631_920, 631_920..<711_840]
         let earlier = try window(53, at: 320_100, text: "Green ticket", excerpts: [earlierRange], grant: grant)
-        let later = try window(54, at: 480_180, text: "Green ticket. Pack the kettle. Someone is at the door.", excerpts: inputs, grant: grant)
+        let clauses = ["Green ticket.", "Pack the kettle.", "Someone is at the door."]
+        let later = try window(54, at: 480_180, text: clauses.joined(separator: " "), excerpts: inputs,
+            grant: grant, lengths: clauses.map { $0.utf8.count })
         let saved = readWindows([earlier])
         let slot = try XCTUnwrap(saved.rows(live: []).only?.id)
         for order in [[earlier, later], [later, earlier]] {
@@ -281,36 +283,30 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertFalse(PreparedTranscriptProjection.sameClockOrigin(stored.addingTimeInterval(0.001), source.approximateOrigin))
     }
 
-    func testOverlappingUntimedLeadingAndTrailingRecordingsReadOnceWithEveryOriginalAction() throws {
+    func testOverlappingUntimedRecordingsAreReadableUntilVerified() throws {
         let left = try window(1, at: 0, text: "Where is the envelope?")
         let centre = try window(2, at: 160_080, text: "Where is the envelope? The courier has it.")
         let right = try window(3, at: 320_160, text: "THE COURIER has it!")
-        let initially = readWindows([left])
-        let initialSlot = try XCTUnwrap(initially.rows(live: []).only?.id)
-        let twoFiles = readWindows([centre, left], previous: initially)
-        XCTAssertEqual(twoFiles.rows(live: []).only?.id, initialSlot)
-        XCTAssertEqual(twoFiles.recordingPassageIDs, [left.row.id: initialSlot, centre.row.id: initialSlot])
-        let page = readWindows([right, centre, left], previous: twoFiles)
-        let rows = page.rows(live: [])
-        XCTAssertEqual(rows.count, 1)
-        let passage = try XCTUnwrap(rows.first)
-        XCTAssertEqual(passage.text, centre.row.text)
-        XCTAssertEqual(passage.item?.recording, centre.row)
-        XCTAssertEqual(passage.alternatives.map { $0.passage.item?.recording }, [left.row, right.row])
-        XCTAssertTrue(passage.alternatives.allSatisfy { $0.otherEnding == nil })
-        XCTAssertEqual(passage.id, initialSlot)
-        XCTAssertEqual(Set([passage.id] + passage.alternatives.map(\.id)).count, 3)
-        XCTAssertEqual(page.recordingPassageIDs, [left.row.id: initialSlot, centre.row.id: initialSlot, right.row.id: initialSlot])
-        // A withdrawn underlying record never survives via a stale grouping or reused view identity.
-        let refreshed = readWindows([right, centre], previous: page).rows(live: [])
-        XCTAssertEqual(refreshed.only?.alternatives.only?.passage.item?.recording, right.row)
-        XCTAssertFalse(refreshed.flatMap(\.alternatives).contains { $0.passage.item?.recording == left.row })
-        XCTAssertTrue(rows.first?.traceID == nil)
+        let inputs = [right, centre, left]
+        let page = readWindows(inputs)
+        XCTAssertEqual(page.rows(live: []).map(\.text), inputs.map(\.row.text))
+        XCTAssertEqual(page.overlapCandidates.map(\.words.count), [4, 4])
+        let slot = try XCTUnwrap(page.recordingPassageIDs[right.row.id])
+        let verified = try page.overlapCandidates.map(proof)
+        let projected = readWindows(inputs, previous: page, proofs: verified, preferred: slot)
+        let rows = projected.rows(live: [])
+        XCTAssertEqual(rows.map(\.text), ["The courier has it.", left.row.text])
+        XCTAssertEqual(rows.first?.id, slot)
+        XCTAssertEqual(rows.first?.item?.recording, centre.row)
+        XCTAssertEqual(rows.first?.alternatives.only?.passage.item?.recording, right.row)
+        XCTAssertEqual(projected.overlapCandidates(forPassageID: slot), page.overlapCandidates)
+        XCTAssertEqual(readWindows([right, centre], previous: projected).rows(live: []).count, 2)
     }
 
     func testAlternativeEndingRemainsVisibleAndPlaysItsOwnFile() throws {
-        let earlier = try window(7, at: 0, text: "Please file each receipt and copy the transcript more than one.")
-        let later = try window(8, at: 160_080, text: "Transcripts more than once.")
+        let recognised: Range<Int64> = 182_000..<224_000
+        let earlier = try window(7, at: 0, text: "Please copy the transcript more than one.", timed: recognised)
+        let later = try window(8, at: 160_080, text: "Please copy the transcript more than once.", timed: recognised)
         let passage = try XCTUnwrap(readWindows([later, earlier]).rows(live: []).only)
         XCTAssertEqual(passage.text, earlier.row.text)
         let alternative = try XCTUnwrap(passage.alternatives.only)
@@ -334,12 +330,12 @@ final class ConversationReadingTests: XCTestCase {
             try window(4, at: 320_160, text: b, pass: 2)
         ] {
             let rows = readWindows([other, centre, left]).rows(live: [])
-            XCTAssertEqual(rows.count, 2)
+            XCTAssertEqual(rows.count, 3)
             XCTAssertTrue(rows.contains { $0.item?.recording == other.row && $0.alternatives.isEmpty })
         }
         let repeated = try window(5, at: 160_080, text: a + " " + a + " " + b)
         let rows = readWindows([right, repeated, left]).rows(live: [])
-        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.count, 3)
         XCTAssertTrue(rows.contains { $0.item?.recording == left.row && $0.alternatives.isEmpty })
         let sameWords = try window(5, at: 160_080, text: a)
         XCTAssertEqual(readWindows([sameWords, left]).rows(live: []).count, 2)
@@ -369,17 +365,20 @@ final class ConversationReadingTests: XCTestCase {
             text: "The kettle is ready when the lanterns flicker beside the empty garden gate.",
             sampleCount: 240_000)
         let later = try window(73, at: 160_000,
-            text: "When the lanterns shine beside the empty garden gate. Bring the blue blanket.",
+            text: "When the lanterns flicker beside the empty garden gate. Bring the blue blanket.",
             sampleCount: 240_000)
         let page = readWindows([later])
         let laterID = try XCTUnwrap(page.rows(live: []).only?.id)
-        for projection in [readWindows([later, earlier], previous: page), readWindows([later, earlier])] {
+        let unverified = readWindows([later, earlier], previous: page)
+        XCTAssertEqual(unverified.rows(live: []).map(\.text), [later.row.text, earlier.row.text])
+        let verified = try unverified.overlapCandidates.map(proof)
+        for projection in [readWindows([later, earlier], previous: unverified, proofs: verified),
+                           readWindows([later, earlier], proofs: verified)] {
             let rows = projection.rows(live: [])
             XCTAssertEqual(rows.map(\.text), ["Bring the blue blanket.", earlier.row.text])
             let continuation = try XCTUnwrap(rows.first)
             XCTAssertEqual(continuation.actionItem?.recording, later.row)
             XCTAssertEqual(continuation.originalRecordingWording, later.row.text)
-            XCTAssertEqual(continuation.alternateWording, "shine")
             XCTAssertEqual(rows.last?.actionItem?.recording, earlier.row)
         }
         XCTAssertEqual(readWindows([later, earlier], previous: page).rows(live: []).first?.id, laterID)
@@ -393,7 +392,9 @@ final class ConversationReadingTests: XCTestCase {
             sampleCount: 240_000)
         let later = try window(82, at: 320_000,
             text: "Before we move the silver boxes into the shed. Turn off the heater.", sampleCount: 240_000)
-        let rows = readWindows([later, middle, earlier]).rows(live: [])
+        let inputs = [later, middle, earlier]
+        let raw = readWindows(inputs)
+        let rows = readWindows(inputs, previous: raw, proofs: try raw.overlapCandidates.map(proof)).rows(live: [])
         XCTAssertEqual(rows.map(\.text), ["Turn off the heater.",
                                          "Bring the blue blanket before we move the silver boxes into the shed.", earlier.row.text])
         XCTAssertEqual(rows.compactMap { $0.actionItem?.recording }, [later.row, middle.row, earlier.row])
@@ -430,6 +431,41 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertTrue(rows.allSatisfy { $0.alternatives.isEmpty })
     }
 
+    func testBroadDecoderRangesAndFileClocksStillRequireExternalEvidence() throws {
+        let beginning = "The kettle is ready when the lanterns flicker beside the empty garden gate."
+        let ending = "When the lanterns flicker beside the empty garden gate. Bring the blue blanket."
+        for (a, b) in [(nil, nil), (15_000..<230_000, 165_000..<350_000)] as [(Range<Int64>?, Range<Int64>?)] {
+            let earlier = try window(87, at: 0, text: beginning, timed: a, sampleCount: 240_000)
+            let later = try window(88, at: 160_000, text: ending, timed: b, sampleCount: 240_000)
+            let reader = readWindows([later, earlier])
+            XCTAssertEqual(reader.rows(live: []).map(\.text), [ending, beginning])
+            let candidate = try XCTUnwrap(reader.overlapCandidates.only)
+            XCTAssertNil(ConversationOverlapProof(candidate: candidate, recognisedSamples: 45_000..<52_000,
+                checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive))
+            XCTAssertNil(ConversationOverlapProof(candidate: candidate, recognisedSamples: 170_000..<180_000,
+                checkedEarlierExclusive: 0..<50_000, checkedLaterExclusive: candidate.laterExclusive))
+            let witness = try proof(candidate)
+            let changed = try window(88, at: 160_000, text: ending + " Close the door.", timed: b, sampleCount: 240_000)
+            XCTAssertEqual(readWindows([changed, earlier], previous: reader, proofs: [witness]).rows(live: []).map(\.text),
+                           [changed.row.text, beginning])
+        }
+    }
+
+    func testConflictingAndOmittedWordsRemainReadableEvenWithTheSameInputSamples() throws {
+        let samples: Range<Int64> = 175_000..<224_000
+        let earlier = try window(89, at: 0, text: "Meet on the fifth floor beside the empty garden gate.",
+                                 timed: samples, sampleCount: 240_000)
+        let equivalent = try window(90, at: 160_000, text: "Meet on the 5th floor beside the empty garden gate.",
+                                    timed: samples, sampleCount: 240_000)
+        XCTAssertEqual(readWindows([equivalent, earlier]).rows(live: []).only?.alternatives.only?.passage.text, equivalent.row.text)
+        for text in ["Meet on the fourth floor beside the empty garden gate.",
+                     "Meet on the fifth floor beside the garden gate.",
+                     "Do not meet on the fifth floor beside the empty garden gate."] {
+            let later = try window(90, at: 160_000, text: text, timed: samples, sampleCount: 240_000)
+            XCTAssertEqual(readWindows([later, earlier]).rows(live: []).map(\.text), [text, earlier.row.text])
+        }
+    }
+
     private typealias Window = (row: AudioTranscription, anchor: ConversationAudioAnchor)
 
     private func window(_ id: Int64, at start: Int64, text: String, track: AudioSource = .microphone,
@@ -454,9 +490,16 @@ final class ConversationReadingTests: XCTestCase {
         return (row, anchor)
     }
 
-    private func readWindows(_ windows: [Window], previous: ConversationReading? = nil) -> ConversationReading {
+    private func readWindows(_ windows: [Window], previous: ConversationReading? = nil,
+                             proofs: [ConversationOverlapProof] = [], preferred: String? = nil) -> ConversationReading {
         ConversationReading(feed: .init(items: windows.map { .recording($0.row) }),
-            anchors: Dictionary(uniqueKeysWithValues: windows.map { ($0.row.id, $0.anchor) }), previous: previous)
+            anchors: Dictionary(uniqueKeysWithValues: windows.map { ($0.row.id, $0.anchor) }), previous: previous,
+            overlapProofs: proofs, preferredPassageID: preferred)
+    }
+
+    private func proof(_ candidate: ConversationOverlapCandidate) throws -> ConversationOverlapProof {
+        try XCTUnwrap(.init(candidate: candidate, recognisedSamples: candidate.samples,
+                           checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive))
     }
 
     func testLocalQualityAndManualSpeakerRevisionKeepOneHistoryPassage() throws {

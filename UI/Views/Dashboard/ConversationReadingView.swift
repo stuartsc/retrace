@@ -161,6 +161,8 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(LiveContextTranscriptRowIdentity(rowID: entry.passage.id))
                         .id(entry.passage.id)
+                        .onAppear { workspace.noteVisibleConversationPassage(entry.passage.id, visible: true) }
+                        .onDisappear { workspace.noteVisibleConversationPassage(entry.passage.id, visible: false) }
                     }
                     if workspace.canLoadOlder && workspace.presentationReady {
                         LiveTranscriptButton("live-reading-end") {
@@ -246,12 +248,6 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let wording = passage.alternateWording {
-                HStack(spacing: 8) {
-                    Text("Other wording").foregroundStyle(.secondary)
-                    Text(wording).textSelection(.enabled)
-                }.font(.callout)
-            }
             if let original = passage.originalRecordingWording {
                 DisclosureGroup("Original wording") {
                     Text(original).textSelection(.enabled)
@@ -261,9 +257,9 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
             }
             if !passage.alternatives.isEmpty {
                 ForEach(passage.alternatives) { alternate in
-                    if let wording = alternate.otherEnding ?? alternate.otherWording {
+                    if let wording = alternate.otherEnding {
                         HStack(spacing: 8) {
-                            Text(alternate.otherEnding != nil ? "Other ending" : "Other wording").foregroundStyle(.secondary)
+                            Text("Other ending").foregroundStyle(.secondary)
                             Text(wording).textSelection(.enabled)
                             Spacer(minLength: 4)
                             rowActions(alternate.passage).foregroundStyle(.secondary)
@@ -276,8 +272,11 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 8) {
                                 Text(alternate.passage.startedAt, format: .dateTime.hour().minute().second())
+                                if alternate.passage.isRecordingExcerpt {
+                                    Text("Partial transcript").foregroundStyle(.secondary)
+                                }
                                 Spacer(minLength: 4)
-                                if alternate.otherEnding == nil, alternate.otherWording == nil { rowActions(alternate.passage) }
+                                if alternate.otherEnding == nil { rowActions(alternate.passage) }
                             }
                             .font(.caption).foregroundStyle(.secondary)
                             Text(alternate.passage.text).textSelection(.enabled)

@@ -108,7 +108,7 @@ final class WindowedRecordingExcerptTests: XCTestCase {
                 let rows = try XCTUnwrap(body["entries"] as? [[String: Any]])
                 XCTAssertEqual(rows.count, 1)
                 XCTAssertEqual(rows.first?["text"] as? String, hit.displayText)
-                XCTAssertEqual(rows.first?["preparation"] as? String, "Draft excerpt · full recording pending")
+                XCTAssertEqual(rows.first?["preparation"] as? String, "Draft excerpt · full transcript pending")
                 XCTAssertEqual(rows.first?["provisional"] as? Bool, true)
                 XCTAssertEqual(rows.first?["speakerStatus"] as? String, "unassigned")
                 let companion = try await queries.getContextBatchEntries(batchAudioPath: path)

@@ -14,8 +14,8 @@ final class DashboardSavedRecordingsTests: XCTestCase {
 
     func testSearchableExcerptHasTheSameLabelInBothRecordingViews() async throws {
         for (status, flag, label) in [
-            ("pending", AudioPreparationMetadata.windowedExcerpt, "Draft excerpt · full recording pending"),
-            ("needs_repair", AudioPreparationMetadata.windowedExcerpt, "Draft excerpt · full recording in repair"),
+            ("pending", AudioPreparationMetadata.windowedExcerpt, "Draft excerpt · full transcript pending"),
+            ("needs_repair", AudioPreparationMetadata.windowedExcerpt, "Draft excerpt · full transcript being checked"),
             ("needs_review", AudioPreparationMetadata.reviewedWindowedExcerpt, "Draft excerpt · no full transcript available")
         ] {
             let row = AudioTranscription(id: 4, sessionID: nil, text: "Some recovered words", startTime: base,

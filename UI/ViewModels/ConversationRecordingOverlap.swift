@@ -3,27 +3,28 @@ import Database
 import Foundation
 import Shared
 
-/// Organises alternative first-pass readings of intersecting original audio.
-/// Shared samples constrain text comparisons. The reader never assigns a time to
-/// an individual word or changes what was saved for either original.
+/// Compares consecutive native originals. The file overlap only locates the
+/// audio to verify. It never determines where an untimed reading was spoken.
 enum ConversationRecordingOverlap {
     struct Recording {
-        let index: Int
-        fileprivate let path: String
+        private(set) var index: Int
+        fileprivate var unchanged = false
+        fileprivate let row: AudioTranscription
         fileprivate let anchor: ConversationAudioAnchor
         fileprivate let file: Range<Int64>
-        fileprivate let timed: Range<Int64>?
         fileprivate let words: [String]
         fileprivate let text: String
         fileprivate let wordRanges: [Range<String.Index>]
-        fileprivate let supportsShortAlternatives: Bool
 
-        fileprivate var lastWord: String { String(text[wordRanges[words.count - 1]]) }
-
-        init?(index: Int, row: AudioTranscription?, anchor: ConversationAudioAnchor?) {
+        init?(index: Int, row: AudioTranscription?, anchor: ConversationAudioAnchor?, previous: Cache?) {
             guard let row, let anchor, row.source == anchor.source, let path = row.audioPath,
-                  !path.isEmpty, row.transcriptionPass == 1, row.audioVariant == "raw",
-                  row.sessionID == nil else { return nil }
+                  !path.isEmpty, row.transcriptionPass == 1, row.audioVariant == "raw", row.sessionID == nil else { return nil }
+            if let cached = previous?.recordings[row.id], cached.row == row, cached.anchor == anchor {
+                self = cached
+                self.index = index
+                unchanged = true
+                return
+            }
             let isExcerpt = WindowedExcerptAudioSelection(row) != nil
             if isExcerpt {
                 guard ["pending", "needs_repair", "needs_review"].contains(row.transcriptStatus) else { return nil }
@@ -31,55 +32,48 @@ enum ConversationRecordingOverlap {
                 guard path == row.batchAudioPath, ["transcribed", "needs_review"].contains(row.transcriptStatus),
                       !anchor.requiresExactPreviewRange else { return nil }
             }
-            let clip = anchor.identity
-            let rate = Int64(clip.sampleRate)
-            let file = clip.startSample..<(clip.startSample + clip.sampleCount)
-            guard (14 * rate ... 16 * rate).contains(clip.sampleCount), row.text.utf8.count <= 2_048,
-                  anchor.recognisedRanges.isEmpty ? anchor.samples == file :
-                    isExcerpt || anchor.recognisedRanges == [anchor.samples] else { return nil }
+            let source = anchor.identity
+            let rate = Int64(source.sampleRate)
+            let file = source.startSample..<(source.startSample + source.sampleCount)
+            guard (14 * rate ... 16 * rate).contains(source.sampleCount), row.text.utf8.count <= 2_048,
+                  (anchor.recognisedRanges.isEmpty ? anchor.samples == file :
+                    isExcerpt || anchor.recognisedRanges == [anchor.samples]) else { return nil }
             let text = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let tokens = Self.tokens(in: text)
+            let tokens = text.split(whereSeparator: \.isWhitespace).compactMap { token -> (String, Range<String.Index>)? in
+                let word = ConversationOverlapCandidate.normalisedWord(token)
+                return word.isEmpty ? nil : (word, token.startIndex..<token.endIndex)
+            }
             guard !tokens.isEmpty, tokens.count <= 96 else { return nil }
             self.index = index
-            self.path = path
+            self.row = row
             self.anchor = anchor
             self.file = file
-            self.timed = anchor.recognisedRanges.first
             self.text = text
-            wordRanges = tokens.map(\.range)
-            words = tokens.map(\.key)
-            supportsShortAlternatives = !isExcerpt && row.transcriptStatus == "transcribed"
+            words = tokens.map(\.0)
+            wordRanges = tokens.map(\.1)
         }
 
-        private static func tokens(in text: String) -> [(key: String, range: Range<String.Index>)] {
-            text.split(whereSeparator: \.isWhitespace).compactMap { token in
-                let key = token.trimmingCharacters(in: .punctuationCharacters).lowercased()
-                return key.isEmpty ? nil : (key, token.startIndex..<token.endIndex)
-            }
-        }
-
-        fileprivate func edgeWordCount(leading: Bool) -> Int? {
+        fileprivate func edgeInput(leading: Bool) -> (samples: Range<Int64>, count: Int)? {
             let ranges = anchor.recognisedRanges
-            guard ranges.count > 1 else { return words.count }
-            guard let index = leading ? ranges.indices.first : ranges.indices.last,
-                  let edgeText = anchor.recognisedText(at: index, in: text) else { return nil }
-            return Self.tokens(in: edgeText).count
+            guard let index = leading ? ranges.indices.first : ranges.indices.last else { return nil }
+            if ranges.count == 1 { return (ranges[index], words.count) }
+            guard let text = anchor.recognisedText(at: index, in: row.text) else { return nil }
+            return (ranges[index], ConversationOverlapCandidate.normalisedWords(text).count)
         }
     }
 
     struct Alternative {
         let index: Int
         var otherEnding: String? = nil
-        var otherWording: String? = nil
     }
 
     struct Continuation {
         let text: String
-        let otherWording: String?
     }
 
     struct Excerpt {
         let index: Int
+        fileprivate let row: AudioTranscription
         fileprivate let original: WindowedExcerptAudioSelection
         fileprivate let anchor: ConversationAudioAnchor
         fileprivate let grant: ConversationExcerptGrant
@@ -89,11 +83,19 @@ enum ConversationRecordingOverlap {
                   anchor.source == row.source, anchor.requiresExactPreviewRange,
                   anchor.recognisedRanges.first?.lowerBound == anchor.samples.lowerBound,
                   anchor.recognisedRanges.last?.upperBound == anchor.samples.upperBound,
-                  zip(anchor.recognisedRanges, anchor.recognisedRanges.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound }) else { return nil }
+                  zip(anchor.recognisedRanges, anchor.recognisedRanges.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound })
+            else { return nil }
             self.index = index
+            self.row = row
             self.original = original
             self.anchor = anchor
             self.grant = grant
+        }
+
+        fileprivate func words(at index: Int) -> [String]? {
+            if anchor.recognisedRanges.count == 1 { return ConversationOverlapCandidate.normalisedWords(row.text) }
+            guard let text = anchor.recognisedText(at: index, in: row.text) else { return nil }
+            return ConversationOverlapCandidate.normalisedWords(text)
         }
     }
 
@@ -105,10 +107,6 @@ enum ConversationRecordingOverlap {
         let rate: Int
         let sample: Int64
 
-        init(_ record: Recording, at sample: Int64) {
-            self.init(record.anchor, at: sample)
-        }
-
         init(_ anchor: ConversationAudioAnchor, at sample: Int64) {
             store = anchor.storeID
             source = anchor.source
@@ -119,263 +117,205 @@ enum ConversationRecordingOverlap {
         }
     }
 
-    /// A fallback window can grow beyond the end of its first AAC. Both archived
-    /// texts and actions survive, while the wider input owns the paragraph.
+    /// Same-start, same-grant model-input growth is a revision of one decoder
+    /// input. A unique text prefix confirms that the wider result retained it.
     static func groups(of excerpts: [Excerpt]) -> [Int: [Alternative]] {
-        let inputs = excerpts.flatMap { original in original.anchor.recognisedRanges.map { (original: original, samples: $0) } }
+        let inputs = excerpts.flatMap { original in
+            original.anchor.recognisedRanges.enumerated().map { (original: original, index: $0.offset, samples: $0.element) }
+        }
         let starts = Dictionary(grouping: inputs) { Edge($0.original.anchor, at: $0.samples.lowerBound) }
         var result = [Int: [Alternative]]()
-        // Only fold a single input. An aggregate can contain independent words
-        // elsewhere in its original, with no individual word timings to split it.
         for shorter in excerpts where shorter.anchor.recognisedRanges.count == 1 {
             let range = shorter.anchor.samples
             guard let matches = starts[Edge(shorter.anchor, at: range.lowerBound)], matches.count == 2,
-                  let longer = matches.first(where: { $0.samples.upperBound > range.upperBound })?.original,
-                  shorter.grant == longer.grant, shorter.original.path != longer.original.path,
+                  let match = matches.first(where: { $0.samples.upperBound > range.upperBound }) else { continue }
+            let longer = match.original
+            guard shorter.grant == longer.grant, shorter.original.path != longer.original.path,
                   shorter.original.rowID != longer.original.rowID,
                   shorter.anchor.identity.startSample != longer.anchor.identity.startSample,
-                  PreparedTranscriptProjection.sameClockOrigin(shorter.anchor.identity.approximateOrigin, longer.anchor.identity.approximateOrigin)
-            else { continue }
-            // The shared first sample proves both originals contain the passage.
-            // Keep the other inputs of the longer original intact as one paragraph.
-            result[longer.index, default: []].append(Alternative(index: shorter.index, otherEnding: nil))
+                  PreparedTranscriptProjection.sameClockOrigin(shorter.anchor.identity.approximateOrigin, longer.anchor.identity.approximateOrigin),
+                  let shortWords = shorter.words(at: 0), !shortWords.isEmpty,
+                  let longWords = longer.words(at: match.index), longWords.starts(with: shortWords),
+                  hasUniqueMatch(shortWords, in: longWords) else { continue }
+            result[longer.index, default: []].append(Alternative(index: shorter.index))
         }
         return result
     }
 
-    static func groups(in recordings: [Recording]) -> [Int: [Alternative]] {
-        // An ambiguous edge (for example, two sentences from one file) cannot choose either row.
-        let starts = Dictionary(grouping: recordings, by: { Edge($0, at: $0.file.lowerBound) })
-        let ends = Dictionary(grouping: recordings, by: { Edge($0, at: $0.file.upperBound) })
-        var result: [Int: [Alternative]] = [:], used = Set<Int>()
-        func neighbour(_ options: [Recording]?, of record: Recording) -> Recording? {
-            guard let options, options.count == 1, let next = options.first, next.path != record.path,
-                  !used.contains(next.index), PreparedTranscriptProjection.sameClockOrigin(
-                    next.anchor.identity.approximateOrigin, record.anchor.identity.approximateOrigin) else { return nil }
-            return next
-        }
-        for main in recordings where main.supportsShortAlternatives && !used.contains(main.index) {
-            let shared = 5 * Int64(main.anchor.identity.sampleRate)
-            guard starts[Edge(main, at: main.file.lowerBound)]?.count == 1,
-                  let later = neighbour(starts[Edge(main, at: main.file.upperBound - shared)], of: main),
-                  later.supportsShortAlternatives, let a = main.timed, let b = later.timed,
-                  a == b, main.words == later.words else { continue }
-            // A short repeated utterance is folded only with the same recognised
-            // samples in both original recordings.
-            result[main.index] = [Alternative(index: later.index, otherEnding: nil)]
-            used.formUnion([main.index, later.index])
-        }
-        for main in recordings where main.supportsShortAlternatives && main.timed == nil && !used.contains(main.index) {
-            let shared = 5 * Int64(main.anchor.identity.sampleRate)
-            guard starts[Edge(main, at: main.file.lowerBound)]?.count == 1,
-                  let earlier = neighbour(ends[Edge(main, at: main.file.lowerBound + shared)], of: main),
-                  let later = neighbour(starts[Edge(main, at: main.file.upperBound - shared)], of: main),
-                  earlier.supportsShortAlternatives, later.supportsShortAlternatives, earlier.timed == nil, later.timed == nil,
-                  distinctive(earlier.words, minimum: 3), distinctive(later.words, minimum: 3),
-                  earlier.path != later.path, earlier.words != later.words,
-                  earlier.words.count + later.words.count <= main.words.count,
-                  main.words.starts(with: earlier.words), main.words.suffix(later.words.count).elementsEqual(later.words),
-                  hasUniqueMatch(earlier.words, in: main.words), hasUniqueMatch(later.words, in: main.words)
-            else { continue }
-            result[main.index] = [earlier, later].map { Alternative(index: $0.index, otherEnding: nil) }
-            used.formUnion([earlier.index, main.index, later.index])
-        }
-        // A page can end between the three recordings. A distinctive, complete
-        // reading at the correct edge can be shown with its longer neighbour.
-        for main in recordings where main.supportsShortAlternatives && main.timed == nil && !used.contains(main.index) {
-            let shared = 5 * Int64(main.anchor.identity.sampleRate)
-            guard starts[Edge(main, at: main.file.lowerBound)]?.count == 1 else { continue }
-            let earlier = neighbour(ends[Edge(main, at: main.file.lowerBound + shared)], of: main)
-            let later = neighbour(starts[Edge(main, at: main.file.upperBound - shared)], of: main)
-            let alternatives = [(earlier, true), (later, false)].compactMap { neighbour, leading -> Alternative? in
-                guard let neighbour, neighbour.supportsShortAlternatives, neighbour.timed == nil,
-                      neighbour.words.count < main.words.count,
-                      distinctive(neighbour.words, minimum: 4),
-                      leading ? main.words.starts(with: neighbour.words) : main.words.suffix(neighbour.words.count).elementsEqual(neighbour.words),
-                      hasUniqueMatch(neighbour.words, in: main.words) else { return nil }
-                return Alternative(index: neighbour.index, otherEnding: nil)
-            }
-            // If both edges match they must be independently corroborated above.
-            guard alternatives.count == 1, let only = alternatives.first else { continue }
-            result[main.index] = [only]
-            used.formUnion([main.index, only.index])
-        }
-        for main in recordings where main.supportsShortAlternatives && main.timed == nil && !used.contains(main.index) {
-            let shared = 5 * Int64(main.anchor.identity.sampleRate)
-            guard starts[Edge(main, at: main.file.lowerBound)]?.count == 1,
-                  let later = neighbour(starts[Edge(main, at: main.file.upperBound - shared)], of: main),
-                  later.supportsShortAlternatives, later.timed == nil,
-                  hasAlternateEnding(earlier: main.words, later: later.words) else { continue }
-            // The later file may contain part of a word beyond the earlier file's end.
-            // Show its changed ending with its own playback. Keep both complete readings.
-            result[main.index] = [Alternative(index: later.index, otherEnding: later.lastWord)]
-            used.formUnion([main.index, later.index])
-        }
-        return result
+    fileprivate struct Pair: Hashable {
+        let earlier: Int64
+        let later: Int64
     }
 
-    /// Compare only the two edges of consecutive originals. Both excerpts stay
-    /// tied to their own saved row. An unprinted prefix is available on that row.
-    static func continuations(in recordings: [Recording], alternatives: inout [Int: [Alternative]]) -> [Int: Continuation] {
-        let starts = Dictionary(grouping: recordings) { Edge($0, at: $0.file.lowerBound) }
-        let ends = Dictionary(grouping: recordings) { Edge($0, at: $0.file.upperBound) }
+    fileprivate struct Match {
+        let earlierWords: Range<Int>
+        let laterCount: Int
+        let alternateEnding: String?
+        let candidate: ConversationOverlapCandidate?
+    }
+
+    fileprivate struct Comparison {
+        let match: Match?
+    }
+
+    struct Cache {
+        fileprivate var recordings: [Int64: Recording] = [:]
+        fileprivate var neighbours: [Pair] = []
+        fileprivate var comparisons: [Pair: Comparison] = [:]
+    }
+
+    struct Projection {
+        let candidates: [ConversationOverlapCandidate]
+        let continuations: [Int: Continuation]
+        let cache: Cache
+    }
+
+    static func project(_ recordings: [Recording], previous: Cache?, proofs: [ConversationOverlapProof],
+                        alternatives: inout [Int: [Alternative]]) -> Projection {
+        let verified = Dictionary(grouping: proofs.prefix(128)) { Pair(earlier: $0.candidate.earlierRowID, later: $0.candidate.laterRowID) }
+        var cache = Cache()
+        for recording in recordings { cache.recordings[recording.row.id] = recording }
+        if let previous, previous.recordings.count == cache.recordings.count,
+           cache.recordings.count == recordings.count, recordings.allSatisfy(\.unchanged) {
+            cache.neighbours = previous.neighbours
+            cache.comparisons = previous.comparisons
+        } else {
+            cache.neighbours = neighbours(in: recordings)
+        }
         var folded = Set(alternatives.values.flatMap { $0.map(\.index) })
         var printedFrom = [Int: Int]()
+        var candidates = [ConversationOverlapCandidate]()
         var continuations = [Int: Continuation]()
-        for earlier in recordings.sorted(by: { $0.file.lowerBound < $1.file.lowerBound }) {
-            let sharedSamples = 5 * Int64(earlier.anchor.identity.sampleRate)
-            guard !folded.contains(earlier.index), starts[Edge(earlier, at: earlier.file.lowerBound)]?.count == 1,
-                  ends[Edge(earlier, at: earlier.file.upperBound)]?.count == 1,
-                  let following = starts[Edge(earlier, at: earlier.file.upperBound - sharedSamples)],
-                  following.count == 1, let later = following.first, !folded.contains(later.index),
-                  ends[Edge(later, at: later.file.upperBound)]?.count == 1, earlier.path != later.path,
-                  earlier.file.lowerBound < later.file.lowerBound, earlier.file.upperBound < later.file.upperBound,
-                  PreparedTranscriptProjection.sameClockOrigin(earlier.anchor.identity.approximateOrigin,
-                                                               later.anchor.identity.approximateOrigin),
-                  hasSharedEdgeSamples(earlier, later),
-                  let match = alignment(earlier, later), match.earlierStart >= (printedFrom[earlier.index] ?? 0)
-            else { continue }
-            let changed = match.changedWord.map { String(later.text[later.wordRanges[$0]]) }
+        for key in cache.neighbours {
+            guard let earlier = cache.recordings[key.earlier], let later = cache.recordings[key.later] else { continue }
+            let comparison: Comparison
+            if let cached = cache.comparisons[key] {
+                comparison = cached
+            } else if earlier.unchanged, later.unchanged, let retained = previous?.comparisons[key] {
+                comparison = retained
+                cache.comparisons[key] = retained
+            } else {
+                comparison = Comparison(match: compare(earlier, later))
+                cache.comparisons[key] = comparison
+            }
+            guard let match = comparison.match else { continue }
+            if let candidate = match.candidate {
+                candidates.append(candidate)
+                guard verified[key]?.contains(where: { $0.candidate == candidate }) == true else { continue }
+            }
+            guard !folded.contains(earlier.index), !folded.contains(later.index),
+                  match.earlierWords.lowerBound >= (printedFrom[earlier.index] ?? 0) else { continue }
             if match.laterCount < later.words.count {
                 let start = later.wordRanges[match.laterCount].lowerBound
-                continuations[later.index] = Continuation(text: String(later.text[start...]), otherWording: changed)
+                continuations[later.index] = Continuation(text: String(later.text[start...]))
                 printedFrom[later.index] = match.laterCount
             } else if alternatives[later.index] == nil {
-                let isEnding = match.changedWord == later.words.count - 1
-                alternatives[earlier.index, default: []].append(.init(index: later.index,
-                    otherEnding: isEnding ? changed : nil, otherWording: isEnding ? nil : changed))
+                alternatives[earlier.index, default: []].append(.init(index: later.index, otherEnding: match.alternateEnding))
                 folded.insert(later.index)
             }
         }
-        return continuations
+        return Projection(candidates: candidates, continuations: continuations, cache: cache)
     }
 
-    private static func hasSharedEdgeSamples(_ earlier: Recording, _ later: Recording) -> Bool {
-        if let firstGrant = earlier.anchor.excerptGrant, let secondGrant = later.anchor.excerptGrant,
-           firstGrant != secondGrant { return false }
-        let tail = earlier.anchor.recognisedRanges.last ?? earlier.file
-        let head = later.anchor.recognisedRanges.first ?? later.file
-        let lower = max(later.file.lowerBound, tail.lowerBound, head.lowerBound)
-        let upper = min(earlier.file.upperBound, tail.upperBound, head.upperBound)
-        return upper - lower >= Int64(earlier.anchor.identity.sampleRate)
+    private static func neighbours(in recordings: [Recording]) -> [Pair] {
+        let starts = Dictionary(grouping: recordings) { Edge($0.anchor, at: $0.file.lowerBound) }
+        let ends = Dictionary(grouping: recordings) { Edge($0.anchor, at: $0.file.upperBound) }
+        // Use original sample order rather than the row timestamps. A later
+        // fold may only reuse words still displayed on the earlier row.
+        return recordings.sorted(by: { $0.file.lowerBound < $1.file.lowerBound }).compactMap { earlier in
+            let sharedSamples = 5 * Int64(earlier.anchor.identity.sampleRate)
+            guard starts[Edge(earlier.anchor, at: earlier.file.lowerBound)]?.count == 1,
+                  ends[Edge(earlier.anchor, at: earlier.file.upperBound)]?.count == 1,
+                  let following = starts[Edge(earlier.anchor, at: earlier.file.upperBound - sharedSamples)],
+                  following.count == 1, let later = following.first,
+                  ends[Edge(later.anchor, at: later.file.upperBound)]?.count == 1,
+                  earlier.row.audioPath != later.row.audioPath,
+                  earlier.file.lowerBound < later.file.lowerBound, earlier.file.upperBound < later.file.upperBound,
+                  PreparedTranscriptProjection.sameClockOrigin(earlier.anchor.identity.approximateOrigin,
+                                                               later.anchor.identity.approximateOrigin) else { return nil }
+            return Pair(earlier: earlier.row.id, later: later.row.id)
+        }
     }
 
-    private struct Alignment {
-        let earlierStart: Int
-        let laterCount: Int
-        let changedWord: Int?
-        let exactWords: Int
-        let edits: Int
-        let trailingWords: Int
-        let hasAlternateEnding: Bool
-        var rank: (Int, Int, Int, Int) { (exactWords, hasAlternateEnding ? 1 : 0, -edits, -trailingWords) }
+    private static func compare(_ earlier: Recording, _ later: Recording) -> Match? {
+        if let a = earlier.anchor.excerptGrant, let b = later.anchor.excerptGrant, a != b { return nil }
+        let shared = later.file.lowerBound..<earlier.file.upperBound
+        let tailInput = earlier.edgeInput(leading: false), headInput = later.edgeInput(leading: true)
+        // Known decoder runs outside the shared audio cannot read the same moment.
+        if let tailInput, !tailInput.samples.overlaps(shared) { return nil }
+        if let headInput, !headInput.samples.overlaps(shared) { return nil }
+
+        if let tailInput, let headInput, tailInput.samples == headInput.samples,
+           !earlier.anchor.requiresExactPreviewRange || earlier.anchor.excerptGrant != nil,
+           !later.anchor.requiresExactPreviewRange || later.anchor.excerptGrant != nil,
+           shared.lowerBound <= tailInput.samples.lowerBound, tailInput.samples.upperBound <= shared.upperBound {
+            return directMatch(earlier, later, tailCount: tailInput.count, headCount: headInput.count)
+        }
+
+        guard let range = matchingEdge(earlier.words, later.words, minimum: 2, allowTrailingWord: true,
+                                       tailCount: tailInput?.count, headCount: headInput?.count) else { return nil }
+        let words = Array(earlier.words[range])
+        guard Set(words).count >= 2, hasUniqueMatch(words, in: earlier.words), hasUniqueMatch(words, in: later.words),
+              let candidate = ConversationOverlapCandidate(storeID: earlier.anchor.storeID, source: earlier.anchor.source,
+                earlierRowID: earlier.row.id, laterRowID: later.row.id, earlierFile: earlier.anchor.identity,
+                laterFile: later.anchor.identity, earlierTextSHA256: ConversationOverlapCandidate.textSHA256(earlier.row.text),
+                laterTextSHA256: ConversationOverlapCandidate.textSHA256(later.row.text), samples: shared, words: words,
+                earlierWords: range, laterWords: 0..<range.count) else { return nil }
+        return Match(earlierWords: range, laterCount: range.count, alternateEnding: nil, candidate: candidate)
     }
 
-    private static func alignment(_ earlier: Recording, _ later: Recording) -> Alignment? {
-        guard let tailWordCount = earlier.edgeWordCount(leading: false),
-              let headWordCount = later.edgeWordCount(leading: true) else { return nil }
-        let minimum = earlier.timed == nil || later.timed == nil ? 7 : 6
-        let maximum = 24
-        guard tailWordCount >= minimum, headWordCount >= minimum else { return nil }
+    private static func directMatch(_ earlier: Recording, _ later: Recording, tailCount: Int, headCount: Int) -> Match? {
+        if let range = matchingEdge(earlier.words, later.words, minimum: 1, allowTrailingWord: false,
+                                    tailCount: tailCount, headCount: headCount),
+           range.count == tailCount, range.count == headCount {
+            let words = Array(earlier.words[range])
+            guard hasUniqueMatch(words, in: earlier.words), hasUniqueMatch(words, in: later.words) else { return nil }
+            return Match(earlierWords: range, laterCount: range.count, alternateEnding: nil, candidate: nil)
+        }
 
-        var best: Alignment?
-        var ambiguous = false
-        for trailingWords in 0...1 {
-            let earlierEnd = earlier.words.count - trailingWords
-            guard tailWordCount - trailingWords >= minimum else { continue }
-            for earlierCount in minimum...min(maximum, tailWordCount - trailingWords) {
-                let earlierStart = earlierEnd - earlierCount
-                let tail = earlier.words[earlierStart..<earlierEnd]
-                let lower = max(minimum, earlierCount - 1), upper = min(maximum, headWordCount, earlierCount + 1)
-                guard lower <= upper else { continue }
-                for laterCount in lower...upper {
-                    // Two untimed whole-file readings can contain separate
-                    // repetitions. Require an anchored continuation on one side.
-                    guard earlierStart > 0 || laterCount < later.words.count else { continue }
-                    let head = later.words.prefix(laterCount)
-                    guard let proof = matchEdges(tail, head), proof.exactWords >= minimum,
-                          trailingWords == 0 || (proof.edits == 0 && proof.exactWords >= 10),
-                          hasUniqueMatch(proof.distinctiveWords, in: earlier.words),
-                          hasUniqueMatch(proof.distinctiveWords, in: later.words) else { continue }
-                    let ending = proof.changedWord == laterCount - 1
-                    if ending, laterCount < later.words.count {
-                        guard let a = tail.last, let b = head.last, nearbySpelling(a, b) else { continue }
-                    }
-                    let match = Alignment(earlierStart: earlierStart, laterCount: laterCount,
-                        changedWord: proof.changedWord, exactWords: proof.exactWords, edits: proof.edits,
-                        trailingWords: trailingWords, hasAlternateEnding: ending)
-                    if let previous = best, previous.rank >= match.rank {
-                        if previous.rank == match.rank { ambiguous = true }
-                    } else {
-                        best = match
-                        ambiguous = false
-                    }
-                }
+        // Equal decoder input samples can establish an alternative ending.
+        // Preserve the conflicting word as an explicit alternative and retain
+        // the complete saved reading. Internal discrepancies stay separate.
+        guard (4...24).contains(headCount), tailCount == headCount, headCount == later.words.count,
+              earlier.words.last != later.words.last else { return nil }
+        let start = earlier.words.count - headCount
+        let sharedWords = Array(later.words.dropLast())
+        guard earlier.words[start..<(earlier.words.count - 1)].elementsEqual(sharedWords),
+              hasUniqueMatch(sharedWords, in: earlier.words), hasUniqueMatch(sharedWords, in: later.words) else { return nil }
+        let ending = String(later.text[later.wordRanges[headCount - 1]])
+        return Match(earlierWords: start..<earlier.words.count, laterCount: headCount, alternateEnding: ending, candidate: nil)
+    }
+
+    private static func matchingEdge(_ earlier: [String], _ later: [String], minimum: Int,
+                                     allowTrailingWord: Bool, tailCount: Int?, headCount: Int?) -> Range<Int>? {
+        let limit = min(24, tailCount ?? earlier.count, headCount ?? later.count)
+        guard limit >= minimum else { return nil }
+        func match(endingAt end: Int, minimum: Int, limit: Int) -> Range<Int>? {
+            for count in stride(from: limit, through: minimum, by: -1) {
+                let start = end - count
+                // Almost all unrelated edges are rejected by these two words.
+                guard earlier[start] == later[0], earlier[end - 1] == later[count - 1],
+                      earlier[start..<end].elementsEqual(later.prefix(count)) else { continue }
+                return start..<end
             }
+            return nil
         }
-        return ambiguous ? nil : best
-    }
-
-    private static func matchEdges(_ earlier: ArraySlice<String>, _ later: ArraySlice<String>) ->
-        (exactWords: Int, edits: Int, changedWord: Int?, distinctiveWords: [String])? {
-        let common = min(earlier.count, later.count)
-        let prefix = zip(earlier, later).prefix { $0 == $1 }.count
-        if prefix == common, earlier.count == later.count {
-            let words = Array(later)
-            guard distinctiveAnchor(words) else { return nil }
-            return (common, 0, nil, words)
-        }
-        let suffix = zip(earlier.reversed(), later.reversed()).prefix { $0 == $1 }.count
-        guard prefix > 0 else { return nil }
-        // A single inside edit may be a competing hypothesis. At the end of
-        // both readings, retain a differing last word as an alternate ending.
-        let sameLength = earlier.count == later.count
-        let exact = sameLength ? common - 1 : common
-        let lastWordDiffers = sameLength && suffix == 0 && prefix == exact
-        guard (suffix > 0 || lastWordDiffers), prefix + suffix >= exact else { return nil }
-        let run = Array(prefix >= suffix ? later.prefix(prefix) : later.suffix(suffix))
-        guard distinctiveAnchor(run) else { return nil }
-        return (exact, 1, earlier.count <= later.count ? prefix : nil, run)
-    }
-
-    private static func distinctiveAnchor(_ words: [String]) -> Bool {
-        words.count >= 4 && Set(words).count >= max(4, words.count / 2) &&
-            words.filter { $0.count >= 4 }.count >= 2
-    }
-
-    private static func nearbySpelling(_ first: String, _ second: String) -> Bool {
-        guard min(first.count, second.count) >= 3, first.utf8.count <= 32, second.utf8.count <= 32 else { return false }
-        let edits = second.difference(from: first)
-        return edits.insertions.count <= 1 && edits.removals.count <= 1
-    }
-
-    private static func distinctive(_ words: [String], minimum: Int) -> Bool {
-        (minimum...20).contains(words.count) && Set(words).count >= 3 && words.contains { $0.count >= 4 }
+        let suffix = match(endingAt: earlier.count, minimum: minimum, limit: limit)
+        let trailingLimit = min(limit, (tailCount ?? earlier.count) - 1)
+        if allowTrailingWord, trailingLimit >= 10,
+           let trailing = match(endingAt: earlier.count - 1, minimum: 10, limit: trailingLimit),
+           trailing.count > (suffix?.count ?? 0) { return trailing }
+        return suffix
     }
 
     private static func hasUniqueMatch(_ fragment: [String], in words: [String]) -> Bool {
         guard fragment.count <= words.count else { return false }
         var matches = 0
-        for start in 0...(words.count - fragment.count) where words[start..<(start + fragment.count)].elementsEqual(fragment) {
+        for start in 0...(words.count - fragment.count)
+        where words[start] == fragment[0] && words[start..<(start + fragment.count)].elementsEqual(fragment) {
             matches += 1
             if matches > 1 { return false }
         }
         return matches == 1
-    }
-
-    private static func hasAlternateEnding(earlier: [String], later: [String]) -> Bool {
-        guard (4...16).contains(later.count), earlier.count > later.count,
-              let previous = earlier.last, let ending = later.last,
-              previous != ending, nearbySpelling(previous, ending) else { return false }
-        let earlierEdge = Array(earlier.suffix(later.count).dropLast())
-        let laterEdge = Array(later.dropLast())
-        guard let head = earlierEdge.first, head.count >= 4,
-              let newHead = laterEdge.first,
-              (head == newHead || head + "s" == newHead || newHead + "s" == head),
-              earlierEdge.dropFirst().elementsEqual(laterEdge.dropFirst()),
-              hasUniqueMatch(earlierEdge, in: earlier) else { return false }
-        // A small spelling difference can distinguish two plausible endings.
-        // Arbitrarily different words remain independent; neither reading wins an edit.
-        return true
     }
 }

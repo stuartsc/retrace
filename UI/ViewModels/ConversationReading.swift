@@ -13,7 +13,6 @@ struct ConversationPassage: Identifiable {
     let traceID: UUID?
     var alternatives: [ConversationAlternative] = []
     var originalRecordingWording: String? = nil
-    var alternateWording: String? = nil
     /// A growing draft can still play a verified original that contains all its samples.
     var liveOriginal: AudioTranscription?
     var isLive: Bool { item == nil }
@@ -26,7 +25,7 @@ struct ConversationPassage: Identifiable {
     fileprivate func identified(by id: String) -> Self {
         .init(id: id, startedAt: startedAt, source: source, text: text,
               speaker: speaker, item: item, traceID: traceID, alternatives: alternatives,
-              originalRecordingWording: originalRecordingWording, alternateWording: alternateWording, liveOriginal: liveOriginal)
+              originalRecordingWording: originalRecordingWording, liveOriginal: liveOriginal)
     }
 }
 
@@ -34,7 +33,6 @@ struct ConversationAlternative: Identifiable {
     let passage: ConversationPassage
     let anchor: ConversationAudioAnchor
     let otherEnding: String?
-    let otherWording: String?
     var id: String { passage.id }
 }
 
@@ -116,11 +114,19 @@ final class ConversationReading {
     private var byItem = [String: Int]()
     private var byRecording = [ConversationBounds: [Int]]()
     private var bySample = [Bucket: [Int]]()
+    private let overlapCache: ConversationRecordingOverlap.Cache
+    let overlapCandidates: [ConversationOverlapCandidate]
+    private var candidatesByPassageID = [String: [ConversationOverlapCandidate]]()
 
     init(feed: LiveTranscriptFeed = .init(), anchors: [Int64: ConversationAudioAnchor] = [:],
-         previous: ConversationReading? = nil, restoredPassageIDs: [Int64: String] = [:]) {
+         previous: ConversationReading? = nil, restoredPassageIDs: [Int64: String] = [:],
+         overlapProofs: [ConversationOverlapProof] = [], preferredPassageID: String? = nil) {
         recentPreviews = previous?.recentPreviews ?? []
-        saved = Self.groupOverlappingRecordings(Self.highestRevisions(feed.items.compactMap { Self.passage($0, anchors: anchors) }))
+        let overlaps = Self.groupOverlappingRecordings(Self.highestRevisions(feed.items.compactMap { Self.passage($0, anchors: anchors) }),
+            previous: previous?.overlapCache, proofs: overlapProofs)
+        saved = overlaps.rows
+        overlapCache = overlaps.projection.cache
+        overlapCandidates = overlaps.projection.candidates
         for index in saved.indices {
             let item = saved[index]
             byItem[item.canonicalID] = index
@@ -141,8 +147,9 @@ final class ConversationReading {
         var proposed = [String?]()
         for index in saved.indices {
             let item = saved[index]
-            var inherited = previous.flatMap { Self.predecessor(of: item, previous: $0) }
-            if let row = item.passage.item?.recording, let restored = restoredPassageIDs[row.id] {
+            var inherited = previous.flatMap { Self.predecessor(of: item, previous: $0, preferred: preferredPassageID) }
+            if let row = item.passage.item?.recording, let restored = restoredPassageIDs[row.id],
+               inherited == nil || inherited != preferredPassageID {
                 inherited = restored
             } else if inherited == nil {
                 let priorSlots = Set(item.passage.alternatives.compactMap { alternate in
@@ -173,43 +180,49 @@ final class ConversationReading {
                 if let row = alternative.passage.item?.recording { recordingPassageIDs[row.id] = passage.id }
             }
         }
+        for candidate in overlapCandidates {
+            let earlier = recordingPassageIDs[candidate.earlierRowID]
+            let later = recordingPassageIDs[candidate.laterRowID]
+            if let earlier { candidatesByPassageID[earlier, default: []].append(candidate) }
+            if let later, earlier != later { candidatesByPassageID[later, default: []].append(candidate) }
+        }
     }
+
+    func overlapCandidates(forPassageID id: String) -> [ConversationOverlapCandidate] { candidatesByPassageID[id] ?? [] }
 
     private struct LocatedPassage: Hashable {
         let recording: ConversationBounds
         let samples: Range<Int64>
     }
 
-    private static func groupOverlappingRecordings(_ source: [SavedPassage]) -> [SavedPassage] {
+    private static func groupOverlappingRecordings(_ source: [SavedPassage], previous: ConversationRecordingOverlap.Cache?,
+        proofs: [ConversationOverlapProof]) -> (rows: [SavedPassage], projection: ConversationRecordingOverlap.Projection) {
         let recordings = source.indices.compactMap { index in
             ConversationRecordingOverlap.Recording(index: index, row: source[index].passage.item?.recording,
-                                                   anchor: source[index].anchor)
+                                                   anchor: source[index].anchor, previous: previous)
         }
         let excerpts = source.indices.compactMap { index in
             ConversationRecordingOverlap.Excerpt(index: index, row: source[index].passage.item?.recording,
                                                  anchor: source[index].anchor)
         }
-        var groups = ConversationRecordingOverlap.groups(in: recordings)
-        for (primary, alternatives) in ConversationRecordingOverlap.groups(of: excerpts) { groups[primary] = alternatives }
-        let continuations = ConversationRecordingOverlap.continuations(in: recordings, alternatives: &groups)
-        guard !groups.isEmpty || !continuations.isEmpty else { return source }
+        var groups = ConversationRecordingOverlap.groups(of: excerpts)
+        let overlap = ConversationRecordingOverlap.project(recordings, previous: previous, proofs: proofs, alternatives: &groups)
+        guard !groups.isEmpty || !overlap.continuations.isEmpty else { return (source, overlap) }
         var rows = source, folded = Set<Int>()
-        for (index, continuation) in continuations {
+        for (index, continuation) in overlap.continuations {
             rows[index].passage.originalRecordingWording = source[index].passage.text
             rows[index].passage.text = continuation.text
-            rows[index].passage.alternateWording = continuation.otherWording
         }
         for (primary, alternatives) in groups {
             for alternative in alternatives {
                 let original = source[alternative.index]
                 guard let anchor = original.anchor else { continue }
                 let passage = original.passage.identified(by: "alternative:" + original.canonicalID)
-                rows[primary].passage.alternatives.append(.init(passage: passage, anchor: anchor,
-                    otherEnding: alternative.otherEnding, otherWording: alternative.otherWording))
+                rows[primary].passage.alternatives.append(.init(passage: passage, anchor: anchor, otherEnding: alternative.otherEnding))
                 folded.insert(alternative.index)
             }
         }
-        return rows.indices.compactMap { folded.contains($0) ? nil : rows[$0] }
+        return (rows.indices.compactMap { folded.contains($0) ? nil : rows[$0] }, overlap)
     }
 
     /// The local refiner and the speaker worker can publish independently. A
@@ -248,7 +261,7 @@ final class ConversationReading {
         return omitted.isEmpty ? result : result.indices.compactMap { omitted.contains($0) ? nil : result[$0] }
     }
 
-    private static func predecessor(of item: SavedPassage, previous: ConversationReading) -> String? {
+    private static func predecessor(of item: SavedPassage, previous: ConversationReading, preferred: String?) -> String? {
         func earlierSlot(for id: String, anchor: ConversationAudioAnchor?) -> String? {
             guard let index = previous.byItem[id] else { return nil }
             let prior = previous.saved[index]
@@ -260,10 +273,13 @@ final class ConversationReading {
             }
             return prior.passage.id
         }
-        if let slot = earlierSlot(for: item.canonicalID, anchor: item.anchor) { return slot }
+        let primarySlot = earlierSlot(for: item.canonicalID, anchor: item.anchor)
+        if let primarySlot, preferred == nil || preferred == primarySlot { return primarySlot }
         let priorSlots = Set(item.passage.alternatives.compactMap { alternative in
             alternative.passage.item.flatMap { earlierSlot(for: $0.id, anchor: alternative.anchor) }
         })
+        if let preferred, priorSlots.contains(preferred) { return preferred }
+        if let primarySlot { return primarySlot }
         if priorSlots.count == 1 { return priorSlots.first }
         if let anchor = item.anchor, let candidates = previous.byRecording[ConversationBounds(anchor)] {
             let prior = candidates.filter { previous.saved[$0].anchor.map {

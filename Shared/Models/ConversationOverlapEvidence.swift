@@ -1,0 +1,117 @@
+import CryptoKit
+import Foundation
+
+/// A local comparison between two immutable saved readings of intersecting
+/// audio. Discovery alone gives the reader no authority to omit any words.
+public struct ConversationOverlapCandidate: Equatable, Sendable {
+    public let storeID: UUID
+    public let source: AudioSource
+    public let earlierRowID: Int64
+    public let laterRowID: Int64
+    public let earlierFile: LiveAudioSampleIdentity
+    public let laterFile: LiveAudioSampleIdentity
+    public let earlierTextSHA256: String
+    public let laterTextSHA256: String
+    public let samples: Range<Int64>
+    public let words: [String]
+    public let earlierWords: Range<Int>
+    public let laterWords: Range<Int>
+
+    public var earlierExclusive: Range<Int64> { earlierFile.startSample..<samples.lowerBound }
+    public var laterExclusive: Range<Int64> { samples.upperBound..<(laterFile.startSample + laterFile.sampleCount) }
+
+    public init?(storeID: UUID, source: AudioSource, earlierRowID: Int64, laterRowID: Int64,
+                 earlierFile: LiveAudioSampleIdentity, laterFile: LiveAudioSampleIdentity,
+                 earlierTextSHA256: String, laterTextSHA256: String, samples: Range<Int64>,
+                 words: [String], earlierWords: Range<Int>, laterWords: Range<Int>) {
+        guard source.isNativeCaptureTrack, earlierFile.isValid, laterFile.isValid,
+              earlierFile.recordingGeneration == laterFile.recordingGeneration,
+              earlierFile.continuityID == laterFile.continuityID, earlierFile.sampleRate == laterFile.sampleRate,
+              earlierFile.startSample < laterFile.startSample,
+              earlierFile.approximateOrigin == laterFile.approximateOrigin ||
+                earlierFile.approximateOrigin.timeIntervalSince1970 == laterFile.approximateOrigin.timeIntervalSince1970,
+              samples.lowerBound == laterFile.startSample,
+              samples.upperBound == earlierFile.startSample + earlierFile.sampleCount,
+              samples.upperBound < laterFile.startSample + laterFile.sampleCount,
+              samples.count == 5 * earlierFile.sampleRate,
+              earlierRowID > 0, laterRowID > 0, earlierRowID != laterRowID,
+              Self.isDigest(earlierTextSHA256), Self.isDigest(laterTextSHA256),
+              (2...24).contains(words.count),
+              words.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 && Self.normalisedWord($0[...]) == $0 }),
+              earlierWords.lowerBound >= 0, earlierWords.upperBound <= 96, earlierWords.count == words.count,
+              laterWords == 0..<words.count else { return nil }
+        self.storeID = storeID
+        self.source = source
+        self.earlierRowID = earlierRowID
+        self.laterRowID = laterRowID
+        self.earlierFile = earlierFile
+        self.laterFile = laterFile
+        self.earlierTextSHA256 = earlierTextSHA256
+        self.laterTextSHA256 = laterTextSHA256
+        self.samples = samples
+        self.words = words
+        self.earlierWords = earlierWords
+        self.laterWords = laterWords
+    }
+
+    public static func textSHA256(_ text: String) -> String {
+        var result = [UInt8]()
+        result.reserveCapacity(64)
+        for byte in SHA256.hash(data: Data(text.utf8)) {
+            result.append(hexadecimal[Int(byte >> 4)])
+            result.append(hexadecimal[Int(byte & 0x0f)])
+        }
+        return String(decoding: result, as: UTF8.self)
+    }
+
+    public static func normalisedWord(_ token: Substring) -> String {
+        let punctuation = CharacterSet.punctuationCharacters
+        let hasEdgePunctuation = token.unicodeScalars.first.map(punctuation.contains) == true ||
+            token.unicodeScalars.last.map(punctuation.contains) == true
+        let word = hasEdgePunctuation ? token.trimmingCharacters(in: punctuation).lowercased() : token.lowercased()
+        guard let first = word.utf8.first, (48...57).contains(first) else { return word }
+        return digitOrdinals[word] ?? word
+    }
+
+    public static func normalisedWords(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isWhitespace).map(normalisedWord).filter { !$0.isEmpty }
+    }
+
+    private static func isDigest(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private static let hexadecimal = Array("0123456789abcdef".utf8)
+
+    // A shared spelling is meaningful for an ordinal only when the number is
+    // the same. Other numbers, negations and approximate word matches stay exact.
+    private static let digitOrdinals = [
+        "1st": "first", "2nd": "second", "3rd": "third", "4th": "fourth", "5th": "fifth",
+        "6th": "sixth", "7th": "seventh", "8th": "eighth", "9th": "ninth", "10th": "tenth",
+        "11th": "eleventh", "12th": "twelfth", "13th": "thirteenth", "14th": "fourteenth",
+        "15th": "fifteenth", "16th": "sixteenth", "17th": "seventeenth", "18th": "eighteenth",
+        "19th": "nineteenth", "20th": "twentieth"
+    ]
+}
+
+/// The verifier located the candidate's exact words in the shared audio and
+/// checked both exclusive ranges for a separate occurrence. This remains
+/// in memory and applies only to the validated saved rows and sample clock.
+public struct ConversationOverlapProof: Equatable, Sendable {
+    public let candidate: ConversationOverlapCandidate
+    public let recognisedSamples: Range<Int64>
+    public let checkedEarlierExclusive: Range<Int64>
+    public let checkedLaterExclusive: Range<Int64>
+
+    public init?(candidate: ConversationOverlapCandidate, recognisedSamples: Range<Int64>,
+                 checkedEarlierExclusive: Range<Int64>, checkedLaterExclusive: Range<Int64>) {
+        guard !recognisedSamples.isEmpty, candidate.samples.lowerBound <= recognisedSamples.lowerBound,
+              recognisedSamples.upperBound <= candidate.samples.upperBound,
+              checkedEarlierExclusive == candidate.earlierExclusive,
+              checkedLaterExclusive == candidate.laterExclusive else { return nil }
+        self.candidate = candidate
+        self.recognisedSamples = recognisedSamples
+        self.checkedEarlierExclusive = checkedEarlierExclusive
+        self.checkedLaterExclusive = checkedLaterExclusive
+    }
+}

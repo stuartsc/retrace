@@ -360,7 +360,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         #endif
     }
 
-    func testReadingOverlappingRecordingsShowsOnePassageAndTheAlternateEndingPlaysItsOwnAAC() async throws {
+    func testReadingKeepsUnverifiedOverlapAndPlaysAnExactInputAlternatesOwnAAC() async throws {
         let store = UUID(), generation = UUID(), continuity = UUID()
         let origin = Date().addingTimeInterval(-200)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("retrace-overlap-reading-\(UUID())", isDirectory: true)
@@ -368,25 +368,26 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let writer = AudioSegmentWriter(storageRoot: root)
         var recordings: [AudioTranscription] = [], anchors: [Int64: ConversationAudioAnchor] = [:]
-        let scripts = ["Where is the envelope?", "Where is the envelope? The courier has it.", "The courier has it.",
-                       "Please label the transcript more than one.", "Transcripts more than once.",
+        let scripts = ["Please label the transcript more than one.", "Please label the transcript more than once.",
                        "The kettle is ready when the lanterns flicker beside the empty garden gate.",
-                       "When the lanterns shine beside the empty garden gate. Bring the blue blanket."]
+                       "When the lanterns flicker beside the empty garden gate. Bring the blue blanket."]
+        let exactInput: Range<Int64> = 182_000..<224_000
         for (index, words) in scripts.enumerated() {
-            let start = Int64([0, 160_080, 320_160, 1_600_000, 1_760_080, 2_400_000, 2_560_080][index])
+            let start = Int64([0, 160_080, 1_600_000, 1_760_080][index])
             let id = Int64(index + 1), count: Int64 = 240_080
             let clip = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: start,
                                                sampleCount: count, sampleRate: 16_000, approximateOrigin: origin)
             let at = origin.addingTimeInterval(Double(start) / 16_000), end = at.addingTimeInterval(Double(count) / 16_000)
             let path: String
-            if id == 5 {
+            if id == 2 {
                 let tone = (0..<Int(count)).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16_000) * 3_000) }
                 path = try await writer.writeFullBatch(audioData: tone.withUnsafeBytes { Data($0) }, timestamp: at, source: .microphone).filePath
             } else { path = "audio/authored-\(id).m4a" }
             recordings.append(.init(id: id, sessionID: nil, text: words, startTime: at, endTime: end, source: .microphone,
                                     confidence: nil, createdAt: end, audioPath: path, batchAudioPath: path))
+            let ranges = index < 2 ? [exactInput] : []
             anchors[id] = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: clip,
-                                                              samples: start..<(start + count), recognisedRanges: []))
+                samples: ranges.first ?? start..<(start + count), recognisedRanges: ranges))
         }
         let page = AudioContextPage(entries: recordings.reversed(), nextCursor: nil)
         let byID = Dictionary(uniqueKeysWithValues: recordings.map { ($0.id, $0) }), savedAnchors = anchors
@@ -422,22 +423,19 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         let surface = ReadingSurface(host: controller.view)
         model.setActive(true)
         await model.refresh(forceAfterJoin: true)
-        try await surface.wait("four conversation paragraphs represent seven overlapping files") {
-            model.presentationReady && surface.conversationRows.count == 4
+        try await surface.wait("three conversation paragraphs represent four recording files") {
+            model.presentationReady && surface.conversationRows.count == 3
         }
         let words = try surface.words()
-        XCTAssertEqual(words.components(separatedBy: "where is the envelope").count - 1, 1, words)
-        XCTAssertEqual(words.components(separatedBy: "the courier has it").count - 1, 1, words)
-        XCTAssertEqual(words.components(separatedBy: "beside the empty garden gate").count - 1, 1, words)
-        XCTAssertTrue(words.contains("bring the blue blanket") && words.contains("other wording") && words.contains("shine"), words)
-        XCTAssertTrue(words.contains("original wording"), words)
+        XCTAssertEqual(words.components(separatedBy: "beside the empty garden gate").count - 1, 2, words)
+        XCTAssertTrue(words.contains("bring the blue blanket"), words)
         XCTAssertTrue(words.contains("overlapping recordings") && words.contains("other ending") && words.contains("once"), words)
         #if DEBUG
         let ending = try XCTUnwrap(model.conversationReading.rows(live: []).flatMap(\.alternatives).first { $0.otherEnding != nil })
         try surface.trigger("live-play-\(ending.passage.id)", in: window)
         try await surface.wait("the alternate ending opens its separate AAC") { played.clip != nil }
-        XCTAssertEqual(played.requests.map(\.id), [5])
-        let path = try XCTUnwrap(recordings.first { $0.id == 5 }?.audioPath)
+        XCTAssertEqual(played.requests.map(\.id), [2])
+        let path = try XCTUnwrap(recordings.first { $0.id == 2 }?.audioPath)
         XCTAssertEqual(played.clip?.url.lastPathComponent, path.split(separator: "/").last.map(String.init))
         #endif
     }
