@@ -31,6 +31,10 @@ public enum CapturedURLPolicy {
             decodedPath = decoded
         }
         let parts = decodedPath.lowercased().split(separator: "/").map(String.init)
+        if let chatPath = aiChatConversationPath(components, rawPath: components.percentEncodedPath, parts: parts) {
+            components.path = chatPath
+            return components.string
+        }
         let secretNames = ["token", "credential", "signature", "password", "secret", "oauth", "sso", "magic-link", "invite", "reset", "auth", "session"]
         let hasSecretPath = parts.contains { part in secretNames.contains(where: { part.contains($0) }) }
         let hasOpaquePath = parts.contains { part in
@@ -42,6 +46,27 @@ public enum CapturedURLPolicy {
         }
         if hasSecretPath || hasOpaquePath { components.path = "/" }
         return components.string
+    }
+
+    /// Stuart's decision, 12 Dec 2026: Fuse Intel's ai_chat import identifies a browser AI chat by the
+    /// conversation ID in its address, so these exact shapes keep their path. Exact host, https, no port,
+    /// no percent-encoding; query and fragment are already gone. Every other address is scrubbed as before.
+    private static func aiChatConversationPath(_ components: URLComponents, rawPath: String, parts: [String]) -> String? {
+        guard components.scheme?.lowercased() == "https", components.port == nil, !rawPath.contains("%"),
+              let host = components.host?.lowercased(), let id = parts.last, UUID(uuidString: id) != nil else { return nil }
+        let isChat: Bool
+        switch host {
+        case "claude.ai":
+            isChat = parts.count == 2 && parts[0] == "chat"
+        case "chatgpt.com", "chat.openai.com":
+            // c/<id>, or g/<GPT or project>/c/<id>, e.g. g-p-<32 hex>-<project name>.
+            isChat = (parts.count == 2 && parts[0] == "c") || (parts.count == 4 && parts[0] == "g" && parts[2] == "c"
+                && parts[1].count <= 128 && parts[1].range(of: "^g-(p-)?[a-z0-9]+(-[a-z0-9]+)*$", options: .regularExpression) != nil)
+        default:
+            isChat = false
+        }
+        guard isChat else { return nil }
+        return "/" + rawPath.split(separator: "/").joined(separator: "/")
     }
 
     public static func navigationIdentity(_ raw: String) -> String {

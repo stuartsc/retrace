@@ -28,10 +28,48 @@ final class ActivityContextPrivacyTests: XCTestCase {
     }
 
     func testOpaqueConversationURLUsesHostWhileOrdinaryDocumentPathsRemainUseful() {
-        XCTAssertEqual(CapturedURLPolicy.sanitize("https://chatgpt.com/c/12345678-abcd-4567-abcd-123456789012?token=secret"),
-                       "https://chatgpt.com/")
+        XCTAssertEqual(CapturedURLPolicy.sanitize("https://chat.example.com/c/12345678-abcd-4567-abcd-123456789012?token=secret"),
+                       "https://chat.example.com/")
         XCTAssertEqual(CapturedURLPolicy.sanitize("file:///Users/example/Report.docx?token=secret"),
                        "file:///Users/example/Report.docx")
+    }
+
+    // Stuart's decision, 12 Dec 2026: the ai_chat import needs these conversation IDs; nothing else changes.
+    func testAIChatConversationAddressesKeepTheirIDButNothingElse() {
+        let id = "12345678-abcd-4567-abcd-123456789012"
+        let project = "g-p-0123456789abcdef0123456789abcdef-session-auth-notes"
+        let kept = [
+            "https://claude.ai/chat/\(id)": "https://claude.ai/chat/\(id)",
+            "https://claude.ai/chat/\(id)?token=secret#frag": "https://claude.ai/chat/\(id)",
+            "https://chatgpt.com/c/\(id)?model=x#y": "https://chatgpt.com/c/\(id)",
+            "https://chat.openai.com/c/\(id)": "https://chat.openai.com/c/\(id)",
+            "https://chatgpt.com/g/\(project)/c/\(id)?token=secret": "https://chatgpt.com/g/\(project)/c/\(id)"
+        ]
+        for (input, expected) in kept {
+            XCTAssertEqual(CapturedURLPolicy.sanitize(input), expected, input)
+        }
+        let scrubbed = [
+            "https://claude.ai.evil.com/chat/\(id)": "https://claude.ai.evil.com/",
+            "https://notclaude.ai/chat/\(id)": "https://notclaude.ai/",
+            "https://evil.chatgpt.com/c/\(id)": "https://evil.chatgpt.com/",
+            "https://claude.ai@evil.com/chat/\(id)": "https://evil.com/",
+            "https://example.org/chat/\(id)": "https://example.org/",
+            "http://claude.ai/chat/\(id)": "http://claude.ai/",
+            "https://claude.ai:8443/chat/\(id)": "https://claude.ai:8443/",
+            "https://claude.ai/chat/%31\(id.dropFirst())": "https://claude.ai/",
+            "https://claude.ai/chat/\(id)/extra": "https://claude.ai/",
+            "https://claude.ai/project/\(id)": "https://claude.ai/",
+            "https://claude.ai/design/p/\(id)": "https://claude.ai/",
+            "https://chatgpt.com/share/\(id)": "https://chatgpt.com/",
+            "https://chatgpt.com/c/WEB:70bd51d1-0000-4000-8000-000000000000": "https://chatgpt.com/",
+            "https://chatgpt.com/g/g-p_bad!/c/\(id)": "https://chatgpt.com/",
+            "https://chatgpt.com/x/y/c/\(id)": "https://chatgpt.com/"
+        ]
+        for (input, expected) in scrubbed {
+            XCTAssertEqual(CapturedURLPolicy.sanitize(input), expected, input)
+        }
+        XCTAssertEqual(CapturedURLPolicy.sanitize("https://claude.ai/oauth/authorize?code=secret"), "https://claude.ai/")
+        XCTAssertEqual(CapturedURLPolicy.sanitize("https://claude.ai/new?q=secret"), "https://claude.ai/new")
     }
 
     func testUnvalidatedOpaquePathsAreRemovedFromURLsAndLabelsWithoutMergingIdentity() {
