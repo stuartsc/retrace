@@ -210,52 +210,45 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         for page in 1..<pageCount {
             let count = page * pageSize
             let previousLastID = expectedIDs[count - 1]
-            if jumpAfterResize && page >= 3 {
+            try await surface.wait("page \(page) has reached the scroll observer") {
+                observer.lastPassageID == previousLastID && observer.olderPageRevision == model.olderPageRevision
+            }
+            if jumpAfterResize {
                 // End can arrive while AppKit is still estimating the new height.
                 // Deliver the real post-input check before waiting for any row to
                 // appear. A temporarily unmounted last row must not strand paging.
-                try await surface.wait("page \(page) has reached the scroll observer") {
-                    observer.lastPassageID == previousLastID && observer.olderPageRevision == model.olderPageRevision
-                }
                 let end = document.isFlipped ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
                 setScrollOrigin(end)
                 observer.inspectReadingPosition()
-                try await surface.wait("End after a resize reaches the next hundred and displays words", diagnostics: {
+                try await surface.wait("End reaches the next hundred and displays words", diagnostics: {
                     "Rows \(model.conversationReading.savedCount), clip \(scroll.documentVisibleRect), height \(document.bounds.height)"
                 }) {
                     model.conversationReading.savedCount == count + pageSize && !model.loadingEarlierConversation &&
                         visibleAnchor() != nil && observer.olderPageRevision == model.olderPageRevision
                 }
                 XCTAssertEqual(model.conversationReading.rows(live: []).map(\.id), Array(expectedIDs.prefix(count + pageSize)))
+                if page == 2 { window.setContentSize(.init(width: size.width, height: size.height - 60)) }
                 continue
             }
-            if !jumpAfterResize {
-                // Keep moving by less than a viewport, as with a trackpad.
-                // Check position on every step, including across day separators.
-                for _ in 0..<100 {
-                    let clip = scroll.documentVisibleRect
-                    let remaining = document.isFlipped ? document.bounds.maxY - clip.maxY : clip.minY - document.bounds.minY
-                    guard remaining > clip.height * 3 else { break }
-                    scrollBy(clip.height * 0.85)
-                    observer.inspectReadingPosition()
-                    await Task.yield()
-                    XCTAssertEqual(model.conversationReading.savedCount, count)
+            // Move by less than a viewport all the way through the page. Observe
+            // the reader's real request, including a prefetch before the footer
+            // is mounted. Never wait for a row before delivering the movement.
+            var accepted = false
+            for _ in 0..<100 {
+                scrollBy(scroll.documentVisibleRect.height * 0.85)
+                let request = try XCTUnwrap(observer.onApproachOlderEnd)
+                observer.onApproachOlderEnd = {
+                    accepted = request()
+                    return accepted
                 }
+                observer.inspectReadingPosition()
+                observer.onApproachOlderEnd = request
+                if accepted { break }
+                await Task.yield()
+                XCTAssertEqual(model.conversationReading.savedCount, count)
             }
-            try await surface.wait("the end of page \(page) is visible", diagnostics: {
-                "Expected \(previousLastID), mounted \(String(describing: observer.lastPassageID)), last \(String(describing: surface.conversationRows.last)), clip \(scroll.documentVisibleRect), height \(document.bounds.height)"
-            }) {
-                guard observer.lastPassageID == previousLastID, observer.olderPageRevision == model.olderPageRevision else { return false }
-                let end = document.isFlipped
-                    ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
-                setScrollOrigin(end)
-                return surface.conversationRows.contains {
-                    $0.id == previousLastID && $0.frame.intersects(scroll.documentVisibleRect)
-                }
-            }
+            XCTAssertTrue(accepted, "Reading to the edge must actually start a page request")
             let beforeAppend = try XCTUnwrap(visibleAnchor())
-            try XCTUnwrap(observer.onScroll)()
-            observer.inspectReadingPosition()
             XCTAssertEqual(model.pinnedReadingID, beforeAppend.itemID)
             try await surface.wait("page \(page + 1) appends at the reading position", diagnostics: {
                 "Rows \(model.conversationReading.savedCount), revision \(model.olderPageRevision), previous \(beforeAppend), actual \(String(describing: visibleAnchor())), clip \(scroll.documentVisibleRect), height \(document.bounds.height)"
@@ -274,9 +267,19 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(120))
             XCTAssertEqual(model.conversationReading.savedCount, count + pageSize, "Unmoved inspection must not fetch again")
             let beforeCrossing = try XCTUnwrap(visibleAnchor())
-            scrollBy(240)
-            observer.inspectReadingPosition()
-            try await surface.wait("the viewport moves into page \(page + 1)") {
+            // The estimated distance to the footer changes when a long paragraph
+            // replaces a short estimate. Follow the first newly added row.
+            for _ in 0..<pageSize {
+                scrollBy(scroll.documentVisibleRect.height * 0.45)
+                observer.inspectReadingPosition()
+                if visibleAnchor()?.itemID != beforeCrossing.itemID && surface.conversationRows.contains(where: {
+                    $0.id == expectedIDs[count] && $0.frame.intersects(scroll.documentVisibleRect)
+                }) { break }
+                await Task.yield()
+            }
+            try await surface.wait("the viewport moves into page \(page + 1)", diagnostics: {
+                "Before \(beforeCrossing), now \(String(describing: visibleAnchor())), clip \(scroll.documentVisibleRect)"
+            }) {
                 guard let anchor = visibleAnchor() else { return false }
                 return anchor.itemID != beforeCrossing.itemID && surface.conversationRows.contains {
                     $0.id == expectedIDs[count] && $0.frame.intersects(scroll.documentVisibleRect)
