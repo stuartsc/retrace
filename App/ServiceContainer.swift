@@ -517,13 +517,22 @@ public actor ServiceContainer {
             modelResidency: .onDemand(idleTimeout: .seconds(45))
         )
         let turboService = BackgroundTranscriptionService(service: turboNativeService, governor: backgroundProcessing)
+        let refinementMedia = AudioRefinementMediaReader { [weak self] path, source in
+            guard let self else { throw CancellationError() }
+            let markers = try await self.timelineMarkers()
+            guard let manifest = try await markers.audioManifest(relativePath: path, recordMetrics: false),
+                  manifest.source == source else { throw MarkerAudioMediaError.unavailable }
+            let reader = try await self.registeredAudioReader()
+            return (manifest, try await reader.verifiedBytes(for: manifest, recordMetrics: false))
+        }
 
         if audioRefinement == nil {
             let refinement = AudioRefinementManager(
                 transcriptionService: turboService,
                 transcriptionQueries: audioTranscriptionQueries,
                 audioWriter: audioWriter,
-                storageRoot: audioStorageRoot
+                storageRoot: audioStorageRoot,
+                mediaReader: refinementMedia
             )
             let processingRef = self.audioProcessing
             await refinement.setPass1ActiveCheck {
@@ -538,7 +547,8 @@ public actor ServiceContainer {
                 transcriptionService: turboService,
                 transcriptionQueries: audioTranscriptionQueries,
                 audioWriter: audioWriter,
-                storageRoot: audioStorageRoot
+                storageRoot: audioStorageRoot,
+                mediaReader: refinementMedia
             )
             Log.info("✓ Audio contextual refinement manager initialized", category: .app)
         }

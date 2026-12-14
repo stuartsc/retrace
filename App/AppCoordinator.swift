@@ -245,9 +245,8 @@ public actor AppCoordinator {
     static let startupOCRNodeTextBackfillPriority = -5
     private static let manualPass2BatchLimit = 25
     private static let manualPass3BatchLimit = 10
-    private static let automaticBackfillBatchLimit = 10
-    private static let automaticPass2BatchLimit = 10
-    private static let automaticPass3BatchLimit = 5
+    private static let localRefinementInterval: Duration = .seconds(15)
+    private static let localRefinementHistory: TimeInterval = 7 * 24 * 60 * 60
 
     static func shouldStartAutomaticRefinementLoop(
         defaultsValue: Bool?,
@@ -264,7 +263,7 @@ public actor AppCoordinator {
             }
         }
 
-        return defaultsValue ?? false
+        return defaultsValue ?? true
     }
 
     private static func shouldStartAutomaticRefinementLoop() -> Bool {
@@ -1612,78 +1611,9 @@ public actor AppCoordinator {
             await runPipeline()
         }
 
-        if Self.shouldStartAutomaticRefinementLoop() {
-            // Continuous refinement pipeline: backfill -> pass-2 -> pass-3, looping every 10 minutes.
-            refinementLoopTask?.cancel()
-            refinementLoopTask = Task.detached(priority: .background) { [services] in
-                let cycleInterval: Duration = .seconds(10 * 60)
-
-                // ONCE: Reset records from older pipeline versions so they get re-refined with current logic
-                if let db = await services.database.getConnection() {
-                    let queries = AudioTranscriptionQueries(db: db)
-                    do {
-                        let staleCount = try await queries.countStalePipelineRecords()
-                        if staleCount > 0 {
-                            Log.info("Pipeline version check: \(staleCount) records from older pipeline version - resetting for re-processing", category: .app)
-                            let result = try await queries.resetStalePipelineRecords()
-                            Log.info("Pipeline version reset: \(result.resetCount) sentences reset to pass-1, \(result.resetWords) stale words reset", category: .app)
-                        } else {
-                            Log.debug("Pipeline version check: all records up to date", category: .app)
-                        }
-                    } catch {
-                        Log.warning("Pipeline version check failed: \(error)", category: .app)
-                    }
-                }
-
-                while !Task.isCancelled {
-                    // The governed ambient worker owns durable pending raw batches,
-                    // including restart recovery. Do not launch a second automatic reader.
-                    if Task.isCancelled { break }
-
-                    // Quiet-at-capture recordings older than 48 hours: file as no speech
-                    // without Whisper, only when the idle window admits background work.
-                    if let db = await services.database.getConnection(),
-                       let permit = try? await services.backgroundProcessing.tryAcquire(.ambientSpeech) {
-                        let queries = AudioTranscriptionQueries(db: db)
-                        do {
-                            let marked = try await QuietBacklogTriage.runTurn(now: Date(),
-                                mark: { try await queries.markAgedLowEnergyPendingAsSilence(olderThan: $0, limit: $1) },
-                                isCancelled: { Task.isCancelled || permit.cancellation.isCancelled },
-                                pause: { try? await Task.sleep(for: .seconds(1)) })
-                            if marked > 0 { Log.info("[QuietBacklog] Filed \(marked) old quiet recording(s) as no speech", category: .app) }
-                        } catch {
-                            Log.warning("[QuietBacklog] Triage turn failed; will retry next cycle", category: .app)
-                        }
-                        await services.backgroundProcessing.release(permit)
-                    }
-                    if Task.isCancelled { break }
-
-                    // Pass-2 refinement with turbo model.
-                    if let refinement = await services.audioRefinement {
-                        let result = await refinement.processAllPendingRefinements(maxBatches: Self.automaticPass2BatchLimit)
-                        if result.refinedCount > 0 {
-                            Log.info("Audio refinement (pass-2) complete: \(result.refinedCount) refined, \(result.totalSentences) sentences", category: .app)
-                        }
-                    }
-                    if Task.isCancelled { break }
-
-                    // Pass-3 contextual refinement (has internal idle gating).
-                    if let contextual = await services.audioContextualRefinement {
-                        let result = await contextual.processAllPendingRefinements(maxBatches: Self.automaticPass3BatchLimit)
-                        if result.refinedCount > 0 {
-                            Log.info("Contextual refinement (pass-3) complete: \(result.refinedCount) refined, \(result.totalSentences) sentences", category: .app)
-                        }
-                    }
-                    if Task.isCancelled { break }
-
-                    try? await Task.sleep(for: cycleInterval, clock: .continuous)
-                }
-                Log.info("Refinement loop stopped", category: .app)
-            }
-        } else {
-            refinementLoopTask?.cancel()
-            refinementLoopTask = nil
-            Log.info("Automatic audio refinement loop disabled; use manual refinement to reprocess historical audio", category: .app)
+        refinementLoopTask?.cancel()
+        refinementLoopTask = Task.detached(priority: .background) { [services] in
+            await Self.runLocalAudioRefinement(services: services)
         }
 
         // Save recording state for persistence across restarts
@@ -1699,6 +1629,38 @@ public actor AppCoordinator {
         )
 
         Log.info("Capture pipeline started successfully", category: .app)
+    }
+
+    private static func runLocalAudioRefinement(services: ServiceContainer) async {
+        let governor = await services.backgroundProcessing
+        var contextualFirst = false
+        while !Task.isCancelled {
+            if shouldStartAutomaticRefinementLoop(),
+               let pass2 = await services.audioRefinement, let pass3 = await services.audioContextualRefinement,
+               let permit = try? await governor.tryAcquire(.localAudioRefinement) {
+                let recentSince = Date().addingTimeInterval(-localRefinementHistory)
+                let preferContext = contextualFirst
+                let nextContext = await withTaskCancellationHandler {
+                    await BackgroundProcessingContext.$permit.withValue(permit) {
+                        guard !Task.isCancelled, !permit.cancellation.isCancelled else { return preferContext }
+                        if preferContext {
+                            let result = await pass3.processAllPendingRefinements(maxBatches: 1, recentSince: recentSince)
+                            if result.attemptedCount > 0 { return false }
+                            guard !Task.isCancelled, !permit.cancellation.isCancelled else { return true }
+                        }
+                        let result = await pass2.processAllPendingRefinements(maxBatches: 1, recentSince: recentSince)
+                        if result.attemptedCount > 0 { return true }
+                        if !preferContext, !Task.isCancelled, !permit.cancellation.isCancelled {
+                            _ = await pass3.processAllPendingRefinements(maxBatches: 1, recentSince: recentSince)
+                        }
+                        return preferContext
+                    }
+                } onCancel: { permit.cancellation.cancel() }
+                await governor.release(permit)
+                contextualFirst = nextContext
+            }
+            do { try await Task.sleep(for: localRefinementInterval) } catch { return }
+        }
     }
 
     /// Stop the capture pipeline

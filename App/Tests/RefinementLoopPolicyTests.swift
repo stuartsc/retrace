@@ -3,17 +3,21 @@ import Shared
 @testable import App
 
 final class RefinementLoopPolicyTests: XCTestCase {
-    func testAutomaticRefinementLoopIsDisabledByDefault() {
-        XCTAssertFalse(AppCoordinator.shouldStartAutomaticRefinementLoop(
+    func testAutomaticLocalRefinementLoopIsEnabledByDefault() {
+        XCTAssertTrue(AppCoordinator.shouldStartAutomaticRefinementLoop(
             defaultsValue: nil,
             environmentValue: nil
         ))
     }
 
-    func testAutomaticRefinementLoopCanBeEnabledExplicitlyForManualDiagnostics() {
-        XCTAssertTrue(AppCoordinator.shouldStartAutomaticRefinementLoop(
-            defaultsValue: nil,
-            environmentValue: "true"
+    func testAutomaticLocalRefinementRespectsBothExplicitOptOuts() {
+        XCTAssertFalse(AppCoordinator.shouldStartAutomaticRefinementLoop(
+            defaultsValue: false,
+            environmentValue: nil
+        ))
+        XCTAssertFalse(AppCoordinator.shouldStartAutomaticRefinementLoop(
+            defaultsValue: true,
+            environmentValue: "false"
         ))
     }
 

@@ -13,7 +13,11 @@ actor BackgroundTranscriptionService: TranscriptionProtocol {
     func initialize() async throws { try await service.initialize() }
     func cleanup() async { await service.cleanup() }
     func transcribe(_ data: Data) async throws -> TranscriptionResult {
-        try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) { [service] in
+        if BackgroundProcessingContext.permit != nil {
+            try BackgroundProcessingContext.checkCancellation()
+            return try await service.transcribe(data)
+        }
+        return try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) { [service] in
             try await service.transcribe(data)
         }
     }
@@ -21,7 +25,12 @@ actor BackgroundTranscriptionService: TranscriptionProtocol {
         try await transcribeWithTimestamps(data, wordLevel: wordLevel, initialPrompt: initialPrompt, languageHint: nil)
     }
     func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?, languageHint: String?) async throws -> DetailedTranscriptionResult {
-        try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) { [service] in
+        if BackgroundProcessingContext.permit != nil {
+            try BackgroundProcessingContext.checkCancellation()
+            return try await service.transcribeWithTimestamps(data, wordLevel: wordLevel,
+                initialPrompt: initialPrompt, languageHint: languageHint)
+        }
+        return try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) { [service] in
             try await service.transcribeWithTimestamps(data, wordLevel: wordLevel,
                 initialPrompt: initialPrompt, languageHint: languageHint)
         }

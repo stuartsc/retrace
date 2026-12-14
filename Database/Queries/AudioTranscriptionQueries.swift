@@ -483,6 +483,12 @@ public actor AudioTranscriptionQueries {
         public let startTime: Date
         fileprivate let inputPass: Int
         fileprivate let rows: [AudioTranscription]
+
+        public var inputText: String {
+            rows.filter { $0.batchAudioPath != nil && $0.transcriptionPass == inputPass }
+                .sorted { ($0.startTime, $0.id) < ($1.startTime, $1.id) }
+                .map(\.text).joined(separator: " ")
+        }
     }
 
     /// Keep the exact visible first-pass and input rows until the replacement commits.
@@ -550,17 +556,19 @@ public actor AudioTranscriptionQueries {
     public func replacePass2RecordsForBatch(
         batchAudioPath: String,
         with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording? = nil,
+        expectedContext: String? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> [Int64] {
         try insertVersionedRecordsForBatch(
             batchAudioPath: batchAudioPath,
-            with: transcriptions, expectedRecording: expectedRecording, mediaIsCurrent: mediaIsCurrent
+            with: transcriptions, expectedRecording: expectedRecording, expectedContext: expectedContext, mediaIsCurrent: mediaIsCurrent
         )
     }
 
     private func insertVersionedRecordsForBatch(
         batchAudioPath: String,
         with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording?,
+        expectedContext: String? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)?
     ) throws -> [Int64] {
         guard !transcriptions.isEmpty else { return [] }
@@ -573,6 +581,12 @@ public actor AudioTranscriptionQueries {
         }) { return [] }
         let inserted: [Int64] = try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expectedRecording,
                                                           mediaIsCurrent: mediaIsCurrent, stale: []) {
+            if let expectedContext {
+                guard let expectedRecording,
+                      try getNearbyRefinementText(forBatchPath: batchAudioPath, recording: expectedRecording) == expectedContext else {
+                    return []
+                }
+            }
             var insertedIDs: [Int64] = []
             for transcription in transcriptions {
                 let id = try insertTranscription(
@@ -615,7 +629,7 @@ public actor AudioTranscriptionQueries {
                 return stale
             }
             let result = try operation()
-            if let mediaIsCurrent, !mediaIsCurrent() {
+            if Task.isCancelled || BackgroundProcessingContext.permit?.cancellation.isCancelled == true || mediaIsCurrent?() == false {
                 try executeStatement("ROLLBACK;")
                 return stale
             }
@@ -1801,14 +1815,18 @@ public actor AudioTranscriptionQueries {
     // MARK: - Refinement Queries
 
     /// Get distinct batch audio paths that have pass-1 sentence records eligible for refinement
-    public func getDistinctBatchPathsForRefinement(limit: Int = 10) throws -> [String] {
+    public func getDistinctBatchPathsForRefinement(limit: Int = 10, recentSince: Date? = nil) throws -> [String] {
+        let workScope = recentSince == nil
+            ? "AND transcript_status = 'transcribed'"
+            : "AND start_time >= ?2 AND transcript_status IN ('transcribed','needs_review','language_uncertain')"
+        let order = recentSince == nil ? "ASC" : "DESC"
         let sql = """
             SELECT DISTINCT batch_audio_path FROM audio_captures
             WHERE transcription_pass = 1
             AND batch_audio_path IS NOT NULL
             AND source NOT IN ('word')
             AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
-            AND transcript_status = 'transcribed'
+            \(workScope)
             AND NOT EXISTS (
                 SELECT 1 FROM audio_captures AS newer
                 WHERE newer.batch_audio_path = audio_captures.batch_audio_path
@@ -1834,14 +1852,15 @@ public actor AudioTranscriptionQueries {
                 )
             )
             AND \(Self.originalRecordingSourceSQL(path: "audio_captures.batch_audio_path")) IS NOT NULL
-            ORDER BY start_time ASC
-            LIMIT ?;
+            ORDER BY start_time \(order)
+            LIMIT ?1;
             """
 
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_int(stmt, 1, Int32(limit))
+        if let recentSince { sqlite3_bind_int64(stmt, 2, Schema.dateToTimestamp(recentSince)) }
 
         var paths: [String] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -2090,14 +2109,22 @@ public actor AudioTranscriptionQueries {
     // MARK: - Contextual Refinement Queries
 
     /// Get distinct batch audio paths that have pass-2 records eligible for contextual refinement (pass 3)
-    public func getDistinctBatchPathsForContextualRefinement(limit: Int = 10) throws -> [String] {
+    public func getDistinctBatchPathsForContextualRefinement(limit: Int = 10, recentSince: Date? = nil) throws -> [String] {
+        let workScope = recentSince == nil
+            ? "AND transcript_status = 'transcribed'"
+            : """
+            AND start_time >= ?2
+            AND (transcript_status IN ('needs_review','language_uncertain')
+                 OR (transcript_status = 'transcribed' AND confidence >= 0 AND confidence < 0.70))
+            """
+        let order = recentSince == nil ? "ASC" : "DESC"
         let sql = """
             SELECT DISTINCT batch_audio_path FROM audio_captures
             WHERE transcription_pass = 2
             AND batch_audio_path IS NOT NULL
             AND source NOT IN ('word')
             AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
-            AND transcript_status = 'transcribed'
+            \(workScope)
             AND NOT EXISTS (
                 SELECT 1 FROM audio_captures AS newer
                 WHERE newer.batch_audio_path = audio_captures.batch_audio_path
@@ -2123,14 +2150,15 @@ public actor AudioTranscriptionQueries {
                 )
             )
             AND \(Self.originalRecordingSourceSQL(path: "audio_captures.batch_audio_path")) IS NOT NULL
-            ORDER BY start_time ASC
-            LIMIT ?;
+            ORDER BY start_time \(order)
+            LIMIT ?1;
             """
 
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_int(stmt, 1, Int32(limit))
+        if let recentSince { sqlite3_bind_int64(stmt, 2, Schema.dateToTimestamp(recentSince)) }
 
         var paths: [String] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -2145,8 +2173,36 @@ public actor AudioTranscriptionQueries {
         try deleteRecordsForBatch(batchAudioPath: batchAudioPath, transcriptionPass: 2)
     }
 
-    /// Get concatenated text from the batches immediately before and after the given batch
-    /// Used to build contextual prompts for pass-3 refinement
+    /// Recent, confirmed text on the same original track for automatic pass 3.
+    public func getNearbyRefinementText(forBatchPath path: String, recording: RefinementRecording) throws -> String? {
+        // Prompt only from a nearby recording on the same capture track. The legacy
+        // manual query can select an unrelated source or a recording hours away.
+        let sql = """
+            SELECT nearby.text FROM audio_captures AS nearby
+            WHERE nearby.start_time BETWEEN ?1 AND ?2 AND nearby.source = ?3
+              AND nearby.batch_audio_path IS NOT NULL AND nearby.batch_audio_path != ?4
+              AND nearby.text != '' AND nearby.transcript_status = 'transcribed'
+              AND nearby.source = \(Self.originalRecordingSourceSQL(path: "nearby.batch_audio_path"))
+            \(Self.latestBatchPassPredicate(alias: "nearby"))
+            ORDER BY nearby.start_time DESC, nearby.id DESC LIMIT 2;
+            """
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Schema.dateToTimestamp(recording.startTime.addingTimeInterval(-30)))
+        sqlite3_bind_int64(statement, 2, Schema.dateToTimestamp(recording.startTime))
+        sqlite3_bind_text(statement, 3, recording.source.rawValue, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(statement, 4, path, -1, SQLITE_TRANSIENT)
+        var parts: [String] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Unable to read refinement context") }
+            parts.append(String(String(cString: sqlite3_column_text(statement, 0)).suffix(240)))
+        }
+        return parts.isEmpty ? nil : parts.reversed().joined(separator: " ")
+    }
+
+    /// Get concatenated text from the batches immediately before and after the given batch.
     public func getNeighborBatchText(forBatchPath: String) throws -> (preceding: String?, following: String?) {
         // First get the start_time of the target batch
         let timeSql = """
