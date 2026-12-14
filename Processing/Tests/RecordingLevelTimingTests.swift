@@ -216,6 +216,80 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertFalse(AudioContextualRefinementManager.allowsAutomaticTurn(onAC: true, lowPower: true, hasPermit: true, idleSeconds: 600))
     }
 
+    func testContextualRevisionPreservesExistingSpeechAndRejectsPromptEcho() {
+        let opening = "The blue proposal is still a draft."
+        let middle = "It needs a piano review before approval."
+        let closing = "Read the totals back to Finance."
+        let saved = [opening, middle, closing].joined(separator: " ")
+        let corrected = middle.replacingOccurrences(of: "piano", with: "panel")
+        let prompt = "Previous speaker finished. \(opening)"
+        func accepts(_ candidate: String, prompt: String = "Unrelated earlier context.") -> Bool {
+            AudioContextualRefinementManager.acceptsContextualRevision(saved: saved, candidate: candidate, prompt: prompt)
+        }
+
+        XCTAssertFalse(accepts("\(corrected) \(closing)", prompt: prompt))
+        XCTAssertFalse(accepts("\(opening) \(corrected)"))
+        XCTAssertFalse(accepts("The team discussed several other points today. \(corrected) \(closing)"))
+        XCTAssertFalse(accepts("\(opening) \(corrected) \(closing) Previous speaker finished.", prompt: prompt))
+        XCTAssertFalse(accepts("\(opening) \(corrected) \(closing) Extra Previous speaker finished now.", prompt: prompt))
+        XCTAssertTrue(accepts("\(opening) \(corrected) \(closing)", prompt: prompt))
+
+        let fullerSpeech = "\(opening) \(corrected) \(closing)"
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "An uncertain section was missed.", candidate: fullerSpeech, prompt: "Unrelated earlier context."))
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "An uncertain section was missed.", candidate: fullerSpeech, prompt: "Previous words. \(fullerSpeech)"))
+    }
+
+    func testContextualRevisionKeepsTheSavedAmount() {
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "Please set aside $30 for the updated proposal.",
+            candidate: "Please set aside $300 for the updated proposal.", prompt: ""))
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "Please set aside thirty dollars for the updated proposal.",
+            candidate: "Please set aside forty dollars for the updated proposal.", prompt: ""))
+    }
+
+    func testContextualRevisionDoesNotRemoveNegation() {
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "We shouldn’t send the payment out on Monday.",
+            candidate: "We should send the payment out on Monday.", prompt: ""))
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "Don't send the payment.",
+            candidate: "We should send the scheduled payment out to Finance on Monday morning.", prompt: ""))
+    }
+
+    func testContextualRevisionDoesNotInsertNegationIntoAlreadyRecognisedSpeech() {
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "We should send the payment out on Monday.",
+            candidate: "We shouldn't send the payment out on Monday.", prompt: ""))
+    }
+
+    func testLocalContextualOmissionKeepsTheCompleteSecondPassSearchable() async throws {
+        let signal = Self.signal()
+        let saved = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
+        let opening = "The blue proposal is still a draft."
+        let suffix = RecordingLevelFixtureModel.text
+        let original = "\(opening) \(suffix)"
+        _ = try await seed(path: "audio/batch_1799999990000_system_near.m4a", source: .system, pass: 1,
+                           date: start.addingTimeInterval(-10), text: "Previous transcript. \(suffix)")
+        _ = try await seed(path: saved.filePath, source: .system, pass: 1, date: start)
+        _ = try await seed(path: saved.filePath, source: .system, pass: 2, date: start, text: original, confidence: 0.5)
+        let model = RecordingLevelFixtureModel()
+        let manager = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: try refinementMedia(path: saved.filePath, frames: signal.count / 2))
+
+        let result = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: start.addingTimeInterval(-30))
+        let calls = await model.calls
+        let rows = try await queries.searchTranscriptions(query: "proposal")
+        XCTAssertEqual(calls.first?.prompt, "Previous transcript. \(suffix)")
+        XCTAssertEqual(result.refinedCount, 0)
+        XCTAssertEqual(result.skippedCount, 1)
+        XCTAssertEqual(rows.first?.text, original)
+        XCTAssertEqual(rows.first?.transcriptionPass, 2)
+        XCTAssertEqual(rows.first?.transcriptStatus, "transcribed")
+    }
+
     func testLocalPassTwoDoesNotPublishAfterItsPermitIsRevoked() async throws {
         let signal = Self.signal()
         let saved = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)

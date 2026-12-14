@@ -278,7 +278,9 @@ public actor AudioContextualRefinementManager {
         guard decision.shouldStoreText else {
             return .skipped(reason: "no_storable_text")
         }
-        if automatic, decision.status != .transcribed || LocalAudioRefinementDecode.comparableText(transcription.text) == LocalAudioRefinementDecode.comparableText(recording.inputText) {
+        if automatic, decision.status != .transcribed || !Self.acceptsContextualRevision(
+            saved: recording.inputText, candidate: transcription.text, prompt: prompt
+        ) {
             return .skipped(reason: "no_contextual_improvement")
         }
 
@@ -381,6 +383,99 @@ public actor AudioContextualRefinementManager {
     }
 
     // MARK: - Helpers
+
+    /// Context is a hint for rescuing uncertain words. It supplies no evidence
+    /// that words already heard in this recording can be removed.
+    static func acceptsContextualRevision(saved: String, candidate: String, prompt: String) -> Bool {
+        guard saved.utf8.count <= 4_096, candidate.utf8.count <= 4_096, prompt.utf8.count <= 4_096 else { return false }
+        let apostrophes = CharacterSet(charactersIn: "'")
+        let currencyAndPercent = "$£€¥%"
+        func words(_ text: String) -> [String] {
+            text.lowercased().replacingOccurrences(of: "’", with: "'")
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" && !currencyAndPercent.contains($0) })
+                .map { $0.trimmingCharacters(in: apostrophes) }.filter { !$0.isEmpty }
+        }
+        let sentences = saved.split(whereSeparator: { ".!?。！？\n".contains($0) }).map { words(String($0)) }
+            .filter { !$0.isEmpty }
+        let before = sentences.flatMap { $0 }
+        let after = words(candidate)
+        let context = words(prompt)
+        guard !before.isEmpty, before != after, after.count >= before.count, after.count <= 256,
+              context.count <= 256 else { return false }
+
+        func isPromptExcerpt(_ span: ArraySlice<String>) -> Bool {
+            guard span.count >= 3, span.count <= context.count else { return false }
+            return (0...(context.count - span.count)).contains { start in
+                context[start..<(start + span.count)].elementsEqual(span)
+            }
+        }
+        guard !isPromptExcerpt(after[...]) else { return false }
+
+        let promptTrigrams = Set(context.indices.dropLast(2).map { Array(context[$0..<($0 + 3)]) })
+        func echoesContext(_ span: ArraySlice<String>) -> Bool {
+            span.indices.dropLast(2).contains { promptTrigrams.contains(Array(span[$0..<($0 + 3)])) }
+        }
+
+        let criticalWords: Set<String> = [
+            "no", "not", "never", "neither", "nor", "without", "cannot",
+            "dont", "doesnt", "didnt", "cant", "couldnt", "wont", "wouldnt", "shouldnt", "isnt", "arent",
+            "wasnt", "werent", "hasnt", "havent", "hadnt", "mustnt",
+            "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+            "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
+            "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion", "trillion"
+        ]
+        func isCritical(_ word: String) -> Bool {
+            word.contains(where: { $0.isNumber || currencyAndPercent.contains($0) }) ||
+                word.hasSuffix("n't") || criticalWords.contains(word)
+        }
+        func preservesGap(_ old: ArraySlice<String>, _ new: ArraySlice<String>) -> Bool {
+            old.count <= 2 && old.count <= new.count &&
+                old.filter(isCritical) == new.filter(isCritical) && !echoesContext(new)
+        }
+
+        // A fragmentary second pass can be replaced by substantially fuller
+        // speech. Do not use that exception to replace a number or negation,
+        // or to fill the missing speech with wording from the prompt.
+        if before.count <= 5, sentences.count == 1, !before.contains(where: isCritical), after.count >= max(8, before.count * 2) {
+            return !echoesContext(after[...])
+        }
+
+        // Align shared words in order. A short substitution can repair wording,
+        // but an unanchored stretch or a gap with fewer words loses evidence.
+        let stride = after.count + 1
+        var lengths = [Int](repeating: 0, count: (before.count + 1) * stride)
+        for i in before.indices.reversed() {
+            for j in after.indices.reversed() {
+                lengths[i * stride + j] = before[i] == after[j]
+                    ? 1 + lengths[(i + 1) * stride + j + 1]
+                    : max(lengths[(i + 1) * stride + j], lengths[i * stride + j + 1])
+            }
+        }
+        var i = 0, j = 0, beforeGap = 0, afterGap = 0
+        var matches = Set<Int>()
+        while i < before.count && j < after.count {
+            if before[i] == after[j] {
+                guard preservesGap(before[beforeGap..<i], after[afterGap..<j]) else { return false }
+                matches.insert(i)
+                i += 1
+                j += 1
+                beforeGap = i
+                afterGap = j
+            } else if lengths[(i + 1) * stride + j] > lengths[i * stride + j + 1] {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+        guard preservesGap(before[beforeGap...], after[afterGap...]) else { return false }
+        var offset = 0
+        for sentence in sentences {
+            let end = offset + sentence.count
+            guard (offset..<end).contains(where: { matches.contains($0) }) else { return false }
+            offset = end
+        }
+        return true
+    }
 
     private static func calculateRMS(_ audioData: Data) -> Double {
         let int16Count = audioData.count / 2
