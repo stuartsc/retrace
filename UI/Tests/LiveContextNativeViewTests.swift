@@ -1967,11 +1967,21 @@ extension LiveContextNativeViewTests {
             for _ in 0..<20 where model.canLoadOlder {
                 let count = model.transcripts.count
                 readingIntent()
+                let lastID = passageIDs().last
+                // Wait for AppKit to display this page before sending End again.
+                // Published SQL results arrive before the native layout pass.
+                try await waitUntil("page \(count) reaches the \(name) reader") {
+                    hosting.layoutSubtreeIfNeeded()
+                    return observer.lastPassageID == lastID && observer.olderPageRevision == model.olderPageRevision &&
+                        !model.isLoading && !model.loadingEarlierConversation
+                }
                 let bottom = document.isFlipped ? max(0, document.bounds.maxY - scroll.contentView.bounds.height) : document.bounds.minY
                 document.scroll(NSPoint(x: 0, y: bottom)); scroll.reflectScrolledClipView(scroll.contentView)
                 hosting.layoutSubtreeIfNeeded(); hosting.displayIfNeeded()
                 observer.inspectReadingPosition()
-                try await waitUntil("scroll-driven older page") {
+                try await waitUntil("scroll-driven older page after \(count) at \(name)", diagnostics: {
+                    "reader \(observer.olderPageRevision), model \(model.olderPageRevision), loading \(model.loadingEarlierConversation), clip \(scroll.documentVisibleRect), height \(document.bounds.height)"
+                }) {
                     hosting.layoutSubtreeIfNeeded()
                     return model.transcripts.count > count || !model.canLoadOlder || model.audioError != nil
                 }

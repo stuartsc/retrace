@@ -110,6 +110,14 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
     }
 
     func testDeepConversationScrollPreservesNativeReadingPositionAcrossFourPages() async throws {
+        try await scrollConversation(jumpAfterResize: false)
+    }
+
+    func testEndImmediatelyAfterResizeReachesOlderMixedHeightPassages() async throws {
+        try await scrollConversation(jumpAfterResize: true)
+    }
+
+    private func scrollConversation(jumpAfterResize: Bool) async throws {
         #if DEBUG
         let pageSize = 100
         let pageCount = 5
@@ -202,7 +210,42 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         for page in 1..<pageCount {
             let count = page * pageSize
             let previousLastID = expectedIDs[count - 1]
-            try await surface.wait("the end of page \(page) is visible") {
+            if jumpAfterResize && page >= 3 {
+                // End can arrive while AppKit is still estimating the new height.
+                // Deliver the real post-input check before waiting for any row to
+                // appear. A temporarily unmounted last row must not strand paging.
+                try await surface.wait("page \(page) has reached the scroll observer") {
+                    observer.lastPassageID == previousLastID && observer.olderPageRevision == model.olderPageRevision
+                }
+                let end = document.isFlipped ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
+                setScrollOrigin(end)
+                observer.inspectReadingPosition()
+                try await surface.wait("End after a resize reaches the next hundred and displays words", diagnostics: {
+                    "Rows \(model.conversationReading.savedCount), clip \(scroll.documentVisibleRect), height \(document.bounds.height)"
+                }) {
+                    model.conversationReading.savedCount == count + pageSize && !model.loadingEarlierConversation &&
+                        visibleAnchor() != nil && observer.olderPageRevision == model.olderPageRevision
+                }
+                XCTAssertEqual(model.conversationReading.rows(live: []).map(\.id), Array(expectedIDs.prefix(count + pageSize)))
+                continue
+            }
+            if !jumpAfterResize {
+                // Keep moving by less than a viewport, as with a trackpad.
+                // Check position on every step, including across day separators.
+                for _ in 0..<100 {
+                    let clip = scroll.documentVisibleRect
+                    let remaining = document.isFlipped ? document.bounds.maxY - clip.maxY : clip.minY - document.bounds.minY
+                    guard remaining > clip.height * 3 else { break }
+                    scrollBy(clip.height * 0.85)
+                    observer.inspectReadingPosition()
+                    await Task.yield()
+                    XCTAssertEqual(model.conversationReading.savedCount, count)
+                }
+            }
+            try await surface.wait("the end of page \(page) is visible", diagnostics: {
+                "Expected \(previousLastID), mounted \(String(describing: observer.lastPassageID)), last \(String(describing: surface.conversationRows.last)), clip \(scroll.documentVisibleRect), height \(document.bounds.height)"
+            }) {
+                guard observer.lastPassageID == previousLastID, observer.olderPageRevision == model.olderPageRevision else { return false }
                 let end = document.isFlipped
                     ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
                 setScrollOrigin(end)
@@ -251,6 +294,16 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         }
 
         XCTAssertFalse(model.canLoadEarlierConversation)
+        let bottom = document.isFlipped ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
+        setScrollOrigin(bottom)
+        observer.inspectReadingPosition()
+        try await surface.wait("the final page still has readable words when there is no more history", diagnostics: {
+            "Clip \(scroll.documentVisibleRect), height \(document.bounds.height), anchor \(String(describing: visibleAnchor()))"
+        }) {
+            visibleAnchor() != nil && surface.conversationRows.contains {
+                $0.id == expectedIDs.last && $0.frame.intersects(scroll.documentVisibleRect)
+            }
+        }
         XCTAssertEqual(model.nextCursor, detailsCursor, "Conversation paging must not consume the recordings cursor")
         try surface.trigger("live-return-to-live", in: window)
         try await surface.wait("Return to live resets the retained pages and native scroll origin") {
