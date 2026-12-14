@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 from verify_signed_bundle import (
     CONVERSATION_OVERLAP_SOURCES, COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
-    LIVE_RECOVERY_SOURCES, check_live_recovery_build, combined_reader_changes, conversation_overlap_update_sources,
+    LIVE_RECOVERY_SOURCES, check_live_recovery_build, check_live_recovery_follow_up_predecessor,
+    combined_reader_changes, conversation_overlap_update_sources,
     coverage_update_sources, latency_update_sources, live_recovery_update_sources, live_repair_update_sources,
 )
 
@@ -58,6 +60,18 @@ class NativeLiveUpdateTests(unittest.TestCase):
                         {"packageLockSHA256": "c" * 64}, {"changedProductionSourceSHA256": {}}):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "exact source hashes"):
                 check_live_recovery_build({**receipt, **changes}, hashes, package_lock)
+
+    def testLiveRecoveryFollowUpCannotRelabelTheSameProductionSource(self):
+        native = sorted(LIVE_RECOVERY_SOURCES)
+        details = {"changedProductionSources": native}
+        with patch("verify_signed_bundle.check_live_recovery_predecessor", return_value=details), \
+             patch("verify_signed_bundle.run", side_effect=["", b""]):
+            with self.assertRaisesRegex(ValueError, "must change production source"):
+                check_live_recovery_follow_up_predecessor(None, "a" * 40, None, None)
+        with patch("verify_signed_bundle.check_live_recovery_predecessor", return_value=details), \
+             patch("verify_signed_bundle.run", side_effect=["", native[0].encode() + b"\0"]):
+            receipt = check_live_recovery_follow_up_predecessor(None, "b" * 40, None, None)
+            self.assertEqual(receipt["followUpChangedProductionSources"], native[:1])
 
     def testCoverageUpdateRequiresBothDecodingAndPublicationAndPreservesTheStoreContract(self):
         expected = sorted(COVERAGE_DECODING | {"UI/Views/Dashboard/ConversationReadingView.swift", "Shared/Models/VoiceRecognition.swift"})

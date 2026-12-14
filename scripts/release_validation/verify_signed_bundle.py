@@ -133,7 +133,10 @@ CONVERSATION_OVERLAP_SOURCES = OVERLAP_READERS | {
     "UI/ViewModels/LiveContextWorkspaceModel.swift", "UI/Views/Dashboard/ConversationReadingView.swift",
 }
 LIVE_RECOVERY_BUILD = "2612.14.1"
+LIVE_RECOVERY_FOLLOW_UP_BUILD = "2612.14.2"
+LIVE_RECOVERY_BUILDS = (LIVE_RECOVERY_BUILD, LIVE_RECOVERY_FOLLOW_UP_BUILD)
 LIVE_RECOVERY_BASE = "44482c1652fea40926550401c62eb2a0479e7fac"
+LIVE_RECOVERY_FIRST_RELEASE_SOURCE = "7cf3a4896c71878c40dd0a2b9ed4abc630e5e588"
 LIVE_RECOVERY_SOURCES = {
     "App/AppCoordinator.swift", "App/BackgroundProcessingGovernor.swift", "App/BackgroundTranscriptionService.swift",
     "App/LiveAudioContextReader.swift", "App/LiveRecognitionPacketBridge.swift", "App/ServiceContainer.swift",
@@ -206,6 +209,17 @@ def check_live_recovery_predecessor(repo, commit, installed, binary_and_plist):
     return {"compatiblePredecessorBuild": info["CFBundleVersion"], "changedProductionSources": sorted(source_hashes),
             "changedProductionSourceSHA256": source_hashes,
             "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
+
+
+def check_live_recovery_follow_up_predecessor(repo, commit, installed, binary_and_plist):
+    validated = check_live_recovery_predecessor(repo, commit, installed, binary_and_plist)
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", LIVE_RECOVERY_FIRST_RELEASE_SOURCE, commit)
+    paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
+                LIVE_RECOVERY_FIRST_RELEASE_SOURCE, commit, "--", *validated["changedProductionSources"], raw=True)
+    require(paths, "The follow-up build must change production source from 2612.14.1")
+    validated["followUpBaseSource"] = LIVE_RECOVERY_FIRST_RELEASE_SOURCE
+    validated["followUpChangedProductionSources"] = sorted(os.fsdecode(path) for path in paths.split(b"\0") if path)
+    return validated
 
 
 def check_live_recovery_build(build, source_hashes, package_lock):
@@ -518,13 +532,14 @@ def main():
     predecessor_checks = {"2612.8.2": check_latency_predecessor, "2612.9.1": check_coverage_predecessor,
                           LIVE_REPAIR_BUILD: check_live_repair_predecessor,
                           CONVERSATION_OVERLAP_BUILD: check_conversation_overlap_predecessor,
-                          LIVE_RECOVERY_BUILD: check_live_recovery_predecessor}
+                          LIVE_RECOVERY_BUILD: check_live_recovery_predecessor,
+                          LIVE_RECOVERY_FOLLOW_UP_BUILD: check_live_recovery_follow_up_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
         native_updates = check_prior(repo, expected, a.installed, installed_before)
     build_receipt_bytes = None
-    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, LIVE_RECOVERY_BUILD):
+    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -533,7 +548,7 @@ def main():
             require(build.get("exit") == 0 and build.get("firstPartyArtifactsReused") is False
                     and build.get("packageLockSHA256") == sha(tracked_bytes(repo, expected, "Package.resolved")),
                     "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
-        if a.local_build_version == LIVE_RECOVERY_BUILD:
+        if a.local_build_version in LIVE_RECOVERY_BUILDS:
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))

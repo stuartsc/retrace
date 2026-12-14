@@ -19,7 +19,7 @@ from contextlib import closing
 from verify_signed_bundle import (
     CONVERSATION_OVERLAP_BUILD, CONVERSATION_OVERLAP_SOURCES,
     COVERAGE_DECODING, COVERAGE_SOURCES, LIVE_SCHEDULER_SOURCE, OVERLAP_READERS,
-    LIVE_RECOVERY_BUILD, LIVE_RECOVERY_SOURCES,
+    LIVE_RECOVERY_BUILDS, LIVE_RECOVERY_FIRST_RELEASE_SOURCE, LIVE_RECOVERY_FOLLOW_UP_BUILD, LIVE_RECOVERY_SOURCES,
     LIVE_REPAIR_BUILD, LIVE_REPAIR_PACKAGING, LIVE_REPAIR_REQUIRED, LIVE_REPAIR_SOURCES,
     designated_requirement, digest, rename_exclusive, require, run, sha, signature,
 )
@@ -68,7 +68,9 @@ LIVE_RECOVERY_RELEASES = {
                   "eb54a54ec7a4718ac1dddb8ba4eee2cf9c498dec9b63de4d66d8193b3f6f01be",
                   "a707b3a5dcc95e6273a662bd1e74b829dd2542877c4b4d3d598a1feaa762cc45"),
 }
-LIVE_RECOVERY_SIGNING_RECEIPT_SHA256 = "b39098e54fb14577c1f34c5edbf83d759418f31ba5e97d105ed30fc94b299535"
+LIVE_RECOVERY_SIGNING_RECEIPTS = {
+    "2612.14.1": "b39098e54fb14577c1f34c5edbf83d759418f31ba5e97d105ed30fc94b299535",
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -87,11 +89,11 @@ def read_receipt(path):
     older = receipt.get("installedBuildAtPreparation")
     predecessor = (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
-    if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, LIVE_RECOVERY_BUILD):
+    if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS):
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")
-        if version == LIVE_RECOVERY_BUILD:
+        if version in LIVE_RECOVERY_BUILDS:
             old_version, old_pins, new_pins = CONVERSATION_OVERLAP_BUILD, CONVERSATION_OVERLAP_RELEASES, LIVE_RECOVERY_RELEASES
             required = allowed = LIVE_RECOVERY_SOURCES
         elif version == CONVERSATION_OVERLAP_BUILD:
@@ -110,11 +112,17 @@ def read_receipt(path):
                   == worker.get("manifestSHA256") == "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
                   and isinstance(preview, dict) and preview.get("defaultEnabled") is True
                   and preview.get("explicitCPUChoicePreserved") is True)
-        if version == LIVE_RECOVERY_BUILD:
+        if version in LIVE_RECOVERY_BUILDS:
             hashes = receipt.get("changedProductionSourceSHA256")
-            pinned = (pinned and sha(receipt_bytes) == LIVE_RECOVERY_SIGNING_RECEIPT_SHA256
+            pinned = (pinned and sha(receipt_bytes) == LIVE_RECOVERY_SIGNING_RECEIPTS.get(version)
                       and isinstance(hashes, dict) and set(hashes) == LIVE_RECOVERY_SOURCES
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values()))
+        if version == LIVE_RECOVERY_FOLLOW_UP_BUILD:
+            follow_up_sources = receipt.get("followUpChangedProductionSources")
+            pinned = (pinned and receipt.get("followUpBaseSource") == LIVE_RECOVERY_FIRST_RELEASE_SOURCE
+                      and isinstance(follow_up_sources, list) and follow_up_sources
+                      and all(isinstance(path, str) and path in LIVE_RECOVERY_SOURCES for path in follow_up_sources)
+                      and follow_up_sources == sorted(set(follow_up_sources)))
     elif version in COVERAGE_RELEASES:
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")

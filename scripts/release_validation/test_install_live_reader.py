@@ -11,7 +11,7 @@ from contextlib import closing
 from unittest.mock import patch
 
 import install_live_reader as installer
-from verify_signed_bundle import candidate_directory, rename_exclusive
+from verify_signed_bundle import LIVE_RECOVERY_BUILD, candidate_directory, rename_exclusive
 
 
 @unittest.skipUnless(sys.platform == "darwin", "The updater uses Darwin atomic directory exchange")
@@ -76,9 +76,9 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.receipt_path.write_text(json.dumps(self.receipt))
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
-    def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=False):
+    def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None):
         if recovery:
-            older, newer = installer.CONVERSATION_OVERLAP_BUILD, installer.LIVE_RECOVERY_BUILD
+            older, newer = installer.CONVERSATION_OVERLAP_BUILD, recovery
             old_pins, new_pins = installer.CONVERSATION_OVERLAP_RELEASES, installer.LIVE_RECOVERY_RELEASES
         elif overlap:
             older, newer = installer.LIVE_REPAIR_BUILD, installer.CONVERSATION_OVERLAP_BUILD
@@ -119,6 +119,9 @@ class LiveReaderInstallTests(unittest.TestCase):
                 self.receipt.update(packagingMethod=installer.LIVE_REPAIR_PACKAGING, cleanBuildReceiptSHA256="7" * 64,
                                     changedProductionSources=sorted(sources),
                                     changedProductionSourceSHA256={path: "a" * 64 for path in sources})
+                if recovery == installer.LIVE_RECOVERY_FOLLOW_UP_BUILD:
+                    self.receipt.update(followUpBaseSource=installer.LIVE_RECOVERY_FIRST_RELEASE_SOURCE,
+                                        followUpChangedProductionSources=[sorted(sources)[0]])
             elif live_repair or overlap:
                 sources = installer.CONVERSATION_OVERLAP_SOURCES if overlap else installer.LIVE_REPAIR_REQUIRED
                 self.receipt.update(packagingMethod=installer.LIVE_REPAIR_PACKAGING, cleanBuildReceiptSHA256="7" * 64,
@@ -314,12 +317,14 @@ class LiveReaderInstallTests(unittest.TestCase):
                 installer.read_receipt(self.receipt_path)
 
     def testLiveRecoveryPinsOnlyTheExactSignedPredecessorAndSuccessor(self):
-        self.december_pair(recovery=True)
+        self.december_pair(recovery=LIVE_RECOVERY_BUILD)
         def write_signing_receipt(payload):
             self.receipt_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
         write_signing_receipt(self.receipt)
-        self.enterContext(patch.object(installer, "LIVE_RECOVERY_SIGNING_RECEIPT_SHA256", installer.digest(self.receipt_path)))
+        self.enterContext(patch.dict(installer.LIVE_RECOVERY_SIGNING_RECEIPTS, {
+            LIVE_RECOVERY_BUILD: installer.digest(self.receipt_path),
+        }))
         self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
         self.requireExchange()
         self.prepare()
@@ -341,6 +346,21 @@ class LiveReaderInstallTests(unittest.TestCase):
             write_signing_receipt({**self.receipt, **change})
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):
                 installer.read_receipt(self.receipt_path)
+
+    def testLiveRecoveryFollowUpRequiresItsOwnPinnedReceiptFromTheOriginalPredecessor(self):
+        follow_up = installer.LIVE_RECOVERY_FOLLOW_UP_BUILD
+        self.december_pair(recovery=follow_up)
+        write = self.receipt_path.write_text
+        write(json.dumps(self.receipt))
+        with patch.dict(installer.LIVE_RECOVERY_SIGNING_RECEIPTS, {follow_up: installer.digest(self.receipt_path)}):
+            self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+            for mutation in ({"localBuildVersion": LIVE_RECOVERY_BUILD},
+                             {"installedBuildAtPreparation": LIVE_RECOVERY_BUILD},
+                             {"followUpChangedProductionSources": []},
+                             {"cleanBuildReceiptSHA256": "8" * 64}):
+                with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "verified"):
+                    write(json.dumps({**self.receipt, **mutation}))
+                    installer.read_receipt(self.receipt_path)
 
     def testRealApfsRehearsalNeverSwapsItsSourceBundleOrOpensOtherHistory(self):
         self.requireExchange()
