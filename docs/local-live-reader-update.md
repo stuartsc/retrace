@@ -1,5 +1,9 @@
 # Local Live conversation update
 
+## Prepared build 2612.14.4
+
+The [history freeze repair](conversation-freeze-20261215.md) passed hidden native scrolling, signing and rollback checks. At 00:29 Brisbane time on 15 December, the recording laptop was still running 2612.14.3 after the normal quit timed out. Installation and a physical scrolling check remain open.
+
 ## Laptop build 2612.14.3
 
 On 14 December at 6:44 pm Brisbane time the laptop reopened the signed reader from `a539802`. Conversation now skips empty recordings and standalone sound cues, groups related lines and retains exact playback and screen access. The recording list in Details remains available. A read-only replay across 24,649 microphone entries without text reached 100 earlier passages in one request in both runs. Full transcription of the reported drafts remained pending at 6:45 pm.

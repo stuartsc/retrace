@@ -18,3 +18,15 @@ Microphone files continued to arrive. At 00:14 the newest saved frame was still 
 The hidden native mixed-height test on the predecessor missed the first append. The first repair at `d97ee19` still missed page changes. Its optimised build was excluded from signing and installation. The next revision at `e4e4917` uses direct request ownership and checks the final paragraph. Tests must wait for a fetched page to reach the native observer before issuing another End key. The post-input check must also run immediately after a jump, including when the last row is temporarily outside the realised layout. Waiting for that row before delivering the movement can leave the test waiting for its own missing input.
 
 The checks use private SQLite data, authored words and hidden AppKit windows. They do not move the pointer or activate the dashboard.
+
+## Verification
+
+The clean optimised build used `e4e4917`. The production sources remained unchanged while the native tests were improved. The [build](fixtures/release-validation/conversation-freeze-2612.14.4-build.json), [signature](fixtures/release-validation/conversation-freeze-2612.14.4-signing.json), [rehearsal](fixtures/release-validation/conversation-freeze-2612.14.4-rehearsal.json) and [test results](fixtures/release-validation/conversation-freeze-2612.14.4-tests.json) are separate records.
+
+- The full debug run reported 2,091 tests, 30 skips and zero failures. A separate repetition revealed that the mixed-height test still withheld its final movement while waiting for an estimated row. The final test delivers every step through the native observer and checks the position when prefetch actually starts. It then scrolls through the first added line, checks the oldest passage and returns to the newest.
+- The final focused run passed 113 tests. All 11 native scrolling checks passed, including the opt-in traversal at widths of 820 and 1,280 points. Both loaded 100, 200, 300, 400, 500, 600 and finally 647 entries across two days. Each ended with 12 native rows realised. The two 500-paragraph cases each passed five additional isolated repetitions. These timings cover a private fixture, not whole-app performance.
+- All 45 release tests passed. A private APFS exchange and rollback verified signed versions 2612.14.3 and 2612.14.4 and retained the authored history and privacy intervals.
+
+## Laptop at 00:29 Brisbane time
+
+The installer verified both bundles and prepared the replacement. At 00:26:10 a normal quit was requested. The old process remained active for the full 105-second timeout. The original quit preference was restored and verified, no force quit was issued, and no app exchange took place. The standalone installer checked the staged pair and refused to run with the old process open. At 00:29 the old app had saved microphone audio through 00:29:15, while the latest frame was still 23:54:36.745. No claim of screen coverage, live installation, physical scrolling acceptance or transcription accuracy is made.

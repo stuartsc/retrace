@@ -1,0 +1,88 @@
+{
+  "productionSourceCommit": "e4e491732ce12ba12f00d2976aa259c25c282f59",
+  "finalTestCommit": "d31d4aeea1f0df1bbf5a76dc60e9eea1855e397b",
+  "scope": "Hidden native AppKit windows and private authored SQLite. No physical trackpad or installed UI acceptance.",
+  "fullBeforeFinalTestHarnessChange": {
+    "total": 2091,
+    "skipped": 30,
+    "failures": 0,
+    "seconds": 450.125,
+    "logSHA256": "d9ec87e9cd27c8c98f60504a04b144d21a32408f3fd9cf84f7d26d1bff214033"
+  },
+  "finalFocused": {
+    "total": 113,
+    "skipped": 0,
+    "failures": 0,
+    "seconds": 27.382,
+    "logSHA256": "298b687a1334a6ab115538e2348f9bf6739afc4e0a629d0b23d51b5d07ef627b"
+  },
+  "finalNative": {
+    "total": 11,
+    "skipped": 0,
+    "failures": 0,
+    "seconds": 12.346,
+    "logSHA256": "e9b50c5b38db9814b61786d7baddca95e182bd5307d6b9b5f0cb4dd13af7df73"
+  },
+  "finalTraversal": [
+    {
+      "footprintGrowthBytes": 48497024,
+      "firstRealizedRows": 9,
+      "elapsedSeconds": 1.5390639167744666,
+      "viewport": "wide",
+      "processCPUSeconds": 1.6206779999999998,
+      "scope": "private authored SQLite and native lazy scroll; not whole-app CPU acceptance",
+      "loadedCounts": [
+        100,
+        200,
+        300,
+        400,
+        500,
+        600,
+        647
+      ],
+      "lastRealizedRows": 12
+    },
+    {
+      "footprintGrowthBytes": 12238848,
+      "elapsedSeconds": 1.4183108331635594,
+      "processCPUSeconds": 1.4107020000000001,
+      "loadedCounts": [
+        100,
+        200,
+        300,
+        400,
+        500,
+        600,
+        647
+      ],
+      "viewport": "narrow",
+      "firstRealizedRows": 9,
+      "lastRealizedRows": 12,
+      "scope": "private authored SQLite and native lazy scroll; not whole-app CPU acceptance"
+    }
+  ],
+  "extraNativeRepetitions": {
+    "testDeepConversationScrollPreservesNativeReadingPositionAcrossFourPages": {
+      "isolatedXCTestRuns": 5,
+      "seconds": [
+        5.539,
+        6.635,
+        6.534,
+        6.467,
+        6.759
+      ],
+      "failures": 0
+    },
+    "testEndImmediatelyAfterResizeReachesOlderMixedHeightPassages": {
+      "isolatedXCTestRuns": 5,
+      "seconds": [
+        1.51,
+        2.186,
+        2.175,
+        2.369,
+        2.074
+      ],
+      "failures": 0
+    }
+  }
+}
