@@ -253,6 +253,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private var olderRefreshCompletions: UInt64 = 0
     private let readPreparationStatus: @Sendable () async -> AudioPreparationStatus?
     private let loadAudio: @Sendable (DateInterval, AudioContextCursor?, String?) async throws -> AudioContextPage
+    private let loadSavedWordCandidates: @Sendable (DateInterval) async throws -> [AudioTranscription]
     private let loadScreens: @Sendable (DateInterval) async throws -> LiveContextScreenPage
     private let readEntry: @Sendable (Int64) async throws -> AudioTranscription?
     private let loadSpeakers: @Sendable (DateInterval, String?) async throws -> CompanionSpeakerPage
@@ -330,8 +331,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
          recordOlderPage: @escaping @Sendable (Int, Bool) async -> Void = { _, _ in },
          conversation: LiveConversationModel? = nil,
          readPreparationStatus: @escaping @Sendable () async -> AudioPreparationStatus? = { nil },
+         loadSavedWordCandidates: @escaping @Sendable (DateInterval) async throws -> [AudioTranscription] = { _ in [] },
          verifyConversationOverlap: (@Sendable (ConversationOverlapCandidate) async throws -> ConversationOverlapProof?)? = nil) {
         self.loadAudio = loadAudio
+        self.loadSavedWordCandidates = loadSavedWordCandidates
         self.loadScreens = loadScreens
         self.readEntry = readEntry
         self.loadSpeakers = loadSpeakers; self.resolveTurn = resolveTurn; self.readSpeaker = readSpeaker; self.sourceChanges = sourceChanges
@@ -397,6 +400,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
                    try? await coordinator.recordMetricEvent(metricType: .liveCaptions, metadata: action)
                }),
               readPreparationStatus: { await coordinator.audioPreparationStatus() },
+              loadSavedWordCandidates: { interval in
+                  let reader = try await coordinator.getLiveAudioContextReader()
+                  return try await reader.getRecentSavedWordCandidates(from: interval.start, to: interval.end)
+              },
               verifyConversationOverlap: { try await coordinator.verifyConversationOverlap($0) })
     }
 
@@ -641,19 +648,27 @@ final class LiveContextWorkspaceModel: ObservableObject {
             let countBefore = self.transcripts.count
             let replaceVisible = self.followingLive || !self.hasPublishedTranscript
             let query = self.query.isEmpty ? nil : self.query
+            let showSavedWordHead = !loadOlder && self.followingLive && self.range == .history && query == nil
             var proofRows: [AudioTranscription] = []
             // Screens are re-read after suspension. Retained audio has already
             // passed exact validation, so either core lane may reveal its result
             // without exposing an old unvalidated screen while the other waits.
             if !self.presentationReady { self.screens = [] }
             let loadAudio = self.loadAudio, loadScreens = self.loadScreens, readSources = self.readConversationSources
+            let loadSavedWordCandidates = self.loadSavedWordCandidates
             await withTaskGroup(of: LiveContextCoreRead.self) { group in
                 if readAudio {
                     group.addTask {
                         do {
                             let page = try await Self.readAudioPage(loadAudio, interval: audioWindow, cursor: cursor, query: query)
-                            let (store, anchors) = try await readSources(page.entries)
-                            return .audio(page, store, anchors)
+                            var rows = page.entries
+                            if showSavedWordHead, !rows.contains(where: Self.hasSavedWords) {
+                                rows += await Self.savedWordHead(loadAudio, candidates: loadSavedWordCandidates,
+                                    interval: audioWindow, excluding: Set(rows.map(\.id)))
+                            }
+                            let (store, anchors) = try await readSources(rows)
+                            return .audio(.init(entries: rows, nextCursor: page.nextCursor,
+                                scanIncomplete: page.scanIncomplete, scannedCandidates: page.scannedCandidates), store, anchors)
                         }
                         catch { return .audioUnavailable(LiveContextAudioReadFailure(error)) }
                     }
@@ -868,6 +883,28 @@ final class LiveContextWorkspaceModel: ObservableObject {
         let found = await withTaskCancellationHandler { await owner.value } onCancel: { if created { owner.cancel() } }
         guard canPublish(generation: token, epoch: epoch), presentationReady, found == transcriptFeed.latestSavedWords else { return nil }
         return found
+    }
+
+    private nonisolated static func hasSavedWords(_ row: AudioTranscription) -> Bool {
+        LiveTranscriptFeed.savedWords(in: .recording(row)) != nil
+    }
+
+    /// Find a readable edge with the status index, then read its immediate
+    /// neighbourhood with the regular reader. Keep the original head cursor.
+    private nonisolated static func savedWordHead(
+        _ read: @Sendable (DateInterval, AudioContextCursor?, String?) async throws -> AudioContextPage,
+        candidates: @Sendable (DateInterval) async throws -> [AudioTranscription],
+        interval: DateInterval, excluding headIDs: Set<Int64>
+    ) async -> [AudioTranscription] {
+        guard let rows = try? await candidates(interval), !Task.isCancelled,
+              let latest = rows.first(where: { !headIDs.contains($0.id) && hasSavedWords($0) }) else { return [] }
+        let end = min(interval.end, latest.startTime.addingTimeInterval(0.001))
+        guard end > interval.start else { return [] }
+        let nearby = try? await readAudioPage(read, interval: .init(start: interval.start, end: end), cursor: nil, query: nil)
+        var seen = headIDs
+        return Array(([latest] + (nearby?.entries ?? [])).filter {
+            hasSavedWords($0) && seen.insert($0.id).inserted
+        }.prefix(8))
     }
 
     /// Retry only the typed pre-query mutex admission failure. Other failures

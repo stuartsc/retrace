@@ -25,6 +25,8 @@ final class AudioPrivacyIntervalTests: XCTestCase {
         _ = try await database.prepareAudioPrivacyMedia(id: id)
         let visible = try await audio.getTranscriptions(forSession: "boundaries")
         XCTAssertEqual(visible.map(\.text), ["ends at start", "point at end"])
+        let words = try await audio.getRecentSavedWordCandidates(from: click.addingTimeInterval(-400), to: click.addingTimeInterval(1))
+        XCTAssertEqual(words.map(\.text), ["point at end", "ends at start"])
         _ = try await database.cancelAudioPrivacyHold(id: id)
         let restored = try await audio.getTranscriptions(forSession: "boundaries")
         XCTAssertEqual(restored.count, 4)

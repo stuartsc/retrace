@@ -35,6 +35,21 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
             Divider()
             if active {
                 feedback().font(.callout).padding(.horizontal, 24)
+                if recording && workspace.range != .custom && model.snapshot?.enabled == false {
+                    HStack(spacing: 9) {
+                        Label("Live preview off", systemImage: "waveform.slash")
+                        LiveTranscriptButton("live-enable-preview") {
+                            Task { await model.setDraftsEnabled(true) }
+                        } label: {
+                            Text("Show words as I speak")
+                        }
+                        .disabled(model.changingEnabled)
+                    }
+                    .font(.callout).foregroundStyle(.secondary).buttonStyle(.borderless)
+                    .frame(maxWidth: 780, alignment: .leading)
+                    .padding(.horizontal, 24).padding(.top, 8)
+                    .frame(maxWidth: .infinity)
+                }
                 if let failure = workspace.audioError {
                     HStack(spacing: 9) {
                         Label("Saved conversation could not be refreshed", systemImage: "exclamationmark.circle")
@@ -116,8 +131,6 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                 Text("Recording paused")
             } else if model.snapshot?.enabled == false && workspace.range != .custom {
                 Text("Waiting for saved words")
-                Button("Show words as I speak") { Task { await model.setDraftsEnabled(true) } }
-                    .disabled(model.changingEnabled)
             } else if workspace.range == .custom {
                 Text("No words in this interval")
             } else if let source = model.snapshot?.sources[.microphone], source.state != .listening && source.state != .windowedPreview {

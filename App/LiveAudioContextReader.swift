@@ -45,6 +45,13 @@ public actor LiveAudioContextReader {
         return try await reader.getContextEntry(id: id)
     }
 
+    public func getRecentSavedWordCandidates(from start: Date, to end: Date) async throws -> [AudioTranscription] {
+        try beginRead()
+        defer { endRead() }
+        let reader = try await acquireReader()
+        return try await reader.getRecentSavedWordCandidates(from: start, to: end)
+    }
+
     /// Bounded recording rows for the transcript panel, read on this reader's
     /// own read-only connection so they never queue behind the writer's mutex.
     public func getTranscriptions(from start: Date, to end: Date, limit: Int,

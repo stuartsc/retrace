@@ -803,6 +803,48 @@ public actor AudioTranscriptionQueries {
         }
     }
 
+    /// Small status-index seeks for Live's initial readable history. These are
+    /// candidates only and never move the ordinary recording page's cursor.
+    public func getRecentSavedWordCandidates(from start: Date, to end: Date) throws -> [AudioTranscription] {
+        try withContextReadBudget {
+            let bounds = [start.timeIntervalSince1970, end.timeIntervalSince1970]
+            guard bounds.allSatisfy({ $0.isFinite && (-62_135_596_800...253_402_300_799).contains($0) }), start < end else {
+                throw DatabaseError.queryExecutionFailed("Invalid saved word interval")
+            }
+            // Do not seek the pending status. It can contain days of audio
+            // with no words. The ordinary head already includes recent excerpts.
+            let sql = """
+                SELECT id FROM audio_captures
+                WHERE transcript_status = ? AND start_time >= ? AND start_time < ?
+                ORDER BY start_time DESC, id DESC LIMIT 24
+                """
+            var candidates: [AudioTranscription] = []
+            for status in ["transcribed", "needs_repair", "needs_review"] {
+                let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, statusIndex: true)
+                defer { sqlite3_finalize(statement) }
+                sqlite3_bind_text(statement, 1, status, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int64(statement, 2, Schema.dateToTimestamp(start))
+                sqlite3_bind_int64(statement, 3, Schema.dateToTimestamp(end))
+                while true {
+                    try Task.checkCancellation()
+                    let code = sqlite3_step(statement)
+                    if code == SQLITE_DONE { break }
+                    guard code == SQLITE_ROW else {
+                        throw DatabaseError.queryExecutionFailed("Saved word candidates unavailable")
+                    }
+                    if let row = try readContextEntry(id: sqlite3_column_int64(statement, 0), within: statement) {
+                        candidates.append(row)
+                    }
+                }
+            }
+            return candidates.sorted {
+                if $0.startTime != $1.startTime { return $0.startTime > $1.startTime }
+                if $0.endTime != $1.endTime { return $0.endTime > $1.endTime }
+                return $0.id > $1.id
+            }
+        }
+    }
+
     private func readContextPage(
         from startDate: Date, to endDate: Date, source: AudioSource?,
         limit: Int, before cursor: AudioContextCursor?, query: String?

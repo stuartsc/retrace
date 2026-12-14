@@ -1,6 +1,7 @@
 import Database
 import Foundation
 import Shared
+import SQLCipher
 import XCTest
 @testable import Retrace
 
@@ -165,6 +166,84 @@ final class LiveTranscriptPresentationProgressTests: XCTestCase {
         XCTAssertFalse(model.isFindingEarlierSavedWords)
         model.setActive(false)
         try await db.close()
+    }
+
+    func testLiveFindsSavedWordsPastTwelveThousandPendingRowsAndKeepsTheNormalCursor() async throws {
+        let db = DatabaseManager(databasePath: ":memory:")
+        try await db.initialize()
+        let connection = await db.getConnection()
+        let pointer = try XCTUnwrap(connection)
+        let queries = AudioTranscriptionQueries(db: pointer)
+        let savedAt = day.addingTimeInterval(-14_000)
+        let earlierAt = savedAt.addingTimeInterval(-10)
+        let earlierID = try await queries.insertTranscription(sessionID: nil, text: "Earlier saved passage",
+            startTime: earlierAt, endTime: earlierAt.addingTimeInterval(2), source: .microphone, confidence: nil, words: [])
+        let savedID = try await queries.insertTranscription(sessionID: nil, text: "Latest saved passage",
+            startTime: savedAt, endTime: savedAt.addingTimeInterval(2), source: .microphone, confidence: nil, words: [])
+        let pendingStart = Int64(day.addingTimeInterval(-13_000).timeIntervalSince1970 * 1_000)
+        XCTAssertEqual(sqlite3_exec(pointer, """
+            WITH RECURSIVE pending(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM pending WHERE n < 12000)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcript_status)
+            SELECT '',\(pendingStart)+n*1000,\(pendingStart)+n*1000+500,'microphone','pending' FROM pending
+            """, nil, nil, nil), SQLITE_OK)
+        _ = try await queries.insertTranscription(sessionID: nil, text: "[decode_error]",
+            startTime: day.addingTimeInterval(-15), endTime: day.addingTimeInterval(-10),
+            source: .system, confidence: nil, words: [])
+
+        let model = LiveContextWorkspaceModel(loadAudio: { interval, cursor, query in
+            try await queries.getContextPage(from: interval.start, to: interval.end, limit: 100, before: cursor, query: query)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readEntry: {
+            try await queries.getContextEntry(id: $0)
+        }, loadSavedWordCandidates: {
+            try await queries.getRecentSavedWordCandidates(from: $0.start, to: $0.end)
+        })
+        model.setActive(true)
+        await model.refresh(now: day)
+        XCTAssertTrue(model.followingLive)
+        XCTAssertEqual(model.conversationReading.rows(live: []).map(\.text), ["Latest saved passage", "Earlier saved passage"])
+        XCTAssertEqual(model.transcriptFeed.latestSavedWords?.id, "recording:microphone:\(savedID)")
+
+        let liveIdentity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: day)
+        let preview = VoiceRecognitionUpdate(source: liveIdentity, startSample: 0, endSample: 100,
+            text: "Live preview", tokens: [], isFinal: false)
+        XCTAssertEqual(model.conversationReading.rows(live: [.init(source: .microphone, update: preview)]).map(\.text),
+            ["Live preview", "Latest saved passage", "Earlier saved passage"])
+
+        await model.refresh(now: day.addingTimeInterval(8))
+        XCTAssertEqual(model.conversationReading.rows(live: []).first?.id, "recording:microphone:\(savedID)")
+        let saved = try XCTUnwrap(model.transcripts.first(where: { $0.id == savedID }))
+        let admitted = await model.validateForAction([saved])
+        XCTAssertTrue(admitted, "The discovered passage uses the ordinary exact recording action")
+        let cursor = model.nextCursor
+        await model.loadOlderIfNeeded()
+        XCTAssertFalse(model.followingLive)
+        XCTAssertNotEqual(model.nextCursor, cursor)
+        XCTAssertEqual(model.transcripts.filter { $0.transcriptStatus == "pending" }.count, 199)
+        XCTAssertEqual(model.transcripts.filter { $0.id == earlierID || $0.id == savedID }.count, 2)
+        model.setActive(false)
+        try await db.close()
+    }
+
+    func testInvalidatingLiveScopeRejectsLateSavedWordDiscovery() async {
+        let entered = expectation(description: "The saved word lookup is in progress")
+        let release = AsyncStream<Void>.makeStream()
+        let saved = row(1, text: "Withheld authored words")
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in .init(entries: [], nextCursor: nil) },
+            loadScreens: { _ in .init(rows: [], hasMore: false) }, loadSavedWordCandidates: { _ in
+                entered.fulfill()
+                for await _ in release.stream { break }
+                return [saved]
+            })
+        model.setActive(true)
+        let refresh = Task { await model.refresh(now: day) }
+        await fulfillment(of: [entered], timeout: 2)
+        model.sourceChanged()
+        release.continuation.finish()
+        await refresh.value
+        XCTAssertFalse(model.presentationReady)
+        XCTAssertTrue(model.conversationReading.rows(live: []).isEmpty)
+        model.setActive(false)
     }
 
     func testChangingScopeWithdrawsAnInFlightJumpEvenIfItsReaderReturnsLate() async {

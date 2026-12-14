@@ -125,6 +125,23 @@ final class AudioContextCandidatePagingTests: XCTestCase {
         XCTAssertNil(cursor)
     }
 
+    func testSavedWordSeekKeepsLatestPassAndNeverReturnsPendingOrWordRows() async throws {
+        let start = Date(timeIntervalSince1970: 50_000)
+        let end = start.addingTimeInterval(10)
+        _ = try await insert("Superseded text", at: start, end: end, batch: "audio/authored-current.m4a")
+        let latest = try await insert("Current text", at: start, end: end, pass: 2, batch: "audio/authored-current.m4a")
+        let draft = try await queries.insertTranscription(sessionID: nil, text: "Draft undergoing repair",
+            startTime: start.addingTimeInterval(1), endTime: end, source: .microphone, confidence: nil, words: [],
+            transcriptStatus: "needs_repair")
+        XCTAssertEqual(sqlite3_exec(pointer, """
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcript_status)
+              VALUES ('word fragment',50003000,50004000,'word','transcribed'),
+                     ('',50005000,50006000,'microphone','pending')
+            """, nil, nil, nil), SQLITE_OK)
+        let words = try await queries.getRecentSavedWordCandidates(from: start, to: end)
+        XCTAssertEqual(words.map(\.id), [draft, latest])
+    }
+
     private func insert(_ text: String, at start: Date, end: Date,
                         source: AudioSource = .microphone, pass: Int = 1, batch: String? = nil) async throws -> Int64 {
         try await queries.insertTranscription(sessionID: nil, text: text, startTime: start, endTime: end,
