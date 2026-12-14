@@ -26,6 +26,10 @@ public struct AudioRefinementMediaReader: Sendable {
 enum AudioRefinementMediaError: Error { case changed }
 
 enum LocalAudioRefinementDecode {
+    static func comparableText(_ value: String) -> String {
+        value.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
+    }
+
     static func run(_ audio: AudioFileDecoder.DecodedAudio, service: any TranscriptionProtocol,
                     prompt: String?) async throws -> AudioTranscriptionDecision {
         try BackgroundProcessingContext.checkCancellation()
@@ -72,6 +76,38 @@ enum AudioRefinementSchedulingPolicy {
     }
 }
 
+/// Each pass advances through recent rows even when its newest recording cannot
+/// improve. Refreshing the head periodically admits newly recorded speech.
+struct AutomaticRefinementProgression {
+    typealias Candidate = AudioTranscriptionQueries.AutomaticRefinementCandidate
+    private var cursor: Candidate?
+    private var scanTurns = 0
+    private var cooldown: [String: ContinuousClock.Instant] = [:]
+
+    var before: Candidate? { scanTurns >= 3 ? nil : cursor }
+
+    mutating func exclusions(at now: ContinuousClock.Instant) -> [String] {
+        cooldown = cooldown.filter { $0.value > now }
+        return Array(cooldown.keys)
+    }
+
+    mutating func complete(_ candidate: Candidate, needsCooldown: Bool, at now: ContinuousClock.Instant = .now) {
+        if before != nil || cursor == nil { cursor = candidate; scanTurns += 1 }
+        else { scanTurns = 0 }
+        if needsCooldown {
+            if cooldown.count >= 64, let oldest = cooldown.min(by: { $0.value < $1.value }) {
+                cooldown.removeValue(forKey: oldest.key)
+            }
+            cooldown[candidate.path] = now.advanced(by: .seconds(120))
+        }
+    }
+
+    mutating func reachedEnd() {
+        if before != nil { cursor = nil }
+        scanTurns = 0
+    }
+}
+
 public actor AudioRefinementManager {
 
     private let transcriptionService: any TranscriptionProtocol
@@ -80,6 +116,7 @@ public actor AudioRefinementManager {
     private let storageRoot: URL
     private let mediaReader: AudioRefinementMediaReader?
     private var isRunning = false
+    private var automaticProgress = AutomaticRefinementProgression()
 
     /// Check if pass-1 pipeline is active (set externally to yield GPU)
     private var isPass1Active: (@Sendable () async -> Bool)?
@@ -123,7 +160,7 @@ public actor AudioRefinementManager {
             return RefinementResult(attemptedCount: 0, refinedCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
         }
 
-        let batchLimit = maxBatches.map { max($0, 0) }
+        let batchLimit = recentSince == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
         if batchLimit == 0 {
             return RefinementResult(attemptedCount: 0, refinedCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
         }
@@ -147,11 +184,25 @@ public actor AudioRefinementManager {
             if Task.isCancelled { break }
 
             let batchPaths: [String]
+            var automaticCandidate: AutomaticRefinementProgression.Candidate? = nil
             do {
-                let fetchLimit = batchLimit.map { min(10, max($0 - attemptedBatches, 0)) } ?? 10
-                guard fetchLimit > 0 else { break }
-                let candidates = try await transcriptionQueries.getDistinctBatchPathsForRefinement(limit: fetchLimit, recentSince: recentSince)
-                batchPaths = candidates.filter { !attemptedBatchPaths.contains($0) }
+                if let recentSince {
+                    let before = automaticProgress.before
+                    let excluded = automaticProgress.exclusions(at: .now)
+                    guard let candidate = try await transcriptionQueries.automaticRefinementCandidate(
+                        inputPass: 1, recentSince: recentSince, before: before, excluding: excluded
+                    ) else {
+                        automaticProgress.reachedEnd()
+                        break
+                    }
+                    automaticCandidate = candidate
+                    batchPaths = [candidate.path]
+                } else {
+                    let fetchLimit = batchLimit.map { min(10, max($0 - attemptedBatches, 0)) } ?? 10
+                    guard fetchLimit > 0 else { break }
+                    let candidates = try await transcriptionQueries.getDistinctBatchPathsForRefinement(limit: fetchLimit)
+                    batchPaths = candidates.filter { !attemptedBatchPaths.contains($0) }
+                }
             } catch {
                 Log.error("[AudioRefinement] Failed to query refinement candidates: \(error)", category: .processing)
                 break
@@ -170,6 +221,9 @@ public actor AudioRefinementManager {
                 let recording: AudioTranscriptionQueries.RefinementRecording
                 do {
                     guard let original = try await transcriptionQueries.recordingForRefinement(batchAudioPath: batchPath, inputPass: 1) else {
+                        if let automaticCandidate, (try? BackgroundProcessingContext.checkCancellation()) != nil {
+                            automaticProgress.complete(automaticCandidate, needsCooldown: true)
+                        }
                         totalFailed += 1
                         continue
                     }
@@ -180,6 +234,14 @@ public actor AudioRefinementManager {
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
                                                       fileVersion: version, automatic: recentSince != nil)
+                if let automaticCandidate {
+                    guard (try? BackgroundProcessingContext.checkCancellation()) != nil else { break processingLoop }
+                    switch result {
+                    case .deferred: break processingLoop
+                    case .refined: automaticProgress.complete(automaticCandidate, needsCooldown: false)
+                    default: automaticProgress.complete(automaticCandidate, needsCooldown: true)
+                    }
+                }
                 switch result {
                 case .unavailableSource:
                     totalFailed += 1
@@ -190,10 +252,14 @@ public actor AudioRefinementManager {
                     totalSentences += sentenceCount
                 case .silence(let reason):
                     totalSilence += 1
-                    await retireBatchCandidate(batchPath, status: .refinementSkipped, reason: reason, recording: recording, mediaIsCurrent: mediaIsCurrent)
+                    if automaticCandidate == nil {
+                        await retireBatchCandidate(batchPath, status: .refinementSkipped, reason: reason, recording: recording, mediaIsCurrent: mediaIsCurrent)
+                    }
                 case .failed(let reason):
                     totalFailed += 1
-                    await retireBatchCandidate(batchPath, status: .refinementFailed, reason: reason, recording: recording, mediaIsCurrent: mediaIsCurrent)
+                    if automaticCandidate == nil {
+                        await retireBatchCandidate(batchPath, status: .refinementFailed, reason: reason, recording: recording, mediaIsCurrent: mediaIsCurrent)
+                    }
                 }
 
                 batchesInCycle += 1
@@ -281,8 +347,13 @@ public actor AudioRefinementManager {
         let transcription = decision.transcription
 
         // 5. Check for empty result. Keep pass-1 for recoverability.
-        guard decision.shouldStoreText, !automatic || decision.status != .probableJunk else {
+        guard decision.shouldStoreText else {
             return .silence(reason: "no_storable_text")
+        }
+
+        if automatic, decision.status != .transcribed ||
+            LocalAudioRefinementDecode.comparableText(transcription.text) == LocalAudioRefinementDecode.comparableText(recording.inputText) {
+            return .silence(reason: "no_local_improvement")
         }
 
         // Split only when the original recording supports every word location.

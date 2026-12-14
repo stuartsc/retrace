@@ -209,6 +209,13 @@ final class RecordingLevelTimingTests: XCTestCase {
         try assertRow(try XCTUnwrap(hits.first), pass: 3, path: saved.filePath, duration: Double(signal.count) / 32_000)
     }
 
+    func testContextualRefinementUsesItsGovernorPermitWithoutAnIndependentIdleDelay() {
+        XCTAssertTrue(AudioContextualRefinementManager.allowsAutomaticTurn(onAC: true, lowPower: false, hasPermit: true, idleSeconds: 0))
+        XCTAssertFalse(AudioContextualRefinementManager.allowsAutomaticTurn(onAC: true, lowPower: false, hasPermit: false, idleSeconds: 0))
+        XCTAssertFalse(AudioContextualRefinementManager.allowsAutomaticTurn(onAC: false, lowPower: false, hasPermit: true, idleSeconds: 600))
+        XCTAssertFalse(AudioContextualRefinementManager.allowsAutomaticTurn(onAC: true, lowPower: true, hasPermit: true, idleSeconds: 600))
+    }
+
     func testLocalPassTwoDoesNotPublishAfterItsPermitIsRevoked() async throws {
         let signal = Self.signal()
         let saved = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
@@ -229,6 +236,46 @@ final class RecordingLevelTimingTests: XCTestCase {
         let rows = try await queries.getContextBatchEntries(batchAudioPath: saved.filePath)
         XCTAssertEqual(rows.map(\.transcriptionPass), [1])
         XCTAssertEqual(rows.first?.transcriptStatus, "transcribed")
+
+        let retry = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: recentSince)
+        XCTAssertEqual(retry.refinedCount, 1)
+    }
+
+    func testLocalContextualSkipKeepsSavedStatusAndLetsOlderAndNewerRecordingsProgress() async throws {
+        let signal = Self.signal()
+        let older = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
+        let later = start.addingTimeInterval(60)
+        let newest = try await writer.writeFullBatch(audioData: signal, timestamp: later, source: .system)
+        _ = try await seed(path: "audio/batch_1799999990000_system_near.m4a", source: .system, pass: 1,
+                           date: start.addingTimeInterval(-10), text: "Earlier invoice context.")
+        for (path, date) in [(older.filePath, start), (newest.filePath, later)] {
+            _ = try await seed(path: path, source: .system, pass: 1, date: date)
+            _ = try await seed(path: path, source: .system, pass: 2, date: date,
+                               text: "Uncertain payroll wording.", confidence: 0.5)
+        }
+        let model = RecordingLevelFixtureModel()
+        let manager = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: try refinementMedia(path: older.filePath, frames: signal.count / 2))
+        let since = start.addingTimeInterval(-15)
+        let skipped = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: since)
+        XCTAssertEqual(skipped.skippedCount, 1)
+        let olderTurn = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: since)
+        XCTAssertEqual(olderTurn.refinedCount, 1)
+        let coolingDown = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: since)
+        XCTAssertEqual(coolingDown.attemptedCount, 0)
+        let original = try await queries.searchTranscriptions(query: "payroll")
+        XCTAssertEqual(original.count, 1)
+        XCTAssertEqual(original.first?.batchAudioPath, newest.filePath)
+        XCTAssertEqual(original.first?.transcriptStatus, "transcribed")
+
+        let newDate = later.addingTimeInterval(60)
+        let fresh = try await writer.writeFullBatch(audioData: signal, timestamp: newDate, source: .system)
+        _ = try await seed(path: fresh.filePath, source: .system, pass: 1, date: newDate)
+        _ = try await seed(path: fresh.filePath, source: .system, pass: 2, date: newDate, confidence: 0.5)
+        let newTurn = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: since)
+        XCTAssertEqual(newTurn.skippedCount, 1)
+        let calls = await model.calls
+        XCTAssertEqual(calls.count, 1)
     }
 
     private func refinementMedia(path: String, frames: Int) throws -> AudioRefinementMediaReader {

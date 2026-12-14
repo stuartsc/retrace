@@ -1821,19 +1821,73 @@ public actor AudioTranscriptionQueries {
 
     // MARK: - Refinement Queries
 
+    public struct AutomaticRefinementCandidate: Sendable, Equatable {
+        public let path: String
+        fileprivate let start: Int64
+        fileprivate let end: Int64
+        fileprivate let rowID: Int64
+    }
+
+    /// Seek the V12 capture-time index and stop at the first eligible row. Unary
+    /// plus prevents the independent pass/status indexes from forcing a sort.
+    public func automaticRefinementCandidate(inputPass: Int, recentSince: Date,
+        before cursor: AutomaticRefinementCandidate?, excluding paths: [String]) throws -> AutomaticRefinementCandidate? {
+        guard (1...2).contains(inputPass), paths.count <= 64 else { return nil }
+        let quality = inputPass == 1
+            ? "AND +transcript_status IN ('transcribed','needs_review','language_uncertain')"
+            : """
+            AND (+transcript_status IN ('needs_review','language_uncertain')
+                 OR (+transcript_status = 'transcribed' AND confidence >= 0 AND confidence < 0.70))
+            """
+        let before = cursor == nil ? "" : """
+            AND start_time <= ?2 AND (start_time, end_time, id) < (?2, ?3, ?4)
+            """
+        let placeholders = paths.indices.map { "?\($0 + 7)" }.joined(separator: ",")
+        let exclusions = paths.isEmpty ? "" : "AND batch_audio_path NOT IN (\(placeholders))"
+        let sql = """
+            SELECT batch_audio_path, start_time, end_time, id FROM audio_captures
+            WHERE start_time >= ?1 \(before)
+              AND +transcription_pass = ?5 AND +batch_audio_path IS NOT NULL AND +source IN ('microphone','system')
+              AND batch_audio_path != ?6 \(exclusions)
+              AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
+              \(quality)
+              AND NOT EXISTS (
+                SELECT 1 FROM audio_captures AS newer
+                WHERE newer.batch_audio_path = audio_captures.batch_audio_path
+                  AND newer.source != 'word' AND newer.transcription_pass > ?5
+              )
+              AND \(Self.originalRecordingSourceSQL(path: "audio_captures.batch_audio_path")) IS NOT NULL
+            ORDER BY start_time DESC, end_time DESC, id DESC LIMIT 1;
+            """
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Schema.dateToTimestamp(recentSince))
+        if let cursor {
+            sqlite3_bind_int64(statement, 2, cursor.start)
+            sqlite3_bind_int64(statement, 3, cursor.end)
+            sqlite3_bind_int64(statement, 4, cursor.rowID)
+        }
+        sqlite3_bind_int(statement, 5, Int32(inputPass))
+        sqlite3_bind_text(statement, 6, cursor?.path ?? "", -1, SQLITE_TRANSIENT)
+        for (offset, path) in paths.enumerated() {
+            sqlite3_bind_text(statement, Int32(offset + 7), path, -1, SQLITE_TRANSIENT)
+        }
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Unable to read automatic refinement candidate") }
+        return .init(path: String(cString: sqlite3_column_text(statement, 0)), start: sqlite3_column_int64(statement, 1),
+                     end: sqlite3_column_int64(statement, 2), rowID: sqlite3_column_int64(statement, 3))
+    }
+
     /// Get distinct batch audio paths that have pass-1 sentence records eligible for refinement
-    public func getDistinctBatchPathsForRefinement(limit: Int = 10, recentSince: Date? = nil) throws -> [String] {
-        let workScope = recentSince == nil
-            ? "AND transcript_status = 'transcribed'"
-            : "AND start_time >= ?2 AND transcript_status IN ('transcribed','needs_review','language_uncertain')"
-        let order = recentSince == nil ? "ASC" : "DESC"
+    public func getDistinctBatchPathsForRefinement(limit: Int = 10) throws -> [String] {
         let sql = """
             SELECT DISTINCT batch_audio_path FROM audio_captures
             WHERE transcription_pass = 1
             AND batch_audio_path IS NOT NULL
             AND source NOT IN ('word')
             AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
-            \(workScope)
+            AND transcript_status = 'transcribed'
             AND NOT EXISTS (
                 SELECT 1 FROM audio_captures AS newer
                 WHERE newer.batch_audio_path = audio_captures.batch_audio_path
@@ -1859,15 +1913,14 @@ public actor AudioTranscriptionQueries {
                 )
             )
             AND \(Self.originalRecordingSourceSQL(path: "audio_captures.batch_audio_path")) IS NOT NULL
-            ORDER BY start_time \(order)
-            LIMIT ?1;
+            ORDER BY start_time ASC
+            LIMIT ?;
             """
 
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_int(stmt, 1, Int32(limit))
-        if let recentSince { sqlite3_bind_int64(stmt, 2, Schema.dateToTimestamp(recentSince)) }
 
         var paths: [String] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -2116,22 +2169,14 @@ public actor AudioTranscriptionQueries {
     // MARK: - Contextual Refinement Queries
 
     /// Get distinct batch audio paths that have pass-2 records eligible for contextual refinement (pass 3)
-    public func getDistinctBatchPathsForContextualRefinement(limit: Int = 10, recentSince: Date? = nil) throws -> [String] {
-        let workScope = recentSince == nil
-            ? "AND transcript_status = 'transcribed'"
-            : """
-            AND start_time >= ?2
-            AND (transcript_status IN ('needs_review','language_uncertain')
-                 OR (transcript_status = 'transcribed' AND confidence >= 0 AND confidence < 0.70))
-            """
-        let order = recentSince == nil ? "ASC" : "DESC"
+    public func getDistinctBatchPathsForContextualRefinement(limit: Int = 10) throws -> [String] {
         let sql = """
             SELECT DISTINCT batch_audio_path FROM audio_captures
             WHERE transcription_pass = 2
             AND batch_audio_path IS NOT NULL
             AND source NOT IN ('word')
             AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
-            \(workScope)
+            AND transcript_status = 'transcribed'
             AND NOT EXISTS (
                 SELECT 1 FROM audio_captures AS newer
                 WHERE newer.batch_audio_path = audio_captures.batch_audio_path
@@ -2157,15 +2202,14 @@ public actor AudioTranscriptionQueries {
                 )
             )
             AND \(Self.originalRecordingSourceSQL(path: "audio_captures.batch_audio_path")) IS NOT NULL
-            ORDER BY start_time \(order)
-            LIMIT ?1;
+            ORDER BY start_time ASC
+            LIMIT ?;
             """
 
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_int(stmt, 1, Int32(limit))
-        if let recentSince { sqlite3_bind_int64(stmt, 2, Schema.dateToTimestamp(recentSince)) }
 
         var paths: [String] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
