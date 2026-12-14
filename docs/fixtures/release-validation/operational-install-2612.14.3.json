@@ -1,0 +1,59 @@
+{
+  "operationalDate": "2026-12-14",
+  "previousBuild": "2612.14.2",
+  "runningSignedApp": {
+    "laptopBuild": "2612.14.3",
+    "sourceCommit": "a539802093633a1b2c5335b2ffe7dbad67471701",
+    "packagedBinarySHA256": "d1a0ae07fdba274c7e3fa41f87478525268d6db9ed31c1df378e7806ef8199c2",
+    "infoPlistSHA256": "f42d9245333cfc77f6dd7f15f9c078285089bc3fc82052dad6593b5ce29811d3",
+    "workerModuleSHA256": "cc8d4883edbd717c15ba5b29dc2a291fab7ba6f154150435a7d7cbb143fc75aa",
+    "verifiedManifestFiles": 26,
+    "runningProcessMapsSignedExecutable": true,
+    "rollbackBundleVerified": true,
+    "sameReleaseMachineCodeAfterPackaging": true,
+    "originalQuitPreferenceRestored": true,
+    "recordingDatabaseMetadataPreservedDuringSwap": true,
+    "launchRequestedInBackground": true,
+    "utcTimes": {
+      "gracefulQuitRequested": "2026-12-14T08:44:03.452+00:00",
+      "oldProcessExited": "2026-12-14T08:44:04.263+00:00",
+      "signedAppExchanged": "2026-12-14T08:44:06.931+00:00",
+      "backgroundLaunchRequested": "2026-12-14T08:44:07.022+00:00",
+      "newProcessSeen": "2026-12-14T08:44:07.062+00:00"
+    }
+  },
+  "recording": {
+    "laptopBuild": "2612.14.3",
+    "observedAt": "2026-12-14T18:45:05.715+10:00",
+    "priorMicrophoneEnd": "2026-12-14T18:44:03.576+10:00",
+    "newMicrophoneStart": "2026-12-14T18:44:09.733+10:00",
+    "restartGapSeconds": 6.157,
+    "postRestartMicrophoneFiles": 5,
+    "anySavedWords": 0,
+    "sampleRate": 16000,
+    "downstreamGapsOver10ms": 0,
+    "newestVerifiedFileEnd": "2026-12-14T18:45:04.761+10:00",
+    "postRestartScreenFrames": 29,
+    "screenFramesWithVideoReferences": 29,
+    "microphoneEnabled": true,
+    "macAudioEnabled": false,
+    "actualDrawSummaries": [],
+    "microphonePreviewStates": [
+      "disabled",
+      "interrupted",
+      "resourcePressure",
+      "windowedPreview"
+    ],
+    "discontinuousWallIntervals": 0,
+    "splitRecordingRanges": 1,
+    "lastRecordHasMatchingDuration": true,
+    "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement.",
+    "recentFilesDecodedWithSignal": 5,
+    "sampleCheck": "Five recent AAC files decoded to mono, non-zero sample count only. Does not establish intelligible speech."
+  },
+  "validationLimits": [
+    "Physical interaction with installed window not exercised. Scroll and playback tested in hidden native windows.",
+    "Separate post-install speech latency and quality acceptance outstanding.",
+    "No Mac audio setting changes, no companion update and no deletion."
+  ]
+}

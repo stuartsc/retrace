@@ -101,3 +101,11 @@ All 88 focused tests passed. The full headless run executed 2,089 cases with 30 
 The five production Swift files in the clean optimised build still match the frozen commit. The signed bundle, the retained previous app, 43 release checks and an app exchange and rollback on a private APFS library passed. The rehearsal preserved the fixture history, privacy hold and erased intervals.
 
 [Test record and read timings](fixtures/release-validation/conversation-scroll-2612.14.3-tests.json) · [Build](fixtures/release-validation/conversation-scroll-2612.14.3-build.json) · [Signature](fixtures/release-validation/conversation-scroll-2612.14.3-signing.json) · [Rollback rehearsal](fixtures/release-validation/conversation-scroll-2612.14.3-rehearsal.json)
+
+### Recording laptop after the update
+
+At 6:44 pm Brisbane time on 14 December, signed build `2612.14.3` replaced `2612.14.2`. The running process mapped the verified executable. The installer verified the previous signed app for rollback and checked that database metadata stayed unchanged during the exchange. The previous quit preference was restored. Microphone capture remained enabled and Mac audio remained off. No companion update or media cleanup ran.
+
+The restart left a **6.157-second recording gap**. The next five microphone files decoded with a nonzero signal and covered 55 seconds without another gap over 10 ms between files. The first file spanned more than one timing range. All 29 screen records at that check had video references. The preview reported an interruption and resource pressure and also returned to windowed preview. The five files had no saved words at that check. Their signal alone cannot establish speech.
+
+The 18 microphone windows from the reported interval were still pending at 6:45 pm. Scrolling now reaches earlier words independently of that backlog. This update does not accelerate recognition or confirm transcription accuracy. The hidden-window checks did not operate the installed dashboard. Physical interaction, latency, and sustained CPU under normal use remain unverified. [Installation and recording observations](fixtures/release-validation/operational-install-2612.14.3.json)

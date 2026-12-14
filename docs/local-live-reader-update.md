@@ -1,5 +1,11 @@
 # Local Live conversation update
 
+## Laptop build 2612.14.3
+
+On 14 December at 6:44 pm Brisbane time the laptop reopened the signed reader from `a539802`. Conversation now skips empty recordings and standalone sound cues, groups related lines and retains exact playback and screen access. The recording list in Details remains available. A read-only replay across 24,649 microphone entries without text reached 100 earlier passages in one request in both runs. Full transcription of the reported drafts remained pending at 6:45 pm.
+
+The restart gap was **6.157 seconds**. Five new microphone files decoded with signal and 29 new screen records had video references. The prior app was retained. [Native example with fictional speech](fixtures/release-validation/conversation-scroll-2612.14.3.png) · [Validation and limitations](live-audio-recovery-20261214.md#conversation-scrolling-repair-2612143) · [Installed build](fixtures/release-validation/operational-install-2612.14.3.json)
+
 ## Laptop build 2612.14.2
 
 On 14 December at 3:17 pm Brisbane time the laptop reopened signed build `2612.14.2` from `8eaa251`. The app exchange left a **4.389-second recording gap**. All 33 microphone recordings in the initial check decoded to digital silence on the current virtual input. Two windows had split timing ranges. Local second-pass processing updated an earlier recording. Third-pass publication was verified on authored audio. Live speech, visible latency and the CPU target remain open. [Recovery journal and input selection](live-audio-recovery-20261214.md) · [Install receipt](fixtures/release-validation/operational-install-2612.14.2.json)
