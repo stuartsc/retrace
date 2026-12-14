@@ -138,6 +138,17 @@ final class AudioContextCandidatePagingTests: XCTestCase {
               VALUES ('word fragment',50003000,50004000,'word','transcribed'),
                      ('',50005000,50006000,'microphone','pending')
             """, nil, nil, nil), SQLITE_OK)
+        // Legacy per-word tokens and blank repair rows once used all 24 slots.
+        XCTAssertEqual(sqlite3_exec(pointer, """
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcript_status)
+                SELECT 'word fragment',50004000+i,50005000+i,'word','transcribed' FROM n
+                UNION ALL SELECT '',50004000+i,50005000+i,'microphone','needs_repair' FROM n
+            """, nil, nil, nil), SQLITE_OK)
+        for i in 1...30 {
+            _ = try await insert("Superseded", at: start.addingTimeInterval(Double(i) / 10),
+                                 end: end, batch: "audio/authored-current.m4a")
+        }
         let words = try await queries.getRecentSavedWordCandidates(from: start, to: end)
         XCTAssertEqual(words.map(\.id), [draft, latest])
     }

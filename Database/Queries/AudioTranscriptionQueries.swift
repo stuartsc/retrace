@@ -830,10 +830,16 @@ public actor AudioTranscriptionQueries {
             let sql = """
                 SELECT id FROM audio_captures
                 WHERE transcript_status = ? AND start_time >= ? AND start_time < ?
-                ORDER BY start_time DESC, id DESC LIMIT 24
+                  AND source != 'word'
+                  AND trim(text) NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
+                ORDER BY start_time DESC, id DESC LIMIT 256
                 """
             var candidates: [AudioTranscription] = []
             for status in ["transcribed", "needs_repair", "needs_review"] {
+                // Word tokens and blank repairs do not spend the candidate budget.
+                // Check newer passes by their batch index, separate from the
+                // status-index seek, within the same privacy and time limits.
+                let previousCount = candidates.count
                 let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, statusIndex: true)
                 defer { sqlite3_finalize(statement) }
                 sqlite3_bind_text(statement, 1, status, -1, SQLITE_TRANSIENT)
@@ -848,6 +854,7 @@ public actor AudioTranscriptionQueries {
                     }
                     if let row = try readContextEntry(id: sqlite3_column_int64(statement, 0), within: statement) {
                         candidates.append(row)
+                        if candidates.count - previousCount == 8 { break }
                     }
                 }
             }
