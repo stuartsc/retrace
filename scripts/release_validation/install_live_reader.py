@@ -67,9 +67,13 @@ LIVE_RECOVERY_RELEASES = {
     "2612.14.1": ("7cf3a4896c71878c40dd0a2b9ed4abc630e5e588",
                   "eb54a54ec7a4718ac1dddb8ba4eee2cf9c498dec9b63de4d66d8193b3f6f01be",
                   "a707b3a5dcc95e6273a662bd1e74b829dd2542877c4b4d3d598a1feaa762cc45"),
+    "2612.14.2": ("8eaa251bab74ebfad20198e84778c968004fd14f",
+                  "0698568c95c402d827c094c140b614c932e54d592bcc8b9b7b06c6ae815ae22a",
+                  "a6ead94a9f952b86defd8125274172677816c963c9768bf2abecf57b0f4e02da"),
 }
 LIVE_RECOVERY_SIGNING_RECEIPTS = {
     "2612.14.1": "b39098e54fb14577c1f34c5edbf83d759418f31ba5e97d105ed30fc94b299535",
+    "2612.14.2": "2b4ea5837fb5a0210d70174d406acca0a45c362db0fcea24f1f6b16b31e044ed",
 }
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3

@@ -1,0 +1,74 @@
+{
+  "sourceCommit": "8eaa251bab74ebfad20198e84778c968004fd14f",
+  "baseCleanSuite": {
+    "sourceCommit": "7cf3a4896c71878c40dd0a2b9ed4abc630e5e588",
+    "scope": "clean full headless Swift debug suite before hardware follow-up",
+    "exit": 0,
+    "suiteTests": 2074,
+    "skipped": 29,
+    "failures": 0,
+    "suiteSeconds": 405.806,
+    "logSHA256": "ec1ab32d23f75b3a6a83729164f7b9bd7d8fd8c4c54890f0105d6f455343ee18"
+  },
+  "followUpDebug": "Recompiled the changes in the clean debug tree, ran the focused cases, and then ran the full suite from those linked products.",
+  "focused": {
+    "total": 28,
+    "skipped": 0,
+    "failed": 0,
+    "seconds": 18.601,
+    "logSha256": "bf0460a5a1a0f8fe93c60e3bc00184dd38d9b3bfa3ddff0e55f1043d84d85d72",
+    "metalBackendReported": true,
+    "replay": [
+      {
+        "context": "quality",
+        "words": 32,
+        "stage": 2,
+        "seconds": 2.568
+      },
+      {
+        "context": "repeated",
+        "words": 32,
+        "stage": 2,
+        "seconds": 1.136
+      },
+      {
+        "context": "unrelated",
+        "words": 32,
+        "stage": 3,
+        "seconds": 1.59
+      }
+    ]
+  },
+  "full": {
+    "total": 2082,
+    "skipped": 28,
+    "failed": 0,
+    "seconds": 419.11,
+    "logSha256": "8f6aa92cd7a4fe11155fa2c5186832bfb76e586e6fc73ce13020f998c8d934b4",
+    "metalBackendReported": true,
+    "replay": [
+      {
+        "context": "quality",
+        "words": 32,
+        "stage": 2,
+        "seconds": 2.781
+      },
+      {
+        "context": "repeated",
+        "words": 32,
+        "stage": 2,
+        "seconds": 4.043
+      },
+      {
+        "context": "unrelated",
+        "words": 32,
+        "stage": 3,
+        "seconds": 4.098
+      }
+    ]
+  },
+  "nativeModel": "Local large-v3-turbo, five-beam decoding, Metal requested, revocable one-thread permit. Two retries use same vs different preceding speech. Verified search, repeated opening and AAC byte identity.",
+  "preview": "Paired microphone and system authored speech through the warm Tiny fallback with controlled admission. Each track delivered words to the controller in under two seconds and retained the last word. No display measurement.",
+  "physicalInputTest": false,
+  "measuredVisibleSpeechP95": false
+}
