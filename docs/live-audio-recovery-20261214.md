@@ -71,3 +71,25 @@ The post-install sample included first-pass Whisper processing of saved audio on
 The follow-up rebuilt affected debug components in the clean tree and reran the entire linked suite. Of 2,082 tests, 2,054 passed and 28 skipped. All 28 focused tests and 41 installer tests passed. Optimised application sources were rebuilt with verified dependency products. Some cached dependencies had debug-symbol warnings. Signing and rollback rehearsal passed. No production audio was supplied to the test fixture.
 
 [Installed observations](fixtures/release-validation/operational-install-2612.14.2.json) · [Test record](fixtures/release-validation/live-audio-2612.14.2-tests.json) · [Optimised build](fixtures/release-validation/live-audio-2612.14.2-build.json) · [Signature](fixtures/release-validation/live-audio-2612.14.2-signing.json) · [Private rollback rehearsal](fixtures/release-validation/live-audio-2612.14.2-rehearsal.json)
+
+## Conversation scrolling repair 2612.14.3
+
+### Why scrolling appeared to stop
+
+In the reported 6:10 pm to 6:13 pm interval, 12 of 18 microphone windows had a saved draft excerpt. Six had no text. All 18 still awaited full transcription at 6:33 pm. A draft can contain mistakes or cover only part of the recording.
+
+There were 24,649 microphone entries without text between the recent speech and the previous words on Friday evening. The reader requested pages of recordings, then discarded empty passages for display. A whole page could yield no visible change and leave the reader at the same edge. No text by itself says nothing about whether an audio file contains speech.
+
+### Changes in a539802
+
+* Conversation now looks for earlier words in time order, including eligible drafts. Details keeps its own position in the complete list of recordings. Each read has a 250 ms cooperative budget, a 32,768 candidate bound including lookahead and a continuation. A request can advance at most six times through empty results. Loading, retry and reaching the beginning have separate states.
+* Empty messages and a small set of standalone sound cues such as “(water running)” are hidden from conversation. Words alongside a cue, uncertain speech and deliberate repetition remain. This changes presentation only. Original media, transcript rows and the recording list are retained.
+* The reader groups consecutive lines from the same source, speaker and draft state within each minute. It keeps a timestamp to the second, playback and screen access on each passage. It follows the newest words until the reader moves away. Return to live resumes following. A cancelled refresh no longer leaves the continuation bound to an unpublished interval.
+
+### Checks
+
+A read-only replay ending at 6:12:52 pm used the real laptop database and the linked debug reader. The next 100 recordings previously added zero visible passages. Each of two runs with the new reader added 100 earlier passages to the 10 already visible, in 124 ms and 48 ms. Each kept 110 distinct passages, the reading position and the independent recording cursor. Four of four sampled older references resolved to the same records in both runs. These are two load timings, separate from speech recognition latency, playback and physical screen presentation.
+
+A hidden native Mac window using fictional speech scrolled through a quiet day to a prior conversation and returned to the newest words. The test also checked that the complete recording cursor stayed put. Other tests covered exact playback, saving a revised passage and retaining live words through a failed read and retry. [Example with fictional words](fixtures/release-validation/conversation-scroll-2612.14.3.png) · [Compact window](fixtures/release-validation/conversation-scroll-2612.14.3-compact.png)
+
+A partial debug build lacked the Search module. The complete test build supplied it. A run that overlapped source edits was discarded. Vision twice read a sentence-initial capital I as the digit 1 next to the new time column. The fixture now begins with “We” and checks the exact projected sentence as well as the rendered text. The first optimised compile was stopped before packaging to improve draft contrast. The final optimised build started in a separate clean directory.
