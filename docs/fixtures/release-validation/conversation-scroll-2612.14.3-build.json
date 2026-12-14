@@ -1,0 +1,35 @@
+{
+  "automaticDependencyResolutionEnabled": false,
+  "changedProductionSourceSHA256": {
+    "App/LiveAudioContextReader.swift": "a0311c4fd6605da72ac501e8516b907471a043c5189125d68089d1ceb2b6d237",
+    "Database/Queries/AudioTranscriptionQueries.swift": "6e1e330a0417f9477f3175c046202144ccfa02b0e1d5ace37634b5a35b1f16c8",
+    "UI/ViewModels/ConversationReading.swift": "81661e6a010ed2c4c91b4bd0ab0d0b4b8e718a21be00758c6abe3c476626a269",
+    "UI/ViewModels/LiveContextWorkspaceModel.swift": "57016857fd0bdcabf02d5463c9337075df52ee4e8263be7884991eb875ff4581",
+    "UI/Views/Dashboard/ConversationReadingView.swift": "0254988479bf5d5fe0dcd6a90e99176500869c71fda911effcf5914a3b7479e5"
+  },
+  "changedProductionSources": [
+    "App/LiveAudioContextReader.swift",
+    "Database/Queries/AudioTranscriptionQueries.swift",
+    "UI/ViewModels/ConversationReading.swift",
+    "UI/ViewModels/LiveContextWorkspaceModel.swift",
+    "UI/Views/Dashboard/ConversationReadingView.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 697.47,
+  "exit": 0,
+  "firstPartyArtifactsReused": false,
+  "nice": 17,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "3bcbed2d1cb2c45d902461c91dad46678031b39edd23f4ec65f2933d224aeb11",
+  "releaseBuildLogSHA256": "2ed919842e7cb4e390b3102e7948d6900eb8b3e44345485bbd0b107fb073fb54",
+  "resolvedDependencyRevisions": {
+    "sparkle": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "swift-sqlcipher": "02649e1dc7e3d8905eac2aaf2773bd220cb5cff2",
+    "swiftychrono": "e1bf3bde0f09112909157360b6bf39302f10ae5f"
+  },
+  "sdk": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+  "sourceCommit": "a539802093633a1b2c5335b2ffe7dbad67471701",
+  "sourceStillFrozen": true,
+  "swiftCompilerThreads": 1,
+  "swiftPMJobs": 2
+}

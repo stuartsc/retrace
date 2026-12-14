@@ -1,0 +1,74 @@
+{
+  "sourceCommit": "a539802093633a1b2c5335b2ffe7dbad67471701",
+  "scope": "Headless debug build in a private tree. Final changes recompiled for focused tests, then the entire linked test suite ran with --skip-build. No interactive permission or focus tests.",
+  "focused": {
+    "total": 88,
+    "skipped": 0,
+    "reportedFailures": 0,
+    "seconds": 17.025,
+    "logSHA256": "33d312293170aab94916cad345f38f94a3142be59afb2f5d4b4d0f20a5e50258"
+  },
+  "initialFull": {
+    "total": 2089,
+    "skipped": 30,
+    "reportedFailures": 3,
+    "seconds": 508.35,
+    "logSHA256": "379e96ef7d1ce4e7377df45e714a0027629721d50b9c20ee8d7e45e3d89d6a76"
+  },
+  "initialFullDiagnosis": "One case in WindowedExcerptPlaybackTests still required the old label during both saved and live display. It generated three reports including a timeout. Only the test changed in Swift after the production freeze.",
+  "testCorrectionCommit": "698235f",
+  "correctedPlayback": {
+    "total": 8,
+    "skipped": 0,
+    "reportedFailures": 0,
+    "seconds": 4.545,
+    "logSHA256": "369e7524ae9babfb9824af13c01a69cf6065b80af02c0cf40094c815f617e3bf"
+  },
+  "correctedInterfaceAndPaging": {
+    "total": 548,
+    "skipped": 7,
+    "reportedFailures": 0,
+    "seconds": 88.038,
+    "logSHA256": "60e533126a4cc22e7fdfdb58b1922a00d7ecf76ff4cfd041ecb6eb12ecf925de"
+  },
+  "correctedScope": "All RetraceTests plus AudioContextCandidatePagingTests and WindowedRecordingExcerptTests. No second full rerun.",
+  "readOnlyReplay": {
+    "description": "Linked debug Conversation reader, fixed end of 18:12:52 Brisbane time on 14 December. Read-only database. Rechecked four exact recording references from each older page. No audio or transcript content exported.",
+    "emptyMicrophoneRowsBetweenPassages": 24649,
+    "observedRuns": [
+      {
+        "oldBehaviourAdded": 0,
+        "windows": 1,
+        "underlyingRows": 200,
+        "distinct": 110,
+        "confirmedLinks": 4,
+        "pinned": 1,
+        "readFailure": 0,
+        "independentDetails": 1,
+        "earlierThanSaturday": 100,
+        "newReadMs": 124,
+        "initial": 10,
+        "loaded": 110
+      },
+      {
+        "windows": 1,
+        "distinct": 110,
+        "underlyingRows": 200,
+        "earlierThanSaturday": 100,
+        "pinned": 1,
+        "independentDetails": 1,
+        "oldBehaviourAdded": 0,
+        "loaded": 110,
+        "newReadMs": 48,
+        "readFailure": 0,
+        "initial": 10,
+        "confirmedLinks": 4
+      }
+    ]
+  },
+  "authoredWindowRenders": {
+    "conversation-scroll-2612.14.3.png": "3a410df3f0105d980a8370c60a651da36d8c46a23e5a572a083e56394756d3b8",
+    "conversation-scroll-2612.14.3-compact.png": "9db56f90916669f444013f9abce7a2e38da6268704da1b1de4174b34dc30f725"
+  },
+  "releaseValidationTests": 43
+}
