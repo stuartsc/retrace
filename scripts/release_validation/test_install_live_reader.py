@@ -76,8 +76,11 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.receipt_path.write_text(json.dumps(self.receipt))
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
-    def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False):
-        if overlap:
+    def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=False):
+        if recovery:
+            older, newer = installer.CONVERSATION_OVERLAP_BUILD, installer.LIVE_RECOVERY_BUILD
+            old_pins, new_pins = installer.CONVERSATION_OVERLAP_RELEASES, installer.LIVE_RECOVERY_RELEASES
+        elif overlap:
             older, newer = installer.LIVE_REPAIR_BUILD, installer.CONVERSATION_OVERLAP_BUILD
             old_pins, new_pins = installer.LIVE_REPAIR_RELEASES, installer.CONVERSATION_OVERLAP_RELEASES
         elif live_repair:
@@ -106,12 +109,17 @@ class LiveReaderInstallTests(unittest.TestCase):
                             installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
                             installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
                             candidateInfoPlistSHA256=new[2])
-        if coverage or live_repair or overlap:
+        if coverage or live_repair or overlap or recovery:
             worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
             self.receipt.update(compatiblePredecessorBuild=older,
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
-            if live_repair or overlap:
+            if recovery:
+                sources = installer.LIVE_RECOVERY_SOURCES
+                self.receipt.update(packagingMethod=installer.LIVE_REPAIR_PACKAGING, cleanBuildReceiptSHA256="7" * 64,
+                                    changedProductionSources=sorted(sources),
+                                    changedProductionSourceSHA256={path: "a" * 64 for path in sources})
+            elif live_repair or overlap:
                 sources = installer.CONVERSATION_OVERLAP_SOURCES if overlap else installer.LIVE_REPAIR_REQUIRED
                 self.receipt.update(packagingMethod=installer.LIVE_REPAIR_PACKAGING, cleanBuildReceiptSHA256="7" * 64,
                                     changedProductionSources=sorted(sources))
@@ -300,6 +308,25 @@ class LiveReaderInstallTests(unittest.TestCase):
             {"cleanBuildReceiptSHA256": None},
             {"changedProductionSources": self.receipt["changedProductionSources"][1:]},
             {"changedProductionSources": ["App/Other.swift", *self.receipt["changedProductionSources"]]},
+        ):
+            self.receipt_path.write_text(json.dumps({**self.receipt, **change}))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):
+                installer.read_receipt(self.receipt_path)
+
+    def testLiveRecoveryPinsOnlyTheExactSignedPredecessorAndSuccessor(self):
+        self.december_pair(recovery=True)
+        self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+        hashes = self.receipt["changedProductionSourceSHA256"]
+        first_path = self.receipt["changedProductionSources"][0]
+        for change in (
+            {"localBuildVersion": installer.CONVERSATION_OVERLAP_BUILD},
+            {"installedBuildAtPreparation": installer.LIVE_REPAIR_BUILD},
+            {"installedExecutableAtPreparationSHA256": "4" * 64},
+            {"packagedBinarySHA256": "5" * 64},
+            {"changedProductionSourceSHA256": {}},
+            {"changedProductionSourceSHA256": {**hashes, first_path: "incorrect"}},
+            {"changedProductionSources": self.receipt["changedProductionSources"][1:]},
+            {"worker": {"manifestSHA256": "6" * 64}},
         ):
             self.receipt_path.write_text(json.dumps({**self.receipt, **change}))
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):

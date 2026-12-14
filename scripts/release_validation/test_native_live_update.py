@@ -2,8 +2,8 @@ import unittest
 
 from verify_signed_bundle import (
     CONVERSATION_OVERLAP_SOURCES, COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
-    combined_reader_changes, conversation_overlap_update_sources, coverage_update_sources, latency_update_sources,
-    live_repair_update_sources,
+    LIVE_RECOVERY_SOURCES, check_live_recovery_build, combined_reader_changes, conversation_overlap_update_sources,
+    coverage_update_sources, latency_update_sources, live_recovery_update_sources, live_repair_update_sources,
 )
 
 
@@ -36,6 +36,28 @@ class NativeLiveUpdateTests(unittest.TestCase):
                         {"cleanNativeBuild": False}, {"sourceCommit": "0" * 40}):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "requires the verified clean build"):
                 check_live_repair_build({**receipt, **changes}, commit, binary, log, sources)
+
+    def testLiveRecoveryExcludesWindowServerAndDependencyChanges(self):
+        native = sorted(LIVE_RECOVERY_SOURCES)
+        supporting = ["Processing/Tests/Refinement.swift", "Capture/Tests/MicrophoneInputRoutingTests.swift"]
+        self.assertEqual(live_recovery_update_sources(native + supporting), native)
+        for changes in (native[:-1], native + ["Capture/ScreenCapture/CGWindowListCapture.swift"],
+                        native + ["Capture/Tests/SystemWindowPolicyTests.swift"],
+                        native + ["Package.resolved"], native + ["Database/Migrations/V99.swift"],
+                        native + ["scripts/audio_worker/worker.py"], native + ["UI/Retrace.entitlements"]):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "exact reviewed app scope"):
+                live_recovery_update_sources(changes)
+
+    def testLiveRecoveryRequiresExactSourceHashesAndCleanOfflineBuild(self):
+        hashes = {name: "a" * 64 for name in LIVE_RECOVERY_SOURCES}
+        package_lock = "b" * 64
+        receipt = dict(exit=0, firstPartyArtifactsReused=False, automaticDependencyResolutionEnabled=False,
+                       packageLockSHA256=package_lock, changedProductionSourceSHA256=hashes)
+        check_live_recovery_build(receipt, hashes, package_lock)
+        for changes in ({"exit": 1}, {"firstPartyArtifactsReused": True}, {"automaticDependencyResolutionEnabled": True},
+                        {"packageLockSHA256": "c" * 64}, {"changedProductionSourceSHA256": {}}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "exact source hashes"):
+                check_live_recovery_build({**receipt, **changes}, hashes, package_lock)
 
     def testCoverageUpdateRequiresBothDecodingAndPublicationAndPreservesTheStoreContract(self):
         expected = sorted(COVERAGE_DECODING | {"UI/Views/Dashboard/ConversationReadingView.swift", "Shared/Models/VoiceRecognition.swift"})

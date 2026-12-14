@@ -132,6 +132,22 @@ CONVERSATION_OVERLAP_SOURCES = OVERLAP_READERS | {
     "Shared/Protocols/BackgroundProcessingProtocol.swift", "Storage/Audio/ExactAudioDecoder.swift",
     "UI/ViewModels/LiveContextWorkspaceModel.swift", "UI/Views/Dashboard/ConversationReadingView.swift",
 }
+LIVE_RECOVERY_BUILD = "2612.14.1"
+LIVE_RECOVERY_BASE = "44482c1652fea40926550401c62eb2a0479e7fac"
+LIVE_RECOVERY_SOURCES = {
+    "App/AppCoordinator.swift", "App/BackgroundProcessingGovernor.swift", "App/BackgroundTranscriptionService.swift",
+    "App/LiveAudioContextReader.swift", "App/LiveRecognitionPacketBridge.swift", "App/ServiceContainer.swift",
+    "Capture/Audio/MicrophoneAudioCapture.swift", "Capture/Audio/MicrophoneCaptureHardware.swift",
+    "Database/Queries/AudioTranscriptionQueries.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift", "Processing/Audio/AudioRefinementManager.swift",
+    "Shared/Models/AudioPreparationStatus.swift", "Shared/Protocols/BackgroundProcessingProtocol.swift",
+    "UI/ViewModels/LiveContextWorkspaceModel.swift", "UI/Views/Dashboard/ConversationReadingView.swift",
+    "UI/Views/Dashboard/DashboardWindowController.swift", "UI/Views/Settings/AudioSessionSettingsView.swift",
+    "UI/Views/Settings/SettingsView.swift",
+}
+LIVE_RECOVERY_SUPPORT = (
+    "docs/", "App/Tests/", "Database/Tests/", "Processing/Tests/", "UI/Tests/", "scripts/release_validation/",
+)
 
 
 def conversation_overlap_update_sources(changes):
@@ -158,6 +174,46 @@ def check_conversation_overlap_predecessor(repo, commit, installed, binary_and_p
     native = conversation_overlap_update_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
     return {"compatiblePredecessorBuild": info["CFBundleVersion"], "changedProductionSources": native,
             "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
+
+
+def live_recovery_update_sources(changes):
+    supporting_files = {"README.md", "CHANGELOG.md", "AGENTS.md", "Capture/Tests/MicrophoneInputRoutingTests.swift"}
+    native = set(changes) - supporting_files
+    native = sorted(path for path in native if not path.startswith(LIVE_RECOVERY_SUPPORT))
+    require(set(native) == LIVE_RECOVERY_SOURCES,
+            "The Live recovery changes a file outside the exact reviewed app scope")
+    return native
+
+
+def live_recovery_source_hashes(repo, commit, predecessor):
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", LIVE_RECOVERY_BASE, commit)
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", predecessor, LIVE_RECOVERY_BASE)
+    paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", predecessor, commit, raw=True)
+    native = live_recovery_update_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
+    return {path: digest(tracked(repo, commit, path)) for path in native}
+
+
+def check_live_recovery_predecessor(repo, commit, installed, binary_and_plist):
+    receipt = json.loads(tracked_bytes(repo, LIVE_RECOVERY_BASE,
+                                       "docs/fixtures/release-validation/conversation-overlap-2612.10.2-signing.json"))
+    info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
+    source = receipt["sourceCommit"]
+    require(info["CFBundleVersion"] == CONVERSATION_OVERLAP_BUILD
+            and info["RetraceSourceCommit"] == info["RetraceBuildGitRevision"] == source
+            and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
+            "The Live recovery requires the exact signed 2612.10.2 app")
+    source_hashes = live_recovery_source_hashes(repo, commit, source)
+    return {"compatiblePredecessorBuild": info["CFBundleVersion"], "changedProductionSources": sorted(source_hashes),
+            "changedProductionSourceSHA256": source_hashes,
+            "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
+
+
+def check_live_recovery_build(build, source_hashes, package_lock):
+    require(build.get("exit") == 0 and build.get("firstPartyArtifactsReused") is False
+            and build.get("automaticDependencyResolutionEnabled") is False
+            and build.get("packageLockSHA256") == package_lock
+            and build.get("changedProductionSourceSHA256") == source_hashes,
+            "The Live recovery requires a clean first-party build, exact source hashes and the frozen package lock")
 
 
 def live_repair_update_sources(changes):
@@ -461,13 +517,14 @@ def main():
     native_updates = None
     predecessor_checks = {"2612.8.2": check_latency_predecessor, "2612.9.1": check_coverage_predecessor,
                           LIVE_REPAIR_BUILD: check_live_repair_predecessor,
-                          CONVERSATION_OVERLAP_BUILD: check_conversation_overlap_predecessor}
+                          CONVERSATION_OVERLAP_BUILD: check_conversation_overlap_predecessor,
+                          LIVE_RECOVERY_BUILD: check_live_recovery_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
         native_updates = check_prior(repo, expected, a.installed, installed_before)
     build = None
-    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD):
+    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, LIVE_RECOVERY_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build = json.loads(a.clean_build_receipt.read_bytes())
         check_live_repair_build(build, expected, a.binary_sha256, sha(logs), native_updates["changedProductionSources"])
@@ -475,6 +532,9 @@ def main():
             require(build.get("exit") == 0 and build.get("firstPartyArtifactsReused") is False
                     and build.get("packageLockSHA256") == sha(tracked_bytes(repo, expected, "Package.resolved")),
                     "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
+        if a.local_build_version == LIVE_RECOVERY_BUILD:
+            check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
+                                      sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))
     perms = plistlib.loads(tracked_bytes(repo, expected, "UI/Retrace.entitlements"))
     require(all(isinstance(info.get(key), str) and info[key].strip() for key in USAGE) and
