@@ -11,6 +11,103 @@ import XCTest
 /// Runs the production dashboard against authored conversations without ordering a window or opening a device.
 @MainActor
 final class LiveTranscriptReadingViewTests: XCTestCase {
+    func testScrollingOneConversationPastQuietAudioReachesPreviousDay() async throws {
+        #if DEBUG
+        let db = DatabaseManager(databasePath: ":memory:")
+        try await db.initialize()
+        let connection = await db.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let now = Date().addingTimeInterval(-180)
+        let previousDay = now.addingTimeInterval(-86_400)
+        let prior = try await queries.insertTranscription(sessionID: nil, text: "The ferry leaves from the west pier.",
+            startTime: previousDay, endTime: previousDay.addingTimeInterval(10), source: .system,
+            confidence: nil, words: [], audioPath: "audio/earlier.m4a", transcriptionPass: 2)
+        for index in 1...60 {
+            let date = now.addingTimeInterval(-1_000 - Double(index) * 10)
+            _ = try await queries.insertRawBatch(startTime: date, endTime: date.addingTimeInterval(15),
+                source: .microphone, audioPath: "audio/quiet-\(index).m4a", audioSize: 100)
+        }
+        let phrases = [
+            "The last boat back is at six. Let's take that one.",
+            "I'll send the revised times to the group.",
+            "We have enough seats for everyone on the list.",
+            "(water running)",
+            "The students can leave their bags at the desk.",
+            "We should check the tide before we head out.",
+            "Can you bring the blue folder with the permission slips?",
+            "I'll collect the maps on my way in.",
+            "We can meet by the information desk.",
+            "We still have two families to call.",
+            "Let's confirm the arrangements this morning."
+        ]
+        for (index, words) in phrases.enumerated() {
+            let date = now.addingTimeInterval(-Double(index) * 10)
+            _ = try await queries.insertTranscription(sessionID: nil, text: words,
+                startTime: date, endTime: date.addingTimeInterval(15), source: .microphone, confidence: nil, words: [],
+                audioPath: "audio/recent-\(index).m4a", transcriptStatus: "pending", qualityFlags: AudioPreparationMetadata.windowedExcerpt)
+        }
+        let model = LiveContextWorkspaceModel(loadAudio: { scope, cursor, query in
+            try await queries.getContextPage(from: scope.start, to: scope.end, limit: 15, before: cursor, query: query)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readEntry: { try await queries.getContextEntry(id: $0) },
+           loadConversationPage: { scope, cursor in
+               try await queries.getConversationContextPage(from: scope.start, to: scope.end, before: cursor)
+           })
+        let evidence = EvidenceViewModel(client: .live(service: { throw EvidenceUnavailableReason.unsupported }))
+        let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+        let view = LiveContextWorkspaceView(model: model, evidence: evidence, playback: playback,
+            isActive: true, isRecording: true, validateScreen: { _ in false }, openEvidence: { _ in XCTFail() })
+        _ = NSApplication.shared
+        let controller = NSHostingController(rootView: view.padding(16).background(Color.retraceBackground)
+            .environment(\.colorScheme, .dark).environment(\.observesTranscriptControlActions, true))
+        let size = NSSize(width: 920, height: 430)
+        let window = HiddenTranscriptWindow(contentRect: .init(origin: .zero, size: size),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentViewController = controller
+        window.setContentSize(size)
+        defer {
+            XCTAssertFalse(window.isVisible)
+            model.setActive(false)
+            model.conversation.setActive(false)
+            window.contentViewController = nil
+            window.close()
+        }
+        model.setActive(true)
+        await model.refresh(forceAfterJoin: true)
+        let surface = ReadingSurface(host: controller.view)
+        try await surface.wait("recent excerpts are visible and scrollable") {
+            guard let scroll = surface.transcriptScroll, let document = scroll.documentView else { return false }
+            return model.presentationReady && model.conversationReading.savedCount == 10 &&
+                document.bounds.height > scroll.documentVisibleRect.height
+        }
+        let scroll = try XCTUnwrap(surface.transcriptScroll)
+        let document = try XCTUnwrap(scroll.documentView)
+        let recordingCursor = try XCTUnwrap(model.nextCursor)
+        let observer = try XCTUnwrap(surface.activeObserver)
+        try XCTUnwrap(observer.onScroll)()
+        let end = document.isFlipped ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
+        document.scroll(.init(x: 0, y: end))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await surface.wait("one scroll reaches the earlier day without pressing a load button") {
+            !model.loadingEarlierConversation && model.conversationReading.savedCount == 11 && surface.hasControl("live-return-to-live")
+        }
+        XCTAssertEqual(model.nextCursor, recordingCursor)
+        XCTAssertEqual(model.conversationReading.rows(live: []).last?.item?.recording?.id, prior)
+        XCTAssertFalse(model.canLoadEarlierConversation)
+        XCTAssertFalse(model.followingLive)
+        window.setContentSize(.init(width: 920, height: 930))
+        try await surface.wait("the previous day has retained its own playback action") {
+            surface.hasControl("live-play-recording:system:\(prior)")
+        }
+        try surface.exportIfRequested("conversation-across-quiet-day.png")
+        try surface.trigger("live-return-to-live", in: window)
+        try await surface.wait("the reader can resume following speech") { model.followingLive && model.canLoadEarlierConversation }
+        model.setActive(false)
+        try await db.close()
+        #endif
+    }
+
     func testConversationRevisesOneVisiblePassageAndPreservesReadingPosition() async throws {
         let now = Date()
         let calendar = Calendar.current
@@ -313,7 +410,10 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
             sampleCount: 96_000, sampleRate: 16_000, approximateOrigin: now)
         let (updates, writer) = AsyncStream<LiveTranscriptionSnapshot>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        writer.yield(ReadingFixture.snapshot("I can see the lighthouse.", source: .microphone, identity: identity, storeID: UUID()))
+        // Keep a distinct leading word for the full-window Vision check. A
+        // solitary capital I beside a numeric timestamp can be read as 1.
+        let utterance = "We can see the lighthouse."
+        writer.yield(ReadingFixture.snapshot(utterance, source: .microphone, identity: identity, storeID: UUID()))
         defer { writer.finish() }
         let live = LiveConversationModel(subscribe: { updates })
         let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in try await history.page() },
@@ -346,7 +446,8 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         try await surface.wait("live words despite an unavailable history page") { model.audioError != nil && surface.conversationRows.count == 1 }
         let failure = try surface.words()
         XCTAssertTrue(failure.contains("saved conversation could not be refreshed"), failure)
-        XCTAssertTrue(failure.contains("i can see the lighthouse"), failure)
+        XCTAssertEqual(model.conversationReading.rows(live: LiveConversationLine.conversation(in: live.snapshot)).first?.text, utterance)
+        XCTAssertTrue(failure.contains("we can see the lighthouse"), failure)
         let original = try XCTUnwrap(surface.conversationRows.first?.id)
         #if DEBUG
         await history.recover()
@@ -354,7 +455,8 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         try await surface.wait("the mounted retry button restores recorded words") { model.audioError == nil && surface.conversationRows.count == 2 }
         let recovered = try surface.words()
         XCTAssertTrue(recovered.contains("we reached the harbour"), recovered)
-        XCTAssertTrue(recovered.contains("i can see the lighthouse"), recovered)
+        XCTAssertEqual(model.conversationReading.rows(live: LiveConversationLine.conversation(in: live.snapshot)).first?.text, utterance)
+        XCTAssertTrue(recovered.contains("we can see the lighthouse"), recovered)
         XCTAssertEqual(surface.conversationRows.first?.id, original)
         XCTAssertFalse(recovered.contains("could not be refreshed"), recovered)
         #endif

@@ -298,7 +298,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     if passage.isLive {
                         Text("Live").font(.caption.weight(.medium)).foregroundStyle(Color.retraceSuccess)
                     } else if passage.isRecordingExcerpt {
-                        Text("Draft excerpt").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        Text("Draft excerpt").font(.callout).foregroundStyle(Color.retraceSecondary)
                             .help("These words cover part of the recording. Play the full audio or open Details to check progress.")
                     }
                 }
@@ -308,8 +308,9 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
             }
             HStack(alignment: .top, spacing: 12) {
                 Text(passage.startedAt, format: .dateTime.hour().minute().second())
-                    .monospacedDigit().font(.caption).foregroundStyle(.secondary)
-                    .fixedSize().frame(minWidth: 68, minHeight: 22, alignment: .leading)
+                    .monospacedDigit().font(.system(size: 12)).foregroundStyle(Color.retraceSecondary)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(width: 82, height: 22, alignment: .leading)
                     .accessibilityLabel(Text("\(speaker), \(passage.startedAt.formatted(date: .omitted, time: .standard))"))
                 if passage.isLive {
                     LiveDraftWords(text: passage.text, sourceName: speaker, traceID: passage.traceID, onPaint: model.painted)
