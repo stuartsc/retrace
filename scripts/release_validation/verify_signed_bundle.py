@@ -523,10 +523,11 @@ def main():
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
         native_updates = check_prior(repo, expected, a.installed, installed_before)
-    build = None
+    build_receipt_bytes = None
     if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, LIVE_RECOVERY_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
-        build = json.loads(a.clean_build_receipt.read_bytes())
+        build_receipt_bytes = a.clean_build_receipt.read_bytes()
+        build = json.loads(build_receipt_bytes)
         check_live_repair_build(build, expected, a.binary_sha256, sha(logs), native_updates["changedProductionSources"])
         if a.local_build_version == CONVERSATION_OVERLAP_BUILD:
             require(build.get("exit") == 0 and build.get("firstPartyArtifactsReused") is False
@@ -661,8 +662,8 @@ def main():
                 require(workers["manifestSHA256"] == native_updates["predecessorWorkerManifestSHA256"],
                         "The coverage repair changes the companion worker")
             receipt.update(packagingMethod="clean_optimised_swiftpm_build", **native_updates)
-            if build:
-                receipt["cleanBuildReceiptSHA256"] = digest(a.clean_build_receipt)
+            if build_receipt_bytes is not None:
+                receipt["cleanBuildReceiptSHA256"] = sha(build_receipt_bytes)
         check_freeze()
         require(installed_before == (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist")),
                 "Installed executable or plist changed concurrently")
