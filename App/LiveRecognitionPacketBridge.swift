@@ -1,9 +1,59 @@
 import Foundation
 import Shared
 
+/// Input diagnostics only. Never used to discard audio or to prove a recording is blank.
+/// Keep only positions and a timestamp. A silent room generally has non-zero floor noise.
+final class MicrophoneSignalMonitor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var previous: LiveAudioSampleIdentity?
+    private var firstZero: Int64 = 0
+    private var lastPacket: ContinuousClock.Instant?
+
+    var isFlat: Bool { isFlat(at: .now) }
+
+    func isFlat(at now: ContinuousClock.Instant) -> Bool {
+        lock.withLock {
+            guard let previous, let lastPacket, now >= lastPacket,
+                  now - lastPacket < .seconds(2) else { return false }
+            return previous.startSample + previous.sampleCount - firstZero >= Int64(previous.sampleRate) * 3
+        }
+    }
+
+    func observe(_ packet: CapturedAudio, at now: ContinuousClock.Instant = .now) {
+        guard packet.source == .microphone else { return }
+        guard let id = packet.sampleIdentity, id.isValid,
+              packet.channels == 1, packet.sampleRate == id.sampleRate,
+              packet.audioData.count == Int(id.sampleCount) * MemoryLayout<Int16>.size,
+              packet.audioData.withUnsafeBytes({ (bytes: UnsafeRawBufferPointer) in
+                  !bytes.contains(where: { $0 != 0 })
+              }) else {
+            reset()
+            return
+        }
+        lock.withLock {
+            if previous?.recordingGeneration != id.recordingGeneration ||
+                previous?.continuityID != id.continuityID ||
+                previous.map({ $0.startSample + $0.sampleCount }) != id.startSample ||
+                lastPacket.map({ now < $0 || now - $0 >= .seconds(2) }) != false {
+                firstZero = id.startSample
+            }
+            previous = id
+            lastPacket = now
+        }
+    }
+
+    func reset() {
+        lock.withLock {
+            previous = nil
+            lastPacket = nil
+        }
+    }
+}
+
 /// Capture hands off recognition before any echo analysis or native inference.
 /// Each track has its own capacity. Eligible packets retain capture arrival order.
 final class LiveRecognitionPacketBridge: @unchecked Sendable {
+    let microphoneSignal = MicrophoneSignalMonitor()
     enum Event {
         case reset
         case audio(CapturedAudio)
@@ -70,6 +120,7 @@ final class LiveRecognitionPacketBridge: @unchecked Sendable {
     }
 
     func finish() {
+        microphoneSignal.reset()
         lock.withLock { finished = true }
         signal.continuation.finish()
     }

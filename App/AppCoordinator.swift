@@ -1066,6 +1066,7 @@ public actor AppCoordinator {
     public func liveAudioHealth() async -> LiveAudioHealthSnapshot {
         var health = await services.liveAudioHealth()
         health.previewQueueDrops = recognitionBridge?.losses.counts ?? [:]
+        health.microphoneInputIsDigitallySilent = recognitionBridge?.microphoneSignal.isFlat == true
         return health
     }
 
@@ -2774,6 +2775,9 @@ public actor AppCoordinator {
             for await audio in sourceAudioStream {
                 if Task.isCancelled { break }
                 continuation.yield(audio)
+                // Check the original input even with previews off, before echo suppression
+                // or a dropped preview packet could be mistaken for a muted microphone.
+                previews.microphoneSignal.observe(audio)
                 if draftInput.needsPackets || markerInput?.needsPackets == true {
                     previewActive = true
                     previews.offer(audio)

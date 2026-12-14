@@ -11,6 +11,8 @@ public struct LiveAudioHealthSnapshot: Sendable, Equatable {
     public let pendingBySource: [AudioSource: Int]
     public let pendingCountsAreLowerBounds: Bool
     public var previewQueueDrops: [AudioSource: Int] = [:]
+    /// Sustained zero-valued PCM reaching speech recognition, independent of disk and queue health.
+    public var microphoneInputIsDigitallySilent: Bool = false
 
     public init(runtime: AudioCaptureRuntime? = nil, microphoneLastSavedAt: Date? = nil,
                 systemLastSavedAt: Date? = nil, recordingSaveFailures: Set<AudioSource> = [],
