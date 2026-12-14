@@ -315,7 +315,15 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def testLiveRecoveryPinsOnlyTheExactSignedPredecessorAndSuccessor(self):
         self.december_pair(recovery=True)
+        def write_signing_receipt(payload):
+            self.receipt_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+        write_signing_receipt(self.receipt)
+        self.enterContext(patch.object(installer, "LIVE_RECOVERY_SIGNING_RECEIPT_SHA256", installer.digest(self.receipt_path)))
         self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+        self.requireExchange()
+        self.prepare()
+        self.assertEqual(installer.read_receipt(self.recovery / "receipt.json"), self.receipt)
         hashes = self.receipt["changedProductionSourceSHA256"]
         first_path = self.receipt["changedProductionSources"][0]
         for change in (
@@ -325,10 +333,12 @@ class LiveReaderInstallTests(unittest.TestCase):
             {"packagedBinarySHA256": "5" * 64},
             {"changedProductionSourceSHA256": {}},
             {"changedProductionSourceSHA256": {**hashes, first_path: "incorrect"}},
+            {"changedProductionSourceSHA256": {**hashes, first_path: "b" * 64}},
+            {"cleanBuildReceiptSHA256": "8" * 64},
             {"changedProductionSources": self.receipt["changedProductionSources"][1:]},
             {"worker": {"manifestSHA256": "6" * 64}},
         ):
-            self.receipt_path.write_text(json.dumps({**self.receipt, **change}))
+            write_signing_receipt({**self.receipt, **change})
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):
                 installer.read_receipt(self.receipt_path)
 

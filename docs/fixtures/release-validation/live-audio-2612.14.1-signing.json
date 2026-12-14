@@ -1,0 +1,140 @@
+{
+  "arm64TextSectionSHA256": "0d8120b41e497da8fcb61997cf27a19c38c275d379c397f4e02ce4dc8f4725d3",
+  "bundleIdentifier": "io.retrace.app",
+  "candidateInfoPlistSHA256": "a707b3a5dcc95e6273a662bd1e74b829dd2542877c4b4d3d598a1feaa762cc45",
+  "candidateLaunched": false,
+  "changedProductionSourceSHA256": {
+    "App/AppCoordinator.swift": "28047ee26e8541d7c1a2d2c13d382884bf797224a475ba2a0529952db4332667",
+    "App/BackgroundProcessingGovernor.swift": "85ccb1e873de6e8b432041e6118447d060d6026020c06cf62e5503f6e42e2095",
+    "App/BackgroundTranscriptionService.swift": "98d6c35202de238a8a4708dfbcf6bab6a2cff5643363836dc89e59092a281603",
+    "App/LiveAudioContextReader.swift": "f992c3fc8538859123aebd9f9bb0a0f79b462bfb3b21640bad14472d6ea2516c",
+    "App/LiveRecognitionPacketBridge.swift": "dae3417dc3ae01b9e01d72c587e5c25559c608bafa9c7465fa164f6d9c7d47fb",
+    "App/ServiceContainer.swift": "b266ba9007b5b7de7390604b01b4f8b6a242bef13edceb931619cd2650ddf767",
+    "Capture/Audio/MicrophoneAudioCapture.swift": "a8d1509136ea9a45d48f0cb61aece97721a616b54ee03cb032796fb016d6374a",
+    "Capture/Audio/MicrophoneCaptureHardware.swift": "e8ecbfcf0f4c312e3de2e853bd022a37c8fec2849dcd98f66718985e026e8937",
+    "Database/Queries/AudioTranscriptionQueries.swift": "ba9d33b247dd5c5e8e014a30181cf38f3c2fc98f5a68e27c37aabac387ade311",
+    "Processing/Audio/AudioContextualRefinementManager.swift": "1f4831854255f8fbbdbb0c34b239c71b983bf6d031da6e845c147c6b6e3f8380",
+    "Processing/Audio/AudioRefinementManager.swift": "4eb396561b0e7b92f61c0493d37c07e86800b37f5f89dae90bdf65479fac9d69",
+    "Shared/Models/AudioPreparationStatus.swift": "03e5690b888c4ca0e5075aa9135c9b41b2c402f45575e59feb74bd5b74544582",
+    "Shared/Protocols/BackgroundProcessingProtocol.swift": "ebb9af5d5813789dc7b45ed9d6543b7f8eeead57817773861bf872ddf05352ba",
+    "UI/ViewModels/LiveContextWorkspaceModel.swift": "4766d581615a982d3a0c61c64d5dc7f15eec4b1dc42d473b6c6b1621a058ebcb",
+    "UI/Views/Dashboard/ConversationReadingView.swift": "48e7cb2c00b3a8ff837a885cd712cbdaa9f63f1536e2adfb1ed00338b5d47920",
+    "UI/Views/Dashboard/DashboardWindowController.swift": "39e0e679c190184d1a39030528c3ac34bac4374a365d569d27b4babb14fd9684",
+    "UI/Views/Settings/AudioSessionSettingsView.swift": "0ad40b7c01dfa0fa9b64bcb9bbe7c4287c3af094d8a8c6a04c90be462d13bcce",
+    "UI/Views/Settings/SettingsView.swift": "c891bda3c25bda1fa049e3621e9a2fca2c456e03b451c80908cdda35ea0a93dd"
+  },
+  "changedProductionSources": [
+    "App/AppCoordinator.swift",
+    "App/BackgroundProcessingGovernor.swift",
+    "App/BackgroundTranscriptionService.swift",
+    "App/LiveAudioContextReader.swift",
+    "App/LiveRecognitionPacketBridge.swift",
+    "App/ServiceContainer.swift",
+    "Capture/Audio/MicrophoneAudioCapture.swift",
+    "Capture/Audio/MicrophoneCaptureHardware.swift",
+    "Database/Queries/AudioTranscriptionQueries.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift",
+    "Shared/Models/AudioPreparationStatus.swift",
+    "Shared/Protocols/BackgroundProcessingProtocol.swift",
+    "UI/ViewModels/LiveContextWorkspaceModel.swift",
+    "UI/Views/Dashboard/ConversationReadingView.swift",
+    "UI/Views/Dashboard/DashboardWindowController.swift",
+    "UI/Views/Settings/AudioSessionSettingsView.swift",
+    "UI/Views/Settings/SettingsView.swift"
+  ],
+  "cleanBuildReceiptSHA256": "11b410afc2df2ff3fb059e8feb01a91e8e02beb72986d01b45163660f4cc6eae",
+  "compatiblePredecessorBuild": "2612.10.2",
+  "deepStrictAllArchitectures": true,
+  "developerIDTeam": "CC88WZ5SQ7",
+  "disposableBundleRemoved": false,
+  "entitlementKeys": [
+    "com.apple.security.automation.apple-events",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.device.audio-input",
+    "com.apple.security.device.screen-recording"
+  ],
+  "hardenedRuntime": true,
+  "installed": false,
+  "installedBuildAtPreparation": "2612.10.2",
+  "installedExecutableAndPlistUnchanged": true,
+  "installedExecutableAtPreparationSHA256": "9cd2536684963e229c0cdabcc4344c7fa2f5089238d4cbdfb1f973e75bc747d4",
+  "installedInfoPlistAtPreparationSHA256": "2d868752e32415eb8ee08c9a24d6a277291c8ae02ad1ae3830a879fd01f02e2d",
+  "installedSourceAtPreparation": "749a9628007a22ac03dd8fe4968d17f93c7cff54",
+  "legacySpeechUsageKey": false,
+  "localBuildVersion": "2612.14.1",
+  "matchesInstalledDesignatedRequirement": true,
+  "nonSystemLoadCommandsResolved": 21,
+  "observedUTC": "2026-12-14T04:49:54+00:00",
+  "optionalLivePreview": {
+    "defaultEnabled": true,
+    "defaultScope": "localFallbackDecoderWithUnmodifiedDecoderPreferences",
+    "explicitCPUChoicePreserved": true,
+    "licenseSHA256": "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d",
+    "modelBytes": 77694699,
+    "modelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+    "selectorSourceSHA256": "04aa5a8bb29530426d14efe024877e40dce1ba5429f309c59075c313fa7166d2"
+  },
+  "packageResources": {
+    "count": 16,
+    "iconSHA256": "c2dea512be229778a8e0f73ed360f5c344e174e3f2d5571d529be803b287a4cd",
+    "manifestSHA256": "af418c9f750de76ce87b50a57385c1ca79af25242d784b38040f07f51fdcd251",
+    "whisperLicenseSHA256": "e562a2ddfaf8280537795ac5ecd34e3012b6582a147ef69ba6a6a5c08c84757d"
+  },
+  "packagedBinarySHA256": "eb54a54ec7a4718ac1dddb8ba4eee2cf9c498dec9b63de4d66d8193b3f6f01be",
+  "packagingMethod": "clean_optimised_swiftpm_build",
+  "permittedRunpaths": [
+    "/usr/lib/swift",
+    "@executable_path/../Frameworks",
+    "@executable_path/../lib",
+    "@loader_path"
+  ],
+  "predecessorWorkerManifestSHA256": "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb",
+  "rawReleaseBinarySHA256": "5d7f9a124f7530a2b55a494a65c9be04ce35f9752121e9890e0285faa766d89e",
+  "releaseBuildLogSHA256": "f698ae64a17012d55d11e3d63eb2f76d5b316e7f408045043be7f9ef0508f9eb",
+  "removedVendorBuildRunpathCounts": {
+    "libggml-blas.dylib": 1,
+    "libggml-cpu.dylib": 1,
+    "libggml.dylib": 3
+  },
+  "retainedCandidate": true,
+  "runtimePermissionsQueried": false,
+  "sameMachineCodeAfterPackaging": true,
+  "schemaVersion": 1,
+  "scope": "Static packaging and signing of the real SwiftPM app. TCC grants, notarisation, UI and live device behaviour were not exercised.",
+  "signedEntitlementsMatchSource": true,
+  "sourceCommit": "7cf3a4896c71878c40dd0a2b9ed4abc630e5e588",
+  "sourceEntitlementsSHA256": "f8b7aa1d1b9668363582c72bf50a34467576c50b8867af5561ea7345a005d3e1",
+  "sourcePlistSHA256": "8598bee87c1426789146796f618e91cfdeeab4f7ad6b2795bddc09981c9db890",
+  "sparkle": {
+    "archiveSHA256": "995f913935fe903d50b3be5344fc52a638f56b39ef7984bf7a44244786d28638",
+    "revision": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "treeSHA256": "2a7d50ac57b70b6ef2148995c022e63f66bccf2b00c596d7014016f2e01b69ad",
+    "version": "2.8.1"
+  },
+  "storeBuildVersionAssigned": false,
+  "usageDescriptionKeys": [
+    "NSMicrophoneUsageDescription",
+    "NSScreenCaptureUsageDescription",
+    "NSAppleEventsUsageDescription"
+  ],
+  "versionFromSource": [
+    "0.7.6",
+    "8"
+  ],
+  "whisperInputSHA256": {
+    "libggml-base.dylib": "86ae45cafc861c92f939bb28215a446a401d2cee63b947eea175f7676db4c650",
+    "libggml-blas.dylib": "b7f54577a21aba5a37b22518f60f9bc3b1f4c9438c1876759330e58fa15bb490",
+    "libggml-cpu.dylib": "f17e57d4d4df1a34a06f3b204ae4c5f762860eee2f7846c56d1d033a2792e10c",
+    "libggml-metal.dylib": "8eeb9f3ce2933635eaf370b7f845599b42e1dd4c66609bf390af680987a18b95",
+    "libggml.dylib": "a611b8585b2afd0ea2b72c50968115cd8384075091ca6da34ea2a3fedd07c53f",
+    "libwhisper.1.dylib": "8afb4558cb047ffced1b58e063b13b943c076118fc9ca21baa15e4afeb2ac35a"
+  },
+  "worker": {
+    "manifestSHA256": "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb",
+    "runtimeLockSHA256": "b1f63aa1023502223f90d11cb140bbd0ac2638b7ff984ca870dc606a6deb86ad",
+    "verifiedFiles": 26,
+    "workerExecuted": false
+  }
+}

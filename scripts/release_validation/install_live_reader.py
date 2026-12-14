@@ -21,7 +21,7 @@ from verify_signed_bundle import (
     COVERAGE_DECODING, COVERAGE_SOURCES, LIVE_SCHEDULER_SOURCE, OVERLAP_READERS,
     LIVE_RECOVERY_BUILD, LIVE_RECOVERY_SOURCES,
     LIVE_REPAIR_BUILD, LIVE_REPAIR_PACKAGING, LIVE_REPAIR_REQUIRED, LIVE_REPAIR_SOURCES,
-    designated_requirement, digest, rename_exclusive, require, run, signature,
+    designated_requirement, digest, rename_exclusive, require, run, sha, signature,
 )
 
 
@@ -63,7 +63,12 @@ CONVERSATION_OVERLAP_RELEASES = {
                   "9cd2536684963e229c0cdabcc4344c7fa2f5089238d4cbdfb1f973e75bc747d4",
                   "2d868752e32415eb8ee08c9a24d6a277291c8ae02ad1ae3830a879fd01f02e2d"),
 }
-LIVE_RECOVERY_RELEASES = {}
+LIVE_RECOVERY_RELEASES = {
+    "2612.14.1": ("7cf3a4896c71878c40dd0a2b9ed4abc630e5e588",
+                  "eb54a54ec7a4718ac1dddb8ba4eee2cf9c498dec9b63de4d66d8193b3f6f01be",
+                  "a707b3a5dcc95e6273a662bd1e74b829dd2542877c4b4d3d598a1feaa762cc45"),
+}
+LIVE_RECOVERY_SIGNING_RECEIPT_SHA256 = "b39098e54fb14577c1f34c5edbf83d759418f31ba5e97d105ed30fc94b299535"
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -74,7 +79,8 @@ DATABASE_FILES = ("retrace.db", "retrace.db-wal", "retrace.db-journal")
 
 
 def read_receipt(path):
-    receipt = json.loads(path.read_bytes())
+    receipt_bytes = path.read_bytes()
+    receipt = json.loads(receipt_bytes)
     version = receipt.get("localBuildVersion")
     require(isinstance(version, str), "Missing verified release version")
     candidate = (receipt.get("sourceCommit"), receipt.get("packagedBinarySHA256"), receipt.get("candidateInfoPlistSHA256"))
@@ -106,7 +112,8 @@ def read_receipt(path):
                   and preview.get("explicitCPUChoicePreserved") is True)
         if version == LIVE_RECOVERY_BUILD:
             hashes = receipt.get("changedProductionSourceSHA256")
-            pinned = (pinned and isinstance(hashes, dict) and set(hashes) == LIVE_RECOVERY_SOURCES
+            pinned = (pinned and sha(receipt_bytes) == LIVE_RECOVERY_SIGNING_RECEIPT_SHA256
+                      and isinstance(hashes, dict) and set(hashes) == LIVE_RECOVERY_SOURCES
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values()))
     elif version in COVERAGE_RELEASES:
         sources = receipt.get("changedProductionSources")
