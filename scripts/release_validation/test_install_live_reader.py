@@ -76,8 +76,11 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.receipt_path.write_text(json.dumps(self.receipt))
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
-    def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None):
-        if recovery:
+    def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=False):
+        if scroll:
+            older, newer = installer.LIVE_RECOVERY_FOLLOW_UP_BUILD, installer.READER_SCROLL_BUILD
+            old_pins, new_pins = installer.LIVE_RECOVERY_RELEASES, installer.READER_SCROLL_RELEASES
+        elif recovery:
             older, newer = installer.CONVERSATION_OVERLAP_BUILD, recovery
             old_pins, new_pins = installer.CONVERSATION_OVERLAP_RELEASES, installer.LIVE_RECOVERY_RELEASES
         elif overlap:
@@ -109,13 +112,13 @@ class LiveReaderInstallTests(unittest.TestCase):
                             installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
                             installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
                             candidateInfoPlistSHA256=new[2])
-        if coverage or live_repair or overlap or recovery:
+        if coverage or live_repair or overlap or recovery or scroll:
             worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
             self.receipt.update(compatiblePredecessorBuild=older,
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
-            if recovery:
-                sources = installer.LIVE_RECOVERY_SOURCES
+            if recovery or scroll:
+                sources = installer.READER_SCROLL_SOURCES if scroll else installer.LIVE_RECOVERY_SOURCES
                 self.receipt.update(packagingMethod=installer.LIVE_REPAIR_PACKAGING, cleanBuildReceiptSHA256="7" * 64,
                                     changedProductionSources=sorted(sources),
                                     changedProductionSourceSHA256={path: "a" * 64 for path in sources})
@@ -315,6 +318,27 @@ class LiveReaderInstallTests(unittest.TestCase):
             self.receipt_path.write_text(json.dumps({**self.receipt, **change}))
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):
                 installer.read_receipt(self.receipt_path)
+
+    def testConversationScrollingRequiresThePinnedReceiptAndExactSignedPredecessor(self):
+        self.december_pair(scroll=True)
+        version = installer.READER_SCROLL_BUILD
+        with self.assertRaisesRegex(ValueError, "verified"):
+            installer.read_receipt(self.receipt_path)
+        with patch.dict(installer.READER_SCROLL_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
+            self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+            self.receipt_path.write_text(self.receipt_path.read_text() + "\n")
+            with self.assertRaisesRegex(ValueError, "verified"):
+                installer.read_receipt(self.receipt_path)
+        for change in (
+            {"installedBuildAtPreparation": LIVE_RECOVERY_BUILD},
+            {"installedExecutableAtPreparationSHA256": "4" * 64},
+            {"changedProductionSourceSHA256": {}},
+            {"changedProductionSources": self.receipt["changedProductionSources"][1:]},
+        ):
+            self.receipt_path.write_text(json.dumps({**self.receipt, **change}))
+            with patch.dict(installer.READER_SCROLL_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
 
     def testLiveRecoveryPinsOnlyTheExactSignedPredecessorAndSuccessor(self):
         self.december_pair(recovery=LIVE_RECOVERY_BUILD)

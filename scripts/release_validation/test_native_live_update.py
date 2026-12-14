@@ -4,12 +4,23 @@ from unittest.mock import patch
 from verify_signed_bundle import (
     CONVERSATION_OVERLAP_SOURCES, COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
     LIVE_RECOVERY_SOURCES, check_live_recovery_build, check_live_recovery_follow_up_predecessor,
+    READER_SCROLL_SOURCES, reader_scroll_update_sources,
     combined_reader_changes, conversation_overlap_update_sources,
     coverage_update_sources, latency_update_sources, live_recovery_update_sources, live_repair_update_sources,
 )
 
 
 class NativeLiveUpdateTests(unittest.TestCase):
+    def testConversationScrollingRequiresTheExactReaderAndQueryChanges(self):
+        sources = sorted(READER_SCROLL_SOURCES)
+        self.assertEqual(reader_scroll_update_sources(sources + ["App/Tests/Reader.swift", "docs/rollback.md"]), sources)
+        for changes in (sources[:-1], sources + ["Database/Migrations/V99.swift"],
+                        sources + ["Capture/Audio/MicrophoneAudioCapture.swift"],
+                        sources + ["App/AudioPrivacyController.swift"], sources + ["Package.resolved"],
+                        sources + ["scripts/audio_worker/worker.py"], sources + ["UI/Retrace.entitlements"]):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "exact reviewed reader scope"):
+                reader_scroll_update_sources(changes)
+
     def testLiveRepairPreservesTheCaptureAndStorageContract(self):
         expected = sorted(LIVE_REPAIR_REQUIRED | {"App/LiveTranscriptionController.swift"})
         self.assertEqual(live_repair_update_sources([*expected, "App/Tests/LiveConversationStreamingTests.swift"]), expected)
