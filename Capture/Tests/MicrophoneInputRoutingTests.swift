@@ -7,6 +7,54 @@ import Shared
 /// Only device enumeration and session calls are controlled. Routing, stream
 /// ownership, CoreMedia PCM buffers and native resampling are the production path.
 final class MicrophoneInputRoutingTests: XCTestCase {
+    func testPreferredInputStaysExactAcrossMissingDeviceDefaultChangesAndRestart() async throws {
+        let hardware = RoutingHardware()
+        let preference = RoutingPreference(MicrophoneInputDevice.studio.uid)
+        let capture = MicrophoneAudioCapture(config: .default, hardware: hardware, preferredInputUID: { preference.uid })
+        try await capture.startCapture()
+        let missing = await capture.runtimeState()
+        let missingFacts = await hardware.facts
+        XCTAssertEqual(missing, .unavailable)
+        XCTAssertEqual(missingFacts.starts, 0)
+        XCTAssertEqual(missingFacts.reads, 0, "An unavailable preferred UID must not consult the macOS default")
+
+        let connected = expectation(description: "The selected device reconnects")
+        await hardware.setPreferred(.studio, onAttach: { connected.fulfill() })
+        await hardware.signalDeviceChange(uid: MicrophoneInputDevice.studio.uid)
+        await fulfillment(of: [connected], timeout: 1)
+
+        let defaultChanged = expectation(description: "Default change revalidates the selected device")
+        await hardware.setDefault(.builtIn)
+        await hardware.onNextPreferredRead { defaultChanged.fulfill() }
+        await hardware.signalChange()
+        await fulfillment(of: [defaultChanged], timeout: 1)
+        let stillSelected = await hardware.facts
+        XCTAssertEqual(stillSelected.attached, ["studio"])
+        XCTAssertEqual(stillSelected.reads, 0)
+
+        await capture.stopCapture()
+        try await capture.startCapture()
+        let afterRestart = await hardware.facts
+        XCTAssertEqual(afterRestart.attached, ["studio", "studio"])
+
+        let disconnected = expectation(description: "The missing preferred route is detached")
+        await hardware.setPreferred(nil, onDetach: { disconnected.fulfill() })
+        await hardware.signalDeviceChange(uid: MicrophoneInputDevice.studio.uid)
+        await fulfillment(of: [disconnected], timeout: 1)
+        let disconnectedState = await capture.runtimeState()
+        XCTAssertEqual(disconnectedState, .unavailable)
+
+        let choseDefault = expectation(description: "Explicitly returning to system default connects it")
+        await hardware.setDefault(.builtIn, onAttach: { choseDefault.fulfill() })
+        preference.set(nil)
+        await hardware.signalChange()
+        await fulfillment(of: [choseDefault], timeout: 1)
+        await capture.stopCapture()
+        let facts = await hardware.facts
+        XCTAssertEqual(facts.attached, ["studio", "studio", "built-in"])
+        XCTAssertEqual(facts.starts, 2, "Selecting an input in the open session does not restart it")
+    }
+
     func testDefaultChangeKeepsStreamAndDrainsEachNativeFormatExactlyOnce() async throws {
         let hardware = RoutingHardware()
         let capture = MicrophoneAudioCapture(config: .default, hardware: hardware)
@@ -558,6 +606,8 @@ private actor RoutingHardware: MicrophoneCaptureHardware {
     var facts = Facts()
     var currentDelegate: MicAudioDelegate?
     private var selected: MicrophoneInputDevice? = .builtIn
+    private var preferred: MicrophoneInputDevice?
+    private var nextPreferredRead: (@Sendable () -> Void)?
     private var observation: RoutingObservation?
     private var oldObservation: RoutingObservation?
     private var running = false
@@ -584,6 +634,10 @@ private actor RoutingHardware: MicrophoneCaptureHardware {
         if failRead { failRead = false; throw AudioCaptureError.invalidConfiguration("Authored default-read failure") }
         if let gate = readGate { readGate = nil; readEntered?(); readEntered = nil; await gate.wait() }
         return selected
+    }
+    func input(uid: String) async -> MicrophoneInputDevice? {
+        let callback = nextPreferredRead; nextPreferredRead = nil; callback?()
+        return preferred?.uid == uid ? preferred : nil
     }
     func attach(_ input: MicrophoneInputDevice, delegate: MicAudioDelegate) async throws {
         facts.attachAttempts.append(input.uid)
@@ -619,6 +673,11 @@ private actor RoutingHardware: MicrophoneCaptureHardware {
                     onDetach: (@Sendable () -> Void)? = nil) {
         selected = input; attachCallback = onAttach; detachCallback = onDetach
     }
+    func setPreferred(_ input: MicrophoneInputDevice?, onAttach: (@Sendable () -> Void)? = nil,
+                      onDetach: (@Sendable () -> Void)? = nil) {
+        preferred = input; attachCallback = onAttach; detachCallback = onDetach
+    }
+    func onNextPreferredRead(_ callback: @escaping @Sendable () -> Void) { nextPreferredRead = callback }
     func signalChange(reconnect: Bool = false) { observation?.events.signal(reconnect: reconnect) }
     func signalBurst(count: Int) { for _ in 0..<count { observation?.events.signal() } }
     func signalDeviceChange(uid: String) { observation?.events.signalDeviceChange(uid: uid) }
@@ -634,4 +693,13 @@ private actor RoutingHardware: MicrophoneCaptureHardware {
     func holdNextAttach(_ gate: RoutingGate, entered: @escaping @Sendable () -> Void) { attachGate = gate; attachEntered = entered }
     func holdNextStart(_ gate: RoutingGate, entered: @escaping @Sendable () -> Void) { startGate = gate; startEntered = entered }
     func holdNextStop(_ gate: RoutingGate, entered: @escaping @Sendable () -> Void) { stopGate = gate; stopEntered = entered }
+}
+
+private final class RoutingPreference: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+
+    init(_ uid: String?) { value = uid }
+    var uid: String? { lock.withLock { value } }
+    func set(_ uid: String?) { lock.withLock { value = uid } }
 }

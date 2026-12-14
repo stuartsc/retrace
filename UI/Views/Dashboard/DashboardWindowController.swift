@@ -242,6 +242,12 @@ public class DashboardWindowController: NSObject {
         show()
     }
 
+    public func showAudioSettings() {
+        navigation.openSettings(tab: .audio, scrollTargetID: SettingsView.microphoneInputTargetID)
+        notificationCenter.post(name: .openSettings, object: self)
+        show()
+    }
+
     /// Toggle between settings and dashboard views
     /// If on dashboard or window not visible: show settings
     /// If on settings: go back to dashboard

@@ -1,4 +1,5 @@
 import App
+import Capture
 import Shared
 import SwiftUI
 
@@ -8,17 +9,21 @@ struct AudioSessionSettingsView: View {
     private let session: @Sendable () async throws -> AudioSessionOwner
     private let readMeetingConsent: @Sendable () async -> Bool
     private let writeMeetingConsent: @Sendable (Bool) async throws -> Void
+    private let readMicrophoneInputs: (@Sendable () async -> MicrophoneInputPreference.AvailableInputs)?
     @AppStorage(AudioBlankStoragePolicy.enabledSinceKey, store: UserDefaults(suiteName: "io.retrace.app")) private var blankStorageSince: Double = 0
     @State private var meetingConsent: Bool?
     @State private var refreshID = UUID()
     @State private var snapshot: AudioSessionSnapshot?
     @State private var busy = false
     @State private var message: String?
+    @State private var microphoneInputs: MicrophoneInputPreference.AvailableInputs?
+    @State private var preferredInputUID: String?
 
     init(coordinator: AppCoordinator) {
         session = { try await coordinator.audioSession() }
         readMeetingConsent = { await coordinator.meetingAudioConsent() }
         writeMeetingConsent = { try await coordinator.setMeetingAudioConsent($0) }
+        readMicrophoneInputs = { await MicrophoneInputPreference.availableInputs() }
     }
 
     #if DEBUG
@@ -29,6 +34,7 @@ struct AudioSessionSettingsView: View {
         self.session = session
         self.readMeetingConsent = readMeetingConsent
         self.writeMeetingConsent = writeMeetingConsent
+        readMicrophoneInputs = nil
     }
     #endif
 
@@ -45,6 +51,7 @@ struct AudioSessionSettingsView: View {
                 Text("Microphone: \(label(snapshot.runtime.microphone.state)) · Session: \(label(snapshot.phase))")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if let microphoneInputs { microphonePicker(microphoneInputs) }
             Divider()
             Toggle("Record Mac audio", isOn: Binding(
                 get: { snapshot?.configured?.systemAudioEnabled ?? false },
@@ -85,12 +92,42 @@ struct AudioSessionSettingsView: View {
         }
     }
 
+    private func microphonePicker(_ inputs: MicrophoneInputPreference.AvailableInputs) -> some View {
+        let defaultName = inputs.devices.first(where: { $0.id == inputs.defaultUID })?.name
+        let missing = preferredInputUID.map { uid in !inputs.devices.contains(where: { $0.id == uid }) } == true
+        return VStack(alignment: .leading, spacing: 5) {
+            Picker("Microphone input", selection: Binding(get: { preferredInputUID }, set: { uid in
+                preferredInputUID = uid
+                MicrophoneInputPreference.select(uid)
+            })) {
+                Text(defaultName.map { "System default (\($0))" } ?? "System default").tag(nil as String?)
+                ForEach(inputs.devices) { input in Text(input.name).tag(Optional(input.id)) }
+                if missing { Text("Selected microphone unavailable").tag(preferredInputUID) }
+            }
+            .accessibilityIdentifier("settings-microphone-input")
+            Text(missing
+                 ? "Reconnect the selected microphone or choose another input to resume recording."
+                 : "This choice applies only to Retrace. You can change it while recording.")
+                .font(.caption).foregroundStyle(missing ? Color.retraceWarning : .secondary)
+            if snapshot?.runtime.microphone.state == .failed {
+                Text("If the input remains unavailable after you choose it, pause and resume recording.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     @MainActor private func refresh() async {
         let id = UUID()
         refreshID = id
+        let readInputs = readMicrophoneInputs
+        async let inputs = readInputs?()
         let consent = await readMeetingConsent()
         guard !Task.isCancelled, id == refreshID else { return }
         meetingConsent = consent
+        if let available = await inputs, !Task.isCancelled, id == refreshID {
+            microphoneInputs = available
+            preferredInputUID = MicrophoneInputPreference.selectedUID
+        }
         do {
             let value = try await session().snapshot()
             guard !Task.isCancelled, id == refreshID else { return }

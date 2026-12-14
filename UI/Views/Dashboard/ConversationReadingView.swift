@@ -35,6 +35,20 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
             Divider()
             if active {
                 feedback().font(.callout).padding(.horizontal, 24)
+                if let microphoneNotice {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(microphoneNotice.title, systemImage: "mic.slash")
+                            .font(.callout.weight(.medium)).foregroundStyle(Color.retraceWarning)
+                        Text(microphoneNotice.detail).font(.callout).foregroundStyle(.secondary)
+                        LiveTranscriptButton("live-microphone-settings") {
+                            DashboardWindowController.shared.showAudioSettings()
+                        } label: { Text("Open Audio Settings") }
+                        .buttonStyle(.borderless).font(.callout)
+                    }
+                    .frame(maxWidth: 780, alignment: .leading)
+                    .padding(.horizontal, 24).padding(.top, 10)
+                    .frame(maxWidth: .infinity)
+                }
                 if recording && workspace.range != .custom && model.snapshot?.enabled == false {
                     HStack(spacing: 9) {
                         Label("Live preview off", systemImage: "waveform.slash")
@@ -109,16 +123,34 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
             return "\(LiveSourcePresentation.name(source)) audio could not be saved"
         }
         if recording, let capture = model.health?.runtime {
-            for (source, runtime) in [(AudioSource.microphone, capture.microphone), (.system, capture.systemAudio)] {
-                switch runtime.state {
-                case .permissionDenied: return "\(LiveSourcePresentation.name(source)) permission is needed"
-                case .failed, .unavailable: return "\(LiveSourcePresentation.name(source)) capture is unavailable"
-                default: continue
-                }
+            switch capture.systemAudio.state {
+            case .permissionDenied: return "Mac audio permission is needed"
+            case .failed, .unavailable: return "Mac audio capture is unavailable"
+            default: break
             }
         }
         if model.health?.qualityWorkerNeedsAttention == true { return "Transcription needs attention" }
         return nil
+    }
+
+    private var microphoneNotice: (title: String, detail: String)? {
+        guard recording, let health = model.health, let microphone = health.runtime?.microphone else { return nil }
+        switch microphone.state {
+        case .running where health.microphoneInputIsDigitallySilent:
+            return ("No microphone signal", "The current input has been sending a flat signal. Check its mute switch or choose another microphone.")
+        case .disabled:
+            return ("Microphone recording is off", "Turn it on in Audio Settings to record your microphone.")
+        case .mutedForMeeting:
+            return ("Microphone muted during this meeting", "Check your audio recording settings if you expect microphone audio.")
+        case .unavailable:
+            return ("Microphone input unavailable", "Reconnect your microphone or choose another input.")
+        case .failed:
+            return ("Microphone capture could not start", "Check the selected input in Audio Settings.")
+        case .permissionDenied:
+            return ("Microphone permission is needed", "Allow Retrace to use the microphone in macOS System Settings.")
+        default:
+            return nil
+        }
     }
 
     @ViewBuilder private var emptyConversation: some View {

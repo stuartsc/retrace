@@ -85,6 +85,14 @@ final class DashboardSettingsRoutingTests: XCTestCase {
         XCTAssertEqual(fixture.windowCreationCount, 1)
     }
 
+    func testAudioSettingsActionOpensTheInputChooserSection() async {
+        let fixture = SettingsRoutingWindowFixture()
+        defer { fixture.close() }
+        fixture.controller.showAudioSettings()
+        fixture.mountContent()
+        await assertRendered("settings:Audio:settings.microphoneInput", in: fixture)
+    }
+
     func testRealSettingsMenuActionOpensAndRepeatedActionsStayInSettings() async {
         let fixture = SettingsRoutingWindowFixture()
         defer { fixture.close() }

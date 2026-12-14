@@ -10,10 +10,51 @@ struct MicrophoneInputDevice: Equatable, Sendable {
     let channels: Int
 }
 
+/// Retrace's input choice. Never writes the Core Audio default device.
+public enum MicrophoneInputPreference {
+    public struct Input: Identifiable, Sendable {
+        public let id: String
+        public let name: String
+    }
+
+    public struct AvailableInputs: Sendable {
+        public let devices: [Input]
+        public let defaultUID: String?
+    }
+
+    static let didChange = Notification.Name("retrace.microphoneInputPreferenceChanged")
+    private static let key = "retrace.audio.preferredMicrophoneUID"
+    private static var defaults: UserDefaults { UserDefaults(suiteName: "io.retrace.app") ?? .standard }
+
+    public static var selectedUID: String? { defaults.string(forKey: key) }
+
+    public static func select(_ uid: String?) {
+        guard selectedUID != uid else { return }
+        if let uid { defaults.set(uid, forKey: key) }
+        else { defaults.removeObject(forKey: key) }
+        NotificationCenter.default.post(name: didChange, object: nil)
+    }
+
+    public static func availableInputs() async -> AvailableInputs {
+        await Task.detached(priority: .utility) {
+            // Keep the older enumeration API so macOS 13 can list USB,
+            // Bluetooth, built-in and virtual AVCapture audio devices alike.
+            let devices = AVCaptureDevice.devices(for: .audio).filter(\.isConnected)
+                .map { Input(id: $0.uniqueID, name: $0.localizedName) }
+                .sorted { lhs, rhs in
+                    if lhs.name == rhs.name { return lhs.id < rhs.id }
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                }
+            return AvailableInputs(devices: devices, defaultUID: try? NativeMicrophoneCaptureHardware.defaultUID())
+        }.value
+    }
+}
+
 /// The external device boundary. Capture ownership and PCM conversion remain in
 /// MicrophoneAudioCapture; all native session operations use one background queue.
 protocol MicrophoneCaptureHardware: Sendable {
     func defaultInput() async throws -> MicrophoneInputDevice?
+    func input(uid: String) async -> MicrophoneInputDevice?
     func attach(_ input: MicrophoneInputDevice, delegate: MicAudioDelegate) async throws
     func detach() async
     func startRunning() async
@@ -93,30 +134,38 @@ final class NativeMicrophoneCaptureHardware: MicrophoneCaptureHardware, @uncheck
 
     func defaultInput() async throws -> MicrophoneInputDevice? {
         try await perform {
-            var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            var deviceID = AudioDeviceID(kAudioObjectUnknown)
-            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-            guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
-                                             &size, &deviceID) == noErr else {
-                throw AudioCaptureError.invalidConfiguration("Default microphone lookup failed")
-            }
-            guard deviceID != kAudioObjectUnknown else { return nil }
-            address.mSelector = kAudioDevicePropertyDeviceUID
-            // CoreAudio returns a retained CFString for DeviceUID (AudioHardwareBase.h).
-            // Receive the C-owned pointer explicitly, then transfer its retain to ARC.
-            var result: Unmanaged<CFString>?
-            size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            let status = withUnsafeMutablePointer(to: &result) { pointer in
-                AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, UnsafeMutableRawPointer(pointer))
-            }
-            guard status == noErr, let uid = result?.takeRetainedValue(),
-                  let device = AVCaptureDevice(uniqueID: uid as String),
-                  device.hasMediaType(.audio), device.isConnected else { return nil }
-            let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(device.activeFormat.formatDescription)?.pointee
-            return MicrophoneInputDevice(uid: uid as String, sampleRate: asbd?.mSampleRate ?? 0,
-                                         channels: Int(asbd?.mChannelsPerFrame ?? 0))
+            guard let uid = try Self.defaultUID() else { return nil }
+            return Self.device(uid: uid)
         }
+    }
+
+    func input(uid: String) async -> MicrophoneInputDevice? { await perform { Self.device(uid: uid) } }
+
+    static func defaultUID() throws -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+                                         &size, &deviceID) == noErr else {
+            throw AudioCaptureError.invalidConfiguration("Default microphone lookup failed")
+        }
+        guard deviceID != kAudioObjectUnknown else { return nil }
+        address.mSelector = kAudioDevicePropertyDeviceUID
+        // CoreAudio's DeviceUID is a retained CFString.
+        var result: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &result) { pointer in
+            AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, UnsafeMutableRawPointer(pointer))
+        }
+        guard status == noErr, let uid = result?.takeRetainedValue() else { return nil }
+        return uid as String
+    }
+
+    private static func device(uid: String) -> MicrophoneInputDevice? {
+        guard let device = AVCaptureDevice(uniqueID: uid), device.hasMediaType(.audio), device.isConnected else { return nil }
+        let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(device.activeFormat.formatDescription)?.pointee
+        return .init(uid: uid, sampleRate: asbd?.mSampleRate ?? 0, channels: Int(asbd?.mChannelsPerFrame ?? 0))
     }
 
     func attach(_ input: MicrophoneInputDevice, delegate: MicAudioDelegate) async throws {
@@ -215,6 +264,8 @@ private final class NativeMicrophoneInputObservation: MicrophoneInputObservation
             events.finish()
             throw AudioCaptureError.captureSessionFailed("Default microphone observer registration failed (\(status))")
         }
+        tokens.append(NotificationCenter.default.addObserver(forName: MicrophoneInputPreference.didChange,
+                                                               object: nil, queue: nil) { _ in events.signal() })
         for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
             tokens.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { notification in
                 guard let device = notification.object as? AVCaptureDevice, device.hasMediaType(.audio) else { return }

@@ -10,6 +10,7 @@ public actor MicrophoneAudioCapture {
 
     nonisolated let losses = AudioCaptureLossLog(stage: .sourceQueue)
     private let hardware: any MicrophoneCaptureHardware
+    private let preferredInputUID: @Sendable () -> String?
     private var delegate: MicAudioDelegate?
     private var selectedInput: MicrophoneInputDevice?
     private var selectedRouteInSession = false
@@ -27,11 +28,14 @@ public actor MicrophoneAudioCapture {
     public init(config: AudioCaptureConfig) {
         self.config = config
         self.hardware = NativeMicrophoneCaptureHardware()
+        self.preferredInputUID = { MicrophoneInputPreference.selectedUID }
     }
 
-    init(config: AudioCaptureConfig, hardware: any MicrophoneCaptureHardware) {
+    init(config: AudioCaptureConfig, hardware: any MicrophoneCaptureHardware,
+         preferredInputUID: @escaping @Sendable () -> String? = { nil }) {
         self.config = config
         self.hardware = hardware
+        self.preferredInputUID = preferredInputUID
     }
 
     // MARK: - Permission
@@ -75,7 +79,7 @@ public actor MicrophoneAudioCapture {
         try Task.checkCancellation()
         guard stopRevision == requestedAtStopRevision else { throw CancellationError() }
         if let starting { try await starting.value; return }
-        guard !isRunning else { return }
+        guard generation == nil else { return }
         _ = await audioStream
         let id = UUID()
         generation = id
@@ -101,24 +105,44 @@ public actor MicrophoneAudioCapture {
         do { try checkGeneration(id) }
         catch { await observation.stop(); throw error }
         self.observation = observation
-        try await selectDefaultInput(generation: id, reconnect: false, required: true)
+        do {
+            try await selectInput(generation: id, reconnect: false, requireDefault: true)
+            try await startNativeInputIfNeeded(generation: id)
+        } catch {
+            try checkGeneration(id)
+            guard preferredInputUID() != nil else { throw error }
+            Log.warning("[MicrophoneAudioCapture] Preferred input could not start; waiting for a device change", category: .capture)
+        }
         try checkGeneration(id)
+        let events = observation.events
+        routing = Task { [weak self] in
+            for await _ in events.stream {
+                guard !Task.isCancelled else { break }
+                await self?.refreshInput(generation: id, reconnect: events.takeReconnectRequest())
+            }
+        }
+    }
+
+    private func startNativeInputIfNeeded(generation id: UUID) async throws {
+        try checkGeneration(id)
+        // A saved microphone can be absent on launch. Keep its stream and
+        // observer alive without opening some other input or an empty session.
+        guard selectedInput != nil else { return }
+        let runningBefore = await hardware.isRunning()
+        try checkGeneration(id)
+        if runningBefore { isRunning = true; return }
+        isRunning = false
         await hardware.startRunning()
         try checkGeneration(id)
         let running = await hardware.isRunning()
         try checkGeneration(id)
         guard running else {
+            await detachCurrentInput()
+            try checkGeneration(id)
             throw AudioCaptureError.captureSessionFailed("Microphone capture session did not start")
         }
         isRunning = true
-        let events = observation.events
-        routing = Task { [weak self] in
-            for await _ in events.stream {
-                guard !Task.isCancelled else { break }
-                await self?.refreshDefaultInput(generation: id, reconnect: events.takeReconnectRequest())
-            }
-        }
-        Log.info("[MicrophoneAudioCapture] Microphone session running; following default input", category: .capture)
+        Log.info("[MicrophoneAudioCapture] Microphone session running", category: .capture)
     }
 
     private func checkGeneration(_ id: UUID) throws {
@@ -126,18 +150,25 @@ public actor MicrophoneAudioCapture {
         guard generation == id else { throw CancellationError() }
     }
 
-    private func refreshDefaultInput(generation id: UUID, reconnect: Bool) async {
-        do { try await selectDefaultInput(generation: id, reconnect: reconnect, required: false) }
+    private func refreshInput(generation id: UUID, reconnect: Bool) async {
+        do {
+            try await selectInput(generation: id, reconnect: reconnect, requireDefault: false)
+            try await startNativeInputIfNeeded(generation: id)
+        }
         catch is CancellationError { /* Stop owns final session teardown. */ }
         catch {
-            Log.warning("[MicrophoneAudioCapture] Default input unavailable; waiting for a device change", category: .capture)
+            Log.warning("[MicrophoneAudioCapture] Input unavailable; waiting for a device change", category: .capture)
         }
     }
 
-    private func selectDefaultInput(generation id: UUID, reconnect: Bool, required: Bool) async throws {
+    private func selectInput(generation id: UUID, reconnect: Bool, requireDefault: Bool) async throws {
         try checkGeneration(id)
+        let preferredUID = preferredInputUID()
         let input: MicrophoneInputDevice?
-        do { input = try await hardware.defaultInput() }
+        do {
+            if let preferredUID { input = await hardware.input(uid: preferredUID) }
+            else { input = try await hardware.defaultInput() }
+        }
         catch {
             try checkGeneration(id)
             await detachCurrentInput()
@@ -145,13 +176,15 @@ public actor MicrophoneAudioCapture {
             throw error
         }
         try checkGeneration(id)
+        guard preferredUID == preferredInputUID() else { return }
         if let input, selectedInput?.uid == input.uid, !reconnect { return }
 
         await detachCurrentInput()
         try checkGeneration(id)
+        guard preferredUID == preferredInputUID() else { return }
         guard let input else {
-            Log.warning("[MicrophoneAudioCapture] Default input unavailable; waiting for a device change", category: .capture)
-            if required { throw AudioCaptureError.invalidConfiguration("No audio input device available") }
+            Log.warning("[MicrophoneAudioCapture] Input unavailable; waiting for a device change", category: .capture)
+            if preferredUID == nil, requireDefault { throw AudioCaptureError.invalidConfiguration("No audio input device available") }
             return
         }
         guard let continuation = audioContinuation else { throw CancellationError() }
@@ -162,9 +195,10 @@ public actor MicrophoneAudioCapture {
         do {
             try await hardware.attach(input, delegate: next)
             try checkGeneration(id)
+            guard preferredUID == preferredInputUID() else { await detachCurrentInput(); return }
             selectedInput = input
             selectedRouteInSession = true
-            Log.info("[MicrophoneAudioCapture] Default microphone input connected", category: .capture)
+            Log.info("[MicrophoneAudioCapture] Microphone input connected", category: .capture)
         } catch {
             next.stopAcceptingSamples()
             await detachCurrentInput()

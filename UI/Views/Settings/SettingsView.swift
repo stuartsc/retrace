@@ -458,6 +458,7 @@ public struct SettingsView: View {
     private let settingsMinWidth: CGFloat = 760
     static let pauseReminderIntervalTargetID = "settings.pauseReminderInterval"
     static let voiceMarkersTargetID = "settings.voiceMarkers"
+    static let microphoneInputTargetID = "settings.microphoneInput"
     private static let pauseReminderCardAnchorID = "settings.pauseReminderCard"
     static let timelineScrollOrientationTargetID = "settings.timelineScrollOrientation"
     private static let timelineScrollOrientationAnchorID = "settings.timelineScrollOrientationAnchor"
@@ -860,7 +861,7 @@ public struct SettingsView: View {
 
     private func requestNavigation(to targetID: String) {
         switch targetID {
-        case Self.voiceMarkersTargetID:
+        case Self.voiceMarkersTargetID, Self.microphoneInputTargetID:
             selectedTab = .audio
         case Self.pauseReminderIntervalTargetID:
             selectedTab = .capture
@@ -889,7 +890,7 @@ public struct SettingsView: View {
 
         // Ensure tab content is visible before scrolling to a row inside it.
         switch targetID {
-        case Self.voiceMarkersTargetID:
+        case Self.voiceMarkersTargetID, Self.microphoneInputTargetID:
             guard selectedTab == .audio else { return }
         case Self.pauseReminderIntervalTargetID:
             guard selectedTab == .capture else { return }
@@ -906,8 +907,8 @@ public struct SettingsView: View {
 
         let anchorID: String
         switch targetID {
-        case Self.voiceMarkersTargetID:
-            anchorID = Self.voiceMarkersTargetID
+        case Self.voiceMarkersTargetID, Self.microphoneInputTargetID:
+            anchorID = targetID
         case Self.pauseReminderIntervalTargetID:
             anchorID = Self.pauseReminderCardAnchorID
         case Self.timelineScrollOrientationTargetID:
@@ -3509,6 +3510,7 @@ public struct SettingsView: View {
     private var audioSettings: some View {
         VStack(alignment: .leading, spacing: 20) {
             AudioSessionSettingsView(coordinator: coordinatorWrapper.coordinator)
+                .id(Self.microphoneInputTargetID)
             ModernSettingsCard(title: "Live preview decoder", icon: "waveform") {
                 LivePreviewDecoderSettingsView(coordinator: coordinatorWrapper.coordinator)
             }
