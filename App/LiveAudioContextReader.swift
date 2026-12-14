@@ -38,6 +38,17 @@ public actor LiveAudioContextReader {
             limit: limit, before: cursor, query: query)
     }
 
+    /// Word-only continuation of a validated Live page. Details keeps its own
+    /// recording cursor, including the original audio between conversations.
+    public func getConversationContextPage(
+        from start: Date, to end: Date, limit: Int = 100, before cursor: AudioContextCursor
+    ) async throws -> AudioContextPage {
+        try beginRead()
+        defer { endRead() }
+        let reader = try await acquireReader()
+        return try await reader.getConversationContextPage(from: start, to: end, limit: limit, before: cursor)
+    }
+
     public func getContextEntry(id: Int64) async throws -> AudioTranscription? {
         try beginRead()
         defer { endRead() }

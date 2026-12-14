@@ -219,6 +219,11 @@ final class LiveContextWorkspaceModel: ObservableObject {
     @Published private(set) var selectedTurn: CompanionTurnPresentation?
     @Published private(set) var screens: [DashboardScreenshotRow] = []
     @Published private(set) var nextCursor: AudioContextCursor?
+    // The reader may skip days of empty audio. Keep the raw Details cursor
+    // independent, including when the user opens Details from a pinned passage.
+    @Published private var conversationCursor: AudioContextCursor?
+    @Published private(set) var loadingEarlierConversation = false
+    @Published private(set) var earlierConversationFailed = false
     @Published private(set) var screensHaveMore = false
     @Published private(set) var audioError: String?
     @Published private(set) var screenError: String?
@@ -249,10 +254,12 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private var task: Task<Void, Never>?
     private var taskID: UUID?
     private var taskGeneration: UInt64?
-    private var taskLoadsOlder = false
-    private var olderRefreshCompletions: UInt64 = 0
+    private enum Continuation { case recordings, conversation }
+    private var taskContinuation: Continuation?
+    private var olderRefreshCompletions: [Continuation: UInt64] = [:]
     private let readPreparationStatus: @Sendable () async -> AudioPreparationStatus?
     private let loadAudio: @Sendable (DateInterval, AudioContextCursor?, String?) async throws -> AudioContextPage
+    private let loadWordPage: (@Sendable (DateInterval, AudioContextCursor?, String?) async throws -> AudioContextPage)?
     private let loadSavedWordCandidates: @Sendable (DateInterval) async throws -> [AudioTranscription]
     private let loadScreens: @Sendable (DateInterval) async throws -> LiveContextScreenPage
     private let readEntry: @Sendable (Int64) async throws -> AudioTranscription?
@@ -308,6 +315,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
     var canLoadOlder: Bool {
         nextCursor != nil || speakerCursor != nil
     }
+    private var usesWordPages: Bool { loadWordPage != nil && range == .history && query.isEmpty }
+    var canLoadEarlierConversation: Bool {
+        (usesWordPages ? conversationCursor : nextCursor) != nil || (speakerCursor != nil && speakerError == nil)
+    }
     var canFindEarlierSavedWords: Bool {
         active && presentationReady &&
             ((nextCursor != nil && audioError == nil) || (speakerCursor != nil && speakerError == nil))
@@ -332,8 +343,15 @@ final class LiveContextWorkspaceModel: ObservableObject {
          conversation: LiveConversationModel? = nil,
          readPreparationStatus: @escaping @Sendable () async -> AudioPreparationStatus? = { nil },
          loadSavedWordCandidates: @escaping @Sendable (DateInterval) async throws -> [AudioTranscription] = { _ in [] },
+         loadConversationPage: (@Sendable (DateInterval, AudioContextCursor) async throws -> AudioContextPage)? = nil,
          verifyConversationOverlap: (@Sendable (ConversationOverlapCandidate) async throws -> ConversationOverlapProof?)? = nil) {
         self.loadAudio = loadAudio
+        if let loadConversationPage {
+            self.loadWordPage = { interval, cursor, query in
+                guard let cursor, query == nil else { throw AudioContextReadError.invalidContinuation }
+                return try await loadConversationPage(interval, cursor)
+            }
+        } else { self.loadWordPage = nil }
         self.loadSavedWordCandidates = loadSavedWordCandidates
         self.loadScreens = loadScreens
         self.readEntry = readEntry
@@ -404,7 +422,11 @@ final class LiveContextWorkspaceModel: ObservableObject {
                   let reader = try await coordinator.getLiveAudioContextReader()
                   return try await reader.getRecentSavedWordCandidates(from: interval.start, to: interval.end)
               },
-              verifyConversationOverlap: { try await coordinator.verifyConversationOverlap($0) })
+              loadConversationPage: { interval, cursor in
+                  let reader = try await coordinator.getLiveAudioContextReader()
+                  return try await reader.getConversationContextPage(from: interval.start, to: interval.end,
+                      limit: Self.audioPageSize, before: cursor)
+              }, verifyConversationOverlap: { try await coordinator.verifyConversationOverlap($0) })
     }
 
     func refreshPreparationStatus() async {
@@ -560,6 +582,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
         screenReadRevision &+= 1
         task?.cancel()
         earlierWordsTask?.cancel()
+        loadingEarlierConversation = false
+        earlierConversationFailed = false
         isLoading = active
         if clear {
             clearOverlapVerification()
@@ -568,7 +592,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
             presentationReady = false
             needsResumeValidation = false
             selectedExternalAudio = nil
-            transcripts = []; screens = []; nextCursor = nil
+            transcripts = []; screens = []; nextCursor = nil; conversationCursor = nil
             speakers = []; speakerCursor = nil; transcriptFeed = LiveTranscriptFeed(); selectedTurn = nil
             conversationAnchors = [:]
             retainedRecordingClocks = []
@@ -587,30 +611,38 @@ final class LiveContextWorkspaceModel: ObservableObject {
     }
 
     func refresh(now: Date = Date(), loadOlder: Bool = false, forceAfterJoin: Bool = false) async {
+        await refresh(now: now, continuation: loadOlder ? .recordings : nil, forceAfterJoin: forceAfterJoin)
+    }
+
+    private func refresh(now: Date, continuation: Continuation?, forceAfterJoin: Bool = false) async {
         guard active, !Task.isCancelled else { return }
+        let loadOlder = continuation != nil
+        let wordsOnly = continuation == .conversation
         let generation = generation
-        let olderCompletionsAtEntry = olderRefreshCompletions
+        let olderCompletionsAtEntry = continuation.flatMap { olderRefreshCompletions[$0] }
         while let task {
             let joinedGeneration = taskGeneration
-            let joinedLoadsOlder = taskLoadsOlder
+            let joinedContinuation = taskContinuation
             await task.value
             guard active, self.generation == generation, !Task.isCancelled else { return }
             // A head read cannot fulfil an explicit continuation request. Keep
             // one joined owner; multiple older callers still share one page.
-            if !forceAfterJoin, joinedGeneration == generation, !task.isCancelled,
-               !loadOlder || joinedLoadsOlder || olderRefreshCompletions != olderCompletionsAtEntry { return }
+            if !forceAfterJoin, joinedGeneration == generation, !task.isCancelled {
+                guard let continuation else { return }
+                if joinedContinuation == continuation || olderRefreshCompletions[continuation] != olderCompletionsAtEntry { return }
+            }
         }
-        guard !loadOlder || canLoadOlder else { return }
+        guard !loadOlder || (wordsOnly ? canLoadEarlierConversation : canLoadOlder) else { return }
         let id = UUID(), epoch = sourceEpoch
         isLoading = true
         let owned = Task { [weak self] in
             defer {
                 if self?.taskID == id {
-                    if loadOlder && !Task.isCancelled {
-                        self?.olderRefreshCompletions &+= 1
+                    if let continuation, !Task.isCancelled {
+                        self?.olderRefreshCompletions[continuation, default: 0] &+= 1
                         self?.olderPageRevision &+= 1
                     }
-                    self?.task = nil; self?.taskID = nil; self?.taskGeneration = nil; self?.taskLoadsOlder = false
+                    self?.task = nil; self?.taskID = nil; self?.taskGeneration = nil; self?.taskContinuation = nil
                     self?.isLoading = false
                 }
             }
@@ -633,17 +665,19 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 }
                 return
             }
-            if self.interval != window { self.interval = window }
+            // A scroll can cancel a periodic refresh. Until the new audio
+            // page is accepted, the previous cursors must keep their dates.
+            if self.interval == nil { self.interval = window }
             // A fresh head reports arrivals without changing a pinned interval,
             // its visible row identities or its pagination cursor.
             let audioWindow: DateInterval
-            if !loadOlder, !self.followingLive, self.range != .custom {
+            if !loadOlder, !self.followingLive, self.hasPublishedTranscript, self.range != .custom {
                 audioWindow = self.range.interval(now: now, from: self.customFrom, to: self.customTo) ?? window
             } else { audioWindow = window }
             let screenWindow = self.selectedInterval ?? window
-            let cursor = loadOlder ? self.nextCursor : nil
+            let cursor = wordsOnly ? self.conversationCursor : (loadOlder ? self.nextCursor : nil)
             let speakerBefore = loadOlder ? self.speakerCursor : nil
-            let readAudio = !loadOlder || (self.nextCursor != nil && self.audioError == nil)
+            let readAudio = !loadOlder || (cursor != nil && (wordsOnly || self.audioError == nil))
             let readSpeakers = !loadOlder || (self.speakerCursor != nil && self.speakerError == nil)
             let countBefore = self.transcripts.count
             let replaceVisible = self.followingLive || !self.hasPublishedTranscript
@@ -654,7 +688,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
             // passed exact validation, so either core lane may reveal its result
             // without exposing an old unvalidated screen while the other waits.
             if !self.presentationReady { self.screens = [] }
-            let loadAudio = self.loadAudio, loadScreens = self.loadScreens, readSources = self.readConversationSources
+            let loadAudio = wordsOnly ? self.loadWordPage ?? self.loadAudio : self.loadAudio
+            let loadScreens = self.loadScreens, readSources = self.readConversationSources
             let loadSavedWordCandidates = self.loadSavedWordCandidates
             await withTaskGroup(of: LiveContextCoreRead.self) { group in
                 if readAudio {
@@ -703,9 +738,17 @@ final class LiveContextWorkspaceModel: ObservableObject {
                             let additions = page.entries.filter { self.transcriptIndices[$0.id] == nil }
                             if !additions.isEmpty { self.transcripts += additions; changed = true }
                             proofRows = additions
-                            self.nextCursor = page.nextCursor
-                            self.audioScanIncomplete = page.scanIncomplete
+                            if wordsOnly {
+                                self.conversationCursor = page.nextCursor
+                            } else {
+                                if self.conversationCursor == cursor || page.nextCursor == nil {
+                                    self.conversationCursor = page.nextCursor
+                                }
+                                self.nextCursor = page.nextCursor
+                                self.audioScanIncomplete = page.scanIncomplete
+                            }
                         } else if replaceVisible {
+                            if self.interval != audioWindow { self.interval = audioWindow }
                             if self.transcripts != page.entries {
                                 let priorIndices = self.transcriptIndices
                                 let priorRows = self.transcripts
@@ -721,6 +764,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
                             if current != self.conversationAnchors { self.conversationAnchors = current; changed = true }
                             if self.retryHeadReferences { proofRows = page.entries }
                             self.nextCursor = page.nextCursor
+                            self.conversationCursor = page.nextCursor
                             self.audioScanIncomplete = page.scanIncomplete
                             self.hasNewerContent = false
                         } else {
@@ -741,10 +785,11 @@ final class LiveContextWorkspaceModel: ObservableObject {
                                 changed = true
                             }
                         }
-                        self.recordAudioReadOutcome(nil)
+                        if !wordsOnly { self.recordAudioReadOutcome(nil) }
                         if changed || self.speakerProjectionChanged(in: window) { self.projectTranscript() }
                     case .audioUnavailable(let failure):
-                        self.recordAudioReadOutcome(failure)
+                        if wordsOnly { self.earlierConversationFailed = true }
+                        else { self.recordAudioReadOutcome(failure) }
                     case .screens(let page):
                         self.screens = Array(page.rows.prefix(Self.maximumScreens))
                         self.screensHaveMore = page.hasMore || page.rows.count > Self.maximumScreens
@@ -829,7 +874,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 await self.recordOlderPage(max(0, self.transcripts.count - countBefore), self.audioError != nil || self.speakerError != nil)
             }
         }
-        task = owned; taskID = id; taskGeneration = generation; taskLoadsOlder = loadOlder
+        task = owned; taskID = id; taskGeneration = generation; taskContinuation = continuation
         await withTaskCancellationHandler { await owned.value } onCancel: { owned.cancel() }
     }
 
@@ -841,6 +886,31 @@ final class LiveContextWorkspaceModel: ObservableObject {
         if let itemID, !transcriptItems.suffix(10).contains(where: { $0.id == itemID }) { return }
         pauseFollowing()
         await refresh(loadOlder: true)
+    }
+
+    /// A page ending in a quiet stretch, a duplicate of the initial jump, or
+    /// a hidden sound cue is not progress for the reader. Bound retries per
+    /// gesture and leave a usable continuation if the disk is still busy.
+    func loadEarlierConversation() async {
+        guard active, presentationReady, !Task.isCancelled, !loadingEarlierConversation,
+              canLoadEarlierConversation else { return }
+        pauseFollowing()
+        let token = generation, epoch = sourceEpoch
+        loadingEarlierConversation = true
+        earlierConversationFailed = false
+        defer { if token == generation { loadingEarlierConversation = false } }
+        let priorCount = conversationReading.savedCount
+        let priorLast = conversationReading.lastSavedID
+        for _ in 0..<6 {
+            let audio = usesWordPages ? conversationCursor : nextCursor
+            let speaker = speakerCursor
+            await refresh(now: Date(), continuation: usesWordPages ? .conversation : .recordings)
+            guard canPublish(generation: token, epoch: epoch), presentationReady, !earlierConversationFailed,
+                  canLoadEarlierConversation, conversationReading.savedCount <= priorCount,
+                  conversationReading.lastSavedID == priorLast,
+                  audio != (usesWordPages ? conversationCursor : nextCursor) || speaker != speakerCursor else { return }
+            await Task.yield()
+        }
     }
 
     /// An explicit request follows the same cursors as scrolling. A quiet day
@@ -886,7 +956,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
     }
 
     private nonisolated static func hasSavedWords(_ row: AudioTranscription) -> Bool {
-        LiveTranscriptFeed.savedWords(in: .recording(row)) != nil
+        ConversationReading.spokenWords(row.text) != nil && LiveTranscriptFeed.savedWords(in: .recording(row)) != nil
     }
 
     /// Find a readable edge with the status index, then read its immediate
@@ -1404,7 +1474,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
         let retainedInterval = interval, pinned = !followingLive && hasPublishedTranscript
         if pinned { rememberPinned(transcripts) }
         let pending = revokedPinnedRows, visible = pinnedReadingID, store = pinnedStoreID
-        let audioCursor = nextCursor, turnCursor = speakerCursor
+        let audioCursor = nextCursor, wordCursor = conversationCursor, turnCursor = speakerCursor
         var jobs = pendingSpeakerReads
         if pinned {
             for speaker in speakers {
@@ -1416,7 +1486,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
         interval = retainedInterval
         if pinned {
             revokedPinnedRows = pending; pinnedReadingID = visible; pinnedStoreID = store
-            nextCursor = audioCursor; speakerCursor = turnCursor; pendingSpeakerReads = jobs
+            nextCursor = audioCursor; conversationCursor = wordCursor; speakerCursor = turnCursor; pendingSpeakerReads = jobs
             hasPublishedTranscript = true
         }
     }

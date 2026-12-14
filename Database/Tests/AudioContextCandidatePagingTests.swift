@@ -153,6 +153,105 @@ final class AudioContextCandidatePagingTests: XCTestCase {
         XCTAssertEqual(words.map(\.id), [draft, latest])
     }
 
+    func testConversationContinuationCrossesMoreThanTwentyFourThousandQuietRows() async throws {
+        let start = Date(timeIntervalSince1970: 60_000)
+        let wordsAt = start.addingTimeInterval(1)
+        let older = try await insert("Older saved conversation", at: wordsAt, end: wordsAt.addingTimeInterval(1))
+        let sameTime = try await insert("Later row at the same time", at: wordsAt, end: wordsAt.addingTimeInterval(1))
+        let longer = try await insert("Longer row at the same time", at: wordsAt, end: wordsAt.addingTimeInterval(2))
+        let end = start.addingTimeInterval(100)
+
+        XCTAssertEqual(sqlite3_exec(pointer, """
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<25000)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcript_status)
+            SELECT '',60010000+i,60010001+i,'microphone',
+                   CASE WHEN i%2=0 THEN 'pending' ELSE 'probable_silence' END FROM n
+            """, nil, nil, nil), SQLITE_OK)
+        let first = try await insert("Newest saved conversation", at: start.addingTimeInterval(70), end: end)
+        let head = try await queries.getContextPage(from: start, to: end, limit: 1)
+        let rawCursor = try XCTUnwrap(head.nextCursor)
+        XCTAssertEqual(head.entries.map(\.id), [first])
+        XCTAssertTrue(head.hasMoreMatches)
+
+        let page = try await queries.getConversationContextPage(from: start, to: end, limit: 2, before: rawCursor)
+        XCTAssertEqual(page.entries.map(\.id), [longer, sameTime])
+        XCTAssertEqual(page.scannedCandidates, 25_003)
+        XCTAssertTrue(page.hasMoreMatches)
+        let wordCursor = try XCTUnwrap(page.nextCursor)
+
+        let last = try await queries.getConversationContextPage(from: start, to: end, limit: 2, before: wordCursor)
+        XCTAssertEqual(last.entries.map(\.id), [older])
+        XCTAssertNil(last.nextCursor)
+        XCTAssertFalse(last.scanIncomplete)
+
+        let rawOlder = try await queries.getContextPage(from: start, to: end, limit: 1, before: rawCursor)
+        XCTAssertEqual(rawOlder.entries.map(\.text), [""])
+        do {
+            _ = try await queries.getContextPage(from: start, to: end, before: wordCursor)
+            XCTFail("The general pager cannot accept a cursor which skipped recording-only rows")
+        } catch AudioContextReadError.invalidContinuation { }
+    }
+
+    func testConversationContinuationRespectsPrivacyLatestPassAndLegacyText() async throws {
+        let start = Date(timeIntervalSince1970: 70_000)
+        let end = start.addingTimeInterval(1_000)
+        let at = start.addingTimeInterval(700)
+        let outside = start.addingTimeInterval(150)
+        let pending = try await queries.insertTranscription(sessionID: nil, text: "Words from a recorded window",
+            startTime: outside, endTime: outside.addingTimeInterval(1), source: .microphone, confidence: nil, words: [],
+            transcriptStatus: "pending", qualityFlags: AudioPreparationMetadata.windowedExcerpt)
+        let legacy = try await queries.insertTranscription(sessionID: nil, text: "Legacy speech with an unknown status",
+            startTime: outside, endTime: outside.addingTimeInterval(1), source: .system, confidence: nil, words: [],
+            transcriptStatus: "legacy_unknown")
+        for token in ["[silence]", " [Hallucination] ", "[DECODE_ERROR]", "[blank_audio]", "[no audio]", "[_beg_]",
+                      "[_TT_250]", "…", "\n\t"] {
+            _ = try await insert(token, at: outside, end: outside.addingTimeInterval(10))
+        }
+        _ = try await insert("Old unstable text", at: outside, end: outside.addingTimeInterval(10), batch: "authored/updated.m4a")
+        let latest = try await insert("Latest saved text", at: outside, end: outside.addingTimeInterval(10),
+            pass: 2, batch: "authored/updated.m4a")
+        _ = try await insert("Hidden recording", at: at, end: at.addingTimeInterval(10))
+        _ = try await insert("Retained head", at: end.addingTimeInterval(-1), end: end)
+        XCTAssertEqual(sqlite3_exec(pointer, """
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcript_status)
+            VALUES ('legacy word token',70160000,70160010,'word','transcribed')
+            """, nil, nil, nil), SQLITE_OK)
+
+        let head = try await queries.getContextPage(from: start, to: end, limit: 1)
+        let cursor = try XCTUnwrap(head.nextCursor)
+        let id = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: id, clickedAt: end.addingTimeInterval(-10))
+        let held = try await queries.getConversationContextPage(from: start, to: end, before: cursor)
+        XCTAssertTrue(held.entries.isEmpty, "A newly provisioned hold must fence earlier pages before media inventory")
+        _ = try await database.prepareAudioPrivacyMedia(id: id)
+        let safe = try await queries.getConversationContextPage(from: start, to: end, before: cursor)
+        XCTAssertEqual(safe.entries.map(\.id), [latest, legacy, pending])
+        XCTAssertNil(safe.nextCursor)
+    }
+
+    func testConversationContinuationRejectsOtherReadScopes() async throws {
+        let start = Date(timeIntervalSince1970: 80_000)
+        let end = start.addingTimeInterval(10)
+        for index in 1...3 {
+            _ = try await insert("Saved conversation", at: start.addingTimeInterval(Double(index)), end: end)
+        }
+        let raw = try await queries.getContextPage(from: start, to: end, limit: 1)
+        let filtered = try await queries.getContextPage(from: start, to: end, source: .microphone, limit: 1)
+        let phrase = try await queries.getContextPage(from: start, to: end, limit: 1, query: "saved")
+        let other = AudioTranscriptionQueries(db: pointer)
+        let foreign = try await other.getContextPage(from: start, to: end, limit: 1)
+        for page in [filtered, phrase, foreign] {
+            do {
+                _ = try await queries.getConversationContextPage(from: start, to: end, before: XCTUnwrap(page.nextCursor))
+                XCTFail("A Live continuation must keep the original unfiltered reader scope")
+            } catch AudioContextReadError.invalidContinuation { }
+        }
+        do {
+            _ = try await queries.getConversationContextPage(from: start, to: end.addingTimeInterval(1), before: XCTUnwrap(raw.nextCursor))
+            XCTFail("A Live continuation cannot change the original date interval")
+        } catch AudioContextReadError.invalidContinuation { }
+    }
+
     private func insert(_ text: String, at start: Date, end: Date,
                         source: AudioSource = .microphone, pass: Int = 1, batch: String? = nil) async throws -> Int64 {
         try await queries.insertTranscription(sessionID: nil, text: text, startTime: start, endTime: end,

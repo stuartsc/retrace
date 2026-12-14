@@ -36,6 +36,7 @@ public actor AudioTranscriptionQueries {
     /// Includes the unconsumed lookahead row. No request drains old history to
     /// prove that a long recording cannot overlap the selected interval.
     public nonisolated static let contextCandidateLimit = 512
+    private static let conversationCandidateLimit = 32_768
 
     private let db: OpaquePointer
     private let conversationLineage: ConversationAudioLineage?
@@ -817,6 +818,17 @@ public actor AudioTranscriptionQueries {
         }
     }
 
+    /// Continue the unfiltered Live head or a previous word page. Older pages
+    /// seek words, so a quiet stretch cannot use up the page before a conversation.
+    public func getConversationContextPage(
+        from startDate: Date, to endDate: Date, limit: Int = 100, before cursor: AudioContextCursor
+    ) throws -> AudioContextPage {
+        try withContextReadDeadline { deadline in
+            try readContextPage(from: startDate, to: endDate, source: nil, limit: limit,
+                before: cursor, query: nil, conversationDeadline: deadline)
+        }
+    }
+
     /// Small status-index seeks for Live's initial readable history. These are
     /// candidates only and never move the ordinary recording page's cursor.
     public func getRecentSavedWordCandidates(from start: Date, to end: Date) throws -> [AudioTranscription] {
@@ -868,7 +880,8 @@ public actor AudioTranscriptionQueries {
 
     private func readContextPage(
         from startDate: Date, to endDate: Date, source: AudioSource?,
-        limit: Int, before cursor: AudioContextCursor?, query: String?
+        limit: Int, before cursor: AudioContextCursor?, query: String?,
+        conversationDeadline: ContinuousClock.Instant? = nil
     ) throws -> AudioContextPage {
         try Task.checkCancellation()
         // Validate before converting Double dates to integer SQLite milliseconds.
@@ -885,8 +898,12 @@ public actor AudioTranscriptionQueries {
         }
         if let cursor {
             guard cursor.readerID == contextReaderID, cursor.from == from, cursor.to == to,
-                  cursor.source == source, cursor.query == query else {
+                  cursor.source == source, cursor.query == query,
+                  !cursor.conversation || conversationDeadline != nil else {
                 throw AudioContextReadError.invalidContinuation
+            }
+            if let deadline = conversationDeadline {
+                return try readOlderConversationPage(before: cursor, limit: limit, deadline: deadline)
             }
         }
         // Bound chronological candidates before applying overlap/FTS/latest-pass
@@ -969,10 +986,93 @@ public actor AudioTranscriptionQueries {
         }
         let next = continuation.map {
             AudioContextCursor(readerID: contextReaderID, from: from, to: to, source: source,
-                query: query, start: $0.start, end: $0.end, id: $0.id)
+                query: query, conversation: false, start: $0.start, end: $0.end, id: $0.id)
         }
         return AudioContextPage(entries: entries, nextCursor: next,
             scanIncomplete: scanIncomplete, scannedCandidates: scannedCandidates)
+    }
+
+    private func readOlderConversationPage(
+        before cursor: AudioContextCursor, limit: Int, deadline: ContinuousClock.Instant
+    ) throws -> AudioContextPage {
+        // Stream keys in existing index order. SQLite rejects empty text before
+        // handing it to Swift, and only readable candidates need an exact row
+        // read. Status can be stale on older libraries, including pending audio
+        // whose window already has an excerpt, so admission is based on text.
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: """
+            SELECT id, start_time, end_time,
+                   CASE WHEN end_time > ? AND source != 'word' AND trim(text) != '' THEN text END
+            FROM audio_captures
+            WHERE start_time <= ? AND (start_time, end_time, id) < (?, ?, ?)
+            ORDER BY start_time DESC, end_time DESC, id DESC LIMIT ?
+            """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, cursor.from)
+        sqlite3_bind_int64(statement, 2, cursor.start)
+        sqlite3_bind_int64(statement, 3, cursor.start)
+        sqlite3_bind_int64(statement, 4, cursor.end)
+        sqlite3_bind_int64(statement, 5, cursor.id)
+        sqlite3_bind_int(statement, 6, Int32(Self.conversationCandidateLimit))
+
+        var entries: [AudioTranscription] = []
+        var lastInspected: (start: Int64, end: Int64, id: Int64)?
+        func continuation() -> AudioContextCursor? {
+            lastInspected.map {
+                AudioContextCursor(readerID: cursor.readerID, from: cursor.from, to: cursor.to,
+                    source: cursor.source, query: cursor.query, conversation: true,
+                    start: $0.start, end: $0.end, id: $0.id)
+            }
+        }
+        var scanned = 0
+        do {
+            while true {
+                try Task.checkCancellation()
+                // Leave a continuation before the VM deadline or an uninspected
+                // row. A deadline during an exact read also leaves that row for
+                // the next page.
+                if scanned.isMultiple(of: 128), ContinuousClock.now >= deadline {
+                    throw AudioContextReadError.budgetExceeded
+                }
+                let code = sqlite3_step(statement)
+                if code == SQLITE_DONE {
+                    return .init(entries: entries, nextCursor: nil, scannedCandidates: scanned)
+                }
+                guard code == SQLITE_ROW else {
+                    throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                scanned += 1
+                if scanned == Self.conversationCandidateLimit {
+                    return .init(entries: entries, nextCursor: continuation(),
+                        scanIncomplete: true, scannedCandidates: scanned)
+                }
+                let id = sqlite3_column_int64(statement, 0)
+                if let text = sqlite3_column_text(statement, 3),
+                   Self.hasConversationWords(String(cString: text)),
+                   let row = try readContextEntry(id: id, within: statement) {
+                    if entries.count == limit {
+                        return .init(entries: entries, nextCursor: continuation(), scannedCandidates: scanned)
+                    }
+                    entries.append(row)
+                }
+                lastInspected = (start: sqlite3_column_int64(statement, 1), end: sqlite3_column_int64(statement, 2), id: id)
+            }
+        } catch where ContinuousClock.now >= deadline && lastInspected != nil {
+            try Task.checkCancellation()
+            return .init(entries: entries, nextCursor: continuation(), scanIncomplete: true, scannedCandidates: scanned)
+        }
+    }
+
+    private static func hasConversationWords(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.rangeOfCharacter(from: .alphanumerics) != nil else { return false }
+        guard trimmed.first == "[", trimmed.last == "]" else { return true }
+        let token = trimmed.lowercased()
+        switch token {
+        case "[silence]", "[hallucination]", "[decode_error]", "[blank_audio]", "[no audio]", "[_beg_]":
+            return false
+        default:
+            return !(token.hasPrefix("[_tt_") && token.count > 6 && token.dropFirst(5).dropLast().allSatisfy(\.isNumber))
+        }
     }
 
     /// Re-read one current latest-pass row before an explicit action. Callers
@@ -1040,6 +1140,10 @@ public actor AudioTranscriptionQueries {
     /// rather than waiting behind a writer. VM deadlines are cooperative: native
     /// I/O is not a hard 250 ms wall-time guarantee.
     private func withContextReadBudget<T>(_ operation: () throws -> T) throws -> T {
+        try withContextReadDeadline { _ in try operation() }
+    }
+
+    private func withContextReadDeadline<T>(_ operation: (ContinuousClock.Instant) throws -> T) throws -> T {
         try Task.checkCancellation()
         guard let mutex = sqlite3_db_mutex(db), sqlite3_mutex_try(mutex) == SQLITE_OK else {
             throw AudioContextReadError.connectionBusy
@@ -1054,7 +1158,7 @@ public actor AudioTranscriptionQueries {
             }, pointer)
             defer { sqlite3_progress_handler(db, 0, nil, nil) }
             do {
-                let value = try operation()
+                let value = try operation(pointer.pointee)
                 try Task.checkCancellation()
                 return value
             } catch {
@@ -2401,6 +2505,7 @@ public struct AudioContextCursor: Sendable, Equatable {
     fileprivate let to: Int64
     fileprivate let source: AudioSource?
     fileprivate let query: String
+    fileprivate let conversation: Bool
     fileprivate let start: Int64
     fileprivate let end: Int64
     fileprivate let id: Int64

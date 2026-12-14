@@ -22,6 +22,15 @@ struct ConversationPassage: Identifiable {
         return AudioPreparationMetadata.isWindowedExcerpt(row.qualityFlags)
     }
 
+    /// This is a visual grouping only. Each line keeps its recording, revision
+    /// identity, timestamp, accessibility label and actions.
+    func continues(_ previous: ConversationPassage?, calendar: Calendar = .current) -> Bool {
+        guard let previous, previous.speaker == speaker, previous.source == source,
+              previous.isLive == isLive, previous.isRecordingExcerpt == isRecordingExcerpt,
+              calendar.isDate(previous.startedAt, equalTo: startedAt, toGranularity: .minute) else { return false }
+        return (0...30).contains(previous.startedAt.timeIntervalSince(startedAt))
+    }
+
     fileprivate func identified(by id: String) -> Self {
         .init(id: id, startedAt: startedAt, source: source, text: text,
               speaker: speaker, item: item, traceID: traceID, alternatives: alternatives,
@@ -109,6 +118,23 @@ final class ConversationReading {
     private var recentPreviews: [Preview] = []
     private var saved: [SavedPassage] = []
     private var paragraphs: [ConversationPassage] = []
+    var savedCount: Int { paragraphs.count }
+    var lastSavedID: String? { paragraphs.last?.id }
+
+    /// Only suppress exact, standalone decoder cues in the conversation.
+    /// Mixed speech, deliberate repetition and all original records survive.
+    nonisolated static func spokenWords(_ text: String) -> String? {
+        guard let words = LiveTranscriptFeed.readableWords(text) else { return nil }
+        guard (words.first == "(" && words.last == ")") ||
+              (words.first == "[" && words.last == "]") else { return words }
+        let cue = words.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch cue {
+        case "silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
+             "background noise", "water running", "clicking", "door closes", "sighs", "music", "applause":
+            return nil
+        default: return words
+        }
+    }
     private var paragraphIndices = [String: Int]()
     private(set) var recordingPassageIDs = [Int64: String]()
     private var byItem = [String: Int]()
@@ -342,7 +368,7 @@ final class ConversationReading {
                                samples: recording.startSample..<(recording.startSample + recording.sampleCount), recognisedRanges: [])
             }
         }
-        guard let words = LiveTranscriptFeed.readableWords(text) else { return nil }
+        guard let words = (item.recording != nil ? spokenWords(text) : LiveTranscriptFeed.readableWords(text)) else { return nil }
         return .init(passage: .init(id: item.id, startedAt: item.startedAt, source: source, text: words,
                                     speaker: speaker, item: item, traceID: nil), anchor: anchor)
     }
@@ -411,7 +437,7 @@ final class ConversationReading {
         for line in live {
             let update = line.update, identity = update.source
             guard identity.isValid, update.startSample >= identity.startSample, update.endSample > update.startSample,
-                  let words = LiveTranscriptFeed.readableWords(update.text) else { continue }
+                  let words = Self.spokenWords(update.text) else { continue }
             let stream = "\(line.storeID?.uuidString ?? "unbound"):\(line.source.rawValue):\(identity.recordingGeneration):\(identity.continuityID)"
             let id = "live:\(stream):" + (update.previewTraceID?.uuidString ?? String(update.startSample))
             let span = line.storeID.map { ConversationSpan(clock: .init($0, line.source, identity), origin: identity.approximateOrigin,

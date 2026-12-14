@@ -29,7 +29,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                 HStack(alignment: .center, spacing: 18) { title; Spacer(minLength: 12); headerActions() }
                 VStack(alignment: .leading, spacing: 10) { title; headerActions() }
             }
-            .frame(maxWidth: 780, alignment: .leading)
+            .frame(maxWidth: 846, alignment: .leading)
             .padding(.horizontal, 24).padding(.vertical, 17)
             .frame(maxWidth: .infinity, alignment: .center)
             Divider()
@@ -45,7 +45,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         } label: { Text("Open Audio Settings") }
                         .buttonStyle(.borderless).font(.callout)
                     }
-                    .frame(maxWidth: 780, alignment: .leading)
+                    .frame(maxWidth: 846, alignment: .leading)
                     .padding(.horizontal, 24).padding(.top, 10)
                     .frame(maxWidth: .infinity)
                 }
@@ -60,7 +60,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         .disabled(model.changingEnabled)
                     }
                     .font(.callout).foregroundStyle(.secondary).buttonStyle(.borderless)
-                    .frame(maxWidth: 780, alignment: .leading)
+                    .frame(maxWidth: 846, alignment: .leading)
                     .padding(.horizontal, 24).padding(.top, 8)
                     .frame(maxWidth: .infinity)
                 }
@@ -72,7 +72,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         }
                     }
                     .help(failure).font(.callout).buttonStyle(.borderless)
-                    .frame(maxWidth: 780, alignment: .leading)
+                    .frame(maxWidth: 846, alignment: .leading)
                     .padding(.horizontal, 24).padding(.top, 8)
                     .frame(maxWidth: .infinity)
                 }
@@ -89,7 +89,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         Label("Return to live", systemImage: "arrow.up.to.line")
                     }
                     .buttonStyle(.borderless).font(.callout.weight(.medium))
-                    .frame(maxWidth: 780, alignment: .leading)
+                    .frame(maxWidth: 846, alignment: .leading)
                     .padding(.horizontal, 24).padding(.top, 9)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
@@ -114,7 +114,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
 
     private var title: some View {
         Text("Conversation")
-            .font(.system(size: 29, weight: .medium, design: .serif))
+            .font(.system(size: 22, weight: .semibold))
             .accessibilityAddTraits(.isHeader).fixedSize()
     }
 
@@ -173,17 +173,30 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
             } else {
                 Text("No words to show yet")
             }
-            if workspace.presentationReady && (workspace.canFindEarlierSavedWords || workspace.isFindingEarlierSavedWords) {
+            if workspace.presentationReady && workspace.canLoadEarlierConversation {
                 LiveTranscriptButton("live-find-earlier-words") {
-                    Task { _ = await workspace.findEarlierSavedWords() }
+                    Task { await workspace.loadEarlierConversation() }
                 } label: {
-                    Label(workspace.isFindingEarlierSavedWords ? "Looking earlier…" : "Find earlier words", systemImage: "clock.arrow.circlepath")
-                }.disabled(workspace.isFindingEarlierSavedWords)
+                    earlierLabel
+                }.disabled(workspace.loadingEarlierConversation)
             }
         }
         .buttonStyle(.borderless).font(.callout).foregroundStyle(.secondary)
-        .frame(maxWidth: 780, alignment: .leading).padding(24)
+        .frame(maxWidth: 846, alignment: .leading).padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var earlierLabel: some View {
+        HStack(spacing: 7) {
+            if workspace.loadingEarlierConversation {
+                ProgressView().controlSize(.small)
+                Text("Finding earlier words…")
+            } else if workspace.earlierConversationFailed {
+                Label("Couldn’t load earlier words. Try again", systemImage: "arrow.clockwise")
+            } else {
+                Label("Show earlier words", systemImage: "arrow.down")
+            }
+        }
     }
 
     private func transcript(_ passages: ConversationPassages, live: [LiveConversationLine]) -> some View {
@@ -195,13 +208,16 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     Color.clear.frame(height: 16).id("reading-top").accessibilityHidden(true)
                     ForEach(IndexedPassages(passages: passages), id: \.passage.id) { entry in
                         VStack(alignment: .leading, spacing: 0) {
-                            if entry.previous.map({ !Calendar.current.isDate($0, inSameDayAs: entry.passage.startedAt) }) ?? true {
-                                Text(entry.passage.startedAt, format: .dateTime.weekday(.wide).day().month(.wide).year())
-                                    .font(.subheadline.weight(.semibold)).foregroundStyle(Color.retraceSecondary)
-                                    .accessibilityAddTraits(.isHeader)
-                                    .padding(.top, entry.previous == nil ? 5 : 19).padding(.bottom, 7)
+                            if entry.previous.map({ !Calendar.current.isDate($0.startedAt, inSameDayAs: entry.passage.startedAt) }) ?? true {
+                                HStack(spacing: 14) {
+                                    Text(entry.passage.startedAt, format: .dateTime.weekday(.wide).day().month(.wide).year())
+                                        .font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                                        .accessibilityAddTraits(.isHeader)
+                                    Rectangle().fill(.primary.opacity(0.12)).frame(height: 1)
+                                }
+                                .padding(.top, entry.previous == nil ? 2 : 24)
                             }
-                            paragraph(entry.passage)
+                            paragraph(entry.passage, continuation: entry.passage.continues(entry.previous))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(LiveContextTranscriptRowIdentity(rowID: entry.passage.id))
@@ -209,23 +225,27 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         .onAppear { workspace.noteVisibleConversationPassage(entry.passage.id, visible: true) }
                         .onDisappear { workspace.noteVisibleConversationPassage(entry.passage.id, visible: false) }
                     }
-                    if workspace.canLoadOlder && workspace.presentationReady {
+                    if workspace.presentationReady && (workspace.canLoadEarlierConversation || workspace.loadingEarlierConversation) {
                         LiveTranscriptButton("live-reading-end") {
                             pauseReading(live: live)
                             requestedOlder = true
-                        } label: {
-                            Text(workspace.isLoading ? "Loading earlier conversation…" : "Load earlier conversation")
-                        }
-                        .buttonStyle(.borderless).font(.callout).padding(.vertical, 14)
+                        } label: { earlierLabel }
+                        .buttonStyle(.borderless).font(.callout)
+                        .disabled(workspace.loadingEarlierConversation)
+                        .frame(maxWidth: .infinity).padding(.vertical, 18)
                         .task(id: requestedOlder) {
                             guard requestedOlder, active, !workspace.followingLive else { return }
-                            await workspace.loadOlderIfNeeded()
+                            await workspace.loadEarlierConversation()
                             if !Task.isCancelled { requestedOlder = false }
                         }
+                    } else if workspace.presentationReady && workspace.audioError == nil && workspace.speakerError == nil {
+                        Text(workspace.range == .history ? "Start of saved conversation" : "Start of this interval")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity).padding(.vertical, 18)
                     }
                 }
                 .modifier(LiveTranscriptScrollTargets())
-                .frame(maxWidth: 780, alignment: .leading)
+                .frame(maxWidth: 846, alignment: .leading)
                 .padding(.horizontal, 24).padding(.bottom, 15)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
@@ -238,7 +258,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                 },
                 onScroll: {
                     pauseReading(live: live)
-                    if workspace.canLoadOlder { requestedOlder = true }
+                    if workspace.canLoadEarlierConversation && !workspace.loadingEarlierConversation { requestedOlder = true }
                 }))
             .onAppear {
                 if !workspace.followingLive, let anchor = position ?? workspace.pinnedReadingID {
@@ -267,31 +287,41 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
         returnToLive()
     }
 
-    private func paragraph(_ passage: ConversationPassage) -> some View {
-        let source = LiveSourcePresentation.name(passage.source)
-        let speaker = passage.speaker ?? source
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .center, spacing: 9) {
-                Text(speaker).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                Text(passage.startedAt, format: .dateTime.hour().minute())
-                    .monospacedDigit().font(.caption).foregroundStyle(.secondary)
-                if passage.isRecordingExcerpt {
-                    Text("Partial transcript")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .help("These words cover part of the saved recording.")
+    private func paragraph(_ passage: ConversationPassage, continuation: Bool) -> some View {
+        let speaker = passage.speaker ?? LiveSourcePresentation.name(passage.source)
+        return VStack(alignment: .leading, spacing: 4) {
+            if !continuation {
+                HStack(spacing: 7) {
+                    Image(systemName: passage.speaker != nil ? "person.fill" : (passage.source == .microphone ? "mic.fill" : "speaker.wave.2.fill"))
+                        .font(.caption.weight(.medium)).accessibilityHidden(true)
+                    Text(speaker).font(.callout.weight(.semibold))
+                    if passage.isLive {
+                        Text("Live").font(.caption.weight(.medium)).foregroundStyle(Color.retraceSuccess)
+                    } else if passage.isRecordingExcerpt {
+                        Text("Draft excerpt").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                            .help("These words cover part of the recording. Play the full audio or open Details to check progress.")
+                    }
                 }
-                Spacer(minLength: 4)
-                rowActions(passage).foregroundStyle(.secondary)
+                .foregroundStyle(Color.retraceAccent)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
             }
-            .frame(minHeight: 23)
-            if passage.isLive {
-                LiveDraftWords(text: passage.text, sourceName: speaker, traceID: passage.traceID, onPaint: model.painted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                Text(passage.text)
-                    .font(.system(size: 16)).lineSpacing(3).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .top, spacing: 12) {
+                Text(passage.startedAt, format: .dateTime.hour().minute().second())
+                    .monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                    .fixedSize().frame(minWidth: 68, minHeight: 22, alignment: .leading)
+                    .accessibilityLabel(Text("\(speaker), \(passage.startedAt.formatted(date: .omitted, time: .standard))"))
+                if passage.isLive {
+                    LiveDraftWords(text: passage.text, sourceName: speaker, traceID: passage.traceID, onPaint: model.painted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text(passage.text)
+                        .font(.system(size: 16)).lineSpacing(3).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+                }
+                HStack(spacing: 5) { rowActions(passage) }
+                    .foregroundStyle(.secondary)
             }
             if let original = passage.originalRecordingWording {
                 DisclosureGroup("Original wording") {
@@ -333,7 +363,8 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                 .font(.callout).padding(.top, 3)
             }
         }
-        .padding(.vertical, 9)
+        .padding(.top, continuation ? 4 : 16)
+        .padding(.bottom, 4)
         .accessibilityElement(children: .contain)
     }
 }
@@ -343,12 +374,12 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
 private struct IndexedPassages: RandomAccessCollection {
     struct Entry {
         let passage: ConversationPassage
-        let previous: Date?
+        let previous: ConversationPassage?
     }
     let passages: ConversationPassages
     var startIndex: Int { passages.startIndex }
     var endIndex: Int { passages.endIndex }
     subscript(index: Int) -> Entry {
-        Entry(passage: passages[index], previous: index == startIndex ? nil : passages[index - 1].startedAt)
+        Entry(passage: passages[index], previous: index == startIndex ? nil : passages[index - 1])
     }
 }

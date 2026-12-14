@@ -225,6 +225,107 @@ final class LiveTranscriptPresentationProgressTests: XCTestCase {
         try await db.close()
     }
 
+    func testConversationScrollSpansTwoQuietDaysWithoutConsumingTheDetailsCursor() async throws {
+        let db = DatabaseManager(databasePath: ":memory:")
+        try await db.initialize()
+        let connection = await db.getConnection()
+        let pointer = try XCTUnwrap(connection)
+        let queries = AudioTranscriptionQueries(db: pointer)
+        let old = day.addingTimeInterval(-300_000)
+        let oldID = try await queries.insertTranscription(sessionID: nil, text: "Friday's last sentence.",
+            startTime: old, endTime: old.addingTimeInterval(4), source: .microphone, confidence: nil, words: [])
+        let origin = Int64(day.addingTimeInterval(-250_000).timeIntervalSince1970 * 1_000)
+        XCTAssertEqual(sqlite3_exec(pointer, """
+            WITH RECURSIVE quiet(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM quiet WHERE n < 24649)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcript_status)
+            SELECT '',\(origin)+n*10000,\(origin)+n*10000+15000,'microphone','pending' FROM quiet
+            """, nil, nil, nil), SQLITE_OK)
+        let recent = day.addingTimeInterval(-20)
+        let recentID = try await queries.insertTranscription(sessionID: nil, text: "Monday's first sentence.",
+            startTime: recent, endTime: recent.addingTimeInterval(4), source: .microphone, confidence: nil, words: [])
+        let model = LiveContextWorkspaceModel(loadAudio: { interval, cursor, query in
+            try await queries.getContextPage(from: interval.start, to: interval.end, limit: 100, before: cursor, query: query)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readEntry: { try await queries.getContextEntry(id: $0) },
+           loadConversationPage: { interval, cursor in
+               try await queries.getConversationContextPage(from: interval.start, to: interval.end, before: cursor)
+           })
+        model.setActive(true)
+        await model.refresh(now: day)
+        let originalCursor = try XCTUnwrap(model.nextCursor)
+        let firstID = try XCTUnwrap(model.conversationReading.rows(live: []).first?.id)
+        model.noteReadingPosition(firstID)
+        await model.loadEarlierConversation()
+        XCTAssertFalse(model.followingLive)
+        XCTAssertEqual(model.pinnedReadingID, firstID)
+        XCTAssertEqual(model.nextCursor, originalCursor)
+        XCTAssertFalse(model.canLoadEarlierConversation)
+        XCTAssertTrue(model.canLoadOlder)
+        XCTAssertEqual(model.transcripts.count, 101)
+        XCTAssertEqual(model.conversationReading.rows(live: []).compactMap { $0.item?.recording?.id }, [recentID, oldID])
+        let selected = try XCTUnwrap(model.transcripts.first { $0.id == oldID })
+        let playable = await model.validateForAction([selected])
+        XCTAssertTrue(playable)
+        await model.loadOlderIfNeeded()
+        XCTAssertNotEqual(model.nextCursor, originalCursor)
+        XCTAssertEqual(model.transcripts.filter { $0.transcriptStatus == "pending" }.count, 199)
+        XCTAssertEqual(model.conversationReading.rows(live: []).map(\.id).first, firstID)
+        model.returnToLive()
+        await model.refresh(now: day)
+        XCTAssertTrue(model.followingLive)
+        XCTAssertTrue(model.canLoadEarlierConversation)
+        XCTAssertEqual(model.transcripts.count, 100)
+        model.setActive(false)
+        try await db.close()
+    }
+
+    func testScrollDuringSuspendedHeadKeepsThePublishedCursorDates() async throws {
+        let db = DatabaseManager(databasePath: ":memory:")
+        try await db.initialize()
+        let raw = await db.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(raw))
+        for n in 1...3 {
+            let time = day.addingTimeInterval(-Double(n) * 15)
+            _ = try await queries.insertTranscription(sessionID: nil, text: "Line \(n)", startTime: time,
+                endTime: time.addingTimeInterval(10), source: .microphone, confidence: nil, words: [])
+        }
+        let entered = expectation(description: "Next head read has started")
+        let release = AsyncStream<Void>.makeStream()
+        let next = day.addingTimeInterval(8)
+        let model = LiveContextWorkspaceModel(loadAudio: { scope, cursor, query in
+            if scope.end == next {
+                entered.fulfill()
+                for await _ in release.stream { break }
+            }
+            return try await queries.getContextPage(from: scope.start, to: scope.end, limit: 1, before: cursor, query: query)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, loadConversationPage: { scope, cursor in
+            try await queries.getConversationContextPage(from: scope.start, to: scope.end, before: cursor)
+        })
+        model.setActive(true)
+        await model.refresh(now: day)
+        let original = model.interval
+        let changed = Task { await model.refresh(now: next) }
+        await fulfillment(of: [entered], timeout: 2)
+        model.pauseFollowing()
+        release.continuation.finish()
+        await changed.value
+        await model.loadEarlierConversation()
+        XCTAssertEqual(model.interval, original)
+        XCTAssertFalse(model.earlierConversationFailed)
+        XCTAssertEqual(model.conversationReading.rows(live: []).map(\.text), ["Line 1", "Line 2", "Line 3"])
+        model.setActive(false)
+        try await db.close()
+    }
+
+    func testConversationOnlyHidesKnownStandaloneSoundCaptions() {
+        let texts = ["(water running)", "[no sound]", "(Silence)", "(indistinct) please check it",
+                     "No sound", "(Keep this note)", "Yes", "Yes"]
+        let items = texts.enumerated().map { LiveTranscriptItem.recording(row(Int64($0.offset), text: $0.element)) }
+        let feed = LiveTranscriptFeed(items: items)
+        XCTAssertEqual(feed.items.count, texts.count)
+        let rows = ConversationReading(feed: feed).rows(live: [])
+        XCTAssertEqual(rows.map(\.text), Array(texts.dropFirst(3)))
+    }
+
     func testInvalidatingLiveScopeRejectsLateSavedWordDiscovery() async {
         let entered = expectation(description: "The saved word lookup is in progress")
         let release = AsyncStream<Void>.makeStream()
