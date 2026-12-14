@@ -1833,13 +1833,28 @@ public actor AudioTranscriptionQueries {
     public func automaticRefinementCandidate(inputPass: Int, recentSince: Date,
         before cursor: AutomaticRefinementCandidate?, excluding paths: [String]) throws -> AutomaticRefinementCandidate? {
         guard (1...2).contains(inputPass), paths.count <= 64 else { return nil }
+        return try withContextReadBudget {
+            try readRefinementCandidate(inputPass: inputPass, recentSince: recentSince, before: cursor, excluding: paths)
+        }
+    }
+
+    private func readRefinementCandidate(inputPass: Int, recentSince: Date,
+        before cursor: AutomaticRefinementCandidate?, excluding paths: [String]) throws -> AutomaticRefinementCandidate? {
         let quality = inputPass == 1
             ? "AND +transcript_status IN ('transcribed','needs_review','language_uncertain')"
             : """
             AND (+transcript_status IN ('needs_review','language_uncertain')
                  OR (+transcript_status = 'transcribed' AND confidence >= 0 AND confidence < 0.70))
             """
-        let before = cursor == nil ? "" : """
+        // Skip days of pending microphone silence with three status-index probes
+        // before touching the chronological index. Each seek is privacy scoped.
+        let before = cursor == nil ? """
+            AND start_time <= (SELECT MAX(t) FROM (
+                SELECT MAX(start_time) AS t FROM audio_captures WHERE transcript_status='transcribed' AND start_time >= ?1
+                UNION ALL SELECT MAX(start_time) FROM audio_captures WHERE transcript_status='needs_review' AND start_time >= ?1
+                UNION ALL SELECT MAX(start_time) FROM audio_captures WHERE transcript_status='language_uncertain' AND start_time >= ?1
+            ))
+            """ : """
             AND start_time <= ?2 AND (start_time, end_time, id) < (?2, ?3, ?4)
             """
         let placeholders = paths.indices.map { "?\($0 + 7)" }.joined(separator: ",")

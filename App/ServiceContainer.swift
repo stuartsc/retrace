@@ -963,17 +963,37 @@ public actor ServiceContainer {
         await liveTranscriptionOwner?.didPaint(id, continuousNanos: continuousNanos)
     }
 
+    /// Configured hosts keep their own transport, execution leases and outage policy.
+    /// An offline or suspended companion is still configured.
+    func usesStandaloneAudioReview() async -> Bool {
+        guard let companionOwner else { return true }
+        return await companionOwner.status().state == .unconfigured
+    }
+
     public func liveAudioHealth() async -> LiveAudioHealthSnapshot {
         let runtime = await audioSessionOwner?.snapshot().runtime
         let saves = await audioProcessing.recordingSaves
         let preparation = await audioProcessing.preparationStatus
         let companion = await companionOwner?.status()
-        let notices = [companion?.qualityWorkerNotice ?? companion?.processing?.message,
+        var notices = [companion?.qualityWorkerNotice ?? companion?.processing?.message,
                        companion?.processing?.repairNotice].compactMap { $0 }
+        var attention = companion?.qualityWorkerNeedsAttention == true
+        if companion == nil || companion?.state == .unconfigured {
+            if !AppCoordinator.shouldStartAutomaticRefinementLoop() {
+                notices.append("Automatic transcript review is off.")
+            } else if audioRefinement == nil || audioContextualRefinement == nil {
+                notices.append("Local review unavailable. Check the Whisper Turbo model in Settings.")
+                attention = true
+            } else if await backgroundProcessing.snapshot().activeKind == .localAudioRefinement {
+                notices.append("Checking recent speech on this Mac.")
+            } else {
+                notices.append("This Mac checks recent speech during pauses and revisits uncertain words with context.")
+            }
+        }
         return .init(runtime: runtime, microphoneLastSavedAt: saves.dates[.microphone],
                      systemLastSavedAt: saves.dates[.system], recordingSaveFailures: saves.failures,
                      workerNotice: notices.isEmpty ? nil : notices.joined(separator: " · "),
-                     qualityWorkerNeedsAttention: companion?.qualityWorkerNeedsAttention == true,
+                     qualityWorkerNeedsAttention: attention,
                      pendingBySource: preparation?.pendingBySource ?? [:],
                      pendingCountsAreLowerBounds: preparation?.hasMorePending == true)
     }

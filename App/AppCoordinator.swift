@@ -266,7 +266,7 @@ public actor AppCoordinator {
         return defaultsValue ?? true
     }
 
-    private static func shouldStartAutomaticRefinementLoop() -> Bool {
+    static func shouldStartAutomaticRefinementLoop() -> Bool {
         let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
         return shouldStartAutomaticRefinementLoop(
             defaultsValue: defaults.object(forKey: "automaticAudioRefinementEnabled") as? Bool,
@@ -1636,6 +1636,7 @@ public actor AppCoordinator {
         var contextualFirst = false
         while !Task.isCancelled {
             if shouldStartAutomaticRefinementLoop(),
+               await services.usesStandaloneAudioReview(),
                let pass2 = await services.audioRefinement, let pass3 = await services.audioContextualRefinement,
                let permit = try? await governor.tryAcquire(.localAudioRefinement) {
                 let recentSince = Date().addingTimeInterval(-localRefinementHistory)
