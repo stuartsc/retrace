@@ -56,8 +56,10 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
         conversation.setActive(true)
         await model.refresh(forceAfterJoin: true)
         try await surface.wait("saved excerpt rendered") { surface.conversationRows.count == 1 }
-        let id = try XCTUnwrap(surface.conversationRows.first?.id)
-        XCTAssertTrue(try surface.words().contains("partial transcript"))
+        let saved = try XCTUnwrap(surface.conversationRows.first)
+        let id = saved.id
+        let savedWords = try surface.words(in: saved, scroll: XCTUnwrap(surface.transcriptScroll))
+        XCTAssertTrue(savedWords.contains("draft excerpt"), savedWords)
         var snapshot = LiveTranscriptionSnapshot()
         snapshot.enabled = true
         snapshot.nativeStoreID = manifest.nativeStoreID
@@ -66,8 +68,10 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
                   tokens: [], isFinal: false, previewTraceID: UUID())])
         writer.yield(snapshot)
         try await surface.wait("growing words and the original playback share one paragraph") {
-            guard surface.conversationRows.map(\.id) == [id], let words = try? surface.words() else { return false }
-            return words.contains("afternoon timetable") && words.contains("partial transcript")
+            guard surface.conversationRows.map(\.id) == [id], let row = surface.conversationRows.first,
+                  let scroll = surface.transcriptScroll,
+                  let words = try? surface.words(in: row, scroll: scroll) else { return false }
+            return words.contains("afternoon timetable") && words.contains("live") && !words.contains("draft excerpt")
         }
         #if DEBUG
         try surface.trigger("live-play-\(id)", in: window)
