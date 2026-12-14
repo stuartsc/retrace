@@ -48,3 +48,26 @@ The second candidate adds an independently switchable Metal trial for local qual
 The opt-in test in `App/Tests/LocalQualityReplayTests.swift` verifies an actual AAC round trip, Turbo, a 32-word second pass, two contextual cases, search and original bytes. The focused run of 28 tests passed. Metal returned the 32-word second pass in 2.57 seconds. The repeated case kept the existing 32-word second pass after 1.14 seconds. The different-context case corrected the deliberately incorrect word in 1.59 seconds and exposed 32 words from pass 3. The foreground two-track fallback test also passed its warmed controller deadline of two seconds and its ending-word checks. It used authored input, a controlled governor and the pinned bundled Tiny model. Physical speech onset to visible words is a separate test.
 
 The scope excludes speaker calibration, historical media removal, a companion deployment and changes to the system input or other apps.
+
+## Installed on the recording laptop
+
+At 3:17 pm Brisbane time, the signed build `2612.14.2` from `8eaa251` replaced `2612.10.2` and opened in the background. I verified the running executable, packaged worker, signed rollback app, original quit preference and recording database metadata during the exchange. The recording gap was **4.389 seconds**. The app kept the system default input. No other Mac, system microphone preference or recording history was changed by the installer.
+
+* All 33 new microphone files up to 3:23:08 pm decoded to **7,939,008 zero-valued samples** in total, including the overlapping portions. All 109 new screen records had video references. Two microphone windows had split timing ranges with wall time exceeding recorded duration by 554 ms and 216 ms. The preview reported a discontinuity and returned to windowed mode. Overlapping file coverage alone cannot establish uninterrupted capture.
+* The input remained Jump Desktop Microphone. The physical room and remote client may be different locations. To change only Retrace, use Live → Open Audio Settings → Microphone input. At the computer, choose the intended physical microphone. At a remote client, check microphone forwarding. A spoken test is still required to measure onset, first visible words and saved text. Digital silence cannot be repaired with a later pass.
+* Local second and third passes both initialised. This installation has the Metal quality trial enabled. The app requested the GPU for Turbo and reported no CPU fallback during the sample. At 3:20:47 pm a second pass completed. A read-only comparison confirmed one newly transcribed segment from 11 December. The next eligible recording advanced. No eligible third-pass recording was found at this check. The third-pass result above used a controlled replay. Speaker attribution and real-world preview timing remain unverified.
+
+### Process cost and remaining limits
+
+| One-minute window | Average CPU, one core | p95 CPU, one core | Peak resident memory |
+| --- | ---: | ---: | ---: |
+| Previous build just before exchange | 56.7% | 148.2% | 2.54 GiB |
+| New build during launch and model load | 61.7% | 153.6% | 4.23 GiB |
+| New build following minute | 56.3% | 147.6% | 4.16 GiB |
+| New build later sample | 47.4% | 117.1% | 3.22 GiB |
+
+The post-install sample included first-pass Whisper processing of saved audio on the CPU and screen text recognition. These windows have different workloads. They do not establish a sustained improvement, the 20% one-core target, a 50% reduction, energy savings or matched foreground latency. Peak process memory increased during the trial. The settings for local quality and its acceleration can be disabled separately.
+
+The follow-up rebuilt affected debug components in the clean tree and reran the entire linked suite. Of 2,082 tests, 2,054 passed and 28 skipped. All 28 focused tests and 41 installer tests passed. Optimised application sources were rebuilt with verified dependency products. Some cached dependencies had debug-symbol warnings. Signing and rollback rehearsal passed. No production audio was supplied to the test fixture.
+
+[Installed observations](fixtures/release-validation/operational-install-2612.14.2.json) · [Test record](fixtures/release-validation/live-audio-2612.14.2-tests.json) · [Optimised build](fixtures/release-validation/live-audio-2612.14.2-build.json) · [Signature](fixtures/release-validation/live-audio-2612.14.2-signing.json) · [Private rollback rehearsal](fixtures/release-validation/live-audio-2612.14.2-rehearsal.json)

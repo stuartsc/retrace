@@ -1,0 +1,119 @@
+{
+  "operationalDate": "2026-12-14",
+  "previousBuild": "2612.10.2",
+  "runningSignedApp": {
+    "laptopBuild": "2612.14.2",
+    "sourceCommit": "8eaa251bab74ebfad20198e84778c968004fd14f",
+    "packagedBinarySHA256": "0698568c95c402d827c094c140b614c932e54d592bcc8b9b7b06c6ae815ae22a",
+    "infoPlistSHA256": "a6ead94a9f952b86defd8125274172677816c963c9768bf2abecf57b0f4e02da",
+    "workerModuleSHA256": "cc8d4883edbd717c15ba5b29dc2a291fab7ba6f154150435a7d7cbb143fc75aa",
+    "verifiedManifestFiles": 26,
+    "runningProcessMapsSignedExecutable": true,
+    "rollbackBundleVerified": true,
+    "sameReleaseMachineCodeAfterPackaging": true,
+    "originalQuitPreferenceRestored": true,
+    "recordingDatabaseMetadataPreservedDuringSwap": true,
+    "launchRequestedInBackground": true,
+    "utcTimes": {
+      "gracefulQuitRequested": "2026-12-14T05:17:28.304+00:00",
+      "oldProcessExited": "2026-12-14T05:17:29.276+00:00",
+      "signedAppExchanged": "2026-12-14T05:17:30.528+00:00",
+      "backgroundLaunchRequested": "2026-12-14T05:17:30.595+00:00",
+      "newProcessSeen": "2026-12-14T05:17:30.615+00:00"
+    }
+  },
+  "recording": {
+    "laptopBuild": "2612.14.2",
+    "observedAt": "2026-12-14T15:23:13.549+10:00",
+    "priorMicrophoneEnd": "2026-12-14T15:17:28.348+10:00",
+    "newMicrophoneStart": "2026-12-14T15:17:32.737+10:00",
+    "restartGapSeconds": 4.389,
+    "postRestartMicrophoneFiles": 33,
+    "anySavedWords": 0,
+    "sampleRate": 16000,
+    "downstreamGapsOver10ms": 0,
+    "newestVerifiedFileEnd": "2026-12-14T15:23:08.680+10:00",
+    "postRestartScreenFrames": 109,
+    "screenFramesWithVideoReferences": 109,
+    "microphoneEnabled": true,
+    "macAudioEnabled": false,
+    "actualDrawSummaries": [],
+    "microphonePreviewStates": [
+      "disabled",
+      "interrupted",
+      "windowedPreview",
+      "windowedUnavailable"
+    ],
+    "discontinuousWallIntervals": 2,
+    "splitRecordingRanges": 2,
+    "lastRecordHasMatchingDuration": true,
+    "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement."
+  },
+  "decodedMonoMicrophone": {
+    "files": 33,
+    "digitalZeroFiles": 33,
+    "totalSamples": 7939008,
+    "nonzeroSamples": 0
+  },
+  "inputAtInspection": "Jump Desktop Microphone, system default. No app override or change to macOS input.",
+  "localQuality": {
+    "sampleTime": "2026-12-14T15:23:16.036+10:00",
+    "sampleSizePerPass": 128,
+    "pass2Initialised": true,
+    "pass3Initialised": true,
+    "turboRequestedGPU": true,
+    "CPUFallbackObserved": false,
+    "secondPassRecordingsRefined": 1,
+    "secondPassNewTranscribedSegments": 1,
+    "thirdPassNewTranscribedSegments": 0,
+    "thirdPassCandidateFound": false
+  },
+  "processObservation": {
+    "method": "Per-second process CPU time deltas as percentages of one core. Independent 60-interval samples with uncontrolled recording and machine load. Peak KiB measures process RSS.",
+    "windows": {
+      "initial": {
+        "average": 76.0,
+        "median": 67.5,
+        "p95": 157.0,
+        "peakKiB": 2091168,
+        "n": 60
+      },
+      "reopened": {
+        "average": 55.1,
+        "median": 53.4,
+        "p95": 108.1,
+        "peakKiB": 2339344,
+        "n": 60
+      },
+      "beforeSwap": {
+        "average": 56.7,
+        "median": 37.1,
+        "p95": 148.2,
+        "peakKiB": 2659600,
+        "n": 60
+      },
+      "afterLaunch": {
+        "average": 61.7,
+        "median": 52.0,
+        "p95": 153.6,
+        "peakKiB": 4440080,
+        "n": 60
+      },
+      "nextMinute": {
+        "average": 56.3,
+        "median": 32.5,
+        "p95": 147.6,
+        "peakKiB": 4359760,
+        "n": 60
+      },
+      "later": {
+        "average": 47.4,
+        "median": 34.2,
+        "p95": 117.1,
+        "peakKiB": 3379888,
+        "n": 60
+      }
+    }
+  },
+  "acceptance": "Live speech and visible delay remain unverified with zero-valued input. Two overlapping recordings had split timing ranges. No matched CPU, energy or speaker acceptance."
+}

@@ -1,5 +1,9 @@
 # Local Live conversation update
 
+## Laptop build 2612.14.2
+
+On 14 December at 3:17 pm Brisbane time the laptop reopened signed build `2612.14.2` from `8eaa251`. The app exchange left a **4.389-second recording gap**. All 33 microphone recordings in the initial check decoded to digital silence on the current virtual input. Two windows had split timing ranges. Local second-pass processing updated an earlier recording. Third-pass publication was verified on authored audio. Live speech, visible latency and the CPU target remain open. [Recovery journal and input selection](live-audio-recovery-20261214.md) · [Install receipt](fixtures/release-validation/operational-install-2612.14.2.json)
+
 ## Laptop build 2612.10.2
 
 At 2:19 pm Brisbane time on 10 December, the recording laptop reopened signed build `2612.10.2` in the background. The running process mapped the verified executable from `749a962`. The installer verified the recording database during the app exchange and preserved the signed previous build for rollback. Microphone capture resumed after a **9.728-second gap**. The first four new microphone files covered 45 seconds with no further gaps over 10 ms. All seven new screen frames had video references. The four microphone files contained no saved words at that check. [Installation and fresh recordings](fixtures/release-validation/operational-install-2612.10.2.json)
