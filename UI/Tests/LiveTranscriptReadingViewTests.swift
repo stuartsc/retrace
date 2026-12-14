@@ -214,7 +214,9 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
             try XCTUnwrap(observer.onScroll)()
             observer.inspectReadingPosition()
             XCTAssertEqual(model.pinnedReadingID, beforeAppend.itemID)
-            try await surface.wait("page \(page + 1) appends at the reading position") {
+            try await surface.wait("page \(page + 1) appends at the reading position", diagnostics: {
+                "Rows \(model.conversationReading.savedCount), revision \(model.olderPageRevision), previous \(beforeAppend), actual \(String(describing: visibleAnchor())), clip \(scroll.documentVisibleRect), height \(document.bounds.height)"
+            }) {
                 !model.loadingEarlierConversation && model.conversationReading.savedCount == count + pageSize &&
                     visibleAnchor()?.itemID == beforeAppend.itemID
             }

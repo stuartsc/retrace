@@ -16,7 +16,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
     @ViewBuilder let rowActions: (ConversationPassage) -> RowActions
 
     @State private var pinnedLiveIDs: Set<LiveConversationLine.ID> = []
-    @State private var requestedOlder = false
+    @State private var olderLoad: Task<Void, Never>?
 
     var body: some View {
         let recent = active && recording && workspace.range != .custom ? LiveConversationLine.conversation(in: model.snapshot) : []
@@ -104,10 +104,11 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
         .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.10)) }
         .disabled(!active)
         .accessibilityHidden(!active)
-        .onChange(of: active) { if !$0 { pinnedLiveIDs = []; requestedOlder = false } }
+        .onChange(of: active) { if !$0 { pinnedLiveIDs = []; cancelOlderLoad() } }
+        .onDisappear { cancelOlderLoad() }
         .onChange(of: model.snapshot?.enabled) { if $0 != true { pinnedLiveIDs = [] } }
         .onChange(of: workspace.followingLive) { following in
-            if following { pinnedLiveIDs = [] }
+            if following { pinnedLiveIDs = []; cancelOlderLoad() }
         }
     }
 
@@ -228,7 +229,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     if workspace.presentationReady && (workspace.canLoadEarlierConversation || workspace.loadingEarlierConversation) {
                         LiveTranscriptButton("live-reading-end") {
                             pauseReading(live: live)
-                            requestedOlder = true
+                            requestOlder()
                         } label: { earlierLabel }
                         .buttonStyle(.borderless).font(.callout)
                         .disabled(workspace.loadingEarlierConversation)
@@ -243,13 +244,6 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                 .padding(.horizontal, 24).padding(.bottom, 15)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
-            // Keep a load alive across lazy footer eviction. The footer is a
-            // manual retry, never an implicit request as the layout settles.
-            .task(id: requestedOlder) {
-                guard requestedOlder, active, !workspace.followingLive else { return }
-                await workspace.loadEarlierConversation()
-                if !Task.isCancelled { requestedOlder = false }
-            }
             .focusable(active)
             .background(LiveContextScrollInteractionObserver(isActive: { active },
                 shouldInitiallyFollow: { active && workspace.followingLive },
@@ -260,11 +254,9 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     if !workspace.followingLive { workspace.noteReadingPosition(id) }
                 },
                 olderPageRevision: workspace.olderPageRevision,
+                lastPassageID: passages.isEmpty ? nil : passages.id(at: passages.endIndex - 1),
                 onApproachOlderEnd: {
-                    guard !requestedOlder, !workspace.followingLive, workspace.canLoadEarlierConversation,
-                          !workspace.loadingEarlierConversation, !workspace.earlierConversationFailed else { return false }
-                    requestedOlder = true
-                    return true
+                    !workspace.earlierConversationFailed && requestOlder()
                 },
                 onScroll: { pauseReading(live: live) }))
             .onAppear {
@@ -281,6 +273,26 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
         }
     }
 
+    // Start directly on user demand. SwiftUI can coalesce a completed request
+    // and the next one in a single render, losing a Boolean .task(id:) edge.
+    // The reader owns the task independently of lazy footer visibility.
+    @discardableResult
+    private func requestOlder() -> Bool {
+        guard active, olderLoad == nil, !workspace.followingLive, workspace.presentationReady,
+              workspace.canLoadEarlierConversation, !workspace.loadingEarlierConversation else { return false }
+        olderLoad = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            await workspace.loadEarlierConversation()
+            if !Task.isCancelled { olderLoad = nil }
+        }
+        return true
+    }
+
+    private func cancelOlderLoad() {
+        olderLoad?.cancel()
+        olderLoad = nil
+    }
+
     private func pauseReading(live: [LiveConversationLine]) {
         guard workspace.followingLive else { return }
         pinnedLiveIDs = Set(live.map(\.id))
@@ -288,7 +300,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
     }
 
     private func resumeLive() {
-        requestedOlder = false
+        cancelOlderLoad()
         pinnedLiveIDs = []
         returnToLive()
     }

@@ -76,6 +76,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
     var onReturnToNewest: (@MainActor () -> Void)? = nil
     var onReadingPosition: (@MainActor (String) -> Void)? = nil
     var olderPageRevision: UInt64 = 0
+    var lastPassageID: String? = nil
     var onApproachOlderEnd: (@MainActor () -> Bool)? = nil
     let onScroll: @MainActor () -> Void
 
@@ -86,6 +87,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         view.onReturnToNewest = onReturnToNewest
         view.onReadingPosition = onReadingPosition
         view.olderPageRevision = olderPageRevision
+        view.lastPassageID = lastPassageID
         view.onApproachOlderEnd = onApproachOlderEnd
         view.shouldInitiallyFollow = shouldInitiallyFollow
         return view
@@ -97,6 +99,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         view.onReturnToNewest = onReturnToNewest
         view.onReadingPosition = onReadingPosition
         view.olderPageRevision = olderPageRevision
+        view.lastPassageID = lastPassageID
         view.onApproachOlderEnd = onApproachOlderEnd
         view.shouldInitiallyFollow = shouldInitiallyFollow
         view.scheduleInitialFollow()
@@ -109,6 +112,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         var onReturnToNewest: (@MainActor () -> Void)?
         var onReadingPosition: (@MainActor (String) -> Void)?
         var olderPageRevision: UInt64 = 0
+        var lastPassageID: String?
         var onApproachOlderEnd: (@MainActor () -> Bool)?
         private var inspectedDistance: CGFloat = 0
         private var lastRequestedPage: UInt64?
@@ -266,13 +270,16 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
             guard distance.isFinite, end.isFinite, visible.height > 0 else { return }
             let prior = before ?? inspectedDistance
             inspectedDistance = distance
-            if onReadingPosition != nil, let id = visiblePassage(in: scroll, document: document, clip: visible),
-               lastVisibleID != id {
+            let rows = visiblePassages(in: scroll, document: document, clip: visible)
+            if let id = rows.first, lastVisibleID != id {
                 lastVisibleID = id
                 onReadingPosition?(id)
             }
-            let threshold = min(280, visible.height * 0.6)
-            guard distance > 2, end - distance <= threshold, distance > prior + 0.01 else { return }
+            // The estimated height of mixed-length paragraphs can grow even
+            // after the actual final passage has scrolled into view.
+            let threshold = min(800, visible.height)
+            guard distance > 2, distance > prior + 0.01,
+                  rows.includesLast || end - distance <= threshold else { return }
             // Several wheel events, including momentum, can fall within the
             // same footer. A new page may add just one short line.
             if lastRequestedPage != olderPageRevision, onApproachOlderEnd?() == true {
@@ -280,22 +287,24 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
             }
         }
 
-        private func visiblePassage(in scroll: NSScrollView, document: NSView, clip: NSRect) -> String? {
+        private func visiblePassages(in scroll: NSScrollView, document: NSView, clip: NSRect) -> (first: String?, includesLast: Bool) {
             var pending = [document], visited = 0
             var first: (id: String, offset: CGFloat)?
+            var includesLast = false
             while let view = pending.popLast(), visited < 1_024 {
                 visited += 1
                 if let marker = view as? LiveContextTranscriptRowIdentity.MarkerView,
                    marker.enclosingScrollView === scroll, !marker.isHiddenOrHasHiddenAncestor {
                     let rect = document.convert(marker.bounds, from: marker)
                     guard !rect.isEmpty, rect.intersects(clip) else { continue }
+                    if marker.rowID == lastPassageID { includesLast = true }
                     let offset = document.isFlipped ? rect.minY - clip.minY : clip.maxY - rect.maxY
                     if offset < (first?.offset ?? .infinity) { first = (marker.rowID, offset) }
                 } else if !(view is NSScrollView) {
                     pending.append(contentsOf: view.subviews.prefix(1_024 - visited - pending.count))
                 }
             }
-            return first?.id
+            return (first?.id, includesLast)
         }
 
         private func resetReadingPosition() {
