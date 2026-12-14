@@ -160,6 +160,15 @@ READER_SCROLL_SOURCES = {
     "UI/ViewModels/LiveContextWorkspaceModel.swift",
     "UI/Views/Dashboard/ConversationReadingView.swift",
 }
+READER_SCROLL_FOLLOW_UP_BUILD = "2612.14.4"
+READER_SCROLL_BUILDS = (READER_SCROLL_BUILD, READER_SCROLL_FOLLOW_UP_BUILD)
+READER_SCROLL_FOLLOW_UP_BASE = "9d8a04e38cc43f84c364cafe50ac4515cd556be1"
+READER_SCROLL_FOLLOW_UP_SOURCES = {
+    "UI/ViewModels/ConversationReading.swift",
+    "UI/Views/Dashboard/ConversationReadingView.swift",
+    "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift",
+    "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
+}
 
 
 def conversation_overlap_update_sources(changes):
@@ -231,27 +240,40 @@ def check_live_recovery_follow_up_predecessor(repo, commit, installed, binary_an
     return validated
 
 
-def reader_scroll_update_sources(changes):
+def reader_scroll_update_sources(changes, sources=READER_SCROLL_SOURCES):
     supporting = ("docs/", "App/Tests/", "Database/Tests/", "UI/Tests/", "scripts/release_validation/")
     native = sorted(path for path in set(changes) - {"README.md", "CHANGELOG.md", "AGENTS.md"}
                     if not path.startswith(supporting))
-    require(set(native) == READER_SCROLL_SOURCES,
+    require(set(native) == sources,
             "The Conversation scrolling repair changes files outside the exact reviewed reader scope")
     return native
 
 
 def check_reader_scroll_predecessor(repo, commit, installed, binary_and_plist):
-    receipt = json.loads(tracked_bytes(repo, READER_SCROLL_BASE,
-                                       "docs/fixtures/release-validation/live-audio-2612.14.2-signing.json"))
+    return check_reader_scroll_release(repo, commit, installed, binary_and_plist,
+                                       READER_SCROLL_BASE, LIVE_RECOVERY_FOLLOW_UP_BUILD,
+                                       "live-audio-2612.14.2-signing.json",
+                                       READER_SCROLL_SOURCES)
+
+
+def check_reader_scroll_follow_up_predecessor(repo, commit, installed, binary_and_plist):
+    return check_reader_scroll_release(repo, commit, installed, binary_and_plist,
+                                       READER_SCROLL_FOLLOW_UP_BASE, READER_SCROLL_BUILD,
+                                       "conversation-scroll-2612.14.3-signing.json",
+                                       READER_SCROLL_FOLLOW_UP_SOURCES)
+
+
+def check_reader_scroll_release(repo, commit, installed, binary_and_plist, base, prior_build, receipt_name, sources):
+    receipt = json.loads(tracked_bytes(repo, base, f"docs/fixtures/release-validation/{receipt_name}"))
     info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
     source = receipt["sourceCommit"]
-    require(receipt["localBuildVersion"] == info["CFBundleVersion"] == LIVE_RECOVERY_FOLLOW_UP_BUILD
+    require(receipt["localBuildVersion"] == info["CFBundleVersion"] == prior_build
             and info["RetraceSourceCommit"] == info["RetraceBuildGitRevision"] == source
             and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
-            "The Conversation scrolling repair requires the exact signed 2612.14.2 app")
-    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", READER_SCROLL_BASE, commit)
+            f"The Conversation scrolling repair requires the exact signed {prior_build} app")
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", base, commit)
     paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", source, commit, raw=True)
-    native = reader_scroll_update_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
+    native = reader_scroll_update_sources((os.fsdecode(path) for path in paths.split(b"\0") if path), sources)
     return {"compatiblePredecessorBuild": info["CFBundleVersion"], "changedProductionSources": native,
             "changedProductionSourceSHA256": {path: digest(tracked(repo, commit, path)) for path in native},
             "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
@@ -569,13 +591,14 @@ def main():
                           CONVERSATION_OVERLAP_BUILD: check_conversation_overlap_predecessor,
                           LIVE_RECOVERY_BUILD: check_live_recovery_predecessor,
                           LIVE_RECOVERY_FOLLOW_UP_BUILD: check_live_recovery_follow_up_predecessor,
-                          READER_SCROLL_BUILD: check_reader_scroll_predecessor}
+                          READER_SCROLL_BUILD: check_reader_scroll_predecessor,
+                          READER_SCROLL_FOLLOW_UP_BUILD: check_reader_scroll_follow_up_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
         native_updates = check_prior(repo, expected, a.installed, installed_before)
     build_receipt_bytes = None
-    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, READER_SCROLL_BUILD):
+    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -584,7 +607,7 @@ def main():
             require(build.get("exit") == 0 and build.get("firstPartyArtifactsReused") is False
                     and build.get("packageLockSHA256") == sha(tracked_bytes(repo, expected, "Package.resolved")),
                     "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
-        if a.local_build_version in (*LIVE_RECOVERY_BUILDS, READER_SCROLL_BUILD):
+        if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS):
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))

@@ -21,7 +21,8 @@ from verify_signed_bundle import (
     COVERAGE_DECODING, COVERAGE_SOURCES, LIVE_SCHEDULER_SOURCE, OVERLAP_READERS,
     LIVE_RECOVERY_BUILDS, LIVE_RECOVERY_FIRST_RELEASE_SOURCE, LIVE_RECOVERY_FOLLOW_UP_BUILD, LIVE_RECOVERY_SOURCES,
     LIVE_REPAIR_BUILD, LIVE_REPAIR_PACKAGING, LIVE_REPAIR_REQUIRED, LIVE_REPAIR_SOURCES,
-    READER_SCROLL_BUILD, READER_SCROLL_SOURCES,
+    READER_SCROLL_BUILD, READER_SCROLL_BUILDS, READER_SCROLL_SOURCES,
+    READER_SCROLL_FOLLOW_UP_BUILD, READER_SCROLL_FOLLOW_UP_SOURCES,
     designated_requirement, digest, rename_exclusive, require, run, sha, signature,
 )
 
@@ -80,9 +81,11 @@ READER_SCROLL_RELEASES = {
     "2612.14.3": ("a539802093633a1b2c5335b2ffe7dbad67471701",
                   "d1a0ae07fdba274c7e3fa41f87478525268d6db9ed31c1df378e7806ef8199c2",
                   "f42d9245333cfc77f6dd7f15f9c078285089bc3fc82052dad6593b5ce29811d3"),
+    "2612.14.4": ("", "", ""),
 }
 READER_SCROLL_SIGNING_RECEIPTS = {
     "2612.14.3": "2d63afe3c757502e2784cd613ec42c51554115e1f57e75153aea686ebc9b7879",
+    "2612.14.4": "",
 }
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
@@ -102,11 +105,14 @@ def read_receipt(path):
     older = receipt.get("installedBuildAtPreparation")
     predecessor = (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
-    if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, READER_SCROLL_BUILD):
+    if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS):
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")
-        if version == READER_SCROLL_BUILD:
+        if version == READER_SCROLL_FOLLOW_UP_BUILD:
+            old_version, old_pins, new_pins = READER_SCROLL_BUILD, READER_SCROLL_RELEASES, READER_SCROLL_RELEASES
+            required = allowed = READER_SCROLL_FOLLOW_UP_SOURCES
+        elif version == READER_SCROLL_BUILD:
             old_version, old_pins, new_pins = LIVE_RECOVERY_FOLLOW_UP_BUILD, LIVE_RECOVERY_RELEASES, READER_SCROLL_RELEASES
             required = allowed = READER_SCROLL_SOURCES
         elif version in LIVE_RECOVERY_BUILDS:
@@ -128,9 +134,9 @@ def read_receipt(path):
                   == worker.get("manifestSHA256") == "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
                   and isinstance(preview, dict) and preview.get("defaultEnabled") is True
                   and preview.get("explicitCPUChoicePreserved") is True)
-        if version in (*LIVE_RECOVERY_BUILDS, READER_SCROLL_BUILD):
+        if version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS):
             hashes = receipt.get("changedProductionSourceSHA256")
-            signing_pins = READER_SCROLL_SIGNING_RECEIPTS if version == READER_SCROLL_BUILD else LIVE_RECOVERY_SIGNING_RECEIPTS
+            signing_pins = READER_SCROLL_SIGNING_RECEIPTS if version in READER_SCROLL_BUILDS else LIVE_RECOVERY_SIGNING_RECEIPTS
             pinned = (pinned and sha(receipt_bytes) == signing_pins.get(version)
                       and isinstance(hashes, dict) and set(hashes) == required
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values()))
