@@ -9,7 +9,6 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
     @ObservedObject var model: LiveConversationModel
     let recording: Bool
     let active: Bool
-    @Binding var position: String?
     let returnToLive: () -> Void
     let openDetails: () -> Void
     @ViewBuilder let headerActions: () -> HeaderActions
@@ -206,24 +205,25 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     // The scroll target includes the top margin so returning to
                     // live also restores the document's true leading edge.
                     Color.clear.frame(height: 16).id("reading-top").accessibilityHidden(true)
-                    ForEach(IndexedPassages(passages: passages), id: \.passage.id) { entry in
+                    ForEach(IndexedPassages(passages: passages)) { entry in
+                        let passage = passages[entry.index]
+                        let previous = entry.index == passages.startIndex ? nil : passages[entry.index - 1]
                         VStack(alignment: .leading, spacing: 0) {
-                            if entry.previous.map({ !Calendar.current.isDate($0.startedAt, inSameDayAs: entry.passage.startedAt) }) ?? true {
+                            if previous.map({ !Calendar.current.isDate($0.startedAt, inSameDayAs: passage.startedAt) }) ?? true {
                                 HStack(spacing: 14) {
-                                    Text(entry.passage.startedAt, format: .dateTime.weekday(.wide).day().month(.wide).year())
+                                    Text(passage.startedAt, format: .dateTime.weekday(.wide).day().month(.wide).year())
                                         .font(.callout.weight(.medium)).foregroundStyle(.secondary)
                                         .accessibilityAddTraits(.isHeader)
                                     Rectangle().fill(.primary.opacity(0.12)).frame(height: 1)
                                 }
-                                .padding(.top, entry.previous == nil ? 2 : 24)
+                                .padding(.top, previous == nil ? 2 : 24)
                             }
-                            paragraph(entry.passage, continuation: entry.passage.continues(entry.previous))
+                            paragraph(passage, continuation: passage.continues(previous))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(LiveContextTranscriptRowIdentity(rowID: entry.passage.id))
-                        .id(entry.passage.id)
-                        .onAppear { workspace.noteVisibleConversationPassage(entry.passage.id, visible: true) }
-                        .onDisappear { workspace.noteVisibleConversationPassage(entry.passage.id, visible: false) }
+                        .background(LiveContextTranscriptRowIdentity(rowID: entry.id))
+                        .onAppear { workspace.noteVisibleConversationPassage(entry.id, visible: true) }
+                        .onDisappear { workspace.noteVisibleConversationPassage(entry.id, visible: false) }
                     }
                     if workspace.presentationReady && (workspace.canLoadEarlierConversation || workspace.loadingEarlierConversation) {
                         LiveTranscriptButton("live-reading-end") {
@@ -233,35 +233,42 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         .buttonStyle(.borderless).font(.callout)
                         .disabled(workspace.loadingEarlierConversation)
                         .frame(maxWidth: .infinity).padding(.vertical, 18)
-                        .task(id: requestedOlder) {
-                            guard requestedOlder, active, !workspace.followingLive else { return }
-                            await workspace.loadEarlierConversation()
-                            if !Task.isCancelled { requestedOlder = false }
-                        }
                     } else if workspace.presentationReady && workspace.audioError == nil && workspace.speakerError == nil {
                         Text(workspace.range == .history ? "Start of saved conversation" : "Start of this interval")
                             .font(.callout).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity).padding(.vertical, 18)
                     }
                 }
-                .modifier(LiveTranscriptScrollTargets())
                 .frame(maxWidth: 846, alignment: .leading)
                 .padding(.horizontal, 24).padding(.bottom, 15)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
-            .modifier(LiveTranscriptScrollPosition(position: $position))
+            // Keep a load alive across lazy footer eviction. The footer is a
+            // manual retry, never an implicit request as the layout settles.
+            .task(id: requestedOlder) {
+                guard requestedOlder, active, !workspace.followingLive else { return }
+                await workspace.loadEarlierConversation()
+                if !Task.isCancelled { requestedOlder = false }
+            }
             .focusable(active)
             .background(LiveContextScrollInteractionObserver(isActive: { active },
                 shouldInitiallyFollow: { active && workspace.followingLive },
                 onReturnToNewest: {
                     if !workspace.followingLive && workspace.range != .custom { resumeLive() }
                 },
-                onScroll: {
-                    pauseReading(live: live)
-                    if workspace.canLoadEarlierConversation && !workspace.loadingEarlierConversation { requestedOlder = true }
-                }))
+                onReadingPosition: { id in
+                    if !workspace.followingLive { workspace.noteReadingPosition(id) }
+                },
+                olderPageRevision: workspace.olderPageRevision,
+                onApproachOlderEnd: {
+                    guard !requestedOlder, !workspace.followingLive, workspace.canLoadEarlierConversation,
+                          !workspace.loadingEarlierConversation, !workspace.earlierConversationFailed else { return false }
+                    requestedOlder = true
+                    return true
+                },
+                onScroll: { pauseReading(live: live) }))
             .onAppear {
-                if !workspace.followingLive, let anchor = position ?? workspace.pinnedReadingID {
+                if !workspace.followingLive, let anchor = workspace.pinnedReadingID {
                     proxy.scrollTo(anchor, anchor: .top)
                 }
             }
@@ -283,7 +290,6 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
     private func resumeLive() {
         requestedOlder = false
         pinnedLiveIDs = []
-        position = nil
         returnToLive()
     }
 
@@ -373,14 +379,14 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
 /// Preserve each passage's own list identity and consult its neighbour for a
 /// dateline without copying or enumerating the complete saved archive on a partial.
 private struct IndexedPassages: RandomAccessCollection {
-    struct Entry {
-        let passage: ConversationPassage
-        let previous: ConversationPassage?
+    struct Entry: Identifiable {
+        let id: String
+        let index: Int
     }
     let passages: ConversationPassages
     var startIndex: Int { passages.startIndex }
     var endIndex: Int { passages.endIndex }
     subscript(index: Int) -> Entry {
-        Entry(passage: passages[index], previous: index == startIndex ? nil : passages[index - 1])
+        Entry(id: passages.id(at: index), index: index)
     }
 }

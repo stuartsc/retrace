@@ -89,6 +89,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         let end = document.isFlipped ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
         document.scroll(.init(x: 0, y: end))
         scroll.reflectScrolledClipView(scroll.contentView)
+        observer.inspectReadingPosition()
         try await surface.wait("one scroll reaches the earlier day without pressing a load button") {
             !model.loadingEarlierConversation && model.conversationReading.savedCount == 11 && surface.hasControl("live-return-to-live")
         }
@@ -103,6 +104,158 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         try surface.exportIfRequested("conversation-across-quiet-day.png")
         try surface.trigger("live-return-to-live", in: window)
         try await surface.wait("the reader can resume following speech") { model.followingLive && model.canLoadEarlierConversation }
+        model.setActive(false)
+        try await db.close()
+        #endif
+    }
+
+    func testDeepConversationScrollPreservesNativeReadingPositionAcrossFourPages() async throws {
+        #if DEBUG
+        let pageSize = 100
+        let pageCount = 5
+        let db = DatabaseManager(databasePath: ":memory:")
+        try await db.initialize()
+        let connection = await db.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let now = Date().addingTimeInterval(-180)
+        let sentence = "The revised ferry timetable is on the desk beside the blue folder. "
+        var recordingIDs: [Int64] = []
+        for index in 0..<(pageSize * pageCount) {
+            let date = now.addingTimeInterval(-Double(index) * 90)
+            let words = "Ferry briefing \(index). " + String(repeating: sentence, count: 1 + (index % 4) * 3)
+            let id = try await queries.insertTranscription(sessionID: nil, text: words, startTime: date,
+                endTime: date.addingTimeInterval(10), source: .microphone, confidence: nil, words: [],
+                audioPath: "audio/ferry-\(index).m4a", transcriptionPass: 2)
+            recordingIDs.append(id)
+        }
+        let expectedIDs = recordingIDs.map { "recording:microphone:\($0)" }
+        let model = LiveContextWorkspaceModel(loadAudio: { scope, cursor, query in
+            try await queries.getContextPage(from: scope.start, to: scope.end, limit: pageSize, before: cursor, query: query)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readEntry: { try await queries.getContextEntry(id: $0) },
+           loadConversationPage: { scope, cursor in
+               try await queries.getConversationContextPage(from: scope.start, to: scope.end, limit: pageSize, before: cursor)
+           })
+        let evidence = EvidenceViewModel(client: .live(service: { throw EvidenceUnavailableReason.unsupported }))
+        let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+        let view = LiveContextWorkspaceView(model: model, evidence: evidence, playback: playback,
+            isActive: true, isRecording: true, validateScreen: { _ in false }, openEvidence: { _ in XCTFail() })
+        _ = NSApplication.shared
+        let controller = NSHostingController(rootView: view.padding(16).background(Color.retraceBackground)
+            .environment(\.colorScheme, .dark).environment(\.observesTranscriptControlActions, true))
+        let size = NSSize(width: 980, height: 520)
+        let window = HiddenTranscriptWindow(contentRect: .init(origin: .zero, size: size),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentViewController = controller
+        window.setContentSize(size)
+        defer {
+            XCTAssertFalse(window.isVisible)
+            model.setActive(false)
+            model.conversation.setActive(false)
+            window.contentViewController = nil
+            window.close()
+        }
+        let surface = ReadingSurface(host: controller.view)
+        model.setActive(true)
+        await model.refresh(forceAfterJoin: true)
+        try await surface.wait("the newest hundred passages at the top") {
+            guard let scroll = surface.transcriptScroll else { return false }
+            return model.presentationReady && model.conversationReading.savedCount == pageSize &&
+                NativeLiveTranscriptGeometry.isAtNewestEnd(scroll, tolerance: 1)
+        }
+        let scroll = try XCTUnwrap(surface.transcriptScroll)
+        let document = try XCTUnwrap(scroll.documentView)
+        let observer = try XCTUnwrap(surface.activeObserver)
+        let detailsCursor = try XCTUnwrap(model.nextCursor)
+
+        func visibleAnchor() -> NativeLiveTranscriptGeometry.Anchor? {
+            let ids = Array(expectedIDs.prefix(model.conversationReading.savedCount))
+            return NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: ids)
+        }
+        func setScrollOrigin(_ y: CGFloat) {
+            document.scroll(.init(x: scroll.documentVisibleRect.minX, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            surface.host.layoutSubtreeIfNeeded()
+            surface.host.displayIfNeeded()
+        }
+        func scrollBy(_ points: CGFloat) {
+            let delta = document.isFlipped ? points : -points
+            setScrollOrigin(scroll.documentVisibleRect.minY + delta)
+        }
+
+        try XCTUnwrap(observer.onScroll)()
+        try await surface.wait("reading is pinned before moving within the first page") {
+            !model.followingLive && surface.hasControl("live-return-to-live")
+        }
+        let head = try XCTUnwrap(visibleAnchor())
+        for _ in 0..<3 {
+            scrollBy(110)
+            observer.inspectReadingPosition()
+        }
+        try await surface.wait("a short scroll moves past the newest visible passage") {
+            visibleAnchor()?.itemID != nil && visibleAnchor()?.itemID != head.itemID
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(model.conversationReading.savedCount, pageSize, "Motion within a page must not fetch history")
+
+        for page in 1..<pageCount {
+            let count = page * pageSize
+            let previousLastID = expectedIDs[count - 1]
+            try await surface.wait("the end of page \(page) is visible") {
+                let end = document.isFlipped
+                    ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
+                setScrollOrigin(end)
+                return surface.conversationRows.contains {
+                    $0.id == previousLastID && $0.frame.intersects(scroll.documentVisibleRect)
+                }
+            }
+            let beforeAppend = try XCTUnwrap(visibleAnchor())
+            try XCTUnwrap(observer.onScroll)()
+            observer.inspectReadingPosition()
+            XCTAssertEqual(model.pinnedReadingID, beforeAppend.itemID)
+            try await surface.wait("page \(page + 1) appends at the reading position") {
+                !model.loadingEarlierConversation && model.conversationReading.savedCount == count + pageSize &&
+                    visibleAnchor()?.itemID == beforeAppend.itemID
+            }
+            let afterAppend = try XCTUnwrap(visibleAnchor())
+            XCTAssertEqual(afterAppend.offsetY, beforeAppend.offsetY, accuracy: 2)
+            let savedIDs = model.conversationReading.rows(live: []).map(\.id)
+            XCTAssertEqual(savedIDs, Array(expectedIDs.prefix(count + pageSize)))
+            XCTAssertEqual(savedIDs[count - 1], previousLastID)
+            XCTAssertEqual(savedIDs[count], expectedIDs[count])
+
+            for _ in 0..<3 { observer.inspectReadingPosition() }
+            try await Task.sleep(for: .milliseconds(120))
+            XCTAssertEqual(model.conversationReading.savedCount, count + pageSize, "Unmoved inspection must not fetch again")
+            let beforeCrossing = try XCTUnwrap(visibleAnchor())
+            scrollBy(240)
+            observer.inspectReadingPosition()
+            try await surface.wait("the viewport moves into page \(page + 1)") {
+                guard let anchor = visibleAnchor() else { return false }
+                return anchor.itemID != beforeCrossing.itemID && surface.conversationRows.contains {
+                    $0.id == expectedIDs[count] && $0.frame.intersects(scroll.documentVisibleRect)
+                }
+            }
+            if page == 2 {
+                let beforeResize = try XCTUnwrap(visibleAnchor())
+                window.setContentSize(.init(width: size.width, height: size.height - 60))
+                try await surface.wait("resize retains the native viewport and pinned passage") {
+                    surface.transcriptScroll === scroll && scroll.documentView === document &&
+                        visibleAnchor()?.itemID == beforeResize.itemID
+                }
+                XCTAssertEqual(try XCTUnwrap(visibleAnchor()).offsetY, beforeResize.offsetY, accuracy: 2)
+            }
+        }
+
+        XCTAssertFalse(model.canLoadEarlierConversation)
+        XCTAssertEqual(model.nextCursor, detailsCursor, "Conversation paging must not consume the recordings cursor")
+        try surface.trigger("live-return-to-live", in: window)
+        try await surface.wait("Return to live resets the retained pages and native scroll origin") {
+            model.followingLive && model.canLoadEarlierConversation && model.conversationReading.savedCount == pageSize &&
+                visibleAnchor()?.itemID == expectedIDs.first &&
+                NativeLiveTranscriptGeometry.isAtNewestEnd(scroll, tolerance: 1)
+        }
         model.setActive(false)
         try await db.close()
         #endif

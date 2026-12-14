@@ -15,8 +15,16 @@ final class LiveContextScrollInteractionTests: XCTestCase {
         scroll.documentView = document
         let observer = LiveContextScrollInteractionObserver.ObserverView(frame: bounds)
         var following = true
+        var requestedPages: [UInt64] = []
+        var anchor: String?
         observer.onScroll = { following = false }
         observer.onReturnToNewest = { following = true }
+        observer.onReadingPosition = { anchor = $0 }
+        observer.onApproachOlderEnd = { [weak observer] in
+            guard let observer else { return false }
+            requestedPages.append(observer.olderPageRevision)
+            return true
+        }
         window.contentView?.addSubview(scroll)
         window.contentView?.addSubview(observer)
         XCTAssertTrue(window.makeFirstResponder(document))
@@ -49,6 +57,17 @@ final class LiveContextScrollInteractionTests: XCTestCase {
         try await read(121) // Page Down into older conversation.
         XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 2)
         XCTAssertFalse(following)
+        XCTAssertNotNil(anchor)
+        XCTAssertTrue(requestedPages.isEmpty, "Reading the middle of a page cannot request another page")
+        try await read(119)
+        XCTAssertEqual(requestedPages, [0])
+        try await read(126)
+        try await read(125)
+        XCTAssertEqual(requestedPages, [0], "Momentum within the same page must not issue duplicate requests")
+        document.setFrameSize(.init(width: document.frame.width, height: document.frame.height + 20))
+        observer.olderPageRevision = 1
+        try await read(119)
+        XCTAssertEqual(requestedPages, [0, 1], "A single extra line must rearm pagination on the next movement")
         position(0)
         await Task.yield()
         XCTAssertFalse(following, "A layout or programmatic scroll must not pull a pinned reader back to Live")
@@ -56,6 +75,7 @@ final class LiveContextScrollInteractionTests: XCTestCase {
         try await read(115)
         XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
         XCTAssertTrue(following, "Scrolling back to the newest paragraph should follow new words again")
+        XCTAssertEqual(anchor, "authored-row-0", "A custom interval needs the correct anchor after Home")
     }
 
     func testGenericReadingOwnerSurvivesSameWindowReparentAndStopsOnDetach() async throws {

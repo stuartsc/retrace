@@ -54,15 +54,29 @@ struct ConversationPassages: RandomAccessCollection {
     fileprivate let replacements: [Int: ConversationPassage]
     var startIndex: Int { 0 }
     var endIndex: Int { saved.count + additions.count }
-    subscript(index: Int) -> ConversationPassage {
+    // SwiftUI can ask for every ID just to lay out a handful of visible lines.
+    // Resolve directly into a saved row or overlay without copying either it
+    // or its (potentially very large) neighbour during that traversal.
+    func id(at index: Int) -> String {
+        let location = location(of: index)
+        if let live = location.live { return additions[live].passage.id }
+        return replacements[location.saved]?.id ?? saved[location.saved].id
+    }
+
+    private func location(of index: Int) -> (saved: Int, live: Int?) {
         var preceding = 0
         for addition in additions {
-            if addition.position == index { return addition.passage }
+            if addition.position == index { return (index - preceding, preceding) }
             if addition.position > index { break }
             preceding += 1
         }
-        let savedIndex = index - preceding
-        return replacements[savedIndex] ?? saved[savedIndex]
+        return (index - preceding, nil)
+    }
+
+    subscript(index: Int) -> ConversationPassage {
+        let location = location(of: index)
+        if let live = location.live { return additions[live].passage }
+        return replacements[location.saved] ?? saved[location.saved]
     }
 }
 

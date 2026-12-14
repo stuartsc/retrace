@@ -54,7 +54,6 @@ struct LiveContextWorkspaceView: View {
     @State private var showingPreparation = false
     @State private var showingDetails = false
     @State private var wantsSearchFocus = false
-    @State private var visibleReadingID: String?
     @FocusState private var searchFocused: Bool
 
     init(coordinator: AppCoordinator, isActive: Bool, isRecording: Bool, initialInterval: DateInterval? = nil) {
@@ -144,7 +143,7 @@ struct LiveContextWorkspaceView: View {
                 }
             } else {
                 LiveConversationView(workspace: model, model: model.conversation,
-                    recording: isRecording, active: isActive, position: $visibleReadingID,
+                    recording: isRecording, active: isActive,
                     returnToLive: returnToLive, openDetails: { showingPreparation = true; showDetails() },
                     headerActions: { readingToolbar }, feedback: { readingFeedback },
                     rowActions: { readingActions(for: $0) })
@@ -155,7 +154,6 @@ struct LiveContextWorkspaceView: View {
     private var observedWorkspace: some View {
         displayedWorkspace
         .onAppear { model.conversation.setActive(isActive && model.range != .custom) }
-        .onChange(of: visibleReadingID) { model.noteReadingPosition($0) }
         .onChange(of: model.range) { range in model.conversation.setActive(isActive && range != .custom) }
         .task(id: "\(isActive):\(model.requestRevision)") {
             model.setIncludesScreens(showingDetails)
@@ -251,7 +249,6 @@ struct LiveContextWorkspaceView: View {
             if canPresentEvidence { companion.adopt(model.speakers, interval: model.interval) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .dataSourceDidChange)) { _ in
-            visibleReadingID = nil
             stopPresentation()
             model.sourceChanged()
         }

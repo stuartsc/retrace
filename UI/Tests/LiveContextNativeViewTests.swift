@@ -1970,6 +1970,7 @@ extension LiveContextNativeViewTests {
                 let bottom = document.isFlipped ? max(0, document.bounds.maxY - scroll.contentView.bounds.height) : document.bounds.minY
                 document.scroll(NSPoint(x: 0, y: bottom)); scroll.reflectScrolledClipView(scroll.contentView)
                 hosting.layoutSubtreeIfNeeded(); hosting.displayIfNeeded()
+                observer.inspectReadingPosition()
                 try await waitUntil("scroll-driven older page") {
                     hosting.layoutSubtreeIfNeeded()
                     return model.transcripts.count > count || !model.canLoadOlder || model.audioError != nil

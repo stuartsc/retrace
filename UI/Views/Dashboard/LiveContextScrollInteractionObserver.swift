@@ -74,6 +74,9 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
     var isActive: @MainActor () -> Bool = { true }
     var shouldInitiallyFollow: (@MainActor () -> Bool)? = nil
     var onReturnToNewest: (@MainActor () -> Void)? = nil
+    var onReadingPosition: (@MainActor (String) -> Void)? = nil
+    var olderPageRevision: UInt64 = 0
+    var onApproachOlderEnd: (@MainActor () -> Bool)? = nil
     let onScroll: @MainActor () -> Void
 
     func makeNSView(context: Context) -> ObserverView {
@@ -81,6 +84,9 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         view.isActive = isActive
         view.onScroll = onScroll
         view.onReturnToNewest = onReturnToNewest
+        view.onReadingPosition = onReadingPosition
+        view.olderPageRevision = olderPageRevision
+        view.onApproachOlderEnd = onApproachOlderEnd
         view.shouldInitiallyFollow = shouldInitiallyFollow
         return view
     }
@@ -89,6 +95,9 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         view.isActive = isActive
         view.onScroll = onScroll
         view.onReturnToNewest = onReturnToNewest
+        view.onReadingPosition = onReadingPosition
+        view.olderPageRevision = olderPageRevision
+        view.onApproachOlderEnd = onApproachOlderEnd
         view.shouldInitiallyFollow = shouldInitiallyFollow
         view.scheduleInitialFollow()
     }
@@ -98,6 +107,12 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         var isActive: @MainActor () -> Bool = { true }
         var onScroll: (@MainActor () -> Void)?
         var onReturnToNewest: (@MainActor () -> Void)?
+        var onReadingPosition: (@MainActor (String) -> Void)?
+        var olderPageRevision: UInt64 = 0
+        var onApproachOlderEnd: (@MainActor () -> Bool)?
+        private var inspectedDistance: CGFloat = 0
+        private var lastRequestedPage: UInt64?
+        private var lastVisibleID: String?
         var shouldInitiallyFollow: (@MainActor () -> Bool)?
         private var monitor: Any?
         private weak var attachedWindow: NSWindow?
@@ -226,14 +241,67 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
                     if after > 2 {
                         self.cancelInitialFollow()
                         self.onScroll?()
+                        self.inspectReadingPosition(before: before)
                     } else if before > 2 {
+                        self.resetReadingPosition()
                         self.onReturnToNewest?()
+                        self.inspectReadingPosition(before: before)
                     }
                 }
                 self.scheduleInitialFollow()
             }
             readingWork = work
             DispatchQueue.main.async(execute: work)
+        }
+
+        // Inspect the native clip after an actual input movement, never from
+        // layout, lazy-row appearance or an ongoing SwiftUI position binding.
+        // Reading metadata does not publish a new dashboard body per line.
+        func inspectReadingPosition(before: CGFloat? = nil) {
+            guard isActive(), onReadingPosition != nil || onApproachOlderEnd != nil,
+                  let scroll = transcriptScrollView(), let document = scroll.documentView else { return }
+            let visible = scroll.documentVisibleRect
+            let distance = document.isFlipped ? visible.minY - document.bounds.minY : document.bounds.maxY - visible.maxY
+            let end = document.bounds.height - visible.height
+            guard distance.isFinite, end.isFinite, visible.height > 0 else { return }
+            let prior = before ?? inspectedDistance
+            inspectedDistance = distance
+            if onReadingPosition != nil, let id = visiblePassage(in: scroll, document: document, clip: visible),
+               lastVisibleID != id {
+                lastVisibleID = id
+                onReadingPosition?(id)
+            }
+            let threshold = min(280, visible.height * 0.6)
+            guard distance > 2, end - distance <= threshold, distance > prior + 0.01 else { return }
+            // Several wheel events, including momentum, can fall within the
+            // same footer. A new page may add just one short line.
+            if lastRequestedPage != olderPageRevision, onApproachOlderEnd?() == true {
+                lastRequestedPage = olderPageRevision
+            }
+        }
+
+        private func visiblePassage(in scroll: NSScrollView, document: NSView, clip: NSRect) -> String? {
+            var pending = [document], visited = 0
+            var first: (id: String, offset: CGFloat)?
+            while let view = pending.popLast(), visited < 1_024 {
+                visited += 1
+                if let marker = view as? LiveContextTranscriptRowIdentity.MarkerView,
+                   marker.enclosingScrollView === scroll, !marker.isHiddenOrHasHiddenAncestor {
+                    let rect = document.convert(marker.bounds, from: marker)
+                    guard !rect.isEmpty, rect.intersects(clip) else { continue }
+                    let offset = document.isFlipped ? rect.minY - clip.minY : clip.maxY - rect.maxY
+                    if offset < (first?.offset ?? .infinity) { first = (marker.rowID, offset) }
+                } else if !(view is NSScrollView) {
+                    pending.append(contentsOf: view.subviews.prefix(1_024 - visited - pending.count))
+                }
+            }
+            return first?.id
+        }
+
+        private func resetReadingPosition() {
+            inspectedDistance = 0
+            lastRequestedPage = nil
+            lastVisibleID = nil
         }
 
         private func hasTranscriptRow(in scroll: NSScrollView) -> Bool {
@@ -314,6 +382,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         }
 
         func stop() {
+            resetReadingPosition()
             attachedWindow = nil
             cachedScroll = nil
             readingWork?.cancel()
