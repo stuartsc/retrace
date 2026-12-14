@@ -81,11 +81,13 @@ READER_SCROLL_RELEASES = {
     "2612.14.3": ("a539802093633a1b2c5335b2ffe7dbad67471701",
                   "d1a0ae07fdba274c7e3fa41f87478525268d6db9ed31c1df378e7806ef8199c2",
                   "f42d9245333cfc77f6dd7f15f9c078285089bc3fc82052dad6593b5ce29811d3"),
-    "2612.14.4": ("", "", ""),
+    "2612.14.4": ("e4e491732ce12ba12f00d2976aa259c25c282f59",
+                  "f440b3d18667efbddd9876c5dd98861c89d77ef885721095af728564ffc98bb8",
+                  "954824eab85b3a4bc165f3aab2cf7848fddd170fbd267a0e7ccafb0b9baa2fe6"),
 }
 READER_SCROLL_SIGNING_RECEIPTS = {
     "2612.14.3": "2d63afe3c757502e2784cd613ec42c51554115e1f57e75153aea686ebc9b7879",
-    "2612.14.4": "",
+    "2612.14.4": "ecf85a7b798586fa7d2d2c598bf5a7db9ace07c29a25c4aff6bfbea78fdc5871",
 }
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3

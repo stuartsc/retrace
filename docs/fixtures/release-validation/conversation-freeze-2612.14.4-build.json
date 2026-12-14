@@ -1,0 +1,33 @@
+{
+  "automaticDependencyResolutionEnabled": false,
+  "changedProductionSourceSHA256": {
+    "UI/ViewModels/ConversationReading.swift": "981bc7d1b51299341302b0dd6d09e1654d4fbeb9b118f273d897eb152503b767",
+    "UI/Views/Dashboard/ConversationReadingView.swift": "7e324d8ce5d4c5bf5b9a11e06febebbec37d98c580875fad7f0a44871d69c51b",
+    "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift": "e902e480a7966dd439016f1bc599d6f2bbd1ffa77e2265eac717937d7f0aa7e4",
+    "UI/Views/Dashboard/LiveContextWorkspaceView.swift": "49340cf8887c07dfcdd460b6f83cc7b47839b1e22539a619c83aad7b741e7161"
+  },
+  "changedProductionSources": [
+    "UI/ViewModels/ConversationReading.swift",
+    "UI/Views/Dashboard/ConversationReadingView.swift",
+    "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift",
+    "UI/Views/Dashboard/LiveContextWorkspaceView.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 542.94,
+  "exit": 0,
+  "firstPartyArtifactsReused": false,
+  "nice": 17,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "da0df6617f854264b6f58ed8333156c94f6e078a7e8a5f1c2868edc2aab8506a",
+  "releaseBuildLogSHA256": "c8735b054b4406d7db1b655a8d67e2b240ca360e74fda1d39976d6fddb9b3f40",
+  "resolvedDependencyRevisions": {
+    "sparkle": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "swift-sqlcipher": "02649e1dc7e3d8905eac2aaf2773bd220cb5cff2",
+    "swiftychrono": "e1bf3bde0f09112909157360b6bf39302f10ae5f"
+  },
+  "sdk": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+  "sourceCommit": "e4e491732ce12ba12f00d2976aa259c25c282f59",
+  "sourceStillFrozen": true,
+  "swiftCompilerThreads": 2,
+  "swiftPMJobs": 2
+}

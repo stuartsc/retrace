@@ -1,0 +1,23 @@
+{
+  "actualAppStoppedOrInstalled": false,
+  "actualRecordingLibraryOpened": false,
+  "authoredHistoryPreserved": true,
+  "candidateInfoPlistSHA256": "954824eab85b3a4bc165f3aab2cf7848fddd170fbd267a0e7ccafb0b9baa2fe6",
+  "changedProductionSourceSHA256": {
+    "UI/ViewModels/ConversationReading.swift": "981bc7d1b51299341302b0dd6d09e1654d4fbeb9b118f273d897eb152503b767",
+    "UI/Views/Dashboard/ConversationReadingView.swift": "7e324d8ce5d4c5bf5b9a11e06febebbec37d98c580875fad7f0a44871d69c51b",
+    "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift": "e902e480a7966dd439016f1bc599d6f2bbd1ffa77e2265eac717937d7f0aa7e4",
+    "UI/Views/Dashboard/LiveContextWorkspaceView.swift": "49340cf8887c07dfcdd460b6f83cc7b47839b1e22539a619c83aad7b741e7161"
+  },
+  "fixtureFilesystem": "APFS",
+  "heldAndErasedIntervalsPreservedThroughCompatibleRollback": true,
+  "localBuildVersion": "2612.14.4",
+  "observedUTC": "2026-12-14T14:24:39+00:00",
+  "packagedBinarySHA256": "f440b3d18667efbddd9876c5dd98861c89d77ef885721095af728564ffc98bb8",
+  "predecessorAndCandidateWorkerResourcesVerified": true,
+  "predecessorVerifiedFromRetainedBundle": true,
+  "priorBuild": "2612.14.3",
+  "privateSignedSwapAndRollback": true,
+  "sourceCommit": "e4e491732ce12ba12f00d2976aa259c25c282f59",
+  "updaterAndPackageTestsOnPrivateAPFS": 45
+}
