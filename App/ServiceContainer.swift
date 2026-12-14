@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Shared
 import Database
 import Storage
@@ -511,11 +512,18 @@ public actor ServiceContainer {
         let audioTranscriptionQueries = AudioTranscriptionQueries(db: audioDbPointer, conversationLineage: conversationLineage)
         let audioStorageRoot = await storage.getStorageDirectory()
         let audioWriter = audioWriterPolicy.makeWriter(storageRoot: audioStorageRoot)
-        let turboNativeService = WhisperCppTranscriptionService(
-            modelPath: turboPath.path,
-            samplingStrategy: .beamSearch(beamSize: 5),
-            modelResidency: .onDemand(idleTimeout: .seconds(45))
-        )
+        func makeTurbo(useGPU: Bool) -> WhisperCppTranscriptionService {
+            WhisperCppTranscriptionService(modelPath: turboPath.path, samplingStrategy: .beamSearch(beamSize: 5),
+                useGPU: useGPU, modelResidency: .onDemand(idleTimeout: .seconds(45)))
+        }
+        // An independent local trial. Keep dictation, preview and first pass on their own settings.
+        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let turboNativeService: any TranscriptionProtocol
+        if defaults.bool(forKey: "localAudioRefinementMetalTrialEnabled"), MTLCreateSystemDefaultDevice() != nil {
+            turboNativeService = LocalQualityBackend(accelerator: makeTurbo(useGPU: true), cpu: makeTurbo(useGPU: false))
+        } else {
+            turboNativeService = makeTurbo(useGPU: false)
+        }
         let turboService = BackgroundTranscriptionService(service: turboNativeService, governor: backgroundProcessing)
         let refinementMedia = AudioRefinementMediaReader { [weak self] path, source in
             guard let self else { throw CancellationError() }
