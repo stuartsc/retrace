@@ -4,6 +4,79 @@ import Shared
 @testable import App
 
 final class BackgroundProcessingGovernorTests: XCTestCase {
+    func testLocalQualityWaitsForInputPauseAndYieldsToLiveSpeech() async throws {
+        let clock = QuietGrantClock()
+        let scheduler = ConsumableBackgroundGrant()
+        let governor = BackgroundProcessingGovernor(scheduler: scheduler, monotonicNow: { clock.now })
+        let busy = cpuSample(cpu: 76)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: busy))
+        let typing = try await governor.tryAcquire(.localAudioRefinement)
+        XCTAssertNil(typing)
+        await governor.updateEnvironment(.init(idleSeconds: 6, resourceUsage: busy))
+        let first = try await governor.tryAcquire(.localAudioRefinement)
+        let quality = try XCTUnwrap(first)
+        XCTAssertEqual(quality.threadCount, 1)
+        let ocr = Task { try await governor.acquire(.freshOCR) }
+        try await waitForQueue(governor, count: 1)
+        XCTAssertFalse(quality.cancellation.isCancelled, "Periodic OCR must not restart the same model")
+        await governor.livePreviewSpeechWindowArrived()
+        XCTAssertTrue(quality.cancellation.isCancelled)
+        await governor.release(quality)
+        await governor.release(try await ocr.value)
+        clock.advance(59)
+        let early = try await governor.tryAcquire(.localAudioRefinement)
+        XCTAssertNil(early)
+        clock.advance(1)
+        let resumed = try await governor.tryAcquire(.localAudioRefinement)
+        let permit = try XCTUnwrap(resumed)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: busy))
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        await governor.release(permit)
+        await governor.close()
+    }
+
+    func testLocalQualityRespectsHostPressureAndQuietGrants() async throws {
+        let scheduler = ConsumableBackgroundGrant()
+        let governor = BackgroundProcessingGovernor(scheduler: scheduler)
+        for blocked in [BackgroundProcessingEnvironment(idleSeconds: 10, lowPowerMode: true),
+                        .init(idleSeconds: 10, pressureAllowsProcessing: false),
+                        .init(idleSeconds: 301, systemAllowsProcessing: false),
+                        .init(idleSeconds: 10, resourceUsage: .unavailable)] {
+            await governor.updateEnvironment(blocked)
+            let permit = try await governor.tryAcquire(.localAudioRefinement)
+            XCTAssertNil(permit)
+        }
+        scheduler.grant()
+        await governor.updateEnvironment(.init(idleSeconds: 301, resourceUsage: cpuSample(cpu: 10)))
+        let grant = try await governor.tryAcquire(.localAudioRefinement)
+        let quality = try XCTUnwrap(grant)
+        XCTAssertEqual(quality.threadCount, 2)
+        await governor.updateEnvironment(.init(idleSeconds: 301, resourceUsage: cpuSample(cpu: 20, system: 96)))
+        XCTAssertTrue(quality.cancellation.isCancelled)
+        await governor.release(quality)
+        await governor.close()
+    }
+
+    func testHeavySustainedLoadSpacesOCRWithoutBlockingPreviewOrIgnoringSpoolPressure() async throws {
+        for (load, spacing, pressure) in [(76.0, 5.0, false), (115.0, 8.0, false), (115.0, 2.0, true)] {
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+            await governor.updateEnvironment(.init(idleSeconds: 1, resourceUsage: cpuSample(cpu: load)))
+            await governor.setOriginalSpoolPressure(pressure)
+            let first = try await governor.tryAcquire(.freshOCR)
+            await governor.release(try XCTUnwrap(first))
+            clock.advance(spacing - 1)
+            let early = try await governor.tryAcquire(.freshOCR)
+            XCTAssertNil(early)
+            let preview = try await governor.tryAcquire(.livePreview)
+            await governor.release(try XCTUnwrap(preview))
+            clock.advance(1)
+            let next = try await governor.tryAcquire(.freshOCR)
+            await governor.release(try XCTUnwrap(next))
+            await governor.close()
+        }
+    }
+
     func testFreshTranscriptionRunsDuringInputAndKeepsNativeSchedulerGrant() async throws {
         let scheduler = ConsumableBackgroundGrant()
         let governor = BackgroundProcessingGovernor(scheduler: scheduler)

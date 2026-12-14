@@ -67,6 +67,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     static let liveSpeechQuietSeconds: TimeInterval = 2.4
     private var savedAudioMayResumeAt: TimeInterval = 0
     private var nextConversationOverlapAdmission: TimeInterval = 0
+    private var nextLocalRefinementAdmission: TimeInterval = 0
     private var processNow = false
     private var originalSpoolUnderPressure = false
     private var closed = false
@@ -89,7 +90,15 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private var nextFreshOCRAdmission: TimeInterval = 0
     private var lastDenialLog: TimeInterval?
     private var lastDenialReason: BackgroundProcessingWaitReason?
-    private static let freshOCRPaceSeconds: TimeInterval = 2
+    // Camera and microphone writes keep running. Defer only text extraction
+    // from retained frames while sustained CPU is high during interaction.
+    private var freshOCRPaceSeconds: TimeInterval {
+        guard !originalSpoolUnderPressure, resourcePolicy.reason == .cpuBudget,
+              let cpu = environment.resourceUsage?.oneMinute.cpuPercent else { return 2 }
+        if cpu >= 80 { return 8 }
+        if cpu >= 50 { return 5 }
+        return 2
+    }
     private static let conversationOverlapPaceSeconds: TimeInterval = 12
     private static let denialLogIntervalSeconds: TimeInterval = 600
     private var monotonicNow: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -131,7 +140,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         guard !closed else { throw CancellationError() }
         let explicitRequest = BackgroundProcessingContext.explicitRequest
         finishExpiredScheduledWindowIfIdle()
-        if kind == .livePreview, activeKind == .conversationOverlap, mayProcess(kind: kind, explicitRequest: explicitRequest) {
+        if kind == .livePreview, activeKind == .conversationOverlap || activeKind == .localAudioRefinement,
+           mayProcess(kind: kind, explicitRequest: explicitRequest) {
             livePreviewSpeechWindowArrived()
         }
         guard active == nil, !waiters.contains(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }),
@@ -144,14 +154,14 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         consecutiveSpeech = kind == .ambientSpeech || kind.isFreshAudio ? min(consecutiveSpeech + 1, 3) : 0
         consecutiveFreshOCR = kind == .freshOCR ? min(consecutiveFreshOCR + 1, 3) : 0
         consecutivePreferred = kind.isFresh || kind == .ambientSpeech ? min(consecutivePreferred + 1, 3) : 0
-        if kind == .freshOCR { nextFreshOCRAdmission = monotonicNow() + Self.freshOCRPaceSeconds }
+        if kind == .freshOCR { nextFreshOCRAdmission = monotonicNow() + freshOCRPaceSeconds }
         return permit
     }
 
     public func livePreviewSpeechWindowArrived() {
         guard !processNow, mayProcess(kind: .livePreview, explicitRequest: false) else { return }
         savedAudioMayResumeAt = monotonicNow() + Self.liveSpeechQuietSeconds
-        if !activeExplicitRequest, activeKind?.isFirstPass == true || activeKind == .conversationOverlap {
+        if !activeExplicitRequest, activeKind?.isFirstPass == true || activeKind == .conversationOverlap || activeKind == .localAudioRefinement {
             active?.cancellation.cancel()
         }
     }
@@ -179,8 +189,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
                 // OCR or saved-audio preparation. An actual live utterance can still revoke it.
                 if kind.isFresh, !activeExplicitRequest, !(kind == .livePreview && processNow),
                    activeKind != .conversationOverlap || kind == .livePreview,
+                   activeKind != .localAudioRefinement || kind.isFreshAudio,
                    mayProcess(kind: kind, explicitRequest: false) {
-                    if kind == .livePreview, activeKind?.isFirstPass == true || activeKind == .conversationOverlap {
+                    if kind == .livePreview, activeKind?.isFirstPass == true || activeKind == .conversationOverlap || activeKind == .localAudioRefinement {
                         livePreviewSpeechWindowArrived()
                     } else if activeKind?.isFresh != true && !(kind == .livePreview && activeKind == .historicalOCR) {
                         active?.cancellation.cancel()
@@ -202,6 +213,11 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         // window before the historical lane gets a chance to claim its work.
         let usedScheduledWindow = activeUsesScheduledWindow
         if activeKind == .overdueTranscription { nextOverdueAdmission = monotonicNow() + 30 }
+        if activeKind == .localAudioRefinement {
+            // A slow CPU decode must be followed by breathing room even if
+            // the caller polls more often or the preceding turn was cancelled.
+            nextLocalRefinementAdmission = monotonicNow() + (resourcePolicy.reason == .cpuBudget ? 60 : 15)
+        }
         if activeKind == .conversationOverlap && resourcePolicy.reason == .cpuBudget {
             nextConversationOverlapAdmission = monotonicNow() + Self.conversationOverlapPaceSeconds
         }
@@ -302,6 +318,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         nextFreshOCRAdmission = 0
         savedAudioMayResumeAt = 0
         nextConversationOverlapAdmission = 0
+        nextLocalRefinementAdmission = 0
         lastDenialLog = nil
         lastDenialReason = nil
         memoryPressure = nil
@@ -342,11 +359,22 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
                 && (resourcePolicy.reason == nil || resourcePolicy.reason == .cpuBudget)
         }
         if processNow || explicitRequest { return true }
+        if kind == .localAudioRefinement {
+            // The optional one-recording owner uses tryAcquire so queued OCR,
+            // first-pass speech and explicit work have first refusal. Retain
+            // the measured host, memory and thermal limits on this lane.
+            guard !originalSpoolUnderPressure, environment.idleSeconds.isFinite,
+                  monotonicNow() >= max(savedAudioMayResumeAt, nextLocalRefinementAdmission),
+                  resourcePolicy.reason == nil || resourcePolicy.reason == .cpuBudget else { return false }
+            if environment.idleSeconds < 300 {
+                return !environment.lowPowerMode && environment.idleSeconds >= 5
+            }
+            return quietWindowAvailable
+        }
         if kind?.isFirstPass == true && monotonicNow() < savedAudioMayResumeAt { return false }
         // Recording itself can exceed the app-only soft target. First-pass text
         // must still progress; host load, unknown measurements and native pressure
-        // continue to block it. Fresh OCR shares that exemption but is paced to one
-        // admission per 2 s while over budget; refinement and backfill keep the CPU policy.
+        // continue to block it. Pace OCR by the measured one-minute load.
         let cpuOnly = resourcePolicy.reason == .cpuBudget
         // Let a short live window resume at a safe measured host load without
         // waiting for the background queue's continuous recovery interval.
@@ -380,14 +408,14 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             !waiters.contains(where: { $0.kind.isFresh }) &&
             waiters.contains(where: { $0.kind == .overdueTranscription }) { return .audioPacing }
         if let reason = resourcePolicy.reason {
-            // Only first-pass audio and fresh OCR progress over the CPU budget. Any other
-            // waiting kind is genuinely blocked by it, so that reason stays visible.
-            func exempt(_ kind: BackgroundProcessingKind) -> Bool { kind.isFirstPass || kind.isFresh }
+            func exempt(_ kind: BackgroundProcessingKind) -> Bool {
+                kind.isFirstPass || kind.isFresh || kind == .localAudioRefinement
+            }
             if reason != .cpuBudget || waiters.contains(where: { !exempt($0.kind) }) { return reason }
             let activeExempt = activeKind.map { exempt($0) } ?? false
             if !activeExempt && waiters.isEmpty { return reason }
         }
-        if activeKind?.isFirstPass == true || activeKind?.isFresh == true || waiters.contains(where: { $0.kind.isFresh || $0.kind.isFirstPass }) { return nil }
+        if activeKind == .localAudioRefinement || activeKind?.isFirstPass == true || activeKind?.isFresh == true || waiters.contains(where: { $0.kind.isFresh || $0.kind.isFirstPass }) { return nil }
         if !environment.idleSeconds.isFinite || environment.idleSeconds < 300 { return .activeUse }
         return environment.systemAllowsProcessing ? nil : .systemDeferral
     }
@@ -399,6 +427,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     }
 
     private func threadCount(for kind: BackgroundProcessingKind) -> Int {
+        if kind == .localAudioRefinement { return quietWindowAvailable && !environment.lowPowerMode ? 2 : 1 }
         if kind == .overdueTranscription || kind == .conversationOverlap { return 1 }
         if kind.isFreshAudio { return environment.lowPowerMode ? 1 : 2 }
         return environment.lowPowerMode ? 2 : 4
@@ -495,7 +524,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             consecutiveFreshOCR = waiter.kind == .freshOCR ? min(consecutiveFreshOCR + 1, 3) : 0
             consecutivePreferred = waiter.kind.isFresh || waiter.kind == .ambientSpeech
                 ? min(consecutivePreferred + 1, 3) : 0
-            if waiter.kind == .freshOCR { nextFreshOCRAdmission = monotonicNow() + Self.freshOCRPaceSeconds }
+            if waiter.kind == .freshOCR { nextFreshOCRAdmission = monotonicNow() + freshOCRPaceSeconds }
             let permit = BackgroundProcessingPermit(id: waiter.id, threadCount: threadCount(for: waiter.kind),
                                                     cancellation: waiter.cancellation)
             active = permit
