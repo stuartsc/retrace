@@ -30,3 +30,11 @@ The clean optimised build used `e4e4917`. The production sources remained unchan
 ## Laptop at 00:29 Brisbane time
 
 The installer verified both bundles and prepared the replacement. At 00:26:10 a normal quit was requested. The old process remained active for the full 105-second timeout. The original quit preference was restored and verified, no force quit was issued, and no app exchange took place. The standalone installer checked the staged pair and refused to run with the old process open. At 00:29 the old app had saved microphone audio through 00:29:15, while the latest frame was still 23:54:36.745. No claim of screen coverage, live installation, physical scrolling acceptance or transcription accuracy is made.
+
+## Installed on the laptop at 11:27 Brisbane time
+
+The overnight instance had already exited. The next 2612.14.3 process had started at 01:43 and was saving both microphone and screen records before the update. The neighbouring screen timestamps around the overnight gap were 23:54:36.745 and 01:43:37.861. Measuring microphone file coverage from original media manifests, existing files and sample counts found one 7.347-second interval without coverage. Counting raw transcript rows alone overstated the uncovered time because some recordings had derived rows.
+
+With restart approval, the running instance exited normally in 2.425 seconds. The installer exchanged only the app, reopened it in the background and restored the original quit preference. The [installation receipt](fixtures/release-validation/operational-install-2612.14.4.json) records the running executable, retained signed predecessor, unchanged database metadata during exchange and unchanged capture and preview settings. The microphone was enabled and Mac audio remained off.
+
+The first five microphone files decoded with nonzero samples after a 6.337-second restart gap. No further gap over 10 ms occurred in that sample. The first 26 screen records all had video references. The preview reported resource pressure twice and returned to windowed preview both times. No dashboard was brought forward. The installed window still needs a physical deep scroll, resize and Return to live check. These recording checks establish neither speech accuracy nor preview latency.

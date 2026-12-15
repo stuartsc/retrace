@@ -1,8 +1,8 @@
 # Local Live conversation update
 
-## Prepared build 2612.14.4
+## Laptop build 2612.14.4
 
-The [history freeze repair](conversation-freeze-20261215.md) passed hidden native scrolling, signing and rollback checks. At 00:29 Brisbane time on 15 December, the recording laptop was still running 2612.14.3 after the normal quit timed out. Installation and a physical scrolling check remain open.
+On 15 December at 11:27 am Brisbane time the laptop reopened the signed [history freeze repair](conversation-freeze-20261215.md) from `e4e4917`. The previous instance closed normally. The microphone restart gap was **6.337 seconds**. All five initial microphone recordings decoded with signal and 26 new screen frames had video references. The [installation check](fixtures/release-validation/operational-install-2612.14.4.json) verified the running app and retained predecessor. Physical scrolling in the installed dashboard remains unverified.
 
 ## Laptop build 2612.14.3
 

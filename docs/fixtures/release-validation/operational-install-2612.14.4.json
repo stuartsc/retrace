@@ -1,0 +1,62 @@
+{
+  "operationalDate": "2026-12-15",
+  "previousBuild": "2612.14.3",
+  "forcedTermination": false,
+  "runningSignedApp": {
+    "laptopBuild": "2612.14.4",
+    "sourceCommit": "e4e491732ce12ba12f00d2976aa259c25c282f59",
+    "packagedBinarySHA256": "f440b3d18667efbddd9876c5dd98861c89d77ef885721095af728564ffc98bb8",
+    "infoPlistSHA256": "954824eab85b3a4bc165f3aab2cf7848fddd170fbd267a0e7ccafb0b9baa2fe6",
+    "workerModuleSHA256": "cc8d4883edbd717c15ba5b29dc2a291fab7ba6f154150435a7d7cbb143fc75aa",
+    "verifiedManifestFiles": 26,
+    "runningProcessMapsSignedExecutable": true,
+    "rollbackBundleVerified": true,
+    "sameReleaseMachineCodeAfterPackaging": true,
+    "originalQuitPreferenceRestored": true,
+    "recordingDatabaseMetadataPreservedDuringSwap": true,
+    "launchRequestedInBackground": true,
+    "utcTimes": {
+      "gracefulQuitRequested": "2026-12-15T01:27:28.090+00:00",
+      "oldProcessExited": "2026-12-15T01:27:30.515+00:00",
+      "signedAppExchanged": "2026-12-15T01:27:32.285+00:00",
+      "backgroundLaunchRequested": "2026-12-15T01:27:32.361+00:00",
+      "newProcessSeen": "2026-12-15T01:27:32.392+00:00"
+    }
+  },
+  "recording": {
+    "laptopBuild": "2612.14.4",
+    "observedAt": "2026-12-15T11:28:34.845+10:00",
+    "priorMicrophoneEnd": "2026-12-15T11:27:28.160+10:00",
+    "newMicrophoneStart": "2026-12-15T11:27:34.497+10:00",
+    "restartGapSeconds": 6.337,
+    "postRestartMicrophoneFiles": 5,
+    "anySavedWords": 0,
+    "sampleRate": 16000,
+    "downstreamGapsOver10ms": 0,
+    "newestVerifiedFileEnd": "2026-12-15T11:28:29.526+10:00",
+    "postRestartScreenFrames": 26,
+    "screenFramesWithVideoReferences": 26,
+    "microphoneEnabled": true,
+    "macAudioEnabled": false,
+    "actualDrawSummaries": [],
+    "microphonePreviewStates": [
+      "disabled",
+      "resourcePressure",
+      "windowedPreview"
+    ],
+    "discontinuousWallIntervals": 0,
+    "splitRecordingRanges": 0,
+    "lastRecordHasMatchingDuration": true,
+    "drawClockBasis": "Start of submitted audio range to actual visible NSView draw; independent physical utterance onset and missing words require separate measurement.",
+    "recentFilesDecodedWithSignal": 5,
+    "sampleCheck": "All five initial microphone files decoded to nonzero mono samples. Speech quality was not assessed.",
+    "lastFrameBeforeRestart": "2026-12-15T11:27:27.717+10:00",
+    "firstFrameAfterRestart": "2026-12-15T11:27:34.159+10:00",
+    "captureAndPreviewPreferencesUnchanged": true
+  },
+  "validationLimits": [
+    "Physical scrolling in the installed window was not exercised.",
+    "No physical speech latency, transcription accuracy or sustained performance measurement.",
+    "The preview temporarily reported resource pressure. The microphone continued to save audio."
+  ]
+}
