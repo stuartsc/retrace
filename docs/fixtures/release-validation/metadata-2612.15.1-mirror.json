@@ -1,0 +1,38 @@
+{
+  "build": "2612.15.1",
+  "lastCheckedMs": 1797301847183,
+  "local": {
+    "apps": 1,
+    "chrome": 0,
+    "chromeChatsWithVisibleFrames": 0,
+    "chromeURLs": 0,
+    "newestSegmentMs": 1797301352110,
+    "segmentsAfterRestart": 1,
+    "titles": 1,
+    "total24h": 8640,
+    "unknown24h": 8639,
+    "wouldBeBlind": true
+  },
+  "primary": {
+    "apps": 1,
+    "chrome": 0,
+    "chromeChatsWithVisibleFrames": 0,
+    "chromeURLs": 0,
+    "matchedConversations": 0,
+    "newestSegmentMs": 1797301352110,
+    "passed": false,
+    "returnCode": 3,
+    "runMs": 1797301383495,
+    "scannedThroughMs": 1796804708757,
+    "segmentsAfterRestart": 1,
+    "titles": 1,
+    "total24h": 8640,
+    "unknown24h": 8639,
+    "wouldBeBlind": true
+  },
+  "primaryCheckedMs": 1797301847183,
+  "restartMs": 1797301349690,
+  "sourceCommit": "49eb87b8188aff282bf1da761301f35cfe1f8747",
+  "status": "Waiting for a visible Chrome chat",
+  "verified": false
+}
