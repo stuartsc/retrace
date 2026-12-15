@@ -76,8 +76,12 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.receipt_path.write_text(json.dumps(self.receipt))
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
-    def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None):
-        if scroll == installer.READER_SCROLL_FOLLOW_UP_BUILD:
+    def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None,
+                      metadata=False):
+        if metadata:
+            older, newer = installer.READER_SCROLL_FOLLOW_UP_BUILD, installer.METADATA_BUILD
+            old_pins, new_pins = installer.READER_SCROLL_RELEASES, installer.METADATA_RELEASES
+        elif scroll == installer.READER_SCROLL_FOLLOW_UP_BUILD:
             older, newer = installer.READER_SCROLL_BUILD, scroll
             old_pins = new_pins = installer.READER_SCROLL_RELEASES
         elif scroll == installer.READER_SCROLL_BUILD:
@@ -115,13 +119,16 @@ class LiveReaderInstallTests(unittest.TestCase):
                             installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
                             installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
                             candidateInfoPlistSHA256=new[2])
-        if coverage or live_repair or overlap or recovery or scroll:
+        if coverage or live_repair or overlap or recovery or scroll or metadata:
             worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
             self.receipt.update(compatiblePredecessorBuild=older,
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
-            if recovery or scroll:
-                if scroll == installer.READER_SCROLL_FOLLOW_UP_BUILD:
+            if recovery or scroll or metadata:
+                if metadata:
+                    sources = installer.METADATA_SOURCES
+                    self.receipt.update(metadataBaseSource=installer.METADATA_BASE)
+                elif scroll == installer.READER_SCROLL_FOLLOW_UP_BUILD:
                     sources = installer.READER_SCROLL_FOLLOW_UP_SOURCES
                 else:
                     sources = installer.READER_SCROLL_SOURCES if scroll else installer.LIVE_RECOVERY_SOURCES
@@ -383,6 +390,56 @@ class LiveReaderInstallTests(unittest.TestCase):
             self.assertTrue(self.change("rollback")["changed"])
             self.assertEqual(previous, self.installed.stat().st_ino)
             self.assertEqual(database, installer.database_metadata(self.library))
+
+    def testMetadataUpdatePinsAppPairReceiptAndExactSourceScope(self):
+        self.december_pair(metadata=True)
+        version = installer.METADATA_BUILD
+        canonical = json.dumps(self.receipt, indent=2, sort_keys=True) + "\n"
+        self.receipt_path.write_text(canonical)
+        with self.assertRaisesRegex(ValueError, "verified"):
+            installer.read_receipt(self.receipt_path)
+        with patch.dict(installer.METADATA_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
+            self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+            with patch.dict(installer.METADATA_RELEASES, {version: None}):
+                with self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
+            self.receipt_path.write_text(canonical + "\n")
+            with self.assertRaisesRegex(ValueError, "verified"):
+                installer.read_receipt(self.receipt_path)
+            self.receipt_path.write_text(canonical)
+            self.requireExchange()
+            database = installer.database_metadata(self.library)
+            original = self.installed.stat().st_ino
+            self.prepare()
+            self.assertTrue(self.change("install")["readerInstalled"])
+            self.assertEqual(original, (self.recovery / "Alternate.app").stat().st_ino)
+            self.assertTrue(self.change("rollback")["changed"])
+            self.assertEqual(original, self.installed.stat().st_ino)
+            self.assertEqual(database, installer.database_metadata(self.library))
+
+    def testMetadataUpdateRejectsIncompatibleBuildPrivacyOrSourceEvidence(self):
+        self.december_pair(metadata=True)
+        version = installer.METADATA_BUILD
+        sources = self.receipt["changedProductionSources"]
+        for change in (
+            {"installedBuildAtPreparation": installer.READER_SCROLL_BUILD},
+            {"installedSourceAtPreparation": "4" * 40},
+            {"installedExecutableAtPreparationSHA256": "4" * 64},
+            {"installedInfoPlistAtPreparationSHA256": "4" * 64},
+            {"packagedBinarySHA256": "5" * 64},
+            {"metadataBaseSource": "6" * 40},
+            {"changedProductionSources": sources[1:]},
+            {"changedProductionSources": [*sources, "App/LiveAudioContextReader.swift"]},
+            {"changedProductionSourceSHA256": {}},
+            {"predecessorWorkerManifestSHA256": "7" * 64},
+            {"cleanBuildReceiptSHA256": None},
+            {"signedEntitlementsMatchSource": False},
+            {"matchesInstalledDesignatedRequirement": False},
+        ):
+            self.receipt_path.write_text(json.dumps({**self.receipt, **change}))
+            with patch.dict(installer.METADATA_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
 
     def testLiveRecoveryPinsOnlyTheExactSignedPredecessorAndSuccessor(self):
         self.december_pair(recovery=LIVE_RECOVERY_BUILD)

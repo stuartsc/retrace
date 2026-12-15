@@ -123,7 +123,15 @@ struct ActivityContextSource: Sendable {
         // capture never awaits one. It reuses only ActivityMonitor's already
         // accepted enrichment of this exact window visit; otherwise pixels keep
         // the permitted window context without claiming an unobserved document.
-        let context = CapturedDocumentEnrichment.shared.matching(base) ?? base
+        let context: ActivityContext
+        if BrowserURLExtractor.isBrowser(base.appBundleID), config.redactBrowserURLPatterns.isEmpty,
+           let document = CapturedDocumentEnrichment.shared.matching(base),
+           let address = document.safeURL, let scheme = URL(string: address)?.scheme?.lowercased(),
+           scheme == "https" || scheme == "http", permission() {
+            context = document
+        } else {
+            context = base
+        }
         guard app == (await frontmost()) else {
             return CapturedWindowSample(context: nil, failure: .focusedApplicationChanged)
         }
@@ -208,13 +216,23 @@ final class ObservedWindowGenerations: @unchecked Sendable {
 final class CapturedDocumentEnrichment: @unchecked Sendable {
     static let shared = CapturedDocumentEnrichment()
     private let lock = NSLock()
-    private var latest: ActivityContext?
+    private var latest: (context: ActivityContext, revision: UInt64, observedAt: TimeInterval)?
 
-    func record(_ enriched: ActivityContext) { lock.withLock { latest = enriched } }
+    func record(_ enriched: ActivityContext,
+                revision: UInt64 = ObservedWindowGenerations.shared.notificationRevision,
+                observedAt: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock { latest = (enriched, revision, observedAt) }
+    }
     func clear() { lock.withLock { latest = nil } }
 
-    func matching(_ base: ActivityContext) -> ActivityContext? {
-        guard let enriched = lock.withLock({ latest }), enriched.safeURL != nil,
+    func matching(_ base: ActivityContext, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> ActivityContext? {
+        // Two-second reconciliation refreshes the observation even if the URL
+        // stays the same. Never carry it across a notification or a stalled read.
+        guard let entry = lock.withLock({ latest }),
+              entry.revision == ObservedWindowGenerations.shared.notificationRevision,
+              (0...3).contains(now - entry.observedAt) else { return nil }
+        let enriched = entry.context
+        guard enriched.safeURL != nil,
               base.windowID != nil, base.windowGeneration != nil,
               enriched.appBundleID == base.appBundleID, enriched.processID == base.processID,
               enriched.processGeneration == base.processGeneration, enriched.windowID == base.windowID,

@@ -1,10 +1,16 @@
+import json
+from pathlib import Path
+import plistlib
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from verify_signed_bundle import (
     CONVERSATION_OVERLAP_SOURCES, COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
     LIVE_RECOVERY_SOURCES, check_live_recovery_build, check_live_recovery_follow_up_predecessor,
+    METADATA_BASE, METADATA_PREDECESSOR_SOURCE, METADATA_SOURCES, READER_SCROLL_FOLLOW_UP_BUILD,
     READER_SCROLL_SOURCES, READER_SCROLL_FOLLOW_UP_SOURCES,
+    check_metadata_predecessor, metadata_update_sources, sha,
     reader_scroll_update_sources,
     combined_reader_changes, conversation_overlap_update_sources,
     coverage_update_sources, latency_update_sources, live_recovery_update_sources, live_repair_update_sources,
@@ -32,6 +38,63 @@ class NativeLiveUpdateTests(unittest.TestCase):
                         sources + ["Package.resolved"], sources + ["scripts/audio_worker/worker.py"]):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "exact reviewed reader scope"):
                 reader_scroll_update_sources(changes, READER_SCROLL_FOLLOW_UP_SOURCES)
+
+    def testMetadataUpdateRequiresExactlyFiveReviewedProductionFiles(self):
+        native = sorted(METADATA_SOURCES)
+        supporting = ["Capture/Tests/SystemWindowPolicyTests.swift", "CHANGELOG.md",
+                      "scripts/release_validation/verify_signed_bundle.py"]
+        self.assertEqual(metadata_update_sources(native + supporting), native)
+        for changes in (native[:-1], native + ["Capture/Audio/MicrophoneAudioCapture.swift"],
+                        native + ["Capture/Tests/Unreviewed.swift"], native + ["Package.resolved"],
+                        native + ["Database/Migrations/V99.swift"], native + ["UI/Retrace.entitlements"],
+                        native + ["scripts/audio_worker/worker.py"]):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "reviewed production files"):
+                metadata_update_sources(changes)
+
+    def testMetadataPredecessorUsesThePinnedBaseAndExactSignedBundle(self):
+        commit, executable, info_hash, worker = "a" * 40, "b" * 64, "c" * 64, "d" * 64
+        receipt_name = "docs/fixtures/release-validation/conversation-freeze-2612.14.4-signing.json"
+        receipt = dict(sourceCommit=METADATA_PREDECESSOR_SOURCE, localBuildVersion=READER_SCROLL_FOLLOW_UP_BUILD,
+                       packagedBinarySHA256=executable, candidateInfoPlistSHA256=info_hash,
+                       worker={"manifestSHA256": worker})
+        prior_info = dict(CFBundleVersion=READER_SCROLL_FOLLOW_UP_BUILD,
+                          RetraceSourceCommit=METADATA_PREDECESSOR_SOURCE,
+                          RetraceBuildGitRevision=METADATA_PREDECESSOR_SOURCE)
+        with TemporaryDirectory() as temp:
+            repo = Path(temp)
+            installed = repo / "Fixture.app"
+            info = installed / "Contents/Info.plist"
+            info.parent.mkdir(parents=True)
+            info.write_bytes(plistlib.dumps(prior_info))
+            prepared_sources = {}
+            for source in METADATA_SOURCES:
+                path = repo / source
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(source.encode())
+                prepared_sources[source] = sha(source.encode())
+
+            def frozen_contents(_, revision, path):
+                if path == receipt_name:
+                    self.assertEqual(revision, METADATA_BASE)
+                    return json.dumps(receipt).encode()
+                return b"old production bytes" if revision == METADATA_BASE else path.encode()
+
+            raw_diff = b"".join(path.encode() + b"\0" for path in sorted(METADATA_SOURCES))
+            with patch("verify_signed_bundle.tracked_bytes", side_effect=frozen_contents), \
+                 patch("verify_signed_bundle.run", side_effect=["", raw_diff]) as git:
+                details = check_metadata_predecessor(repo, commit, installed, (executable, info_hash))
+                self.assertEqual(details["metadataBaseSource"], METADATA_BASE)
+                self.assertEqual(details["predecessorWorkerManifestSHA256"], worker)
+                self.assertEqual(details["changedProductionSourceSHA256"], prepared_sources)
+                git.assert_any_call("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", METADATA_BASE, commit)
+                git.assert_any_call("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
+                                    METADATA_BASE, commit, raw=True)
+                for invalid in (("e" * 64, info_hash), (executable, "f" * 64)):
+                    with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "exact signed 2612.14.4"):
+                        check_metadata_predecessor(repo, commit, installed, invalid)
+                info.write_bytes(plistlib.dumps({**prior_info, "RetraceBuildGitRevision": "f" * 40}))
+                with self.assertRaisesRegex(ValueError, "exact signed 2612.14.4"):
+                    check_metadata_predecessor(repo, commit, installed, (executable, info_hash))
 
     def testLiveRepairPreservesTheCaptureAndStorageContract(self):
         expected = sorted(LIVE_REPAIR_REQUIRED | {"App/LiveTranscriptionController.swift"})

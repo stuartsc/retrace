@@ -170,6 +170,57 @@ READER_SCROLL_FOLLOW_UP_SOURCES = {
     "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
 }
 
+METADATA_BUILD = "2612.15.1"
+METADATA_BASE = "c841328605c4948229abc82720b3beead7e4f7cc"
+METADATA_PREDECESSOR_SOURCE = "e4e491732ce12ba12f00d2976aa259c25c282f59"
+METADATA_SOURCES = {
+    "Capture/ActivityMonitor.swift",
+    "Capture/Metadata/AppInfoProvider.swift",
+    "Capture/Metadata/CaptureAttribution.swift",
+    "Capture/ScreenCapture/CGWindowListCapture.swift",
+    "Shared/CapturedURLPolicy.swift",
+}
+METADATA_SUPPORT = {
+    "CHANGELOG.md",
+    "Capture/AGENTS.md",
+    "Capture/Tests/ActivityContextPrivacyTests.swift",
+    "Capture/Tests/ActivityMonitorAttributionTests.swift",
+    "Capture/Tests/CaptureSamplingSourceTests.swift",
+    "Capture/Tests/SystemWindowPolicyTests.swift",
+    "scripts/release_validation/install_live_reader.py",
+    "scripts/release_validation/test_install_live_reader.py",
+    "scripts/release_validation/test_native_live_update.py",
+    "scripts/release_validation/verify_signed_bundle.py",
+}
+
+
+def metadata_update_sources(changes):
+    native = set(changes) - METADATA_SUPPORT
+    require(native == METADATA_SOURCES,
+            "The capture metadata repair must change exactly the reviewed production files")
+    return sorted(native)
+
+
+def check_metadata_predecessor(repo, commit, installed, binary_and_plist):
+    receipt = json.loads(tracked_bytes(repo, METADATA_BASE,
+                                       "docs/fixtures/release-validation/conversation-freeze-2612.14.4-signing.json"))
+    info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
+    require(receipt["localBuildVersion"] == info["CFBundleVersion"] == READER_SCROLL_FOLLOW_UP_BUILD
+            and receipt["sourceCommit"] == info["RetraceSourceCommit"]
+            == info["RetraceBuildGitRevision"] == METADATA_PREDECESSOR_SOURCE
+            and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
+            "The capture metadata repair requires the exact signed 2612.14.4 app")
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", METADATA_BASE, commit)
+    paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
+                METADATA_BASE, commit, raw=True)
+    native = metadata_update_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
+    hashes = {path: digest(tracked(repo, commit, path)) for path in native}
+    require(all(hashes[path] != sha(tracked_bytes(repo, METADATA_BASE, path)) for path in native),
+            "The capture metadata repair must change the contents of every reviewed production file")
+    return {"compatiblePredecessorBuild": info["CFBundleVersion"], "metadataBaseSource": METADATA_BASE,
+            "changedProductionSources": native, "changedProductionSourceSHA256": hashes,
+            "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
+
 
 def conversation_overlap_update_sources(changes):
     supporting = ("docs/", "Database/Tests/", "UI/Tests/", "App/Tests/",
@@ -592,13 +643,14 @@ def main():
                           LIVE_RECOVERY_BUILD: check_live_recovery_predecessor,
                           LIVE_RECOVERY_FOLLOW_UP_BUILD: check_live_recovery_follow_up_predecessor,
                           READER_SCROLL_BUILD: check_reader_scroll_predecessor,
-                          READER_SCROLL_FOLLOW_UP_BUILD: check_reader_scroll_follow_up_predecessor}
+                          READER_SCROLL_FOLLOW_UP_BUILD: check_reader_scroll_follow_up_predecessor,
+                          METADATA_BUILD: check_metadata_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
         native_updates = check_prior(repo, expected, a.installed, installed_before)
     build_receipt_bytes = None
-    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS):
+    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -607,7 +659,7 @@ def main():
             require(build.get("exit") == 0 and build.get("firstPartyArtifactsReused") is False
                     and build.get("packageLockSHA256") == sha(tracked_bytes(repo, expected, "Package.resolved")),
                     "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
-        if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS):
+        if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD):
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))

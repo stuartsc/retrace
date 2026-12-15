@@ -380,12 +380,16 @@ final class ActivityAXNotificationRegressionTests: XCTestCase {
 
     func testLateDocumentReadIsRejectedAndLatestSameTitleSignalGetsFreshEnrichment() async throws {
         await notify(kAXFocusedWindowChangedNotification)
-        _ = try await waitForDocument("A")
+        let original = try await waitForDocument("A")
+        let first = try XCTUnwrap(original.event.context)
+        try await waitUntil { CapturedDocumentEnrichment.shared.matching(first) != nil }
         await source.holdNextDocument()
         await windows.setDocument("B", on: 0)
         await source.select(windows.snapshot(0))
         await notify(kAXTitleChangedNotification)
         try await waitUntil { await self.source.documentIsHeld }
+        XCTAssertNil(CapturedDocumentEnrichment.shared.matching(first),
+                     "A new same-title visit must not borrow the old address while AX is pending")
         let reads = await source.windowRequests
         await windows.setDocument("C", on: 0)
         await source.select(windows.snapshot(0))

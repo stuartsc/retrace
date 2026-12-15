@@ -604,21 +604,25 @@ public actor ActivityMonitor {
         }
         if signal.kind == .enrichment {
             guard app == currentApp, buffer.permitsContent(generation: signal.generation),
-                  signal.notificationRevision == ObservedWindowGenerations.shared.notificationRevision,
+                  let revision = signal.notificationRevision, revision == ObservedWindowGenerations.shared.notificationRevision,
                   signal.relatedEventID == lastFocusEventID, let enriched = signal.enrichedContext,
                   enriched.windowID == lastBaseContext?.windowID,
                   enriched.windowGeneration == lastBaseContext?.windowGeneration,
                   enriched.processGeneration == lastBaseContext?.processGeneration,
                   config.redactWindowTitlePatterns.allSatisfy({ $0.isEmpty || !(enriched.windowTitle ?? "").localizedCaseInsensitiveContains($0) }),
                   config.redactBrowserURLPatterns.isEmpty else { return }
-            if enriched == lastContext { return }
+            if enriched == lastContext {
+                CapturedDocumentEnrichment.shared.record(enriched, revision: revision, observedAt: signal.monotonicTime)
+                return
+            }
+            CapturedDocumentEnrichment.shared.clear()
             let navigationChanged = lastContext?.documentID != nil && lastContext?.documentID != enriched.documentID
             if await persist(kind: navigationChanged ? .focus : .enrichment, coverage: .uncertain,
                              context: enriched, signal: signal, method: "captured-window-ax-document-v1",
                              relatedEventID: navigationChanged ? nil : signal.relatedEventID),
                buffer.permitsContent(generation: signal.generation) {
                 lastContext = enriched
-                CapturedDocumentEnrichment.shared.record(enriched)
+                CapturedDocumentEnrichment.shared.record(enriched, revision: revision, observedAt: signal.monotonicTime)
                 if navigationChanged { lastFocusEventID = lastWrittenEventID }
             }
             return
@@ -664,7 +668,7 @@ public actor ActivityMonitor {
                                           relatedEventID: relatedEventID, generation: generation,
                                           notificationRevision: revision))
                     }
-                    await self?.finishEnrichment(requestID)
+                    await self?.finishEnrichment(requestID, missingDocument: enriched == nil)
                 }
             }
             return
@@ -710,8 +714,9 @@ public actor ActivityMonitor {
                           administrativeMethod: signal.administrativeMethod))
     }
 
-    private func finishEnrichment(_ id: UUID) {
+    private func finishEnrichment(_ id: UUID, missingDocument: Bool) {
         guard enrichmentID == id else { return }
+        if missingDocument { CapturedDocumentEnrichment.shared.clear() }
         enrichmentTask = nil; enrichmentID = nil
         if enrichmentResamplePending {
             enrichmentResamplePending = false
