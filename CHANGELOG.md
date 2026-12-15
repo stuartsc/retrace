@@ -8,7 +8,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 The recording laptop now keeps permitted app and window details when the system menu bar or cursor is visible. Chrome can supply a recent address for the same window visit, including the conversation ID for approved Claude and ChatGPT links. Other opaque paths remain scrubbed. The update retains the [Conversation scrolling repair](docs/conversation-freeze-20261215.md).
 
-New video, microphone recordings, app names and window titles were verified after installation. The [metadata recovery record](docs/metadata-recovery-20261215.md) distinguishes the private importer test from verification of the next real browser conversation on the primary Mac.
+New video, microphone recordings, app names and window titles were verified after installation. Fuse Intel search on the primary Mac returned a real Claude conversation opened in Chrome. The [metadata recovery record](docs/metadata-recovery-20261215.md) explains the outstanding 24-hour health warning and the limits of identifying conversations in native Mac apps.
 
 ## Earlier local trial · 10 December 2026 · 2612.10.2
 

@@ -1,0 +1,42 @@
+{
+  "build": "2612.15.1",
+  "sourceCommit": "49eb87b8188aff282bf1da761301f35cfe1f8747",
+  "restartMs": 1797301349690,
+  "captureSampleMs": 1797307738363,
+  "local": {
+    "segmentsAfterRestart": 64,
+    "apps": 64,
+    "titles": 57,
+    "chrome": 23,
+    "chromeURLs": 11,
+    "chromeChatsWithVisibleFrames": 1
+  },
+  "primary": {
+    "segmentsAfterRestart": 46,
+    "apps": 46,
+    "titles": 39,
+    "chrome": 23,
+    "chromeURLs": 11,
+    "chromeChatsWithVisibleFrames": 1,
+    "matchedConversations": 1,
+    "runMs": 1797307578758,
+    "returnCode": 3,
+    "unknown24h": 7781,
+    "total24h": 7827,
+    "scannedThroughMs": 1796804708757,
+    "wouldBeBlind": true,
+    "passed": false
+  },
+  "liveCheck": {
+    "provider": "Claude",
+    "browser": "Chrome",
+    "unredactedFrames": 4,
+    "localFramesWithText": 4,
+    "mirroredFramesWithText": 4,
+    "importerWritten": 1,
+    "importerRecordErrors": 0,
+    "matchingFullTextRows": 1,
+    "primarySearchReturnedSameConversation": true,
+    "searchReadReplica": false
+  }
+}
