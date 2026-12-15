@@ -1,0 +1,39 @@
+{
+  "firstRunBeforeURLFilterRebuild": {
+    "failedAssertions": 3,
+    "failedTest": "testAIChatConversationAddressesKeepTheirIDButNothingElse",
+    "logSHA256": "74ff17f7492fd7eb0ee849404c15ea9ab1d8bd4e1b33c40b0b9e6299b342fc3f"
+  },
+  "fullSuiteRun": false,
+  "nonInteractive": true,
+  "observedUTC": "2026-12-15T02:15:25+00:00",
+  "runs": [
+    {
+      "failures": 0,
+      "filter": "ActivityContextPrivacyTests|SystemWindowPolicyTests|CaptureSamplingSourceTests|ActivityMonitorAttributionTests",
+      "logSHA256": "f6cca0b72775eee2b3c6d3e1aa053bfe0b9101cf877ab01928fa9719af563c9c",
+      "skipped": 0,
+      "tests": 19,
+      "urlPolicyRecompiled": true
+    },
+    {
+      "failures": 0,
+      "filter": "ActivityAXNotificationRegressionTests",
+      "logSHA256": "ce5fbbef725c893ba81127b72ad34d5139b7d8ee93ef970d7152ac99fe57fc88",
+      "skipped": 0,
+      "tests": 8
+    }
+  ],
+  "sourceCommit": "49eb87b8188aff282bf1da761301f35cfe1f8747",
+  "testedSwiftFiles": {
+    "Capture/ActivityMonitor.swift": "95145bfa5abb2ce491cf8089b3832617e2d2f078cd1af139f5ed240a145dd9bc",
+    "Capture/Metadata/AppInfoProvider.swift": "e88303c13687098bbbb2468b78abdc55562e880b757158ae2dcd39ba5102d807",
+    "Capture/Metadata/CaptureAttribution.swift": "c2d38a4183a0ff56e313cfc83e0d87bc7c1b896c7d23b7251cf3aa7f15b5f0dc",
+    "Capture/ScreenCapture/CGWindowListCapture.swift": "df195c8d80b994f1294c5dc997774f5a176dfdd30d0e58ebf8d61d85dc1aa1d2",
+    "Capture/Tests/ActivityContextPrivacyTests.swift": "da99dd8905010e56236df187f885f208e7f2560cd335ab8f8fe29a1262e6e7b3",
+    "Capture/Tests/ActivityMonitorAttributionTests.swift": "d49583786b1be146485e4aa0166474cf59a7952d43c30e08f2565e54e103276f",
+    "Capture/Tests/CaptureSamplingSourceTests.swift": "c33a40e27b3c1aa70b6c11d94ad8e4720129d7a31d2172b6a282c8136dca639e",
+    "Capture/Tests/SystemWindowPolicyTests.swift": "02043cd1d23d4cdf21039fbd51f56d66de26f2709739ac4e3ba41689ee08993e",
+    "Shared/CapturedURLPolicy.swift": "ee1df9450d3585829121d65ee7f4a091cbdec3540d98b4f91bd506e7fd100409"
+  }
+}

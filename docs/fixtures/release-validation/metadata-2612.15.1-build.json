@@ -1,0 +1,35 @@
+{
+  "automaticDependencyResolutionEnabled": false,
+  "changedProductionSourceSHA256": {
+    "Capture/ActivityMonitor.swift": "95145bfa5abb2ce491cf8089b3832617e2d2f078cd1af139f5ed240a145dd9bc",
+    "Capture/Metadata/AppInfoProvider.swift": "e88303c13687098bbbb2468b78abdc55562e880b757158ae2dcd39ba5102d807",
+    "Capture/Metadata/CaptureAttribution.swift": "c2d38a4183a0ff56e313cfc83e0d87bc7c1b896c7d23b7251cf3aa7f15b5f0dc",
+    "Capture/ScreenCapture/CGWindowListCapture.swift": "df195c8d80b994f1294c5dc997774f5a176dfdd30d0e58ebf8d61d85dc1aa1d2",
+    "Shared/CapturedURLPolicy.swift": "ee1df9450d3585829121d65ee7f4a091cbdec3540d98b4f91bd506e7fd100409"
+  },
+  "changedProductionSources": [
+    "Capture/ActivityMonitor.swift",
+    "Capture/Metadata/AppInfoProvider.swift",
+    "Capture/Metadata/CaptureAttribution.swift",
+    "Capture/ScreenCapture/CGWindowListCapture.swift",
+    "Shared/CapturedURLPolicy.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 2169.14,
+  "exit": 0,
+  "firstPartyArtifactsReused": false,
+  "nice": 17,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "7a2917665c16a542d7e69ea2387eb612c0f31a742dce02f9974efa165aff3dc5",
+  "releaseBuildLogSHA256": "a5c6ba39282a7b6e3e617c03e441f75ee68948561682ebedb6585ed7223add83",
+  "resolvedDependencyRevisions": {
+    "sparkle": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "swift-sqlcipher": "02649e1dc7e3d8905eac2aaf2773bd220cb5cff2",
+    "swiftychrono": "e1bf3bde0f09112909157360b6bf39302f10ae5f"
+  },
+  "sdk": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+  "sourceCommit": "49eb87b8188aff282bf1da761301f35cfe1f8747",
+  "sourceStillFrozen": true,
+  "swiftCompilerThreads": 2,
+  "swiftPMJobs": 2
+}

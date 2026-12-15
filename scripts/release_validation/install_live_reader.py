@@ -90,9 +90,15 @@ READER_SCROLL_SIGNING_RECEIPTS = {
     "2612.14.3": "2d63afe3c757502e2784cd613ec42c51554115e1f57e75153aea686ebc9b7879",
     "2612.14.4": "ecf85a7b798586fa7d2d2c598bf5a7db9ace07c29a25c4aff6bfbea78fdc5871",
 }
-# Fill with the signed candidate's source, executable and plist hashes, and its receipt hash.
-METADATA_RELEASES = {}
-METADATA_SIGNING_RECEIPTS = {}
+# Source, signed executable, Info.plist and receipt for the app-only metadata repair.
+METADATA_RELEASES = {
+    "2612.15.1": ("49eb87b8188aff282bf1da761301f35cfe1f8747",
+                  "94f095abcb9caaef1626becde110c5983e143936882f36493f0c46a745c39582",
+                  "990e29e0e9f5698713e8b00fa058447e02e66ba2e5f3807c721cf9c12c2f3e2e"),
+}
+METADATA_SIGNING_RECEIPTS = {
+    "2612.15.1": "5e0b861cf171a5b33d1a45098dead7c97ce89374f96549375ec179b9f1cd01b4",
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"

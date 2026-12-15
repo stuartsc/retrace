@@ -1,0 +1,11 @@
+{
+  "sourceCommit": "49eb87b8188aff282bf1da761301f35cfe1f8747",
+  "verifiedAt": "2026-12-15T02:26:22+00:00",
+  "importerFileMatchesPrimarySHA256": "844a2a16be12f650c03d152412f8fda16753cb6ae74792b802d55e01bca18278",
+  "scope": "Isolated Swift policy to real importer with two private SQLite files and a fake graph client. No production jobs or live conversations.",
+  "shapes": 4,
+  "written": 4,
+  "searchable": 4,
+  "redactedTextHits": 0,
+  "blind": false
+}

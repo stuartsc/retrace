@@ -1,0 +1,44 @@
+{
+  "appBuild": "2612.15.1",
+  "before": {
+    "chrome": 0,
+    "chromeUrls": 0,
+    "realApps": 0,
+    "segments": 300,
+    "titles": 0,
+    "urls": 0
+  },
+  "firstMinute": {
+    "mappedFrames": 29,
+    "newFramesSampled": 29,
+    "newOrAdvancingChunkFiles": 1,
+    "sampledFileBytes": 1002629,
+    "sinceLaunch": {
+      "chrome": 0,
+      "chromeUrls": 0,
+      "realApps": 1,
+      "segments": 1,
+      "titles": 1,
+      "urls": 0
+    }
+  },
+  "previousBuild": "2612.14.4",
+  "resume": {
+    "bytesOfFirstMinuteChunksNow": 1407856,
+    "downstreamGapsOver10ms": 0,
+    "firstMinuteFilesNow": 1,
+    "firstScreenAfter": "2026-12-15T12:22:32.110+10:00",
+    "lastScreenBefore": "2026-12-15T12:22:26.309+10:00",
+    "macAudioEnabled": false,
+    "microphoneEnabled": true,
+    "newMicrophoneStart": "2026-12-15T12:22:32.973+10:00",
+    "observedAt": "2026-12-15T12:24:36.114+10:00",
+    "postRestartMicrophoneFiles": 11,
+    "postRestartScreenFrames": 62,
+    "priorMicrophoneEnd": "2026-12-15T12:22:26.876+10:00",
+    "restartGapSeconds": 6.097,
+    "screenFrameIntervalSeconds": 5.801,
+    "screenFramesWithVideoReferences": 62
+  },
+  "sourceCommit": "49eb87b8188aff282bf1da761301f35cfe1f8747"
+}

@@ -1,10 +1,16 @@
 # Updates and changelog
 
-Last updated 10 December 2026.
+Last updated 15 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
-## Local trial · 10 December 2026 · 2612.10.2
+## Local trial · 15 December 2026 · 2612.15.1
+
+The recording laptop now keeps permitted app and window details when the system menu bar or cursor is visible. Chrome can supply a recent address for the same window visit, including the conversation ID for approved Claude and ChatGPT links. Other opaque paths remain scrubbed. The update retains the [Conversation scrolling repair](docs/conversation-freeze-20261215.md).
+
+New video, microphone recordings, app names and window titles were verified after installation. The [metadata recovery record](docs/metadata-recovery-20261215.md) distinguishes the private importer test from verification of the next real browser conversation on the primary Mac.
+
+## Earlier local trial · 10 December 2026 · 2612.10.2
 
 Conversation now checks the five seconds shared by neighbouring recordings before combining matching words. It checks the audio unique to each recording for genuine repetitions and keeps both readings when the words are uncertain. Each original recording still opens. Replaying the reported history removed five duplicated passages, including the 16-word and 13-word examples. One passage with a conflicting number kept both readings. The signed update is running on the recording laptop. [Audio verification](docs/live-speech-coverage.md) · [Installation and recording checks](docs/local-live-reader-update.md)
 
@@ -29,10 +35,6 @@ Fixed a fault that discarded an entire transcript when the speaker model placed 
 Installed the signed conversation reader on the recording laptop and activated the matching worker on the companion Mac. The laptop resumed recording after 5.09 seconds of missing microphone coverage. The companion preserved its eight acknowledged jobs and returned timed words for an authored recording over the private connection. [Deployment and recording checks](docs/local-live-reader-update.md)
 
 ## Unreleased
-
-### 2026-12-10 — Chrome page addresses return
-
-Chrome page addresses stopped being recorded on 14 September. Retrace compared Chrome's accessibility window title with the WindowServer title, but Chrome appends " - Google Chrome" and the profile name, so the address read was always refused. Browsers may now differ by that suffix alone. Screenshots carry the address the activity monitor has already read for the same window visit, without another accessibility read during capture. The first screenshots after a page change can still lack the address until that read completes. Conversation addresses are still reduced to the site name by the existing privacy policy.
 
 ### 2026-12-07 — One conversation in Live
 

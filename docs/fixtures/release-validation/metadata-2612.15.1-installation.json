@@ -1,0 +1,21 @@
+{
+  "laptopBuild": "2612.15.1",
+  "sourceCommit": "49eb87b8188aff282bf1da761301f35cfe1f8747",
+  "packagedBinarySHA256": "94f095abcb9caaef1626becde110c5983e143936882f36493f0c46a745c39582",
+  "infoPlistSHA256": "990e29e0e9f5698713e8b00fa058447e02e66ba2e5f3807c721cf9c12c2f3e2e",
+  "workerModuleSHA256": "cc8d4883edbd717c15ba5b29dc2a291fab7ba6f154150435a7d7cbb143fc75aa",
+  "verifiedManifestFiles": 26,
+  "runningProcessMapsSignedExecutable": true,
+  "rollbackBundleVerified": true,
+  "sameReleaseMachineCodeAfterPackaging": true,
+  "originalQuitPreferenceRestored": true,
+  "recordingDatabaseMetadataPreservedDuringSwap": true,
+  "launchRequestedInBackground": true,
+  "utcTimes": {
+    "gracefulQuitRequested": "2026-12-15T02:22:26.836+00:00",
+    "oldProcessExited": "2026-12-15T02:22:27.535+00:00",
+    "signedAppExchanged": "2026-12-15T02:22:29.592+00:00",
+    "backgroundLaunchRequested": "2026-12-15T02:22:29.690+00:00",
+    "newProcessSeen": "2026-12-15T02:22:29.715+00:00"
+  }
+}
