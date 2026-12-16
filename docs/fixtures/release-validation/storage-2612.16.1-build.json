@@ -1,0 +1,35 @@
+{
+  "automaticDependencyResolutionEnabled": false,
+  "buildHost": "M3 Max companion",
+  "changedProductionSourceSHA256": {
+    "Capture/CaptureManager.swift": "b46a9c1c9cd83d5c808f074e5060d9ad152612d511b4276e36443ff50d7ac5a1",
+    "Storage/IncrementalSegmentWriter.swift": "d8d5c4441dec599802e6c80b6e354e5fcb0daa8adaf8c54ce336d946f48c6012",
+    "Storage/SegmentWriterImpl.swift": "8e2d37444f5b89303fecef46e69db1d51f6469e945c5741db6bb3647afeb3a3e"
+  },
+  "changedProductionSources": [
+    "Capture/CaptureManager.swift",
+    "Storage/IncrementalSegmentWriter.swift",
+    "Storage/SegmentWriterImpl.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 274,
+  "exit": 0,
+  "firstPartyArtifactsReused": false,
+  "nice": 8,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "df33ea9589c4bf874fdfa23e10c27bc98cc69370f579a90d8ce9e0856db76bbf",
+  "releaseBuildLogSHA256": "c3a49861a5a8593461aeb1249b3708a6df2302f7bfd7fc523a44e5c635e679ae",
+  "resolvedDependencyRevisions": {
+    "sparkle": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "swift-sqlcipher": "02649e1dc7e3d8905eac2aaf2773bd220cb5cff2",
+    "swiftychrono": "e1bf3bde0f09112909157360b6bf39302f10ae5f"
+  },
+  "sdk": "macOS 26.2",
+  "signingHost": "M1 Max recording laptop",
+  "sourceArchiveSHA256": "94f9d0a1a55125c11f8bf441d8c124497fff3187cae6ade11117590477d830e0",
+  "sourceCommit": "c1014808888c6783e27cd01c7024c2932b98c7e5",
+  "sourceStillFrozen": true,
+  "swiftCompilerThreads": 4,
+  "swiftPMJobs": 4,
+  "xcode": "26.3 17C529"
+}

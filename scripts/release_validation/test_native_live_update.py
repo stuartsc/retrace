@@ -10,6 +10,7 @@ from verify_signed_bundle import (
     LIVE_RECOVERY_SOURCES, check_live_recovery_build, check_live_recovery_follow_up_predecessor,
     METADATA_BASE, METADATA_PREDECESSOR_SOURCE, METADATA_SOURCES, READER_SCROLL_FOLLOW_UP_BUILD,
     READER_SCROLL_SOURCES, READER_SCROLL_FOLLOW_UP_SOURCES,
+    STORAGE_COMMIT, STORAGE_SOURCES, STORAGE_SUPPORT, check_storage_predecessor, storage_update_sources,
     check_metadata_predecessor, metadata_update_sources, sha,
     reader_scroll_update_sources,
     combined_reader_changes, conversation_overlap_update_sources,
@@ -18,6 +19,31 @@ from verify_signed_bundle import (
 
 
 class NativeLiveUpdateTests(unittest.TestCase):
+    def testStorageBuildIsLimitedToReviewedCaptureAndWriters(self):
+        self.assertEqual(storage_update_sources(STORAGE_SOURCES | STORAGE_SUPPORT), sorted(STORAGE_SOURCES))
+        for extra in ("Database/Schema.swift", "UI/Retrace.entitlements", "Package.resolved",
+                      "scripts/audio_worker/worker.py", "Capture/Audio/MicrophoneAudioCapture.swift"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                storage_update_sources(STORAGE_SOURCES | {extra})
+        for missing in STORAGE_SOURCES:
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                storage_update_sources(STORAGE_SOURCES - {missing})
+
+    def testStorageBuildRejectsDifferentSourceOrInstalledPair(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "frozen storage"):
+                check_storage_predecessor(root, "a" * 40, root, ("binary", "plist"))
+            (root / "Contents").mkdir()
+            info = {"CFBundleVersion": "2612.15.1", "RetraceSourceCommit": "old", "RetraceBuildGitRevision": "old"}
+            (root / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+            prior = dict(localBuildVersion="2612.15.1", sourceCommit="old", packagedBinarySHA256="binary",
+                         candidateInfoPlistSHA256="plist")
+            with patch("verify_signed_bundle.tracked_bytes", return_value=json.dumps(prior).encode()):
+                for pair in (("other", "plist"), ("binary", "other")):
+                    with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "exact signed"):
+                        check_storage_predecessor(root, STORAGE_COMMIT, root, pair)
+
     def testConversationScrollingRequiresTheExactReaderAndQueryChanges(self):
         sources = sorted(READER_SCROLL_SOURCES)
         self.assertEqual(reader_scroll_update_sources(sources + ["App/Tests/Reader.swift", "docs/rollback.md"]), sources)

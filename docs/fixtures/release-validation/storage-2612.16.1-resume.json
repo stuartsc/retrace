@@ -1,0 +1,39 @@
+{
+  "decodedVideo": {
+    "codec": "hevc",
+    "fullyDecodedVideoFrames": 24,
+    "height": 3600,
+    "postLaunchFrameReferencesWithinFile": 24,
+    "width": 6400
+  },
+  "frameTimestampIntervalMs": 16350,
+  "framesWithApp": 30,
+  "framesWithWindowName": 30,
+  "localBuildVersion": "2612.16.1",
+  "microphoneAACDecoded": [
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    },
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    },
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    }
+  ],
+  "microphoneFilesExist": 21,
+  "microphoneRestartGapMs": 14120,
+  "microphoneRows": 21,
+  "newFrameCount": 30,
+  "newFrameUTC": "2026-12-16T13:35:45.966+00:00",
+  "newMicrophoneStartUTC": "2026-12-16T13:35:47.317+00:00",
+  "observedUTC": "2026-12-16T13:39:35.304+00:00",
+  "postLaunchMicrophoneGapsOver10ms": 0,
+  "previousFrameUTC": "2026-12-16T13:35:29.616+00:00",
+  "previousMicrophoneEndUTC": "2026-12-16T13:35:33.197+00:00",
+  "scope": "Bounded read-only sample. Frame spacing includes unchanged screen time. Signal is not proof of intelligible speech. HEVC output alone does not identify the encoder.",
+  "sourceCommit": "c1014808888c6783e27cd01c7024c2932b98c7e5"
+}

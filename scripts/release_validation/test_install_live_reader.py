@@ -77,8 +77,11 @@ class LiveReaderInstallTests(unittest.TestCase):
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
     def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None,
-                      metadata=False):
-        if metadata:
+                      metadata=False, storage=False):
+        if storage:
+            older, newer = installer.METADATA_BUILD, installer.STORAGE_BUILD
+            old_pins, new_pins = installer.METADATA_RELEASES, installer.STORAGE_RELEASES
+        elif metadata:
             older, newer = installer.READER_SCROLL_FOLLOW_UP_BUILD, installer.METADATA_BUILD
             old_pins, new_pins = installer.READER_SCROLL_RELEASES, installer.METADATA_RELEASES
         elif scroll == installer.READER_SCROLL_FOLLOW_UP_BUILD:
@@ -106,7 +109,9 @@ class LiveReaderInstallTests(unittest.TestCase):
             older, newer = "2612.7.3", "2612.8.1"
             old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
         pins = {}
-        for build, bundle, source in ((older, self.installed, "3" * 40), (newer, self.candidate, "8" * 40)):
+        old_source = old_pins[older][0] if storage else "3" * 40
+        new_source = new_pins[newer][0] if storage else "8" * 40
+        for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
             path = bundle / "Contents/Info.plist"
             info = plistlib.loads(path.read_bytes())
             info.update(CFBundleVersion=build, RetraceSourceCommit=source, RetraceBuildGitRevision=source)
@@ -119,13 +124,16 @@ class LiveReaderInstallTests(unittest.TestCase):
                             installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
                             installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
                             candidateInfoPlistSHA256=new[2])
-        if coverage or live_repair or overlap or recovery or scroll or metadata:
+        if coverage or live_repair or overlap or recovery or scroll or metadata or storage:
             worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
             self.receipt.update(compatiblePredecessorBuild=older,
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
-            if recovery or scroll or metadata:
-                if metadata:
+            if recovery or scroll or metadata or storage:
+                if storage:
+                    sources = installer.STORAGE_SOURCES
+                    self.receipt.update(storageBaseSource=installer.STORAGE_BASE)
+                elif metadata:
                     sources = installer.METADATA_SOURCES
                     self.receipt.update(metadataBaseSource=installer.METADATA_BASE)
                 elif scroll == installer.READER_SCROLL_FOLLOW_UP_BUILD:
@@ -439,6 +447,73 @@ class LiveReaderInstallTests(unittest.TestCase):
             self.receipt_path.write_text(json.dumps({**self.receipt, **change}))
             with patch.dict(installer.METADATA_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
                 with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
+
+    def testStorageUpdatePinsReceiptAndPreservesCompatiblePrivacyState(self):
+        self.december_pair(storage=True)
+        version = installer.STORAGE_BUILD
+        canonical = json.dumps(self.receipt, indent=2, sort_keys=True) + "\n"
+        self.receipt_path.write_text(canonical)
+        with self.assertRaisesRegex(ValueError, "verified"):
+            installer.read_receipt(self.receipt_path)
+        with patch.dict(installer.STORAGE_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
+            self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+            self.receipt_path.write_text(canonical + "\n")
+            with self.assertRaisesRegex(ValueError, "verified"):
+                installer.read_receipt(self.receipt_path)
+            self.receipt_path.write_text(canonical)
+            self.requireExchange()
+            self.sql("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+            states = [("held",), ("deleted_interval",)]
+            for state in states:
+                self.sql("INSERT INTO retrace_audio_privacy_interval VALUES(?)", state)
+            database = installer.database_metadata(self.library)
+            original = self.installed.stat().st_ino
+            self.prepare()
+            self.assertEqual((self.recovery / "receipt.json").read_text(), canonical)
+            self.assertTrue(self.change("install")["readerInstalled"])
+            self.assertEqual(original, (self.recovery / "Alternate.app").stat().st_ino)
+            self.assertTrue(self.change("rollback")["changed"])
+            self.assertEqual(original, self.installed.stat().st_ino)
+            self.assertEqual(database, installer.database_metadata(self.library))
+            self.assertEqual(self.sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid"), states)
+            self.assertEqual(self.sql("SELECT id FROM authored"), [(37,)])
+
+    def testStorageUpdateRejectsUnpinnedReleaseAndSourceEvidence(self):
+        self.december_pair(storage=True)
+        version = installer.STORAGE_BUILD
+        sources = self.receipt["changedProductionSources"]
+        source_hashes = self.receipt["changedProductionSourceSHA256"]
+        for mutation in (
+            {"localBuildVersion": "2612.16.2"},
+            {"installedBuildAtPreparation": installer.READER_SCROLL_FOLLOW_UP_BUILD},
+            {"compatiblePredecessorBuild": installer.READER_SCROLL_FOLLOW_UP_BUILD},
+            {"installedSourceAtPreparation": "4" * 40},
+            {"installedExecutableAtPreparationSHA256": "4" * 64},
+            {"installedInfoPlistAtPreparationSHA256": "4" * 64},
+            {"sourceCommit": "4" * 40},
+            {"packagedBinarySHA256": "5" * 64},
+            {"candidateInfoPlistSHA256": "5" * 64},
+            {"storageBaseSource": "6" * 40},
+            {"changedProductionSources": sources[1:]},
+            {"changedProductionSources": ["App/Other.swift", *sources]},
+            {"changedProductionSourceSHA256": {**source_hashes, "App/Other.swift": "b" * 64}},
+            {"changedProductionSourceSHA256": {**source_hashes, sources[0]: "wrong"}},
+            {"predecessorWorkerManifestSHA256": "7" * 64},
+            {"optionalLivePreview": {"defaultEnabled": True, "explicitCPUChoicePreserved": False}},
+        ):
+            self.receipt_path.write_text(json.dumps({**self.receipt, **mutation}))
+            with patch.dict(installer.STORAGE_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
+                with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
+
+        pending = ("PENDING_STORAGE_BINARY", "PENDING_STORAGE_PLIST")
+        self.receipt_path.write_text(json.dumps(dict(
+            self.receipt, packagedBinarySHA256=pending[0], candidateInfoPlistSHA256=pending[1],
+        )))
+        with patch.dict(installer.STORAGE_RELEASES, {version: (self.receipt["sourceCommit"], *pending)}):
+            with patch.dict(installer.STORAGE_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
+                with self.assertRaisesRegex(ValueError, "verified"):
                     installer.read_receipt(self.receipt_path)
 
     def testLiveRecoveryPinsOnlyTheExactSignedPredecessorAndSuccessor(self):

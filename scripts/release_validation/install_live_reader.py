@@ -24,6 +24,7 @@ from verify_signed_bundle import (
     METADATA_BASE, METADATA_BUILD, METADATA_SOURCES,
     READER_SCROLL_BUILD, READER_SCROLL_BUILDS, READER_SCROLL_SOURCES,
     READER_SCROLL_FOLLOW_UP_BUILD, READER_SCROLL_FOLLOW_UP_SOURCES,
+    STORAGE_BASE, STORAGE_BUILD, STORAGE_SOURCES,
     designated_requirement, digest, rename_exclusive, require, run, sha, signature,
 )
 
@@ -99,6 +100,14 @@ METADATA_RELEASES = {
 METADATA_SIGNING_RECEIPTS = {
     "2612.15.1": "5e0b861cf171a5b33d1a45098dead7c97ce89374f96549375ec179b9f1cd01b4",
 }
+STORAGE_RELEASES = {
+    STORAGE_BUILD: ("c1014808888c6783e27cd01c7024c2932b98c7e5",
+                    "8c67d4e533e2909f9615857ff942f410882524a64f33fa6844b4932336f2ddbf",
+                    "1b0dbba2b7829200e43709af9eaf278531dc2d195a5ad61be409df97482787b3"),
+}
+STORAGE_SIGNING_RECEIPTS = {
+    STORAGE_BUILD: "33bc1864301006324048baea269bcc50fb1949d362eb66ebadd7c9f997bcf6ac",
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -117,11 +126,15 @@ def read_receipt(path):
     older = receipt.get("installedBuildAtPreparation")
     predecessor = (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
-    if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD):
+    if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
+                   METADATA_BUILD, STORAGE_BUILD):
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")
-        if version == METADATA_BUILD:
+        if version == STORAGE_BUILD:
+            old_version, old_pins, new_pins = METADATA_BUILD, METADATA_RELEASES, STORAGE_RELEASES
+            required = allowed = STORAGE_SOURCES
+        elif version == METADATA_BUILD:
             old_version, old_pins, new_pins = READER_SCROLL_FOLLOW_UP_BUILD, READER_SCROLL_RELEASES, METADATA_RELEASES
             required = allowed = METADATA_SOURCES
         elif version == READER_SCROLL_FOLLOW_UP_BUILD:
@@ -149,9 +162,11 @@ def read_receipt(path):
                   == worker.get("manifestSHA256") == "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
                   and isinstance(preview, dict) and preview.get("defaultEnabled") is True
                   and preview.get("explicitCPUChoicePreserved") is True)
-        if version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD):
+        if version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD):
             hashes = receipt.get("changedProductionSourceSHA256")
-            if version == METADATA_BUILD:
+            if version == STORAGE_BUILD:
+                signing_pins = STORAGE_SIGNING_RECEIPTS
+            elif version == METADATA_BUILD:
                 signing_pins = METADATA_SIGNING_RECEIPTS
             elif version in READER_SCROLL_BUILDS:
                 signing_pins = READER_SCROLL_SIGNING_RECEIPTS
@@ -160,7 +175,10 @@ def read_receipt(path):
             pinned = (pinned and sha(receipt_bytes) == signing_pins.get(version)
                       and isinstance(hashes, dict) and set(hashes) == required
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values()))
-        if version == METADATA_BUILD:
+        if version == STORAGE_BUILD:
+            pinned = (pinned and receipt.get("storageBaseSource") == STORAGE_BASE
+                      and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in candidate[1:]))
+        elif version == METADATA_BUILD:
             pinned = pinned and receipt.get("metadataBaseSource") == METADATA_BASE
         if version == LIVE_RECOVERY_FOLLOW_UP_BUILD:
             follow_up_sources = receipt.get("followUpChangedProductionSources")

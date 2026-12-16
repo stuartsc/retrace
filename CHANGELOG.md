@@ -1,10 +1,14 @@
 # Updates and changelog
 
-Last updated 15 December 2026.
+Last updated 16 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
-## Local trial · 15 December 2026 · 2612.15.1
+## Local trial · 16 December 2026 · 2612.16.1
+
+The recording laptop now skips a redundant screen comparison and its per-frame logging. Both screen video writers request hardware HEVC encoding with software fallback. The threshold for saving a screen change and the small-edit check are unchanged. New microphone and screen files decoded successfully after the restart. The [installation record](docs/native-storage-20261216.md#installed-local-trial-2612161) covers the 14.120-second microphone gap, retained rollback and outstanding performance measurements.
+
+## Earlier local trial · 15 December 2026 · 2612.15.1
 
 The recording laptop now keeps permitted app and window details when the system menu bar or cursor is visible. Chrome can supply a recent address for the same window visit, including the conversation ID for approved Claude and ChatGPT links. Other opaque paths remain scrubbed. The update retains the [Conversation scrolling repair](docs/conversation-freeze-20261215.md).
 

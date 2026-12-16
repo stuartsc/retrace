@@ -194,6 +194,43 @@ METADATA_SUPPORT = {
 }
 
 
+STORAGE_BUILD = "2612.16.1"
+STORAGE_BASE = "0ed74f0d48dc9fedb2170eb7446c1a4ac16e8143"
+STORAGE_COMMIT = "c1014808888c6783e27cd01c7024c2932b98c7e5"
+STORAGE_SOURCES = {"Capture/CaptureManager.swift", "Storage/IncrementalSegmentWriter.swift",
+                   "Storage/SegmentWriterImpl.swift"}
+STORAGE_SUPPORT = {"Storage/AGENTS.md", "docs/metadata-recovery-20261215.md",
+                   "docs/native-storage-20261216.md", "scripts/audio_storage_audit/README.md",
+                   "scripts/audio_storage_audit/mac_media_probe.swift"}
+
+
+def storage_update_sources(changes):
+    native = set(changes) - STORAGE_SUPPORT
+    require(native == STORAGE_SOURCES, "The storage update must match the reviewed capture and video writers")
+    return sorted(native)
+
+
+def check_storage_predecessor(repo, commit, installed, binary_and_plist):
+    require(commit == STORAGE_COMMIT, "Expected the frozen storage update")
+    receipt = json.loads(tracked_bytes(repo, STORAGE_BASE,
+                                       "docs/fixtures/release-validation/metadata-2612.15.1-signing.json"))
+    info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
+    require(receipt["localBuildVersion"] == info["CFBundleVersion"] == METADATA_BUILD
+            and receipt["sourceCommit"] == info["RetraceSourceCommit"] == info["RetraceBuildGitRevision"]
+            and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
+            "The storage update requires the exact signed 2612.15.1 app")
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", STORAGE_BASE, commit)
+    paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
+                STORAGE_BASE, commit, raw=True)
+    native = storage_update_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
+    hashes = {path: digest(tracked(repo, commit, path)) for path in native}
+    require(all(hashes[path] != sha(tracked_bytes(repo, STORAGE_BASE, path)) for path in native),
+            "All reviewed storage sources must differ from the previous build")
+    return {"compatiblePredecessorBuild": info["CFBundleVersion"], "storageBaseSource": STORAGE_BASE,
+            "changedProductionSources": native, "changedProductionSourceSHA256": hashes,
+            "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
+
+
 def metadata_update_sources(changes):
     native = set(changes) - METADATA_SUPPORT
     require(native == METADATA_SOURCES,
@@ -644,13 +681,14 @@ def main():
                           LIVE_RECOVERY_FOLLOW_UP_BUILD: check_live_recovery_follow_up_predecessor,
                           READER_SCROLL_BUILD: check_reader_scroll_predecessor,
                           READER_SCROLL_FOLLOW_UP_BUILD: check_reader_scroll_follow_up_predecessor,
-                          METADATA_BUILD: check_metadata_predecessor}
+                          METADATA_BUILD: check_metadata_predecessor,
+                          STORAGE_BUILD: check_storage_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
         native_updates = check_prior(repo, expected, a.installed, installed_before)
     build_receipt_bytes = None
-    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD):
+    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -659,7 +697,7 @@ def main():
             require(build.get("exit") == 0 and build.get("firstPartyArtifactsReused") is False
                     and build.get("packageLockSHA256") == sha(tracked_bytes(repo, expected, "Package.resolved")),
                     "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
-        if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD):
+        if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD):
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))
