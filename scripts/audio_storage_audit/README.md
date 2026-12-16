@@ -19,3 +19,10 @@ File contents stay closed during media accounting. The report omits transcript t
 ```sh
 python3 -B -m unittest discover -s scripts/audio_storage_audit -v
 ```
+
+### Hardware check
+
+`swift scripts/audio_storage_audit/mac_media_probe.swift` uses synthetic pixels.
+Success requires all three HEVC sessions to return encoded samples and to report
+hardware use. Audio encoder inventory is informational. A successful exit gives
+no assurance about audio acceleration or any other process's video sessions.

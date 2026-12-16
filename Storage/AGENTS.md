@@ -74,7 +74,7 @@ Tests must use real binary WAL files, FileManager, SQLite and media encoding, in
 
 Only edit Storage unless an explicit cross-module assignment authorizes a narrow protocol change. Keep this file current when files or recovery semantics change.
 
-November repair: HEVC encoder inventory availability, explicit hardware preference and unverified actual usage are separate. `HEVCEncoderTests` exercises native encode/decode with a hardware preference without claiming verified hardware use. Automatic selection remains the production default.
+HEVC encoder availability, hardware preference and actual usage are separate. Both recording writers explicitly prefer hardware and permit software fallback. `HEVCEncoderTests` exercises native encode/decode with that preference. The standalone VideoToolbox probe in `scripts/audio_storage_audit/mac_media_probe.swift` verifies only its own sessions. AVAssetWriter does not expose that measurement.
 
 
 The V23 `AACContainerCompactor` removes only zero padding from the specific native

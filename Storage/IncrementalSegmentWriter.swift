@@ -47,7 +47,8 @@ public actor IncrementalSegmentWriter: SegmentWriter {
         self.relativePath = relativePath
         self.walManager = walManager
         self.encoderConfig = encoderConfig
-        self.encoder = HEVCEncoder()
+        // Request the Mac media engine, allowing software if it is busy.
+        self.encoder = HEVCEncoder(selection: .preferHardware)
 
         let parent = fileURL.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: parent.path) {

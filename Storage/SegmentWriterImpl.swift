@@ -37,7 +37,8 @@ public actor SegmentWriterImpl: SegmentWriter {
         self.fileURL = fileURL
         self.relativePath = relativePath
         self.encoderConfig = encoderConfig
-        self.encoder = HEVCEncoder()
+        // Use the same fallback-safe policy as the incremental writer.
+        self.encoder = HEVCEncoder(selection: .preferHardware)
 
         let parent = fileURL.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: parent.path) {
