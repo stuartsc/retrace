@@ -66,7 +66,7 @@ final class LocalQualityReplayTests: XCTestCase {
                     endTime: date.addingTimeInterval(1), source: .microphone, confidence: 0.4,
                     words: [], audioPath: file, transcriptionPass: pass, batchAudioPath: file)
             }
-            try await seed(path, start, "Initial words are inaccurate.")
+            try await seed(path, start, reference.replacingOccurrences(of: "exact document", with: "document"))
             let since = start.addingTimeInterval(-0.5)
             let permit = BackgroundProcessingPermit(threadCount: 1)
             let timer = ContinuousClock.now
@@ -99,7 +99,22 @@ final class LocalQualityReplayTests: XCTestCase {
             let text = rows.map(\.text).joined(separator: " ")
             let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }
             let expected = reference.lowercased().split { !$0.isLetter && !$0.isNumber }
-            print("QUALITY_REPLAY scenario=\(scenario) words=\(words.count) pass=\(rows.first?.transcriptionPass ?? 0) elapsed=\(timer.duration(to: .now))")
+            // Standard word edit distance against an independent, fixed recording script.
+            var distance = Array(0...words.count)
+            for (i, token) in expected.enumerated() {
+                var current = [i + 1]
+                for (j, word) in words.enumerated() {
+                    current.append(min(distance[j] + (token == word ? 0 : 1), distance[j + 1] + 1, current[j] + 1))
+                }
+                distance = current
+            }
+            let errors = distance[words.count]
+            let critical = ["blue proposal", "do not approve the payment", "green proposal was approved", "final amount"]
+            let plain = words.joined(separator: " ")
+            let retained = critical.filter { plain.contains($0) }.count
+            XCTAssertLessThanOrEqual(errors, 1)
+            XCTAssertGreaterThanOrEqual(retained, 3)
+            print("QUALITY_REPLAY scenario=\(scenario) errors=\(errors)/\(expected.count) werPct=\(100.0 * Double(errors) / Double(expected.count)) critical=\(retained)/\(critical.count) words=\(words.count) pass=\(rows.first?.transcriptionPass ?? 0) elapsed=\(timer.duration(to: .now))")
             if scenario == "repeated", rows.first?.transcriptionPass == 2 {
                 XCTAssertEqual(text, reference.replacingOccurrences(of: "final amount", with: "final account"))
             } else {

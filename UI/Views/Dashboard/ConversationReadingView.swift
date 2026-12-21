@@ -1,6 +1,51 @@
 import AppKit
+import Processing
 import Shared
 import SwiftUI
+
+/// Observe only revisions of a rendered paragraph. SwiftUI owns the prior value
+/// until the next update. No history scan, disk copy of words or change to recognition.
+struct ConversationRevisionSample: Equatable {
+    private let id: String
+    private let source: AudioSource
+    private let text: String
+    private let stage: TranscriptRevisionQuality.Stage?
+
+    init(_ passage: ConversationPassage) {
+        id = passage.id
+        source = passage.source
+        text = passage.text
+        if passage.isLive || passage.isRecordingExcerpt { stage = .preview }
+        else {
+            switch passage.item?.recording?.transcriptionPass {
+            case 1: stage = .firstPass
+            case 2: stage = .quality
+            case 3: stage = .context
+            default: stage = nil
+            }
+        }
+    }
+
+    func change(from old: Self) -> String? {
+        guard id == old.id, source == old.source, let stage, let previous = old.stage else { return nil }
+        if previous == stage && (old.text == text || (stage == .preview && text.hasPrefix(old.text))) { return nil }
+        let review = TranscriptRevisionQuality.evaluate(stage: stage, saved: old.text, candidate: text,
+            confidence: nil, candidateIsClean: true)
+        return "[ConversationRevision] source=\(source.rawValue) from=\(previous.rawValue) \(review.measurement)"
+    }
+}
+
+private struct ObserveConversationRevision: ViewModifier {
+    let sample: ConversationRevisionSample
+
+    func body(content: Content) -> some View {
+        if #available(macOS 14, *) {
+            content.onChange(of: sample) { previous, current in
+                if let event = current.change(from: previous) { Log.info(event, category: .ui) }
+            }
+        } else { content }
+    }
+}
 
 /// The same paragraph holds the words as recognition improves. Only this reader
 /// subscribes to partial words; a partial cannot invalidate the evidence browser.
@@ -223,6 +268,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(LiveContextTranscriptRowIdentity(rowID: entry.id))
+                        .modifier(ObserveConversationRevision(sample: .init(passage)))
                         .onAppear { workspace.noteVisibleConversationPassage(entry.id, visible: true) }
                         .onDisappear { workspace.noteVisibleConversationPassage(entry.id, visible: false) }
                     }

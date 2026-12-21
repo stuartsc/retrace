@@ -191,6 +191,15 @@ public actor AudioContextualRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
+                case .keptExisting:
+                    do {
+                        try BackgroundProcessingContext.checkCancellation()
+                        committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
+                            expected: recording, mediaIsCurrent: mediaIsCurrent)
+                    } catch {
+                        Log.debug("[AudioRevision] outcome=review_receipt_deferred", category: .processing)
+                    }
+                    totalSkipped += 1
                 case .skipped(let reason):
                     totalSkipped += 1
                     if automaticCandidate == nil {
@@ -303,15 +312,6 @@ public actor AudioContextualRefinementManager {
         }
         let transcription = decision.transcription
 
-        guard decision.shouldStoreText else {
-            return .skipped(reason: "no_storable_text")
-        }
-        if automatic, decision.status != .transcribed || !Self.acceptsContextualRevision(
-            saved: recording.inputText, candidate: transcription.text, prompt: prompt
-        ) {
-            return .skipped(reason: "no_contextual_improvement")
-        }
-
         // 7. Segment into sentences
         let sentences = SentenceSegmenter.segment(
             words: transcription.words,
@@ -319,8 +319,16 @@ public actor AudioContextualRefinementManager {
             fallbackDuration: decoded.duration,
             wordTimingCoverage: transcription.wordTimingCoverage
         )
-        guard !sentences.isEmpty else {
-            return .skipped(reason: "empty_sentence_segments")
+
+        let saved = recording.inputText
+        let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
+        let quality = TranscriptRevisionQuality.evaluate(stage: .context, saved: saved, candidate: candidate,
+            confidence: LocalAudioRefinementDecode.revisionConfidence(transcription.words),
+            candidateIsClean: decision.status == .transcribed, wordEvidence: transcription.words.map { ($0.word, $0.confidence) })
+        Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
+        guard quality.accept else { return .keptExisting(reason: "revision_quality") }
+        guard Self.acceptsContextualRevision(saved: saved, candidate: candidate, prompt: prompt, allowsUnchanged: !automatic) else {
+            return .keptExisting(reason: "no_contextual_improvement")
         }
 
         // Contextual refinement shares the immutable raw batch with earlier passes.
@@ -414,7 +422,7 @@ public actor AudioContextualRefinementManager {
 
     /// Context is a hint for rescuing uncertain words. It supplies no evidence
     /// that words already heard in this recording can be removed.
-    static func acceptsContextualRevision(saved: String, candidate: String, prompt: String) -> Bool {
+    static func acceptsContextualRevision(saved: String, candidate: String, prompt: String, allowsUnchanged: Bool = false) -> Bool {
         guard saved.utf8.count <= 4_096, candidate.utf8.count <= 4_096, prompt.utf8.count <= 4_096 else { return false }
         let apostrophes = CharacterSet(charactersIn: "'")
         let currencyAndPercent = "$£€¥%"
@@ -428,8 +436,9 @@ public actor AudioContextualRefinementManager {
         let before = sentences.flatMap { $0 }
         let after = words(candidate)
         let context = words(prompt)
-        guard !before.isEmpty, before != after, after.count >= before.count, after.count <= 256,
+        guard !before.isEmpty, after.count >= before.count, after.count <= 256,
               context.count <= 256 else { return false }
+        if before == after { return allowsUnchanged }
 
         func isPromptExcerpt(_ span: ArraySlice<String>) -> Bool {
             guard span.count >= 3, span.count <= context.count else { return false }

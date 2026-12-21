@@ -41,6 +41,12 @@ enum LocalAudioRefinementDecode {
         return .init(transcription: result, status: assessment.status, audioVariant: .raw,
                      languageHint: .auto, qualityFlags: assessment.flags, attempts: 1)
     }
+
+    static func revisionConfidence(_ words: [TranscriptionWord]) -> Double? {
+        let scores = words.compactMap(\.confidence).filter { (0...1).contains($0) }
+        guard !scores.isEmpty, scores.count == words.count else { return nil }
+        return scores.reduce(0, +) / Double(scores.count)
+    }
 }
 
 /// Refines pass-1 transcriptions using a larger whisper model with beam search
@@ -125,6 +131,7 @@ enum AudioRefinementBatchResult {
     case deferred(phase: AudioRefinementPhase, reason: String = "cancelled")
     case refined(sentenceCount: Int)
     case skipped(reason: String)
+    case keptExisting(reason: String)
     case failed(phase: AudioRefinementPhase, reason: String)
 
     var diagnostic: String {
@@ -137,6 +144,8 @@ enum AudioRefinementBatchResult {
             return "phase=commit outcome=committed sentences=\(count)"
         case .skipped(let reason):
             return "phase=quality reason=\(reason) outcome=skipped"
+        case .keptExisting(let reason):
+            return "phase=quality reason=\(reason) outcome=kept_existing"
         case .failed(let phase, let reason):
             return "phase=\(phase.rawValue) reason=\(reason) outcome=failed"
         }
@@ -316,6 +325,15 @@ public actor AudioRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
+                case .keptExisting:
+                    do {
+                        try BackgroundProcessingContext.checkCancellation()
+                        committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
+                            expected: recording, mediaIsCurrent: mediaIsCurrent)
+                    } catch {
+                        Log.debug("[AudioRevision] outcome=review_receipt_deferred", category: .processing)
+                    }
+                    totalSilence += 1
                 case .skipped(let reason):
                     totalSilence += 1
                     if automaticCandidate == nil {
@@ -380,18 +398,20 @@ public actor AudioRefinementManager {
             return .failed(phase: .media, reason: automatic ? "unverified_refinement_media" : "decode_failed")
         }
 
-        // 3. Get previous batch text for initial_prompt (text context only — no audio prepend,
-        // which caused jumbled output because whisper got confused by audio starting mid-sentence).
-        // 4. Always attempt refinement. Do not delete pass-1 unless this pass succeeds.
+        // Explicit repair may use the preceding transcript as a hint. The
+        // decoded audio always comes from the selected recording alone.
         let decision: AudioTranscriptionDecision
+        let prompt: String?
         do {
             if automatic {
-                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: nil)
+                prompt = nil
+                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: prompt)
             } else {
                 let neighbor = try? await transcriptionQueries.getNeighborBatchText(forBatchPath: batchPath)
+                prompt = neighbor?.preceding
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
                     audioData: decoded.data, sampleRate: decoded.sampleRate, channels: 1,
-                    transcriptionService: transcriptionService, wordLevel: true, initialPrompt: neighbor?.preceding)
+                    transcriptionService: transcriptionService, wordLevel: true, initialPrompt: prompt)
             }
             try BackgroundProcessingContext.checkCancellation()
         } catch {
@@ -400,15 +420,6 @@ public actor AudioRefinementManager {
         }
         let transcription = decision.transcription
 
-        // 5. Check for empty result. Keep pass-1 for recoverability.
-        guard decision.shouldStoreText else {
-            return .skipped(reason: "no_storable_text")
-        }
-
-        if automatic, decision.status != .transcribed ||
-            LocalAudioRefinementDecode.comparableText(transcription.text) == LocalAudioRefinementDecode.comparableText(recording.inputText) {
-            return .skipped(reason: "no_local_improvement")
-        }
 
         // Split only when the original recording supports every word location.
         let sentences = SentenceSegmenter.segment(
@@ -418,8 +429,21 @@ public actor AudioRefinementManager {
             wordTimingCoverage: transcription.wordTimingCoverage
         )
 
-        guard !sentences.isEmpty else {
-            return .skipped(reason: "empty_sentence_segments")
+
+        let saved = recording.inputText
+        let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
+        let quality = TranscriptRevisionQuality.evaluate(stage: .quality, saved: saved, candidate: candidate,
+            confidence: LocalAudioRefinementDecode.revisionConfidence(transcription.words),
+            candidateIsClean: decision.status == .transcribed, wordEvidence: transcription.words.map { ($0.word, $0.confidence) })
+        Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
+        guard quality.accept else { return .keptExisting(reason: "revision_quality") }
+        if automatic, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
+            return .keptExisting(reason: "no_local_improvement")
+        }
+        if let prompt, !AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: saved, candidate: candidate, prompt: prompt, allowsUnchanged: true
+        ) {
+            return .keptExisting(reason: "contextual_guard")
         }
 
         // Refinement changes text, not source audio. Reuse the raw batch.

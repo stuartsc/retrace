@@ -2,6 +2,68 @@ import XCTest
 import Shared
 @testable import Processing
 
+final class TranscriptRevisionQualityTests: XCTestCase {
+    func testNeverReplaceClearSpeechWithChangedMeaningOrLessEvidence() {
+        for stage in [TranscriptRevisionQuality.Stage.firstPass, .quality, .context] {
+            for (saved, proposed) in [
+                ("without interfering", "with interfering"),
+                ("I will approve the renewal tomorrow", "I will refuse to approve the renewal tomorrow"),
+                ("Please review this order before the meeting", "Please urgently review this order before the meeting"),
+                ("Do not approve the final amount.", "Do approve the final amount."),
+                ("I will approve it today", "I will disapprove it today"),
+                ("The invoice is $13,118.", "The invoice is $131.18."),
+                ("Move the meeting to 7:30", "Move the meeting to 7:03"),
+                ("The job costs minus five dollars", "The job costs five dollars"),
+                ("The result was 9.5 percent", "The result was 95 percent"),
+                ("Is this ready? Have you finished this?", "Is this ready? Have you finished"),
+                ("Can you check that order again", "Can you check that order"),
+                ("hold hold the payment", "hold the payment"),
+                ("turn the sound on again", "turn the sound on again on again on again"),
+                ("Please tell Jane about the changes", "Please tell James about the changes"),
+                ("Call them now", "Totally unrelated words were spoken and should not replace them."),
+                ("The live transcript is already working", "The trap law of transcript is already working"),
+                ("Check the draft", "(water running)"),
+                ("These are the confirmed totals", "These are the *confirmed* totals for the f*cking project")
+            ] {
+                let assessment = TranscriptRevisionQuality.evaluate(stage: stage, saved: saved,
+                    candidate: proposed, confidence: 0.99, candidateIsClean: true)
+                XCTAssertFalse(assessment.accept, "\(stage) \(saved) → \(proposed) \(assessment.diagnostic)")
+            }
+        }
+    }
+
+    func testAllowSupportedCorrectionsAndGenuinelyLongerCoverage() {
+        let s = "Please check the final account before sending a reply"
+        let c = "Please check the final amount before sending a reply"
+        for stage in [TranscriptRevisionQuality.Stage.quality, .context] {
+            XCTAssertTrue(TranscriptRevisionQuality.evaluate(stage: stage, saved: s, candidate: c,
+                confidence: 0.91, candidateIsClean: true, wordEvidence: [(c, 0.91)]).accept)
+            XCTAssertFalse(TranscriptRevisionQuality.evaluate(stage: stage, saved: s, candidate: c,
+                confidence: 0.99, candidateIsClean: true, wordEvidence: [("Please check the final", 1),
+                    ("amount", 0.4), ("before sending a reply", 1)]).accept)
+            XCTAssertFalse(TranscriptRevisionQuality.evaluate(stage: stage, saved: s, candidate: c,
+                confidence: 0.41, candidateIsClean: true).accept)
+            XCTAssertFalse(TranscriptRevisionQuality.evaluate(stage: stage, saved: s, candidate: c,
+                confidence: nil, candidateIsClean: false).accept)
+        }
+        XCTAssertTrue(TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: "check the invoice",
+            candidate: "Please check the invoice for $120 this morning.", confidence: nil, candidateIsClean: true).accept)
+        XCTAssertTrue(TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: "Don’t approve the invoice",
+            candidate: "don't approve the invoice.", confidence: nil, candidateIsClean: true).accept)
+    }
+
+    func testDiagnosticsAreBoundedAndContainNoTranscriptOrIdentity() {
+        let result = TranscriptRevisionQuality.evaluate(stage: .quality, saved: "Fictionalidentifier cannot go",
+            candidate: "Fictionalidentifier can go", confidence: .nan, candidateIsClean: true)
+        XCTAssertFalse(result.accept)
+        XCTAssertTrue(result.diagnostic.contains("stage=quality"))
+        XCTAssertFalse(result.diagnostic.lowercased().contains("fictionalidentifier"))
+        XCTAssertLessThan(result.diagnostic.count, 220)
+        XCTAssertFalse(TranscriptRevisionQuality.evaluate(stage: .quality, saved: "keep this",
+            candidate: String(repeating: "more ", count: 5000), confidence: 1, candidateIsClean: true).accept)
+    }
+}
+
 final class AudioTranscriptionCompletenessPolicyTests: XCTestCase {
     func testShortUtterancesAreReviewableSpeechNotDiscardedJunk() {
         let assessment = AudioTranscriptQualityPolicy.assess(

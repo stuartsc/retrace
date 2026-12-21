@@ -106,6 +106,8 @@ public actor AudioBackfillManager {
                     totalSentences += sentenceCount
                 case .silence:
                     totalSilence += 1
+                case .retainedDraft:
+                    break
                 case .failed:
                     totalFailed += 1
                 }
@@ -134,6 +136,7 @@ public actor AudioBackfillManager {
         case deferred
         case unreadableExcerpt
         case transcribed(sentenceCount: Int)
+        case retainedDraft
         case silence
         case failed
     }
@@ -200,7 +203,19 @@ public actor AudioBackfillManager {
         }
         let transcription = decision.transcription
 
+        func retainDraftIfNeeded(_ candidate: String, confidence: Double? = nil) async -> BatchResult? {
+            guard decision.rejectsFirstPassRevision(of: batch, candidate: candidate, confidence: confidence) else { return nil }
+            do {
+                guard try await preserveFirstPassDraft(batch, queries: transcriptionQueries, media: verifiedMedia) else {
+                    return lostSelection()
+                }
+                return .retainedDraft
+            } catch is CancellationError { return .deferred }
+            catch { return .failed }
+        }
+
         guard decision.shouldStoreText else {
+            if let retained = await retainDraftIfNeeded("") { return retained }
             do {
                 guard try await transcriptionQueries.updatePendingRawBatchOutcome(batch,
                 text: "",
@@ -224,6 +239,7 @@ public actor AudioBackfillManager {
         )
 
         guard !sentences.isEmpty else {
+            if let retained = await retainDraftIfNeeded(transcription.text) { return retained }
             do {
                 guard try await transcriptionQueries.updatePendingRawBatchOutcome(batch,
                 text: transcription.text,
@@ -237,6 +253,9 @@ public actor AudioBackfillManager {
             catch { return .failed }
             return .silence
         }
+
+        if let retained = await retainDraftIfNeeded(sentences.map(\.text).joined(separator: " "),
+            confidence: firstPassRevisionConfidence(sentences)) { return retained }
 
         // Keep sentence timing in SQLite while retaining one canonical batch file.
         let transcriptAudioPath = AudioStoragePolicy.canonicalTranscriptPath(

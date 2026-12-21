@@ -44,6 +44,10 @@ Installed the signed conversation reader on the recording laptop and activated t
 
 ## Unreleased
 
+### 21 December 2026 · Check wording before replacing a transcript
+
+A longer microphone preview or a later review could discard clear words. Each handoff now measures how much earlier wording survives. It keeps the saved draft when a rewrite drops words, changes protected details or lacks strong support for a correction. The reader reports changes to the same visible paragraph using counts only. Completed reviews that keep the original wording move out of the queue without changing the recording or its search status.
+
 ### 2026-12-07 — One conversation in Live
 
 Signed local candidate `2612.7.3` completed separate debug and optimised builds. The Swift suite reported 2,012 tests, 28 skipped and zero failures. The rehearsal installed and rolled back the signed app on private test history. Stuart's laptop was still running `2611.13.2`. [Build and test record](docs/fixtures/release-validation/integrated-validation-2612.7.3.json) · [Installation rehearsal](docs/fixtures/release-validation/integrated-live-2612.7.3-rehearsal.json)

@@ -72,7 +72,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let inputs = await model.inputs
             XCTAssertEqual(inputs, [expected])
             let retained = try await store.queries.getContextEntry(id: first.selection.rowID)
-            XCTAssertEqual(retained?.text, "Authored excerpt")
+            XCTAssertEqual(retained?.text, "the approved delivery for tomorrow")
             XCTAssertEqual(retained?.qualityFlags, AudioPreparationMetadata.windowedExcerpt)
             let completed = try await store.queries.searchTranscriptions(query: "confirm")
             XCTAssertEqual(completed.map(\.batchAudioPath), [second.receipt.relativePath])
@@ -115,7 +115,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
         XCTAssertNotNil(healthy.first?.batchAudioPath)
         XCTAssertNotEqual(healthy.first?.batchAudioPath, unreadable.receipt.relativePath)
         let retained = try await store.queries.getContextEntry(id: unreadable.selection.rowID)
-        XCTAssertEqual(retained?.text, "Authored excerpt")
+        XCTAssertEqual(retained?.text, "the approved delivery for tomorrow")
         try await store.close()
     }
 
@@ -241,10 +241,10 @@ final class WindowedExcerptAudioTests: XCTestCase {
             _ = try await store.database.cancelAudioPrivacyHold(id: holdID)
             let restored = try await store.queries.getContextEntry(id: picked.selection.rowID)
             let publishedWhileHeld = try await store.queries.searchTranscriptions(query: "confirm")
-            XCTAssertEqual(restored?.text, "Authored excerpt")
+            XCTAssertEqual(restored?.text, "the approved delivery for tomorrow")
             XCTAssertTrue(publishedWhileHeld.isEmpty)
         default:
-            XCTAssertEqual(current?.text, "Authored excerpt")
+            XCTAssertEqual(current?.text, "the approved delivery for tomorrow")
             XCTAssertEqual(current?.qualityFlags, AudioPreparationMetadata.windowedExcerpt)
             XCTAssertTrue(full.isEmpty)
         }
@@ -269,7 +269,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let remote = try await reopened.read(macAudio.selection)
         XCTAssertEqual(selected, micBytes)
         XCTAssertEqual(remote, macBytes)
-        try await reopened.queries.updateBatchOutcome(id: macAudio.selection.rowID, text: "Authored excerpt",
+        try await reopened.queries.updateBatchOutcome(id: macAudio.selection.rowID, text: "the approved delivery for tomorrow",
             transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
             qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
         await assertUnavailable { try await reopened.read(macAudio.selection) }
@@ -360,7 +360,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let end = origin.addingTimeInterval(2)
             let id = try await queries.insertRawBatch(startTime: origin, endTime: end, source: rowSource ?? source,
                 audioPath: encoded.filePath, audioSize: Int64(bytes.count))
-            try await queries.updateBatchOutcome(id: id, text: "Authored excerpt", transcriptStatus: "pending",
+            try await queries.updateBatchOutcome(id: id, text: "the approved delivery for tomorrow", transcriptStatus: "pending",
                 detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.windowedExcerpt)
             let current = try await queries.getContextEntry(id: id)
             let selected = try XCTUnwrap(current.flatMap(WindowedExcerptAudioSelection.init))

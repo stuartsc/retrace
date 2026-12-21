@@ -50,6 +50,69 @@ public struct WindowedExcerptQualityReader: Sendable {
     }
 }
 
+extension AudioTranscriptionDecision {
+    func rejectsFirstPassRevision(of batch: UntranscribedBatch, candidate: String, confidence: Double? = nil) -> Bool {
+        let earlier = batch.windowedExcerpt?.text ?? batch.retainedFirstPass?.text ?? ""
+        let saved = earlier.trimmingCharacters(in: .whitespacesAndNewlines)
+        // First observations have no reference. Record the model signal, never
+        // infer an accuracy percentage or block a first save from that signal.
+        if saved.isEmpty {
+            if !candidate.isEmpty {
+                let initial = TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: "", candidate: candidate,
+                    confidence: confidence, candidateIsClean: status == .transcribed)
+                Log.info("[AudioRevision] " + initial.measurement, category: .processing)
+            }
+            return false
+        }
+        // The repair pipeline can select the original raw result again. Keep
+        // its original status and follow normal completion when no words changed.
+        if batch.windowedExcerpt == nil, saved == candidate.trimmingCharacters(in: .whitespacesAndNewlines) { return false }
+        let baseline = batch.windowedExcerpt == nil && Self.isStandaloneNonSpeechCue(saved) ? "" : saved
+        let review = TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: baseline, candidate: candidate,
+            confidence: confidence, candidateIsClean: status == .transcribed)
+        Log.info("[AudioRevision] \(review.diagnostic)", category: .processing)
+        return !review.accept
+    }
+
+    private static func isStandaloneNonSpeechCue(_ text: String) -> Bool {
+        guard (text.first == "(" && text.last == ")") || (text.first == "[" && text.last == "]") else { return false }
+        switch text.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "fire crackling", "silence", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
+             "background noise", "music", "applause": return true
+        default: return false
+        }
+    }
+}
+
+func firstPassRevisionConfidence(_ sentences: [SentenceSegmenter.Sentence]) -> Double? {
+    let measured = sentences.compactMap(\.confidence)
+    return measured.count == sentences.count ? measured.min() : nil
+}
+
+func preserveFirstPassDraft(_ batch: UntranscribedBatch, queries: AudioTranscriptionQueries,
+                            media: UntranscribedBatch.VerifiedMedia?) async throws -> Bool {
+    try BackgroundProcessingContext.checkCancellation()
+    var retained: AudioTranscription?
+    if batch.windowedExcerpt == nil {
+        guard let expected = batch.retainedFirstPass,
+              let current = try await queries.getRetainedFirstPassEntry(id: batch.id),
+              current.audioPath == batch.audioPath, current.source == batch.source,
+              current.text == expected.text, current.detectedLanguage == expected.language else { return false }
+        retained = current
+    }
+    // The excerpt's empty outcome advances to its one verified repair or keeps
+    // it as reviewed. Native and ordinary raw drafts keep their original row.
+    let flags = retained?.qualityFlags?.split(separator: ",")
+        .filter { $0 != AudioPreparationMetadata.firstPassRepairPending }.joined(separator: ",")
+    let committed = try await queries.updatePendingRawBatchOutcome(batch, text: retained?.text ?? "",
+        transcriptStatus: AudioTranscriptStatus.needsReview.rawValue,
+        detectedLanguage: retained?.detectedLanguage, audioVariant: retained?.audioVariant ?? "raw",
+        qualityFlags: flags?.isEmpty == false ? flags : nil,
+        cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: media)
+    if committed { NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil) }
+    return committed
+}
+
 /// A committed recording plus its original PCM lineage. This receipt does not
 /// itself prove an AAC seek mapping; the context owner verifies the retained file.
 public struct PersistedAudioBatchReceipt: Sendable {
@@ -186,7 +249,6 @@ public actor AudioProcessingManager {
     private var awaitWindowedExcerpt: AwaitWindowedExcerpt?
     private var latePublications: [Int64: (source: AudioSource, task: Task<Void, Never>)] = [:]
     private var publishingLate: [Int64: AsyncStream<Void>] = [:]
-    private var fullAttempt: (id: Int64, finished: AsyncStream<Void>)?
     private var windowedDraftsRequested: @Sendable () -> Bool = { false }
     private var pendingWindowPublications = Set<Int64>()
     private var nativeDraftsRequested: @Sendable () -> Bool = { true }
@@ -572,11 +634,15 @@ public actor AudioProcessingManager {
         let task = Task(priority: .utility) {
             defer { self.latePublications[row.id] = nil }
             await pending.arrival.withResults { updates in
-                var previous: WindowedRecordingExcerpt?
+                var lastPublished: WindowedRecordingExcerpt?
                 for await excerpt in updates {
                     guard !Task.isCancelled, self.windowedDraftsRequested(), excerpt.recording == pending.recording,
                           excerpt.matchesRegisteredMedia(pending.manifest) else { return }
-                    if previous == nil {
+                    if let lastPublished {
+                        // The producer may extend a hypothesis that was declined here.
+                        // Only the last SQLite commit is the baseline for the next write.
+                        guard Self.acceptsLateExcerpt(excerpt, replacing: lastPublished) else { continue }
+                    } else {
                         // Decode once away from the recorder actor. Every subsequent
                         // revision rechecks this same file version in its transaction.
                         let check = Task.detached(priority: .utility) {
@@ -590,27 +656,56 @@ public actor AudioProcessingManager {
                         let valid = await withTaskCancellationHandler { await check.value } onCancel: { check.cancel() }
                         guard valid else { return }
                     }
-                    guard await self.publishLateExcerpt(excerpt, replacing: previous, row: row, pending: pending,
+                    guard await self.publishLateExcerpt(excerpt, replacing: lastPublished, row: row, pending: pending,
                                                         url: url, queries: queries) else { return }
-                    previous = excerpt
+                    lastPublished = excerpt
                 }
             }
         }
         latePublications[row.id] = (row.source, task)
     }
 
+    private static func acceptsLateExcerpt(_ excerpt: WindowedRecordingExcerpt, replacing previous: WindowedRecordingExcerpt) -> Bool {
+        guard excerpt.extends(previous) else { return false }
+        func acceptsChange(from saved: String, to candidate: String) -> Bool {
+            if saved.utf8.elementsEqual(candidate.utf8) { return true }
+            let review = TranscriptRevisionQuality.evaluate(stage: .preview, saved: saved, candidate: candidate,
+                confidence: nil, candidateIsClean: true)
+            Log.info("[AudioRevision] \(review.diagnostic)", category: .processing)
+            return review.accept
+        }
+        guard let saved = windowWording(previous), let candidate = windowWording(excerpt) else {
+            return acceptsChange(from: previous.text, to: excerpt.text)
+        }
+        // New independent passages are additions. Compare each earlier passage
+        // with its own replacement so words on other samples cannot hide losses.
+        return saved.allSatisfy { start, words in
+            guard let replacement = candidate[start] else { return false }
+            return acceptsChange(from: words, to: replacement)
+        }
+    }
+
+    private static func windowWording(_ excerpt: WindowedRecordingExcerpt) -> [Int64: String]? {
+        guard excerpt.sourceUTF8Lengths.count == excerpt.sourceWindows.count else { return nil }
+        let bytes = Array(excerpt.text.utf8)
+        var offset = 0
+        var words = [Int64: String]()
+        for (window, length) in zip(excerpt.sourceWindows, excerpt.sourceUTF8Lengths) {
+            if offset > 0 {
+                guard offset < bytes.count, bytes[offset] == 0x20 else { return nil }
+                offset += 1
+            }
+            let end = offset + length
+            guard end <= bytes.count, let passage = String(bytes: bytes[offset..<end], encoding: .utf8) else { return nil }
+            words[window.lowerBound] = passage
+            offset = end
+        }
+        return offset == bytes.count ? words : nil
+    }
+
     private func publishLateExcerpt(_ excerpt: WindowedRecordingExcerpt, replacing previous: WindowedRecordingExcerpt?,
                                     row: UntranscribedBatch, pending: AwaitingWindowedExcerpt,
                                     url: URL, queries: AudioTranscriptionQueries) async -> Bool {
-        // The full recogniser waits only for an outstanding SQLite commit. Waiting
-        // for the entire stream here would deadlock against a full pass in progress.
-        while let attempt = fullAttempt, attempt.id == row.id, !Task.isCancelled, Date() < excerpt.expiresAt {
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { for await _ in attempt.finished {} }
-                group.addTask { try? await Task.sleep(for: .seconds(max(0, excerpt.expiresAt.timeIntervalSinceNow)), clock: .continuous) }
-                _ = await group.next(); group.cancelAll()
-            }
-        }
         guard !Task.isCancelled, windowedDraftsRequested(), Date() < excerpt.expiresAt else { return false }
         let commit = AsyncStream<Void>.makeStream()
         publishingLate[row.id] = commit.stream
@@ -976,8 +1071,6 @@ public actor AudioProcessingManager {
         var persistedBatch = original
         try BackgroundProcessingContext.checkCancellation()
         let service = transcriptionService
-        var fullCompletion: AsyncStream<Void>.Continuation?
-        defer { if let fullCompletion { fullAttempt = nil; fullCompletion.finish() } }
         isTranscribing = true
         defer { isTranscribing = false }
         let startTime = Date()
@@ -1035,13 +1128,9 @@ public actor AudioProcessingManager {
             try BackgroundProcessingContext.checkCancellation()
             if awaitWindowedExcerpt != nil, let row = persistedBatch.pendingRecord {
                 // Only join a SQLite write already in progress. The full recogniser
-                // never waits for a preview model. New late writes await this attempt.
+                // never waits for a preview model.
                 if let commit = publishingLate[row.id] { for await _ in commit {} }
-                if latePublications[row.id] != nil {
-                    let completion = AsyncStream<Void>.makeStream()
-                    fullCompletion = completion.continuation
-                    fullAttempt = (row.id, completion.stream)
-                }
+                try BackgroundProcessingContext.checkCancellation()
                 if let queries = transcriptionQueries, try await !queries.pendingRawBatchMatches(row) { return }
             }
         }
@@ -1077,8 +1166,28 @@ public actor AudioProcessingManager {
             )
             try BackgroundProcessingContext.checkCancellation()
             let transcription = decision.transcription
+            if awaitWindowedExcerpt != nil, let row = persistedBatch.pendingRecord {
+                // A verified preview can arrive during inference. Reconsider that
+                // row on the next permit with its exact wording and media proof.
+                // The commit still rejects any newer publication that races this read.
+                if let commit = publishingLate[row.id] { for await _ in commit {} }
+                try BackgroundProcessingContext.checkCancellation()
+                if let queries = transcriptionQueries, try await !queries.pendingRawBatchMatches(row) { return }
+            }
+
+            func preserveDraftIfNeeded(_ candidate: String, confidence: Double? = nil) async throws -> Bool {
+                guard let pending = persistedBatch.pendingRecord, let queries = transcriptionQueries,
+                      decision.rejectsFirstPassRevision(of: pending, candidate: candidate, confidence: confidence) else {
+                    return false
+                }
+                guard try await preserveFirstPassDraft(pending, queries: queries, media: persistedBatch.verifiedQualityMedia) else {
+                    throw PendingAudioCompletionError.staleRow
+                }
+                return true
+            }
 
             if profile == .liveFirstPass, AudioTranscriptionRetryPipeline.needsDeferredFirstPassRepair(decision) {
+                if try await preserveDraftIfNeeded(transcription.text) { return }
                 // Preserve the raw identity and provisional result in the durable
                 // queue. A later historical permit owns enhancement; it cannot
                 // consume this fresh turn or loop back into the live lane.
@@ -1091,6 +1200,7 @@ public actor AudioProcessingManager {
             }
 
             guard decision.shouldStoreText else {
+                if try await preserveDraftIfNeeded("") { return }
                 if persistedBatch.pendingRecord != nil {
                     try await updatePendingOutcome(persistedBatch,
                         text: "",
@@ -1121,6 +1231,7 @@ public actor AudioProcessingManager {
             }
 
             guard !mergedText.trimmingCharacters(in: .whitespaces).isEmpty else {
+                if try await preserveDraftIfNeeded("") { return }
                 if persistedBatch.pendingRecord != nil {
                     try await updatePendingOutcome(persistedBatch,
                         text: transcription.text,
@@ -1142,6 +1253,7 @@ public actor AudioProcessingManager {
             )
 
             guard !sentences.isEmpty else {
+                if try await preserveDraftIfNeeded(mergedText) { return }
                 if persistedBatch.pendingRecord != nil {
                     try await updatePendingOutcome(persistedBatch,
                         text: mergedText,
@@ -1153,6 +1265,9 @@ public actor AudioProcessingManager {
                 }
                 return
             }
+
+            if try await preserveDraftIfNeeded(sentences.map(\.text).joined(separator: " "),
+                confidence: firstPassRevisionConfidence(sentences)) { return }
 
             // Step 3: Save to database
             guard let queries = transcriptionQueries else {

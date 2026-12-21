@@ -11,6 +11,29 @@ final class ConversationReadingTests: XCTestCase {
     private let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
         startSample: 0, sampleCount: 240_000, sampleRate: 16_000, approximateOrigin: Date(timeIntervalSince1970: 1_765_000_000.123456))
 
+    func testOnlyVisibleRevisionsOfTheSamePassageReportWordRetentionWithoutText() throws {
+        let trace = UUID(), original = ConversationReading()
+        let early = preview("Review privately without interfering", 100..<200, trace: trace)
+        let live = try XCTUnwrap(original.rows(live: [early]).first)
+        let before = ConversationRevisionSample(live)
+        let row = recording(1, "Review privately with interfering.")
+        let saved = ConversationReading(feed: .init(items: [.recording(row)]), anchors: [row.id: try anchor(100..<200)], previous: original)
+        let next = ConversationRevisionSample(try XCTUnwrap(saved.rows(live: [early]).first))
+        let event = try XCTUnwrap(next.change(from: before))
+        XCTAssertTrue(event.contains("from=preview stage=firstPass"))
+        XCTAssertTrue(event.contains("reason=protectedTerm"))
+        XCTAssertTrue(event.contains("coveragePct=75"))
+        XCTAssertFalse(event.contains("decision="))
+        XCTAssertFalse(event.contains("privately"))
+        XCTAssertFalse(event.contains(trace.uuidString))
+        XCTAssertNil(before.change(from: before))
+        var longer = live
+        longer.text += " further"
+        XCTAssertNil(ConversationRevisionSample(longer).change(from: before))
+        let other = ConversationReading().rows(live: [preview("Other", 100..<200, track: .system, trace: UUID())])
+        XCTAssertNil(ConversationRevisionSample(try XCTUnwrap(other.first)).change(from: before))
+    }
+
     func testRevisedPreviewSavedAndGrowingAgainKeepOneParagraphAndTheRightActions() throws {
         let trace = UUID(), original = ConversationReading()
         let early = preview("Approve", 100..<200, trace: trace)

@@ -260,6 +260,92 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         XCTAssertEqual(decision.transcription.text, retained.text, "Empty correction cannot erase retained native text")
     }
 
+    func testDivergentFullTranscriptionKeepsSavedWindowedWordsThroughAutomaticRepair() async throws {
+        let draft = "Please file the revised invoice under the Brisbane project today."
+        let candidate = "We should order replacement fittings for the garage door before the weekend."
+        let fixture = try await seedWindowedDraft(draft)
+        let governor = NativeReuseGovernor()
+        let run = await start(cpu: NativeReuseCPU(text: candidate), governor: governor, reader: fixture.reader, provider: nil)
+        await governor.grantOne()
+        try await wait { await governor.releases == 1 }
+        let queued = try await queries.getContextEntry(id: fixture.id)
+        XCTAssertEqual(queued?.text, draft)
+        XCTAssertEqual(queued?.transcriptStatus, "needs_repair")
+        XCTAssertEqual(queued?.qualityFlags, AudioPreparationMetadata.windowedExcerpt)
+
+        await governor.grantOne()
+        try await wait { await governor.releases == 2 }
+        await stop(run)
+        let reviewed = try await queries.getContextEntry(id: fixture.id)
+        XCTAssertEqual(reviewed?.text, draft)
+        XCTAssertEqual(reviewed?.transcriptStatus, "needs_review")
+        XCTAssertEqual(reviewed?.qualityFlags, AudioPreparationMetadata.reviewedWindowedExcerpt)
+        let matches = try await queries.searchTranscriptions(query: "Brisbane")
+        XCTAssertEqual(matches.map(\.id), [fixture.id])
+        let unrelated = try await queries.searchTranscriptions(query: "garage")
+        XCTAssertTrue(unrelated.isEmpty)
+        let pending = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(pending, 0)
+    }
+
+    func testManualFirstPassKeepsNegationInSavedWindowedWords() async throws {
+        let draft = "Please do not approve the invoice for the Brisbane project."
+        let fixture = try await seedWindowedDraft(draft)
+        let model = NativeReuseCPU(text: "Please do approve the invoice for the Brisbane project.")
+        let backfill = AudioBackfillManager(transcriptionService: model, transcriptionQueries: queries,
+            audioWriter: AudioSegmentWriter(storageRoot: root), storageRoot: root, windowedQualityReader: fixture.reader)
+        for _ in 0..<2 {
+            let result = await backfill.processAllPendingBatches(maxBatches: 1)
+            XCTAssertEqual(result.processedCount, 0)
+        }
+        let reviewed = try await queries.getContextEntry(id: fixture.id)
+        XCTAssertEqual(reviewed?.text, draft)
+        XCTAssertEqual(reviewed?.transcriptStatus, "needs_review")
+        let pending = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(pending, 0)
+    }
+
+    func testFullTranscriptionAddsWordsAroundACompatibleWindowedDraft() async throws {
+        let draft = "File the revised invoice under the Brisbane project."
+        let full = "When the client confirms, file the revised invoice under the Brisbane project before lunch."
+        let fixture = try await seedWindowedDraft(draft)
+        let governor = NativeReuseGovernor()
+        let run = await start(cpu: NativeReuseCPU(text: full), governor: governor, reader: fixture.reader, provider: nil)
+        await governor.grantOne()
+        try await wait { await governor.releases == 1 }
+        await stop(run)
+        let prior = try await queries.getContextEntry(id: fixture.id)
+        XCTAssertNil(prior)
+        let matches = try await queries.searchTranscriptions(query: "lunch")
+        XCTAssertEqual(matches.map(\.text), [full])
+        XCTAssertEqual(matches.first?.transcriptionPass, 1)
+        XCTAssertEqual(matches.first?.batchAudioPath, matches.first?.audioPath)
+    }
+
+    func testNativeDraftSurvivesDivergentCPURepair() async throws {
+        let draft = "Please file the revised invoice under the Brisbane project today."
+        let cpu = NativeReuseCPU(text: "We should order replacement fittings for the garage door before the weekend.")
+        let governor = NativeReuseGovernor(), probe = NativeReuseProbe()
+        let run = await start(cpu: cpu, governor: governor, provider: { batch in
+            await probe.receive(batch)
+            return .init(batch: batch, text: draft)
+        })
+        run.continuation.yield(sample())
+        try await wait { (try? await self.queries.getOldestRepairBatch()) != nil }
+        await governor.grantOne()
+        try await wait { await governor.releases == 1 }
+        await stop(run)
+        let proofValue = await probe.batch
+        let proof = try XCTUnwrap(proofValue)
+        let reviewed = try await queries.getContextEntry(id: proof.rawBatchID)
+        XCTAssertEqual(reviewed?.text, draft)
+        XCTAssertEqual(reviewed?.transcriptStatus, "needs_review")
+        XCTAssertEqual(reviewed?.audioPath, proof.relativePath)
+        XCTAssertNil(reviewed?.batchAudioPath, "Retained native words keep their original sample evidence")
+        let pending = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(pending, 0)
+    }
+
     func testNativeDraftPublishesWithoutWhisperModelOrGovernorGrant() async throws {
         let governor = NativeReuseGovernor()
         let run = await start(cpu: MockTranscriptionService(), governor: governor, provider: { batch in
@@ -327,6 +413,7 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
     private func start(cpu: any TranscriptionProtocol, governor: NativeReuseGovernor,
                        compactContainerPadding: Bool = false,
                        repairOwner: AudioProcessingManager.DeferredRepairOwner? = nil,
+                       reader: WindowedExcerptQualityReader? = nil,
                        provider: AudioProcessingManager.NativeFirstPassProvider?) async -> NativeReuseRun {
         let manager = AudioProcessingManager(transcriptionService: cpu, transcriptionQueries: queries,
             audioWriter: AudioSegmentWriter(storageRoot: root, compactContainerPadding: compactContainerPadding), governor: governor,
@@ -335,9 +422,27 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         XCTAssertTrue(ownershipInstalled)
         let installed = await manager.setNativeFirstPassProvider(provider)
         XCTAssertTrue(installed)
+        if let reader { await manager.setWindowedQualityReader(reader) }
         let pair = AsyncStream<CapturedAudio>.makeStream()
         let task = Task { await manager.startProcessing(audioStream: pair.stream) }
         return .init(manager: manager, continuation: pair.continuation, task: task)
+    }
+
+    private func seedWindowedDraft(_ draft: String) async throws -> (id: Int64, reader: WindowedExcerptQualityReader) {
+        let audio = sample()
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let (path, size) = try await writer.writeFullBatch(audioData: audio.audioData,
+            sampleRate: 16_000, channels: 1, timestamp: audio.timestamp, source: .microphone)
+        let id = try await queries.insertRawBatch(startTime: audio.timestamp, endTime: audio.timestamp.addingTimeInterval(1),
+            source: .microphone, audioPath: path, audioSize: size)
+        try await queries.updateBatchOutcome(id: id, text: draft, transcriptStatus: "pending", detectedLanguage: nil,
+            audioVariant: "raw", qualityFlags: AudioPreparationMetadata.windowedExcerpt)
+        let bytes = try Data(contentsOf: root.appendingPathComponent(path))
+        let storeID = try await database.activityStoreID()
+        let manifest = AudioMediaManifest(nativeStoreID: storeID, relativePath: path,
+            sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+            frameCount: 16_000, sourceRanges: [.init(source: try XCTUnwrap(audio.sampleIdentity), batchStartSample: 0)])
+        return (id, .init { _ in (manifest, bytes) })
     }
     private func sample(source: AudioSource = .microphone, mappedSystem: Bool = false) -> CapturedAudio {
         let origin = Date()

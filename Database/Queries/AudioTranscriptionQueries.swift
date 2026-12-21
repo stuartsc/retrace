@@ -1970,6 +1970,7 @@ public actor AudioTranscriptionQueries {
               AND batch_audio_path != ?6 \(exclusions)
               AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
               \(quality)
+              AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(Self.reviewedWordingFlag),') = 0
               AND NOT EXISTS (
                 SELECT 1 FROM audio_captures AS newer
                 WHERE newer.batch_audio_path = audio_captures.batch_audio_path
@@ -2007,6 +2008,7 @@ public actor AudioTranscriptionQueries {
             AND source NOT IN ('word')
             AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
             AND transcript_status = 'transcribed'
+            AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(Self.reviewedWordingFlag),') = 0
             AND NOT EXISTS (
                 SELECT 1 FROM audio_captures AS newer
                 WHERE newer.batch_audio_path = audio_captures.batch_audio_path
@@ -2052,6 +2054,37 @@ public actor AudioTranscriptionQueries {
     @discardableResult
     public func deletePass1RecordsForBatch(batchAudioPath: String) throws -> Int {
         try deleteRecordsForBatch(batchAudioPath: batchAudioPath, transcriptionPass: 1)
+    }
+
+    // Versioned per input revision. A replaced pass receives fresh rows. Bump
+    // the token when changing the review model or the acceptance policy.
+    private static let reviewedWordingFlag = "word_review_v1"
+
+    /// A completed comparison is not a failed transcription. Exclude the unchanged
+    /// input before LIMIT without changing its status, text, speaker or search rank.
+    public func markWordingReviewed(batchAudioPath: String, expected: RefinementRecording,
+                                    mediaIsCurrent: @Sendable @escaping () -> Bool) throws -> Bool {
+        try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expected,
+                                  mediaIsCurrent: mediaIsCurrent, stale: false) {
+            let sql = """
+                UPDATE audio_captures
+                SET quality_flags = COALESCE(NULLIF(quality_flags, '') || ',', '') || ?1
+                WHERE batch_audio_path = ?2 AND transcription_pass = ?3 AND source != 'word'
+                  AND instr(',' || COALESCE(quality_flags, '') || ',', ',' || ?1 || ',') = 0
+                """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(statement) }
+            sqlite3_bind_text(statement, 1, Self.reviewedWordingFlag, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(statement, 2, batchAudioPath, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(statement, 3, Int32(expected.inputPass))
+            guard sqlite3_step(statement) == SQLITE_DONE else {
+                throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            return sqlite3_changes(db) > 0
+        }
     }
 
     /// Mark a failed/skipped refinement candidate so it is not selected repeatedly.
@@ -2296,6 +2329,7 @@ public actor AudioTranscriptionQueries {
             AND source NOT IN ('word')
             AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
             AND transcript_status = 'transcribed'
+            AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(Self.reviewedWordingFlag),') = 0
             AND NOT EXISTS (
                 SELECT 1 FROM audio_captures AS newer
                 WHERE newer.batch_audio_path = audio_captures.batch_audio_path

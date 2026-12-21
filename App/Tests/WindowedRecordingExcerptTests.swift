@@ -116,7 +116,8 @@ final class WindowedRecordingExcerptTests: XCTestCase {
             }
             let pending = try await queries.getUntranscribedBatchCount()
             XCTAssertEqual(pending, 502)
-            let quality = ExcerptModel("Full recording confirms the final delivery tomorrow.")
+            let quality = ExcerptModel("Marigold recording confirms the final delivery tomorrow.",
+                                       next: "Burgundy recording confirms the final delivery tomorrow.")
             await manager.updateTranscriptionService(quality)
             await governor.grant(2)
             try await wait { try await queries.searchTranscriptions(query: "delivery").count == 2 }
@@ -260,8 +261,9 @@ final class WindowedRecordingExcerptTests: XCTestCase {
                                   text: words, tokens: [], isFinal: false)) }
         }
         try prepare(0..<1_000, "Send")()
-        let longer = try prepare(0..<2_500, "Send the envelope.")
-        let afterPause = try prepare(3_500..<5_000, "The courier is waiting.")
+        let reversal = try prepare(0..<1_500, "Don't send")
+        let longer = try prepare(0..<2_500, "Send it.")
+        let afterPause = try prepare(3_500..<5_000, "The courier is waiting across the street by the front gate.")
         let afterEdit = try prepare(6_000..<7_500, "Later words.")
         let input = AsyncStream<CapturedAudio>.makeStream()
         let run = Task { await manager.startProcessing(audioStream: input.stream) }
@@ -271,12 +273,19 @@ final class WindowedRecordingExcerptTests: XCTestCase {
             let matches = try await queries.searchTranscriptions(query: "Send")
             let row = try XCTUnwrap(matches.first)
             XCTAssertEqual(row.text, "Send")
+            reversal()
+            // Wait across several reader ticks after the rejected producer update.
+            for _ in 0..<10 {
+                try await Task.sleep(for: .milliseconds(10))
+                let retained = try await queries.getContextEntry(id: row.id)
+                XCTAssertEqual(retained?.text, "Send")
+            }
             longer()
-            try await wait { try await queries.getContextEntry(id: row.id)?.text == "Send the envelope." }
+            try await wait { try await queries.getContextEntry(id: row.id)?.text == "Send it." }
             afterPause()
             try await wait { try await queries.searchTranscriptions(query: "courier").map(\.id) == [row.id] }
             let revised = try await queries.getContextEntry(id: row.id)
-            XCTAssertEqual(revised?.text, "Send the envelope. The courier is waiting.")
+            XCTAssertEqual(revised?.text, "Send it. The courier is waiting across the street by the front gate.")
             XCTAssertEqual(revised?.transcriptStatus, "pending")
             try await queries.updateTranscriptionText(id: row.id, text: "My correction.")
             afterEdit()
@@ -590,7 +599,7 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         try await markers.close(); try await db.close()
     }
 
-    func testRawUncertaintyQueuesItsOwnTextAndEmptyRepairFinishesWithAnExcerpt() async throws {
+    func testRawUncertaintyAndEmptyRepairKeepTheOriginalExcerpt() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -643,10 +652,10 @@ final class WindowedRecordingExcerptTests: XCTestCase {
             try await wait { try await queries.getContextEntry(id: id)?.transcriptStatus == "needs_repair" }
             let stage = try await queries.getContextEntry(id: id)
             if outcome == "uncertain" {
-                XCTAssertEqual(stage?.text, "Kia")
-                XCTAssertNotEqual(stage?.qualityFlags, AudioPreparationMetadata.windowedExcerpt)
+                XCTAssertEqual(stage?.text, "Retained partial words")
+                XCTAssertEqual(stage?.qualityFlags, AudioPreparationMetadata.windowedExcerpt)
                 let repair = try await queries.getOldestRepairBatch()
-                XCTAssertEqual(repair?.retainedFirstPass?.text, "Kia", "The real raw result now seeds normal repair")
+                XCTAssertEqual(repair?.windowedExcerpt?.text, "Retained partial words")
                 try await queries.deleteTranscription(id: id)
             } else {
                 XCTAssertEqual(stage?.text, "Retained partial words")
@@ -816,8 +825,7 @@ final class WindowedRecordingExcerptTests: XCTestCase {
                 try await wait { await quality.inputs.count == 1 }
                 released.continuation.finish()
                 try await wait { await live.snapshot().sources[source]?.spans.contains(where: { $0.text == "Juniper window" }) == true }
-                let duringQuality = try await queries.searchTranscriptions(query: "Juniper")
-                XCTAssertTrue(duringQuality.isEmpty)
+                try await wait { try await !queries.searchTranscriptions(query: "Juniper").isEmpty }
                 qualityRelease.continuation.finish()
                 try await wait { try await !queries.searchTranscriptions(query: "Juniper").isEmpty }
             case .expired: try await Task.sleep(for: .milliseconds(350))

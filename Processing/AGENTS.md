@@ -21,6 +21,7 @@ Processing/
 │   ├── AudioStoragePolicy.swift
 │   ├── AudioTranscriptQualityPolicy.swift
 │   ├── AudioTranscriptionRetryPipeline.swift
+│   ├── TranscriptRevisionQuality.swift # Compare proposed text with saved words and report content-free measurements
 │   ├── MockTranscriptionService.swift
 │   ├── NativeSpeechTranscriptionService.swift
 │   ├── NativeStreamingSpeechService.swift
