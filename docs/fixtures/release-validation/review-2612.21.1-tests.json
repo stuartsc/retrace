@@ -1,0 +1,82 @@
+{
+  "debugClean": {
+    "failures": 0,
+    "runLogSHA256": "6bb0bd75625dbd561bd7f6cf5640cfc778ead25c8edd9c5140e323375a2673b0",
+    "skips": 2,
+    "swiftTestFilter": "BackgroundProcessingGovernorTests|RecordingLevelTimingTests|AudioRefinementSchedulingPolicyTests|LocalQualityBackendTests|LiveTranscriptionControllerTests|AudioProcessingManagerTests|AutomaticRefinement|AudioContextualRefinementManagerTests|LocalQualityReplayTests|ResourceProcessingPolicyTests|AudioTranscriptionQueriesTests|ConversationOverlap",
+    "tests": 88
+  },
+  "debugFinal": {
+    "failures": 0,
+    "runLogSHA256": "6cdda66100f460f577e9a634ce7a92a5b27c775834b3847239ce8207dd723e77",
+    "skips": 1,
+    "swiftTestFilter": "BackgroundProcessingGovernorTests|RecordingLevelTimingTests|AudioRefinementSchedulingPolicyTests|LocalQualityBackendTests|LiveTranscriptionControllerTests|AudioProcessingManagerTests|AutomaticRefinement|AudioContextualRefinementManagerTests|LocalQualityReplayTests|ResourceProcessingPolicyTests|AudioTranscriptionQueriesTests|ConversationOverlap|LocalWindowedPreviewAdmissionTests|WindowedRecordingExcerptTests|LiveConversationStreamingTests|LiveAudioContextReaderTests|RollingLiveSpeechRecognizerTests|LocalQualityReplayTests",
+    "tests": 134
+  },
+  "governorReplay": {
+    "cancelledAfterLiveSpeech": {
+      "previous": true,
+      "trial": true
+    },
+    "immediateCancellationBySavedFile": {
+      "previous": true,
+      "trial": false
+    },
+    "previousSource": "a7bfbffbcd6778aae032be620fa97318353ec44f",
+    "simulatedCPUPercentOfOneCore": 70,
+    "simulatedIdleSeconds": 11
+  },
+  "guide": {
+    "externalDependencies": 0,
+    "interactiveStages": 4,
+    "printFormat": "A4",
+    "printPages": 1,
+    "viewportWidths": [
+      320,
+      390,
+      768,
+      1440
+    ]
+  },
+  "host": "M1 Max recording laptop",
+  "installerPython": {
+    "failures": 0,
+    "tests": 57
+  },
+  "recognitionReplay": {
+    "authoredWavSHA256": "271a49fc227c083978627f4ea436d4f5c155514542d9089390a6885182c3cd00",
+    "fixtureSampleCount": 171707,
+    "fixtureSampleRateHz": 16000,
+    "metalDevice": "Apple M1 Max",
+    "model": "Whisper large-v3-turbo",
+    "scenarios": [
+      {
+        "retainedOrCommittedPass": 2,
+        "scenario": "quality",
+        "seconds": 10.227,
+        "words": 32
+      },
+      {
+        "retainedOrCommittedPass": 2,
+        "scenario": "repeated",
+        "seconds": 5.778,
+        "words": 32
+      },
+      {
+        "retainedOrCommittedPass": 3,
+        "scenario": "unrelated",
+        "seconds": 6.739,
+        "words": 32
+      }
+    ],
+    "scope": "Private AAC and SQLite. The context cases start with an intentionally wrong word. Results describe this fixture only, including one deliberate non-promotion. The fixture does not time the live preview or the automatic scheduler."
+  },
+  "separateNativeGovernorTest": {
+    "failures": 0,
+    "runLogSHA256": "63daeb7b004530603439f5516ec27984abe529e43e14e1ae5a29c460cbdee12b",
+    "skips": 0,
+    "swiftTestFilter": "BackgroundProcessingGovernorTests.testNativeObserverSustainedWakeAndJoinedRestart",
+    "tests": 1
+  },
+  "sourceCommit": "4f1a5f68fcd85fed404cdc4dda152f44ea23e039"
+}
