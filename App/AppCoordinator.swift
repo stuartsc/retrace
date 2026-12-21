@@ -1638,12 +1638,17 @@ public actor AppCoordinator {
             if shouldStartAutomaticRefinementLoop(),
                await services.usesStandaloneAudioReview(),
                let pass2 = await services.audioRefinement, let pass3 = await services.audioContextualRefinement,
-               let permit = try? await governor.tryAcquire(.localAudioRefinement) {
+               let permit = try? await governor.acquire(.localAudioRefinement) {
                 let recentSince = Date().addingTimeInterval(-localRefinementHistory)
                 let preferContext = contextualFirst
                 let nextContext = await withTaskCancellationHandler {
                     await BackgroundProcessingContext.$permit.withValue(permit) {
-                        guard !Task.isCancelled, !permit.cancellation.isCancelled else { return preferContext }
+                        // A queued turn may outlive the setting or the local
+                        // worker's ownership. Recheck before reading any audio.
+                        guard !Task.isCancelled, !permit.cancellation.isCancelled,
+                              shouldStartAutomaticRefinementLoop(),
+                              await services.usesStandaloneAudioReview(),
+                              !permit.cancellation.isCancelled else { return preferContext }
                         if preferContext {
                             let result = await pass3.processAllPendingRefinements(maxBatches: 1, recentSince: recentSince)
                             if result.attemptedCount > 0 { return false }

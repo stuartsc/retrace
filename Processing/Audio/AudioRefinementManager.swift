@@ -91,11 +91,11 @@ struct AutomaticRefinementProgression {
         return Array(cooldown.keys)
     }
 
-    mutating func complete(_ candidate: Candidate, needsCooldown: Bool, at now: ContinuousClock.Instant = .now) {
+    mutating func advance(_ candidate: Candidate, needsCooldown: Bool, at now: ContinuousClock.Instant = .now) {
         if before != nil || cursor == nil { cursor = candidate; scanTurns += 1 }
         else { scanTurns = 0 }
         if needsCooldown {
-            if cooldown.count >= 64, let oldest = cooldown.min(by: { $0.value < $1.value }) {
+            if cooldown[candidate.path] == nil, cooldown.count >= 64, let oldest = cooldown.min(by: { $0.value < $1.value }) {
                 cooldown.removeValue(forKey: oldest.key)
             }
             cooldown[candidate.path] = now.advanced(by: .seconds(120))
@@ -105,6 +105,41 @@ struct AutomaticRefinementProgression {
     mutating func reachedEnd() {
         if before != nil { cursor = nil }
         scanTurns = 0
+    }
+}
+
+extension BackgroundProcessingContext {
+    static var isCancelled: Bool { (try? checkCancellation()) == nil }
+}
+
+enum AudioRefinementPhase: String {
+    case recording
+    case context
+    case media
+    case inference
+    case commit
+}
+
+enum AudioRefinementBatchResult {
+    case unavailableSource(phase: AudioRefinementPhase)
+    case deferred(phase: AudioRefinementPhase, reason: String = "cancelled")
+    case refined(sentenceCount: Int)
+    case skipped(reason: String)
+    case failed(phase: AudioRefinementPhase, reason: String)
+
+    var diagnostic: String {
+        switch self {
+        case .unavailableSource(let phase):
+            return "phase=\(phase.rawValue) reason=source_unavailable"
+        case .deferred(let phase, let reason):
+            return "phase=\(phase.rawValue) reason=\(reason) outcome=deferred"
+        case .refined(let count):
+            return "phase=commit outcome=committed sentences=\(count)"
+        case .skipped(let reason):
+            return "phase=quality reason=\(reason) outcome=skipped"
+        case .failed(let phase, let reason):
+            return "phase=\(phase.rawValue) reason=\(reason) outcome=failed"
+        }
     }
 }
 
@@ -134,6 +169,7 @@ public actor AudioRefinementManager {
     public struct RefinementResult: Sendable {
         public let attemptedCount: Int
         public let refinedCount: Int
+        public let deferredCount: Int
         public let silenceCount: Int
         public let failedCount: Int
         public let totalSentences: Int
@@ -157,18 +193,19 @@ public actor AudioRefinementManager {
     public func processAllPendingRefinements(maxBatches: Int? = nil, recentSince: Date? = nil) async -> RefinementResult {
         guard !isRunning else {
             Log.warning("[AudioRefinement] Already running, skipping", category: .processing)
-            return RefinementResult(attemptedCount: 0, refinedCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
+            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
         }
 
         let batchLimit = recentSince == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
         if batchLimit == 0 {
-            return RefinementResult(attemptedCount: 0, refinedCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
+            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
         }
 
         isRunning = true
         defer { isRunning = false }
 
         var totalRefined = 0
+        var totalDeferred = 0
         var totalSilence = 0
         var totalFailed = 0
         var totalSentences = 0
@@ -183,6 +220,11 @@ public actor AudioRefinementManager {
             }
             if Task.isCancelled { break }
 
+            if recentSince != nil, BackgroundProcessingContext.isCancelled {
+                Log.debug("[AudioRefinement] phase=selection reason=cancelled", category: .processing)
+                break
+            }
+
             let batchPaths: [String]
             var automaticCandidate: AutomaticRefinementProgression.Candidate? = nil
             do {
@@ -192,7 +234,9 @@ public actor AudioRefinementManager {
                     guard let candidate = try await transcriptionQueries.automaticRefinementCandidate(
                         inputPass: 1, recentSince: recentSince, before: before, excluding: excluded
                     ) else {
+                        try BackgroundProcessingContext.checkCancellation()
                         automaticProgress.reachedEnd()
+                        Log.debug("[AudioRefinement] phase=selection reason=no_eligible_candidate", category: .processing)
                         break
                     }
                     automaticCandidate = candidate
@@ -204,58 +248,80 @@ public actor AudioRefinementManager {
                     batchPaths = candidates.filter { !attemptedBatchPaths.contains($0) }
                 }
             } catch {
-                Log.error("[AudioRefinement] Failed to query refinement candidates: \(error)", category: .processing)
+                if error is CancellationError || BackgroundProcessingContext.isCancelled {
+                    Log.info("[AudioRefinement] phase=selection reason=cancelled", category: .processing)
+                } else {
+                    Log.error("[AudioRefinement] phase=selection reason=candidate_query_failed", category: .processing)
+                }
                 break
             }
 
             guard !batchPaths.isEmpty else { break }
 
             for batchPath in batchPaths {
-                if Task.isCancelled { break }
                 if let batchLimit, attemptedBatches >= batchLimit { break }
-                if recentSince == nil, await yieldToPass1IfNeeded() { break }
-                if Task.isCancelled { break }
+
+                if automaticCandidate == nil {
+                    if Task.isCancelled { break }
+                    if await yieldToPass1IfNeeded() || Task.isCancelled { break }
+                }
+
                 attemptedBatchPaths.insert(batchPath)
                 attemptedBatches += 1
+                var committed = false
+                // Release the turn even when a read or inference is interrupted.
+                defer {
+                    if let automaticCandidate {
+                        automaticProgress.advance(automaticCandidate, needsCooldown: !committed)
+                    }
+                }
 
                 let recording: AudioTranscriptionQueries.RefinementRecording
                 do {
+                    if automaticCandidate != nil { try BackgroundProcessingContext.checkCancellation() }
                     guard let original = try await transcriptionQueries.recordingForRefinement(batchAudioPath: batchPath, inputPass: 1) else {
-                        if let automaticCandidate, (try? BackgroundProcessingContext.checkCancellation()) != nil {
-                            automaticProgress.complete(automaticCandidate, needsCooldown: true)
-                        }
+                        if automaticCandidate != nil { try BackgroundProcessingContext.checkCancellation() }
                         totalFailed += 1
+                        Log.info("[AudioRefinement] phase=recording reason=recording_unavailable", category: .processing)
                         continue
                     }
                     recording = original
-                } catch { break processingLoop }
+                } catch {
+                    if error is CancellationError || BackgroundProcessingContext.isCancelled {
+                        totalDeferred += 1
+                        Log.info("[AudioRefinement] phase=recording reason=cancelled", category: .processing)
+                    } else {
+                        totalFailed += 1
+                        Log.error("[AudioRefinement] phase=recording reason=recording_query_failed", category: .processing)
+                    }
+                    break processingLoop
+                }
                 let fileURL = storageRoot.appendingPathComponent(batchPath)
                 let version = SavedAACVersion(fileURL)
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
                                                       fileVersion: version, automatic: recentSince != nil)
-                if let automaticCandidate {
-                    guard (try? BackgroundProcessingContext.checkCancellation()) != nil else { break processingLoop }
-                    switch result {
-                    case .deferred: break processingLoop
-                    case .refined: automaticProgress.complete(automaticCandidate, needsCooldown: false)
-                    default: automaticProgress.complete(automaticCandidate, needsCooldown: true)
-                    }
+                if case .failed = result {
+                    Log.error("[AudioRefinement] \(result.diagnostic)", category: .processing)
+                } else {
+                    Log.info("[AudioRefinement] \(result.diagnostic)", category: .processing)
                 }
                 switch result {
                 case .unavailableSource:
                     totalFailed += 1
                 case .deferred:
+                    totalDeferred += 1
                     break processingLoop
                 case .refined(let sentenceCount):
+                    committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .silence(let reason):
+                case .skipped(let reason):
                     totalSilence += 1
                     if automaticCandidate == nil {
                         await retireBatchCandidate(batchPath, status: .refinementSkipped, reason: reason, recording: recording, mediaIsCurrent: mediaIsCurrent)
                     }
-                case .failed(let reason):
+                case .failed(_, let reason):
                     totalFailed += 1
                     if automaticCandidate == nil {
                         await retireBatchCandidate(batchPath, status: .refinementFailed, reason: reason, recording: recording, mediaIsCurrent: mediaIsCurrent)
@@ -272,11 +338,12 @@ public actor AudioRefinementManager {
         }
 
         if attemptedBatches > 0 {
-            Log.info("[AudioRefinement] Complete: \(totalRefined) refined, \(totalSilence) silence, \(totalFailed) failed, \(totalSentences) sentences", category: .processing)
+            Log.info("[AudioRefinement] Complete: attempted=\(attemptedBatches) deferred=\(totalDeferred) \(totalRefined) refined, \(totalSilence) silence, \(totalFailed) failed, \(totalSentences) sentences", category: .processing)
         }
         return RefinementResult(
             attemptedCount: attemptedBatches,
             refinedCount: totalRefined,
+            deferredCount: totalDeferred,
             silenceCount: totalSilence,
             failedCount: totalFailed,
             totalSentences: totalSentences
@@ -289,39 +356,28 @@ public actor AudioRefinementManager {
 
     // MARK: - Private
 
-    private enum BatchResult {
-        case unavailableSource
-        case deferred
-        case refined(sentenceCount: Int)
-        case silence(reason: String)
-        case failed(reason: String)
-    }
-
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
-                                    fileURL: URL, fileVersion: SavedAACVersion?, automatic: Bool) async -> BatchResult {
-        do { try BackgroundProcessingContext.checkCancellation() } catch { return .deferred }
+                                    fileURL: URL, fileVersion: SavedAACVersion?, automatic: Bool) async -> AudioRefinementBatchResult {
+        guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Resolve batch audio path
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            Log.warning("[AudioRefinement] Batch file missing; keeping pass-1 text for recall: \(batchPath)", category: .processing)
-            return .failed(reason: "missing_file")
+            return .failed(phase: .media, reason: "missing_file")
         }
 
         // 2. Decode M4A → PCM
-        guard let fileVersion else { return .unavailableSource }
+        guard let fileVersion else { return .unavailableSource(phase: .media) }
         let decoded: AudioFileDecoder.DecodedAudio
         do {
             if automatic {
-                guard let mediaReader else { return .deferred }
+                guard let mediaReader else { return .deferred(phase: .media, reason: "reader_unavailable") }
                 decoded = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL, version: fileVersion)
             } else {
                 decoded = try AudioFileDecoder.decodeToPCM(fileURL: fileURL)
             }
-            guard SavedAACVersion(fileURL) == fileVersion else { return .unavailableSource }
-        } catch is CancellationError {
-            return .deferred
+            guard SavedAACVersion(fileURL) == fileVersion else { return .unavailableSource(phase: .media) }
         } catch {
-            Log.error("[AudioRefinement] Failed to decode \(batchPath): \(error)", category: .processing)
-            return .failed(reason: automatic ? "unverified_refinement_media" : "decode_failed")
+            if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .media) }
+            return .failed(phase: .media, reason: automatic ? "unverified_refinement_media" : "decode_failed")
         }
 
         // 3. Get previous batch text for initial_prompt (text context only — no audio prepend,
@@ -338,22 +394,20 @@ public actor AudioRefinementManager {
                     transcriptionService: transcriptionService, wordLevel: true, initialPrompt: neighbor?.preceding)
             }
             try BackgroundProcessingContext.checkCancellation()
-        } catch is CancellationError {
-            return .deferred
         } catch {
-            Log.error("[AudioRefinement] Transcription failed for \(batchPath): \(error)", category: .processing)
-            return .failed(reason: "transcription_failed")
+            if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .inference) }
+            return .failed(phase: .inference, reason: "transcription_failed")
         }
         let transcription = decision.transcription
 
         // 5. Check for empty result. Keep pass-1 for recoverability.
         guard decision.shouldStoreText else {
-            return .silence(reason: "no_storable_text")
+            return .skipped(reason: "no_storable_text")
         }
 
         if automatic, decision.status != .transcribed ||
             LocalAudioRefinementDecode.comparableText(transcription.text) == LocalAudioRefinementDecode.comparableText(recording.inputText) {
-            return .silence(reason: "no_local_improvement")
+            return .skipped(reason: "no_local_improvement")
         }
 
         // Split only when the original recording supports every word location.
@@ -365,7 +419,7 @@ public actor AudioRefinementManager {
         )
 
         guard !sentences.isEmpty else {
-            return .silence(reason: "empty_sentence_segments")
+            return .skipped(reason: "empty_sentence_segments")
         }
 
         // Refinement changes text, not source audio. Reuse the raw batch.
@@ -411,7 +465,7 @@ public actor AudioRefinementManager {
         }
 
         guard !transcriptionsBatch.isEmpty else {
-            return .silence(reason: "empty_replacement_batch")
+            return .skipped(reason: "empty_replacement_batch")
         }
 
         // 11. Atomically insert pass-2 records and remove pass-1 replacements.
@@ -421,17 +475,17 @@ public actor AudioRefinementManager {
                 batchAudioPath: batchPath,
                 with: transcriptionsBatch, expectedRecording: recording, mediaIsCurrent: { SavedAACVersion(fileURL) == fileVersion }
             )
-            guard !inserted.isEmpty else { return .unavailableSource }
+            guard !inserted.isEmpty else {
+                // The writer also returns an empty receipt when it rolls back a revoked permit.
+                if BackgroundProcessingContext.isCancelled { return .deferred(phase: .commit) }
+                return .unavailableSource(phase: .commit)
+            }
             NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
-        } catch is CancellationError {
-            return .deferred
+            return .refined(sentenceCount: inserted.count)
         } catch {
-            Log.error("[AudioRefinement] Failed to replace records for \(batchPath): \(error)", category: .processing)
-            return .failed(reason: "replace_failed")
+            if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .commit) }
+            return .failed(phase: .commit, reason: "replace_failed")
         }
-
-        Log.debug("[AudioRefinement] Refined \(batchPath): \(transcriptionsBatch.count) sentences status=\(decision.status.rawValue) variant=\(decision.audioVariant.rawValue) language=\(transcription.language ?? "unknown") attempts=\(decision.attempts)", category: .processing)
-        return .refined(sentenceCount: transcriptionsBatch.count)
     }
 
     private func yieldToPass1IfNeeded() async -> Bool {

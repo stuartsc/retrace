@@ -513,8 +513,10 @@ public actor ServiceContainer {
         let audioStorageRoot = await storage.getStorageDirectory()
         let audioWriter = audioWriterPolicy.makeWriter(storageRoot: audioStorageRoot)
         func makeTurbo(useGPU: Bool) -> WhisperCppTranscriptionService {
+            // The governor spaces busy-Mac reviews by a minute. Keep Turbo
+            // warm through that interval plus a short scheduling delay.
             WhisperCppTranscriptionService(modelPath: turboPath.path, samplingStrategy: .beamSearch(beamSize: 5),
-                useGPU: useGPU, modelResidency: .onDemand(idleTimeout: .seconds(45)))
+                useGPU: useGPU, modelResidency: .onDemand(idleTimeout: .seconds(90)))
         }
         // An independent local trial. Keep dictation, preview and first pass on their own settings.
         let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard

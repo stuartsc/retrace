@@ -68,6 +68,11 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private var savedAudioMayResumeAt: TimeInterval = 0
     private var nextConversationOverlapAdmission: TimeInterval = 0
     private var nextLocalRefinementAdmission: TimeInterval = 0
+    // A saved file arrives every ten seconds, independently of live speech.
+    // Let an in-flight review finish, but never let a slow decode hold up
+    // fresh saved work indefinitely. The native monitor checks this deadline.
+    private static let savedFileGrace: TimeInterval = 8
+    private var reviewYieldDeadline: TimeInterval?
     private var processNow = false
     private var originalSpoolUnderPressure = false
     private var closed = false
@@ -185,11 +190,15 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
                 waiters.append(Waiter(id: id, kind: kind, explicitRequest: explicitRequest,
                                       continuation: continuation, cancellation: cancellation))
                 if explicitRequest && !activeExplicitRequest { active?.cancellation.cancel() }
+                if kind == .freshTranscription, activeKind == .localAudioRefinement,
+                   !activeExplicitRequest, reviewYieldDeadline == nil {
+                    reviewYieldDeadline = monotonicNow() + Self.savedFileGrace
+                }
                 // A visible transcript check may finish its bounded turn ahead of periodic
                 // OCR or saved-audio preparation. An actual live utterance can still revoke it.
                 if kind.isFresh, !activeExplicitRequest, !(kind == .livePreview && processNow),
                    activeKind != .conversationOverlap || kind == .livePreview,
-                   activeKind != .localAudioRefinement || kind.isFreshAudio,
+                   activeKind != .localAudioRefinement || kind == .livePreview,
                    mayProcess(kind: kind, explicitRequest: false) {
                     if kind == .livePreview, activeKind?.isFirstPass == true || activeKind == .conversationOverlap || activeKind == .localAudioRefinement {
                         livePreviewSpeechWindowArrived()
@@ -214,6 +223,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         let usedScheduledWindow = activeUsesScheduledWindow
         if activeKind == .overdueTranscription { nextOverdueAdmission = monotonicNow() + 30 }
         if activeKind == .localAudioRefinement {
+            reviewYieldDeadline = nil
             // A slow CPU decode must be followed by breathing room even if
             // the caller polls more often or the preceding turn was cancelled.
             nextLocalRefinementAdmission = monotonicNow() + (resourcePolicy.reason == .cpuBudget ? 60 : 15)
@@ -250,7 +260,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         let lostScheduledGrant = activeUsesScheduledWindow &&
             (!value.idleSeconds.isFinite || value.idleSeconds < 300 ||
              !value.systemAllowsProcessing || !(scheduler?.allowsProcessing ?? true))
-        if lostScheduledGrant || (!finishingFreshBurst && !mayProcess(kind: activeKind, explicitRequest: activeExplicitRequest)) {
+        let savedFileWaiting = reviewYieldDeadline.map { monotonicNow() >= $0 } == true
+        if savedFileWaiting || lostScheduledGrant || (!finishingFreshBurst && !mayProcess(kind: activeKind, explicitRequest: activeExplicitRequest)) {
             active?.cancellation.cancel()
         }
         if active == nil && !mayProcess { finishScheduledWindow(deferred: true) }
@@ -284,6 +295,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     public func setOriginalSpoolPressure(_ underPressure: Bool) {
         originalSpoolUnderPressure = underPressure
+        if underPressure && activeKind == .localAudioRefinement && !activeExplicitRequest {
+            active?.cancellation.cancel()
+        }
         admit()
     }
 
@@ -319,6 +333,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         savedAudioMayResumeAt = 0
         nextConversationOverlapAdmission = 0
         nextLocalRefinementAdmission = 0
+        reviewYieldDeadline = nil
         lastDenialLog = nil
         lastDenialReason = nil
         memoryPressure = nil
@@ -360,9 +375,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         }
         if processNow || explicitRequest { return true }
         if kind == .localAudioRefinement {
-            // The optional one-recording owner uses tryAcquire so queued OCR,
-            // first-pass speech and explicit work have first refusal. Retain
-            // the measured host, memory and thermal limits on this lane.
+            // One queued recording may use a short pause even if the app is
+            // above its soft CPU budget. Host and pressure limits still apply.
             guard !originalSpoolUnderPressure, environment.idleSeconds.isFinite,
                   monotonicNow() >= max(savedAudioMayResumeAt, nextLocalRefinementAdmission),
                   resourcePolicy.reason == nil || resourcePolicy.reason == .cpuBudget else { return false }
@@ -423,6 +437,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private func cancelWaiter(_ id: UUID) {
         if let index = waiters.firstIndex(where: { $0.id == id }) {
             waiters.remove(at: index).continuation.resume(throwing: CancellationError())
+            if !waiters.contains(where: { $0.kind == .freshTranscription }) {
+                reviewYieldDeadline = nil
+            }
         }
     }
 
@@ -478,8 +495,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
                 index = waiters.firstIndex(where: {
                     $0.kind == .livePreview && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
                 }) ?? visible
+            } else if let review = readyLocalReview() {
+                index = review
             } else if consecutivePreferred >= 3, let other = waiters.firstIndex(where: {
-                !$0.kind.isFresh && $0.kind != .ambientSpeech &&
+                !$0.kind.isFresh && $0.kind != .ambientSpeech && $0.kind != .localAudioRefinement &&
                     mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
             }) {
                 // Alternating preferred kinds must not reset one another's
@@ -525,6 +544,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             consecutivePreferred = waiter.kind.isFresh || waiter.kind == .ambientSpeech
                 ? min(consecutivePreferred + 1, 3) : 0
             if waiter.kind == .freshOCR { nextFreshOCRAdmission = monotonicNow() + freshOCRPaceSeconds }
+            if waiter.kind == .localAudioRefinement && waiters.contains(where: { $0.kind == .freshTranscription }) {
+                reviewYieldDeadline = monotonicNow() + Self.savedFileGrace
+            }
             let permit = BackgroundProcessingPermit(id: waiter.id, threadCount: threadCount(for: waiter.kind),
                                                     cancellation: waiter.cancellation)
             active = permit
@@ -534,6 +556,18 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             waiter.continuation.resume(returning: permit)
             return
         }
+    }
+
+    private func readyLocalReview() -> Int? {
+        guard let review = waiters.firstIndex(where: { $0.kind == .localAudioRefinement }),
+              mayProcess(kind: .localAudioRefinement, explicitRequest: false) else { return nil }
+        // Allow up to three ordinary fresh jobs first, but never defer an
+        // actual live request to satisfy this fairness rule.
+        if waiters.contains(where: {
+            ($0.kind == .livePreview || (consecutivePreferred < 3 && $0.kind.isFresh)) &&
+                mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+        }) { return nil }
+        return review
     }
 
     private func readyConversationOverlap() -> Int? {

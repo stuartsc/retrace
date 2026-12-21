@@ -4,6 +4,98 @@ import Shared
 @testable import App
 
 final class BackgroundProcessingGovernorTests: XCTestCase {
+    func testOriginalSpoolPressureKeepsItsExtractionTurnWithLiveAndReviewQueued() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 310, pressureAllowsProcessing: false))
+        await governor.setOriginalSpoolPressure(true)
+        let review = Task { try await governor.acquire(.localAudioRefinement) }
+        let live = Task { try await governor.acquire(.livePreview) }
+        let extract = Task { try await governor.acquire(.historicalOCR) }
+        try await waitForQueue(governor, count: 3)
+        await governor.updateEnvironment(.init(idleSeconds: 310))
+        let first = await governor.snapshot()
+        XCTAssertEqual(first.activeKind, .historicalOCR)
+        review.cancel()
+        if first.activeKind == .livePreview { await governor.release(try await live.value) }
+        await governor.release(try await extract.value)
+        if first.activeKind != .livePreview { await governor.release(try await live.value) }
+        _ = try? await review.value
+        await governor.close()
+    }
+
+    func testQueuedReviewGetsThePauseBetweenCaptureJobsAndStillYieldsToSpeech() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let pause = BackgroundProcessingEnvironment(idleSeconds: 7, resourceUsage: cpuSample(cpu: 65))
+        await governor.updateEnvironment(pause)
+        let first = try await governor.acquire(.freshTranscription)
+        let review = Task { try await governor.acquire(.localAudioRefinement) }
+        try await waitForQueue(governor, count: 1)
+        await governor.release(first)
+        let state = await governor.snapshot()
+        guard state.activeKind == .localAudioRefinement else {
+            review.cancel()
+            await governor.close()
+            return XCTFail("A review with its own CPU allowance was blocked by the historical work gate")
+        }
+        let permit = try await review.value
+        XCTAssertEqual(permit.threadCount, 1)
+        let saved = Task { try await governor.acquire(.freshTranscription) }
+        try await waitForQueue(governor, count: 1)
+        XCTAssertFalse(permit.cancellation.isCancelled, "Persisting a file is not a new live utterance")
+        await governor.livePreviewSpeechWindowArrived()
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        await governor.release(permit)
+        let live = try await governor.acquire(.livePreview)
+        await governor.release(live)
+        clock.advance(3)
+        await governor.updateEnvironment(pause)
+        await governor.release(try await saved.value)
+        await governor.close()
+    }
+
+    func testSavedSpeechWaitIsBoundedWhenReviewIsSlow() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let pause = BackgroundProcessingEnvironment(idleSeconds: 12, resourceUsage: cpuSample(cpu: 75))
+        await governor.updateEnvironment(pause)
+        let review = try await governor.tryAcquire(.localAudioRefinement)
+        let permit = try XCTUnwrap(review)
+        let saved = Task { try await governor.acquire(.freshTranscription) }
+        try await waitForQueue(governor, count: 1)
+        clock.advance(4)
+        await governor.updateEnvironment(pause)
+        XCTAssertFalse(permit.cancellation.isCancelled)
+        clock.advance(5)
+        await governor.updateEnvironment(pause)
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        await governor.release(permit)
+        await governor.release(try await saved.value)
+        await governor.close()
+    }
+
+    func testQueuedReviewSurvivesLongIdleDeferralAndCanBeCancelledWhileParked() async throws {
+        let scheduler = ConsumableBackgroundGrant()
+        let governor = BackgroundProcessingGovernor(scheduler: scheduler)
+        await governor.updateEnvironment(.init(idleSeconds: 301, systemAllowsProcessing: false))
+        let review = Task { try await governor.acquire(.localAudioRefinement) }
+        try await waitForQueue(governor, count: 1)
+        await governor.setOriginalSpoolPressure(true)
+        scheduler.grant()
+        await governor.updateEnvironment(.init(idleSeconds: 301))
+        let blocked = await governor.snapshot()
+        XCTAssertFalse(blocked.isRunning)
+        await governor.setOriginalSpoolPressure(false)
+        let permit = try await review.value
+        XCTAssertEqual(permit.threadCount, 2)
+        await governor.release(permit)
+        let next = Task { try await governor.acquire(.localAudioRefinement) }
+        try await waitForQueue(governor, count: 1)
+        next.cancel()
+        do { _ = try await next.value; XCTFail("Cancelled review ran") } catch is CancellationError {}
+        await governor.close()
+    }
+
     func testLocalQualityWaitsForInputPauseAndYieldsToLiveSpeech() async throws {
         let clock = QuietGrantClock()
         let scheduler = ConsumableBackgroundGrant()
