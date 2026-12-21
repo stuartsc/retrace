@@ -1,0 +1,49 @@
+{
+  "decodedVideo": {
+    "codec": "hevc",
+    "fullyDecodedVideoFrames": 72,
+    "height": 1080,
+    "postLaunchFrameReferencesWithinFile": 12,
+    "width": 1920
+  },
+  "frameTimestampIntervalMs": 7070,
+  "localBuildVersion": "2612.21.1",
+  "microphoneAACDecoded": [
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    },
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    },
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    }
+  ],
+  "microphoneFilesExist": 16,
+  "microphoneRestartGapMs": 8071,
+  "microphoneRows": 16,
+  "newFrameCount": 76,
+  "newFrameUTC": "2026-12-21T02:06:08.976+00:00",
+  "newMicrophoneStartUTC": "2026-12-21T02:06:09.417+00:00",
+  "observedUTC": "2026-12-21T02:09:03.388+00:00",
+  "postLaunchMicrophoneGapsOver10ms": 0,
+  "previousFrameUTC": "2026-12-21T02:06:01.906+00:00",
+  "previousMicrophoneEndUTC": "2026-12-21T02:06:01.346+00:00",
+  "savedTextAfterLaunch": [
+    {
+      "recordingPathsInStageIncludingPending": 23,
+      "rowsWithText": 7,
+      "transcriptionPass": 1
+    },
+    {
+      "recordingPathsInStageIncludingPending": 1,
+      "rowsWithText": 3,
+      "transcriptionPass": 2
+    }
+  ],
+  "scope": "Read-only bounded sample. Nonzero PCM does not establish intelligibility. Frame spacing includes unchanged screens. The video codec does not establish hardware encoding. Up to twelve early post-launch screen references checked per video while recording continues. A transcript accepted since launch can belong to earlier audio.",
+  "sourceCommit": "4f1a5f68fcd85fed404cdc4dda152f44ea23e039"
+}

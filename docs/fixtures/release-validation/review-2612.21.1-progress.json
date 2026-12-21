@@ -1,0 +1,53 @@
+{
+  "comparedRevisions": [
+    {
+      "bothHaveWords": true,
+      "previousPass": 1,
+      "reviewPass": 2,
+      "wordSequenceChanged": true
+    }
+  ],
+  "events": [
+    {
+      "outcome": "deferred",
+      "passNumber": 2,
+      "phase": "inference",
+      "reason": "cancelled",
+      "utc": "2026-12-21T02:06:31.605Z"
+    },
+    {
+      "outcome": "skipped",
+      "passNumber": 3,
+      "phase": "quality",
+      "reason": "no_contextual_improvement",
+      "utc": "2026-12-21T02:07:34.762Z"
+    },
+    {
+      "outcome": "committed",
+      "passNumber": 2,
+      "phase": "commit",
+      "sentences": "3",
+      "utc": "2026-12-21T02:08:37.201Z"
+    },
+    {
+      "outcome": "skipped",
+      "passNumber": 3,
+      "phase": "quality",
+      "reason": "no_contextual_improvement",
+      "utc": "2026-12-21T02:09:40.771Z"
+    }
+  ],
+  "ftsMatchesWithAudio": 3,
+  "laptopBuild": "2612.21.1",
+  "observedUTC": "2026-12-21T02:10:51.306+00:00",
+  "recordings": [
+    {
+      "decodedFramesAt16000Hz": 240576,
+      "nonzero": true,
+      "previousPassOnSameRecording": true,
+      "savedPass": 2
+    }
+  ],
+  "reviewedRowsChecked": 3,
+  "scope": "Post-launch sample. Search checks one word from each reviewed row against the local full-text index where a three-letter word exists. Media was decoded in memory. A matching word establishes indexing, not factual accuracy or physical UI rendering. Sequences are compared locally after case folding and removing punctuation. The report contains no spoken text."
+}

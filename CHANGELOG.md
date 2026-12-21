@@ -4,7 +4,11 @@ Last updated 21 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
-## Local trial · 16 December 2026 · 2612.16.1
+## Local trial · 21 December 2026 · 2612.21.1
+
+The recording laptop now gives saved speech a chance to finish review when a new file arrives. Live speech still takes priority. Interrupted reviews retain their saved words and give another recording a turn before retrying. The larger speech model can stay available for 90 seconds between uses. The [illustrated guide](docs/retrace-transcription.pdf) explains the checks. The [installation record](docs/transcript-review-20261221.md) covers the 8.071-second microphone restart gap, playback verification and limits.
+
+## Earlier local trial · 16 December 2026 · 2612.16.1
 
 The recording laptop now skips a redundant screen comparison and its per-frame logging. Both screen video writers request hardware HEVC encoding with software fallback. The threshold for saving a screen change and the small-edit check are unchanged. New microphone and screen files decoded successfully after the restart. The [installation record](docs/native-storage-20261216.md#installed-local-trial-2612161) covers the 14.120-second microphone gap, retained rollback and outstanding performance measurements.
 
@@ -39,10 +43,6 @@ Fixed a fault that discarded an entire transcript when the speaker model placed 
 Installed the signed conversation reader on the recording laptop and activated the matching worker on the companion Mac. The laptop resumed recording after 5.09 seconds of missing microphone coverage. The companion preserved its eight acknowledged jobs and returned timed words for an authored recording over the private connection. [Deployment and recording checks](docs/local-live-reader-update.md)
 
 ## Unreleased
-
-### 2026-12-21 — Background transcript review
-
-Recent speech can wait for a place in the processing queue. A new file on disk gives a review in progress a short chance to finish. Live speech still interrupts it. Interrupted recordings keep their words and give another recording a turn before retrying. The larger speech model stays available for 90 seconds between uses. Review logs distinguish an interruption, a failed check and a saved improvement without recording the words.
 
 ### 2026-12-07 — One conversation in Live
 

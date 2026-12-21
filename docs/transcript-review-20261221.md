@@ -37,3 +37,15 @@ The standalone guide uses a fictional example. All four stages worked at 320, 39
 ## Recording laptop
 
 The signed update was prepared alongside build `2612.16.1`. macOS reported a Teams call in progress. The recorder kept running while the tests completed.
+
+After the call ended, the app quit normally and relaunched in the background at 12.06 pm Brisbane time. The running process mapped the signed `2612.21.1` executable. The installer restored the quit preference and verified that the database metadata stayed unchanged during the swap. The old signed app remains in the private recovery directory. [Installation checks](fixtures/release-validation/review-2612.21.1-installation.json)
+
+The last microphone window ended at 12:06:01.346 and the first new window started at 12:06:09.417. The 8.071 seconds between them were not recorded. The first three new AAC files decoded to nonzero samples. The early screen references were inside a decoded HEVC recording. Consecutive screen observations were 7.070 seconds apart across the restart. Unchanged screens also affect this interval. [Capture checks](fixtures/release-validation/review-2612.21.1-resume.json)
+
+The first 16 microphone windows after launch had no additional timestamp gaps over 10 ms. The first automatic quality check was interrupted. The next context check retained the existing text. At 12:08:37 the laptop saved three second-pass sentences from one recording. All three matched a word in the full-text index and linked to the same decodable recording as the earlier version. [Automatic review observations](fixtures/release-validation/review-2612.21.1-progress.json)
+
+The reviewed wording differed from the first pass even after removing case and punctuation differences. At 12:09:40 a second context check completed and also retained the existing words. A third-pass correction was verified on the authored recording only. We did not grade personal speech, measure sustained CPU or memory use, time the physical Live display, or test automatic speaker naming.
+
+## Rollback
+
+To revert the app, first quit Retrace normally. From this checkout run `python3 -B scripts/release_validation/install_live_reader.py rollback --recovery "$HOME/Library/Application Support/Retrace Candidates/2026-12-21-review-2612.21.1-recovery"` and reopen the app. The installer verifies both signed bundles and refuses the exchange if another writer is active. Rolling back the application keeps the recording library in place.
