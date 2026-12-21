@@ -1,0 +1,39 @@
+{
+  "automaticDependencyResolutionEnabled": false,
+  "buildHost": "M3 Max companion",
+  "changedProductionSourceSHA256": {
+    "App/AppCoordinator.swift": "291a587d3b6d44f070fb6eba01b14a46aebf0f0bae97af5b9ab78d311ec7ea0d",
+    "App/BackgroundProcessingGovernor.swift": "f7150e2a6d88aed9ce1d6fd1d5973cc2a125f763aca4cedd566d24299071e81f",
+    "App/ServiceContainer.swift": "57cfa002b9103615001cbb120c4a4bcb2918012557f596bc07e8ef9a2a6f0d8f",
+    "Processing/Audio/AudioContextualRefinementManager.swift": "672d541f945f9cfaafb7cfb0e86e5cb271e1ffb6f4e236f86abaa7b3e5202121",
+    "Processing/Audio/AudioRefinementManager.swift": "850e0f80c474ae95e089745ca9b31248a4cfa577a82c9db4a2d21265e550f740"
+  },
+  "changedProductionSources": [
+    "App/AppCoordinator.swift",
+    "App/BackgroundProcessingGovernor.swift",
+    "App/ServiceContainer.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 271,
+  "exit": 0,
+  "firstPartyArtifactsReused": false,
+  "nice": 10,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "cdeb5b44e285e89bcd7fe51fede9f9f4981ba7885ec7d2d466dd4644ac4579ff",
+  "releaseBuildLogSHA256": "1678b14db5498fe07e716db8300bbb620354fb8f4cc5f8421b3b5c74681c25a2",
+  "resolvedDependencyRevisions": {
+    "sparkle": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "swift-sqlcipher": "02649e1dc7e3d8905eac2aaf2773bd220cb5cff2",
+    "swiftychrono": "e1bf3bde0f09112909157360b6bf39302f10ae5f"
+  },
+  "sdk": "macOS 26.2",
+  "signingHost": "M1 Max recording laptop",
+  "sourceArchiveSHA256": "0360c2c8de3d4ce641de714244e17d90c958944ce21f369c90e2cc1232117743",
+  "sourceCommit": "4f1a5f68fcd85fed404cdc4dda152f44ea23e039",
+  "sourceStillFrozen": true,
+  "swiftCompilerThreads": 4,
+  "swiftPMJobs": 4,
+  "xcode": "26.3 17C529"
+}

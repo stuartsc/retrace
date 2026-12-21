@@ -202,6 +202,60 @@ STORAGE_SOURCES = {"Capture/CaptureManager.swift", "Storage/IncrementalSegmentWr
 STORAGE_SUPPORT = {"Storage/AGENTS.md", "docs/metadata-recovery-20261215.md",
                    "docs/native-storage-20261216.md", "scripts/audio_storage_audit/README.md",
                    "scripts/audio_storage_audit/mac_media_probe.swift"}
+STORAGE_RELEASE_RECORD = "a7bfbffbcd6778aae032be620fa97318353ec44f"
+STORAGE_SIGNING_RECEIPT_SHA256 = "33bc1864301006324048baea269bcc50fb1949d362eb66ebadd7c9f997bcf6ac"
+
+AUDIO_REFINEMENT_BUILD = "2612.21.1"
+# Set in the signing tools after freezing the source worktree.
+AUDIO_REFINEMENT_COMMIT = "4f1a5f68fcd85fed404cdc4dda152f44ea23e039"
+AUDIO_REFINEMENT_SOURCES = {
+    "App/AppCoordinator.swift",
+    "App/BackgroundProcessingGovernor.swift",
+    "App/ServiceContainer.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift",
+}
+AUDIO_REFINEMENT_SUPPORT = {
+    "App/Tests/BackgroundProcessingGovernorTests.swift",
+    "CHANGELOG.md",
+    "Processing/Tests/RecordingLevelTimingTests.swift",
+    "scripts/release_validation/install_live_reader.py",
+    "scripts/release_validation/test_install_live_reader.py",
+    "scripts/release_validation/test_native_live_update.py",
+    "scripts/release_validation/verify_signed_bundle.py",
+}
+
+
+def audio_refinement_update_sources(changes):
+    native = set(changes) - AUDIO_REFINEMENT_SUPPORT
+    require(native == AUDIO_REFINEMENT_SOURCES,
+            "The audio refinement update must match the exact reviewed production files")
+    return sorted(native)
+
+
+def check_audio_refinement_predecessor(repo, commit, installed, binary_and_plist):
+    require(re.fullmatch(r"[a-f0-9]{40}", commit) and commit == AUDIO_REFINEMENT_COMMIT,
+            "Expected the frozen audio refinement update")
+    prior_bytes = tracked_bytes(repo, STORAGE_RELEASE_RECORD,
+                                "docs/fixtures/release-validation/storage-2612.16.1-signing.json")
+    require(sha(prior_bytes) == STORAGE_SIGNING_RECEIPT_SHA256, "The 2612.16.1 signing receipt differs from its pin")
+    receipt = json.loads(prior_bytes)
+    info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
+    require(receipt["localBuildVersion"] == info["CFBundleVersion"] == STORAGE_BUILD
+            and receipt["sourceCommit"] == info["RetraceSourceCommit"] == info["RetraceBuildGitRevision"] == STORAGE_COMMIT
+            and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
+            "The audio refinement update requires the exact signed 2612.16.1 app")
+    # Compare with the immutable release record to protect the predecessor's existing receipts and support files.
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", STORAGE_RELEASE_RECORD, commit)
+    paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
+                STORAGE_RELEASE_RECORD, commit, raw=True)
+    native = audio_refinement_update_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
+    hashes = {path: digest(tracked(repo, commit, path)) for path in native}
+    require(all(hashes[path] != sha(tracked_bytes(repo, STORAGE_COMMIT, path)) for path in native),
+            "All reviewed audio refinement sources must differ from the previous build")
+    return {"compatiblePredecessorBuild": info["CFBundleVersion"], "audioRefinementBaseSource": STORAGE_COMMIT,
+            "changedProductionSources": native, "changedProductionSourceSHA256": hashes,
+            "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
 
 
 def storage_update_sources(changes):
@@ -682,13 +736,15 @@ def main():
                           READER_SCROLL_BUILD: check_reader_scroll_predecessor,
                           READER_SCROLL_FOLLOW_UP_BUILD: check_reader_scroll_follow_up_predecessor,
                           METADATA_BUILD: check_metadata_predecessor,
-                          STORAGE_BUILD: check_storage_predecessor}
+                          STORAGE_BUILD: check_storage_predecessor,
+                          AUDIO_REFINEMENT_BUILD: check_audio_refinement_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
         native_updates = check_prior(repo, expected, a.installed, installed_before)
     build_receipt_bytes = None
-    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD):
+    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
+                                 METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -697,7 +753,8 @@ def main():
             require(build.get("exit") == 0 and build.get("firstPartyArtifactsReused") is False
                     and build.get("packageLockSHA256") == sha(tracked_bytes(repo, expected, "Package.resolved")),
                     "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
-        if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD):
+        if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
+                                     AUDIO_REFINEMENT_BUILD):
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))
