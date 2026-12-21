@@ -17,7 +17,7 @@ import tempfile
 from contextlib import closing
 
 from verify_signed_bundle import (
-    AUDIO_REFINEMENT_BUILD, AUDIO_REFINEMENT_SOURCES,
+    AUDIO_REFINEMENT_BUILD, AUDIO_REFINEMENT_COMMIT, AUDIO_REFINEMENT_SIGNING_RECEIPT_SHA256, AUDIO_REFINEMENT_SOURCES,
     CONVERSATION_OVERLAP_BUILD, CONVERSATION_OVERLAP_SOURCES,
     COVERAGE_DECODING, COVERAGE_SOURCES, LIVE_SCHEDULER_SOURCE, OVERLAP_READERS,
     LIVE_RECOVERY_BUILDS, LIVE_RECOVERY_FIRST_RELEASE_SOURCE, LIVE_RECOVERY_FOLLOW_UP_BUILD, LIVE_RECOVERY_SOURCES,
@@ -26,6 +26,7 @@ from verify_signed_bundle import (
     READER_SCROLL_BUILD, READER_SCROLL_BUILDS, READER_SCROLL_SOURCES,
     READER_SCROLL_FOLLOW_UP_BUILD, READER_SCROLL_FOLLOW_UP_SOURCES,
     STORAGE_BASE, STORAGE_BUILD, STORAGE_COMMIT, STORAGE_SIGNING_RECEIPT_SHA256, STORAGE_SOURCES,
+    TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_SOURCES,
     designated_requirement, digest, rename_exclusive, require, run, sha, signature,
 )
 
@@ -111,12 +112,20 @@ STORAGE_SIGNING_RECEIPTS = {
 }
 # Pin the signed executable, Info.plist and exact receipt after static verification.
 AUDIO_REFINEMENT_RELEASES = {
-    AUDIO_REFINEMENT_BUILD: ("4f1a5f68fcd85fed404cdc4dda152f44ea23e039",
+    AUDIO_REFINEMENT_BUILD: (AUDIO_REFINEMENT_COMMIT,
                              "83694a890318738692fa84e5df579d3500c00dd122d961f485d9efa6cbc31e40",
                              "1c29b7056767a9b1a7c3c4aa2f78934d1e864ef221d7da2142961b14339c81a7"),
 }
 AUDIO_REFINEMENT_SIGNING_RECEIPTS = {
-    AUDIO_REFINEMENT_BUILD: "14e13d6804b7aafe0651353a381f612c10fde18dc2273524bead700e129cb8f8",
+    AUDIO_REFINEMENT_BUILD: AUDIO_REFINEMENT_SIGNING_RECEIPT_SHA256,
+}
+TRANSCRIPT_QUALITY_RELEASES = {
+    TRANSCRIPT_QUALITY_BUILD: ("40ecb0cecdd40d1070cb39728ffabef1a6501589",
+                               "1e9f3cf53f1a596df8b91d1cfd5a3d25cce0271298fab21f0469bd861b4fdc50",
+                               "0fed69b37e80046417d3aee0060e70041053a8f8abaaab67e9a825537e3c5e4a"),
+}
+TRANSCRIPT_QUALITY_SIGNING_RECEIPTS = {
+    TRANSCRIPT_QUALITY_BUILD: "7b2cbb732f4b47a6fb8ba62afb8d9a10dbc1ce83ffb5fddfe86f66b1b733038c",
 }
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
@@ -137,11 +146,14 @@ def read_receipt(path):
     predecessor = (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
     if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
-                   METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD):
+                   METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD):
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")
-        if version == AUDIO_REFINEMENT_BUILD:
+        if version == TRANSCRIPT_QUALITY_BUILD:
+            old_version, old_pins, new_pins = AUDIO_REFINEMENT_BUILD, AUDIO_REFINEMENT_RELEASES, TRANSCRIPT_QUALITY_RELEASES
+            required = allowed = TRANSCRIPT_QUALITY_SOURCES
+        elif version == AUDIO_REFINEMENT_BUILD:
             old_version, old_pins, new_pins = STORAGE_BUILD, STORAGE_RELEASES, AUDIO_REFINEMENT_RELEASES
             required = allowed = AUDIO_REFINEMENT_SOURCES
         elif version == STORAGE_BUILD:
@@ -176,9 +188,11 @@ def read_receipt(path):
                   and isinstance(preview, dict) and preview.get("defaultEnabled") is True
                   and preview.get("explicitCPUChoicePreserved") is True)
         if version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
-                       AUDIO_REFINEMENT_BUILD):
+                       AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD):
             hashes = receipt.get("changedProductionSourceSHA256")
-            if version == AUDIO_REFINEMENT_BUILD:
+            if version == TRANSCRIPT_QUALITY_BUILD:
+                signing_pins = TRANSCRIPT_QUALITY_SIGNING_RECEIPTS
+            elif version == AUDIO_REFINEMENT_BUILD:
                 signing_pins = AUDIO_REFINEMENT_SIGNING_RECEIPTS
             elif version == STORAGE_BUILD:
                 signing_pins = STORAGE_SIGNING_RECEIPTS
@@ -191,8 +205,12 @@ def read_receipt(path):
             pinned = (pinned and sha(receipt_bytes) == signing_pins.get(version)
                       and isinstance(hashes, dict) and set(hashes) == required
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values()))
-        if version == AUDIO_REFINEMENT_BUILD:
-            pinned = (pinned and receipt.get("audioRefinementBaseSource") == STORAGE_COMMIT
+        if version in (AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD):
+            if version == TRANSCRIPT_QUALITY_BUILD:
+                base_field, base_source = "transcriptQualityBaseSource", AUDIO_REFINEMENT_COMMIT
+            else:
+                base_field, base_source = "audioRefinementBaseSource", STORAGE_COMMIT
+            pinned = (pinned and receipt.get(base_field) == base_source
                       and isinstance(candidate[0], str) and re.fullmatch(r"[a-f0-9]{40}", candidate[0])
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in candidate[1:]))
         elif version == STORAGE_BUILD:

@@ -1,0 +1,43 @@
+{
+  "automaticDependencyResolutionEnabled": false,
+  "buildHost": "M3 Max companion",
+  "changedProductionSourceSHA256": {
+    "Database/Queries/AudioTranscriptionQueries.swift": "af4a4a2487d6cdd308dbda015619db08dfdd554fe5ac886213941ec8e41081ee",
+    "Processing/Audio/AudioBackfillManager.swift": "1f72b1d648b0173facee68c7c009af1bc884090af6689f2b5f26a0fb325c2c68",
+    "Processing/Audio/AudioContextualRefinementManager.swift": "15c581477e33b7233124ff87e9abaadddce5a362a0167c2deeb8fae154df4c1b",
+    "Processing/Audio/AudioProcessingManager.swift": "6d2c9fc6aff61e67988706e84f8be104e64bb044f4295506afe842cfcc4aba0c",
+    "Processing/Audio/AudioRefinementManager.swift": "1f4a8125e5148c29c65c62a132a038bca4cdc4c51d022e0fc920ae5c930a732e",
+    "Processing/Audio/TranscriptRevisionQuality.swift": "c71edab4ad3b5cf5654efdff1a5f7c5167e2e072cfeec4ad7a3e396ab5cd3be7",
+    "UI/Views/Dashboard/ConversationReadingView.swift": "c1cf0af3865885a3539a465a8c1bba170d331dd7abf6a70623b6408da992b86f"
+  },
+  "changedProductionSources": [
+    "Database/Queries/AudioTranscriptionQueries.swift",
+    "Processing/Audio/AudioBackfillManager.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioProcessingManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift",
+    "Processing/Audio/TranscriptRevisionQuality.swift",
+    "UI/Views/Dashboard/ConversationReadingView.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 276,
+  "exit": 0,
+  "firstPartyArtifactsReused": false,
+  "nice": 10,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "9f517158ec3bb09a4f191db1db9195b09e93f779cbeae2570f84e2e8e1b129b2",
+  "releaseBuildLogSHA256": "2aa2856f8dec54c0d34b1dfce1c38381265bb0258fc66252597d27fb63f78de4",
+  "resolvedDependencyRevisions": {
+    "sparkle": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "swift-sqlcipher": "02649e1dc7e3d8905eac2aaf2773bd220cb5cff2",
+    "swiftychrono": "e1bf3bde0f09112909157360b6bf39302f10ae5f"
+  },
+  "sdk": "macOS 26.2",
+  "signingHost": "M1 Max recording laptop",
+  "sourceArchiveSHA256": "24ef6ea10b2723e276bcbf3d9e3120ebf66f92c66629a7768a38081d512ed7d7",
+  "sourceCommit": "40ecb0cecdd40d1070cb39728ffabef1a6501589",
+  "sourceStillFrozen": true,
+  "swiftCompilerThreads": 4,
+  "swiftPMJobs": 4,
+  "xcode": "26.3 17C529"
+}

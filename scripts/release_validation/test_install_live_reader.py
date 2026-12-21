@@ -77,8 +77,11 @@ class LiveReaderInstallTests(unittest.TestCase):
         return commit, self.receipt["packagedBinarySHA256"], self.receipt["candidateInfoPlistSHA256"]
 
     def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None,
-                      metadata=False, storage=False, audio_refinement=False):
-        if audio_refinement:
+                      metadata=False, storage=False, audio_refinement=False, transcript_quality=False):
+        if transcript_quality:
+            older, newer = installer.AUDIO_REFINEMENT_BUILD, installer.TRANSCRIPT_QUALITY_BUILD
+            old_pins, new_pins = installer.AUDIO_REFINEMENT_RELEASES, installer.TRANSCRIPT_QUALITY_RELEASES
+        elif audio_refinement:
             older, newer = installer.STORAGE_BUILD, installer.AUDIO_REFINEMENT_BUILD
             old_pins, new_pins = installer.STORAGE_RELEASES, installer.AUDIO_REFINEMENT_RELEASES
         elif storage:
@@ -112,7 +115,7 @@ class LiveReaderInstallTests(unittest.TestCase):
             older, newer = "2612.7.3", "2612.8.1"
             old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
         pins = {}
-        old_source = old_pins[older][0] if storage or audio_refinement else "3" * 40
+        old_source = old_pins[older][0] if storage or audio_refinement or transcript_quality else "3" * 40
         new_source = new_pins[newer][0] if storage else "8" * 40
         for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
             path = bundle / "Contents/Info.plist"
@@ -127,13 +130,16 @@ class LiveReaderInstallTests(unittest.TestCase):
                             installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
                             installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
                             candidateInfoPlistSHA256=new[2])
-        if coverage or live_repair or overlap or recovery or scroll or metadata or storage or audio_refinement:
+        if coverage or live_repair or overlap or recovery or scroll or metadata or storage or audio_refinement or transcript_quality:
             worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
             self.receipt.update(compatiblePredecessorBuild=older,
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
-            if recovery or scroll or metadata or storage or audio_refinement:
-                if audio_refinement:
+            if recovery or scroll or metadata or storage or audio_refinement or transcript_quality:
+                if transcript_quality:
+                    sources = installer.TRANSCRIPT_QUALITY_SOURCES
+                    self.receipt.update(transcriptQualityBaseSource=installer.AUDIO_REFINEMENT_COMMIT)
+                elif audio_refinement:
                     sources = installer.AUDIO_REFINEMENT_SOURCES
                     self.receipt.update(audioRefinementBaseSource=installer.STORAGE_COMMIT)
                 elif storage:
@@ -553,6 +559,38 @@ class LiveReaderInstallTests(unittest.TestCase):
         ):
             self.receipt_path.write_text(json.dumps({**self.receipt, **mutation}))
             with patch.dict(installer.AUDIO_REFINEMENT_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
+                with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "verified"):
+                    installer.read_receipt(self.receipt_path)
+
+    def testTranscriptQualityUpdatePinsSignedPairAndPreservesPrivacyDuringRollback(self):
+        self.december_pair(transcript_quality=True)
+        self.assertPinnedReceiptPreservesCompatiblePrivacy(installer.TRANSCRIPT_QUALITY_BUILD,
+                                                           installer.TRANSCRIPT_QUALITY_SIGNING_RECEIPTS)
+
+    def testTranscriptQualityUpdateRejectsChangedReleaseEvidence(self):
+        self.december_pair(transcript_quality=True)
+        version = installer.TRANSCRIPT_QUALITY_BUILD
+        sources = self.receipt["changedProductionSources"]
+        for mutation in (
+            {"installedBuildAtPreparation": installer.STORAGE_BUILD},
+            {"compatiblePredecessorBuild": installer.STORAGE_BUILD},
+            {"installedSourceAtPreparation": "4" * 40},
+            {"installedExecutableAtPreparationSHA256": "4" * 64},
+            {"installedInfoPlistAtPreparationSHA256": "4" * 64},
+            {"sourceCommit": "5" * 40},
+            {"packagedBinarySHA256": "5" * 64},
+            {"candidateInfoPlistSHA256": "5" * 64},
+            {"transcriptQualityBaseSource": installer.STORAGE_COMMIT},
+            {"changedProductionSources": sources[1:]},
+            {"changedProductionSourceSHA256": {}},
+            {"worker": {"manifestSHA256": "7" * 64}},
+            {"cleanBuildReceiptSHA256": None},
+            {"optionalLivePreview": {"defaultEnabled": True, "explicitCPUChoicePreserved": False}},
+            {"signedEntitlementsMatchSource": False},
+            {"matchesInstalledDesignatedRequirement": False},
+        ):
+            self.receipt_path.write_text(json.dumps({**self.receipt, **mutation}))
+            with patch.dict(installer.TRANSCRIPT_QUALITY_SIGNING_RECEIPTS, {version: installer.digest(self.receipt_path)}):
                 with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "verified"):
                     installer.read_receipt(self.receipt_path)
 
