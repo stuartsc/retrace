@@ -4,6 +4,12 @@ Last updated 21 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
+## Local trial · 21 December 2026 · 2612.21.2
+
+A longer microphone preview or a later review could discard clear words. Each handoff now measures how much earlier wording survives. It keeps the saved draft when a rewrite drops words, changes protected details or lacks strong support for a correction. The reader reports changes to the same visible paragraph using counts only. Completed reviews that keep the original wording move out of the queue without changing the recording or its search status.
+
+Installed on the recording laptop. The [quality checks and recovery instructions](docs/transcript-review-20261221.md#checking-the-words-at-each-pass) cover a local replay, the remaining recognition error, the limits of model confidence and the 8.709-second restart gap.
+
 ## Local trial · 21 December 2026 · 2612.21.1
 
 The recording laptop now gives saved speech a chance to finish review when a new file arrives. Live speech still takes priority. Interrupted reviews retain their saved words and give another recording a turn before retrying. The larger speech model can stay available for 90 seconds between uses. The [illustrated guide](docs/retrace-transcription.pdf) explains the checks. The [installation record](docs/transcript-review-20261221.md) covers the 8.071-second microphone restart gap, playback verification and limits.
@@ -43,10 +49,6 @@ Fixed a fault that discarded an entire transcript when the speaker model placed 
 Installed the signed conversation reader on the recording laptop and activated the matching worker on the companion Mac. The laptop resumed recording after 5.09 seconds of missing microphone coverage. The companion preserved its eight acknowledged jobs and returned timed words for an authored recording over the private connection. [Deployment and recording checks](docs/local-live-reader-update.md)
 
 ## Unreleased
-
-### 21 December 2026 · Check wording before replacing a transcript
-
-A longer microphone preview or a later review could discard clear words. Each handoff now measures how much earlier wording survives. It keeps the saved draft when a rewrite drops words, changes protected details or lacks strong support for a correction. The reader reports changes to the same visible paragraph using counts only. Completed reviews that keep the original wording move out of the queue without changing the recording or its search status.
 
 ### 2026-12-07 — One conversation in Live
 

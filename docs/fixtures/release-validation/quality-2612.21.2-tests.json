@@ -1,0 +1,74 @@
+{
+  "archivedComparisonLimits": "Ordered sample from 16 earlier paired windows. Sentence confidence where available. No per-word scores retained for replay. Assumes otherwise clean proposals. These are decisions, not adjudicated errors.",
+  "archivedComparisons": {
+    "batches": 16,
+    "cleanAssumed": true,
+    "gates": {
+      "keep": 16
+    },
+    "reasons": {
+      "confidence": 2,
+      "loss": 7,
+      "protectedTerm": 4,
+      "unsupported": 3
+    },
+    "unknownConfidence": 4
+  },
+  "authoredWhisperTurboMetal": [
+    {
+      "criticalExpected": 4,
+      "criticalMatched": 4,
+      "referenceWords": 32,
+      "scenario": "quality",
+      "selectedPass": 2,
+      "wordErrors": 0
+    },
+    {
+      "criticalExpected": 4,
+      "criticalMatched": 3,
+      "referenceWords": 32,
+      "scenario": "repeated",
+      "selectedPass": 2,
+      "wordErrors": 1
+    },
+    {
+      "criticalExpected": 4,
+      "criticalMatched": 4,
+      "referenceWords": 32,
+      "scenario": "unrelated",
+      "selectedPass": 3,
+      "wordErrors": 0
+    }
+  ],
+  "debugBuildLogSHA256": "897c1a145d5f4a5145cf8edceef889387de444809265ffc22133a5367448d854",
+  "failures": 0,
+  "freshLocalDecode": {
+    "model": "Whisper large v3 Turbo, Metal, beam size 5, one CPU thread",
+    "prompt": null,
+    "recordings": 16,
+    "rejected": {
+      "empty": 1,
+      "loss": 7,
+      "protectedTerm": 4,
+      "unsupported": 2
+    },
+    "scope": "Same microphone sample, original first-pass baseline and new in-memory candidate. No writes or prompts. Selection biased towards prior revisions. No overall accuracy inference.",
+    "unchanged": 2
+  },
+  "localPhraseReplay": {
+    "newPreviewWordEdits": 0,
+    "observedOnOriginalDisplay": false,
+    "referenceWords": 9,
+    "scope": "Local microphone AAC replay. Fixed 5-second windows, packaged tiny model on Metal, English. Minimum word edit distance to the supplied phrase over contiguous subsequences. No transcript or recording exported.",
+    "selected": "preview",
+    "selectedWordEdits": 0,
+    "storedWordEdits": 3
+  },
+  "releaseValidationFailures": 0,
+  "releaseValidationTests": 61,
+  "selectedSwiftTests": 325,
+  "skipped": 1,
+  "skippedTest": "BackgroundProcessingGovernorTests.testNativeObserverSustainedWakeAndJoinedRestart",
+  "sourceCommit": "40ecb0cecdd40d1070cb39728ffabef1a6501589",
+  "version": "2612.21.2"
+}

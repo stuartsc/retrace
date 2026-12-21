@@ -1,0 +1,15 @@
+{
+  "build": "2612.21.2",
+  "firstPassWindows": 33,
+  "gapsOver10msAfterRestart": 0,
+  "observedUTC": "2026-12-21T07:20:10+00:00",
+  "reviewReceipts": [
+    {
+      "audioDecodes": true,
+      "indexMatched": true,
+      "inputPass": 1,
+      "status": "transcribed"
+    }
+  ],
+  "scope": "Bounded, read-only checks on the recording laptop. Matches and audio playback links are not evidence of transcription accuracy."
+}
