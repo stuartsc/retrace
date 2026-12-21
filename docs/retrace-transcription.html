@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>How Retrace transcribes speech</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --page: #e9edf1;
+      --sheet: #f8f9fa;
+      --ink: #16283a;
+      --muted: #475e71;
+      --line: #c9d5dd;
+      --navy: #102638;
+      --midnight: #0c1e2b;
+      --mist: #a9bfcc;
+      --mint: #8becd5;
+      --teal: #076b60;
+      font-family: Avenir Next, Avenir, "Helvetica Neue", Helvetica, Arial, sans-serif;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--page); line-height: 1.5; }
+    h1, h2, p, figure, blockquote { margin: 0; }
+    .page { max-width: 1380px; margin: 0 auto; padding: 29px clamp(22px, 5.4vw, 82px) 32px; }
+    .intro { border-top: 1px solid #a6bac7; padding-top: 16px; }
+    .signature {
+      display: inline-flex; align-items: center; gap: 8px; color: var(--teal);
+      font-size: 14px; font-weight: 750; letter-spacing: 0.03em;
+    }
+    .intro h1 {
+      margin: 9px 0 10px; font-family: Georgia, "Times New Roman", serif;
+      font-weight: 400; font-size: clamp(2.55rem, 5vw, 4.55rem); line-height: 1.01; letter-spacing: -0.035em;
+    }
+    .intro p { color: var(--muted); font-size: clamp(.96rem, 1.4vw, 1.12rem); max-width: 56ch; }
+    .machine { border: 1px solid var(--line); border-radius: 13px; margin: 26px 0 0; padding: 0; min-width: 0; background: var(--sheet); }
+    .visually-hidden {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+    }
+    .steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; padding: 0; }
+    .steps label {
+      display: flex; align-items: center; gap: 11px; min-height: 62px; padding: 10px clamp(12px, 2vw, 24px);
+      border-right: 1px solid var(--line); border-bottom: 3px solid transparent;
+      color: var(--muted); font-size: .98rem; font-weight: 650; line-height: 1.18; cursor: pointer;
+    }
+    .steps label:first-child { border-top-left-radius: 12px; }
+    .steps label:last-child { border-right: 0; border-top-right-radius: 12px; }
+    .steps label:hover { background: #e8f0f0; color: var(--ink); }
+    .steps b {
+      display: grid; flex: none; place-items: center; width: 26px; height: 26px; border: 1px solid #a8bbc7;
+      border-radius: 50%; color: var(--muted); font-size: .76rem; font-weight: 700;
+    }
+    #live:checked ~ .steps [for="live"],
+    #saved:checked ~ .steps [for="saved"],
+    #turbo:checked ~ .steps [for="turbo"],
+    #context:checked ~ .steps [for="context"] { background: #dcefeb; border-bottom-color: var(--teal); color: #153b39; }
+    #live:checked ~ .steps [for="live"] b,
+    #saved:checked ~ .steps [for="saved"] b,
+    #turbo:checked ~ .steps [for="turbo"] b,
+    #context:checked ~ .steps [for="context"] b { background: var(--teal); color: white; border-color: var(--teal); }
+    #live:focus-visible ~ .steps [for="live"],
+    #saved:focus-visible ~ .steps [for="saved"],
+    #turbo:focus-visible ~ .steps [for="turbo"],
+    #context:focus-visible ~ .steps [for="context"] { outline: 2px solid var(--teal); outline-offset: -5px; }
+    .signal {
+      margin: 0; padding: 22px clamp(18px, 3vw, 44px) 16px; background: var(--navy); color: #eff9fb;
+    }
+    .signal figcaption { display: flex; gap: 8px 16px; flex-wrap: wrap; align-items: baseline; justify-content: space-between; }
+    .signal-title { display: inline-flex; align-items: center; gap: 8px; font-weight: 650; }
+    .signal-title svg { color: var(--mint); }
+    .signal-note { color: var(--mist); font-size: .82rem; }
+    .scope { margin: 13px 0 5px; background: var(--midnight); border: 1px solid #375164; border-radius: 6px; }
+    .scope svg { width: 100%; height: clamp(76px, 8.6vw, 119px); display: block; }
+    .gridline { stroke: #335062; stroke-width: 1; vector-effect: non-scaling-stroke; }
+    .waveform path { fill: none; stroke: #638294; stroke-width: 1.7; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+    .window { display: none; }
+    .window rect { fill: #173a40; }
+    .window line { stroke: #61afaa; vector-effect: non-scaling-stroke; }
+    #live:checked ~ .signal .window-live,
+    #saved:checked ~ .signal .window-saved,
+    #turbo:checked ~ .signal .window-turbo,
+    #context:checked ~ .signal .window-context { display: inline; }
+    #live:checked ~ .signal .wave-start,
+    #saved:checked ~ .signal .waveform path,
+    #turbo:checked ~ .signal .wave-verb,
+    #context:checked ~ .signal .wave-name { stroke: var(--mint); }
+    .scale {
+      display: flex; justify-content: space-between; align-items: baseline; color: var(--mist);
+      font-size: .79rem; font-variant-numeric: tabular-nums;
+    }
+    .readings { color: var(--ink); }
+    .reading {
+      display: none; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); min-height: 154px;
+      gap: clamp(16px, 3.5vw, 46px); padding: 23px clamp(18px, 3vw, 44px) 24px;
+    }
+    #live:checked ~ .readings .reading-live,
+    #saved:checked ~ .readings .reading-saved,
+    #turbo:checked ~ .readings .reading-turbo,
+    #context:checked ~ .readings .reading-context { display: grid; }
+    .reading h2 { color: var(--teal); font-size: .93rem; font-weight: 750; margin-bottom: 6px; }
+    .reading blockquote {
+      font-family: Georgia, "Times New Roman", serif; font-size: clamp(1.55rem, 3vw, 2.7rem);
+      line-height: 1.13; letter-spacing: -.024em;
+    }
+    mark { color: #134740; background: #dcefeb; border-bottom: 1px solid #70a99e; padding: 0 .09em; }
+    .reading-detail { align-self: center; padding-left: clamp(14px, 2.2vw, 28px); border-left: 1px solid var(--line); }
+    .reading-detail p { max-width: 42ch; color: var(--muted); font-size: .93rem; }
+    .reading-detail strong { color: var(--ink); }
+    .facts { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 18px 28px; margin-top: 24px; }
+    .fact {
+      display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 11px;
+      border-top: 1px solid #a6bac7; padding-top: 12px;
+    }
+    .fact svg { grid-row: 1 / 3; color: var(--teal); margin-top: 2px; }
+    .fact h2 { font-size: .94rem; font-weight: 750; line-height: 1.25; }
+    .fact p { margin-top: 4px; color: var(--muted); font-size: .84rem; line-height: 1.42; }
+
+    @media (max-width: 730px) {
+      .page { padding-top: 22px; padding-bottom: 28px; }
+      .reading { grid-template-columns: 1fr; min-height: 192px; gap: 13px; }
+      .reading-detail { padding-left: 0; padding-top: 12px; border-left: 0; border-top: 1px solid var(--line); }
+      .steps label { gap: 7px; font-size: .86rem; min-height: 60px; padding-inline: 9px; }
+      .steps b { width: 21px; height: 21px; }
+      .facts { gap: 14px; }
+      .fact { column-gap: 6px; }
+    }
+    @media (max-width: 485px) {
+      .page { padding-inline: 16px; }
+      .steps { grid-template-columns: 1fr 1fr; }
+      .steps label { min-height: 48px; padding-inline: 14px; }
+      .steps label:nth-child(2) { border-right: 0; border-top-right-radius: 12px; }
+      .steps label:nth-child(-n + 2) { box-shadow: 0 1px 0 var(--line); }
+      .steps label:last-child { border-top-right-radius: 0; }
+      .facts { grid-template-columns: 1fr; }
+      .fact { column-gap: 11px; }
+    }
+    .print-intro { display: none; }
+    @page { size: A4; margin: 13mm; }
+    @media print {
+      .intro .interactive { display: none; }
+      .intro .print-intro { display: block; max-width: 76ch; }
+      body { background: white; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+      .page { padding: 0; }
+      .intro h1 { font-size: 39pt; }
+      .intro p { font-size: 11pt; }
+      .machine { margin-top: 17px; }
+      .steps { display: none; }
+      .signal { border-radius: 12px 12px 0 0; padding-block: 12px; }
+      .scope svg { height: 76px; }
+      .machine .readings .reading {
+        display: grid !important; grid-template-columns: 1.05fr 1fr; min-height: 0;
+        align-items: start; gap: 16px; padding-block: 16px; border-top: 1px solid var(--line); break-inside: avoid;
+      }
+      .reading h2 { font-size: 10.75pt; margin-bottom: 6px; }
+      .reading blockquote { font-size: 17pt; }
+      .reading-detail { border-top: 0; border-left: 1px solid var(--line); padding: 0 0 0 14px; }
+      .reading-detail p { font-size: 10.5pt; }
+      .signal .window { display: none !important; }
+      .signal .waveform path { stroke: var(--mint) !important; }
+      .facts { margin-top: 17px; gap: 16px; grid-template-columns: 1fr 1fr 1fr; break-inside: avoid; }
+      .fact { padding-top: 9px; }
+      .fact h2 { font-size: 10pt; }
+      .fact p { font-size: 10.5pt; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="intro">
+      <div class="signature">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20 12a8 8 0 1 1-4.1-7M20 4v5h-5M12 8v4l2.5 2"/>
+        </svg>
+        Retrace
+      </div>
+      <h1>How Retrace transcribes speech</h1>
+      <p class="print-intro">Watch one sentence change as Retrace checks the recording. Each accepted correction updates the same passage and keeps its link to the original audio.</p>
+      <p class="interactive">Follow one sentence from live preview to a searchable transcript. Select a stage to see what changes.</p>
+    </header>
+
+    <fieldset class="machine">
+      <legend class="visually-hidden">Explore the transcription steps</legend>
+      <input class="visually-hidden" type="radio" id="live" name="stage" checked>
+      <input class="visually-hidden" type="radio" id="saved" name="stage">
+      <input class="visually-hidden" type="radio" id="turbo" name="stage">
+      <input class="visually-hidden" type="radio" id="context" name="stage">
+      <div class="steps">
+        <label for="live"><b aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 6v4m4-8v12m4-10v8m4-6v4"/></svg></b> Live preview</label>
+        <label for="saved"><b aria-hidden="true">1</b> Saved words</label>
+        <label for="turbo"><b aria-hidden="true">2</b> Quality review</label>
+        <label for="context"><b aria-hidden="true">3</b> Context check</label>
+      </div>
+
+      <figure class="signal">
+        <figcaption>
+          <span class="signal-title">
+            <svg aria-hidden="true" width="17" height="20" viewBox="0 0 18 22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <rect x="6" y="2" width="6" height="12" rx="3"/>
+              <path d="M3 10v1a6 6 0 0 0 12 0v-1M9 17v4m-3 0h6"/>
+            </svg>
+            One microphone recording
+          </span>
+          <span class="signal-note">Illustrative four-second excerpt</span>
+        </figcaption>
+        <div class="scope">
+          <svg aria-hidden="true" viewBox="0 0 1000 106" preserveAspectRatio="none">
+            <g class="window window-live">
+              <rect x="31" width="247" height="106"/>
+              <line x1="278" x2="278" y1="0" y2="106"/>
+            </g>
+            <g class="window window-saved"><rect width="1000" height="106"/></g>
+            <g class="window window-turbo">
+              <rect x="300" width="202" height="106"/>
+              <line x1="300" x2="300" y1="0" y2="106"/>
+              <line x1="502" x2="502" y1="0" y2="106"/>
+            </g>
+            <g class="window window-context">
+              <rect x="562" width="142" height="106"/>
+              <line x1="562" x2="562" y1="0" y2="106"/>
+              <line x1="704" x2="704" y1="0" y2="106"/>
+            </g>
+            <path class="gridline" d="M0 26.5H1000M0 53H1000M0 79.5H1000M125 0V106M250 0V106M375 0V106M500 0V106M625 0V106M750 0V106M875 0V106"/>
+            <g class="waveform">
+              <path d="M8 52v2M16 52v2M24 52v2"/>
+              <path class="wave-start" d="M32 50v6M40 48v11M48 44v18M56 39v32M64 30v46M72 41v29M80 27v52M88 15v73M96 34v45M104 41v23M112 48v11M120 46v15M128 39v26M136 33v38M144 22v65M152 28v53M160 38v33M168 43v19M176 48v12M184 51v5M192 46v18M200 43v22M208 36v34M216 25v50M224 33v45M232 45v20M240 36v35M248 42v23M256 48v10M264 50v6M272 51v4"/>
+              <path d="M280 52v3M288 52v3M296 51v4"/>
+              <path class="wave-verb" d="M304 48v10M312 45v17M320 34v41M328 23v59M336 13v81M344 34v45M352 22v65M360 37v33M368 29v48M376 41v24M384 46v14M392 48v9M400 47v13M408 40v27M416 28v48M424 20v69M432 29v51M440 43v23M448 30v41M456 37v29M464 42v23M472 46v17M480 47v12M488 50v7M496 51v4"/>
+              <path d="M504 49v7M512 47v11M520 42v21M528 35v35M536 41v24M544 49v9M552 51v5M560 51v4"/>
+              <path class="wave-name" d="M568 47v13M576 39v27M584 29v49M592 19v66M600 23v60M608 34v39M616 29v47M624 39v30M632 44v18M640 38v29M648 36v36M656 42v21M664 47v14M672 48v10M680 46v17M688 50v7M696 51v4"/>
+              <path d="M704 51v4M712 49v7M720 44v17M728 37v33M736 35v38M744 41v23M752 48v12M760 51v4M768 47v14M776 44v21M784 39v28M792 25v54M800 18v69M808 30v47M816 15v75M824 30v49M832 37v31M840 41v23M848 45v17M856 40v24M864 36v33M872 26v53M880 20v66M888 27v49M896 35v34M904 32v44M912 42v27M920 44v18M928 46v16M936 49v10M944 50v6M952 50v5M960 51v4M968 51v4M976 52v2M984 52v2M992 52v2"/>
+            </g>
+          </svg>
+        </div>
+        <div class="scale" aria-hidden="true"><span>0 s</span><span>1 s</span><span>2 s</span><span>3 s</span><span>4 s</span></div>
+      </figure>
+
+      <div class="readings" aria-live="polite">
+        <section class="reading reading-live">
+          <div>
+            <h2>Live preview</h2>
+            <blockquote>“Let’s move the…”</blockquote>
+          </div>
+          <div class="reading-detail">
+            <p>Retrace shows a <strong>provisional preview</strong> while you speak. Words can change as more audio comes in.</p>
+          </div>
+        </section>
+        <section class="reading reading-saved">
+          <div>
+            <h2>Pass 1 · Saved words</h2>
+            <blockquote>“Let’s move the pick-up with May to Thursday.”</blockquote>
+          </div>
+          <div class="reading-detail">
+            <p>Retrace saves overlapping 15-second recordings. You can search the words and play the <strong>original audio</strong> from the same passage.</p>
+          </div>
+        </section>
+        <section class="reading reading-turbo">
+          <div>
+            <h2>Pass 2 · Quality review</h2>
+            <blockquote>“Let’s move the <mark>kick-off</mark> with May to Thursday.”</blockquote>
+          </div>
+          <div class="reading-detail">
+            <p>During a pause, Whisper Turbo listens to the <strong>original audio</strong> again. Here it corrects “pick-up” to “kick-off”.</p>
+          </div>
+        </section>
+        <section class="reading reading-context">
+          <div>
+            <h2>Pass 3 · Context check</h2>
+            <blockquote>“Let’s move the kick-off with <mark>Mae</mark> to Thursday.”</blockquote>
+          </div>
+          <div class="reading-detail">
+            <p>If a word is uncertain, earlier speech can help. “Mae leads the meeting” suggests the name <strong>Mae</strong>. The recording stays intact.</p>
+          </div>
+        </section>
+      </div>
+    </fieldset>
+
+    <aside class="facts" aria-label="How Retrace schedules transcription">
+      <section class="fact">
+        <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 8h9m-5 4h7m-4 4h5m0-12 5 8-5 8"/>
+        </svg>
+        <h2>New speech comes first</h2>
+        <p>When you speak again, review steps aside for live words. Interrupted recordings can be checked later.</p>
+      </section>
+      <section class="fact">
+        <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 3v4m12-4v4M3 9h18"/><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M9 13h6l-4 5"/>
+        </svg>
+        <h2>On-device review</h2>
+        <p>On its own, this Mac reviews eligible recordings from the past seven days. Context checks need mains power with Low Power Mode off.</p>
+      </section>
+      <section class="fact">
+        <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m1-15a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 4v2"/>
+        </svg>
+        <h2>Optional speaker suggestions</h2>
+        <p>You can connect a second Mac to suggest who spoke. You confirm the name. Hearing a name in the sentence doesn’t identify the speaker.</p>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>
