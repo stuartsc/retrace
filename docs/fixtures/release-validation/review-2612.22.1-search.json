@@ -1,0 +1,7 @@
+{
+  "matchedRows": 12,
+  "nonemptyRows": 12,
+  "observedUTC": "2026-12-22T06:45:34+00:00",
+  "scope": "Read-only check of up to 60 recent microphone text rows starting after relaunch. One existing alphabetic token queried with MATCH and the exact row ID per eligible row. Neither latency nor accuracy measured.",
+  "testedRows": 12
+}

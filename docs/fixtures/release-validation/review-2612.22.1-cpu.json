@@ -1,0 +1,27 @@
+{
+  "before": {
+    "elapsedSeconds": 60.54,
+    "intervals": 30,
+    "meanCPUPercentOneCore": 66.2,
+    "peak2sCPU": 199.5,
+    "peakSampleMiB": 3761.0,
+    "utc": "2026-12-22T06:37:19+00:00"
+  },
+  "scope": "Retrace process only. Three unmatched one-minute observations of different work. Cannot demonstrate improvement, system energy or sustained performance.",
+  "secondMinute": {
+    "elapsedSeconds": 60.34,
+    "intervals": 30,
+    "meanCPUPercentOneCore": 55.2,
+    "peak2sCPU": 189.7,
+    "peakSampleMiB": 2072.2,
+    "utc": "2026-12-22T06:43:17+00:00"
+  },
+  "startup": {
+    "elapsedSeconds": 60.59,
+    "intervals": 30,
+    "meanCPUPercentOneCore": 89.5,
+    "peak2sCPU": 228.9,
+    "peakSampleMiB": 1849.6,
+    "utc": "2026-12-22T06:42:10+00:00"
+  }
+}

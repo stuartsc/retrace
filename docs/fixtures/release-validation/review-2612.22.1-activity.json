@@ -1,0 +1,30 @@
+{
+  "build": "2612.22.1",
+  "draft": {
+    "microphone interrupted": 1,
+    "microphone resourcePressure": 1,
+    "microphone waitingForMicrophone": 1,
+    "microphone windowedPreview": 2,
+    "system disabled": 1
+  },
+  "fromUTC": "2026-12-22T06:42:02",
+  "observedUTC": "2026-12-22T06:47:59+00:00",
+  "pass2": {
+    "inference cancelled deferred": 1,
+    "recording recording_query_failed _": 1,
+    "selection connection_busy deferred": 1
+  },
+  "pass3": {
+    "inference cancelled deferred": 1,
+    "selection connection_busy deferred": 1
+  },
+  "scope": "Events in retained application logs, not unique recordings or recognised words.",
+  "wordComparisons": {
+    "firstPass empty _": 1,
+    "firstPass empty keep": 2,
+    "firstPass extensionAccepted eligible": 1,
+    "firstPass flagged keep": 1,
+    "firstPass loss keep": 3,
+    "firstPass repetition keep": 1
+  }
+}
