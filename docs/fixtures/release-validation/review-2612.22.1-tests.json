@@ -1,0 +1,47 @@
+{
+  "cleanCompanion": {
+    "failed": 0,
+    "logSHA256": "821c622c2fd3b0070cb7f4601386b2f83100bdb0fab2251dcd91772c5834d6d1",
+    "passed": 356,
+    "skipped": 2,
+    "total": 358
+  },
+  "headless": true,
+  "installerTestsPassed": 65,
+  "laptopRepeatEndAfterResizePasses": 3,
+  "limits": "One scripted recording under three conditions. This does not measure everyday accuracy, first visible words or speaker naming. Native wake test skipped on both machines. Model replay ran on the recording laptop only.",
+  "recordingLaptop": {
+    "failed": 0,
+    "logSHA256": "78e986ff94d49d2196b1beeec982205475b66f922e133104f3d10947b68ccf79",
+    "passed": 357,
+    "skipped": 1,
+    "total": 358
+  },
+  "replay": [
+    {
+      "criticalRetained": 4,
+      "criticalTotal": 4,
+      "passNumber": 2,
+      "referenceWords": 32,
+      "scenario": "quality",
+      "wordErrors": 0
+    },
+    {
+      "criticalRetained": 4,
+      "criticalTotal": 4,
+      "passNumber": 3,
+      "referenceWords": 32,
+      "scenario": "repeated",
+      "wordErrors": 0
+    },
+    {
+      "criticalRetained": 4,
+      "criticalTotal": 4,
+      "passNumber": 3,
+      "referenceWords": 32,
+      "scenario": "unrelated",
+      "wordErrors": 0
+    }
+  ],
+  "sourceCommit": "6893e33bd9c5dca3b3729c3acd5bf1ce5bcc705b"
+}

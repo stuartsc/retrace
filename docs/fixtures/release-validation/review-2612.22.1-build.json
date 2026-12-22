@@ -1,0 +1,41 @@
+{
+  "automaticDependencyResolutionEnabled": false,
+  "buildHost": "M3 Max companion",
+  "changedProductionSourceSHA256": {
+    "Database/Queries/AudioTranscriptionQueries.swift": "165aa2b80278c70364f2f6d65fb4182277382014b303f56d8f78f6771a4de674",
+    "Processing/Audio/AudioContextualRefinementManager.swift": "f2af58d9ab1dbaa3e726b13e9252d1cc9740dd88d50b822a02e1594389f2d207",
+    "Processing/Audio/AudioProcessingManager.swift": "4a8759da72c5e28a40a59f802d13dab17d12e52800286adff92dcc6ae57192f0",
+    "Processing/Audio/AudioRefinementManager.swift": "f8655f4bfbf677c3af1e8d7915ee49635fc4b4aa0add5655601466b0ac7e805a",
+    "Processing/Audio/TranscriptRevisionQuality.swift": "3dc9423e75ab89a003fbd5808c0dc4bfce6a41660183d0131d6507626ecb3b57",
+    "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift": "e9f0dde817a3077dcd16b687af136e296087204a359097d0643e640d1b30ba61"
+  },
+  "changedProductionSources": [
+    "Database/Queries/AudioTranscriptionQueries.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioProcessingManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift",
+    "Processing/Audio/TranscriptRevisionQuality.swift",
+    "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 309,
+  "exit": 0,
+  "firstPartyArtifactsReused": false,
+  "nice": 10,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "e0bbe8328e386106d08ecc63abff86dbce1907bc072cc6604e87bcace73b3727",
+  "releaseBuildLogSHA256": "3885df0de195a7d43c9dffd5338ae172ede7a3a59b13a717b96b8bd5a5789ed9",
+  "resolvedDependencyRevisions": {
+    "sparkle": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "swift-sqlcipher": "02649e1dc7e3d8905eac2aaf2773bd220cb5cff2",
+    "swiftychrono": "e1bf3bde0f09112909157360b6bf39302f10ae5f"
+  },
+  "sdk": "macOS 26.2",
+  "signingHost": "M1 Max recording laptop",
+  "sourceArchiveSHA256": "063cd6227aed1cd63b274940a4f2b1c8d3141dfe5c53892b567543551bce59aa",
+  "sourceCommit": "6893e33bd9c5dca3b3729c3acd5bf1ce5bcc705b",
+  "sourceStillFrozen": true,
+  "swiftCompilerThreads": 4,
+  "swiftPMJobs": 4,
+  "xcode": "26.3 17C529"
+}

@@ -13,7 +13,10 @@ from verify_signed_bundle import (
     READER_SCROLL_SOURCES, READER_SCROLL_FOLLOW_UP_SOURCES,
     STORAGE_BUILD, STORAGE_COMMIT, STORAGE_RELEASE_RECORD, STORAGE_SOURCES, STORAGE_SUPPORT,
     check_storage_predecessor, storage_update_sources,
-    TRANSCRIPT_QUALITY_BASE, TRANSCRIPT_QUALITY_SOURCES, TRANSCRIPT_QUALITY_SUPPORT,
+    TRANSCRIPT_QUALITY_BASE, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT,
+    TRANSCRIPT_QUALITY_SOURCES, TRANSCRIPT_QUALITY_SUPPORT,
+    TRANSCRIPT_QUALITY_FOLLOW_UP_BASE, TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_SUPPORT,
+    check_transcript_quality_follow_up_predecessor, transcript_quality_follow_up_sources,
     check_transcript_quality_predecessor, transcript_quality_update_sources,
     check_metadata_predecessor, metadata_update_sources, sha,
     reader_scroll_update_sources,
@@ -24,33 +27,60 @@ from verify_signed_bundle import (
 
 class NativeLiveUpdateTests(unittest.TestCase):
     def testTranscriptQualityBuildRequiresExactReviewedSources(self):
-        sources = TRANSCRIPT_QUALITY_SOURCES
-        self.assertEqual(transcript_quality_update_sources(sources | TRANSCRIPT_QUALITY_SUPPORT), sorted(sources))
+        self.assertTranscriptQualitySourceSet(transcript_quality_update_sources,
+                                              TRANSCRIPT_QUALITY_SOURCES, TRANSCRIPT_QUALITY_SUPPORT)
+
+    def testTranscriptQualityFollowUpRequiresExactReviewedSources(self):
+        self.assertTranscriptQualitySourceSet(transcript_quality_follow_up_sources,
+                                              TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_SUPPORT)
+
+    def assertTranscriptQualitySourceSet(self, check_sources, sources, support):
+        self.assertEqual(check_sources(sources | support), sorted(sources))
         for path in ("Package.resolved", "Database/Schema.swift", "UI/Retrace.entitlements",
                      "scripts/audio_worker/runtime-pins.json", "App/Tests/Other.swift",
-                     "docs/fixtures/release-validation/review-2612.21.1-signing.json"):
+                     "docs/fixtures/release-validation/review-2612.21.1-signing.json",
+                     "docs/fixtures/release-validation/quality-2612.21.2-signing.json"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "exact reviewed"):
-                transcript_quality_update_sources(sources | {path})
+                check_sources(sources | {path})
         for path in sources:
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "exact reviewed"):
-                transcript_quality_update_sources(sources - {path})
+                check_sources(sources - {path})
 
     def testTranscriptQualityBuildChecksPredecessorAndBothSourceBaselines(self):
+        self.assertTranscriptQualityPredecessor(
+            check_transcript_quality_predecessor, "TRANSCRIPT_QUALITY_COMMIT", TRANSCRIPT_QUALITY_BASE,
+            TRANSCRIPT_QUALITY_SOURCES, AUDIO_REFINEMENT_BUILD, AUDIO_REFINEMENT_COMMIT,
+            "review-2612.21.1-signing.json", "transcriptQualityBaseSource",
+            new_source="Processing/Audio/TranscriptRevisionQuality.swift",
+        )
+
+    def testTranscriptQualityFollowUpChecksPredecessorAndBothSourceBaselines(self):
+        self.assertTranscriptQualityPredecessor(
+            check_transcript_quality_follow_up_predecessor, "TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT",
+            TRANSCRIPT_QUALITY_FOLLOW_UP_BASE, TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES,
+            TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT,
+            "quality-2612.21.2-signing.json", "transcriptQualityFollowUpBaseSource",
+        )
+
+    def assertTranscriptQualityPredecessor(self, check_predecessor, commit_pin, baseline, sources,
+                                           predecessor_build, predecessor_commit, receipt_name, base_field,
+                                           new_source=None):
         commit = "a" * 40
-        receipt_path = "docs/fixtures/release-validation/review-2612.21.1-signing.json"
+        receipt_path = f"docs/fixtures/release-validation/{receipt_name}"
         prior_bytes = (Path(__file__).resolve().parents[2] / receipt_path).read_bytes()
         prior = json.loads(prior_bytes)
         pair = prior["packagedBinarySHA256"], prior["candidateInfoPlistSHA256"]
-        native = sorted(TRANSCRIPT_QUALITY_SOURCES)
+        native = sorted(sources)
         raw_diff = b"".join(path.encode() + b"\0" for path in native)
         prior_tree = b"".join(path.encode() + b"\0" for path in native
-                              if not path.endswith("/TranscriptRevisionQuality.swift"))
+                              if path != new_source)
+        git_results = ["", raw_diff, prior_tree] if new_source else ["", raw_diff]
         with TemporaryDirectory() as temp:
             root = Path(temp)
             info_file = root / "Contents/Info.plist"
             info_file.parent.mkdir()
-            info = dict(CFBundleVersion=AUDIO_REFINEMENT_BUILD, RetraceSourceCommit=AUDIO_REFINEMENT_COMMIT,
-                        RetraceBuildGitRevision=AUDIO_REFINEMENT_COMMIT)
+            info = dict(CFBundleVersion=predecessor_build, RetraceSourceCommit=predecessor_commit,
+                        RetraceBuildGitRevision=predecessor_commit)
             info_file.write_bytes(plistlib.dumps(info))
             for name in native:
                 file = root / name
@@ -59,43 +89,44 @@ class NativeLiveUpdateTests(unittest.TestCase):
 
             def frozen_bytes(_, revision, name):
                 if name == receipt_path:
-                    self.assertEqual(revision, TRANSCRIPT_QUALITY_BASE)
+                    self.assertEqual(revision, baseline)
                     return prior_bytes
-                self.assertIn(revision, (commit, AUDIO_REFINEMENT_COMMIT))
+                self.assertIn(revision, (commit, predecessor_commit))
                 return name.encode() if revision == commit else b"predecessor source"
 
-            with patch("verify_signed_bundle.TRANSCRIPT_QUALITY_COMMIT", commit), \
+            with patch(f"verify_signed_bundle.{commit_pin}", commit), \
                  patch("verify_signed_bundle.tracked_bytes", side_effect=frozen_bytes), \
-                 patch("verify_signed_bundle.run", side_effect=["", raw_diff, prior_tree]) as git:
-                details = check_transcript_quality_predecessor(root, commit, root, pair)
-                self.assertEqual(details["transcriptQualityBaseSource"], AUDIO_REFINEMENT_COMMIT)
-                self.assertEqual(details["compatiblePredecessorBuild"], AUDIO_REFINEMENT_BUILD)
+                 patch("verify_signed_bundle.run", side_effect=git_results) as git:
+                details = check_predecessor(root, commit, root, pair)
+                self.assertEqual(details[base_field], predecessor_commit)
+                self.assertEqual(details["compatiblePredecessorBuild"], predecessor_build)
                 self.assertEqual(details["predecessorWorkerManifestSHA256"], prior["worker"]["manifestSHA256"])
                 self.assertEqual(details["changedProductionSourceSHA256"], {name: sha(name.encode()) for name in native})
                 git.assert_any_call("/usr/bin/git", "-C", root, "merge-base", "--is-ancestor",
-                                    TRANSCRIPT_QUALITY_BASE, commit)
+                                    baseline, commit)
                 git.assert_any_call("/usr/bin/git", "-C", root, "diff", "--no-renames", "--name-only", "-z",
-                                    TRANSCRIPT_QUALITY_BASE, commit, raw=True)
-                git.assert_any_call("/usr/bin/git", "-C", root, "ls-tree", "-r", "-z", "--name-only",
-                                    AUDIO_REFINEMENT_COMMIT, "--", *native, raw=True)
-                git.side_effect = ["", raw_diff, prior_tree]
+                                    baseline, commit, raw=True)
+                if new_source:
+                    git.assert_any_call("/usr/bin/git", "-C", root, "ls-tree", "-r", "-z", "--name-only",
+                                        predecessor_commit, "--", *native, raw=True)
+                git.side_effect = git_results
                 with patch("verify_signed_bundle.tracked_bytes",
                            side_effect=lambda repo, revision, name: frozen_bytes(repo, commit, name)
-                           if revision == AUDIO_REFINEMENT_COMMIT else frozen_bytes(repo, revision, name)), \
+                           if revision == predecessor_commit else frozen_bytes(repo, revision, name)), \
                      self.assertRaisesRegex(ValueError, "must differ from the previous build"):
-                    check_transcript_quality_predecessor(root, commit, root, pair)
+                    check_predecessor(root, commit, root, pair)
                 with self.assertRaisesRegex(ValueError, "frozen transcript quality"):
-                    check_transcript_quality_predecessor(root, "b" * 40, root, pair)
+                    check_predecessor(root, "b" * 40, root, pair)
                 for other in (("2" * 64, pair[1]), (pair[0], "3" * 64)):
-                    with self.subTest(pair=other), self.assertRaisesRegex(ValueError, "exact signed 2612.21.1"):
-                        check_transcript_quality_predecessor(root, commit, root, other)
+                    with self.subTest(pair=other), self.assertRaisesRegex(ValueError, f"exact signed {predecessor_build}"):
+                        check_predecessor(root, commit, root, other)
                 info_file.write_bytes(plistlib.dumps({**info, "RetraceBuildGitRevision": "b" * 40}))
-                with self.assertRaisesRegex(ValueError, "exact signed 2612.21.1"):
-                    check_transcript_quality_predecessor(root, commit, root, pair)
-            with patch("verify_signed_bundle.TRANSCRIPT_QUALITY_COMMIT", commit), \
+                with self.assertRaisesRegex(ValueError, f"exact signed {predecessor_build}"):
+                    check_predecessor(root, commit, root, pair)
+            with patch(f"verify_signed_bundle.{commit_pin}", commit), \
                  patch("verify_signed_bundle.tracked_bytes", return_value=prior_bytes + b"\n"), \
                  self.assertRaisesRegex(ValueError, "signing receipt differs"):
-                check_transcript_quality_predecessor(root, commit, root, pair)
+                check_predecessor(root, commit, root, pair)
 
     def testAudioRefinementBuildRequiresExactReviewedSources(self):
         sources = AUDIO_REFINEMENT_SOURCES
