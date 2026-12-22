@@ -21,7 +21,7 @@ import Shared
 public let CURRENT_PIPELINE_VERSION: Int = 9
 
 /// Content-free failures for bounded context reads. Busy means the connection
-/// mutex was unavailable before any query work began; callers may retry briefly.
+/// mutex was unavailable or SQLite could not acquire a lock for automatic refinement.
 public enum AudioContextReadError: Error, Sendable, Equatable {
     case connectionBusy
     case budgetExceeded
@@ -542,8 +542,19 @@ public actor AudioTranscriptionQueries {
         }
         defer { sqlite3_finalize(timestamp) }
         sqlite3_bind_text(timestamp, 1, batchAudioPath, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(timestamp) == SQLITE_ROW, sqlite3_column_type(timestamp, 0) == SQLITE_INTEGER else { return nil }
+        guard sqlite3_step(timestamp) == SQLITE_ROW else {
+            throw DatabaseError.queryExecutionFailed("Unable to read original recording start")
+        }
+        guard sqlite3_column_type(timestamp, 0) == SQLITE_INTEGER else { return nil }
         return .init(source: source, startMilliseconds: sqlite3_column_int64(timestamp, 0), inputPass: inputPass, rows: rows)
+    }
+
+    /// Initial automatic read only. Publication revalidates without installing
+    /// a progress handler on the writer transaction.
+    public func automaticRecordingForRefinement(batchAudioPath: String, inputPass: Int) throws -> RefinementRecording? {
+        try withContextReadDeadline(automaticRefinement: true) { _ in
+            try recordingForRefinement(batchAudioPath: batchAudioPath, inputPass: inputPass)
+        }
     }
 
     /// Insert pass-2 rows for a batch while preserving pass-1 rows for audit/debugging.
@@ -1152,28 +1163,49 @@ public actor AudioTranscriptionQueries {
         try withContextReadDeadline { _ in try operation() }
     }
 
-    private func withContextReadDeadline<T>(_ operation: (ContinuousClock.Instant) throws -> T) throws -> T {
+    private func withContextReadDeadline<T>(automaticRefinement: Bool = false,
+        _ operation: (ContinuousClock.Instant) throws -> T) throws -> T {
+        let cancellation = automaticRefinement ? BackgroundProcessingContext.permit?.cancellation : nil
         try Task.checkCancellation()
+        if cancellation?.isCancelled == true { throw CancellationError() }
         guard let mutex = sqlite3_db_mutex(db), sqlite3_mutex_try(mutex) == SQLITE_OK else {
             throw AudioContextReadError.connectionBusy
         }
         defer { sqlite3_mutex_leave(mutex) }
-        var deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
-        return try withUnsafeMutablePointer(to: &deadline) { pointer in
+        if automaticRefinement {
+            // An automatic query must never borrow another owner's transaction
+            // or replace its progress handler, even on the same connection.
+            guard sqlite3_get_autocommit(db) != 0, sqlite3_txn_state(db, "main") == SQLITE_TXN_NONE else {
+                throw AudioPrivacyIntervalError.unavailable
+            }
+        }
+        typealias ReadLimit = (deadline: ContinuousClock.Instant, cancellation: BackgroundProcessingCancellation?)
+        var limit: ReadLimit = (.now.advanced(by: .milliseconds(250)), cancellation)
+        return try withUnsafeMutablePointer(to: &limit) { pointer in
             sqlite3_progress_handler(db, 1_000, { context in
                 guard let context else { return 1 }
-                let deadline = context.assumingMemoryBound(to: ContinuousClock.Instant.self).pointee
-                return Task.isCancelled || ContinuousClock.now >= deadline ? 1 : 0
+                let limit = context.assumingMemoryBound(to: ReadLimit.self).pointee
+                return Task.isCancelled || limit.cancellation?.isCancelled == true || ContinuousClock.now >= limit.deadline ? 1 : 0
             }, pointer)
             defer { sqlite3_progress_handler(db, 0, nil, nil) }
             do {
-                let value = try operation(pointer.pointee)
+                let value = try operation(pointer.pointee.deadline)
                 try Task.checkCancellation()
+                if cancellation?.isCancelled == true { throw CancellationError() }
+                if automaticRefinement, ContinuousClock.now >= pointer.pointee.deadline {
+                    throw AudioContextReadError.budgetExceeded
+                }
                 return value
             } catch {
-                if Task.isCancelled { throw CancellationError() }
-                if ContinuousClock.now >= pointer.pointee {
+                if Task.isCancelled || cancellation?.isCancelled == true { throw CancellationError() }
+                if ContinuousClock.now >= pointer.pointee.deadline {
                     throw AudioContextReadError.budgetExceeded
+                }
+                if automaticRefinement, error is DatabaseError {
+                    let code = sqlite3_errcode(db) & 0xff
+                    if code == SQLITE_BUSY || code == SQLITE_LOCKED {
+                        throw AudioContextReadError.connectionBusy
+                    }
                 }
                 throw error
             }
@@ -1954,7 +1986,7 @@ public actor AudioTranscriptionQueries {
         before cursor: AutomaticRefinementCandidate?, excluding paths: [String],
         requireNearbyContext: Bool = false) throws -> AutomaticRefinementSelection {
         guard (1...2).contains(inputPass), paths.count <= 64 else { return .exhausted }
-        return try withContextReadBudget {
+        return try withContextReadDeadline(automaticRefinement: true) { _ in
             try readRefinementSelection(inputPass: inputPass, recentSince: recentSince, before: cursor,
                                         excluding: paths, requireNearbyContext: requireNearbyContext)
         }
@@ -1964,7 +1996,7 @@ public actor AudioTranscriptionQueries {
     public func automaticRefinementCandidate(inputPass: Int, recentSince: Date,
         before cursor: AutomaticRefinementCandidate?, excluding paths: [String]) throws -> AutomaticRefinementCandidate? {
         guard (1...2).contains(inputPass), paths.count <= 64 else { return nil }
-        return try withContextReadDeadline { deadline in
+        return try withContextReadDeadline(automaticRefinement: true) { deadline in
             var before = cursor
             while true {
                 try Task.checkCancellation()
@@ -2494,6 +2526,12 @@ public actor AudioTranscriptionQueries {
             parts.append(String(String(cString: sqlite3_column_text(statement, 0)).suffix(240)))
         }
         return parts.isEmpty ? nil : parts.reversed().joined(separator: " ")
+    }
+
+    public func automaticNearbyRefinementText(forBatchPath path: String, recording: RefinementRecording) throws -> String? {
+        try withContextReadDeadline(automaticRefinement: true) { _ in
+            try getNearbyRefinementText(forBatchPath: path, recording: recording)
+        }
     }
 
     /// Get concatenated text from the batches immediately before and after the given batch.

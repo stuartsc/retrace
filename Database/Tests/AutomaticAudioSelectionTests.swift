@@ -352,6 +352,117 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertNil(conflict, "A conflicting original with an unexpected status and unrelated clock must still veto publication")
     }
 
+    func testAutomaticRefinementReadsDeferWhileSharedConnectionIsHeld() async throws {
+        let (path, recording) = try await seedRefinementRecording()
+        let mutexAddress = UInt(bitPattern: try XCTUnwrap(sqlite3_db_mutex(connection)))
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                let mutex = OpaquePointer(bitPattern: mutexAddress)
+                sqlite3_mutex_enter(mutex)
+                continuation.resume()
+                _ = release.wait(timeout: .now() + 5)
+                sqlite3_mutex_leave(mutex)
+            }
+        }
+
+        do {
+            _ = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 2)
+            XCTFail("A busy recording read must defer")
+        } catch {
+            XCTAssertEqual(error as? AudioContextReadError, .connectionBusy)
+        }
+        do {
+            _ = try await queries.automaticNearbyRefinementText(forBatchPath: path, recording: recording)
+            XCTFail("A busy context read must defer")
+        } catch {
+            XCTAssertEqual(error as? AudioContextReadError, .connectionBusy)
+        }
+        release.signal()
+
+        // A manual read can wait for the owner to release the connection.
+        let recovered = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 2)
+        XCTAssertEqual(recovered, recording)
+        let context = try await queries.automaticNearbyRefinementText(forBatchPath: path, recording: recording)
+        XCTAssertEqual(context, "Earlier fixture sentence")
+    }
+
+    func testRevokedReviewCannotBeginAutomaticRecordingOrContextReads() async throws {
+        let (path, recording) = try await seedRefinementRecording()
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        permit.cancellation.cancel()
+        try await BackgroundProcessingContext.$permit.withValue(permit) {
+            do {
+                _ = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 2)
+                XCTFail("A revoked permit must not start a recording read")
+            } catch is CancellationError {}
+            do {
+                _ = try await queries.automaticNearbyRefinementText(forBatchPath: path, recording: recording)
+                XCTFail("A revoked permit must not start a context read")
+            } catch is CancellationError {}
+        }
+        let recovered = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 2)
+        XCTAssertEqual(recovered, recording)
+    }
+
+    func testAutomaticRefinementReadsRejectOpenTransactionsAndRetainWork() async throws {
+        let (path, recording) = try await seedRefinementRecording()
+        for begin in ["BEGIN DEFERRED", "BEGIN IMMEDIATE"] {
+            try exec(begin)
+            sqlite3_progress_handler(connection, 1, { _ in 1 }, nil)
+            defer {
+                sqlite3_progress_handler(connection, 0, nil, nil)
+                try? exec("ROLLBACK")
+            }
+            do {
+                _ = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 2)
+                XCTFail("An automatic recording read cannot borrow another transaction")
+            } catch AudioPrivacyIntervalError.unavailable {}
+            do {
+                _ = try await queries.automaticNearbyRefinementText(forBatchPath: path, recording: recording)
+                XCTFail("An automatic context read cannot borrow another transaction")
+            } catch AudioPrivacyIntervalError.unavailable {}
+            XCTAssertEqual(sqlite3_get_autocommit(connection), 0)
+            XCTAssertEqual(sqlite3_exec(connection, "SELECT 1", nil, nil, nil), SQLITE_INTERRUPT,
+                           "The automatic reads must not replace the transaction owner's progress handler")
+            sqlite3_progress_handler(connection, 0, nil, nil)
+            if begin == "BEGIN IMMEDIATE" {
+                let transactional = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 2)
+                XCTAssertEqual(transactional, recording)
+                let context = try await queries.getNearbyRefinementText(forBatchPath: path, recording: recording)
+                XCTAssertEqual(context, "Earlier fixture sentence")
+            }
+        }
+        let recovered = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 2)
+        XCTAssertEqual(recovered, recording)
+        XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures"), 3)
+    }
+
+    func testAutomaticRecordingReadPreservesGenuineQueryFailures() async throws {
+        let (path, _) = try await seedRefinementRecording()
+        try exec("DROP TABLE audio_captures")
+        do {
+            _ = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 2)
+            XCTFail("A schema failure must not look like an absent recording")
+        } catch is DatabaseError {}
+    }
+
+    private func seedRefinementRecording() async throws -> (String, AudioTranscriptionQueries.RefinementRecording) {
+        let start = Schema.dateToTimestamp(now)
+        let prior = start - 10_000
+        let path = "audio/batch_\(start)_system_fixture.m4a"
+        let priorPath = "audio/batch_\(prior)_system_prior.m4a"
+        try exec("""
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,audio_path,transcript_status)
+            VALUES('Earlier fixture sentence',\(prior),\(prior + 1000),'system',1,'\(priorPath)','\(priorPath)','transcribed'),
+                  ('Current fixture sentence',\(start),\(start + 1000),'system',1,'\(path)','\(path)','transcribed'),
+                  ('Current revised sentence',\(start),\(start + 1000),'system',2,'\(path)','\(path)','transcribed');
+            """)
+        let recording = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 2)
+        return (path, try XCTUnwrap(recording))
+    }
+
     private func beginTracing(_ trace: AutomaticAudioSQLTrace) {
         sqlite3_trace_v2(connection, UInt32(SQLITE_TRACE_PROFILE), { _, context, statement, _ in
             guard let context, let statement else { return 0 }

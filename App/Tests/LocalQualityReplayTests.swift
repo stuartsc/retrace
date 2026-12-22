@@ -67,9 +67,49 @@ final class LocalQualityReplayTests: XCTestCase {
                     words: [], audioPath: file, transcriptionPass: pass, batchAudioPath: file)
             }
             try await seed(path, start, reference.replacingOccurrences(of: "exact document", with: "document"))
+            if scenario != "quality" {
+                let imperfect = reference.replacingOccurrences(of: "final amount", with: "final account")
+                try await seed(path, start, imperfect, pass: 2)
+                if scenario == "unrelated" {
+                    let prior = "audio/batch_1800000020000_microphone_context.m4a"
+                    try await seed(prior, start.addingTimeInterval(-2), "These are the two options.")
+                    try await seed(prior, start.addingTimeInterval(-1), "We should wait for a decision on those.")
+                }
+            }
             let since = start.addingTimeInterval(-0.5)
-            let permit = BackgroundProcessingPermit(threadCount: 1)
+            // Optional wall-clock regression with a real model. Only the host's
+            // idle/pressure readings are controlled. Do not touch live settings.
+            let queueSaved = env["RETRACE_LOCAL_QUALITY_REPLAY_QUEUED"] == "1"
+            let governor = BackgroundProcessingGovernor(observeSystem: false)
+            let pause = BackgroundProcessingEnvironment(idleSeconds: 12)
+            await governor.updateEnvironment(pause)
             let timer = ContinuousClock.now
+            let permit = try await governor.acquire(.localAudioRefinement)
+            XCTAssertEqual(permit.threadCount, 1)
+            let saved = Task { () throws -> Duration? in
+                if queueSaved {
+                    let queuedAt = ContinuousClock.now
+                    let next = try await governor.acquire(.freshTranscription)
+                    let wait = queuedAt.duration(to: .now)
+                    await governor.release(next)
+                    return wait
+                }
+                return nil
+            }
+            if queueSaved {
+                let limit = ContinuousClock.now.advanced(by: .seconds(3))
+                while await governor.snapshot().waitingCount == 0, ContinuousClock.now < limit {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                let state = await governor.snapshot()
+                XCTAssertEqual(state.waitingCount, 1)
+            }
+            let monitor = Task {
+                while queueSaved && !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(250))
+                    await governor.updateEnvironment(pause)
+                }
+            }
             if scenario == "quality" {
                 let manager = AudioRefinementManager(transcriptionService: service, transcriptionQueries: queries,
                     audioWriter: writer, storageRoot: root, mediaReader: reader)
@@ -78,22 +118,22 @@ final class LocalQualityReplayTests: XCTestCase {
                 }
                 XCTAssertEqual(result.refinedCount, 1)
             } else {
-                let imperfect = reference.replacingOccurrences(of: "final amount", with: "final account")
-                try await seed(path, start, imperfect, pass: 2)
-                if scenario == "unrelated" {
-                    let prior = "audio/batch_1800000020000_microphone_context.m4a"
-                    try await seed(prior, start.addingTimeInterval(-2), "These are the two options.")
-                    try await seed(prior, start.addingTimeInterval(-1), "We should wait for a decision on those.")
-                }
                 let manager = AudioContextualRefinementManager(transcriptionService: service,
                     transcriptionQueries: queries, audioWriter: writer, storageRoot: root, mediaReader: reader)
                 let result = await BackgroundProcessingContext.$permit.withValue(permit) {
-                    await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: since)
+                    await manager.processAllPendingRefinements(runMode: queueSaved ? .automatic : .manual, maxBatches: 1, recentSince: since)
                 }
                 XCTAssertEqual(result.attemptedCount, 1)
                 XCTAssertEqual(result.failedCount, 0)
                 XCTAssertEqual(result.refinedCount, 1)
             }
+            monitor.cancel()
+            _ = await monitor.result
+            await governor.release(permit)
+            let elapsed = timer.duration(to: .now)
+            let savedWait = try await saved.value
+            await governor.close()
+            XCTAssertFalse(permit.cancellation.isCancelled, "Saved work interrupted a real quality review")
             let page = try await queries.getContextPage(from: start, to: start.addingTimeInterval(11))
             let rows = page.entries.filter { $0.batchAudioPath == path }.sorted { $0.startTime < $1.startTime }
             let text = rows.map(\.text).joined(separator: " ")
@@ -114,7 +154,7 @@ final class LocalQualityReplayTests: XCTestCase {
             let retained = critical.filter { plain.contains($0) }.count
             XCTAssertEqual(errors, 0)
             XCTAssertEqual(retained, critical.count)
-            print("QUALITY_REPLAY scenario=\(scenario) errors=\(errors)/\(expected.count) werPct=\(100.0 * Double(errors) / Double(expected.count)) critical=\(retained)/\(critical.count) words=\(words.count) pass=\(rows.first?.transcriptionPass ?? 0) elapsed=\(timer.duration(to: .now))")
+            print("QUALITY_REPLAY scenario=\(scenario) errors=\(errors)/\(expected.count) werPct=\(100.0 * Double(errors) / Double(expected.count)) critical=\(retained)/\(critical.count) words=\(words.count) pass=\(rows.first?.transcriptionPass ?? 0) reviewElapsed=\(elapsed) savedWait=\(savedWait ?? .zero)")
             XCTAssertEqual(words, expected)
             let hits = try await queries.searchTranscriptions(query: "proposal")
             XCTAssertTrue(hits.contains { $0.batchAudioPath == path && $0.text.lowercased().contains("blue proposal") })

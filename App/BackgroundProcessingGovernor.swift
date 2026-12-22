@@ -53,6 +53,24 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         let continuation: CheckedContinuation<BackgroundProcessingPermit, Error>
         let cancellation: BackgroundProcessingCancellation
     }
+    enum AutomaticReviewEndReason: String, Sendable {
+        case liveSpeech, input, thermalOrMemory, measurement, systemBusy
+        case timeout, spool, explicit, deferral, shutdown, caller
+    }
+
+    enum AutomaticReviewEvent: Equatable, Sendable {
+        case started
+        case revoked(reason: AutomaticReviewEndReason, elapsedMs: Int)
+        case released(elapsedMs: Int)
+    }
+
+    private struct AutomaticReviewTurn {
+        enum Admission { case shortPause, quietWindow, processNow }
+        let startedAt: TimeInterval
+        let admission: Admission
+        var revoked = false
+    }
+
     private let observeSystem: Bool
     private let resourceUsage: (any ResourceUsageProviding)?
     private var resourcePolicy = ResourceProcessingPolicy()
@@ -68,11 +86,11 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private var savedAudioMayResumeAt: TimeInterval = 0
     private var nextConversationOverlapAdmission: TimeInterval = 0
     private var nextLocalRefinementAdmission: TimeInterval = 0
-    // A saved file arrives every ten seconds, independently of live speech.
-    // Let an in-flight review finish, but never let a slow decode hold up
-    // fresh saved work indefinitely. The native monitor checks this deadline.
-    private static let savedFileGrace: TimeInterval = 8
-    private var reviewYieldDeadline: TimeInterval?
+    // Short-pause work and a review holding up a saved recording get a single
+    // budget from admission, regardless of new requests or native grants.
+    private static let reviewTurnBudget: TimeInterval = 15
+    private var automaticReview: AutomaticReviewTurn?
+    private let reviewLog: @Sendable (AutomaticReviewEvent) -> Void
     private var processNow = false
     private var originalSpoolUnderPressure = false
     private var closed = false
@@ -116,14 +134,18 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         self.resourceUsage = resourceUsage
         monitorDelayInterval = .seconds(1)
         monitorDelayCheckpoint = nil
+        reviewLog = { Self.logAutomaticReviewEvent($0) }
     }
 
-    init(scheduler: any BackgroundActivityScheduling, monotonicNow: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+    init(scheduler: any BackgroundActivityScheduling,
+         monotonicNow: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         reviewLog: @escaping @Sendable (AutomaticReviewEvent) -> Void = { BackgroundProcessingGovernor.logAutomaticReviewEvent($0) }) {
         observeSystem = false; resourceUsage = nil
         monitorDelayInterval = .seconds(1)
         monitorDelayCheckpoint = nil
         self.scheduler = scheduler
         self.monotonicNow = monotonicNow
+        self.reviewLog = reviewLog
     }
 
     /// Internal fixture boundary: tests still run the actual native timer and
@@ -134,6 +156,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         self.resourceUsage = resourceUsage
         self.monitorDelayInterval = monitorDelayInterval
         self.monitorDelayCheckpoint = monitorDelayCheckpoint
+        reviewLog = { Self.logAutomaticReviewEvent($0) }
     }
 
     public func tryAcquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit? {
@@ -152,10 +175,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         guard active == nil, !waiters.contains(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }),
               mayProcess(kind: kind, explicitRequest: explicitRequest) else { return nil }
         let permit = BackgroundProcessingPermit(threadCount: threadCount(for: kind))
-        active = permit
-        activeKind = kind
-        activeExplicitRequest = explicitRequest
-        beginScheduledWindowIfNeeded(kind: kind, explicitRequest: explicitRequest)
+        activate(permit, kind: kind, explicitRequest: explicitRequest)
         consecutiveSpeech = kind == .ambientSpeech || kind.isFreshAudio ? min(consecutiveSpeech + 1, 3) : 0
         consecutiveFreshOCR = kind == .freshOCR ? min(consecutiveFreshOCR + 1, 3) : 0
         consecutivePreferred = kind.isFresh || kind == .ambientSpeech ? min(consecutivePreferred + 1, 3) : 0
@@ -167,7 +187,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         guard !processNow, mayProcess(kind: .livePreview, explicitRequest: false) else { return }
         savedAudioMayResumeAt = monotonicNow() + Self.liveSpeechQuietSeconds
         if !activeExplicitRequest, activeKind?.isFirstPass == true || activeKind == .conversationOverlap || activeKind == .localAudioRefinement {
-            active?.cancellation.cancel()
+            revokeActive(reason: .liveSpeech)
         }
     }
 
@@ -189,10 +209,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
                 }
                 waiters.append(Waiter(id: id, kind: kind, explicitRequest: explicitRequest,
                                       continuation: continuation, cancellation: cancellation))
-                if explicitRequest && !activeExplicitRequest { active?.cancellation.cancel() }
-                if kind == .freshTranscription, activeKind == .localAudioRefinement,
-                   !activeExplicitRequest, reviewYieldDeadline == nil {
-                    reviewYieldDeadline = monotonicNow() + Self.savedFileGrace
+                if explicitRequest && !activeExplicitRequest { revokeActive(reason: .explicit) }
+                if kind == .freshTranscription && reviewDeadlineReached {
+                    revokeActive(reason: .timeout)
                 }
                 // A visible transcript check may finish its bounded turn ahead of periodic
                 // OCR or saved-audio preparation. An actual live utterance can still revoke it.
@@ -223,7 +242,11 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         let usedScheduledWindow = activeUsesScheduledWindow
         if activeKind == .overdueTranscription { nextOverdueAdmission = monotonicNow() + 30 }
         if activeKind == .localAudioRefinement {
-            reviewYieldDeadline = nil
+            if permit.cancellation.isCancelled { recordRevocation(.caller) }
+            if let review = automaticReview {
+                reviewLog(.released(elapsedMs: elapsedMilliseconds(since: review.startedAt)))
+            }
+            automaticReview = nil
             // A slow CPU decode must be followed by breathing room even if
             // the caller polls more often or the preceding turn was cancelled.
             nextLocalRefinementAdmission = monotonicNow() + (resourcePolicy.reason == .cpuBudget ? 60 : 15)
@@ -260,8 +283,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         let lostScheduledGrant = activeUsesScheduledWindow &&
             (!value.idleSeconds.isFinite || value.idleSeconds < 300 ||
              !value.systemAllowsProcessing || !(scheduler?.allowsProcessing ?? true))
-        let savedFileWaiting = reviewYieldDeadline.map { monotonicNow() >= $0 } == true
-        if savedFileWaiting || lostScheduledGrant || (!finishingFreshBurst && !mayProcess(kind: activeKind, explicitRequest: activeExplicitRequest)) {
+        if automaticReview != nil {
+            if let reason = automaticReviewRevocationReason { revokeActive(reason: reason) }
+        } else if lostScheduledGrant || (!finishingFreshBurst && !mayProcess(kind: activeKind, explicitRequest: activeExplicitRequest)) {
             active?.cancellation.cancel()
         }
         if active == nil && !mayProcess { finishScheduledWindow(deferred: true) }
@@ -274,7 +298,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         processNow = enabled
         if enabled && activeKind == .conversationOverlap { active?.cancellation.cancel() }
         if !enabled && !activeExplicitRequest && activeKind?.isFresh != true && activeKind != .conversationOverlap {
-            active?.cancellation.cancel()
+            revokeActive(reason: .deferral)
         }
         admit()
     }
@@ -296,7 +320,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     public func setOriginalSpoolPressure(_ underPressure: Bool) {
         originalSpoolUnderPressure = underPressure
         if underPressure && activeKind == .localAudioRefinement && !activeExplicitRequest {
-            active?.cancellation.cancel()
+            revokeActive(reason: .spool)
         }
         admit()
     }
@@ -333,7 +357,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         savedAudioMayResumeAt = 0
         nextConversationOverlapAdmission = 0
         nextLocalRefinementAdmission = 0
-        reviewYieldDeadline = nil
+        automaticReview = nil
         lastDenialLog = nil
         lastDenialReason = nil
         memoryPressure = nil
@@ -353,7 +377,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     public func cancelAutomaticWork() {
         closed = true
         processNow = false
-        active?.cancellation.cancel()
+        revokeActive(reason: .shutdown)
         let pending = waiters
         waiters.removeAll()
         pending.forEach { $0.continuation.resume(throwing: CancellationError()) }
@@ -437,9 +461,77 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private func cancelWaiter(_ id: UUID) {
         if let index = waiters.firstIndex(where: { $0.id == id }) {
             waiters.remove(at: index).continuation.resume(throwing: CancellationError())
-            if !waiters.contains(where: { $0.kind == .freshTranscription }) {
-                reviewYieldDeadline = nil
-            }
+        } else if active?.id == id {
+            revokeActive(reason: .caller)
+        }
+    }
+
+    private func activate(_ permit: BackgroundProcessingPermit, kind: BackgroundProcessingKind, explicitRequest: Bool) {
+        active = permit
+        activeKind = kind
+        activeExplicitRequest = explicitRequest
+        beginScheduledWindowIfNeeded(kind: kind, explicitRequest: explicitRequest)
+        if kind == .localAudioRefinement && !explicitRequest {
+            let admission: AutomaticReviewTurn.Admission
+            if processNow { admission = .processNow }
+            else { admission = environment.idleSeconds < 300 ? .shortPause : .quietWindow }
+            automaticReview = .init(startedAt: monotonicNow(), admission: admission)
+            reviewLog(.started)
+        }
+    }
+
+    private var reviewDeadlineReached: Bool {
+        guard let review = automaticReview, monotonicNow() - review.startedAt >= Self.reviewTurnBudget else {
+            return false
+        }
+        return review.admission == .shortPause ||
+            waiters.contains { $0.kind == .freshTranscription && !$0.cancellation.isCancelled }
+    }
+
+    private var automaticReviewRevocationReason: AutomaticReviewEndReason? {
+        if active?.cancellation.isCancelled == true { return .caller }
+        if !environment.pressureAllowsProcessing { return .thermalOrMemory }
+        if originalSpoolUnderPressure { return .spool }
+        guard let review = automaticReview else { return nil }
+        if !processNow || review.admission == .quietWindow {
+            if resourcePolicy.reason == .measurementsUnavailable { return .measurement }
+            if resourcePolicy.reason == .systemBusy { return .systemBusy }
+            let shortPause = review.admission == .shortPause
+            let minimumIdle: TimeInterval = shortPause ? 5 : 300
+            if !environment.idleSeconds.isFinite || environment.idleSeconds < minimumIdle { return .input }
+            // A short pause grants only this turn. Re-evaluating it as a long-idle
+            // admission would require a new macOS grant halfway through inference.
+            if shortPause ? environment.lowPowerMode : !quietWindowAvailable { return .deferral }
+        }
+        return reviewDeadlineReached ? .timeout : nil
+    }
+
+    private func revokeActive(reason: AutomaticReviewEndReason) {
+        guard let active else { return }
+        let firstReason = active.cancellation.isCancelled ? .caller : reason
+        active.cancellation.cancel()
+        recordRevocation(firstReason)
+    }
+
+    private func elapsedMilliseconds(since start: TimeInterval) -> Int {
+        Int((max(0, monotonicNow() - start) * 1_000).rounded())
+    }
+
+    private func recordRevocation(_ reason: AutomaticReviewEndReason) {
+        guard let review = automaticReview, !review.revoked else { return }
+        automaticReview?.revoked = true
+        reviewLog(.revoked(reason: reason, elapsedMs: elapsedMilliseconds(since: review.startedAt)))
+    }
+
+    private static func logAutomaticReviewEvent(_ event: AutomaticReviewEvent) {
+        switch event {
+        case .started:
+            Log.info("[Governor] Automatic audio review started", category: .processing)
+        case let .released(elapsedMs):
+            Log.info("[Governor] Automatic audio review released elapsedMs=\(elapsedMs)", category: .processing)
+        case let .revoked(reason, elapsedMs):
+            Log.info("[Governor] Automatic audio review revoked reason=\(reason.rawValue) elapsedMs=\(elapsedMs)",
+                     category: .processing)
         }
     }
 
@@ -544,15 +636,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             consecutivePreferred = waiter.kind.isFresh || waiter.kind == .ambientSpeech
                 ? min(consecutivePreferred + 1, 3) : 0
             if waiter.kind == .freshOCR { nextFreshOCRAdmission = monotonicNow() + freshOCRPaceSeconds }
-            if waiter.kind == .localAudioRefinement && waiters.contains(where: { $0.kind == .freshTranscription }) {
-                reviewYieldDeadline = monotonicNow() + Self.savedFileGrace
-            }
             let permit = BackgroundProcessingPermit(id: waiter.id, threadCount: threadCount(for: waiter.kind),
                                                     cancellation: waiter.cancellation)
-            active = permit
-            activeKind = waiter.kind
-            activeExplicitRequest = waiter.explicitRequest
-            beginScheduledWindowIfNeeded(kind: waiter.kind, explicitRequest: waiter.explicitRequest)
+            activate(permit, kind: waiter.kind, explicitRequest: waiter.explicitRequest)
             waiter.continuation.resume(returning: permit)
             return
         }

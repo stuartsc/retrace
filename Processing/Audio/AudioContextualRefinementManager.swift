@@ -154,9 +154,16 @@ public actor AudioContextualRefinementManager {
 
                 let recording: AudioTranscriptionQueries.RefinementRecording
                 do {
-                    if automaticCandidate != nil { try BackgroundProcessingContext.checkCancellation() }
-                    guard let original = try await transcriptionQueries.recordingForRefinement(batchAudioPath: batchPath, inputPass: 2) else {
-                        if automaticCandidate != nil { try BackgroundProcessingContext.checkCancellation() }
+                    let original: AudioTranscriptionQueries.RefinementRecording?
+                    if automaticCandidate != nil {
+                        original = try await AutomaticRefinementProgression.retryBusyRead { [transcriptionQueries] in
+                            try await transcriptionQueries.automaticRecordingForRefinement(batchAudioPath: batchPath, inputPass: 2)
+                        }
+                        try BackgroundProcessingContext.checkCancellation()
+                    } else {
+                        original = try await transcriptionQueries.recordingForRefinement(batchAudioPath: batchPath, inputPass: 2)
+                    }
+                    guard let original else {
                         totalFailed += 1
                         Log.info("[ContextualRefinement] phase=recording reason=recording_unavailable", category: .processing)
                         continue
@@ -166,6 +173,9 @@ public actor AudioContextualRefinementManager {
                     if error is CancellationError || BackgroundProcessingContext.isCancelled {
                         totalDeferred += 1
                         Log.info("[ContextualRefinement] phase=recording reason=cancelled", category: .processing)
+                    } else if automaticCandidate != nil, let reason = AutomaticRefinementProgression.deferralReason(error) {
+                        totalDeferred += 1
+                        Log.info("[ContextualRefinement] phase=recording reason=\(reason) outcome=deferred", category: .processing)
                     } else {
                         totalFailed += 1
                         Log.error("[ContextualRefinement] phase=recording reason=recording_query_failed", category: .processing)
@@ -262,7 +272,9 @@ public actor AudioContextualRefinementManager {
         let contextSnapshot: String?
         do {
             if automatic {
-                let nearby = try await transcriptionQueries.getNearbyRefinementText(forBatchPath: batchPath, recording: recording)
+                let nearby = try await AutomaticRefinementProgression.retryBusyRead { [transcriptionQueries] in
+                    try await transcriptionQueries.automaticNearbyRefinementText(forBatchPath: batchPath, recording: recording)
+                }
                 try BackgroundProcessingContext.checkCancellation()
                 guard let nearby else { return .skipped(reason: "no_context") }
                 contextSnapshot = nearby
@@ -278,6 +290,9 @@ public actor AudioContextualRefinementManager {
             }
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .context) }
+            if automatic, let reason = AutomaticRefinementProgression.deferralReason(error) {
+                return .deferred(phase: .context, reason: reason)
+            }
             return .failed(phase: .context, reason: "neighbor_query_failed")
         }
 

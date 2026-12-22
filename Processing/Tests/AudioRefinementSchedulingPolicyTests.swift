@@ -1,4 +1,6 @@
 import XCTest
+import Database
+import Shared
 @testable import Processing
 
 final class AudioRefinementSchedulingPolicyTests: XCTestCase {
@@ -34,5 +36,56 @@ final class AudioRefinementSchedulingPolicyTests: XCTestCase {
         XCTAssertFalse(decision.shouldYield)
         XCTAssertTrue(decision.shouldExit)
         XCTAssertEqual(decision.delaySeconds, 0)
+    }
+
+    func testAutomaticReadRetriesOnlyOnceWhenConnectionIsBusy() async throws {
+        let recovered = RefinementReadAttempts(errors: [.connectionBusy])
+        let value = try await AutomaticRefinementProgression.retryBusyRead { try await recovered.read() }
+        XCTAssertEqual(value, 2)
+
+        let stillBusy = RefinementReadAttempts(errors: [.connectionBusy, .connectionBusy])
+        do {
+            _ = try await AutomaticRefinementProgression.retryBusyRead { try await stillBusy.read() }
+            XCTFail("A second busy read must defer")
+        } catch AudioContextReadError.connectionBusy {}
+        let attempts = await stillBusy.count
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testAutomaticReadDoesNotRetryBudgetOrCancelledPermit() async throws {
+        let budget = RefinementReadAttempts(errors: [.budgetExceeded])
+        do {
+            _ = try await AutomaticRefinementProgression.retryBusyRead { try await budget.read() }
+            XCTFail("An exhausted budget must defer")
+        } catch AudioContextReadError.budgetExceeded {}
+        let budgetAttempts = await budget.count
+        XCTAssertEqual(budgetAttempts, 1)
+
+        let revoked = RefinementReadAttempts(errors: [.connectionBusy])
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        do {
+            _ = try await BackgroundProcessingContext.$permit.withValue(permit) {
+                try await AutomaticRefinementProgression.retryBusyRead {
+                    permit.cancellation.cancel()
+                    return try await revoked.read()
+                }
+            }
+            XCTFail("Permit cancellation must stop a busy read from retrying")
+        } catch is CancellationError {}
+        let cancelledAttempts = await revoked.count
+        XCTAssertEqual(cancelledAttempts, 1)
+    }
+}
+
+private actor RefinementReadAttempts {
+    private let errors: [AudioContextReadError]
+    private(set) var count = 0
+
+    init(errors: [AudioContextReadError]) { self.errors = errors }
+
+    func read() throws -> Int {
+        defer { count += 1 }
+        if count < errors.count { throw errors[count] }
+        return count + 1
     }
 }

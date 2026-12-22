@@ -134,6 +134,18 @@ struct AutomaticRefinementProgression {
         }
     }
 
+    static func retryBusyRead<T: Sendable>(_ read: @Sendable () async throws -> T) async throws -> T {
+        try BackgroundProcessingContext.checkCancellation()
+        do {
+            return try await read()
+        } catch AudioContextReadError.connectionBusy {
+            try BackgroundProcessingContext.checkCancellation()
+            try await Task.sleep(for: .milliseconds(20))
+            try BackgroundProcessingContext.checkCancellation()
+            return try await read()
+        }
+    }
+
     mutating func reachedEnd() {
         if before != nil { cursor = nil }
         scanTurns = 0
@@ -313,9 +325,16 @@ public actor AudioRefinementManager {
 
                 let recording: AudioTranscriptionQueries.RefinementRecording
                 do {
-                    if automaticCandidate != nil { try BackgroundProcessingContext.checkCancellation() }
-                    guard let original = try await transcriptionQueries.recordingForRefinement(batchAudioPath: batchPath, inputPass: 1) else {
-                        if automaticCandidate != nil { try BackgroundProcessingContext.checkCancellation() }
+                    let original: AudioTranscriptionQueries.RefinementRecording?
+                    if automaticCandidate != nil {
+                        original = try await AutomaticRefinementProgression.retryBusyRead { [transcriptionQueries] in
+                            try await transcriptionQueries.automaticRecordingForRefinement(batchAudioPath: batchPath, inputPass: 1)
+                        }
+                        try BackgroundProcessingContext.checkCancellation()
+                    } else {
+                        original = try await transcriptionQueries.recordingForRefinement(batchAudioPath: batchPath, inputPass: 1)
+                    }
+                    guard let original else {
                         totalFailed += 1
                         Log.info("[AudioRefinement] phase=recording reason=recording_unavailable", category: .processing)
                         continue
@@ -325,6 +344,9 @@ public actor AudioRefinementManager {
                     if error is CancellationError || BackgroundProcessingContext.isCancelled {
                         totalDeferred += 1
                         Log.info("[AudioRefinement] phase=recording reason=cancelled", category: .processing)
+                    } else if automaticCandidate != nil, let reason = AutomaticRefinementProgression.deferralReason(error) {
+                        totalDeferred += 1
+                        Log.info("[AudioRefinement] phase=recording reason=\(reason) outcome=deferred", category: .processing)
                     } else {
                         totalFailed += 1
                         Log.error("[AudioRefinement] phase=recording reason=recording_query_failed", category: .processing)
