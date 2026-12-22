@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 22 December 2026 · Transcript review
 
+- Jumping down through a long conversation can load the next page even when macOS revises the height of earlier paragraphs. End follows the revised height so the final words stay reachable.
 - Later transcription passes can continue through long stretches of quiet recordings without restarting the same search. A contextual check now waits for relevant words from the same audio source.
 - During an idle period, a waiting repair can take a turn after three recent recordings. New speech still gets priority and the next overdue recording keeps its place.
 - The recogniser gets less repeated text from overlapping recordings. Review keeps deliberate repetitions, protects names and negations, and can complete short drafts when the individual words have strong support.

@@ -71,6 +71,18 @@ struct TranscriptControlActionWitness: NSViewRepresentable {
 /// Native layout establishes initial following on macOS 13/14 too. The local
 /// input observer never consumes events or treats programmatic scrolls as reading.
 struct LiveContextScrollInteractionObserver: NSViewRepresentable {
+    /// When a long jump realises mixed-height paragraphs the estimated footer
+    /// can move several screens beyond the position AppKit just selected.
+    /// Give only those jumps a bounded lead. Ordinary wheel motion still needs
+    /// to reach the final viewport, and layout alone cannot request a page.
+    static func approachesOlderEnd(distance: CGFloat, prior: CGFloat, end: CGFloat,
+                                   viewport: CGFloat, finalRowVisible: Bool) -> Bool {
+        guard distance.isFinite, prior.isFinite, end.isFinite, viewport.isFinite,
+              viewport > 0, end > 0, distance > 2, distance > prior + 0.01 else { return false }
+        let jumpAllowance = distance - prior > viewport * 2 ? min(end * 0.10, viewport * 8) : 0
+        return finalRowVisible || end - distance <= max(min(800, viewport), jumpAllowance)
+    }
+
     var isActive: @MainActor () -> Bool = { true }
     var shouldInitiallyFollow: (@MainActor () -> Bool)? = nil
     var onReturnToNewest: (@MainActor () -> Void)? = nil
@@ -148,7 +160,9 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
                 guard let self, self.isActive() else { return event }
                 if self.isReadingInteraction(event) {
                     if self.onReturnToNewest != nil {
-                        self.observeReadingMovement()
+                        let endRequested = event.type == .keyDown && (event.keyCode == 119 ||
+                            (event.keyCode == 125 && event.modifierFlags.contains(.command)))
+                        self.observeReadingMovement(endRequested: endRequested)
                     } else {
                         self.cancelInitialFollow()
                         self.onScroll?()
@@ -226,7 +240,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         // A local monitor sees input *before* AppKit scrolls. Pressing Home,
         // brushing the trackpad at the top, or scrolling the outer dashboard
         // must not pin this reader and suppress the next live utterance.
-        private func observeReadingMovement() {
+        private func observeReadingMovement(endRequested: Bool) {
             guard readingWork == nil, let owner = window,
                   let scroll = transcriptScrollView(), let document = scroll.documentView else { return }
             func distanceFromNewest() -> CGFloat {
@@ -245,7 +259,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
                     if after > 2 {
                         self.cancelInitialFollow()
                         self.onScroll?()
-                        self.inspectReadingPosition(before: before)
+                        self.inspectReadingPosition(before: before, endRequested: endRequested)
                     } else if before > 2 {
                         self.resetReadingPosition()
                         self.onReturnToNewest?()
@@ -261,9 +275,22 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         // Inspect the native clip after an actual input movement, never from
         // layout, lazy-row appearance or an ongoing SwiftUI position binding.
         // Reading metadata does not publish a new dashboard body per line.
-        func inspectReadingPosition(before: CGFloat? = nil) {
+        func inspectReadingPosition(before: CGFloat? = nil, endRequested: Bool = false) {
             guard isActive(), onReadingPosition != nil || onApproachOlderEnd != nil,
                   let scroll = transcriptScrollView(), let document = scroll.documentView else { return }
+            // AppKit used the pre-layout height for End. Finish the same jump
+            // against the realised height before requesting another page. No
+            // delayed callbacks that could move the reader after new input.
+            if endRequested {
+                for _ in 0..<2 {
+                    let clip = scroll.documentVisibleRect
+                    let bottom = document.isFlipped ? document.bounds.maxY - clip.height : document.bounds.minY
+                    guard clip.height > 0, bottom.isFinite, abs(bottom - clip.minY) > 1 else { break }
+                    document.scroll(NSPoint(x: clip.minX, y: bottom))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    scroll.layoutSubtreeIfNeeded()
+                }
+            }
             let visible = scroll.documentVisibleRect
             let distance = document.isFlipped ? visible.minY - document.bounds.minY : document.bounds.maxY - visible.maxY
             let end = document.bounds.height - visible.height
@@ -275,11 +302,8 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
                 lastVisibleID = id
                 onReadingPosition?(id)
             }
-            // The estimated height of mixed-length paragraphs can grow even
-            // after the actual final passage has scrolled into view.
-            let threshold = min(800, visible.height)
-            guard distance > 2, distance > prior + 0.01,
-                  rows.includesLast || end - distance <= threshold else { return }
+            guard LiveContextScrollInteractionObserver.approachesOlderEnd(distance: distance, prior: prior,
+                end: end, viewport: visible.height, finalRowVisible: rows.includesLast) else { return }
             // Several wheel events, including momentum, can fall within the
             // same footer. A new page may add just one short line.
             if lastRequestedPage != olderPageRevision, onApproachOlderEnd?() == true {

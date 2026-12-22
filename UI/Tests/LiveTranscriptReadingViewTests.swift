@@ -113,6 +113,22 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         try await scrollConversation(jumpAfterResize: false)
     }
 
+    func testJumpPrefetchIsBoundedAndRequiresMovementTowardsOlderWords() {
+        func fetch(_ distance: CGFloat, from prior: CGFloat, end: CGFloat = 24_505, last: Bool = false) -> Bool {
+            LiveContextScrollInteractionObserver.approachesOlderEnd(distance: distance, prior: prior,
+                end: end, viewport: 403, finalRowVisible: last)
+        }
+        // After the jump on macOS 15, realised rows raised the estimate by 1,151 points.
+        XCTAssertTrue(fetch(23_354, from: 11_500))
+        XCTAssertFalse(fetch(23_354, from: 23_300))
+        XCTAssertFalse(fetch(23_354, from: 23_354, last: true))
+        XCTAssertFalse(fetch(23_354, from: 24_300, last: true))
+        XCTAssertFalse(fetch(16_000, from: 300))
+        XCTAssertFalse(fetch(92_000, from: 300, end: 100_000))
+        XCTAssertTrue(fetch(24_200, from: 24_100))
+        XCTAssertTrue(fetch(23_354, from: 23_300, last: true))
+    }
+
     func testEndImmediatelyAfterResizeReachesOlderMixedHeightPassages() async throws {
         try await scrollConversation(jumpAfterResize: true)
     }
@@ -219,7 +235,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
                 // appear. A temporarily unmounted last row must not strand paging.
                 let end = document.isFlipped ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
                 setScrollOrigin(end)
-                observer.inspectReadingPosition()
+                observer.inspectReadingPosition(endRequested: true)
                 try await surface.wait("End reaches the next hundred and displays words", diagnostics: {
                     "Rows \(model.conversationReading.savedCount), clip \(scroll.documentVisibleRect), height \(document.bounds.height)"
                 }) {
@@ -299,7 +315,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         XCTAssertFalse(model.canLoadEarlierConversation)
         let bottom = document.isFlipped ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
         setScrollOrigin(bottom)
-        observer.inspectReadingPosition()
+        observer.inspectReadingPosition(endRequested: true)
         try await surface.wait("the final page still has readable words when there is no more history", diagnostics: {
             "Clip \(scroll.documentVisibleRect), height \(document.bounds.height), anchor \(String(describing: visibleAnchor()))"
         }) {
