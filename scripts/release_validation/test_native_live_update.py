@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 from verify_signed_bundle import (
     AUDIO_REFINEMENT_BUILD, AUDIO_REFINEMENT_COMMIT, AUDIO_REFINEMENT_SOURCES, AUDIO_REFINEMENT_SUPPORT, audio_refinement_update_sources, check_audio_refinement_predecessor,
+    AUDIO_REVIEW_SCHEDULING_BASE, AUDIO_REVIEW_SCHEDULING_SOURCES, AUDIO_REVIEW_SCHEDULING_SUPPORT,
+    audio_review_scheduling_sources, check_audio_review_scheduling_predecessor,
     CONVERSATION_OVERLAP_SOURCES, COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
     LIVE_RECOVERY_SOURCES, check_live_recovery_build, check_live_recovery_follow_up_predecessor,
     METADATA_BASE, METADATA_PREDECESSOR_SOURCE, METADATA_SOURCES, READER_SCROLL_FOLLOW_UP_BUILD,
@@ -15,7 +17,8 @@ from verify_signed_bundle import (
     check_storage_predecessor, storage_update_sources,
     TRANSCRIPT_QUALITY_BASE, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT,
     TRANSCRIPT_QUALITY_SOURCES, TRANSCRIPT_QUALITY_SUPPORT,
-    TRANSCRIPT_QUALITY_FOLLOW_UP_BASE, TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_SUPPORT,
+    TRANSCRIPT_QUALITY_FOLLOW_UP_BASE, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT,
+    TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_SUPPORT,
     check_transcript_quality_follow_up_predecessor, transcript_quality_follow_up_sources,
     check_transcript_quality_predecessor, transcript_quality_update_sources,
     check_metadata_predecessor, metadata_update_sources, sha,
@@ -34,12 +37,17 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertTranscriptQualitySourceSet(transcript_quality_follow_up_sources,
                                               TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_SUPPORT)
 
+    def testAudioReviewSchedulingRequiresExactReviewedSources(self):
+        self.assertTranscriptQualitySourceSet(audio_review_scheduling_sources,
+                                              AUDIO_REVIEW_SCHEDULING_SOURCES, AUDIO_REVIEW_SCHEDULING_SUPPORT)
+
     def assertTranscriptQualitySourceSet(self, check_sources, sources, support):
         self.assertEqual(check_sources(sources | support), sorted(sources))
         for path in ("Package.resolved", "Database/Schema.swift", "UI/Retrace.entitlements",
                      "scripts/audio_worker/runtime-pins.json", "App/Tests/Other.swift",
                      "docs/fixtures/release-validation/review-2612.21.1-signing.json",
-                     "docs/fixtures/release-validation/quality-2612.21.2-signing.json"):
+                     "docs/fixtures/release-validation/quality-2612.21.2-signing.json",
+                     "docs/fixtures/release-validation/review-2612.22.1-signing.json"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "exact reviewed"):
                 check_sources(sources | {path})
         for path in sources:
@@ -62,9 +70,18 @@ class NativeLiveUpdateTests(unittest.TestCase):
             "quality-2612.21.2-signing.json", "transcriptQualityFollowUpBaseSource",
         )
 
+    def testAudioReviewSchedulingChecksPredecessorAndBothSourceBaselines(self):
+        self.assertTranscriptQualityPredecessor(
+            check_audio_review_scheduling_predecessor, "AUDIO_REVIEW_SCHEDULING_COMMIT",
+            AUDIO_REVIEW_SCHEDULING_BASE, AUDIO_REVIEW_SCHEDULING_SOURCES,
+            TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT,
+            "review-2612.22.1-signing.json", "audioReviewSchedulingBaseSource",
+            freeze_error="frozen audio review scheduling",
+        )
+
     def assertTranscriptQualityPredecessor(self, check_predecessor, commit_pin, baseline, sources,
                                            predecessor_build, predecessor_commit, receipt_name, base_field,
-                                           new_source=None):
+                                           new_source=None, freeze_error="frozen transcript quality"):
         commit = "a" * 40
         receipt_path = f"docs/fixtures/release-validation/{receipt_name}"
         prior_bytes = (Path(__file__).resolve().parents[2] / receipt_path).read_bytes()
@@ -115,7 +132,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
                            if revision == predecessor_commit else frozen_bytes(repo, revision, name)), \
                      self.assertRaisesRegex(ValueError, "must differ from the previous build"):
                     check_predecessor(root, commit, root, pair)
-                with self.assertRaisesRegex(ValueError, "frozen transcript quality"):
+                with self.assertRaisesRegex(ValueError, freeze_error):
                     check_predecessor(root, "b" * 40, root, pair)
                 for other in (("2" * 64, pair[1]), (pair[0], "3" * 64)):
                     with self.subTest(pair=other), self.assertRaisesRegex(ValueError, f"exact signed {predecessor_build}"):

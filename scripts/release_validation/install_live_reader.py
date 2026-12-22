@@ -18,6 +18,7 @@ from contextlib import closing
 
 from verify_signed_bundle import (
     AUDIO_REFINEMENT_BUILD, AUDIO_REFINEMENT_COMMIT, AUDIO_REFINEMENT_SIGNING_RECEIPT_SHA256, AUDIO_REFINEMENT_SOURCES,
+    AUDIO_REVIEW_SCHEDULING_BUILD, AUDIO_REVIEW_SCHEDULING_COMMIT, AUDIO_REVIEW_SCHEDULING_SOURCES,
     CONVERSATION_OVERLAP_BUILD, CONVERSATION_OVERLAP_SOURCES,
     COVERAGE_DECODING, COVERAGE_SOURCES, LIVE_SCHEDULER_SOURCE, OVERLAP_READERS,
     LIVE_RECOVERY_BUILDS, LIVE_RECOVERY_FIRST_RELEASE_SOURCE, LIVE_RECOVERY_FOLLOW_UP_BUILD, LIVE_RECOVERY_SOURCES,
@@ -28,7 +29,7 @@ from verify_signed_bundle import (
     STORAGE_BASE, STORAGE_BUILD, STORAGE_COMMIT, STORAGE_SIGNING_RECEIPT_SHA256, STORAGE_SOURCES,
     TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT, TRANSCRIPT_QUALITY_SIGNING_RECEIPT_SHA256,
     TRANSCRIPT_QUALITY_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT,
-    TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES,
+    TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPT_SHA256, TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES,
     designated_requirement, digest, rename_exclusive, require, run, sha, signature,
 )
 
@@ -136,7 +137,18 @@ TRANSCRIPT_QUALITY_FOLLOW_UP_RELEASES = {
     ),
 }
 TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPTS = {
-    TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD: "e4f5fc9c5d0edeff01f00f9305b7907e37cd4f8370dca4143dcdad203b2dab51",
+    TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD: TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPT_SHA256,
+}
+# Set after verifying the retained signed app and its receipt.
+AUDIO_REVIEW_SCHEDULING_RELEASES = {
+    AUDIO_REVIEW_SCHEDULING_BUILD: (
+        AUDIO_REVIEW_SCHEDULING_COMMIT,
+        "d0f959ba57f66a6dc1a3ecec9a9698b766bfc489916340cdb55c08c88eb569ae",
+        "3d01a4dbd10cd6c927bb8cfc80c8ef11466ba6b4a5a82793afc57f44f67a4eed",
+    ),
+}
+AUDIO_REVIEW_SCHEDULING_SIGNING_RECEIPTS = {
+    AUDIO_REVIEW_SCHEDULING_BUILD: "8330e2f32d5b4abad43c619eb15542fde0b15ff9e94fd9f2f6ed719ae8037470",
 }
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
@@ -158,11 +170,15 @@ def read_receipt(path):
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
     if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                    METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
-                   TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD):
+                   TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD):
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")
-        if version == TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD:
+        if version == AUDIO_REVIEW_SCHEDULING_BUILD:
+            old_version, old_pins = TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_RELEASES
+            new_pins = AUDIO_REVIEW_SCHEDULING_RELEASES
+            required = allowed = AUDIO_REVIEW_SCHEDULING_SOURCES
+        elif version == TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD:
             old_version, old_pins = TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_RELEASES
             new_pins = TRANSCRIPT_QUALITY_FOLLOW_UP_RELEASES
             required = allowed = TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES
@@ -204,9 +220,12 @@ def read_receipt(path):
                   and isinstance(preview, dict) and preview.get("defaultEnabled") is True
                   and preview.get("explicitCPUChoicePreserved") is True)
         if version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
-                       AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD):
+                       AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
+                       AUDIO_REVIEW_SCHEDULING_BUILD):
             hashes = receipt.get("changedProductionSourceSHA256")
-            if version == TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD:
+            if version == AUDIO_REVIEW_SCHEDULING_BUILD:
+                signing_pins = AUDIO_REVIEW_SCHEDULING_SIGNING_RECEIPTS
+            elif version == TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD:
                 signing_pins = TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPTS
             elif version == TRANSCRIPT_QUALITY_BUILD:
                 signing_pins = TRANSCRIPT_QUALITY_SIGNING_RECEIPTS
@@ -223,8 +242,11 @@ def read_receipt(path):
             pinned = (pinned and sha(receipt_bytes) == signing_pins.get(version)
                       and isinstance(hashes, dict) and set(hashes) == required
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values()))
-        if version in (AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD):
-            if version == TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD:
+        if version in (AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
+                       AUDIO_REVIEW_SCHEDULING_BUILD):
+            if version == AUDIO_REVIEW_SCHEDULING_BUILD:
+                base_field, base_source = "audioReviewSchedulingBaseSource", TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT
+            elif version == TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD:
                 base_field, base_source = "transcriptQualityFollowUpBaseSource", TRANSCRIPT_QUALITY_COMMIT
             elif version == TRANSCRIPT_QUALITY_BUILD:
                 base_field, base_source = "transcriptQualityBaseSource", AUDIO_REFINEMENT_COMMIT

@@ -1,0 +1,68 @@
+{
+  "additionalNativeRun": {
+    "failed": 0,
+    "logSHA256": "917689624edca51d9ffe2b4c9cf1da77a9bd5d40597b8039411183aeac47bdf9",
+    "passed": 10,
+    "skipped": 0,
+    "total": 10
+  },
+  "cleanCompanionFirstRun": {
+    "failedTest": "testEndImmediatelyAfterResizeReachesOlderMixedHeightPassages",
+    "failedTests": 1,
+    "logSHA256": "77bbd3b4386e230a64b069179c65a4046f5ac5abe4b02c6c716e5379902adf51",
+    "skipped": 5,
+    "total": 261
+  },
+  "companionRepeatEndPasses": 3,
+  "companionRepeatSameBinary": {
+    "failed": 0,
+    "logSHA256": "8487556e704230972dcdfd319749829a2c115a3de1011589963fea9fffb7a14d",
+    "passed": 256,
+    "skipped": 5,
+    "total": 261
+  },
+  "headless": true,
+  "installerTestsPassed": 69,
+  "limits": "One scripted AAC recording with controlled idle readings, Metal on M1 Max and a queued saved job. Elapsed and wait are independent of preview latency. Reader unchanged, intermittent resize failure unresolved. Additional native run includes six repeated tests.",
+  "nativeIncludesPreviousSkips": 4,
+  "recordingLaptop": {
+    "failed": 0,
+    "logSHA256": "61d57e4d50dffb267d537919ad4fc4171881ec37332bf24ae59ea7b34a9b1bfc",
+    "passed": 221,
+    "skipped": 4,
+    "total": 225
+  },
+  "replay": [
+    {
+      "criticalRetained": 4,
+      "criticalTotal": 4,
+      "elapsedSeconds": 2.472019625,
+      "passNumber": 2,
+      "referenceWords": 32,
+      "savedWaitSeconds": 2.471924792,
+      "scenario": "quality",
+      "wordErrors": 0
+    },
+    {
+      "criticalRetained": 4,
+      "criticalTotal": 4,
+      "elapsedSeconds": 1.583983625,
+      "passNumber": 3,
+      "referenceWords": 32,
+      "savedWaitSeconds": 1.5839035,
+      "scenario": "repeated",
+      "wordErrors": 0
+    },
+    {
+      "criticalRetained": 4,
+      "criticalTotal": 4,
+      "elapsedSeconds": 5.432679958,
+      "passNumber": 3,
+      "referenceWords": 32,
+      "savedWaitSeconds": 5.432565208,
+      "scenario": "unrelated",
+      "wordErrors": 0
+    }
+  ],
+  "sourceCommit": "26e300811bdd4a52ff3ec9fb739792441df67239"
+}

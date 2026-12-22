@@ -78,8 +78,11 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None,
                       metadata=False, storage=False, audio_refinement=False, transcript_quality=False,
-                      transcript_quality_follow_up=False):
-        if transcript_quality_follow_up:
+                      transcript_quality_follow_up=False, audio_review_scheduling=False):
+        if audio_review_scheduling:
+            older, newer = installer.TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, installer.AUDIO_REVIEW_SCHEDULING_BUILD
+            old_pins, new_pins = installer.TRANSCRIPT_QUALITY_FOLLOW_UP_RELEASES, installer.AUDIO_REVIEW_SCHEDULING_RELEASES
+        elif transcript_quality_follow_up:
             older, newer = installer.TRANSCRIPT_QUALITY_BUILD, installer.TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD
             old_pins, new_pins = installer.TRANSCRIPT_QUALITY_RELEASES, installer.TRANSCRIPT_QUALITY_FOLLOW_UP_RELEASES
         elif transcript_quality:
@@ -119,7 +122,7 @@ class LiveReaderInstallTests(unittest.TestCase):
             older, newer = "2612.7.3", "2612.8.1"
             old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
         pins = {}
-        quality_pair = transcript_quality or transcript_quality_follow_up
+        quality_pair = transcript_quality or transcript_quality_follow_up or audio_review_scheduling
         old_source = old_pins[older][0] if storage or audio_refinement or quality_pair else "3" * 40
         new_source = new_pins[newer][0] if storage else "8" * 40
         for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
@@ -141,7 +144,10 @@ class LiveReaderInstallTests(unittest.TestCase):
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
             if recovery or scroll or metadata or storage or audio_refinement or quality_pair:
-                if transcript_quality_follow_up:
+                if audio_review_scheduling:
+                    sources = installer.AUDIO_REVIEW_SCHEDULING_SOURCES
+                    self.receipt.update(audioReviewSchedulingBaseSource=installer.TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT)
+                elif transcript_quality_follow_up:
                     sources = installer.TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES
                     self.receipt.update(transcriptQualityFollowUpBaseSource=installer.TRANSCRIPT_QUALITY_COMMIT)
                 elif transcript_quality:
@@ -592,6 +598,17 @@ class LiveReaderInstallTests(unittest.TestCase):
                                                  installer.TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPTS,
                                                  "transcriptQualityFollowUpBaseSource")
 
+    def testAudioReviewSchedulingPinsSignedPairAndPreservesPrivacyDuringRollback(self):
+        self.december_pair(audio_review_scheduling=True)
+        self.assertPinnedReceiptPreservesCompatiblePrivacy(installer.AUDIO_REVIEW_SCHEDULING_BUILD,
+                                                           installer.AUDIO_REVIEW_SCHEDULING_SIGNING_RECEIPTS)
+
+    def testAudioReviewSchedulingRejectsChangedReleaseEvidence(self):
+        self.december_pair(audio_review_scheduling=True)
+        self.assertRejectsChangedQualityEvidence(installer.AUDIO_REVIEW_SCHEDULING_BUILD,
+                                                 installer.AUDIO_REVIEW_SCHEDULING_SIGNING_RECEIPTS,
+                                                 "audioReviewSchedulingBaseSource")
+
     def assertRejectsChangedQualityEvidence(self, version, receipt_pins, base_field):
         sources = self.receipt["changedProductionSources"]
         for mutation in (
@@ -605,7 +622,9 @@ class LiveReaderInstallTests(unittest.TestCase):
             {"candidateInfoPlistSHA256": "5" * 64},
             {base_field: installer.STORAGE_COMMIT},
             {"changedProductionSources": sources[1:]},
+            {"changedProductionSources": sorted([*sources, "App/Other.swift"])},
             {"changedProductionSourceSHA256": {}},
+            {"changedProductionSourceSHA256": {**self.receipt["changedProductionSourceSHA256"], sources[0]: "bad"}},
             {"worker": {"manifestSHA256": "7" * 64}},
             {"cleanBuildReceiptSHA256": None},
             {"optionalLivePreview": {"defaultEnabled": True, "explicitCPUChoicePreserved": False}},

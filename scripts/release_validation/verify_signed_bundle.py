@@ -318,6 +318,32 @@ TRANSCRIPT_QUALITY_FOLLOW_UP_SUPPORT = {
 }
 
 
+TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPT_SHA256 = "e4f5fc9c5d0edeff01f00f9305b7907e37cd4f8370dca4143dcdad203b2dab51"
+AUDIO_REVIEW_SCHEDULING_BUILD = "2612.22.2"
+AUDIO_REVIEW_SCHEDULING_BASE = "15fa63a62ff1a86962df492d8cbe2a039b7e174e"
+# Set in the signing tools after freezing the source worktree.
+AUDIO_REVIEW_SCHEDULING_COMMIT = "26e300811bdd4a52ff3ec9fb739792441df67239"
+AUDIO_REVIEW_SCHEDULING_SOURCES = {
+    "App/BackgroundProcessingGovernor.swift",
+    "Database/Queries/AudioTranscriptionQueries.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift",
+}
+AUDIO_REVIEW_SCHEDULING_SUPPORT = {
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "App/Tests/BackgroundProcessingGovernorTests.swift",
+    "App/Tests/LocalQualityReplayTests.swift",
+    "Database/Tests/AutomaticAudioSelectionTests.swift",
+    "Processing/Tests/AudioRefinementSchedulingPolicyTests.swift",
+    "Processing/Tests/RecordingLevelTimingTests.swift",
+    "scripts/release_validation/install_live_reader.py",
+    "scripts/release_validation/test_install_live_reader.py",
+    "scripts/release_validation/test_native_live_update.py",
+    "scripts/release_validation/verify_signed_bundle.py",
+}
+
+
 def transcript_quality_follow_up_sources(changes):
     native = set(changes) - TRANSCRIPT_QUALITY_FOLLOW_UP_SUPPORT
     require(native == TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES,
@@ -325,29 +351,55 @@ def transcript_quality_follow_up_sources(changes):
     return sorted(native)
 
 
+def audio_review_scheduling_sources(changes):
+    native = set(changes) - AUDIO_REVIEW_SCHEDULING_SUPPORT
+    require(native == AUDIO_REVIEW_SCHEDULING_SOURCES,
+            "The audio review scheduling update must match the exact reviewed production files")
+    return sorted(native)
+
+
 def check_transcript_quality_follow_up_predecessor(repo, commit, installed, binary_and_plist):
-    require(re.fullmatch(r"[a-f0-9]{40}", commit) and commit == TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT,
-            "Expected the frozen transcript quality follow-up")
-    prior_bytes = tracked_bytes(repo, TRANSCRIPT_QUALITY_FOLLOW_UP_BASE,
-                                "docs/fixtures/release-validation/quality-2612.21.2-signing.json")
-    require(sha(prior_bytes) == TRANSCRIPT_QUALITY_SIGNING_RECEIPT_SHA256,
-            "The 2612.21.2 signing receipt differs from its pin")
+    return check_pinned_review_predecessor(
+        repo, commit, installed, binary_and_plist,
+        expected_commit=TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT, baseline=TRANSCRIPT_QUALITY_FOLLOW_UP_BASE,
+        predecessor_build=TRANSCRIPT_QUALITY_BUILD, predecessor_commit=TRANSCRIPT_QUALITY_COMMIT,
+        receipt_name="quality-2612.21.2-signing.json", receipt_sha=TRANSCRIPT_QUALITY_SIGNING_RECEIPT_SHA256,
+        check_sources=transcript_quality_follow_up_sources, base_field="transcriptQualityFollowUpBaseSource",
+        update="transcript quality follow-up",
+    )
+
+
+def check_audio_review_scheduling_predecessor(repo, commit, installed, binary_and_plist):
+    return check_pinned_review_predecessor(
+        repo, commit, installed, binary_and_plist,
+        expected_commit=AUDIO_REVIEW_SCHEDULING_COMMIT, baseline=AUDIO_REVIEW_SCHEDULING_BASE,
+        predecessor_build=TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, predecessor_commit=TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT,
+        receipt_name="review-2612.22.1-signing.json", receipt_sha=TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPT_SHA256,
+        check_sources=audio_review_scheduling_sources, base_field="audioReviewSchedulingBaseSource",
+        update="audio review scheduling update",
+    )
+
+
+def check_pinned_review_predecessor(repo, commit, installed, binary_and_plist, *, expected_commit, baseline,
+                                    predecessor_build, predecessor_commit, receipt_name, receipt_sha, check_sources,
+                                    base_field, update):
+    require(re.fullmatch(r"[a-f0-9]{40}", commit) and commit == expected_commit, f"Expected the frozen {update}")
+    prior_bytes = tracked_bytes(repo, baseline, f"docs/fixtures/release-validation/{receipt_name}")
+    require(sha(prior_bytes) == receipt_sha, f"The {predecessor_build} signing receipt differs from its pin")
     receipt = json.loads(prior_bytes)
     info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
-    require(receipt["localBuildVersion"] == info["CFBundleVersion"] == TRANSCRIPT_QUALITY_BUILD
+    require(receipt["localBuildVersion"] == info["CFBundleVersion"] == predecessor_build
             and receipt["sourceCommit"] == info["RetraceSourceCommit"]
-            == info["RetraceBuildGitRevision"] == TRANSCRIPT_QUALITY_COMMIT
+            == info["RetraceBuildGitRevision"] == predecessor_commit
             and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
-            "The transcript quality follow-up requires the exact signed 2612.21.2 app")
-    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", TRANSCRIPT_QUALITY_FOLLOW_UP_BASE, commit)
-    paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
-                TRANSCRIPT_QUALITY_FOLLOW_UP_BASE, commit, raw=True)
-    native = transcript_quality_follow_up_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
+            f"The {update} requires the exact signed {predecessor_build} app")
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", baseline, commit)
+    paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", baseline, commit, raw=True)
+    native = check_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
     hashes = {path: digest(tracked(repo, commit, path)) for path in native}
-    require(all(hashes[path] != sha(tracked_bytes(repo, TRANSCRIPT_QUALITY_COMMIT, path)) for path in native),
-            "All reviewed transcript quality follow-up sources must differ from the previous build")
-    return {"compatiblePredecessorBuild": info["CFBundleVersion"],
-            "transcriptQualityFollowUpBaseSource": TRANSCRIPT_QUALITY_COMMIT,
+    require(all(hashes[path] != sha(tracked_bytes(repo, predecessor_commit, path)) for path in native),
+            "All reviewed production sources must differ from the previous build")
+    return {"compatiblePredecessorBuild": info["CFBundleVersion"], base_field: predecessor_commit,
             "changedProductionSources": native, "changedProductionSourceSHA256": hashes,
             "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
 
@@ -865,7 +917,8 @@ def main():
                           STORAGE_BUILD: check_storage_predecessor,
                           AUDIO_REFINEMENT_BUILD: check_audio_refinement_predecessor,
                           TRANSCRIPT_QUALITY_BUILD: check_transcript_quality_predecessor,
-                          TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD: check_transcript_quality_follow_up_predecessor}
+                          TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD: check_transcript_quality_follow_up_predecessor,
+                          AUDIO_REVIEW_SCHEDULING_BUILD: check_audio_review_scheduling_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
@@ -873,7 +926,7 @@ def main():
     build_receipt_bytes = None
     if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                                  METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
-                                 TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD):
+                                 TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -883,7 +936,8 @@ def main():
                     and build.get("packageLockSHA256") == sha(tracked_bytes(repo, expected, "Package.resolved")),
                     "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
         if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
-                                     AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD):
+                                     AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
+                                     AUDIO_REVIEW_SCHEDULING_BUILD):
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))

@@ -53,6 +53,32 @@ In the [first six minutes of application logs](fixtures/release-validation/revie
 
 Before tuning the model or increasing CPU use, check for completed comparisons under ordinary use and during a quiet period. Distinguish read contention at the recording lookup from an inference cancellation. Keep comparison receipts separate from changes to text and measure accuracy against known speech. Do not count a rejected rewrite as a transcription failure.
 
+## Following an interruption · 26e3008
+
+The previous build recorded five interrupted inferences, one failed recording lookup and two busy selections through 17:05 Brisbane time. No completed later comparisons appeared in those logs. In one case the interruption was logged five milliseconds after the model finished loading. The previous guard could end a review after eight seconds when a saved file was waiting. A prior cold replay took 10.23 seconds. The eight-second guard alone cannot explain all of the interruptions.
+
+The governor now records when a review starts, the first reason for a stop request and when the worker actually releases its slot. A release alone does not imply a completed comparison. Check the review outcome and the subsequent saved revision separately. A short-pause review or one holding up fresh saved work has a 15-second budget from admission, checked on the existing monitor. Repeated saved arrivals cannot extend that budget. Reaching five minutes idle does not revoke a short turn in progress. A new long-idle turn still needs the macOS grant. Fresh live speech and renewed input can still stop automatic work.
+
+Automatic reads check for an occupied writer and a pre-existing transaction. A busy recording or context lookup gets one retry after 20 ms. The 250 ms cooperative deadline and the governor's cancellation flag apply to each automatic read. Commit-time validation still uses the original writer transaction and privacy checks.
+
+### Validation notes
+
+Two early builds overlapped active test edits. The first found references to unwritten methods and subsequent builds detected changing test inputs. Their outputs were discarded. The stable laptop run passed 221 of 225 selected checks with four optional skips. The on-device Metal replay used a real AAC file and private SQLite, a controlled idle state, automatic selection and a queued first-pass request. It preserved all 32 scripted words and four key phrases in each case. These are three runs of one script, not a measurement of conversational accuracy or first visible words.
+
+| Review | Seconds until release | Seconds the saved job waited |
+|---|---:|---:|
+| Second pass | 2.472 | 2.472 |
+| Third pass with repeated context | 1.584 | 1.584 |
+| Third pass with unrelated context | 5.433 | 5.433 |
+
+All four opt-in checks skipped on the initial laptop run passed in a separate ten-test run, including native cancellation, model reuse and a 90-second governor soak. The old build subsequently finished one contextual comparison and kept the existing text. By 17:12 it had also logged seven interrupted inferences. The older logs do not say what caused those interruptions.
+
+The clean companion build exposed the intermittent final End jump again. The reader loaded all five pages but occasionally finished four passages short after a resize. It passed three isolated repeats and a full rerun of the same 261 selected tests with five skips and zero failures. Treat the original failure as open. This patch leaves the reader unchanged. See [validation results](fixtures/release-validation/review-2612.22.2-tests.json).
+
+The companion verified 858 frozen source and fixture files and produced a clean [optimised build](fixtures/release-validation/review-2612.22.2-build.json). The laptop verified the binary, worker, preview model, permissions and previous app, then [signed 2612.22.2](fixtures/release-validation/review-2612.22.2-signing.json). All 69 installer tests and the [private rollback rehearsal](fixtures/release-validation/review-2612.22.2-rehearsal.json) passed. The two temporary build trees on the companion were removed after verification. No personal recordings were copied to the companion.
+
+The first installation attempt stopped before quit because another recorder began using the same USB microphone. The previous build remained running. The new signed app was staged for a quiet restart.
+
 ### Restore the previous app
 
 Quit Retrace normally, run the command from the updated delivery checkout, then reopen Retrace. This interrupts capture. It restores only the previous application. The earlier scheduler can revisit recordings compared under the new review rules. Use the installer from acd9c84 or the corresponding synced checkout. The older script rejected this build pair on a status check as intended.
