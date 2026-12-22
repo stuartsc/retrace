@@ -466,22 +466,30 @@ public actor AudioTranscriptionQueries {
     }
 
     /// Higher passes may carry a historical attribution error and never establish origin.
-    private static func originalRecordingSourceSQL(path: String) -> String {
-        """
-        (SELECT CASE WHEN MIN(track)=MAX(track) AND MIN(track) IN ('microphone','system')
-                     AND (MIN(raw_start)=MAX(raw_start) OR (MIN(raw_start) IS NULL AND \(canonicalRecordingStartSQL(path: path)) IS NOT NULL))
-                THEN MIN(track) END FROM (
-            SELECT original.source AS track,NULL AS raw_start FROM audio_captures AS original
-            WHERE original.batch_audio_path=\(path) AND original.transcription_pass=1 AND original.source!='word'
-            UNION ALL
-            SELECT raw.source,raw.start_time FROM audio_captures AS raw WHERE \(rawOriginalPredicate(path: path))
-        ))
+    private static func originalRecordingSourceSQL(path: String, requiringContext: Bool = false) -> String {
+        let start = "COALESCE(first_raw, \(canonicalRecordingStartSQL(path: path)))"
+        let context = requiringContext ? "AND EXISTS (SELECT 1 " + nearbyRefinementSQL(
+            start: start, source: "first_track", excluding: path
+        ) + ")" : ""
+        return """
+        (SELECT first_track FROM (
+            SELECT MIN(track) AS first_track, MAX(track) AS last_track,
+                   MIN(raw_start) AS first_raw, MAX(raw_start) AS last_raw FROM (
+                SELECT original.source AS track,NULL AS raw_start FROM audio_captures AS original
+                WHERE original.batch_audio_path=\(path) AND original.transcription_pass=1 AND original.source!='word'
+                UNION ALL
+                SELECT raw.source,raw.start_time FROM audio_captures AS raw WHERE \(rawOriginalPredicate(path: path))
+            )
+        ) WHERE first_track=last_track AND first_track IN ('microphone','system')
+          AND (first_raw=last_raw OR (first_raw IS NULL AND \(start) IS NOT NULL))
+          \(context))
         """
     }
 
     public struct RefinementRecording: Equatable, Sendable {
         public let source: AudioSource
-        public let startTime: Date
+        public var startTime: Date { Schema.timestampToDate(startMilliseconds) }
+        fileprivate let startMilliseconds: Int64
         fileprivate let inputPass: Int
         fileprivate let rows: [AudioTranscription]
 
@@ -502,6 +510,7 @@ public actor AudioTranscriptionQueries {
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_text(statement, 1, batchAudioPath, -1, SQLITE_TRANSIENT)
         var rows: [AudioTranscription] = []
+        var rawStarts = Set<Int64>()
         var source: AudioSource?
         var foundInput = false
         var textBytes = 0
@@ -512,6 +521,7 @@ public actor AudioTranscriptionQueries {
             textBytes += Int(sqlite3_column_bytes(statement, 2))
             guard rows.count < 1024, textBytes <= 262_144 else { return nil }
             let row = Self.contextEntry(statement)
+            if row.batchAudioPath == nil { rawStarts.insert(sqlite3_column_int64(statement, 3)) }
             guard row.transcriptionPass <= inputPass else { return nil }
             if row.transcriptionPass == 1 {
                 guard row.source.isNativeCaptureTrack, source == nil || source == row.source else { return nil }
@@ -521,9 +531,8 @@ public actor AudioTranscriptionQueries {
             rows.append(row)
         }
         guard foundInput, let source else { return nil }
-        let rawStarts = Set(rows.filter { $0.batchAudioPath == nil }.map(\.startTime))
         guard rawStarts.count <= 1 else { return nil }
-        if let start = rawStarts.first { return .init(source: source, startTime: start, inputPass: inputPass, rows: rows) }
+        if let start = rawStarts.first { return .init(source: source, startMilliseconds: start, inputPass: inputPass, rows: rows) }
 
         // Use the same canonical-name parser that admits this path to the queue.
         var timestamp: OpaquePointer?
@@ -534,7 +543,7 @@ public actor AudioTranscriptionQueries {
         defer { sqlite3_finalize(timestamp) }
         sqlite3_bind_text(timestamp, 1, batchAudioPath, -1, SQLITE_TRANSIENT)
         guard sqlite3_step(timestamp) == SQLITE_ROW, sqlite3_column_type(timestamp, 0) == SQLITE_INTEGER else { return nil }
-        return .init(source: source, startTime: Schema.timestampToDate(sqlite3_column_int64(timestamp, 0)), inputPass: inputPass, rows: rows)
+        return .init(source: source, startMilliseconds: sqlite3_column_int64(timestamp, 0), inputPass: inputPass, rows: rows)
     }
 
     /// Insert pass-2 rows for a batch while preserving pass-1 rows for audit/debugging.
@@ -1932,52 +1941,121 @@ public actor AudioTranscriptionQueries {
         fileprivate let rowID: Int64
     }
 
-    /// Seek the V12 capture-time index and stop at the first eligible row. Unary
-    /// plus prevents the independent pass/status indexes from forcing a sort.
-    public func automaticRefinementCandidate(inputPass: Int, recentSince: Date,
-        before cursor: AutomaticRefinementCandidate?, excluding paths: [String]) throws -> AutomaticRefinementCandidate? {
-        guard (1...2).contains(inputPass), paths.count <= 64 else { return nil }
+    public enum AutomaticRefinementSelection: Sendable {
+        case candidate(AutomaticRefinementCandidate)
+        /// An opaque chronological boundary. Its path is empty.
+        case scanIncomplete(before: AutomaticRefinementCandidate)
+        case exhausted
+    }
+
+    private static let refinementScanLimit = 128
+
+    public func automaticRefinementSelection(inputPass: Int, recentSince: Date,
+        before cursor: AutomaticRefinementCandidate?, excluding paths: [String],
+        requireNearbyContext: Bool = false) throws -> AutomaticRefinementSelection {
+        guard (1...2).contains(inputPass), paths.count <= 64 else { return .exhausted }
         return try withContextReadBudget {
-            try readRefinementCandidate(inputPass: inputPass, recentSince: recentSince, before: cursor, excluding: paths)
+            try readRefinementSelection(inputPass: inputPass, recentSince: recentSince, before: cursor,
+                                        excluding: paths, requireNearbyContext: requireNearbyContext)
         }
     }
 
-    private func readRefinementCandidate(inputPass: Int, recentSince: Date,
+    /// One-shot lookup for callers without a scheduling cursor. The whole lookup shares one deadline.
+    public func automaticRefinementCandidate(inputPass: Int, recentSince: Date,
         before cursor: AutomaticRefinementCandidate?, excluding paths: [String]) throws -> AutomaticRefinementCandidate? {
+        guard (1...2).contains(inputPass), paths.count <= 64 else { return nil }
+        return try withContextReadDeadline { deadline in
+            var before = cursor
+            while true {
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else { throw AudioContextReadError.budgetExceeded }
+                switch try readRefinementSelection(inputPass: inputPass, recentSince: recentSince, before: before,
+                                                    excluding: paths, requireNearbyContext: false) {
+                case .candidate(let candidate): return candidate
+                case .scanIncomplete(let cursor): before = cursor
+                case .exhausted: return nil
+                }
+            }
+        }
+    }
+
+    private func readRefinementSelection(inputPass: Int, recentSince: Date,
+        before cursor: AutomaticRefinementCandidate?, excluding paths: [String],
+        requireNearbyContext: Bool) throws -> AutomaticRefinementSelection {
+        let limit = Self.refinementScanLimit
         let quality = inputPass == 1
-            ? "AND +transcript_status IN ('transcribed','needs_review','language_uncertain')"
+            ? "AND c.transcript_status IN ('transcribed','needs_review','language_uncertain')"
             : """
-            AND (+transcript_status IN ('needs_review','language_uncertain')
-                 OR (+transcript_status = 'transcribed' AND confidence >= 0 AND confidence < 0.70))
+            AND (c.transcript_status IN ('needs_review','language_uncertain')
+                 OR (c.transcript_status = 'transcribed' AND c.confidence >= 0 AND c.confidence < 0.70))
             """
-        // Skip days of pending microphone silence with three status-index probes
-        // before touching the chronological index. Each seek is privacy scoped.
-        let before = cursor == nil ? """
-            AND start_time <= (SELECT MAX(t) FROM (
-                SELECT MAX(start_time) AS t FROM audio_captures WHERE transcript_status='transcribed' AND start_time >= ?1
-                UNION ALL SELECT MAX(start_time) FROM audio_captures WHERE transcript_status='needs_review' AND start_time >= ?1
-                UNION ALL SELECT MAX(start_time) FROM audio_captures WHERE transcript_status='language_uncertain' AND start_time >= ?1
-            ))
-            """ : """
-            AND start_time <= ?2 AND (start_time, end_time, id) < (?2, ?3, ?4)
-            """
+        let before = cursor == nil ? "" : "AND (start_time, end_time, id) < (?2, ?3, ?4)"
+        let ceiling = cursor == nil ? "" : "AND start_time <= ?2"
         let placeholders = paths.indices.map { "?\($0 + 7)" }.joined(separator: ",")
-        let exclusions = paths.isEmpty ? "" : "AND batch_audio_path NOT IN (\(placeholders))"
+        let exclusions = paths.isEmpty ? "" : "AND c.batch_audio_path NOT IN (\(placeholders))"
+        // The pass index can prove a sparse pass-2 queue without walking recent pass-1 rows.
+        // If it overflows, seek the capture-time index and resume past each inspected page.
+        // These probes only produce row keys. All candidate and context reads use the privacy fence.
+        // The pass index lacks a time column. Bound the entire probe using
+        // index-only IDs, then page real sentences in time order. Old and
+        // legacy word rows must not displace the current window's sentences.
+        let passProbe = inputPass == 2 ? """
+            SELECT id FROM main.audio_captures INDEXED BY idx_audio_captures_pass
+            WHERE transcription_pass = 2 LIMIT 8193
+            """ : "SELECT 0 AS id WHERE 0"
+        let passFits = inputPass == 2 ? "SELECT count(*) <= 8192 AS fits FROM pass_probe" : "SELECT 0 AS fits"
+        let statusCeilings = ["transcribed", "needs_review", "language_uncertain"].map { status in
+            """
+            SELECT MAX(start_time) AS t FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
+            WHERE transcript_status = '\(status)' AND start_time >= ?1 \(ceiling)
+            """
+        }.joined(separator: " UNION ALL ")
+        let origin = Self.originalRecordingSourceSQL(path: "c.batch_audio_path",
+            requiringContext: inputPass == 2 && requireNearbyContext)
         let sql = """
-            SELECT batch_audio_path, start_time, end_time, id FROM audio_captures
-            WHERE start_time >= ?1 \(before)
-              AND +transcription_pass = ?5 AND +batch_audio_path IS NOT NULL AND +source IN ('microphone','system')
-              AND batch_audio_path != ?6 \(exclusions)
-              AND text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
-              \(quality)
-              AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(Self.reviewedWordingFlag),') = 0
-              AND NOT EXISTS (
-                SELECT 1 FROM audio_captures AS newer
-                WHERE newer.batch_audio_path = audio_captures.batch_audio_path
-                  AND newer.source != 'word' AND newer.transcription_pass > ?5
-              )
-              AND \(Self.originalRecordingSourceSQL(path: "audio_captures.batch_audio_path")) IS NOT NULL
-            ORDER BY start_time DESC, end_time DESC, id DESC LIMIT 1;
+            SELECT * FROM (
+                WITH pass_probe AS MATERIALIZED (\(passProbe)),
+                pass_fits AS MATERIALIZED (\(passFits)),
+                scan AS MATERIALIZED (
+                    SELECT * FROM (
+                        SELECT id, start_time, end_time FROM main.audio_captures NOT INDEXED
+                        WHERE id IN (SELECT id FROM pass_probe) AND start_time >= ?1 \(before)
+                          AND source IN ('microphone','system')
+                        ORDER BY start_time DESC, end_time DESC, id DESC
+                        LIMIT CASE WHEN (SELECT fits FROM pass_fits) THEN \(limit) ELSE 0 END
+                    )
+                    UNION ALL
+                    SELECT * FROM (
+                        SELECT id, start_time, end_time FROM main.audio_captures INDEXED BY idx_audio_captures_time
+                        WHERE start_time >= ?1 \(ceiling) \(before)
+                          AND start_time <= (SELECT MAX(t) FROM (\(statusCeilings)))
+                        ORDER BY start_time DESC, end_time DESC, id DESC
+                        LIMIT CASE WHEN (SELECT fits FROM pass_fits) THEN 0 ELSE \(limit) END
+                    )
+                ),
+                picked AS MATERIALIZED (
+                    SELECT c.batch_audio_path AS path, scan.start_time, scan.end_time, scan.id
+                    FROM scan CROSS JOIN audio_captures AS c ON c.id = scan.id
+                    WHERE c.transcription_pass = ?5 AND c.source IN ('microphone','system')
+                      AND c.batch_audio_path != '' AND c.batch_audio_path != ?6 \(exclusions)
+                      AND c.text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
+                      \(quality)
+                      AND instr(',' || COALESCE(c.quality_flags, '') || ',', ',\(Self.reviewedWordingFlag),') = 0
+                      AND NOT EXISTS (
+                        SELECT 1 FROM audio_captures AS newer
+                        WHERE newer.batch_audio_path = c.batch_audio_path
+                          AND newer.source != 'word' AND newer.transcription_pass > ?5
+                      )
+                      AND \(origin) IS NOT NULL
+                    ORDER BY scan.start_time DESC, scan.end_time DESC, scan.id DESC LIMIT 1
+                )
+                SELECT path, start_time, end_time, id FROM picked
+                UNION ALL
+                SELECT NULL, start_time, end_time, id FROM (
+                    SELECT start_time, end_time, id FROM scan
+                    ORDER BY start_time DESC, end_time DESC, id DESC LIMIT 1 OFFSET \(limit - 1)
+                ) WHERE NOT EXISTS (SELECT 1 FROM picked)
+            );
             """
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(statement) }
@@ -1993,10 +2071,14 @@ public actor AudioTranscriptionQueries {
             sqlite3_bind_text(statement, Int32(offset + 7), path, -1, SQLITE_TRANSIENT)
         }
         let step = sqlite3_step(statement)
-        if step == SQLITE_DONE { return nil }
-        guard step == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Unable to read automatic refinement candidate") }
-        return .init(path: String(cString: sqlite3_column_text(statement, 0)), start: sqlite3_column_int64(statement, 1),
-                     end: sqlite3_column_int64(statement, 2), rowID: sqlite3_column_int64(statement, 3))
+        if step == SQLITE_DONE { return .exhausted }
+        guard step == SQLITE_ROW else {
+            throw DatabaseError.queryExecutionFailed("Unable to read automatic refinement candidate")
+        }
+        let path = sqlite3_column_text(statement, 0).map { String(cString: $0) }
+        let boundary = AutomaticRefinementCandidate(path: path ?? "", start: sqlite3_column_int64(statement, 1),
+            end: sqlite3_column_int64(statement, 2), rowID: sqlite3_column_int64(statement, 3))
+        return path == nil ? .scanIncomplete(before: boundary) : .candidate(boundary)
     }
 
     /// Get distinct batch audio paths that have pass-1 sentence records eligible for refinement
@@ -2058,14 +2140,19 @@ public actor AudioTranscriptionQueries {
 
     // Versioned per input revision. A replaced pass receives fresh rows. Bump
     // the token when changing the review model or the acceptance policy.
-    private static let reviewedWordingFlag = "word_review_v1"
+    private static let reviewedWordingFlag = "word_review_v2"
 
     /// A completed comparison is not a failed transcription. Exclude the unchanged
     /// input before LIMIT without changing its status, text, speaker or search rank.
     public func markWordingReviewed(batchAudioPath: String, expected: RefinementRecording,
+                                    expectedContext: String? = nil,
                                     mediaIsCurrent: @Sendable @escaping () -> Bool) throws -> Bool {
         try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expected,
                                   mediaIsCurrent: mediaIsCurrent, stale: false) {
+            if let expectedContext,
+               try getNearbyRefinementText(forBatchPath: batchAudioPath, recording: expected) != expectedContext {
+                return false
+            }
             let sql = """
                 UPDATE audio_captures
                 SET quality_flags = COALESCE(NULLIF(quality_flags, '') || ',', '') || ?1
@@ -2377,25 +2464,28 @@ public actor AudioTranscriptionQueries {
         try deleteRecordsForBatch(batchAudioPath: batchAudioPath, transcriptionPass: 2)
     }
 
+    private static func nearbyRefinementSQL(start: String, source: String, excluding path: String) -> String {
+        """
+        FROM audio_captures AS nearby
+        WHERE nearby.start_time >= (\(start)) - 30000 AND nearby.start_time < \(start)
+          AND +nearby.source = \(source)
+          AND +nearby.batch_audio_path != '' AND +nearby.batch_audio_path != \(path)
+          AND nearby.text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
+          AND +nearby.transcript_status = 'transcribed'
+          AND nearby.source = \(originalRecordingSourceSQL(path: "nearby.batch_audio_path"))
+        \(latestBatchPassPredicate(alias: "nearby"))
+        """
+    }
+
     /// Recent, confirmed text on the same original track for automatic pass 3.
     public func getNearbyRefinementText(forBatchPath path: String, recording: RefinementRecording) throws -> String? {
-        // Prompt only from a nearby recording on the same capture track. The legacy
-        // manual query can select an unrelated source or a recording hours away.
-        let sql = """
-            SELECT nearby.text FROM audio_captures AS nearby
-            WHERE nearby.start_time BETWEEN ?1 AND ?2 AND nearby.source = ?3
-              AND nearby.batch_audio_path IS NOT NULL AND nearby.batch_audio_path != ?4
-              AND nearby.text != '' AND nearby.transcript_status = 'transcribed'
-              AND nearby.source = \(Self.originalRecordingSourceSQL(path: "nearby.batch_audio_path"))
-            \(Self.latestBatchPassPredicate(alias: "nearby"))
-            ORDER BY nearby.start_time DESC, nearby.id DESC LIMIT 2;
-            """
+        let sql = "SELECT nearby.text " + Self.nearbyRefinementSQL(start: "?1", source: "?2", excluding: "?3")
+            + " ORDER BY nearby.start_time DESC, nearby.id DESC LIMIT 2;"
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(statement) }
-        sqlite3_bind_int64(statement, 1, Schema.dateToTimestamp(recording.startTime.addingTimeInterval(-30)))
-        sqlite3_bind_int64(statement, 2, Schema.dateToTimestamp(recording.startTime))
-        sqlite3_bind_text(statement, 3, recording.source.rawValue, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(statement, 4, path, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(statement, 1, recording.startMilliseconds)
+        sqlite3_bind_text(statement, 2, recording.source.rawValue, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(statement, 3, path, -1, SQLITE_TRANSIENT)
         var parts: [String] = []
         while true {
             let step = sqlite3_step(statement)

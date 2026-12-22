@@ -92,7 +92,7 @@ final class LocalQualityReplayTests: XCTestCase {
                 }
                 XCTAssertEqual(result.attemptedCount, 1)
                 XCTAssertEqual(result.failedCount, 0)
-                if scenario == "unrelated" { XCTAssertEqual(result.refinedCount, 1) }
+                XCTAssertEqual(result.refinedCount, 1)
             }
             let page = try await queries.getContextPage(from: start, to: start.addingTimeInterval(11))
             let rows = page.entries.filter { $0.batchAudioPath == path }.sorted { $0.startTime < $1.startTime }
@@ -112,14 +112,10 @@ final class LocalQualityReplayTests: XCTestCase {
             let critical = ["blue proposal", "do not approve the payment", "green proposal was approved", "final amount"]
             let plain = words.joined(separator: " ")
             let retained = critical.filter { plain.contains($0) }.count
-            XCTAssertLessThanOrEqual(errors, 1)
-            XCTAssertGreaterThanOrEqual(retained, 3)
+            XCTAssertEqual(errors, 0)
+            XCTAssertEqual(retained, critical.count)
             print("QUALITY_REPLAY scenario=\(scenario) errors=\(errors)/\(expected.count) werPct=\(100.0 * Double(errors) / Double(expected.count)) critical=\(retained)/\(critical.count) words=\(words.count) pass=\(rows.first?.transcriptionPass ?? 0) elapsed=\(timer.duration(to: .now))")
-            if scenario == "repeated", rows.first?.transcriptionPass == 2 {
-                XCTAssertEqual(text, reference.replacingOccurrences(of: "final amount", with: "final account"))
-            } else {
-                XCTAssertEqual(words, expected)
-            }
+            XCTAssertEqual(words, expected)
             let hits = try await queries.searchTranscriptions(query: "proposal")
             XCTAssertTrue(hits.contains { $0.batchAudioPath == path && $0.text.lowercased().contains("blue proposal") })
             XCTAssertEqual(try Data(contentsOf: url), bytes)

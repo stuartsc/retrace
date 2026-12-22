@@ -295,6 +295,37 @@ final class RecordingLevelTimingTests: XCTestCase {
             candidate: "We shouldn't send the payment out on Monday.", prompt: ""))
     }
 
+    func testOnlyNonOverlappingContextIsGivenToTheRecognizer() {
+        let saved = "The blue proposal is still a draft. Do not approve it."
+        let hint = AudioContextualRefinementManager.independentContext
+        XCTAssertEqual(hint("Previous item. THE BLUE proposal, is still a draft.", saved), "Previous item.")
+        XCTAssertEqual(hint("the blue proposal is still a draft", saved), "")
+        XCTAssertEqual(hint("Please read the blue proposal.", saved), "Please read the blue proposal.")
+        XCTAssertEqual(hint("The blue proposal. Is still a draft.", saved), "The blue proposal.")
+        XCTAssertEqual(hint("Please pay 25.50 today. The blue proposal is still new.", saved), "Please pay 25.50 today.")
+    }
+
+    func testOverlappingHintUsesOriginalSnapshotForAtomicCommit() async throws {
+        let signal = Self.signal()
+        let file = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
+        _ = try await seed(path: "audio/batch_1799999990000_system_near.m4a", source: .system,
+                           pass: 1, date: start.addingTimeInterval(-10), text: RecordingLevelFixtureModel.earlierText)
+        _ = try await seed(path: file.filePath, source: .system, pass: 1, date: start)
+        _ = try await seed(path: file.filePath, source: .system, pass: 2, date: start,
+                           text: RecordingLevelFixtureModel.earlierText, confidence: 0.5)
+        let model = RecordingLevelFixtureModel()
+        let manager = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: try refinementMedia(path: file.filePath, frames: signal.count / 2))
+        let result = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1,
+            recentSince: start.addingTimeInterval(-15))
+        let calls = await model.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertNil(calls.first?.prompt)
+        XCTAssertEqual(result.refinedCount, 1)
+        let rows = try await queries.searchTranscriptions(query: "invoices").filter { $0.batchAudioPath == file.filePath }
+        XCTAssertEqual(rows.map(\.transcriptionPass), [3])
+    }
+
     func testLocalContextualOmissionKeepsTheCompleteSecondPassSearchable() async throws {
         let signal = Self.signal()
         let saved = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
@@ -312,7 +343,7 @@ final class RecordingLevelTimingTests: XCTestCase {
         let result = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: start.addingTimeInterval(-30))
         let calls = await model.calls
         let rows = try await queries.searchTranscriptions(query: "proposal")
-        XCTAssertEqual(calls.first?.prompt, "Previous transcript. \(suffix)")
+        XCTAssertEqual(calls.first?.prompt, "Previous transcript.")
         XCTAssertEqual(result.refinedCount, 0)
         XCTAssertEqual(result.skippedCount, 1)
         XCTAssertEqual(rows.first?.text, original)
@@ -447,6 +478,27 @@ final class RecordingLevelTimingTests: XCTestCase {
         let improved = try await queries.searchTranscriptions(query: "invoices")
         XCTAssertEqual(improved.map(\.batchAudioPath), [saved.filePath])
         XCTAssertEqual(improved.map(\.transcriptionPass), [2])
+    }
+
+    func testReviewDeferralsAndPartialPagesDoNotRetireRecordings() async throws {
+        let path = "audio/batch_1800000000000_system_fixture.m4a"
+        _ = try await seed(path: path, source: .system, pass: 1, date: start)
+        let first = try await queries.automaticRefinementCandidate(inputPass: 1,
+            recentSince: start.addingTimeInterval(-1), before: nil, excluding: [])
+        let row = try XCTUnwrap(first)
+        var progress = AutomaticRefinementProgression()
+        for _ in 0..<3 {
+            XCTAssertNil(progress.take(.scanIncomplete(before: row), component: "test"))
+        }
+        XCTAssertNil(progress.before, "New speech gets a turn")
+        XCTAssertNil(progress.take(.exhausted, component: "test"))
+        XCTAssertEqual(progress.before, row, "Return to the older scan")
+        XCTAssertTrue(progress.exclusions(at: .now).isEmpty)
+        XCTAssertNil(progress.take(.exhausted, component: "test"))
+        XCTAssertNil(progress.before)
+        XCTAssertEqual(AutomaticRefinementProgression.deferralReason(AudioContextReadError.connectionBusy), "connection_busy")
+        XCTAssertEqual(AutomaticRefinementProgression.deferralReason(AudioContextReadError.budgetExceeded), "read_budget_exceeded")
+        XCTAssertNil(AutomaticRefinementProgression.deferralReason(AudioContextReadError.closed))
     }
 
     func testAutomaticReviewCooldownExpires() async throws {

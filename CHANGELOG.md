@@ -1,8 +1,15 @@
 # Updates and changelog
 
-Last updated 21 December 2026.
+Last updated 22 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Unreleased · 22 December 2026 · Transcript review
+
+- Later transcription passes can continue through long stretches of quiet recordings without restarting the same search. A contextual check now waits for relevant words from the same audio source.
+- During an idle period, a waiting repair can take a turn after three recent recordings. New speech still gets priority and the next overdue recording keeps its place.
+- The recogniser gets less repeated text from overlapping recordings. Review keeps deliberate repetitions, protects names and negations, and can complete short drafts when the individual words have strong support.
+- Previously reviewed wording in the existing seven-day automatic review window can be checked again under these rules. Original recordings, manual edits and privacy settings are unchanged.
 
 ## Local trial · 21 December 2026 · 2612.21.2
 

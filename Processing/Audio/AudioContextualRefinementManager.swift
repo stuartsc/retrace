@@ -98,14 +98,12 @@ public actor AudioContextualRefinementManager {
                 if let recentSince {
                     let before = automaticProgress.before
                     let excluded = automaticProgress.exclusions(at: .now)
-                    guard let candidate = try await transcriptionQueries.automaticRefinementCandidate(
-                        inputPass: 2, recentSince: recentSince, before: before, excluding: excluded
-                    ) else {
-                        try BackgroundProcessingContext.checkCancellation()
-                        automaticProgress.reachedEnd()
-                        Log.debug("[ContextualRefinement] phase=selection reason=no_eligible_candidate", category: .processing)
-                        break
-                    }
+                    let selection = try await transcriptionQueries.automaticRefinementSelection(
+                        inputPass: 2, recentSince: recentSince, before: before, excluding: excluded,
+                        requireNearbyContext: runMode == .automatic
+                    )
+                    try BackgroundProcessingContext.checkCancellation()
+                    guard let candidate = automaticProgress.take(selection, component: "ContextualRefinement") else { break }
                     automaticCandidate = candidate
                     batchPaths = [candidate.path]
                 } else {
@@ -117,6 +115,9 @@ public actor AudioContextualRefinementManager {
             } catch {
                 if error is CancellationError || BackgroundProcessingContext.isCancelled {
                     Log.info("[ContextualRefinement] phase=selection reason=cancelled", category: .processing)
+                } else if let reason = AutomaticRefinementProgression.deferralReason(error) {
+                    totalDeferred += 1
+                    Log.info("[ContextualRefinement] phase=selection reason=\(reason) outcome=deferred", category: .processing)
                 } else {
                     Log.error("[ContextualRefinement] phase=selection reason=candidate_query_failed", category: .processing)
                 }
@@ -191,11 +192,11 @@ public actor AudioContextualRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting:
+                case .keptExisting(_, let snapshot):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
-                            expected: recording, mediaIsCurrent: mediaIsCurrent)
+                            expected: recording, expectedContext: snapshot, mediaIsCurrent: mediaIsCurrent)
                     } catch {
                         Log.debug("[AudioRevision] outcome=review_receipt_deferred", category: .processing)
                     }
@@ -258,13 +259,18 @@ public actor AudioContextualRefinementManager {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
         let prompt: String
+        let contextSnapshot: String?
         do {
             if automatic {
                 let nearby = try await transcriptionQueries.getNearbyRefinementText(forBatchPath: batchPath, recording: recording)
                 try BackgroundProcessingContext.checkCancellation()
                 guard let nearby else { return .skipped(reason: "no_context") }
-                prompt = nearby
+                contextSnapshot = nearby
+                // Adjacent files can contain five seconds of the same audio. A
+                // prompt containing this speech can make Whisper skip the opening.
+                prompt = Self.independentContext(nearby, saved: recording.inputText)
             } else {
+                contextSnapshot = nil
                 let neighbors = try await transcriptionQueries.getNeighborBatchText(forBatchPath: batchPath)
                 let parts = [neighbors.preceding, neighbors.following].compactMap { $0 }
                 guard !parts.isEmpty else { return .skipped(reason: "no_context") }
@@ -299,7 +305,8 @@ public actor AudioContextualRefinementManager {
         let decision: AudioTranscriptionDecision
         do {
             if automatic {
-                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: prompt)
+                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService,
+                    prompt: prompt.isEmpty ? nil : prompt)
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
                     audioData: decoded.data, sampleRate: decoded.sampleRate, channels: 1,
@@ -326,9 +333,9 @@ public actor AudioContextualRefinementManager {
             confidence: LocalAudioRefinementDecode.revisionConfidence(transcription.words),
             candidateIsClean: decision.status == .transcribed, wordEvidence: transcription.words.map { ($0.word, $0.confidence) })
         Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
-        guard quality.accept else { return .keptExisting(reason: "revision_quality") }
+        guard quality.accept else { return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot) }
         guard Self.acceptsContextualRevision(saved: saved, candidate: candidate, prompt: prompt, allowsUnchanged: !automatic) else {
-            return .keptExisting(reason: "no_contextual_improvement")
+            return .keptExisting(reason: "no_contextual_improvement", contextSnapshot: contextSnapshot)
         }
 
         // Contextual refinement shares the immutable raw batch with earlier passes.
@@ -382,7 +389,7 @@ public actor AudioContextualRefinementManager {
             try BackgroundProcessingContext.checkCancellation()
             let inserted = try await transcriptionQueries.replacePass2RecordsForBatch(
                 batchAudioPath: batchPath,
-                with: transcriptionsBatch, expectedRecording: recording, expectedContext: automatic ? prompt : nil,
+                with: transcriptionsBatch, expectedRecording: recording, expectedContext: contextSnapshot,
                 mediaIsCurrent: { SavedAACVersion(fileURL) == fileVersion }
             )
             guard !inserted.isEmpty else {
@@ -419,6 +426,28 @@ public actor AudioContextualRefinementManager {
     }
 
     // MARK: - Helpers
+
+    /// Remove repeated context only from the hint. Never trim words from either
+    /// transcript. A fully repeated hint gets an independent, unprompted read.
+    static func independentContext(_ prior: String, saved: String) -> String {
+        guard prior.utf8.count <= 4096, saved.utf8.count <= 4096 else { return "" }
+        func phrases(_ text: String) -> Set<[Substring]> {
+            let words = LocalAudioRefinementDecode.comparableText(text).split(separator: " ")
+            return Set(words.indices.dropLast(3).map { Array(words[$0..<($0 + 4)]) })
+        }
+        let current = phrases(saved)
+        guard !current.isEmpty, !current.isDisjoint(with: phrases(prior)) else { return prior }
+        // Keep only complete preceding sentences. Removing the middle of a
+        // sentence can reverse a negative or change a number.
+        var end = prior.startIndex
+        for index in prior.indices where ".!?。！？\n".contains(prior[index]) {
+            let next = prior.index(after: index)
+            guard next == prior.endIndex || prior[next].isWhitespace else { continue }
+            if !current.isDisjoint(with: phrases(String(prior[..<next]))) { break }
+            end = next
+        }
+        return String(prior[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     /// Context is a hint for rescuing uncertain words. It supplies no evidence
     /// that words already heard in this recording can be removed.

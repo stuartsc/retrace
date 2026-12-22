@@ -52,6 +52,80 @@ final class TranscriptRevisionQualityTests: XCTestCase {
             candidate: "don't approve the invoice.", confidence: nil, candidateIsClean: true).accept)
     }
 
+    func testSentenceStartCapitalisationDoesNotBlockASupportedCorrection() {
+        let saved = "We checked the previous draft. Searching the archive showed a missing receipt."
+        let candidate = "We checked the previous draft. Sharing the archive showed a missing receipt."
+        XCTAssertTrue(review(saved, candidate).accept)
+        XCTAssertFalse(review("We closed the ticket. Jane watched the account during the review",
+                              "We closed the ticket. James watched the account during the review").accept)
+        XCTAssertFalse(review("We closed the ticket. Rose filed the notes during the review",
+                              "We closed the ticket. Daisy filed the notes during the review").accept)
+        XCTAssertFalse(review("We asked Jane to check the account during the morning call",
+                              "We asked James to check the account during the morning call").accept)
+        XCTAssertFalse(review("We asked QA to check the account during the morning call",
+                              "We asked QI to check the account during the morning call").accept)
+    }
+
+    func testLeadingAdditionNeedsEvidenceAndKeepsTheFirstWord() {
+        let saved = "The server is responding slowly during our review"
+        let extended = "Actually the server is responding slowly during our review"
+        XCTAssertTrue(review(saved, extended).accept)
+        XCTAssertFalse(review(saved, extended, evidence: [("Actually", 0.70)] + evidence(saved)).accept)
+        XCTAssertFalse(review(saved, "Actually server is responding slowly during our review").accept)
+        XCTAssertFalse(review(saved, "Not the server is responding slowly during our review").accept)
+    }
+
+    func testNegationsAndSpokenIdentifiersSurviveStrongAcousticScores() {
+        for (saved, candidate) in [
+            ("We can review the agreement when the figures are known", "We can not review the agreement when the figures are known"),
+            ("We hardly saw the warning during the morning test", "We clearly saw the warning during the morning test"),
+            ("The task fs-121 needs another review before the end", "The task fs -121 needs another review before the end"),
+            ("The task ab-12d needs another review before the end", "The task ab-12b needs another review before the end")
+        ] {
+            XCTAssertFalse(review(saved, candidate).accept, "\(saved) → \(candidate)")
+        }
+    }
+
+    func testShortExcerptCanGainAContinuousAcousticallySupportedTail() {
+        let saved = "We tested the export again"
+        let candidate = saved + " and found the footer in the letter"
+        for stage in [TranscriptRevisionQuality.Stage.quality, .context] {
+            XCTAssertTrue(review(saved, candidate, stage: stage).accept)
+            XCTAssertFalse(review(saved, candidate, stage: stage, evidence: []).accept)
+            XCTAssertFalse(review(saved, candidate, stage: stage, evidence: [(candidate, 0.95)]).accept)
+            XCTAssertFalse(review(saved, candidate, stage: stage, evidence: Array(evidence(candidate).dropLast())).accept)
+            var weak = evidence(candidate)
+            weak[weak.count - 1].1 = 0.45
+            XCTAssertFalse(review(saved, candidate, stage: stage, evidence: weak).accept)
+            XCTAssertFalse(review(saved, candidate + " and everyone wanted a fresh draft from the office",
+                                  stage: stage).accept)
+            XCTAssertFalse(review(saved, "We tested the new export again and found the footer",
+                                  stage: stage).accept)
+            XCTAssertFalse(review(saved, saved + " or we tested the export again", stage: stage).accept)
+        }
+    }
+
+    func testASupportedCorrectionCannotEraseAnExistingRepetition() {
+        XCTAssertFalse(review("I think we should hold hold the payment during the review",
+                              "I think we should just hold the payment during the review").accept)
+        XCTAssertFalse(review("The worker said take care take care until the morning call",
+                              "The worker said take care take notes until the morning call").accept)
+        XCTAssertFalse(review("I think we should hold hold the payment during the review",
+                              "I think we should hold hold the payment during the meeting").accept)
+        XCTAssertTrue(review("I think we should hold hold the payment during the review",
+                             "I think we should hold hold the payment during our review").accept)
+    }
+
+    private func review(_ saved: String, _ candidate: String, stage: TranscriptRevisionQuality.Stage = .quality,
+                        evidence scores: [(String, Double?)]? = nil) -> TranscriptRevisionQuality {
+        TranscriptRevisionQuality.evaluate(stage: stage, saved: saved, candidate: candidate, confidence: 0.94,
+            candidateIsClean: true, wordEvidence: scores ?? evidence(candidate))
+    }
+
+    private func evidence(_ text: String) -> [(String, Double?)] {
+        text.split(separator: " ").map { (String($0), 0.94) }
+    }
+
     func testDiagnosticsAreBoundedAndContainNoTranscriptOrIdentity() {
         let result = TranscriptRevisionQuality.evaluate(stage: .quality, saved: "Fictionalidentifier cannot go",
             candidate: "Fictionalidentifier can go", confidence: .nan, candidateIsClean: true)

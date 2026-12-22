@@ -108,6 +108,32 @@ struct AutomaticRefinementProgression {
         }
     }
 
+    /// A head refresh must not replace an older, unfinished scan. It also
+    /// must not put any recording on cooldown just for being inspected.
+    mutating func take(_ selection: AudioTranscriptionQueries.AutomaticRefinementSelection,
+                       component: String) -> Candidate? {
+        switch selection {
+        case .candidate(let candidate):
+            return candidate
+        case .scanIncomplete(let boundary):
+            advance(boundary, needsCooldown: false)
+            Log.debug("[\(component)] phase=selection reason=scan_continues", category: .processing)
+        case .exhausted:
+            reachedEnd()
+            Log.debug("[\(component)] phase=selection reason=no_eligible_candidate", category: .processing)
+        }
+        return nil
+    }
+
+    static func deferralReason(_ error: Error) -> String? {
+        switch error {
+        case AudioContextReadError.connectionBusy: return "connection_busy"
+        case AudioContextReadError.budgetExceeded: return "read_budget_exceeded"
+        case AudioPrivacyIntervalError.unavailable: return "privacy_read_unavailable"
+        default: return nil
+        }
+    }
+
     mutating func reachedEnd() {
         if before != nil { cursor = nil }
         scanTurns = 0
@@ -131,7 +157,7 @@ enum AudioRefinementBatchResult {
     case deferred(phase: AudioRefinementPhase, reason: String = "cancelled")
     case refined(sentenceCount: Int)
     case skipped(reason: String)
-    case keptExisting(reason: String)
+    case keptExisting(reason: String, contextSnapshot: String? = nil)
     case failed(phase: AudioRefinementPhase, reason: String)
 
     var diagnostic: String {
@@ -144,7 +170,7 @@ enum AudioRefinementBatchResult {
             return "phase=commit outcome=committed sentences=\(count)"
         case .skipped(let reason):
             return "phase=quality reason=\(reason) outcome=skipped"
-        case .keptExisting(let reason):
+        case .keptExisting(let reason, _):
             return "phase=quality reason=\(reason) outcome=kept_existing"
         case .failed(let phase, let reason):
             return "phase=\(phase.rawValue) reason=\(reason) outcome=failed"
@@ -240,14 +266,11 @@ public actor AudioRefinementManager {
                 if let recentSince {
                     let before = automaticProgress.before
                     let excluded = automaticProgress.exclusions(at: .now)
-                    guard let candidate = try await transcriptionQueries.automaticRefinementCandidate(
+                    let selection = try await transcriptionQueries.automaticRefinementSelection(
                         inputPass: 1, recentSince: recentSince, before: before, excluding: excluded
-                    ) else {
-                        try BackgroundProcessingContext.checkCancellation()
-                        automaticProgress.reachedEnd()
-                        Log.debug("[AudioRefinement] phase=selection reason=no_eligible_candidate", category: .processing)
-                        break
-                    }
+                    )
+                    try BackgroundProcessingContext.checkCancellation()
+                    guard let candidate = automaticProgress.take(selection, component: "AudioRefinement") else { break }
                     automaticCandidate = candidate
                     batchPaths = [candidate.path]
                 } else {
@@ -259,6 +282,9 @@ public actor AudioRefinementManager {
             } catch {
                 if error is CancellationError || BackgroundProcessingContext.isCancelled {
                     Log.info("[AudioRefinement] phase=selection reason=cancelled", category: .processing)
+                } else if let reason = AutomaticRefinementProgression.deferralReason(error) {
+                    totalDeferred += 1
+                    Log.info("[AudioRefinement] phase=selection reason=\(reason) outcome=deferred", category: .processing)
                 } else {
                     Log.error("[AudioRefinement] phase=selection reason=candidate_query_failed", category: .processing)
                 }

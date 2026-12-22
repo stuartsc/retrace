@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 /// A comparison of two readings of the same recording, never an accuracy estimate.
 /// Retains counts only. The words, prompt, media identifiers and hashes never enter diagnostics.
@@ -16,6 +17,7 @@ public struct TranscriptRevisionQuality: Sendable {
         "yes", "no", "not", "without", "never", "neither", "nor", "none", "nothing", "cannot",
         "dont", "doesnt", "didnt", "cant", "couldnt", "wont", "wouldnt", "shouldnt", "isnt", "arent",
         "wasnt", "werent", "hasnt", "havent", "hadnt", "mustnt", "unless", "except", "only",
+        "aint", "neednt", "mightnt", "shant", "hardly", "barely", "scarcely", "rarely", "seldom", "nope",
         "approve", "approved", "disapprove", "disapproved", "decline", "declined", "accept", "reject",
         "send", "cancel", "delete", "allow", "deny", "refuse", "refused", "avoid", "prevent", "stop", "increase", "decrease", "before", "after",
         "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
@@ -30,23 +32,32 @@ public struct TranscriptRevisionQuality: Sendable {
     private struct Token {
         let value: String
         let protected: Bool
+        let sentenceInitialCapital: Int?
     }
 
     /// Keep internal punctuation in numbers, identifiers and contractions. Sentence punctuation
-    /// and case are not an improvement. Treat a capital inside a sentence as a possible name.
+    /// and case are not an improvement. Capitalisation alone at a sentence boundary is normal.
     private static func tokens(_ text: String) -> [Token] {
-        let chars = Array(text.replacingOccurrences(of: "’", with: "'"))
+        let chars = Array(text)
         var result = [Token]()
         var i = 0
+        var sentenceStart = true
         let marks = "$£€¥%+"
+        let titles: Set<String> = ["mr", "mrs", "ms", "miss", "dr", "prof", "st"]
         while i < chars.count {
             let c = chars[i]
             if marks.contains(c) || (c == "-" && i + 1 < chars.count && chars[i + 1].isNumber) {
-                result.append(Token(value: String(c), protected: true))
+                result.append(Token(value: String(c), protected: true, sentenceInitialCapital: nil))
                 i += 1
                 continue
             }
-            guard c.isLetter || c.isNumber else { i += 1; continue }
+            guard c.isLetter || c.isNumber else {
+                if ".!?。！？".contains(c), c != "." || result.last.map({ !titles.contains($0.value) }) == true {
+                    sentenceStart = true
+                }
+                i += 1
+                continue
+            }
             let start = i
             i += 1
             while i < chars.count {
@@ -54,19 +65,43 @@ public struct TranscriptRevisionQuality: Sendable {
                 if char.isLetter || char.isNumber { i += 1; continue }
                 guard i + 1 < chars.count else { break }
                 let next = chars[i + 1]
-                if (char == "'" && next.isLetter) ||
+                if ("'’".contains(char) && next.isLetter) ||
                     (".:_@/".contains(char) && (next.isLetter || next.isNumber)) ||
-                    (",-".contains(char) && chars[i - 1].isNumber && next.isNumber) {
+                    (char == "," && chars[i - 1].isNumber && next.isNumber) ||
+                    (char == "-" && (next.isNumber || (chars[i - 1].isNumber && next.isLetter))) {
                     i += 1
                 } else { break }
             }
-            let word = String(chars[start..<i]).lowercased()
-            let isName = c.isUppercase && i - start > 1 &&
-                (!result.isEmpty || chars[(start+1)..<i].contains(where: { $0.isUppercase }))
-            result.append(Token(value: word, protected: isName || critical.contains(word) ||
-                word.hasSuffix("n't") || word.contains { $0.isNumber || "._@/:".contains($0) }))
+            let word = String(chars[start..<i]).replacingOccurrences(of: "’", with: "'").lowercased()
+            let possibleName = c.isUppercase && i - start > 1 && !sentenceStart
+            let internalCapital = chars[(start + 1)..<i].contains(where: { $0.isUppercase })
+            let protected = possibleName || internalCapital || critical.contains(word) ||
+                word.hasSuffix("n't") || word.contains { $0.isNumber || "._@/:".contains($0) }
+            result.append(Token(value: word, protected: protected,
+                sentenceInitialCapital: sentenceStart && c.isUppercase && i - start > 1 ? start : nil))
+            sentenceStart = false
         }
         return result
+    }
+
+    /// Only an unmatched title-cased opener needs lexical classification. Keep
+    /// ambiguous nouns and unclassified words protected along with recognised names.
+    private static func unmatchedProtectedTerms(_ words: [Token], in text: String,
+                                                matched: Set<Int>) -> [Int] {
+        var tagger: NLTagger?
+        return words.indices.filter { index in
+            guard !matched.contains(index) else { return false }
+            let word = words[index]
+            if word.protected { return true }
+            guard let offset = word.sentenceInitialCapital else { return false }
+            if tagger == nil {
+                tagger = NLTagger(tagSchemes: [.nameTypeOrLexicalClass])
+                tagger?.string = text
+            }
+            let start = text.index(text.startIndex, offsetBy: offset)
+            let tag = tagger?.tag(at: start, unit: .word, scheme: .nameTypeOrLexicalClass).0
+            return tag != .verb && tag != .adjective && tag != .adverb
+        }
     }
 
     private static func alignment(_ old: [Token], _ new: [Token]) -> [(Int, Int)] {
@@ -91,18 +126,19 @@ public struct TranscriptRevisionQuality: Sendable {
         return pairs
     }
 
-    /// A new repeated phrase in a rewrite needs better evidence. Do not remove a
-    /// repetition already present in the source or infer silence from a rejection.
-    private static func repeats(_ words: [Token]) -> Int {
-        guard words.count >= 4 else { return 0 }
-        var repeats = 0
+    /// Track adjacent repeated words and phrases so a revision cannot rewrite a
+    /// deliberate repetition as a different word or separate its occurrences.
+    private static func repetitions(_ words: [Token]) -> [Range<Int>] {
+        guard words.count >= 2 else { return [] }
+        var runs = [Range<Int>]()
         for size in 1...min(10, words.count / 2) {
             for start in 0...(words.count - size * 2) {
-                if size == 1 && (start + 2 >= words.count || words[start].value != words[start+2].value) { continue }
-                if (0..<size).allSatisfy({ words[start+$0].value == words[start+size+$0].value }) { repeats += 1 }
+                if (0..<size).allSatisfy({ words[start + $0].value == words[start + size + $0].value }) {
+                    runs.append(start..<(start + size * 2))
+                }
             }
         }
-        return repeats
+        return runs
     }
 
     public static func evaluate(stage: Stage, saved: String, candidate: String,
@@ -133,18 +169,28 @@ public struct TranscriptRevisionQuality: Sendable {
             return verdict(false, .confidence)
         }
         guard newCount >= oldCount, let first = pairs.first, let last = pairs.last else { return verdict(false, .loss) }
-        guard repeats(new) <= repeats(old) else { return verdict(false, .repetition) }
+        let oldRepetitions = repetitions(old)
+        guard repetitions(new).count <= oldRepetitions.count else { return verdict(false, .repetition) }
+        if !oldRepetitions.isEmpty {
+            var position = [Int?](repeating: nil, count: oldCount)
+            for (before, after) in pairs { position[before] = after }
+            for run in oldRepetitions {
+                guard let start = position[run.lowerBound],
+                      run.enumerated().allSatisfy({ position[$0.element] == start + $0.offset }) else {
+                    return verdict(false, .repetition)
+                }
+            }
+        }
 
         // A partial preview can sit inside a longer recording. Compare only the common
         // span for extra identifiers, but never treat a prepended negation as harmless.
         let excerpt = stage == .firstPass || stage == .preview
         let unchanged = Set(pairs.map { $0.1 })
-        let addedCritical = new.indices.filter { new[$0].protected && !unchanged.contains($0) }
         let retained = Set(pairs.map { $0.0 })
-        if old.indices.contains(where: { old[$0].protected && !retained.contains($0) }) {
+        guard unmatchedProtectedTerms(old, in: saved, matched: retained).isEmpty else {
             return verdict(false, .protectedTerm)
         }
-        for index in addedCritical {
+        for index in unmatchedProtectedTerms(new, in: candidate, matched: unchanged) {
             guard excerpt, index > last.1 || index < first.1 else { return verdict(false, .protectedTerm) }
             if index < first.1, first.1 - index <= 2,
                critical.contains(new[index].value) || new[index].value.hasSuffix("n't") {
@@ -157,17 +203,19 @@ public struct TranscriptRevisionQuality: Sendable {
         // A strong whole-file score cannot excuse a weak changed word. Match
         // the recogniser's lexical scores to the actual words being published.
         // Partial timing alone never asserts a seek position.
-        func supportedChange() -> Bool {
-            guard !excerpt, let confidence, confidence >= 0.80,
+        func supportedChange(minimum: Double = 0.80, requireEachWord: Bool = false) -> Bool {
+            guard !excerpt, let confidence, confidence >= minimum,
                   wordEvidence.count <= 512, !wordEvidence.isEmpty else { return false }
             var index = 0, bytes = 0
             for (raw, score) in wordEvidence {
                 bytes += raw.utf8.count
                 guard bytes <= 8_192 else { return false }
-                for token in tokens(raw) {
+                let recognised = tokens(raw)
+                guard !requireEachWord || recognised.count <= 1 else { return false }
+                for token in recognised {
                     guard index < new.count, token.value == new[index].value else { return false }
-                    if !unchanged.contains(index) {
-                        guard let score, (0.80...1).contains(score) else { return false }
+                    if requireEachWord || !unchanged.contains(index) {
+                        guard let score, (minimum...1).contains(score) else { return false }
                     }
                     index += 1
                 }
@@ -189,8 +237,22 @@ public struct TranscriptRevisionQuality: Sendable {
             return verdict(true, .correction)
         }
         guard matched == oldCount else { return verdict(false, .loss) }
-        if !excerpt && (oldCount < 3 || newCount - oldCount != 1 || !supportedChange()) {
-            return verdict(false, .unsupported)
+        if !excerpt {
+            let added = newCount - oldCount
+            if oldCount >= 3, added == 1, supportedChange() {
+                return verdict(true, .extensionAccepted)
+            }
+            // A later full reading can recover a modest continuation of a clear
+            // short prefix. Every word needs its own evidence. An alternative
+            // occurrence of the same prefix makes the comparison ambiguous.
+            guard (4...8).contains(oldCount), added >= 2, added <= min(12, oldCount * 2),
+                  first.1 == 0, last.1 == oldCount - 1,
+                  !(1...added).contains(where: { start in
+                      old.indices.allSatisfy { old[$0].value == new[start + $0].value }
+                  }), supportedChange(minimum: 0.85, requireEachWord: true) else {
+                return verdict(false, .unsupported)
+            }
+            return verdict(true, .extensionAccepted)
         }
         if excerpt && oldCount < 3 && newCount > oldCount + 2 {
             guard oldCount == 2, first.1 == 0 else { return verdict(false, .unsupported) }

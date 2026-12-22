@@ -909,12 +909,17 @@ public actor AudioProcessingManager {
                     }
                     kind = .ambientSpeech
                 }
-                if kind == .overdueTranscription, !lastAutomaticTurnWasRepair {
-                    // Only the old backlog is waiting (no fresh/recent speech) and the last turn was
-                    // overdue: divert to repair, but only if repair can start NOW (idle window open
-                    // and every resource gate passes). Otherwise the overdue job keeps its pace.
-                    let speechWaiting = try await queries.getSpeechPendingBatch(excluding: deferred)
-                    if speechWaiting == nil, try await nextUnownedRepair(queries) != nil,
+                if kind == .overdueTranscription, currentSpeech == nil, !lastAutomaticTurnWasRepair {
+                    // A rolling day of pending speech can otherwise prevent every repair.
+                    // After three recent first passes, allow one immediately available idle
+                    // repair. Keep the oldest first-pass turn due on the next admission.
+                    let repairDue: Bool
+                    if consecutiveRecentAutomaticAttempts >= 3 {
+                        repairDue = true
+                    } else {
+                        repairDue = try await queries.getSpeechPendingBatch(excluding: deferred) == nil
+                    }
+                    if repairDue, try await nextUnownedRepair(queries) != nil,
                        let repairPermit = try await governor.tryAcquire(.ambientSpeech) {
                         divertedPermit = repairPermit
                         fresh = nil
@@ -957,7 +962,8 @@ public actor AudioProcessingManager {
             }
             admissionTask = nil
             admissionKind = nil
-            if Task.isCancelled || !liveTranscriptionQueue.isEmpty {
+            if Task.isCancelled || !liveTranscriptionQueue.isEmpty ||
+               (divertedPermit != nil && generation != pendingGeneration) {
                 await governor.release(permit)
                 continue
             }

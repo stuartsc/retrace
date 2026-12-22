@@ -405,6 +405,150 @@ final class AudioRepairPolicyTests: XCTestCase {
         XCTAssertEqual(preservedWordCount, 0)
     }
 
+    func testAutomaticPassThreeSeeksSparsePassTwoAcrossSevenDaysOfFirstPass() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_older.m4a"
+        try await seedAutomaticSpeech(queries, path: path, start: start, pass: 1)
+        try await seedAutomaticSpeech(queries, path: path, start: start, pass: 2)
+        try await seedAutomaticSpeech(queries, path: "audio/batch_1799999990000_microphone_context.m4a",
+                                      start: start.addingTimeInterval(-10), pass: 1)
+        // Seven days of 30-second batches with four first-pass sentences and a
+        // retained outcome row per batch. The pass-2 row has an old capture time.
+        try await executeAudioFixture("""
+            WITH RECURSIVE old(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM old WHERE n < 5300)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,
+                                       transcript_status,confidence)
+            SELECT 'Prior history.', 1700000000000 + n, 1700000000500 + n,
+                   'microphone', 2, 'audio/batch_1700000000000_microphone_old.m4a', 'transcribed', 0.8
+            FROM old;
+            """)
+        try await executeAudioFixture("""
+            WITH RECURSIVE batches(n) AS (
+                VALUES(1) UNION ALL SELECT n+1 FROM batches WHERE n < 20160
+            ), sentences(offset) AS (VALUES(0),(1),(2),(3),(4))
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,
+                                       transcript_status,confidence)
+            SELECT CASE WHEN offset = 0 THEN '' ELSE 'Invented speech from the first pass.' END,
+                   1800000000000 + n*30000 + offset*5000, 1800000000000 + n*30000 + offset*5000 + 500,
+                   'microphone', 1, 'audio/batch_' || (1800000000000 + n*30000) || '_microphone_fixture.m4a',
+                   CASE WHEN offset = 0 THEN 'pending' ELSE 'transcribed' END, 0.8
+            FROM batches CROSS JOIN sentences;
+            """)
+        let result = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
+            before: nil, excluding: [], requireNearbyContext: true)
+        guard case .candidate(let selected) = result else {
+            return XCTFail("Pass 3 must seek the sparse pass-2 row on its first turn")
+        }
+        XCTAssertEqual(selected.path, path)
+        let excluded = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
+            before: nil, excluding: [path], requireNearbyContext: true)
+        guard case .exhausted = excluded else { return XCTFail("The only sparse candidate is excluded") }
+    }
+
+    func testAutomaticChronologicalScanResumesAcrossIneligiblePagesAndPreservesTimeScope() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_older.m4a"
+        try await seedAutomaticSpeech(queries, path: path, start: start, pass: 1)
+        try await seedAutomaticSpeech(queries, path: "audio/batch_1799999990000_microphone_outside.m4a",
+                                      start: start.addingTimeInterval(-10), pass: 1)
+        // Equal timestamps exercise both the raw scan and exact ID tie-breaker.
+        try await executeAudioFixture("""
+            WITH RECURSIVE skipped(n) AS (
+                VALUES(1) UNION ALL SELECT n+1 FROM skipped WHERE n < 300
+            )
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,
+                                       transcript_status,quality_flags)
+            SELECT 'Already reviewed wording', 1800000002000, 1800000003000, 'microphone', 1,
+                   'audio/batch_1800000002000_microphone_' || n || '.m4a', 'transcribed', 'word_review_v2'
+            FROM skipped;
+            """)
+        let first = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: start,
+            before: nil, excluding: [])
+        guard case .scanIncomplete(let firstCursor) = first else {
+            return XCTFail("An unchecked older row requires a continuation")
+        }
+        let second = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: start,
+            before: firstCursor, excluding: [])
+        guard case .scanIncomplete(let secondCursor) = second else {
+            return XCTFail("Equal timestamps must advance using their row IDs")
+        }
+        XCTAssertNotEqual(firstCursor, secondCursor)
+        let third = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: start,
+            before: secondCursor, excluding: [])
+        guard case .candidate(let selected) = third else { return XCTFail("Older work must receive a turn") }
+        XCTAssertEqual(selected.path, path)
+        let end = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: start,
+            before: selected, excluding: [])
+        guard case .exhausted = end else { return XCTFail("A row before the time window must be excluded") }
+    }
+
+    func testAutomaticPassThreeRequiresVisiblePrecedingTextOnTheOriginalTrack() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_target.m4a"
+        let eligible = "audio/batch_1799999990000_microphone_prior.m4a"
+        try await seedAutomaticSpeech(queries, path: path, start: start.addingTimeInterval(20), pass: 1)
+        // The pass-2 attribution is historical and cannot establish the track.
+        try await seedAutomaticSpeech(queries, path: path, start: start.addingTimeInterval(20), pass: 2, source: .system)
+        try await seedAutomaticSpeech(queries, path: "audio/batch_1799999995000_system_wrong_track.m4a",
+                                      start: start.addingTimeInterval(-5), pass: 1, source: .system)
+        try await seedAutomaticSpeech(queries, path: "audio/batch_1800000000000_microphone_same_time.m4a",
+                                      start: start, pass: 1)
+        try await seedAutomaticSpeech(queries, path: "audio/batch_1800000010000_microphone_later.m4a",
+                                      start: start.addingTimeInterval(10), pass: 1)
+        try await seedAutomaticSpeech(queries, path: "audio/batch_1799999969000_microphone_too_old.m4a",
+                                      start: start.addingTimeInterval(-31), pass: 1)
+        let withoutContext = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
+            before: nil, excluding: [], requireNearbyContext: true)
+        guard case .exhausted = withoutContext else {
+            return XCTFail("Same-time, late, too old and cross-track text cannot supply context")
+        }
+        try await seedAutomaticSpeech(queries, path: eligible, start: start.addingTimeInterval(-10), pass: 1)
+        let withContext = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
+            before: nil, excluding: [], requireNearbyContext: true)
+        guard case .candidate(let selected) = withContext else { return XCTFail("Preceding microphone speech is eligible") }
+        XCTAssertEqual(selected.path, path)
+        let original = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 2)
+        let recording = try XCTUnwrap(original)
+        let context = try await queries.getNearbyRefinementText(forBatchPath: path, recording: recording)
+        XCTAssertEqual(context, "The invented recording includes readable speech.")
+        let interval = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: interval, clickedAt: start)
+        _ = try await database.prepareAudioPrivacyMedia(id: interval)
+        let hidden = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
+            before: nil, excluding: [], requireNearbyContext: true)
+        guard case .exhausted = hidden else { return XCTFail("Held audio cannot supply context") }
+        let visibleTarget = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
+            before: nil, excluding: [])
+        guard case .candidate(let stillVisible) = visibleTarget else {
+            return XCTFail("The separate recording after the hold remains visible")
+        }
+        XCTAssertEqual(stillVisible.path, path)
+        let hiddenPrompt = try await queries.getNearbyRefinementText(forBatchPath: path, recording: recording)
+        XCTAssertNil(hiddenPrompt)
+        let marked = try await queries.markWordingReviewed(batchAudioPath: path, expected: recording,
+                                                           expectedContext: context, mediaIsCurrent: { true })
+        XCTAssertFalse(marked, "A comparison using withdrawn context must not retire the target")
+    }
+
+    private func seedAutomaticSpeech(_ queries: AudioTranscriptionQueries, path: String, start: Date,
+                                     pass: Int, source: AudioSource = .microphone) async throws {
+        _ = try await queries.insertTranscription(sessionID: nil, text: "The invented recording includes readable speech.",
+            startTime: start, endTime: start.addingTimeInterval(1), source: source,
+            confidence: 0.6, words: [], transcriptionPass: pass, batchAudioPath: path)
+    }
+
+    private func executeAudioFixture(_ sql: String) async throws {
+        guard let db = await database.getConnection() else {
+            throw DatabaseError.connectionFailed(underlying: "database connection missing")
+        }
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+            throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     private func makeQueries() async throws -> AudioTranscriptionQueries {
         guard let db = await database.getConnection() else {
             XCTFail("database connection missing")

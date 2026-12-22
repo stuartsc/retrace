@@ -395,6 +395,32 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(pending.map(\.id), [repair])
     }
 
+    func testIdleRepairCanProgressDuringAFullDayOfSpeechWithoutLosingTheOldestTurn() async throws {
+        let now = Date()
+        let repair = try await seed(at: now.addingTimeInterval(-40 * 3_600), status: "needs_repair")
+        let oldest = try await seed(at: now.addingTimeInterval(-30 * 3_600))
+        var recent: [Int64] = []
+        for hour in 1...6 {
+            recent.append(try await seed(at: now.addingTimeInterval(Double(-hour * 3_600))))
+        }
+        let governor = FreshnessTestGovernor()
+        await governor.setRepairStartable(true)
+        for _ in 0..<4 { await governor.grantOne() }
+        let run = start(service: FreshnessTestTranscriber(), governor: governor)
+        let completed = await eventually { await governor.releaseCount >= 5 }
+        await stop(run)
+        XCTAssertTrue(completed)
+        let kinds = await governor.requestedKinds
+        XCTAssertEqual(Array(kinds.prefix(5)), [.overdueTranscription, .overdueTranscription,
+            .overdueTranscription, .ambientSpeech, .overdueTranscription])
+        let pending = Set(try await queries.getUntranscribedBatches(limit: 100).map(\.id))
+        XCTAssertFalse(pending.contains(repair))
+        XCTAssertFalse(pending.contains(oldest))
+        XCTAssertEqual(pending, Set(recent.dropFirst(3)))
+        let peak = await governor.peakActivePermits
+        XCTAssertEqual(peak, 1)
+    }
+
     func testIdleWindowAlternatesRepairAndOverdueTurns() async throws {
         let now = Date()
         _ = try await seed(at: now.addingTimeInterval(-96 * 3_600), status: "needs_repair")
