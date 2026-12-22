@@ -1,0 +1,42 @@
+{
+  "admitted": 4,
+  "build": "2612.22.2",
+  "draft": {
+    "microphone interrupted": 1,
+    "microphone waitingForMicrophone": 1,
+    "microphone windowedPreview": 1,
+    "system disabled": 1
+  },
+  "fromUTC": "2026-12-22T07:13:42",
+  "observedUTC": "2026-12-22T07:17:34+00:00",
+  "pass2": {
+    "inference cancelled deferred": 1,
+    "quality revision_quality kept_existing": 1,
+    "selection read_budget_exceeded deferred": 1
+  },
+  "pass3": {
+    "quality revision_quality kept_existing": 1,
+    "selection read_budget_exceeded deferred": 1
+  },
+  "releasedMs": [
+    882,
+    2787,
+    7565,
+    1314
+  ],
+  "revoked": [
+    {
+      "elapsedMs": 2779,
+      "reason": "liveSpeech"
+    }
+  ],
+  "scope": "Events in retained application logs, not unique recordings or recognised words.",
+  "wordComparisons": {
+    "context repetition keep": 1,
+    "firstPass empty _": 1,
+    "firstPass flagged _": 1,
+    "firstPass initial _": 1,
+    "firstPass loss keep": 8,
+    "quality protectedTerm keep": 1
+  }
+}

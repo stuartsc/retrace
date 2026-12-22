@@ -1,0 +1,27 @@
+{
+  "after": {
+    "elapsedSeconds": 60.56,
+    "intervals": 30,
+    "meanCPUPercentOneCore": 40.9,
+    "peak2sCPU": 205.5,
+    "peakSampleMiB": 3862.8,
+    "utc": "2026-12-22T07:14:20+00:00"
+  },
+  "before": {
+    "elapsedSeconds": 60.39,
+    "intervals": 30,
+    "meanCPUPercentOneCore": 50.7,
+    "peak2sCPU": 224.0,
+    "peakSampleMiB": 3278.8,
+    "utc": "2026-12-22T07:04:48+00:00"
+  },
+  "followingMinute": {
+    "elapsedSeconds": 60.57,
+    "intervals": 30,
+    "meanCPUPercentOneCore": 45.0,
+    "peak2sCPU": 208.6,
+    "peakSampleMiB": 3869.0,
+    "utc": "2026-12-22T07:15:21+00:00"
+  },
+  "scope": "Retrace process only. Three unmatched observations of different work. The first after launch began about 37 seconds into the new process. No inference about changes to sustained load or whole-system energy."
+}

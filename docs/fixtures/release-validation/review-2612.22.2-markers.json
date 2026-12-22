@@ -1,0 +1,13 @@
+{
+  "after": {
+    "observedUTC": "2026-12-22T07:17:34+00:00",
+    "pass1Reviewed": 1,
+    "pass2Reviewed": 1
+  },
+  "before": {
+    "observedUTC": "2026-12-22T07:16:51+00:00",
+    "pass1Reviewed": 0,
+    "pass2Reviewed": 1
+  },
+  "scope": "Distinct microphone batch paths with word_review_v2 in a bounded tail of 20,000 IDs plus arrivals. Pass 1 receipts follow an unchanged second-pass comparison. Pass 2 receipts follow an unchanged contextual comparison. The first observation was taken after relaunch. Counts can also fall on replacement or deletion."
+}

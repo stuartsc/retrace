@@ -1,0 +1,36 @@
+{
+  "frameTimestampIntervalMs": 10183,
+  "localBuildVersion": "2612.22.2",
+  "microphoneAACDecoded": [
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    },
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    },
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    }
+  ],
+  "microphoneFilesExist": 22,
+  "microphoneRestartGapMs": 5246,
+  "microphoneRows": 22,
+  "newFrameCount": 5,
+  "newFrameUTC": "2026-12-22T07:13:46.016+00:00",
+  "newMicrophoneStartUTC": "2026-12-22T07:13:44.952+00:00",
+  "observedUTC": "2026-12-22T07:17:39.685+00:00",
+  "previousFrameUTC": "2026-12-22T07:13:35.833+00:00",
+  "previousMicrophoneEndUTC": "2026-12-22T07:13:39.706+00:00",
+  "savedTextAfterLaunch": [
+    {
+      "recordingPathsInStageIncludingPending": 23,
+      "rowsWithText": 12,
+      "transcriptionPass": 1
+    }
+  ],
+  "scope": "Read-only bounded sample. Nonzero PCM does not establish intelligibility. Frame spacing includes unchanged screens. The video codec does not establish hardware encoding. Up to twelve early post-launch screen references checked per video while recording continues. A transcript accepted since launch can belong to earlier audio.",
+  "sourceCommit": "26e300811bdd4a52ff3ec9fb739792441df67239"
+}

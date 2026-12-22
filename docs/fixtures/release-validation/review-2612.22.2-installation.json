@@ -1,0 +1,17 @@
+{
+  "infoPlistSHA256": "3d01a4dbd10cd6c927bb8cfc80c8ef11466ba6b4a5a82793afc57f44f67a4eed",
+  "laptopBuild": "2612.22.2",
+  "originalQuitPreferenceRestored": true,
+  "packagedBinarySHA256": "d0f959ba57f66a6dc1a3ecec9a9698b766bfc489916340cdb55c08c88eb569ae",
+  "previousBuild": "2612.22.1",
+  "rollbackBundleVerified": true,
+  "runningProcessMapsSignedExecutable": true,
+  "sourceCommit": "26e300811bdd4a52ff3ec9fb739792441df67239",
+  "utcTimes": {
+    "backgroundLaunchRequested": "2026-12-22T07:13:42.748+00:00",
+    "gracefulQuitRequested": "2026-12-22T07:13:39.589+00:00",
+    "newProcessSeen": "2026-12-22T07:13:42.900+00:00",
+    "oldProcessExited": "2026-12-22T07:13:41.219+00:00",
+    "signedAppExchanged": "2026-12-22T07:13:42.710+00:00"
+  }
+}

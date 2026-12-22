@@ -4,11 +4,12 @@ Last updated 22 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
-## Unreleased · 22 December 2026 · Background transcript review
+## Local trial · 22 December 2026 · 2612.22.2
 
 - A recording waiting for its first transcription gives an automatic review up to 15 seconds from the start of that review. More arrivals cannot reset the clock. Live speech still takes priority.
 - The review already running when the Mac reaches five minutes idle can finish its short turn. New idle work still requires a macOS grant.
 - When the database is busy, the later passes can defer a read safely. The app records when it asked a review to stop and when the next job could take its place. These diagnostics contain no spoken words.
+- The signed update restarted on the recording laptop at 17:13 Brisbane time. There was a 5.246-second microphone gap. New recordings decoded and saved words were searchable. [Capture checks and limitations](docs/transcription-handoff-20261222.md) are recorded separately from recognition accuracy.
 
 ## Local trial · 22 December 2026 · 2612.22.1
 

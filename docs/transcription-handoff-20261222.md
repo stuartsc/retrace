@@ -79,10 +79,24 @@ The companion verified 858 frozen source and fixture files and produced a clean 
 
 The first installation attempt stopped before quit because another recorder began using the same USB microphone. The previous build remained running. The new signed app was staged for a quiet restart.
 
+## Installed trial · 2612.22.2
+
+When the other recorder released the microphone, the laptop [restarted in the background](fixtures/release-validation/review-2612.22.2-installation.json) at 17:13 Brisbane time. The running process mapped the verified signed executable from 26e3008. The previous signed bundle matched the saved hash. The quit preference was restored. No model, capture permission or Mac-audio setting changed.
+
+The [capture sample](fixtures/release-validation/review-2612.22.2-resume.json) measured a 5.246-second microphone gap from 17:13:39.706 to 17:13:44.952. The first three new files decoded to nonzero audio. Stored screen frames spanned 10.183 seconds across the restart. This spacing includes time when the screen may have stayed still.
+
+The [one-minute observations](fixtures/release-validation/review-2612.22.2-cpu.json) averaged 50.7% of one core on the previous build, then 40.9% and 45.0% on this build. A two-second sample reached 208.6%. These were different workloads and both new samples exceeded the 20% target. No sustained improvement or energy saving is established.
+
+Of the first 22 new microphone rows checked, all 22 had a file. The [search check](fixtures/release-validation/review-2612.22.2-search.json) found 11 non-empty rows starting after launch. All ten with a testable word matched their own full-text index entry. The check measures search availability at inspection time. It cannot establish the two-second target.
+
+In the first four minutes the [installed app](fixtures/release-validation/review-2612.22.2-activity.json) admitted four review turns. The first deferred both reads at the time limit. The second yielded to live speech after 2.779 seconds and released the slot eight milliseconds later. Then both later passes completed a comparison. The third pass kept existing wording on a repetition check and the second pass kept existing wording on a protected term check. A [bounded database check](fixtures/release-validation/review-2612.22.2-markers.json) saw the number of first-pass recordings marked reviewed rise from zero to one while one second-pass recording remained marked reviewed. The logs also recorded eight first-pass decisions to keep wording at risk of loss.
+
+These two later reviews show the checks running on real recordings. Neither comparison replaced text. They need not concern the same recording. There is no reference transcript for these samples. Microphone preview was using short windows after an interruption and Mac audio remained disabled. Keep monitoring completion and word retention separately, including missed genuine corrections, and measure live latency on both tracks before claiming acceptance.
+
 ### Restore the previous app
 
-Quit Retrace normally, run the command from the updated delivery checkout, then reopen Retrace. This interrupts capture. It restores only the previous application. The earlier scheduler can revisit recordings compared under the new review rules. Use the installer from acd9c84 or the corresponding synced checkout. The older script rejected this build pair on a status check as intended.
+Quit Retrace normally, run the command from the updated delivery checkout, then reopen Retrace. This interrupts capture. The installer from 4de4090 or the corresponding synced checkout restores the signed 2612.22.1 application and leaves new recordings and transcript history in place.
 
 ```sh
-python3 -B scripts/release_validation/install_live_reader.py rollback --recovery "$HOME/Library/Application Support/Retrace Candidates/2026-12-22-transcript-review-2612.22.1-recovery"
+python3 -B scripts/release_validation/install_live_reader.py rollback --recovery "$HOME/Library/Application Support/Retrace Candidates/2026-12-22-transcript-review-2612.22.2-recovery"
 ```
