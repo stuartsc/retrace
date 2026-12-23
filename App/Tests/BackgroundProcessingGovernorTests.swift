@@ -375,6 +375,36 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         await governor.close()
     }
 
+    func testAppCPUBudgetLimitsSavedTranscriptionThreadsUntilRecovery() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40)))
+
+        let savedAdmission = try await governor.tryAcquire(.freshTranscription)
+        let saved = try XCTUnwrap(savedAdmission)
+        XCTAssertEqual(saved.threadCount, 1)
+        await governor.release(saved)
+
+        let previewAdmission = try await governor.tryAcquire(.livePreview)
+        let preview = try XCTUnwrap(previewAdmission)
+        XCTAssertEqual(preview.threadCount, 2)
+        await governor.release(preview)
+
+        for uptime in stride(from: 2.0, through: 14.0, by: 3.0) {
+            await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 10, uptime: uptime)))
+        }
+        let recoveringAdmission = try await governor.tryAcquire(.freshTranscription)
+        let recovering = try XCTUnwrap(recoveringAdmission)
+        XCTAssertEqual(recovering.threadCount, 1)
+        await governor.release(recovering)
+
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 10, uptime: 17)))
+        let recoveredAdmission = try await governor.tryAcquire(.freshTranscription)
+        let recovered = try XCTUnwrap(recoveredAdmission)
+        XCTAssertEqual(recovered.threadCount, 2)
+        await governor.release(recovered)
+        await governor.close()
+    }
+
     func testFreshTranscriptionPreemptsHistoryButJoinsItsNativeExit() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 600))
@@ -623,8 +653,8 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         XCTAssertTrue(G.shouldLogDenial(reason: .systemBusy, lastReason: .cpuBudget, lastLogged: 0, now: 5))
     }
 
-    private func cpuSample(cpu: Double, system: Double = 50) -> ResourceUsageSnapshot {
-        .init(observedAt: Date(), sampleUptime: 1, cpuPercent: cpu,
+    private func cpuSample(cpu: Double, system: Double = 50, uptime: Double = 1) -> ResourceUsageSnapshot {
+        .init(observedAt: Date(), sampleUptime: uptime, cpuPercent: cpu,
               systemCPUPercent: system, systemFiveSecondCPUPercent: system, logicalCoreCount: 10,
               oneMinute: .init(cpuPercent: cpu, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)
     }

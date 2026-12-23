@@ -538,6 +538,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private func threadCount(for kind: BackgroundProcessingKind) -> Int {
         if kind == .localAudioRefinement { return quietWindowAvailable && !environment.lowPowerMode ? 2 : 1 }
         if kind == .overdueTranscription || kind == .conversationOverlap { return 1 }
+        if kind == .freshTranscription && resourcePolicy.reason == .cpuBudget { return 1 }
         if kind.isFreshAudio { return environment.lowPowerMode ? 1 : 2 }
         return environment.lowPowerMode ? 2 : 4
     }
