@@ -1,0 +1,50 @@
+{
+  "cleanFocusedSwift": {
+    "failures": 0,
+    "firstFailure": "Temporary root alias in StorageManagerTests. Resolved both paths in the fixture and reran from empty scratch.",
+    "firstRunFailures": 1,
+    "fixtureOnlyChange": "6d31ce162290a8e8711362d402b9706d6afb41c9",
+    "host": "M3 Max companion",
+    "productionSource": "383c71e00ace72045eef388dd356ace6b89811f4",
+    "selected": 232,
+    "skipped": 4,
+    "testArchiveSHA256": "1a1f05997adf73ad42ba1a846325380e0d91e7b23a0ccc541ba9559f0d6c4da9"
+  },
+  "macOS26SpeechAdapter": {
+    "failures": 0,
+    "host": "M1 Max laptop",
+    "scope": "Native buffer conversion, ordered burst delivery and gap rejection. No microphone or recognition-latency claim.",
+    "skipped": 0,
+    "tests": 2
+  },
+  "nativeReplay": {
+    "companionTestArchiveSHA256": "9cea5c6f62f58aa7b544b6290cbb7e3fc266feea39d193b7d1f5a712f44e9087",
+    "criticalHits": [
+      4,
+      4,
+      4
+    ],
+    "criticalTermsPerScenario": 4,
+    "fixture": "WhisperTimedWords",
+    "host": "M1 Max laptop",
+    "metalRequested": true,
+    "model": "large-v3-turbo",
+    "originalAACUnchanged": true,
+    "referenceWordsPerScenario": 32,
+    "scenarios": [
+      "quality",
+      "repeated",
+      "unrelated"
+    ],
+    "wordErrors": [
+      0,
+      0,
+      0
+    ]
+  },
+  "releaseScripts": {
+    "failures": 0,
+    "tests": 88
+  },
+  "remainingOptIn": "Native governor soak"
+}

@@ -79,8 +79,11 @@ class LiveReaderInstallTests(unittest.TestCase):
     def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None,
                       metadata=False, storage=False, audio_refinement=False, transcript_quality=False,
                       transcript_quality_follow_up=False, audio_review_scheduling=False, saved_speech=False,
-                      saved_speech_follow_up=False):
-        if saved_speech_follow_up:
+                      saved_speech_follow_up=False, saved_speech_contention=False):
+        if saved_speech_contention:
+            older, newer = installer.SAVED_SPEECH_FOLLOW_UP_BUILD, installer.SAVED_SPEECH_CONTENTION_BUILD
+            old_pins, new_pins = installer.SAVED_SPEECH_FOLLOW_UP_RELEASES, installer.SAVED_SPEECH_CONTENTION_RELEASES
+        elif saved_speech_follow_up:
             older, newer = installer.SAVED_SPEECH_BUILD, installer.SAVED_SPEECH_FOLLOW_UP_BUILD
             old_pins, new_pins = installer.SAVED_SPEECH_RELEASES, installer.SAVED_SPEECH_FOLLOW_UP_RELEASES
         elif saved_speech:
@@ -130,7 +133,7 @@ class LiveReaderInstallTests(unittest.TestCase):
             old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
         pins = {}
         quality_pair = (transcript_quality or transcript_quality_follow_up or audio_review_scheduling
-                        or saved_speech or saved_speech_follow_up)
+                        or saved_speech or saved_speech_follow_up or saved_speech_contention)
         old_source = old_pins[older][0] if storage or audio_refinement or quality_pair else "3" * 40
         new_source = new_pins[newer][0] if storage else "8" * 40
         for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
@@ -152,7 +155,10 @@ class LiveReaderInstallTests(unittest.TestCase):
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
             if recovery or scroll or metadata or storage or audio_refinement or quality_pair:
-                if saved_speech_follow_up:
+                if saved_speech_contention:
+                    sources = installer.SAVED_SPEECH_CONTENTION_SOURCES
+                    self.receipt.update(savedSpeechContentionBaseSource=installer.SAVED_SPEECH_FOLLOW_UP_COMMIT)
+                elif saved_speech_follow_up:
                     sources = installer.SAVED_SPEECH_FOLLOW_UP_SOURCES
                     self.receipt.update(savedSpeechFollowUpBaseSource=installer.SAVED_SPEECH_COMMIT)
                 elif saved_speech:
@@ -210,9 +216,13 @@ class LiveReaderInstallTests(unittest.TestCase):
                 self.skipTest("Use an APFS fixture volume to exercise real app exchange")
             raise
 
-    def prepare_saved_speech_pair(self, follow_up=False):
+    def prepare_saved_speech_pair(self, follow_up=False, contention=False):
         self.requireExchange()
-        if follow_up:
+        if contention:
+            self.december_pair(saved_speech_contention=True)
+            version = installer.SAVED_SPEECH_CONTENTION_BUILD
+            signing_pins = installer.SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS
+        elif follow_up:
             self.december_pair(saved_speech_follow_up=True)
             version = installer.SAVED_SPEECH_FOLLOW_UP_BUILD
             signing_pins = installer.SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPTS
@@ -230,6 +240,10 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def testFailedFollowUpInstallRestoresUnchangedPairOnlyWhileStopped(self):
         self.prepare_saved_speech_pair(follow_up=True)
+        self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
+
+    def testFailedContentionRepairInstallRestoresUnchangedPairOnlyWhileStopped(self):
+        self.prepare_saved_speech_pair(contention=True)
         self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
 
     def assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped(self):
@@ -698,6 +712,21 @@ class LiveReaderInstallTests(unittest.TestCase):
                                                  installer.SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPTS,
                                                  "savedSpeechFollowUpBaseSource")
 
+    def testSavedSpeechFollowUpSigningReceiptRemainsAccepted(self):
+        path = Path(__file__).resolve().parents[2] / "docs/fixtures/release-validation/review-2612.23.2-signing.json"
+        self.assertEqual(installer.read_receipt(path)["localBuildVersion"], installer.SAVED_SPEECH_FOLLOW_UP_BUILD)
+
+    def testSavedSpeechContentionPinsSignedPairAndPreservesPrivacyDuringRollback(self):
+        self.december_pair(saved_speech_contention=True)
+        self.assertPinnedReceiptPreservesCompatiblePrivacy(installer.SAVED_SPEECH_CONTENTION_BUILD,
+                                                           installer.SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS)
+
+    def testSavedSpeechContentionRejectsChangedReleaseEvidence(self):
+        self.december_pair(saved_speech_contention=True)
+        self.assertRejectsChangedQualityEvidence(installer.SAVED_SPEECH_CONTENTION_BUILD,
+                                                 installer.SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS,
+                                                 "savedSpeechContentionBaseSource")
+
     def assertRejectsChangedQualityEvidence(self, version, receipt_pins, base_field):
         sources = self.receipt["changedProductionSources"]
         for mutation in (
@@ -774,20 +803,32 @@ class LiveReaderInstallTests(unittest.TestCase):
     def testRealApfsRehearsalNeverSwapsItsSourceBundleOrOpensOtherHistory(self):
         self.requireExchange()
         with patch.dict(installer.INTEGRATED_RELEASES, {"2612.7.2": self.integrated()}):
-            inode = self.installed.stat().st_ino
-            before = installer.database_metadata(self.library)
-            try:
-                result = installer.rehearse(self.installed, self.candidate, self.receipt_path, self.root,
-                                            free_bytes=lambda _: installer.RESERVE + 10_000_000)
-            except ValueError as error:
-                if "requires an APFS fixture" in str(error):
-                    self.skipTest("Run on an APFS fixture volume")
-                raise
-            self.assertTrue(result["privateSignedSwapAndRollback"])
-            self.assertTrue(result["heldAndErasedIntervalsPreventedRollback"])
-            self.assertEqual(before, installer.database_metadata(self.library))
-            self.assertEqual(inode, self.installed.stat().st_ino)
-            self.assertFalse(any(self.root.glob("retrace-signed-rehearsal-*")))
+            self.assertApfsRehearsalPreservesSourceAndHistory("heldAndErasedIntervalsPreventedRollback")
+
+    def testSavedSpeechContentionRehearsalPreservesSourceAndPrivacyHistory(self):
+        self.requireExchange()
+        self.december_pair(saved_speech_contention=True)
+        self.receipt_path.write_text(json.dumps(self.receipt, indent=2, sort_keys=True) + "\n")
+        with patch.dict(installer.SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS, {
+            installer.SAVED_SPEECH_CONTENTION_BUILD: installer.digest(self.receipt_path),
+        }):
+            self.assertApfsRehearsalPreservesSourceAndHistory("heldAndErasedIntervalsPreservedThroughCompatibleRollback")
+
+    def assertApfsRehearsalPreservesSourceAndHistory(self, privacy_field):
+        inode = self.installed.stat().st_ino
+        before = installer.database_metadata(self.library)
+        try:
+            result = installer.rehearse(self.installed, self.candidate, self.receipt_path, self.root,
+                                        free_bytes=lambda _: installer.RESERVE + 10_000_000)
+        except ValueError as error:
+            if "requires an APFS fixture" in str(error):
+                self.skipTest("Run on an APFS fixture volume")
+            raise
+        self.assertTrue(result["privateSignedSwapAndRollback"])
+        self.assertTrue(result[privacy_field])
+        self.assertEqual(before, installer.database_metadata(self.library))
+        self.assertEqual(inode, self.installed.stat().st_ino)
+        self.assertFalse(any(self.root.glob("retrace-signed-rehearsal-*")))
 
     def testPrivacyRollbackPermitsOnlyAbsentOrCancelledHoldsIncludingAfterReopen(self):
         installer.verify_november_rollback(self.library)

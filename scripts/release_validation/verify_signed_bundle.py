@@ -372,8 +372,8 @@ SAVED_SPEECH_SUPPORT = {
 }
 SAVED_SPEECH_FOLLOW_UP_BUILD = "2612.23.2"
 SAVED_SPEECH_FOLLOW_UP_BASE = "d0d700f293543184855172009e45382bbb5c2124"
-# The predecessor check rejects this until the final clean source commit is pinned.
 SAVED_SPEECH_FOLLOW_UP_COMMIT = "023c50201f54a8b54a29d2259e23088ff4e614d7"
+SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPT_SHA256 = "fd58c325942a208edefd1d1afbc55108672f157b651fc0ea25bdccb5f4b3c84e"
 SAVED_SPEECH_FOLLOW_UP_SOURCES = {
     "App/LiveAudioContextReader.swift",
     "App/ServiceContainer.swift",
@@ -389,6 +389,33 @@ SAVED_SPEECH_FOLLOW_UP_TESTS = {
 }
 SAVED_SPEECH_FOLLOW_UP_SUPPORT = {
     "AGENTS.md",
+    "CHANGELOG.md",
+    "docs/transcription-handoff-20261223.md",
+}
+SAVED_SPEECH_CONTENTION_BUILD = "2612.23.3"
+SAVED_SPEECH_CONTENTION_BASE = "c6d62937c15a71a335bb891390e9474822383e11"
+# Signing requires a frozen production source commit. Installation also requires the final artifact pins.
+SAVED_SPEECH_CONTENTION_COMMIT = "383c71e00ace72045eef388dd356ace6b89811f4"
+SAVED_SPEECH_CONTENTION_SIGNING_RECEIPT_SHA256 = "7231efbda02ed0f5cc33443556cba491682dca39b4a5f30b6a9cad7797857e3a"
+SAVED_SPEECH_CONTENTION_SOURCES = {
+    "App/LiveTranscriptionInput.swift",
+    "App/RollingLiveSpeechRecognizer.swift",
+    "App/LiveAudioContextReader.swift",
+    "App/ServiceContainer.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioProcessingManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift",
+    "Processing/FrameProcessingQueue.swift",
+    "Storage/StorageManager.swift",
+}
+SAVED_SPEECH_CONTENTION_TESTS = {
+    "Processing/Tests/RecordingLevelTimingTests.swift",
+    "App/Tests/LiveTranscriptionControllerTests.swift",
+    "App/Tests/LiveAudioContextReaderTests.swift",
+    "Processing/Tests/AudioProcessingFreshnessTests.swift",
+    "Storage/Tests/StorageManagerTests.swift",
+}
+SAVED_SPEECH_CONTENTION_SUPPORT = {
     "CHANGELOG.md",
     "docs/transcription-handoff-20261223.md",
 }
@@ -422,6 +449,14 @@ def saved_speech_follow_up_sources(changes):
     require(required <= paths <= required | SAVED_SPEECH_FOLLOW_UP_SUPPORT,
             "The saved speech follow-up must match the exact reviewed production and test files")
     return sorted(SAVED_SPEECH_FOLLOW_UP_SOURCES)
+
+
+def saved_speech_contention_sources(changes):
+    paths = set(changes)
+    required = SAVED_SPEECH_CONTENTION_SOURCES | SAVED_SPEECH_CONTENTION_TESTS
+    require(required <= paths <= required | SAVED_SPEECH_CONTENTION_SUPPORT,
+            "The saved speech contention repair must match the exact reviewed production and test files")
+    return sorted(SAVED_SPEECH_CONTENTION_SOURCES)
 
 
 def check_transcript_quality_follow_up_predecessor(repo, commit, installed, binary_and_plist):
@@ -466,6 +501,17 @@ def check_saved_speech_follow_up_predecessor(repo, commit, installed, binary_and
         receipt_name="review-2612.23.1-signing.json", receipt_sha=SAVED_SPEECH_SIGNING_RECEIPT_SHA256,
         check_sources=saved_speech_follow_up_sources, base_field="savedSpeechFollowUpBaseSource",
         update="saved speech follow-up",
+    )
+
+
+def check_saved_speech_contention_predecessor(repo, commit, installed, binary_and_plist):
+    return check_pinned_review_predecessor(
+        repo, commit, installed, binary_and_plist,
+        expected_commit=SAVED_SPEECH_CONTENTION_COMMIT, baseline=SAVED_SPEECH_CONTENTION_BASE,
+        predecessor_build=SAVED_SPEECH_FOLLOW_UP_BUILD, predecessor_commit=SAVED_SPEECH_FOLLOW_UP_COMMIT,
+        receipt_name="review-2612.23.2-signing.json", receipt_sha=SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPT_SHA256,
+        check_sources=saved_speech_contention_sources, base_field="savedSpeechContentionBaseSource",
+        update="saved speech contention repair",
     )
 
 
@@ -1009,7 +1055,8 @@ def main():
                           TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD: check_transcript_quality_follow_up_predecessor,
                           AUDIO_REVIEW_SCHEDULING_BUILD: check_audio_review_scheduling_predecessor,
                           SAVED_SPEECH_BUILD: check_saved_speech_predecessor,
-                          SAVED_SPEECH_FOLLOW_UP_BUILD: check_saved_speech_follow_up_predecessor}
+                          SAVED_SPEECH_FOLLOW_UP_BUILD: check_saved_speech_follow_up_predecessor,
+                          SAVED_SPEECH_CONTENTION_BUILD: check_saved_speech_contention_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
@@ -1018,7 +1065,7 @@ def main():
     if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                                  METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
                                  TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD,
-                                 SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD):
+                                 SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_CONTENTION_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -1029,7 +1076,8 @@ def main():
                     "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
         if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
                                      AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
-                                     AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD):
+                                     AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
+                                     SAVED_SPEECH_CONTENTION_BUILD):
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))

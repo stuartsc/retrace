@@ -27,7 +27,9 @@ from verify_signed_bundle import (
     READER_SCROLL_BUILD, READER_SCROLL_BUILDS, READER_SCROLL_SOURCES,
     READER_SCROLL_FOLLOW_UP_BUILD, READER_SCROLL_FOLLOW_UP_SOURCES,
     SAVED_SPEECH_BUILD, SAVED_SPEECH_COMMIT, SAVED_SPEECH_SIGNING_RECEIPT_SHA256, SAVED_SPEECH_SOURCES,
-    SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_FOLLOW_UP_COMMIT, SAVED_SPEECH_FOLLOW_UP_SOURCES,
+    SAVED_SPEECH_CONTENTION_BUILD, SAVED_SPEECH_CONTENTION_COMMIT, SAVED_SPEECH_CONTENTION_SIGNING_RECEIPT_SHA256,
+    SAVED_SPEECH_CONTENTION_SOURCES, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_FOLLOW_UP_COMMIT,
+    SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPT_SHA256, SAVED_SPEECH_FOLLOW_UP_SOURCES,
     STORAGE_BASE, STORAGE_BUILD, STORAGE_COMMIT, STORAGE_SIGNING_RECEIPT_SHA256, STORAGE_SOURCES,
     TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT, TRANSCRIPT_QUALITY_SIGNING_RECEIPT_SHA256,
     TRANSCRIPT_QUALITY_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT,
@@ -162,7 +164,6 @@ SAVED_SPEECH_RELEASES = {
 SAVED_SPEECH_SIGNING_RECEIPTS = {
     SAVED_SPEECH_BUILD: SAVED_SPEECH_SIGNING_RECEIPT_SHA256,
 }
-# These pins deliberately fail receipt validation until the signed artifacts are retained.
 SAVED_SPEECH_FOLLOW_UP_RELEASES = {
     SAVED_SPEECH_FOLLOW_UP_BUILD: (
         SAVED_SPEECH_FOLLOW_UP_COMMIT,
@@ -171,7 +172,18 @@ SAVED_SPEECH_FOLLOW_UP_RELEASES = {
     ),
 }
 SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPTS = {
-    SAVED_SPEECH_FOLLOW_UP_BUILD: "fd58c325942a208edefd1d1afbc55108672f157b651fc0ea25bdccb5f4b3c84e",
+    SAVED_SPEECH_FOLLOW_UP_BUILD: SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPT_SHA256,
+}
+# These pins deliberately fail receipt validation until the signed artifacts are retained.
+SAVED_SPEECH_CONTENTION_RELEASES = {
+    SAVED_SPEECH_CONTENTION_BUILD: (
+        SAVED_SPEECH_CONTENTION_COMMIT,
+        "93099e2583637e461a4f9889fe13ec92b46784fc124326131d11dd322714170f",
+        "c2b92a2ddc47101503e65ffaa3fb501ba8f34cf920c4a8547b400fab7c204c7a",
+    ),
+}
+SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS = {
+    SAVED_SPEECH_CONTENTION_BUILD: SAVED_SPEECH_CONTENTION_SIGNING_RECEIPT_SHA256,
 }
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
@@ -194,11 +206,15 @@ def read_receipt(path):
     if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                    METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
                    TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD,
-                   SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD):
+                   SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_CONTENTION_BUILD):
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")
-        if version == SAVED_SPEECH_FOLLOW_UP_BUILD:
+        if version == SAVED_SPEECH_CONTENTION_BUILD:
+            old_version, old_pins = SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_FOLLOW_UP_RELEASES
+            new_pins = SAVED_SPEECH_CONTENTION_RELEASES
+            required = allowed = SAVED_SPEECH_CONTENTION_SOURCES
+        elif version == SAVED_SPEECH_FOLLOW_UP_BUILD:
             old_version, old_pins = SAVED_SPEECH_BUILD, SAVED_SPEECH_RELEASES
             new_pins = SAVED_SPEECH_FOLLOW_UP_RELEASES
             required = allowed = SAVED_SPEECH_FOLLOW_UP_SOURCES
@@ -253,9 +269,12 @@ def read_receipt(path):
                   and preview.get("explicitCPUChoicePreserved") is True)
         if version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
                        AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
-                       AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD):
+                       AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
+                       SAVED_SPEECH_CONTENTION_BUILD):
             hashes = receipt.get("changedProductionSourceSHA256")
-            if version == SAVED_SPEECH_FOLLOW_UP_BUILD:
+            if version == SAVED_SPEECH_CONTENTION_BUILD:
+                signing_pins = SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS
+            elif version == SAVED_SPEECH_FOLLOW_UP_BUILD:
                 signing_pins = SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPTS
             elif version == SAVED_SPEECH_BUILD:
                 signing_pins = SAVED_SPEECH_SIGNING_RECEIPTS
@@ -279,8 +298,11 @@ def read_receipt(path):
                       and isinstance(hashes, dict) and set(hashes) == required
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values()))
         if version in (AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
-                       AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD):
-            if version == SAVED_SPEECH_FOLLOW_UP_BUILD:
+                       AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
+                       SAVED_SPEECH_CONTENTION_BUILD):
+            if version == SAVED_SPEECH_CONTENTION_BUILD:
+                base_field, base_source = "savedSpeechContentionBaseSource", SAVED_SPEECH_FOLLOW_UP_COMMIT
+            elif version == SAVED_SPEECH_FOLLOW_UP_BUILD:
                 base_field, base_source = "savedSpeechFollowUpBaseSource", SAVED_SPEECH_COMMIT
             elif version == SAVED_SPEECH_BUILD:
                 base_field, base_source = "savedSpeechBaseSource", AUDIO_REVIEW_SCHEDULING_COMMIT
@@ -569,7 +591,8 @@ def change(mode, installed, recovery, library, guard=quiescent):
             # Restore a failed install only while stopped and with an unchanged
             # library. Otherwise leave the signed pair for explicit inspection.
             if wanted:
-                if receipt["localBuildVersion"] not in (SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD):
+                if receipt["localBuildVersion"] not in (SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
+                                                        SAVED_SPEECH_CONTENTION_BUILD):
                     raise
                 require(verify_bundle(alternate, receipt, False) == before_app, "Recovery application changed")
                 guard(library)

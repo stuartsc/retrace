@@ -16,8 +16,11 @@ from verify_signed_bundle import (
     READER_SCROLL_SOURCES, READER_SCROLL_FOLLOW_UP_SOURCES,
     SAVED_SPEECH_BASE, SAVED_SPEECH_BUILD, SAVED_SPEECH_COMMIT,
     SAVED_SPEECH_SOURCES, SAVED_SPEECH_SUPPORT, SAVED_SPEECH_TESTS,
-    SAVED_SPEECH_FOLLOW_UP_BASE, SAVED_SPEECH_FOLLOW_UP_SOURCES,
+    SAVED_SPEECH_CONTENTION_BASE, SAVED_SPEECH_CONTENTION_SOURCES, SAVED_SPEECH_CONTENTION_SUPPORT,
+    SAVED_SPEECH_CONTENTION_TESTS, SAVED_SPEECH_FOLLOW_UP_BASE, SAVED_SPEECH_FOLLOW_UP_BUILD,
+    SAVED_SPEECH_FOLLOW_UP_COMMIT, SAVED_SPEECH_FOLLOW_UP_SOURCES,
     SAVED_SPEECH_FOLLOW_UP_SUPPORT, SAVED_SPEECH_FOLLOW_UP_TESTS,
+    check_saved_speech_contention_predecessor, saved_speech_contention_sources,
     check_saved_speech_follow_up_predecessor, check_saved_speech_predecessor,
     saved_speech_follow_up_sources, saved_speech_sources,
     STORAGE_BUILD, STORAGE_COMMIT, STORAGE_RELEASE_RECORD, STORAGE_SOURCES, STORAGE_SUPPORT,
@@ -56,6 +59,10 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertExactReviewSources(saved_speech_follow_up_sources, SAVED_SPEECH_FOLLOW_UP_SOURCES,
                                       SAVED_SPEECH_FOLLOW_UP_TESTS, SAVED_SPEECH_FOLLOW_UP_SUPPORT)
 
+    def testSavedSpeechContentionRequiresExactReviewedSourcesAndTests(self):
+        self.assertExactReviewSources(saved_speech_contention_sources, SAVED_SPEECH_CONTENTION_SOURCES,
+                                      SAVED_SPEECH_CONTENTION_TESTS, SAVED_SPEECH_CONTENTION_SUPPORT)
+
     def assertExactReviewSources(self, check_sources, sources, tests, support):
         required = sources | tests
         self.assertEqual(check_sources(required), sorted(sources))
@@ -63,9 +70,11 @@ class NativeLiveUpdateTests(unittest.TestCase):
         for path in required:
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "exact reviewed"):
                 check_sources(required - {path})
-        for path in ("Package.resolved", "Database/Schema.swift", "App/Tests/Other.swift",
+        for path in ("Package.resolved", "Database/Schema.swift", "App/Tests/Other.swift", "UI/Retrace.entitlements",
+                     "scripts/audio_worker/runtime-pins.json",
                      "scripts/release_validation/install_live_reader.py",
-                     "docs/fixtures/release-validation/review-2612.23.1-signing.json"):
+                     "docs/fixtures/release-validation/review-2612.23.1-signing.json",
+                     "docs/fixtures/release-validation/review-2612.23.2-signing.json"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "exact reviewed"):
                 check_sources(required | {path})
 
@@ -122,6 +131,15 @@ class NativeLiveUpdateTests(unittest.TestCase):
             SAVED_SPEECH_BUILD, SAVED_SPEECH_COMMIT,
             "review-2612.23.1-signing.json", "savedSpeechFollowUpBaseSource",
             freeze_error="frozen saved speech follow-up", required_tests=SAVED_SPEECH_FOLLOW_UP_TESTS,
+        )
+
+    def testSavedSpeechContentionChecksPredecessorAndBothSourceBaselines(self):
+        self.assertTranscriptQualityPredecessor(
+            check_saved_speech_contention_predecessor, "SAVED_SPEECH_CONTENTION_COMMIT",
+            SAVED_SPEECH_CONTENTION_BASE, SAVED_SPEECH_CONTENTION_SOURCES,
+            SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_FOLLOW_UP_COMMIT,
+            "review-2612.23.2-signing.json", "savedSpeechContentionBaseSource",
+            freeze_error="frozen saved speech contention repair", required_tests=SAVED_SPEECH_CONTENTION_TESTS,
         )
 
     def assertTranscriptQualityPredecessor(self, check_predecessor, commit_pin, baseline, sources,

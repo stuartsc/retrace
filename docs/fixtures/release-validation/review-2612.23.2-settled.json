@@ -1,0 +1,9 @@
+{
+  "elapsedSeconds": 60.55,
+  "intervals": 30,
+  "meanCPUPercentOneCore": 170.6,
+  "peakSampleCPUPercentOneCore": 229.9,
+  "peakSampleMiB": 4488.5,
+  "scope": "Single installed process only. Unmatched short observation during heavy host load. Excludes helpers and GPUs.",
+  "startUTC": "2026-12-23T09:36:54+00:00"
+}

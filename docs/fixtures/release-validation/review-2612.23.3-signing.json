@@ -1,0 +1,123 @@
+{
+  "arm64TextSectionSHA256": "7c45c750f436990d638a2b9146c43a487bba411443700136d5b930b1418858b0",
+  "bundleIdentifier": "io.retrace.app",
+  "candidateInfoPlistSHA256": "c2b92a2ddc47101503e65ffaa3fb501ba8f34cf920c4a8547b400fab7c204c7a",
+  "candidateLaunched": false,
+  "changedProductionSourceSHA256": {
+    "App/LiveAudioContextReader.swift": "db99ccdfc305ecefdc848110e356355289b3e68693320222d77f5fbe8d8680b7",
+    "App/LiveTranscriptionInput.swift": "b3e416758eef75c3a6a1587099a9d60231299f2c66dfc1e65c94f0b5b9065ab1",
+    "App/RollingLiveSpeechRecognizer.swift": "064365f221d6d1bed5bcc2ec8e2a9983fce045675d4ac3508ee1b9880cd76dbd",
+    "App/ServiceContainer.swift": "e659531c4030f2c6166076d7e7ae18baab2258eea0581f3d334fddcb9d4cdb0e",
+    "Processing/Audio/AudioContextualRefinementManager.swift": "b0119def08723f81f11f255a73a94acbc431fcf0dc1a09374789433e791e20fc",
+    "Processing/Audio/AudioProcessingManager.swift": "deeac53517071aa7891bb7300330277dde0542583d4157750d44d10d9903e693",
+    "Processing/Audio/AudioRefinementManager.swift": "c0e9031499af4d65ac30c07ce72608c6596a25c53b84c1e2b488eef56d031a20",
+    "Processing/FrameProcessingQueue.swift": "9e76c727a73c726a913b984e949b1fcf892ec672662365f4c81cbb334eb4c8a4",
+    "Storage/StorageManager.swift": "30e69337eb01684e636857363dc9faa2169d2bde8376ba5013b2a8939ddd4279"
+  },
+  "changedProductionSources": [
+    "App/LiveAudioContextReader.swift",
+    "App/LiveTranscriptionInput.swift",
+    "App/RollingLiveSpeechRecognizer.swift",
+    "App/ServiceContainer.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioProcessingManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift",
+    "Processing/FrameProcessingQueue.swift",
+    "Storage/StorageManager.swift"
+  ],
+  "cleanBuildReceiptSHA256": "f68625557feecedc845db5038755f87733f479da26e2effabe2a6e5bde945cdd",
+  "compatiblePredecessorBuild": "2612.23.2",
+  "deepStrictAllArchitectures": true,
+  "developerIDTeam": "CC88WZ5SQ7",
+  "disposableBundleRemoved": false,
+  "entitlementKeys": [
+    "com.apple.security.automation.apple-events",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.device.audio-input",
+    "com.apple.security.device.screen-recording"
+  ],
+  "hardenedRuntime": true,
+  "installed": false,
+  "installedBuildAtPreparation": "2612.23.2",
+  "installedExecutableAndPlistUnchanged": true,
+  "installedExecutableAtPreparationSHA256": "5325b4766a6aaf2cfc0ade9405b5b28abebdd02d011dc53afc8d51397f040f86",
+  "installedInfoPlistAtPreparationSHA256": "25289c4f2520a55a38b53fd27d25c578943e3c41fb7aa411728256179831d779",
+  "installedSourceAtPreparation": "023c50201f54a8b54a29d2259e23088ff4e614d7",
+  "legacySpeechUsageKey": false,
+  "localBuildVersion": "2612.23.3",
+  "matchesInstalledDesignatedRequirement": true,
+  "nonSystemLoadCommandsResolved": 21,
+  "observedUTC": "2026-12-23T09:41:45+00:00",
+  "optionalLivePreview": {
+    "defaultEnabled": true,
+    "defaultScope": "localFallbackDecoderWithUnmodifiedDecoderPreferences",
+    "explicitCPUChoicePreserved": true,
+    "licenseSHA256": "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d",
+    "modelBytes": 77694699,
+    "modelSHA256": "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b",
+    "selectorSourceSHA256": "04aa5a8bb29530426d14efe024877e40dce1ba5429f309c59075c313fa7166d2"
+  },
+  "packageResources": {
+    "count": 16,
+    "iconSHA256": "c2dea512be229778a8e0f73ed360f5c344e174e3f2d5571d529be803b287a4cd",
+    "manifestSHA256": "af418c9f750de76ce87b50a57385c1ca79af25242d784b38040f07f51fdcd251",
+    "whisperLicenseSHA256": "e562a2ddfaf8280537795ac5ecd34e3012b6582a147ef69ba6a6a5c08c84757d"
+  },
+  "packagedBinarySHA256": "93099e2583637e461a4f9889fe13ec92b46784fc124326131d11dd322714170f",
+  "packagingMethod": "clean_optimised_swiftpm_build",
+  "permittedRunpaths": [
+    "/usr/lib/swift",
+    "@executable_path/../Frameworks",
+    "@executable_path/../lib",
+    "@loader_path"
+  ],
+  "predecessorWorkerManifestSHA256": "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb",
+  "rawReleaseBinarySHA256": "2f65b69dd6c67274eb9e9bc6bd6510d613b91336416b30a5dd9e5c2106370c01",
+  "releaseBuildLogSHA256": "1c72f75f56dab772fd47ff5489b10c5b7713c505fc13c16d3824f7fa060d81f2",
+  "removedVendorBuildRunpathCounts": {
+    "libggml-blas.dylib": 1,
+    "libggml-cpu.dylib": 1,
+    "libggml.dylib": 3
+  },
+  "retainedCandidate": true,
+  "runtimePermissionsQueried": false,
+  "sameMachineCodeAfterPackaging": true,
+  "savedSpeechContentionBaseSource": "023c50201f54a8b54a29d2259e23088ff4e614d7",
+  "schemaVersion": 1,
+  "scope": "Static packaging and signing of the real SwiftPM app. TCC grants, notarisation, UI and live device behaviour were not exercised.",
+  "signedEntitlementsMatchSource": true,
+  "sourceCommit": "383c71e00ace72045eef388dd356ace6b89811f4",
+  "sourceEntitlementsSHA256": "f8b7aa1d1b9668363582c72bf50a34467576c50b8867af5561ea7345a005d3e1",
+  "sourcePlistSHA256": "8598bee87c1426789146796f618e91cfdeeab4f7ad6b2795bddc09981c9db890",
+  "sparkle": {
+    "archiveSHA256": "995f913935fe903d50b3be5344fc52a638f56b39ef7984bf7a44244786d28638",
+    "revision": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "treeSHA256": "2a7d50ac57b70b6ef2148995c022e63f66bccf2b00c596d7014016f2e01b69ad",
+    "version": "2.8.1"
+  },
+  "storeBuildVersionAssigned": false,
+  "usageDescriptionKeys": [
+    "NSMicrophoneUsageDescription",
+    "NSScreenCaptureUsageDescription",
+    "NSAppleEventsUsageDescription"
+  ],
+  "versionFromSource": [
+    "0.7.6",
+    "8"
+  ],
+  "whisperInputSHA256": {
+    "libggml-base.dylib": "86ae45cafc861c92f939bb28215a446a401d2cee63b947eea175f7676db4c650",
+    "libggml-blas.dylib": "b7f54577a21aba5a37b22518f60f9bc3b1f4c9438c1876759330e58fa15bb490",
+    "libggml-cpu.dylib": "f17e57d4d4df1a34a06f3b204ae4c5f762860eee2f7846c56d1d033a2792e10c",
+    "libggml-metal.dylib": "8eeb9f3ce2933635eaf370b7f845599b42e1dd4c66609bf390af680987a18b95",
+    "libggml.dylib": "a611b8585b2afd0ea2b72c50968115cd8384075091ca6da34ea2a3fedd07c53f",
+    "libwhisper.1.dylib": "8afb4558cb047ffced1b58e063b13b943c076118fc9ca21baa15e4afeb2ac35a"
+  },
+  "worker": {
+    "manifestSHA256": "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb",
+    "runtimeLockSHA256": "b1f63aa1023502223f90d11cb140bbd0ac2638b7ff984ca870dc606a6deb86ad",
+    "verifiedFiles": 26,
+    "workerExecuted": false
+  }
+}
