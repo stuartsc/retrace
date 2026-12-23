@@ -14,8 +14,12 @@ from verify_signed_bundle import (
     LIVE_RECOVERY_SOURCES, check_live_recovery_build, check_live_recovery_follow_up_predecessor,
     METADATA_BASE, METADATA_PREDECESSOR_SOURCE, METADATA_SOURCES, READER_SCROLL_FOLLOW_UP_BUILD,
     READER_SCROLL_SOURCES, READER_SCROLL_FOLLOW_UP_SOURCES,
-    SAVED_SPEECH_BASE, SAVED_SPEECH_SOURCES, SAVED_SPEECH_SUPPORT, SAVED_SPEECH_TESTS,
-    check_saved_speech_predecessor, saved_speech_sources,
+    SAVED_SPEECH_BASE, SAVED_SPEECH_BUILD, SAVED_SPEECH_COMMIT,
+    SAVED_SPEECH_SOURCES, SAVED_SPEECH_SUPPORT, SAVED_SPEECH_TESTS,
+    SAVED_SPEECH_FOLLOW_UP_BASE, SAVED_SPEECH_FOLLOW_UP_SOURCES,
+    SAVED_SPEECH_FOLLOW_UP_SUPPORT, SAVED_SPEECH_FOLLOW_UP_TESTS,
+    check_saved_speech_follow_up_predecessor, check_saved_speech_predecessor,
+    saved_speech_follow_up_sources, saved_speech_sources,
     STORAGE_BUILD, STORAGE_COMMIT, STORAGE_RELEASE_RECORD, STORAGE_SOURCES, STORAGE_SUPPORT,
     check_storage_predecessor, storage_update_sources,
     TRANSCRIPT_QUALITY_BASE, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT,
@@ -45,15 +49,25 @@ class NativeLiveUpdateTests(unittest.TestCase):
                                               AUDIO_REVIEW_SCHEDULING_SOURCES, AUDIO_REVIEW_SCHEDULING_SUPPORT)
 
     def testSavedSpeechRequiresExactReviewedSourcesAndTests(self):
-        required = SAVED_SPEECH_SOURCES | SAVED_SPEECH_TESTS
-        self.assertEqual(saved_speech_sources(required | SAVED_SPEECH_SUPPORT), sorted(SAVED_SPEECH_SOURCES))
+        self.assertExactReviewSources(saved_speech_sources, SAVED_SPEECH_SOURCES,
+                                      SAVED_SPEECH_TESTS, SAVED_SPEECH_SUPPORT)
+
+    def testSavedSpeechFollowUpRequiresExactReviewedSourcesAndTests(self):
+        self.assertExactReviewSources(saved_speech_follow_up_sources, SAVED_SPEECH_FOLLOW_UP_SOURCES,
+                                      SAVED_SPEECH_FOLLOW_UP_TESTS, SAVED_SPEECH_FOLLOW_UP_SUPPORT)
+
+    def assertExactReviewSources(self, check_sources, sources, tests, support):
+        required = sources | tests
+        self.assertEqual(check_sources(required), sorted(sources))
+        self.assertEqual(check_sources(required | support), sorted(sources))
         for path in required:
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "exact reviewed"):
-                saved_speech_sources(required - {path})
+                check_sources(required - {path})
         for path in ("Package.resolved", "Database/Schema.swift", "App/Tests/Other.swift",
-                     "scripts/release_validation/install_live_reader.py"):
+                     "scripts/release_validation/install_live_reader.py",
+                     "docs/fixtures/release-validation/review-2612.23.1-signing.json"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "exact reviewed"):
-                saved_speech_sources(required | {path})
+                check_sources(required | {path})
 
     def assertTranscriptQualitySourceSet(self, check_sources, sources, support):
         self.assertEqual(check_sources(sources | support), sorted(sources))
@@ -99,6 +113,15 @@ class NativeLiveUpdateTests(unittest.TestCase):
             AUDIO_REVIEW_SCHEDULING_BUILD, AUDIO_REVIEW_SCHEDULING_COMMIT,
             "review-2612.22.2-signing.json", "savedSpeechBaseSource",
             freeze_error="frozen saved speech", required_tests=SAVED_SPEECH_TESTS,
+        )
+
+    def testSavedSpeechFollowUpChecksPredecessorAndBothSourceBaselines(self):
+        self.assertTranscriptQualityPredecessor(
+            check_saved_speech_follow_up_predecessor, "SAVED_SPEECH_FOLLOW_UP_COMMIT",
+            SAVED_SPEECH_FOLLOW_UP_BASE, SAVED_SPEECH_FOLLOW_UP_SOURCES,
+            SAVED_SPEECH_BUILD, SAVED_SPEECH_COMMIT,
+            "review-2612.23.1-signing.json", "savedSpeechFollowUpBaseSource",
+            freeze_error="frozen saved speech follow-up", required_tests=SAVED_SPEECH_FOLLOW_UP_TESTS,
         )
 
     def assertTranscriptQualityPredecessor(self, check_predecessor, commit_pin, baseline, sources,

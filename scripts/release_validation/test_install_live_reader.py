@@ -78,8 +78,12 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None,
                       metadata=False, storage=False, audio_refinement=False, transcript_quality=False,
-                      transcript_quality_follow_up=False, audio_review_scheduling=False, saved_speech=False):
-        if saved_speech:
+                      transcript_quality_follow_up=False, audio_review_scheduling=False, saved_speech=False,
+                      saved_speech_follow_up=False):
+        if saved_speech_follow_up:
+            older, newer = installer.SAVED_SPEECH_BUILD, installer.SAVED_SPEECH_FOLLOW_UP_BUILD
+            old_pins, new_pins = installer.SAVED_SPEECH_RELEASES, installer.SAVED_SPEECH_FOLLOW_UP_RELEASES
+        elif saved_speech:
             older, newer = installer.AUDIO_REVIEW_SCHEDULING_BUILD, installer.SAVED_SPEECH_BUILD
             old_pins, new_pins = installer.AUDIO_REVIEW_SCHEDULING_RELEASES, installer.SAVED_SPEECH_RELEASES
         elif audio_review_scheduling:
@@ -125,7 +129,8 @@ class LiveReaderInstallTests(unittest.TestCase):
             older, newer = "2612.7.3", "2612.8.1"
             old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
         pins = {}
-        quality_pair = transcript_quality or transcript_quality_follow_up or audio_review_scheduling or saved_speech
+        quality_pair = (transcript_quality or transcript_quality_follow_up or audio_review_scheduling
+                        or saved_speech or saved_speech_follow_up)
         old_source = old_pins[older][0] if storage or audio_refinement or quality_pair else "3" * 40
         new_source = new_pins[newer][0] if storage else "8" * 40
         for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
@@ -147,7 +152,10 @@ class LiveReaderInstallTests(unittest.TestCase):
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
             if recovery or scroll or metadata or storage or audio_refinement or quality_pair:
-                if saved_speech:
+                if saved_speech_follow_up:
+                    sources = installer.SAVED_SPEECH_FOLLOW_UP_SOURCES
+                    self.receipt.update(savedSpeechFollowUpBaseSource=installer.SAVED_SPEECH_COMMIT)
+                elif saved_speech:
                     sources = installer.SAVED_SPEECH_SOURCES
                     self.receipt.update(savedSpeechBaseSource=installer.AUDIO_REVIEW_SCHEDULING_COMMIT)
                 elif audio_review_scheduling:
@@ -202,16 +210,29 @@ class LiveReaderInstallTests(unittest.TestCase):
                 self.skipTest("Use an APFS fixture volume to exercise real app exchange")
             raise
 
-    def prepare_saved_speech_pair(self):
+    def prepare_saved_speech_pair(self, follow_up=False):
         self.requireExchange()
-        self.december_pair(saved_speech=True)
+        if follow_up:
+            self.december_pair(saved_speech_follow_up=True)
+            version = installer.SAVED_SPEECH_FOLLOW_UP_BUILD
+            signing_pins = installer.SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPTS
+        else:
+            self.december_pair(saved_speech=True)
+            version = installer.SAVED_SPEECH_BUILD
+            signing_pins = installer.SAVED_SPEECH_SIGNING_RECEIPTS
         self.receipt_path.write_text(json.dumps(self.receipt, indent=2, sort_keys=True) + "\n")
-        self.enterContext(patch.dict(installer.SAVED_SPEECH_SIGNING_RECEIPTS,
-                                     {installer.SAVED_SPEECH_BUILD: installer.digest(self.receipt_path)}))
+        self.enterContext(patch.dict(signing_pins, {version: installer.digest(self.receipt_path)}))
         self.prepare()
 
     def testFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped(self):
         self.prepare_saved_speech_pair()
+        self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
+
+    def testFailedFollowUpInstallRestoresUnchangedPairOnlyWhileStopped(self):
+        self.prepare_saved_speech_pair(follow_up=True)
+        self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
+
+    def assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped(self):
         checked_pair = installer.installed_candidate
         for stopped in [True, False]:
             with self.subTest(stopped=stopped):
@@ -661,6 +682,21 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.assertRejectsChangedQualityEvidence(installer.SAVED_SPEECH_BUILD,
                                                  installer.SAVED_SPEECH_SIGNING_RECEIPTS,
                                                  "savedSpeechBaseSource")
+
+    def testSavedSpeechOriginalSigningReceiptRemainsAccepted(self):
+        path = Path(__file__).resolve().parents[2] / "docs/fixtures/release-validation/review-2612.23.1-signing.json"
+        self.assertEqual(installer.read_receipt(path)["localBuildVersion"], installer.SAVED_SPEECH_BUILD)
+
+    def testSavedSpeechFollowUpPinsSignedPairAndPreservesPrivacyDuringRollback(self):
+        self.december_pair(saved_speech_follow_up=True)
+        self.assertPinnedReceiptPreservesCompatiblePrivacy(installer.SAVED_SPEECH_FOLLOW_UP_BUILD,
+                                                           installer.SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPTS)
+
+    def testSavedSpeechFollowUpRejectsChangedReleaseEvidence(self):
+        self.december_pair(saved_speech_follow_up=True)
+        self.assertRejectsChangedQualityEvidence(installer.SAVED_SPEECH_FOLLOW_UP_BUILD,
+                                                 installer.SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPTS,
+                                                 "savedSpeechFollowUpBaseSource")
 
     def assertRejectsChangedQualityEvidence(self, version, receipt_pins, base_field):
         sources = self.receipt["changedProductionSources"]

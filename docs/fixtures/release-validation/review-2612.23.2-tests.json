@@ -1,0 +1,45 @@
+{
+  "cleanFocusedSwift": {
+    "failures": 0,
+    "host": "M3 Max companion",
+    "selected": 212,
+    "skipped": 4
+  },
+  "macOS26SpeechAdapter": {
+    "failures": 0,
+    "host": "M1 Max laptop",
+    "scope": "Native buffer conversion, ordered burst delivery and gap rejection. No microphone or recognition-latency claim.",
+    "skipped": 0,
+    "tests": 2
+  },
+  "nativeReplay": {
+    "companionTestArchiveSHA256": "72223ded121363f801a9f886fec67d96d2d9f48bd91e88db6f371b2cfeab1aa7",
+    "criticalHits": [
+      4,
+      4,
+      4
+    ],
+    "criticalTermsPerScenario": 4,
+    "fixture": "WhisperTimedWords",
+    "host": "M1 Max laptop",
+    "metalRequested": true,
+    "model": "large-v3-turbo",
+    "originalAACUnchanged": true,
+    "referenceWordsPerScenario": 32,
+    "scenarios": [
+      "quality",
+      "repeated",
+      "unrelated"
+    ],
+    "wordErrors": [
+      0,
+      0,
+      0
+    ]
+  },
+  "releaseScripts": {
+    "failures": 0,
+    "tests": 81
+  },
+  "remainingOptIn": "Native governor soak"
+}
