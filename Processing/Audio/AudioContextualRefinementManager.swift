@@ -4,9 +4,8 @@ import Database
 import Storage
 import CoreGraphics
 
-/// Pass-3 contextual refinement: re-transcribes pass-2 batches using neighboring transcript text
-/// as initial_prompt to improve coherence and reduce hallucinations.
-/// Runs only when idle (AC power + no user activity for 5 minutes).
+/// Pass-3 contextual refinement uses neighboring text as a hint for a new reading.
+/// Recent work can also compare against first-pass text retained after a quality review.
 /// Owner: PROCESSING agent
 public actor AudioContextualRefinementManager {
 
@@ -15,6 +14,7 @@ public actor AudioContextualRefinementManager {
     private let audioWriter: AudioSegmentWriter
     private let storageRoot: URL
     private let mediaReader: AudioRefinementMediaReader?
+    private let automaticSelection: AutomaticAudioSelection
     private var isRunning = false
     private var automaticProgress = AutomaticRefinementProgression()
 
@@ -41,16 +41,21 @@ public actor AudioContextualRefinementManager {
         transcriptionQueries: AudioTranscriptionQueries,
         audioWriter: AudioSegmentWriter,
         storageRoot: URL,
-        mediaReader: AudioRefinementMediaReader? = nil
+        mediaReader: AudioRefinementMediaReader? = nil,
+        automaticSelection: AutomaticAudioSelection? = nil
     ) {
         self.transcriptionService = transcriptionService
         self.transcriptionQueries = transcriptionQueries
         self.audioWriter = audioWriter
         self.storageRoot = storageRoot
         self.mediaReader = mediaReader
+        self.automaticSelection = automaticSelection ?? { pass, since, before, excluded, context in
+            try await transcriptionQueries.automaticRefinementSelection(inputPass: pass, recentSince: since,
+                before: before, excluding: excluded, requireNearbyContext: context, includeReviewedFirstPass: true)
+        }
     }
 
-    /// Process all pass-2 transcriptions that can be contextually refined
+    /// Work through eligible recordings until the batch limit or scheduling gate is reached.
     public func processAllPendingRefinements(
         runMode: RunMode = .automatic,
         maxBatches: Int? = nil,
@@ -98,10 +103,10 @@ public actor AudioContextualRefinementManager {
                 if let recentSince {
                     let before = automaticProgress.before
                     let excluded = automaticProgress.exclusions(at: .now)
-                    let selection = try await transcriptionQueries.automaticRefinementSelection(
-                        inputPass: 2, recentSince: recentSince, before: before, excluding: excluded,
-                        requireNearbyContext: runMode == .automatic
-                    )
+                    let requireNearbyContext = runMode == .automatic
+                    let selection = try await AutomaticRefinementProgression.retryBusyRead { [automaticSelection] in
+                        try await automaticSelection(2, recentSince, before, excluded, requireNearbyContext)
+                    }
                     try BackgroundProcessingContext.checkCancellation()
                     guard let candidate = automaticProgress.take(selection, component: "ContextualRefinement") else { break }
                     automaticCandidate = candidate
@@ -125,7 +130,7 @@ public actor AudioContextualRefinementManager {
             }
 
             guard !batchPaths.isEmpty else {
-                Log.info("[ContextualRefinement] No more pass-2 batches to refine", category: .processing)
+                Log.info("[ContextualRefinement] No more eligible recordings", category: .processing)
                 break
             }
 
@@ -155,9 +160,11 @@ public actor AudioContextualRefinementManager {
                 let recording: AudioTranscriptionQueries.RefinementRecording
                 do {
                     let original: AudioTranscriptionQueries.RefinementRecording?
-                    if automaticCandidate != nil {
+                    if let automaticCandidate {
                         original = try await AutomaticRefinementProgression.retryBusyRead { [transcriptionQueries] in
-                            try await transcriptionQueries.automaticRecordingForRefinement(batchAudioPath: batchPath, inputPass: 2)
+                            try await transcriptionQueries.automaticRecordingForRefinement(
+                                batchAudioPath: batchPath, inputPass: automaticCandidate.inputPass
+                            )
                         }
                         try BackgroundProcessingContext.checkCancellation()
                     } else {
@@ -316,7 +323,7 @@ public actor AudioContextualRefinementManager {
             return .failed(phase: .media, reason: automatic ? "unverified_refinement_media" : "decode_failed")
         }
 
-        // 4. Transcribe with text prompt only. Do not delete pass-2 unless this pass succeeds.
+        // 4. Re-read the original recording with a text hint.
         let decision: AudioTranscriptionDecision
         do {
             if automatic {
@@ -399,7 +406,7 @@ public actor AudioContextualRefinementManager {
             return .skipped(reason: "empty_replacement_batch")
         }
 
-        // 11. Atomically insert pass-3 records and remove pass-2 replacements.
+        // 11. Atomically publish the new revision against the exact input and context.
         do {
             try BackgroundProcessingContext.checkCancellation()
             let inserted = try await transcriptionQueries.replacePass2RecordsForBatch(
@@ -427,16 +434,17 @@ public actor AudioContextualRefinementManager {
         recording: AudioTranscriptionQueries.RefinementRecording,
         mediaIsCurrent: @escaping @Sendable () -> Bool
     ) async {
+        guard recording.inputPass == 2 else { return }
         do {
             try BackgroundProcessingContext.checkCancellation()
             _ = try await transcriptionQueries.markBatchRefinementAttempted(
                 batchAudioPath: batchPath,
-                transcriptionPass: 2,
+                transcriptionPass: recording.inputPass,
                 transcriptStatus: status.rawValue,
                 qualityFlag: reason, expectedRecording: recording, mediaIsCurrent: mediaIsCurrent
             )
         } catch {
-            Log.error("[ContextualRefinement] Failed to retire candidate \(batchPath): \(error)", category: .processing)
+            Log.error("[ContextualRefinement] phase=commit reason=candidate_retirement_failed", category: .processing)
         }
     }
 

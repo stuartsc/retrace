@@ -39,6 +39,42 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures"), 5)
     }
 
+    func testSpeechOutsideOneDayCanPassSeveralPagesOfQuietWithoutRetiringAnyFile() async throws {
+        let start = Int64(now.timeIntervalSince1970 * 1000) - 5 * 86_400_000
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM quiet WHERE i<1100)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,created_at,transcript_status,quality_flags)
+            SELECT '',\(start)+i,\(start)+i+10,'microphone','audio/batch_quiet_'||i,\(start),'pending','pending_low_energy_v1'
+            FROM quiet
+            """)
+        let speech = try await seed(at: now.addingTimeInterval(-3 * 86_400))
+        var chosen: [Int64] = []
+        for _ in 0..<4 {
+            if let row = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true) {
+                chosen.append(row.id)
+            }
+        }
+        XCTAssertEqual(chosen.last, speech)
+        let fallback = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now)
+        XCTAssertEqual(fallback?.startTimeMilliseconds, start)
+        let excluded = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, excluding: [speech], preferSpeech: true)
+        XCTAssertEqual(excluded?.id, fallback?.id)
+        XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures WHERE transcript_status='pending'"), 1102)
+    }
+
+    func testRecentRepairCursorDoesNotPromoteAncientOrFutureWorkToRecent() async throws {
+        let old = try await seed(at: now.addingTimeInterval(-90_000), status: "needs_repair")
+        let current = try await seed(at: now.addingTimeInterval(-100), status: "needs_repair")
+        _ = try await seed(at: now.addingTimeInterval(30), status: "needs_repair")
+        let result = try await queries.getNewestRepairBatch(recentAt: now)
+        XCTAssertEqual(result?.id, current)
+        let row = try XCTUnwrap(result)
+        let earlier = try await queries.getNewestRepairBatch(before: (row.startTimeMilliseconds, row.id), recentAt: now)
+        XCTAssertNil(earlier)
+        let backlog = try await queries.getOldestRepairBatch()
+        XCTAssertEqual(backlog?.id, old)
+    }
+
     func testFirstPassEligibilitySurvivesAgeQuietHintsAndClockChanges() async throws {
         let quiet = try await seed(at: now.addingTimeInterval(-72 * 3_600))
         try exec("UPDATE audio_captures SET quality_flags = 'pending_low_energy_v1' WHERE id = \(quiet)")

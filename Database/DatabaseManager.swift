@@ -204,7 +204,7 @@ public actor DatabaseManager: DatabaseProtocol {
     }
 
     /// Owns a separate read transaction domain while preserving this database's encryption policy.
-    public func makeRecallReadConnection() throws -> SQLiteConnection {
+    public func makeRecallReadConnection(busyTimeoutMilliseconds: Int32? = nil) throws -> SQLiteConnection {
         guard isInitialized, let db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
@@ -212,6 +212,14 @@ public actor DatabaseManager: DatabaseProtocol {
             return SQLiteConnection(db: db)
         }
         let reader = try SQLiteConnection(readOnlyDatabasePath: NSString(string: databasePath).expandingTildeInPath)
+        if let busyTimeoutMilliseconds {
+            guard let pointer = reader.getConnection(), sqlite3_busy_timeout(pointer, busyTimeoutMilliseconds) == SQLITE_OK else {
+                throw DatabaseError.connectionFailed(underlying: "Read-only connection timeout setup failed")
+            }
+        }
+        #if DEBUG
+        if unencryptedPrivateFileForTesting { return reader }
+        #endif
         let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
         if defaults.object(forKey: "encryptionEnabled") as? Bool == true {
             // A reader never generates/replaces the writer's key. Keep key-bearing SQL out of errors/logs.

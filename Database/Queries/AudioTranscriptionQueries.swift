@@ -490,8 +490,19 @@ public actor AudioTranscriptionQueries {
         public let source: AudioSource
         public var startTime: Date { Schema.timestampToDate(startMilliseconds) }
         fileprivate let startMilliseconds: Int64
-        fileprivate let inputPass: Int
+        public let inputPass: Int
         fileprivate let rows: [AudioTranscription]
+
+        fileprivate var awaitingContext: Bool {
+            guard inputPass == 1 else { return false }
+            let sentences = rows.filter { $0.batchAudioPath != nil && $0.transcriptionPass == 1 }
+            return !sentences.isEmpty && sentences.allSatisfy {
+                let flags = Set(($0.qualityFlags ?? "").split(separator: ",").map(String.init))
+                return flags.contains(AudioTranscriptionQueries.reviewedWordingFlag)
+                    && !flags.contains(AudioTranscriptionQueries.contextReviewedFlag)
+                    && flags.contains(AudioTranscriptionQueries.disagreementFlag)
+            }
+        }
 
         public var inputText: String {
             rows.filter { $0.batchAudioPath != nil && $0.transcriptionPass == inputPass }
@@ -597,9 +608,14 @@ public actor AudioTranscriptionQueries {
             throw DatabaseError.queryExecutionFailed("Replacement records must use the target batch audio path")
         }
 
-        if let expectedRecording, !transcriptions.allSatisfy({
-            $0.source == expectedRecording.source && $0.transcriptionPass == expectedRecording.inputPass + 1
-        }) { return [] }
+        if let expectedRecording {
+            let retained = expectedRecording.inputPass == 1 && expectedContext != nil
+            if retained && (!expectedRecording.awaitingContext || mediaIsCurrent == nil) { return [] }
+            let next = retained ? 3 : expectedRecording.inputPass + 1
+            guard transcriptions.allSatisfy({
+                $0.source == expectedRecording.source && $0.transcriptionPass == next
+            }) else { return [] }
+        }
         let inserted: [Int64] = try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expectedRecording,
                                                           mediaIsCurrent: mediaIsCurrent, stale: []) {
             if let expectedContext {
@@ -1685,7 +1701,7 @@ public actor AudioTranscriptionQueries {
     /// followed by an oldest pending turn in the owner, including quiet recordings.
     /// A hint only changes ordering; it never completes or removes a recording.
     public func getFirstPassPendingBatch(preferRecent: Bool = true, now: Date = Date(),
-                                         excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
+                                         excluding ids: [Int64] = [], preferSpeech: Bool = false) throws -> UntranscribedBatch? {
         if preferRecent {
             if let fresh = try getFreshPendingBatch(now: now, excluding: ids) { return fresh }
             let lower = now.addingTimeInterval(-24 * 60 * 60).timeIntervalSince1970 * 1_000
@@ -1698,7 +1714,48 @@ public actor AudioTranscriptionQueries {
                 return recent
             }
         }
+        if preferSpeech, let speech = try oldestSpeechPage(excluding: ids) { return speech }
         return try selectAutomaticBatch(status: "pending", newestFirst: false, excluding: ids)
+    }
+
+    private var speechCursor: (startTimeMilliseconds: Int64, id: Int64)?
+
+    /// Seek one bounded page of keys. The privacy-filtered read below is the
+    /// only source of recordings. Keep the cursor on a hit until admission.
+    private func oldestSpeechPage(excluding ids: [Int64]) throws -> UntranscribedBatch? {
+        let after = speechCursor
+        // Release the seek statement's read transaction before preparing the
+        // privacy-filtered query. A stepped SELECT may predate a new hold.
+        let last = try speechPageEnd(after: after)
+        let row = try selectAutomaticBatch(status: "pending", newestFirst: false, excludeLowEnergy: true,
+            after: after, through: last, excluding: ids)
+        if row == nil { speechCursor = last }
+        return row
+    }
+
+    private func speechPageEnd(after: (startTimeMilliseconds: Int64, id: Int64)?) throws
+        -> (startTimeMilliseconds: Int64, id: Int64)? {
+        let seek = after == nil ? "" : "AND start_time >= ?1 AND (start_time,id) > (?1,?2)"
+        let sql = """
+            SELECT start_time,id FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
+            WHERE transcript_status='pending' \(seek)
+            ORDER BY start_time,id LIMIT 1 OFFSET 511
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryPreparationFailed("Unable to seek pending audio")
+        }
+        defer { sqlite3_finalize(statement) }
+        if let after {
+            sqlite3_bind_int64(statement, 1, after.startTimeMilliseconds)
+            sqlite3_bind_int64(statement, 2, after.id)
+        }
+        let code = sqlite3_step(statement)
+        guard code == SQLITE_ROW || code == SQLITE_DONE else {
+            throw DatabaseError.queryExecutionFailed("Unable to page pending audio")
+        }
+        return code == SQLITE_ROW
+            ? (sqlite3_column_int64(statement, 0), sqlite3_column_int64(statement, 1)) : nil
     }
 
     /// Heavy repair owns a separate quiet-time admission; first-pass recordings
@@ -1711,8 +1768,17 @@ public actor AudioTranscriptionQueries {
 
     /// Newest repair-pending row first (the owner's recent days), for admission without a companion owner.
     /// The optional descending keyset lets the caller step past rows in failure backoff.
-    public func getNewestRepairBatch(before: (startTimeMilliseconds: Int64, id: Int64)? = nil) throws -> UntranscribedBatch? {
-        try selectAutomaticBatch(status: "needs_repair", newestFirst: true, before: before)
+    public func getNewestRepairBatch(before: (startTimeMilliseconds: Int64, id: Int64)? = nil,
+                                     recentAt now: Date? = nil) throws -> UntranscribedBatch? {
+        let range = try now.map { now -> (Int64, Int64) in
+            let lower = now.addingTimeInterval(-86_400).timeIntervalSince1970 * 1_000
+            let upper = now.timeIntervalSince1970 * 1_000
+            guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
+                throw DatabaseError.queryExecutionFailed("Repair selection requires a representable clock")
+            }
+            return (Int64(lower), Int64(upper))
+        }
+        return try selectAutomaticBatch(status: "needs_repair", newestFirst: true, timeRange: range, before: before)
     }
 
     /// Fresh or recent (24 h) speech-like pending audio only. The old `pending_low_energy_v1`
@@ -1765,6 +1831,7 @@ public actor AudioTranscriptionQueries {
                                      excludeLowEnergy: Bool = false,
                                      after: (startTimeMilliseconds: Int64, id: Int64)? = nil,
                                      before: (startTimeMilliseconds: Int64, id: Int64)? = nil,
+                                     through: (startTimeMilliseconds: Int64, id: Int64)? = nil,
                                      excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
         try Task.checkCancellation()
         guard ids.count <= 256 else { throw DatabaseError.queryExecutionFailed("Too many deferred audio rows") }
@@ -1782,6 +1849,7 @@ public actor AudioTranscriptionQueries {
             \(excludeLowEnergy ? "AND COALESCE(quality_flags, '') != ?" : "")
             \(after == nil ? "" : "AND start_time >= ? AND (start_time > ? OR id > ?)")
             \(before == nil ? "" : "AND start_time <= ? AND (start_time < ? OR id < ?)")
+            \(through == nil ? "" : "AND start_time <= ? AND (start_time,id) <= (?,?)")
             \(ids.isEmpty ? "" : "AND id NOT IN (\(placeholders))")
             AND audio_path IS NOT NULL
             AND audio_path LIKE '%batch_%'
@@ -1811,6 +1879,11 @@ public actor AudioTranscriptionQueries {
             sqlite3_bind_int64(statement, index + 2, before.id)
         }
         let firstExcluded = sqlite3_bind_parameter_count(statement) - Int32(ids.count) + 1
+        if let through {
+            sqlite3_bind_int64(statement, firstExcluded - 3, through.startTimeMilliseconds)
+            sqlite3_bind_int64(statement, firstExcluded - 2, through.startTimeMilliseconds)
+            sqlite3_bind_int64(statement, firstExcluded - 1, through.id)
+        }
         for (offset, id) in ids.enumerated() { sqlite3_bind_int64(statement, firstExcluded + Int32(offset), id) }
         let result = sqlite3_step(statement)
         try Task.checkCancellation()
@@ -1968,6 +2041,7 @@ public actor AudioTranscriptionQueries {
 
     public struct AutomaticRefinementCandidate: Sendable, Equatable {
         public let path: String
+        public let inputPass: Int
         fileprivate let start: Int64
         fileprivate let end: Int64
         fileprivate let rowID: Int64
@@ -1984,11 +2058,21 @@ public actor AudioTranscriptionQueries {
 
     public func automaticRefinementSelection(inputPass: Int, recentSince: Date,
         before cursor: AutomaticRefinementCandidate?, excluding paths: [String],
-        requireNearbyContext: Bool = false) throws -> AutomaticRefinementSelection {
+        requireNearbyContext: Bool = false, includeReviewedFirstPass: Bool = false) throws -> AutomaticRefinementSelection {
         guard (1...2).contains(inputPass), paths.count <= 64 else { return .exhausted }
         return try withContextReadDeadline(automaticRefinement: true) { _ in
-            try readRefinementSelection(inputPass: inputPass, recentSince: recentSince, before: cursor,
-                                        excluding: paths, requireNearbyContext: requireNearbyContext)
+            let page = try readRefinementSelection(inputPass: inputPass, recentSince: recentSince, before: cursor,
+                excluding: paths, requireNearbyContext: requireNearbyContext,
+                includeReviewedFirstPass: includeReviewedFirstPass)
+            // A sparse second pass can be far behind many quiet rows. Seek it
+            // independently without skipping intervening retained disagreements.
+            if inputPass == 2, includeReviewedFirstPass, cursor == nil, case .scanIncomplete(let boundary) = page,
+               case .candidate(let sparse) = try readRefinementSelection(inputPass: 2, recentSince: recentSince,
+                   before: nil, excluding: paths, requireNearbyContext: requireNearbyContext) {
+                return .candidate(.init(path: sparse.path, inputPass: 2, start: boundary.start,
+                    end: boundary.end, rowID: boundary.rowID))
+            }
+            return page
         }
     }
 
@@ -2013,8 +2097,9 @@ public actor AudioTranscriptionQueries {
 
     private func readRefinementSelection(inputPass: Int, recentSince: Date,
         before cursor: AutomaticRefinementCandidate?, excluding paths: [String],
-        requireNearbyContext: Bool) throws -> AutomaticRefinementSelection {
+        requireNearbyContext: Bool, includeReviewedFirstPass: Bool = false) throws -> AutomaticRefinementSelection {
         let limit = Self.refinementScanLimit
+        let contextual = inputPass == 2 && includeReviewedFirstPass
         let quality = inputPass == 1
             ? "AND c.transcript_status IN ('transcribed','needs_review','language_uncertain')"
             : """
@@ -2031,11 +2116,11 @@ public actor AudioTranscriptionQueries {
         // The pass index lacks a time column. Bound the entire probe using
         // index-only IDs, then page real sentences in time order. Old and
         // legacy word rows must not displace the current window's sentences.
-        let passProbe = inputPass == 2 ? """
+        let passProbe = inputPass == 2 && !contextual ? """
             SELECT id FROM main.audio_captures INDEXED BY idx_audio_captures_pass
             WHERE transcription_pass = 2 LIMIT 8193
             """ : "SELECT 0 AS id WHERE 0"
-        let passFits = inputPass == 2 ? "SELECT count(*) <= 8192 AS fits FROM pass_probe" : "SELECT 0 AS fits"
+        let passFits = inputPass == 2 && !contextual ? "SELECT count(*) <= 8192 AS fits FROM pass_probe" : "SELECT 0 AS fits"
         let statusCeilings = ["transcribed", "needs_review", "language_uncertain"].map { status in
             """
             SELECT MAX(start_time) AS t FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
@@ -2044,6 +2129,17 @@ public actor AudioTranscriptionQueries {
         }.joined(separator: " UNION ALL ")
         let origin = Self.originalRecordingSourceSQL(path: "c.batch_audio_path",
             requiringContext: inputPass == 2 && requireNearbyContext)
+        let flags = "(',' || COALESCE(c.quality_flags, '') || ',')"
+        let reviewed = "instr(\(flags), ',\(Self.reviewedWordingFlag),')"
+        // A comparison that kept the first pass has no synthetic pass-2 rows.
+        // Only disagreement with a real, visible same-track hint gets another turn.
+        let retained = contextual ? """
+            OR (c.transcription_pass = 1 AND \(reviewed) > 0
+                AND c.transcript_status IN ('transcribed','needs_review','language_uncertain')
+                AND instr(\(flags), ',\(Self.contextReviewedFlag),') = 0
+                AND instr(\(flags), ',\(Self.disagreementFlag),') > 0
+                \(requireNearbyContext ? "" : "AND " + Self.originalRecordingSourceSQL(path: "c.batch_audio_path", requiringContext: true) + " IS NOT NULL"))
+            """ : ""
         let sql = """
             SELECT * FROM (
                 WITH pass_probe AS MATERIALIZED (\(passProbe)),
@@ -2066,24 +2162,23 @@ public actor AudioTranscriptionQueries {
                     )
                 ),
                 picked AS MATERIALIZED (
-                    SELECT c.batch_audio_path AS path, scan.start_time, scan.end_time, scan.id
+                    SELECT c.batch_audio_path AS path, scan.start_time, scan.end_time, scan.id, c.transcription_pass
                     FROM scan CROSS JOIN audio_captures AS c ON c.id = scan.id
-                    WHERE c.transcription_pass = ?5 AND c.source IN ('microphone','system')
+                    WHERE c.source IN ('microphone','system')
                       AND c.batch_audio_path != '' AND c.batch_audio_path != ?6 \(exclusions)
                       AND c.text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
-                      \(quality)
-                      AND instr(',' || COALESCE(c.quality_flags, '') || ',', ',\(Self.reviewedWordingFlag),') = 0
+                      AND ((c.transcription_pass = ?5 \(quality) AND \(reviewed) = 0) \(retained))
                       AND NOT EXISTS (
                         SELECT 1 FROM audio_captures AS newer
                         WHERE newer.batch_audio_path = c.batch_audio_path
-                          AND newer.source != 'word' AND newer.transcription_pass > ?5
+                          AND newer.source != 'word' AND newer.transcription_pass > c.transcription_pass
                       )
                       AND \(origin) IS NOT NULL
                     ORDER BY scan.start_time DESC, scan.end_time DESC, scan.id DESC LIMIT 1
                 )
-                SELECT path, start_time, end_time, id FROM picked
+                SELECT path, start_time, end_time, id, transcription_pass FROM picked
                 UNION ALL
-                SELECT NULL, start_time, end_time, id FROM (
+                SELECT NULL, start_time, end_time, id, ?5 FROM (
                     SELECT start_time, end_time, id FROM scan
                     ORDER BY start_time DESC, end_time DESC, id DESC LIMIT 1 OFFSET \(limit - 1)
                 ) WHERE NOT EXISTS (SELECT 1 FROM picked)
@@ -2108,7 +2203,8 @@ public actor AudioTranscriptionQueries {
             throw DatabaseError.queryExecutionFailed("Unable to read automatic refinement candidate")
         }
         let path = sqlite3_column_text(statement, 0).map { String(cString: $0) }
-        let boundary = AutomaticRefinementCandidate(path: path ?? "", start: sqlite3_column_int64(statement, 1),
+        let boundary = AutomaticRefinementCandidate(path: path ?? "", inputPass: Int(sqlite3_column_int(statement, 4)),
+            start: sqlite3_column_int64(statement, 1),
             end: sqlite3_column_int64(statement, 2), rowID: sqlite3_column_int64(statement, 3))
         return path == nil ? .scanIncomplete(before: boundary) : .candidate(boundary)
     }
@@ -2173,13 +2269,20 @@ public actor AudioTranscriptionQueries {
     // Versioned per input revision. A replaced pass receives fresh rows. Bump
     // the token when changing the review model or the acceptance policy.
     private static let reviewedWordingFlag = "word_review_v2"
+    private static let contextReviewedFlag = "context_review_v1"
+    private static let disagreementFlag = "context_requested_v1"
 
     /// A completed comparison is not a failed transcription. Exclude the unchanged
     /// input before LIMIT without changing its status, text, speaker or search rank.
     public func markWordingReviewed(batchAudioPath: String, expected: RefinementRecording,
                                     expectedContext: String? = nil,
+                                    needsContext: Bool = true,
                                     mediaIsCurrent: @Sendable @escaping () -> Bool) throws -> Bool {
-        try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expected,
+        let retained = expected.inputPass == 1 && expectedContext != nil
+        guard !retained || expected.awaitingContext else { return false }
+        let flag = retained ? Self.contextReviewedFlag : Self.reviewedWordingFlag
+        let contextRequest = !retained && expected.inputPass == 1 && needsContext ? "," + Self.disagreementFlag : ""
+        return try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expected,
                                   mediaIsCurrent: mediaIsCurrent, stale: false) {
             if let expectedContext,
                try getNearbyRefinementText(forBatchPath: batchAudioPath, recording: expected) != expectedContext {
@@ -2187,7 +2290,7 @@ public actor AudioTranscriptionQueries {
             }
             let sql = """
                 UPDATE audio_captures
-                SET quality_flags = COALESCE(NULLIF(quality_flags, '') || ',', '') || ?1
+                SET quality_flags = COALESCE(NULLIF(quality_flags, '') || ',', '') || ?1 || ?4
                 WHERE batch_audio_path = ?2 AND transcription_pass = ?3 AND source != 'word'
                   AND instr(',' || COALESCE(quality_flags, '') || ',', ',' || ?1 || ',') = 0
                 """
@@ -2196,7 +2299,8 @@ public actor AudioTranscriptionQueries {
                 throw DatabaseError.queryPreparationFailed(String(cString: sqlite3_errmsg(db)))
             }
             defer { sqlite3_finalize(statement) }
-            sqlite3_bind_text(statement, 1, Self.reviewedWordingFlag, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(statement, 1, flag, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(statement, 4, contextRequest, -1, SQLITE_TRANSIENT)
             sqlite3_bind_text(statement, 2, batchAudioPath, -1, SQLITE_TRANSIENT)
             sqlite3_bind_int(statement, 3, Int32(expected.inputPass))
             guard sqlite3_step(statement) == SQLITE_DONE else {

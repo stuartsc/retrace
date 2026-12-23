@@ -19,8 +19,8 @@ public actor LiveAudioContextReader {
     }
     #endif
 
-    init(database: DatabaseManager) {
-        openConnection = { try await database.makeRecallReadConnection() }
+    init(database: DatabaseManager, busyTimeoutMilliseconds: Int32? = nil) {
+        openConnection = { try await database.makeRecallReadConnection(busyTimeoutMilliseconds: busyTimeoutMilliseconds) }
     }
 
     init(openConnection: @escaping @Sendable () async throws -> SQLiteConnection) {
@@ -72,6 +72,25 @@ public actor LiveAudioContextReader {
         let reader = try await acquireReader()
         return try await reader.getTranscriptions(from: start, to: end, limit: limit,
             includeActivityRows: includeActivityRows)
+    }
+
+    /// Automatic refinement uses a separate instance so it never queues behind
+    /// transcript browsing or the canonical writer's connection mutex.
+    func selectAutomaticRefinement(inputPass: Int, recentSince: Date,
+        before cursor: AudioTranscriptionQueries.AutomaticRefinementCandidate?, excluding paths: [String],
+        requireNearbyContext: Bool) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection {
+        try BackgroundProcessingContext.checkCancellation()
+        try beginRead()
+        defer { endRead() }
+        let reader = try await acquireReader()
+        try BackgroundProcessingContext.checkCancellation()
+        guard !closed else { throw AudioContextReadError.closed }
+        let selection = try await reader.automaticRefinementSelection(inputPass: inputPass, recentSince: recentSince,
+            before: cursor, excluding: paths, requireNearbyContext: requireNearbyContext,
+            includeReviewedFirstPass: inputPass == 2)
+        try BackgroundProcessingContext.checkCancellation()
+        guard !closed else { throw AudioContextReadError.closed }
+        return selection
     }
 
     private func acquireReader() async throws -> AudioTranscriptionQueries {

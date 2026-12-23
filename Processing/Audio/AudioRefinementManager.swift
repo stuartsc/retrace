@@ -97,9 +97,12 @@ struct AutomaticRefinementProgression {
         return Array(cooldown.keys)
     }
 
-    mutating func advance(_ candidate: Candidate, needsCooldown: Bool, at now: ContinuousClock.Instant = .now) {
-        if before != nil || cursor == nil { cursor = candidate; scanTurns += 1 }
-        else { scanTurns = 0 }
+    mutating func advance(_ candidate: Candidate, needsCooldown: Bool, at now: ContinuousClock.Instant = .now,
+                          moveCursor: Bool = true) {
+        if moveCursor {
+            if before != nil || cursor == nil { cursor = candidate; scanTurns += 1 }
+            else { scanTurns = 0 }
+        }
         if needsCooldown {
             if cooldown[candidate.path] == nil, cooldown.count >= 64, let oldest = cooldown.min(by: { $0.value < $1.value }) {
                 cooldown.removeValue(forKey: oldest.key)
@@ -190,6 +193,20 @@ enum AudioRefinementBatchResult {
     }
 }
 
+/// A quiet turn with no fresh work falls through to the existing backlog
+/// immediately. Count only attempts, never the number of rows inspected.
+public struct AudioReviewPriority: Sendable {
+    private var freshAttempts = 0
+    public init() {}
+    public var tryFreshFirst: Bool { freshAttempts < 3 }
+    public mutating func recordFreshAttempt() { freshAttempts = min(3, freshAttempts + 1) }
+    public mutating func beginBacklogTurn() { freshAttempts = 0 }
+}
+
+public typealias AutomaticAudioSelection = @Sendable (
+    Int, Date, AudioTranscriptionQueries.AutomaticRefinementCandidate?, [String], Bool
+) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection
+
 public actor AudioRefinementManager {
 
     private let transcriptionService: any TranscriptionProtocol
@@ -197,6 +214,7 @@ public actor AudioRefinementManager {
     private let audioWriter: AudioSegmentWriter
     private let storageRoot: URL
     private let mediaReader: AudioRefinementMediaReader?
+    private let automaticSelection: AutomaticAudioSelection
     private var isRunning = false
     private var automaticProgress = AutomaticRefinementProgression()
 
@@ -227,17 +245,23 @@ public actor AudioRefinementManager {
         transcriptionQueries: AudioTranscriptionQueries,
         audioWriter: AudioSegmentWriter,
         storageRoot: URL,
-        mediaReader: AudioRefinementMediaReader? = nil
+        mediaReader: AudioRefinementMediaReader? = nil,
+        automaticSelection: AutomaticAudioSelection? = nil
     ) {
         self.transcriptionService = transcriptionService
         self.transcriptionQueries = transcriptionQueries
         self.audioWriter = audioWriter
         self.storageRoot = storageRoot
         self.mediaReader = mediaReader
+        self.automaticSelection = automaticSelection ?? { pass, since, before, excluded, context in
+            try await transcriptionQueries.automaticRefinementSelection(inputPass: pass, recentSince: since,
+                before: before, excluding: excluded, requireNearbyContext: context)
+        }
     }
 
     /// Process all pass-1 transcriptions that can be refined
-    public func processAllPendingRefinements(maxBatches: Int? = nil, recentSince: Date? = nil) async -> RefinementResult {
+    public func processAllPendingRefinements(maxBatches: Int? = nil, recentSince: Date? = nil,
+                                              freshOnly: Bool = false) async -> RefinementResult {
         guard !isRunning else {
             Log.warning("[AudioRefinement] Already running, skipping", category: .processing)
             return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
@@ -276,15 +300,21 @@ public actor AudioRefinementManager {
             var automaticCandidate: AutomaticRefinementProgression.Candidate? = nil
             do {
                 if let recentSince {
-                    let before = automaticProgress.before
+                    let before = freshOnly ? nil : automaticProgress.before
                     let excluded = automaticProgress.exclusions(at: .now)
-                    let selection = try await transcriptionQueries.automaticRefinementSelection(
-                        inputPass: 1, recentSince: recentSince, before: before, excluding: excluded
-                    )
+                    let selection = try await AutomaticRefinementProgression.retryBusyRead { [automaticSelection] in
+                        try await automaticSelection(1, recentSince, before, excluded, false)
+                    }
                     try BackgroundProcessingContext.checkCancellation()
-                    guard let candidate = automaticProgress.take(selection, component: "AudioRefinement") else { break }
-                    automaticCandidate = candidate
-                    batchPaths = [candidate.path]
+                    if freshOnly {
+                        guard case .candidate(let candidate) = selection else { break }
+                        automaticCandidate = candidate
+                        batchPaths = [candidate.path]
+                    } else {
+                        guard let candidate = automaticProgress.take(selection, component: "AudioRefinement") else { break }
+                        automaticCandidate = candidate
+                        batchPaths = [candidate.path]
+                    }
                 } else {
                     let fetchLimit = batchLimit.map { min(10, max($0 - attemptedBatches, 0)) } ?? 10
                     guard fetchLimit > 0 else { break }
@@ -319,7 +349,7 @@ public actor AudioRefinementManager {
                 // Release the turn even when a read or inference is interrupted.
                 defer {
                     if let automaticCandidate {
-                        automaticProgress.advance(automaticCandidate, needsCooldown: !committed)
+                        automaticProgress.advance(automaticCandidate, needsCooldown: !committed, moveCursor: !freshOnly)
                     }
                 }
 
@@ -373,11 +403,11 @@ public actor AudioRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting:
+                case .keptExisting(let reason, _):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
-                            expected: recording, mediaIsCurrent: mediaIsCurrent)
+                            expected: recording, needsContext: reason != "no_local_improvement", mediaIsCurrent: mediaIsCurrent)
                     } catch {
                         Log.debug("[AudioRevision] outcome=review_receipt_deferred", category: .processing)
                     }

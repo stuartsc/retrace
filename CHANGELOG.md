@@ -1,8 +1,14 @@
 # Updates and changelog
 
-Last updated 22 December 2026.
+Last updated 23 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Unreleased · 23 December 2026
+
+- Recent speech can get another check while older recordings keep moving. A difficult recording no longer blocks the next eligible repair. Older reviews remain eligible beyond seven days.
+- When a second pass disagrees and the draft is safer, a third pass can check it with nearby speech. A rejected change keeps the original searchable words.
+- Background review selects work through a separate read-only connection. The original writer still checks privacy and the current transcript before publishing. [Checks and limits](docs/transcription-handoff-20261223.md)
 
 ## Local trial · 22 December 2026 · 2612.22.2
 

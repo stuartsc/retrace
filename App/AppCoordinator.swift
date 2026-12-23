@@ -246,7 +246,7 @@ public actor AppCoordinator {
     private static let manualPass2BatchLimit = 25
     private static let manualPass3BatchLimit = 10
     private static let localRefinementInterval: Duration = .seconds(15)
-    private static let localRefinementHistory: TimeInterval = 7 * 24 * 60 * 60
+    private static let recentSpeechWindow: TimeInterval = 15 * 60
 
     static func shouldStartAutomaticRefinementLoop(
         defaultsValue: Bool?,
@@ -525,13 +525,18 @@ public actor AppCoordinator {
         }
 
         if let contextual = await services.audioContextualRefinement {
+            // Give a newly compared, retained draft a verified contextual turn
+            // before the manual queue continues through older pass-2 rows.
+            let latest = await contextual.processAllPendingRefinements(
+                runMode: .manual, maxBatches: 1, recentSince: Date().addingTimeInterval(-Self.recentSpeechWindow)
+            )
             let result = await contextual.processAllPendingRefinements(
                 runMode: .manual,
-                maxBatches: Self.manualPass3BatchLimit
+                maxBatches: Self.manualPass3BatchLimit - latest.attemptedCount
             )
-            pass3Refined = result.refinedCount
-            totalSentences += result.totalSentences
-            Log.info("[AppCoordinator] Manual pass-3: \(result.refinedCount) refined", category: .app)
+            pass3Refined = result.refinedCount + latest.refinedCount
+            totalSentences += result.totalSentences + latest.totalSentences
+            Log.info("[AppCoordinator] Manual pass-3: \(pass3Refined) refined", category: .app)
         }
 
         return RefinementRunStatus(
@@ -1634,12 +1639,15 @@ public actor AppCoordinator {
     private static func runLocalAudioRefinement(services: ServiceContainer) async {
         let governor = await services.backgroundProcessing
         var contextualFirst = false
+        var priority = AudioReviewPriority()
         while !Task.isCancelled {
             if shouldStartAutomaticRefinementLoop(),
                await services.usesStandaloneAudioReview(),
                let pass2 = await services.audioRefinement, let pass3 = await services.audioContextualRefinement,
                let permit = try? await governor.acquire(.localAudioRefinement) {
-                let recentSince = Date().addingTimeInterval(-localRefinementHistory)
+                // Keep the two historical cursors independent of the head probe.
+                // Older eligible recordings no longer expire on day seven.
+                let recentSince = Date(timeIntervalSince1970: 0)
                 let preferContext = contextualFirst
                 let nextContext = await withTaskCancellationHandler {
                     await BackgroundProcessingContext.$permit.withValue(permit) {
@@ -1649,6 +1657,17 @@ public actor AppCoordinator {
                               shouldStartAutomaticRefinementLoop(),
                               await services.usesStandaloneAudioReview(),
                               !permit.cancellation.isCancelled else { return preferContext }
+                        if priority.tryFreshFirst {
+                            let fresh = await pass2.processAllPendingRefinements(maxBatches: 1,
+                                recentSince: Date().addingTimeInterval(-recentSpeechWindow), freshOnly: true)
+                            if fresh.attemptedCount > 0 {
+                                priority.recordFreshAttempt()
+                                // Preserve the next backlog turn across a burst of fresh speech.
+                                return preferContext
+                            }
+                            guard !Task.isCancelled, !permit.cancellation.isCancelled else { return preferContext }
+                        }
+                        priority.beginBacklogTurn()
                         if preferContext {
                             let result = await pass3.processAllPendingRefinements(maxBatches: 1, recentSince: recentSince)
                             if result.attemptedCount > 0 { return false }

@@ -4,6 +4,19 @@ import Shared
 @testable import Processing
 
 final class AudioRefinementSchedulingPolicyTests: XCTestCase {
+    func testThreeFreshReviewsLeaveOneTurnForBacklogAndEmptyFreshQueueYieldsImmediately() {
+        var policy = AudioReviewPriority()
+        for _ in 0..<3 {
+            XCTAssertTrue(policy.tryFreshFirst)
+            policy.recordFreshAttempt()
+        }
+        XCTAssertFalse(policy.tryFreshFirst)
+        policy.beginBacklogTurn()
+        XCTAssertTrue(policy.tryFreshFirst)
+        policy.recordFreshAttempt()
+        policy.beginBacklogTurn()
+        XCTAssertTrue(policy.tryFreshFirst)
+    }
     func testPass2RefinementYieldsWhenPass1IsActive() {
         let decision = AudioRefinementSchedulingPolicy.decision(
             isPass1Active: true,

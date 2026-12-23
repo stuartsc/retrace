@@ -1,5 +1,7 @@
 # Retrace - Agent Guide
 
+For the recent-speech and repair scheduling changes, read the [23 December checkpoint](docs/transcription-handoff-20261223.md). Treat a review attempt, a retained draft, a published revision and measured accuracy as separate outcomes.
+
 ## Codex model choices
 
 Use GPT-6.2 Astra for diagnosis, design decisions, orchestration and release judgement. Prefer GPT-6.2 Sol for implementation, test writing and routine programming. Apply the effort levels below to both models and reuse worker findings to conserve Stuart’s weekly credit.

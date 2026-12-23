@@ -1,9 +1,9 @@
-import Database
 import Foundation
 import Shared
 import SQLCipher
 import XCTest
 @testable import App
+@testable import Database
 
 final class LiveAudioContextReaderTests: XCTestCase {
     private var containers: [ServiceContainer] = []
@@ -33,12 +33,21 @@ final class LiveAudioContextReaderTests: XCTestCase {
         XCTAssertEqual((first.entries + second.entries + third.entries).map(\.text),
             ["Authored passage 2", "Authored passage 1", "Authored passage 0"])
         XCTAssertNil(third.nextCursor)
+        let refinementReader = try await services.getAutomaticRefinementSelectionReader()
+        XCTAssertFalse(refinementReader === firstReader)
+        _ = try await refinementReader.selectAutomaticRefinement(inputPass: 1, recentSince: start,
+            before: nil, excluding: [], requireNearbyContext: false)
         // The actual service close must revoke a retained factory result before
         // the canonical SQLite writer closes, even if a view still retains it.
         await services.setBeforeDatabaseCloseForTesting {
             do {
                 _ = try await firstReader.getContextPage(from: start, to: end)
                 XCTFail("The reader must close before the recording database")
+            } catch AudioContextReadError.closed { }
+            do {
+                _ = try await refinementReader.selectAutomaticRefinement(inputPass: 1, recentSince: start,
+                    before: nil, excluding: [], requireNearbyContext: false)
+                XCTFail("The refinement reader must close before the recording database")
             } catch AudioContextReadError.closed { }
         }
         try await services.shutdown()
@@ -76,6 +85,82 @@ final class LiveAudioContextReaderTests: XCTestCase {
         let committed = try await reader.getContextPage(from: start, to: end)
         XCTAssertEqual(committed.entries.map(\.id), [2, 1])
     }
+
+    #if DEBUG
+    func testAutomaticSelectionUsesCommittedWALStateAndCurrentPrivacy() async throws {
+        let path = try makePrivateDirectory().appendingPathComponent("selection.sqlite").path
+        let database = DatabaseManager(testingUnencryptedDatabasePath: path)
+        try await database.initialize()
+        let pointer = await database.getConnection()
+        let handle = try XCTUnwrap(pointer)
+        let writer = SQLiteConnection(db: handle)
+        let reader = LiveAudioContextReader(database: database, busyTimeoutMilliseconds: 0)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let committedPath = "audio/batch_1700000000000_system_committed.m4a"
+        let pendingPath = "audio/batch_1700000002000_system_pending.m4a"
+
+        do {
+            try writer.execute(sql: """
+                INSERT INTO audio_captures(text,start_time,end_time,source,batch_audio_path,transcript_status)
+                VALUES('Committed fixture',1700000000000,1700000001000,'system','\(committedPath)','transcribed');
+                """)
+            try writer.beginTransaction()
+            try writer.execute(sql: """
+                INSERT INTO audio_captures(text,start_time,end_time,source,batch_audio_path,transcript_status)
+                VALUES('Pending fixture',1700000002000,1700000003000,'system','\(pendingPath)','transcribed');
+                """)
+            let mutex = UInt(bitPattern: try XCTUnwrap(sqlite3_db_mutex(handle)))
+            let release = DispatchSemaphore(value: 0)
+            let selection: AudioTranscriptionQueries.AutomaticRefinementSelection
+            do {
+                defer { release.signal() }
+                await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().async {
+                        let address = OpaquePointer(bitPattern: mutex)
+                        sqlite3_mutex_enter(address)
+                        entered.resume()
+                        _ = release.wait(timeout: .now() + 5)
+                        sqlite3_mutex_leave(address)
+                    }
+                }
+                selection = try await reader.selectAutomaticRefinement(inputPass: 1, recentSince: start,
+                    before: nil, excluding: [], requireNearbyContext: false)
+            }
+            if case let .candidate(candidate) = selection { XCTAssertEqual(candidate.path, committedPath) }
+            else { XCTFail("Selection must reach committed work while the writer is busy") }
+            try writer.commit()
+            let afterCommit = try await reader.selectAutomaticRefinement(inputPass: 1, recentSince: start,
+                before: nil, excluding: [], requireNearbyContext: false)
+            if case let .candidate(candidate) = afterCommit { XCTAssertEqual(candidate.path, pendingPath) }
+            else { XCTFail("The next selection must observe the committed write") }
+
+            _ = try await database.holdFiveMinutesOfAudio(id: UUID(), clickedAt: start.addingTimeInterval(4))
+            let afterHold = try await reader.selectAutomaticRefinement(inputPass: 1, recentSince: start,
+                before: nil, excluding: [], requireNearbyContext: false)
+            if case .exhausted = afterHold {} else { XCTFail("The existing reader must see the newly provisioned hold") }
+            let queries = AudioTranscriptionQueries(db: handle)
+            let afterValidation = try await queries.automaticRecordingForRefinement(batchAudioPath: pendingPath, inputPass: 1)
+            XCTAssertNil(afterValidation, "Discovery cannot authorise a recording read after a privacy hold")
+
+            let permit = BackgroundProcessingPermit(threadCount: 1)
+            permit.cancellation.cancel()
+            try await BackgroundProcessingContext.$permit.withValue(permit) {
+                do {
+                    _ = try await reader.selectAutomaticRefinement(inputPass: 1, recentSince: start,
+                        before: nil, excluding: [], requireNearbyContext: false)
+                    XCTFail("A revoked permit must not select a recording")
+                } catch is CancellationError {}
+            }
+        } catch {
+            if sqlite3_get_autocommit(handle) == 0 { try? writer.rollback() }
+            await reader.close()
+            try await database.close()
+            throw error
+        }
+        await reader.close()
+        try await database.close()
+    }
+    #endif
 
     func testConcurrentFirstReadsShareOneConnectionAndCursorIdentity() async throws {
         let (path, writer) = try makePrivateFile()
@@ -161,12 +246,16 @@ final class LiveAudioContextReaderTests: XCTestCase {
         return (services, coordinator, start)
     }
 
-    private func makePrivateFile() throws -> (String, SQLiteConnection) {
+    private func makePrivateDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("live-audio-reader-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
         directories.append(directory)
-        let path = directory.appendingPathComponent("authored.sqlite").path
+        return directory
+    }
+
+    private func makePrivateFile() throws -> (String, SQLiteConnection) {
+        let path = try makePrivateDirectory().appendingPathComponent("authored.sqlite").path
         var raw: OpaquePointer?
         XCTAssertEqual(sqlite3_open_v2(path, &raw, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil), SQLITE_OK)
         let pointer = try XCTUnwrap(raw)

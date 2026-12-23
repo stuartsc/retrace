@@ -441,6 +441,13 @@ final class AudioRepairPolicyTests: XCTestCase {
             return XCTFail("Pass 3 must seek the sparse pass-2 row on its first turn")
         }
         XCTAssertEqual(selected.path, path)
+        let combined = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
+            before: nil, excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+        guard case .candidate(let candidate) = combined else {
+            return XCTFail("The production combined queue must also find the sparse recording")
+        }
+        XCTAssertEqual(candidate.path, path)
+        XCTAssertEqual(candidate.inputPass, 2)
         let excluded = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
             before: nil, excluding: [path], requireNearbyContext: true)
         guard case .exhausted = excluded else { return XCTFail("The only sparse candidate is excluded") }
@@ -531,6 +538,64 @@ final class AudioRepairPolicyTests: XCTestCase {
         let marked = try await queries.markWordingReviewed(batchAudioPath: path, expected: recording,
                                                            expectedContext: context, mediaIsCurrent: { true })
         XCTAssertFalse(marked, "A comparison using withdrawn context must not retire the target")
+    }
+
+    func testThirdPassNeedsARealComparisonContextAndItsOwnReceipt() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_target.m4a"
+        try await seedAutomaticSpeech(queries, path: path, start: start, pass: 1)
+        func selected() async throws -> Int? {
+            let result = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
+                before: nil, excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+            if case .candidate(let candidate) = result { return candidate.inputPass }
+            return nil
+        }
+        let input = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let original = try XCTUnwrap(input)
+        let marked = try await queries.markWordingReviewed(batchAudioPath: path, expected: original, mediaIsCurrent: { true })
+        XCTAssertTrue(marked)
+        let missing = try await selected()
+        XCTAssertNil(missing)
+        try await seedAutomaticSpeech(queries, path: "audio/batch_1799999990000_microphone_prior.m4a",
+                                      start: start.addingTimeInterval(-10), pass: 1)
+        let found = try await selected()
+        XCTAssertEqual(found, 1)
+        let retained = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let verified = try XCTUnwrap(retained)
+        let stale = try await queries.markWordingReviewed(batchAudioPath: path, expected: verified,
+            expectedContext: "Different context", mediaIsCurrent: { true })
+        XCTAssertFalse(stale)
+        let context = try await queries.getNearbyRefinementText(forBatchPath: path, recording: verified)
+        let done = try await queries.markWordingReviewed(batchAudioPath: path, expected: verified,
+            expectedContext: try XCTUnwrap(context), mediaIsCurrent: { true })
+        XCTAssertTrue(done)
+        let again = try await selected()
+        XCTAssertNil(again)
+        let firstAgain = try await queries.automaticRefinementCandidate(inputPass: 1, recentSince: start, before: nil, excluding: [])
+        XCTAssertNil(firstAgain)
+        let after = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+        XCTAssertEqual(after?.inputText, original.inputText)
+    }
+
+    func testEquivalentSecondPassDoesNotConsumeAContextTurn() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_equivalent.m4a"
+        try await seedAutomaticSpeech(queries, path: path, start: start, pass: 1)
+        try await seedAutomaticSpeech(queries, path: "audio/batch_1799999990000_microphone_prior.m4a",
+                                      start: start.addingTimeInterval(-10), pass: 1)
+        let input = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let marked = try await queries.markWordingReviewed(batchAudioPath: path, expected: try XCTUnwrap(input),
+            needsContext: false, mediaIsCurrent: { true })
+        XCTAssertTrue(marked)
+        let next = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start, before: nil,
+            excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+        guard case .exhausted = next else { return XCTFail("Equivalent reading should release the turn") }
+        try await executeAudioFixture("UPDATE audio_captures SET quality_flags='word_review_v2' WHERE batch_audio_path='\(path)'")
+        let legacy = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start, before: nil,
+            excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+        guard case .exhausted = legacy else { return XCTFail("An old receipt alone does not establish disagreement") }
     }
 
     private func seedAutomaticSpeech(_ queries: AudioTranscriptionQueries, path: String, start: Date,

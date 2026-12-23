@@ -53,6 +53,7 @@ public actor ServiceContainer {
     private var companionSettingsOwner: CompanionSettingsService?
     private var sourceConfigurationOwner: SourceConfigurationService?
     private var liveAudioContextReader: LiveAudioContextReader?
+    private var automaticRefinementSelectionReader: LiveAudioContextReader?
     private var liveAudioContextClosing = false
     private var markerAccessClosed = false
 
@@ -304,6 +305,7 @@ public actor ServiceContainer {
             // A failed startup may be retried after its joined rollback. Old
             // views retain a terminal reader; the reopened store gets a new one.
             liveAudioContextReader = nil
+            automaticRefinementSelectionReader = nil
             liveAudioContextClosing = false
         }
         await resourceUsage.start { [database] minute in
@@ -535,6 +537,14 @@ public actor ServiceContainer {
             let reader = try await self.registeredAudioReader()
             return (manifest, try await reader.verifiedBytes(for: manifest, recordMetrics: false))
         }
+        let automaticSelection: @Sendable (Int, Date, AudioTranscriptionQueries.AutomaticRefinementCandidate?,
+            [String], Bool) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection = {
+                [weak self] inputPass, recentSince, cursor, paths, requireNearbyContext in
+                guard let self else { throw CancellationError() }
+                let reader = try await self.getAutomaticRefinementSelectionReader()
+                return try await reader.selectAutomaticRefinement(inputPass: inputPass, recentSince: recentSince,
+                    before: cursor, excluding: paths, requireNearbyContext: requireNearbyContext)
+            }
 
         if audioRefinement == nil {
             let refinement = AudioRefinementManager(
@@ -542,7 +552,8 @@ public actor ServiceContainer {
                 transcriptionQueries: audioTranscriptionQueries,
                 audioWriter: audioWriter,
                 storageRoot: audioStorageRoot,
-                mediaReader: refinementMedia
+                mediaReader: refinementMedia,
+                automaticSelection: automaticSelection
             )
             let processingRef = self.audioProcessing
             await refinement.setPass1ActiveCheck {
@@ -558,7 +569,8 @@ public actor ServiceContainer {
                 transcriptionQueries: audioTranscriptionQueries,
                 audioWriter: audioWriter,
                 storageRoot: audioStorageRoot,
-                mediaReader: refinementMedia
+                mediaReader: refinementMedia,
+                automaticSelection: automaticSelection
             )
             Log.info("✓ Audio contextual refinement manager initialized", category: .app)
         }
@@ -751,6 +763,7 @@ public actor ServiceContainer {
         liveAudioContextClosing = true
         await liveTranscriptionOwner?.close()
         await liveAudioContextReader?.close()
+        await automaticRefinementSelectionReader?.close()
         // A failed drain keeps both owners and their databases available for a
         // joined cleanup retry. No processor/context close may pass it.
         try await audioSessionOwner?.close()
@@ -783,6 +796,7 @@ public actor ServiceContainer {
         liveAudioContextClosing = true
         await liveTranscriptionOwner?.close()
         await liveAudioContextReader?.close()
+        await automaticRefinementSelectionReader?.close()
         var failures: [any Error] = []
         Log.info("Shutting down all services...", category: .app)
         await backgroundProcessing.cancelAutomaticWork()
@@ -858,6 +872,15 @@ public actor ServiceContainer {
         if let liveAudioContextReader { return liveAudioContextReader }
         let reader = LiveAudioContextReader(database: database)
         liveAudioContextReader = reader
+        return reader
+    }
+
+    func getAutomaticRefinementSelectionReader() throws -> LiveAudioContextReader {
+        guard !markerAccessClosed, !liveAudioContextClosing else { throw AudioContextReadError.closed }
+        if let automaticRefinementSelectionReader { return automaticRefinementSelectionReader }
+        // Let automatic work defer instead of blocking on SQLite's busy timeout.
+        let reader = LiveAudioContextReader(database: database, busyTimeoutMilliseconds: 0)
+        automaticRefinementSelectionReader = reader
         return reader
     }
 

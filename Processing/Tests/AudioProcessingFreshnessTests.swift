@@ -204,7 +204,7 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         let callsBeforeAdmission = await repairService.callCount
         let requestedKinds = await repairGovernor.requestedKinds
         XCTAssertEqual(callsBeforeAdmission, 0)
-        XCTAssertEqual(requestedKinds, [.ambientSpeech])
+        XCTAssertEqual(requestedKinds, [.overdueTranscription])
         await repairGovernor.grantOne()
         let repaired = await eventually { await repairGovernor.releaseCount == 1 }
         XCTAssertTrue(repaired)
@@ -447,6 +447,92 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(pending.map(\.id), [quiet[1]], "Both repairs and the oldest quiet row are done")
     }
 
+    func testRecentRepairGetsPacedTurnWithCompanionOwnershipAndQuietBacklog() async throws {
+        let now = Date()
+        let oldRepair = try await seed(at: now.addingTimeInterval(-72 * 3_600), status: "needs_repair")
+        let quiet = try await seed(at: now.addingTimeInterval(-48 * 3_600))
+        try await queries.updateBatchOutcome(id: quiet, text: "", transcriptStatus: "pending",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.lowEnergyPending)
+        let localRepair = try await seed(at: now.addingTimeInterval(-3_600))
+        let companionRepair = try await seed(at: now.addingTimeInterval(-1_800))
+        for id in [localRepair, companionRepair] {
+            try await queries.updateBatchOutcome(id: id, text: "", transcriptStatus: "needs_repair",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.firstPassRepairPending)
+        }
+        let governor = FreshnessTestGovernor()
+        let run = start(service: FreshnessTestTranscriber(), governor: governor, repairOwner: { $0 == companionRepair })
+        await governor.grantOne()
+        let completed = await eventually { await governor.releaseCount == 1 }
+        await stop(run)
+        XCTAssertTrue(completed)
+        let kinds = await governor.requestedKinds
+        XCTAssertEqual(kinds.first, .overdueTranscription)
+        let pending = try await queries.getUntranscribedBatches(limit: 100)
+        XCTAssertEqual(Set(pending.map(\.id)), [oldRepair, quiet, companionRepair])
+    }
+
+    func testNewSavedSpeechRevokesRecentRepairWithoutDiscardingDraft() async throws {
+        let repair = try await seed(at: Date().addingTimeInterval(-3_600))
+        let draft = "Keep this verified first draft."
+        // A native draft still needs a CPU comparison even if its English text looks clean.
+        let flags = [AudioPreparationMetadata.nativeFirstPassPending, AudioPreparationMetadata.firstPassRepairPending]
+        try await queries.updateBatchOutcome(id: repair, text: draft, transcriptStatus: "needs_repair",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: flags.joined(separator: ","))
+        let governor = FreshnessTestGovernor()
+        let repairInferenceEntered = expectation(description: "Paced repair started comparing the saved native draft")
+        let service = FreshnessTestTranscriber(hold: true, holdCancellationCleanup: true,
+                                              firstInferenceEntered: repairInferenceEntered)
+        let run = start(service: service, governor: governor)
+        await governor.grantOne()
+        await fulfillment(of: [repairInferenceEntered], timeout: 20)
+        let admittedKinds = await governor.requestedKinds
+        XCTAssertEqual(admittedKinds, [.overdueTranscription])
+
+        var speech = try XCTUnwrap(fixturePCM)
+        if speech.count < 15 * 32_000 { speech.append(Data(count: 15 * 32_000 - speech.count)) }
+        run.continuation.yield(.init(timestamp: Date().addingTimeInterval(-15), audioData: speech,
+            duration: Double(speech.count) / 32_000, source: .microphone))
+        let cancelled = await eventually { await service.cancellationCleanupEntered }
+        XCTAssertTrue(cancelled)
+        let releasesBeforeNativeExit = await governor.releaseCount
+        XCTAssertEqual(releasesBeforeNativeExit, 0)
+        await service.allowCompletion()
+        await service.releaseCancellationCleanup()
+        let freshRequested = await eventually { await governor.requestedKinds.last == .freshTranscription }
+        XCTAssertTrue(freshRequested)
+        await governor.grantOne()
+        let completed = await eventually { await governor.releaseCount == 2 }
+        await stop(run)
+        XCTAssertTrue(completed)
+        let remaining = try await queries.getUntranscribedBatches(limit: 100)
+        XCTAssertEqual(remaining.map(\.id), [repair])
+        XCTAssertEqual(remaining.first?.retainedFirstPass?.text, draft)
+    }
+
+    func testOlderSpeechProgressesBeforeQuietRowsAndQuietStillGetsATurn() async throws {
+        let now = Date()
+        let quiet = try await seed(at: now.addingTimeInterval(-96 * 3_600))
+        try await queries.updateBatchOutcome(id: quiet, text: "", transcriptStatus: "pending",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.lowEnergyPending)
+        var speech: [Int64] = []
+        for hour in 30...37 {
+            speech.append(try await seed(at: now.addingTimeInterval(Double(-hour * 3_600))))
+        }
+        let governor = FreshnessTestGovernor()
+        let run = start(service: FreshnessTestTranscriber(), governor: governor)
+        await governor.grantOne()
+        let first = await eventually { await governor.releaseCount == 1 }
+        XCTAssertTrue(first)
+        let afterFirst = try await queries.getUntranscribedBatches(limit: 100)
+        XCTAssertEqual(Set(afterFirst.map(\.id)), Set(speech.dropLast() + [quiet]))
+        for _ in 2...8 { await governor.grantOne() }
+        let eighth = await eventually { await governor.releaseCount == 8 }
+        await stop(run)
+        XCTAssertTrue(eighth)
+        let remaining = try await queries.getUntranscribedBatches(limit: 100)
+        XCTAssertEqual(remaining.map(\.id), [speech[0]])
+    }
+
     func testRepairRowClaimedWhileDivertedKeepsWorkerAliveForOverdueWork() async throws {
         let now = Date()
         let repair = try await seed(at: now.addingTimeInterval(-72 * 3_600), status: "needs_repair")
@@ -467,6 +553,24 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertTrue(pending.isEmpty, "The quiet overdue row ran after the diverted turn found nothing")
     }
 
+    func testDeferredNewestRepairLeavesRoomForAnotherRecentRecording() async throws {
+        let now = Date()
+        let earlier = try await seed(at: now.addingTimeInterval(-400))
+        let latest = try await seed(at: now.addingTimeInterval(-300))
+        for id in [earlier, latest] {
+            try await queries.updateBatchOutcome(id: id, text: "", transcriptStatus: "needs_repair",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.firstPassRepairPending)
+        }
+        let manager = AudioProcessingManager(transcriptionService: FreshnessTestTranscriber(), transcriptionQueries: queries,
+            audioWriter: AudioSegmentWriter(storageRoot: root), governor: FreshnessTestGovernor(),
+            config: .init(minimumConfidence: 0, maxQueuedLiveTranscriptionBatches: 1))
+        let first = try await manager.nextUnownedRepair(queries, recentAt: now)
+        XCTAssertEqual(first?.id, latest)
+        await manager.noteRepairFailure(latest)
+        let selected = try await manager.nextUnownedRepair(queries, recentAt: now)
+        XCTAssertEqual(selected?.id, earlier)
+    }
+
     func testFailingRepairRowIsSkippedAndBackedOffWithoutBlockingOthers() async throws {
         let now = Date()
         let older = try await seed(at: now.addingTimeInterval(-96 * 3_600), status: "needs_repair")
@@ -475,11 +579,11 @@ final class AudioProcessingFreshnessTests: XCTestCase {
             audioWriter: AudioSegmentWriter(storageRoot: root), governor: FreshnessTestGovernor(),
             config: .init(minimumConfidence: 0, maxQueuedLiveTranscriptionBatches: 1))
         let first = try await manager.nextUnownedRepair(queries)
-        XCTAssertEqual(first?.id, newer, "Newest repair row first")
-        await manager.noteRepairFailure(newer)
-        let second = try await manager.nextUnownedRepair(queries)
-        XCTAssertEqual(second?.id, older, "A row in backoff is skipped so another row proceeds")
+        XCTAssertEqual(first?.id, older, "Oldest repair gets the historical turn")
         await manager.noteRepairFailure(older)
+        let second = try await manager.nextUnownedRepair(queries)
+        XCTAssertEqual(second?.id, newer, "A row in backoff is skipped so another row proceeds")
+        await manager.noteRepairFailure(newer)
         let none = try await manager.nextUnownedRepair(queries)
         XCTAssertNil(none, "Every repair row in backoff leaves the lane to overdue work")
         // Backoff expires after 10 minutes but three failures last for the session.
@@ -563,6 +667,22 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.id), [old])
         let calls = await service.callCount
         XCTAssertEqual(calls, 5)
+    }
+
+    func testFailedFreshRowDoesNotBlockFollowingFreshSpeech() async throws {
+        let now = Date()
+        let failing = try await seed(at: now.addingTimeInterval(-90))
+        _ = try await seed(at: now.addingTimeInterval(-30))
+        let service = FreshnessTestTranscriber(failCalls: [1])
+        let governor = FreshnessTestGovernor()
+        let run = start(service: service, governor: governor)
+        await governor.grantOne()
+        await governor.grantOne()
+        let completed = await eventually(timeout: .seconds(7)) { await governor.releaseCount == 2 }
+        await stop(run)
+        XCTAssertTrue(completed)
+        let remaining = try await queries.getUntranscribedBatches(limit: 100)
+        XCTAssertEqual(remaining.map(\.id), [failing])
     }
 
     func testDeletionDuringSelectedInferenceCannotRestoreRecentAudio() async throws {
@@ -737,12 +857,16 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         return id
     }
 
-    private func start(service: FreshnessTestTranscriber, governor: FreshnessTestGovernor) -> FreshnessTestRun {
+    private func start(service: FreshnessTestTranscriber, governor: FreshnessTestGovernor,
+                       repairOwner: AudioProcessingManager.DeferredRepairOwner? = nil) -> FreshnessTestRun {
         let manager = AudioProcessingManager(transcriptionService: service, transcriptionQueries: queries,
             audioWriter: AudioSegmentWriter(storageRoot: root), governor: governor,
             config: .init(minimumConfidence: 0, maxQueuedLiveTranscriptionBatches: 1))
         let (stream, continuation) = AsyncStream<CapturedAudio>.makeStream()
-        let task = Task { await manager.startProcessing(audioStream: stream) }
+        let task = Task {
+            if let repairOwner { await manager.setDeferredRepairOwner(repairOwner) }
+            await manager.startProcessing(audioStream: stream)
+        }
         return FreshnessTestRun(manager: manager, task: task, continuation: continuation)
     }
 
