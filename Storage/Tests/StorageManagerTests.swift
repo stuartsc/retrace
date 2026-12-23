@@ -295,6 +295,104 @@ final class StorageManagerTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testFinalizedFrameUsesStoredPathAndRefreshesReplacedVideo() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = StorageManager(storageRoot: root)
+        try await storage.initialize(config: makeStorageConfig(root: root))
+        let id = VideoSegmentID(value: 123456)
+        let oldDate = Date(timeIntervalSince1970: 1_577_836_800)
+        let otherFile = try createFakeSegmentFile(
+            root: root, id: id, date: oldDate, ext: "", size: 16, modDate: oldDate
+        )
+        let cached = try await storage.getSegmentPath(id: id)
+        XCTAssertEqual(cached.path, otherFile.path)
+
+        let path = "chunks/202612/23/\(id.stringValue)"
+        let video = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: video.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try await makeEncodedVideo(at: video, brightness: 40)
+        let first = try await storage.readFinalizedFrame(segmentID: id, relativePath: path, frameIndex: 0)
+        XCTAssertFalse(first.isEmpty)
+
+        let replacement = root.appendingPathComponent("replacement.mp4")
+        try await makeEncodedVideo(at: replacement, brightness: 180)
+        try FileManager.default.removeItem(at: video)
+        try FileManager.default.moveItem(at: replacement, to: video)
+        let second = try await storage.readFinalizedFrame(segmentID: id, relativePath: path, frameIndex: 0)
+        XCTAssertNotEqual(first, second, "Replacing the file at the same path must reopen the video")
+
+        let idLookup = try await storage.getSegmentPath(id: id)
+        XCTAssertEqual(idLookup.path, cached.path, "The finalized read must not change ID-only lookup")
+    }
+
+    func testFinalizedFrameRejectsUnsafeOrMissingPathEvenWhenSameIDExists() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = StorageManager(storageRoot: root)
+        try await storage.initialize(config: makeStorageConfig(root: root))
+        let id = VideoSegmentID(value: 123456)
+        let otherDirectory = root.appendingPathComponent("chunks/202611/22", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDirectory, withIntermediateDirectories: true)
+        let otherVideo = otherDirectory.appendingPathComponent(id.stringValue)
+        try await makeEncodedVideo(at: otherVideo, brightness: 80)
+        _ = try await storage.getSegmentPath(id: id)
+
+        let day = root.appendingPathComponent("chunks/202612/23", isDirectory: true)
+        try FileManager.default.createDirectory(at: day.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: day, withDestinationURL: otherDirectory)
+        let path = "chunks/202612/23/\(id.stringValue)"
+        await XCTAssertThrowsErrorAsync {
+            _ = try await storage.readFinalizedFrame(segmentID: id, relativePath: path, frameIndex: 0)
+        }
+        try FileManager.default.removeItem(at: day)
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: false)
+        let link = day.appendingPathComponent(id.stringValue)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: otherVideo)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await storage.readFinalizedFrame(segmentID: id, relativePath: path, frameIndex: 0)
+        }
+        try FileManager.default.removeItem(at: link)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await storage.readFinalizedFrame(segmentID: id, relativePath: path, frameIndex: 0)
+        }
+        await XCTAssertThrowsErrorAsync {
+            _ = try await storage.readFinalizedFrame(
+                segmentID: id, relativePath: "chunks/202612/../202611/22/\(id.stringValue)", frameIndex: 0
+            )
+        }
+        await XCTAssertThrowsErrorAsync {
+            _ = try await storage.readFinalizedFrame(
+                segmentID: VideoSegmentID(value: 23456), relativePath: "chunks/202611/22/\(id.stringValue)", frameIndex: 0
+            )
+        }
+    }
+
+    func testFinalizedFrameSupportsLegacyMP4Layout() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = StorageManager(storageRoot: root)
+        try await storage.initialize(config: makeStorageConfig(root: root))
+        let id = VideoSegmentID(value: 123456)
+        let path = "chunks/legacy/\(id.stringValue).mp4"
+        let video = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: video.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try await makeEncodedVideo(at: video, brightness: 80)
+
+        let frame = try await storage.readFinalizedFrame(segmentID: id, relativePath: path, frameIndex: 0)
+        XCTAssertFalse(frame.isEmpty)
+    }
+
+    private func makeEncodedVideo(at url: URL, brightness: UInt8) async throws {
+        let encoder = HEVCEncoder()
+        try await encoder.initialize(width: 64, height: 64, config: .default, outputURL: url, segmentStartTime: Date())
+        let frame = CapturedFrame(imageData: Data(repeating: brightness, count: 64 * 64 * 4),
+                                  width: 64, height: 64, bytesPerRow: 64 * 4)
+        let pixels = try FrameConverter.createPixelBuffer(from: frame)
+        try await encoder.encode(pixelBuffer: pixels, timestamp: .zero)
+        try await encoder.finalize()
+    }
+
     func testAvailableDiskSpaceNonNegative() async throws {
         let root = makeTempRoot()
         let storage = StorageManager(storageRoot: root)

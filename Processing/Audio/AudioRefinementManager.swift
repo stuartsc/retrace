@@ -203,9 +203,29 @@ public struct AudioReviewPriority: Sendable {
     public mutating func beginBacklogTurn() { freshAttempts = 0 }
 }
 
-public typealias AutomaticAudioSelection = @Sendable (
-    Int, Date, AudioTranscriptionQueries.AutomaticRefinementCandidate?, [String], Bool
-) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection
+/// All automatic preflight reads use committed state. Only the writer may
+/// publish, after checking the recording, privacy and context again.
+public protocol AutomaticAudioReviewReading: Sendable {
+    func selectAutomaticRefinement(inputPass: Int, recentSince: Date,
+        before: AudioTranscriptionQueries.AutomaticRefinementCandidate?, excluding: [String],
+        requireNearbyContext: Bool) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection
+    func automaticRecordingForRefinement(batchAudioPath: String, inputPass: Int) async throws
+        -> AudioTranscriptionQueries.RefinementRecording?
+    func automaticNearbyRefinementText(forBatchPath: String,
+        recording: AudioTranscriptionQueries.RefinementRecording) async throws -> String?
+}
+
+extension AudioTranscriptionQueries: AutomaticAudioReviewReading {
+    public func selectAutomaticRefinement(inputPass: Int, recentSince: Date,
+        before: AutomaticRefinementCandidate?, excluding: [String],
+        requireNearbyContext: Bool) throws -> AutomaticRefinementSelection {
+        try automaticRefinementSelection(inputPass: inputPass, recentSince: recentSince,
+            before: before, excluding: excluding, requireNearbyContext: requireNearbyContext,
+            includeReviewedFirstPass: inputPass == 2)
+    }
+}
+
+public typealias AutomaticAudioReviewReader = @Sendable () async throws -> any AutomaticAudioReviewReading
 
 public actor AudioRefinementManager {
 
@@ -214,7 +234,7 @@ public actor AudioRefinementManager {
     private let audioWriter: AudioSegmentWriter
     private let storageRoot: URL
     private let mediaReader: AudioRefinementMediaReader?
-    private let automaticSelection: AutomaticAudioSelection
+    private let automaticReader: AutomaticAudioReviewReader
     private var isRunning = false
     private var automaticProgress = AutomaticRefinementProgression()
 
@@ -235,7 +255,8 @@ public actor AudioRefinementManager {
         public let attemptedCount: Int
         public let refinedCount: Int
         public let deferredCount: Int
-        public let silenceCount: Int
+        public let keptCount: Int
+        public let skippedCount: Int
         public let failedCount: Int
         public let totalSentences: Int
     }
@@ -246,17 +267,14 @@ public actor AudioRefinementManager {
         audioWriter: AudioSegmentWriter,
         storageRoot: URL,
         mediaReader: AudioRefinementMediaReader? = nil,
-        automaticSelection: AutomaticAudioSelection? = nil
+        automaticReader: AutomaticAudioReviewReader? = nil
     ) {
         self.transcriptionService = transcriptionService
         self.transcriptionQueries = transcriptionQueries
         self.audioWriter = audioWriter
         self.storageRoot = storageRoot
         self.mediaReader = mediaReader
-        self.automaticSelection = automaticSelection ?? { pass, since, before, excluded, context in
-            try await transcriptionQueries.automaticRefinementSelection(inputPass: pass, recentSince: since,
-                before: before, excluding: excluded, requireNearbyContext: context)
-        }
+        self.automaticReader = automaticReader ?? { transcriptionQueries }
     }
 
     /// Process all pass-1 transcriptions that can be refined
@@ -264,12 +282,12 @@ public actor AudioRefinementManager {
                                               freshOnly: Bool = false) async -> RefinementResult {
         guard !isRunning else {
             Log.warning("[AudioRefinement] Already running, skipping", category: .processing)
-            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
+            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
         }
 
         let batchLimit = recentSince == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
         if batchLimit == 0 {
-            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
+            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
         }
 
         isRunning = true
@@ -277,7 +295,8 @@ public actor AudioRefinementManager {
 
         var totalRefined = 0
         var totalDeferred = 0
-        var totalSilence = 0
+        var totalKept = 0
+        var totalSkipped = 0
         var totalFailed = 0
         var totalSentences = 0
         var batchesInCycle = 0
@@ -302,8 +321,9 @@ public actor AudioRefinementManager {
                 if let recentSince {
                     let before = freshOnly ? nil : automaticProgress.before
                     let excluded = automaticProgress.exclusions(at: .now)
-                    let selection = try await AutomaticRefinementProgression.retryBusyRead { [automaticSelection] in
-                        try await automaticSelection(1, recentSince, before, excluded, false)
+                    let selection = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
+                        try await automaticReader().selectAutomaticRefinement(inputPass: 1, recentSince: recentSince,
+                            before: before, excluding: excluded, requireNearbyContext: false)
                     }
                     try BackgroundProcessingContext.checkCancellation()
                     if freshOnly {
@@ -357,8 +377,8 @@ public actor AudioRefinementManager {
                 do {
                     let original: AudioTranscriptionQueries.RefinementRecording?
                     if automaticCandidate != nil {
-                        original = try await AutomaticRefinementProgression.retryBusyRead { [transcriptionQueries] in
-                            try await transcriptionQueries.automaticRecordingForRefinement(batchAudioPath: batchPath, inputPass: 1)
+                        original = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
+                            try await automaticReader().automaticRecordingForRefinement(batchAudioPath: batchPath, inputPass: 1)
                         }
                         try BackgroundProcessingContext.checkCancellation()
                     } else {
@@ -411,9 +431,10 @@ public actor AudioRefinementManager {
                     } catch {
                         Log.debug("[AudioRevision] outcome=review_receipt_deferred", category: .processing)
                     }
-                    totalSilence += 1
+                    if committed { totalKept += 1 }
+                    else { totalDeferred += 1 }
                 case .skipped(let reason):
-                    totalSilence += 1
+                    totalSkipped += 1
                     if automaticCandidate == nil {
                         await retireBatchCandidate(batchPath, status: .refinementSkipped, reason: reason, recording: recording, mediaIsCurrent: mediaIsCurrent)
                     }
@@ -434,13 +455,14 @@ public actor AudioRefinementManager {
         }
 
         if attemptedBatches > 0 {
-            Log.info("[AudioRefinement] Complete: attempted=\(attemptedBatches) deferred=\(totalDeferred) \(totalRefined) refined, \(totalSilence) silence, \(totalFailed) failed, \(totalSentences) sentences", category: .processing)
+            Log.info("[AudioRefinement] Complete: attempted=\(attemptedBatches) deferred=\(totalDeferred) kept=\(totalKept) skipped=\(totalSkipped) \(totalRefined) refined, \(totalFailed) failed, \(totalSentences) sentences", category: .processing)
         }
         return RefinementResult(
             attemptedCount: attemptedBatches,
             refinedCount: totalRefined,
             deferredCount: totalDeferred,
-            silenceCount: totalSilence,
+            keptCount: totalKept,
+            skippedCount: totalSkipped,
             failedCount: totalFailed,
             totalSentences: totalSentences
         )

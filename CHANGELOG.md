@@ -4,6 +4,12 @@ Last updated 23 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
+## Unreleased · 23 December 2026
+
+- Keep pre-transcription checks on dedicated readers and revalidate changes at publication. Report retained wording separately from skipped work.
+- Give live speech room for short input bursts. A real gap still invalidates the preview.
+- Open finalised native screen videos at their recorded path for OCR. Check the file identity before and after decoding and discard stale cached decoders.
+
 ## Local trial · 23 December 2026 · 2612.23.2
 
 - Apple Speech pulls preview audio in sample order without a second, smaller input queue. Gaps still interrupt recognition.

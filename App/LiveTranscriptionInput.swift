@@ -62,6 +62,11 @@ struct LiveDraftLookback {
 }
 
 final class LiveDraftPacketQueue: @unchecked Sendable {
+    // A 10 ms packet stream exhausted 32 slots before even one 400 ms
+    // lookback could drain. Leave headroom for a short scheduling stall.
+    // Enqueue immediately, never wait for the buffer to fill. At the maximum
+    // allowed packet size this is bounded to 4,096,000 bytes of PCM per FIFO.
+    static let packetLimit = 128
     private let lock = NSLock()
     private let source: AudioSource
     private var continuation: AsyncStream<CapturedAudio>.Continuation?
@@ -182,7 +187,7 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             wake = nil
             continuation?.finish()
             dropped = false
-            let pair = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(32))
+            let pair = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(Self.packetLimit))
             // Keep the bounded tail available for a successor if this recogniser
             // refuses before its first callback. Each subscription gets it only once.
             if let prefix = lookback.packet() {

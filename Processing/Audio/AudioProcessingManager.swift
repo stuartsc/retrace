@@ -8,6 +8,9 @@ import Storage
 private enum PendingAudioCompletionError: Error { case staleRow, modelUnavailable, unreadableExcerpt(Int64) }
 
 public protocol PendingAudioQueueReading: Sendable {
+    func automaticPendingRawBatchMatches(_ batch: UntranscribedBatch, isRepair: Bool) async throws -> Bool
+    func pendingRawBatchMatches(_ batch: UntranscribedBatch) async throws -> Bool
+    func getRetainedFirstPassEntry(id: Int64) async throws -> AudioTranscription?
     func selectPendingAudio(_ selection: AudioTranscriptionQueries.PendingAudioSelection) async throws -> UntranscribedBatch?
     func getPendingAudioSummary(limit: Int) async throws -> AudioPreparationStatus
 }
@@ -1013,6 +1016,7 @@ public actor AudioProcessingManager {
             var retryDelay: Duration?
             var wasEmpty = false
             var readingQueue = true
+            var validatingSelection = false
             do {
                 wasEmpty = try await withTaskCancellationHandler {
                     try await BackgroundProcessingContext.$permit.withValue(permit) {
@@ -1043,7 +1047,8 @@ public actor AudioProcessingManager {
                             return wasDiverted ? false : !hasMoreRepairCandidates
                         }
                         let isRepair = recentRepair || kind == .ambientSpeech
-                        let isCurrent = try await queries.automaticPendingRawBatchMatches(row, isRepair: isRepair)
+                        validatingSelection = true
+                        let isCurrent = try await queueReader.automaticPendingRawBatchMatches(row, isRepair: isRepair)
                         queueReadFailures = 0
                         readingQueue = false
                         // Capture can publish while admission or the row read is
@@ -1098,7 +1103,7 @@ public actor AudioProcessingManager {
                     deferAudioRetry(id, delay: .seconds(5))
                 }
             } catch where readingQueue {
-                retryDelay = Self.queueReadBackoff(error, failures: &queueReadFailures)
+                retryDelay = Self.queueReadBackoff(error, failures: &queueReadFailures, validating: validatingSelection)
             } catch {
                 retryDelay = .seconds(5)
                 if let failedRepairID = activeRepairRowID { noteRepairFailure(failedRepairID) }
@@ -1115,7 +1120,7 @@ public actor AudioProcessingManager {
         }
     }
 
-    private static func queueReadBackoff(_ error: any Error, failures: inout Int) -> Duration {
+    private static func queueReadBackoff(_ error: any Error, failures: inout Int, validating: Bool = false) -> Duration {
         let reason: String
         switch error {
         case AudioContextReadError.connectionBusy: reason = "busy"
@@ -1126,7 +1131,8 @@ public actor AudioProcessingManager {
         default: reason = "reader unavailable"
         }
         if failures < 4 {
-            Log.warning("[AudioProcessingManager] Pending audio queue check deferred (\(reason))", category: .processing)
+            let phase = validating ? "validation" : "selection"
+            Log.warning("[AudioProcessingManager] Pending audio queue check deferred (\(reason)) phase=\(phase)", category: .processing)
         }
         let delay = Duration.milliseconds(250 << min(failures, 3))
         failures = min(4, failures + 1)
@@ -1226,6 +1232,7 @@ public actor AudioProcessingManager {
             return range.source
         }()
         if try await reuseNativeFirstPass(persistedBatch, decoded: batch) { return }
+        let preflightReader: (any PendingAudioQueueReading)? = automaticQueueReader ?? transcriptionQueries
         guard governor == nil || !(service is MockTranscriptionService) else {
             throw PendingAudioCompletionError.modelUnavailable
         }
@@ -1237,7 +1244,7 @@ public actor AudioProcessingManager {
                 // never waits for a preview model.
                 if let commit = publishingLate[row.id] { for await _ in commit {} }
                 try BackgroundProcessingContext.checkCancellation()
-                if let queries = transcriptionQueries, try await !queries.pendingRawBatchMatches(row) { return }
+                if let preflightReader, try await !preflightReader.pendingRawBatchMatches(row) { return }
             }
         }
         let savedBatchPath = persistedBatch.savedBatchPath
@@ -1248,8 +1255,8 @@ public actor AudioProcessingManager {
 
         var nativeFirstPassNeedsCPU = false
         if let pending = persistedBatch.pendingRecord, pending.needsFirstPassRepair,
-           let queries = transcriptionQueries,
-           let current = try await queries.getRetainedFirstPassEntry(id: pending.id),
+           let preflightReader,
+           let current = try await preflightReader.getRetainedFirstPassEntry(id: pending.id),
            current.audioPath == pending.audioPath, current.source == pending.source,
            current.text == pending.retainedFirstPass?.text {
             nativeFirstPassNeedsCPU = current.qualityFlags?.split(separator: ",")
@@ -1278,7 +1285,7 @@ public actor AudioProcessingManager {
                 // The commit still rejects any newer publication that races this read.
                 if let commit = publishingLate[row.id] { for await _ in commit {} }
                 try BackgroundProcessingContext.checkCancellation()
-                if let queries = transcriptionQueries, try await !queries.pendingRawBatchMatches(row) { return }
+                if let preflightReader, try await !preflightReader.pendingRawBatchMatches(row) { return }
             }
 
             func preserveDraftIfNeeded(_ candidate: String, confidence: Double? = nil) async throws -> Bool {

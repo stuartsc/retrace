@@ -134,6 +134,10 @@ final class LiveAudioContextReaderTests: XCTestCase {
                 }
                 let started = ContinuousClock.now
                 selection = try await reader.selectPendingAudio(.fresh(excluding: []))
+                let candidate = try XCTUnwrap(selection)
+                let valid = try await reader.automaticPendingRawBatchMatches(candidate, isRepair: false)
+                let current = try await reader.pendingRawBatchMatches(candidate)
+                XCTAssertTrue(valid && current, "Exact reads must also avoid the busy writer")
                 XCTAssertLessThan(started.duration(to: .now), .seconds(3))
             }
             XCTAssertEqual(selection?.audioPath, committedPath)
@@ -149,6 +153,8 @@ final class LiveAudioContextReaderTests: XCTestCase {
             XCTAssertNil(afterHold)
             let canonicalAfterHold = try await canonical.automaticPendingRawBatchMatches(candidate, isRepair: false)
             XCTAssertFalse(canonicalAfterHold)
+            let visible = try await reader.automaticPendingRawBatchMatches(candidate, isRepair: false)
+            XCTAssertFalse(visible)
         } catch {
             if sqlite3_get_autocommit(handle) == 0 { try? writer.rollback() }
             await reader.close()
@@ -228,8 +234,14 @@ final class LiveAudioContextReaderTests: XCTestCase {
                         sqlite3_mutex_leave(address)
                     }
                 }
+                let began = ContinuousClock.now
                 selection = try await reader.selectAutomaticRefinement(inputPass: 1, recentSince: start,
                     before: nil, excluding: [], requireNearbyContext: false)
+                let loaded = try await reader.automaticRecordingForRefinement(batchAudioPath: committedPath, inputPass: 1)
+                let recording = try XCTUnwrap(loaded)
+                let context = try await reader.automaticNearbyRefinementText(forBatchPath: committedPath, recording: recording)
+                XCTAssertNil(context, "The uncommitted neighbour must be invisible")
+                XCTAssertLessThan(began.duration(to: .now), .seconds(3))
             }
             if case let .candidate(candidate) = selection { XCTAssertEqual(candidate.path, committedPath) }
             else { XCTFail("Selection must reach committed work while the writer is busy") }
@@ -246,6 +258,8 @@ final class LiveAudioContextReaderTests: XCTestCase {
             let queries = AudioTranscriptionQueries(db: handle)
             let afterValidation = try await queries.automaticRecordingForRefinement(batchAudioPath: pendingPath, inputPass: 1)
             XCTAssertNil(afterValidation, "Discovery cannot authorise a recording read after a privacy hold")
+            let afterReaderValidation = try await reader.automaticRecordingForRefinement(batchAudioPath: committedPath, inputPass: 1)
+            XCTAssertNil(afterReaderValidation)
 
             let permit = BackgroundProcessingPermit(threadCount: 1)
             permit.cancellation.cancel()

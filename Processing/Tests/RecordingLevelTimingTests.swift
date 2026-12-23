@@ -259,7 +259,8 @@ final class RecordingLevelTimingTests: XCTestCase {
 
         let second = await quality.processAllPendingRefinements(maxBatches: 1, recentSince: since)
         let firstPass = try await queries.getContextBatchEntries(batchAudioPath: newest.filePath)
-        XCTAssertEqual(second.silenceCount, 1)
+        XCTAssertEqual(second.keptCount, 1)
+        XCTAssertEqual(second.skippedCount, 0)
         XCTAssertEqual(firstPass.map(\.id), [originalID])
         XCTAssertEqual(firstPass.map(\.text), [original])
         XCTAssertEqual(firstPass.map(\.transcriptionPass), [1])
@@ -296,7 +297,8 @@ final class RecordingLevelTimingTests: XCTestCase {
         let quality = AudioRefinementManager(transcriptionService: RecordingLevelFixtureModel(), transcriptionQueries: queries,
             audioWriter: writer, storageRoot: root, mediaReader: media)
         let second = await quality.processAllPendingRefinements(maxBatches: 1, recentSince: since)
-        XCTAssertEqual(second.silenceCount, 1)
+        XCTAssertEqual(second.keptCount, 1)
+        XCTAssertEqual(second.skippedCount, 0)
 
         let contextualModel = RecordingLevelFixtureModel()
         let contextual = AudioContextualRefinementManager(transcriptionService: contextualModel, transcriptionQueries: queries,

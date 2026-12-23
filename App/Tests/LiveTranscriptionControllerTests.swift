@@ -108,11 +108,31 @@ final class LiveTranscriptionControllerTests: XCTestCase {
     func testBoundedInputOverflowTerminatesCoverageInsteadOfJoiningDistantSamples() async {
         let input = LiveDraftPacketQueue(source: .microphone)
         let stream = input.install()
-        for _ in 0..<34 { input.offer(packet()) }
+        for _ in 0..<(LiveDraftPacketQueue.packetLimit + 2) { input.offer(packet()) }
         XCTAssertTrue(input.didDrop)
         var count = 0
         for await _ in stream { count += 1 }
-        XCTAssertEqual(count, 32)
+        XCTAssertEqual(count, LiveDraftPacketQueue.packetLimit)
+    }
+
+    func testPreviewSubscriptionPreservesOneSecondBurstInOrder() async {
+        let input = LiveDraftPacketQueue(source: .microphone)
+        let stream = input.install()
+        let generation = UUID(), continuity = UUID(), origin = Date()
+        let starts = (0..<100).map { Int64($0) * 160 }
+        for start in starts {
+            let identity = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
+                startSample: start, sampleCount: 160, sampleRate: 16_000, approximateOrigin: origin)
+            input.offer(CapturedAudio(timestamp: origin.addingTimeInterval(Double(start) / 16_000),
+                audioData: Data(repeating: 1, count: 320), duration: 0.01, source: .microphone, sampleIdentity: identity))
+        }
+        XCTAssertFalse(input.didDrop)
+        input.stop()
+        var seen: [Int64] = []
+        for await packet in stream {
+            if let id = packet.sampleIdentity { seen.append(id.startSample) }
+        }
+        XCTAssertEqual(seen, starts)
     }
 
     private func wait(_ check: @escaping () async -> Bool) async throws {

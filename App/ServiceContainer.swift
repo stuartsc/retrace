@@ -540,14 +540,10 @@ public actor ServiceContainer {
             let reader = try await self.registeredAudioReader()
             return (manifest, try await reader.verifiedBytes(for: manifest, recordMetrics: false))
         }
-        let automaticSelection: @Sendable (Int, Date, AudioTranscriptionQueries.AutomaticRefinementCandidate?,
-            [String], Bool) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection = {
-                [weak self] inputPass, recentSince, cursor, paths, requireNearbyContext in
-                guard let self else { throw CancellationError() }
-                let reader = try await self.getAutomaticRefinementSelectionReader()
-                return try await reader.selectAutomaticRefinement(inputPass: inputPass, recentSince: recentSince,
-                    before: cursor, excluding: paths, requireNearbyContext: requireNearbyContext)
-            }
+        let automaticReader: AutomaticAudioReviewReader = { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await self.getAutomaticRefinementSelectionReader()
+        }
 
         if audioRefinement == nil {
             let refinement = AudioRefinementManager(
@@ -556,7 +552,7 @@ public actor ServiceContainer {
                 audioWriter: audioWriter,
                 storageRoot: audioStorageRoot,
                 mediaReader: refinementMedia,
-                automaticSelection: automaticSelection
+                automaticReader: automaticReader
             )
             let processingRef = self.audioProcessing
             await refinement.setPass1ActiveCheck {
@@ -573,7 +569,7 @@ public actor ServiceContainer {
                 audioWriter: audioWriter,
                 storageRoot: audioStorageRoot,
                 mediaReader: refinementMedia,
-                automaticSelection: automaticSelection
+                automaticReader: automaticReader
             )
             Log.info("✓ Audio contextual refinement manager initialized", category: .app)
         }

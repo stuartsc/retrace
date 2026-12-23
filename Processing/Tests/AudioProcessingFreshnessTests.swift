@@ -628,6 +628,8 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         let released = await eventually { await governor.releaseCount == 1 }
         let advanced = await eventually { await reader.excludedStaleCandidate }
         await stop(run)
+        let validationCount = await reader.validations
+        XCTAssertGreaterThan(validationCount, 0, "The injected reader must also revalidate before inference")
         XCTAssertTrue(released)
         XCTAssertTrue(advanced, "A stale row must leave the next turn available to other recordings")
         let calls = await service.callCount
@@ -918,6 +920,7 @@ private actor RetainedFreshSelection: PendingAudioQueueReading {
     let queries: AudioTranscriptionQueries
     let selected: UntranscribedBatch
     private(set) var freshReads = 0
+    private(set) var validations = 0
     private(set) var excludedStaleCandidate = false
 
     init(queries: AudioTranscriptionQueries, selected: UntranscribedBatch) {
@@ -940,6 +943,19 @@ private actor RetainedFreshSelection: PendingAudioQueueReading {
 
     func getPendingAudioSummary(limit: Int) async throws -> AudioPreparationStatus {
         try await queries.getPendingAudioSummary(limit: limit)
+    }
+
+    func automaticPendingRawBatchMatches(_ batch: UntranscribedBatch, isRepair: Bool) async throws -> Bool {
+        validations += 1
+        return try await queries.automaticPendingRawBatchMatches(batch, isRepair: isRepair)
+    }
+
+    func pendingRawBatchMatches(_ batch: UntranscribedBatch) async throws -> Bool {
+        try await queries.pendingRawBatchMatches(batch)
+    }
+
+    func getRetainedFirstPassEntry(id: Int64) async throws -> AudioTranscription? {
+        try await queries.getRetainedFirstPassEntry(id: id)
     }
 }
 

@@ -610,17 +610,24 @@ public actor FrameProcessingQueue {
             // deferral: try strict encoded pixels or the bounded failure path.
             guard isVideoFinalized && !isLiveWAL else { return .deferredSourceNotReady }
 
-            // Verify finalized video file exists before attempting extraction
-            let videoFullPath = storageRoot.appendingPathComponent(videoSegment.relativePath).path
-            if !FileManager.default.fileExists(atPath: videoFullPath) {
-                throw FrameProcessingFailure.mediaUnavailable(.recordingMissing)
+            // Read the finalized pixels from the same video path recorded in the database.
+            let frameData: Data
+            if let storageManager = storage as? StorageManager {
+                frameData = try await storageManager.readFinalizedFrame(
+                    segmentID: actualSegmentID,
+                    relativePath: videoSegment.relativePath,
+                    frameIndex: frameRef.frameIndexInSegment
+                )
+            } else {
+                let videoURL = storageRoot.appendingPathComponent(videoSegment.relativePath)
+                guard FileManager.default.fileExists(atPath: videoURL.path) else {
+                    throw FrameProcessingFailure.mediaUnavailable(.recordingMissing)
+                }
+                frameData = try await storage.readFrame(
+                    segmentID: actualSegmentID,
+                    frameIndex: frameRef.frameIndexInSegment
+                )
             }
-
-            // Read from finalized video and convert JPEG payload for OCR.
-            let frameData = try await storage.readFrame(
-                segmentID: actualSegmentID,
-                frameIndex: frameRef.frameIndexInSegment
-            )
 
             guard let convertedFrame = try convertJPEGToCapturedFrame(frameData, frameRef: frameRef) else {
                 Log.error("[Queue-DIAG] Frame \(frameID) image conversion failed!", category: .processing)

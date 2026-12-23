@@ -123,7 +123,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
 
     private func launch() throws -> Engine {
         let native = try factory()
-        let input = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(32))
+        let input = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(LiveDraftPacketQueue.packetLimit))
         let engine = Engine(native, input.continuation)
         let id = engine.id
         engine.task = Task { [weak self] in
@@ -151,7 +151,10 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
         last = source
         let end = source.startSample + source.sampleCount
         if nextWarm == nil { nextWarm = Self.advance(source.startSample, interval) }
-        if case .dropped = primary.inlet.yield(packet) { throw VoiceRecognitionError.droppedInput }
+        if case .dropped = primary.inlet.yield(packet) {
+            Log.warning("[LiveDraft] Preview overflow phase=recogniser packetFrames=\(source.sampleCount)", category: .processing)
+            throw VoiceRecognitionError.droppedInput
+        }
         history.append(packet)
         if let candidate = warming {
             if case .dropped = candidate.inlet.yield(packet) { abandon(candidate); return }

@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Darwin
 import Foundation
 import Shared
 import CoreMedia
@@ -34,7 +35,28 @@ public actor StorageManager: StorageProtocol {
     private struct GeneratorCacheEntry {
         let generator: AVAssetImageGenerator
         let symlinkURL: URL?  // Keep symlink alive while generator is cached
+        let finalizedFile: FinalizedVideoIdentity?
         var lastAccessTime: Date
+    }
+
+    private struct FinalizedVideoIdentity: Equatable {
+        let device: Int32
+        let inode: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanos: Int
+        let changedSeconds: Int
+        let changedNanos: Int
+
+        init(_ file: stat) {
+            device = file.st_dev
+            inode = file.st_ino
+            size = file.st_size
+            modifiedSeconds = file.st_mtimespec.tv_sec
+            modifiedNanos = file.st_mtimespec.tv_nsec
+            changedSeconds = file.st_ctimespec.tv_sec
+            changedNanos = file.st_ctimespec.tv_nsec
+        }
     }
 
     /// Cache for segment file paths, keyed by segment ID
@@ -134,7 +156,71 @@ public actor StorageManager: StorageProtocol {
         let segmentURL = try await getSegmentPath(id: segmentID)
 
         // Use fast single-frame extraction
-        return try await extractSingleFrame(from: segmentURL, frameIndex: frameIndex)
+        return try extractSingleFrame(from: segmentURL, frameIndex: frameIndex)
+    }
+
+    /// Read the database's retained video after the OCR queue has ruled out live capture and WAL.
+    /// Native paths identify a file directly. Legacy lookup must resolve to that same file path.
+    public func readFinalizedFrame(
+        segmentID: VideoSegmentID,
+        relativePath: String,
+        frameIndex: Int
+    ) async throws -> Data {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        let filename = segmentID.stringValue
+        guard components.count >= 2, components.first == "chunks",
+              let basename = components.last, basename == filename || basename == "\(filename).mp4",
+              !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+              !relativePath.utf8.contains(0), !relativePath.contains("\\"),
+              frameIndex >= 0, frameIndex <= Int.max / 20 else {
+            throw StorageError.fileReadFailed(path: relativePath, underlying: "Invalid finalized frame location")
+        }
+
+        let root = storageRootURL
+        let videoURL = root.appendingPathComponent(relativePath)
+        do {
+            let initial = try finalizedVideoIdentity(root: root, components: components)
+            let isNativeLayout = components.count == 4
+                && components[1].utf8.count == 6 && components[2].utf8.count == 2
+                && components[1...2].allSatisfy { $0.utf8.allSatisfy { (48...57).contains($0) } }
+            if !isNativeLayout {
+                let located = try await getSegmentPath(id: segmentID)
+                guard storageRootURL == root,
+                      located.standardizedFileURL.path == videoURL.standardizedFileURL.path,
+                      try finalizedVideoIdentity(root: root, components: components) == initial else {
+                    throw StorageError.fileReadFailed(path: relativePath, underlying: "Legacy video lookup disagrees with the stored path")
+                }
+            }
+
+            let data = try extractSingleFrame(from: videoURL, frameIndex: frameIndex, finalizedFile: initial)
+            guard try finalizedVideoIdentity(root: root, components: components) == initial else {
+                throw StorageError.fileReadFailed(path: relativePath, underlying: "Finalized video changed during frame extraction")
+            }
+            return data
+        } catch {
+            discardGenerator(at: videoURL.path)
+            throw error
+        }
+    }
+
+    /// Check every component below the configured root without following symbolic links.
+    private func finalizedVideoIdentity(root: URL, components: [Substring]) throws -> FinalizedVideoIdentity {
+        var current = root
+        var info = stat()
+        for (index, component) in components.enumerated() {
+            let isFile = index == components.count - 1
+            current.appendPathComponent(String(component), isDirectory: !isFile)
+            guard lstat(current.path, &info) == 0 else {
+                if errno == ENOENT {
+                    throw StorageError.fileNotFound(path: current.path)
+                }
+                throw StorageError.fileReadFailed(path: current.path, underlying: "Cannot verify finalized video path")
+            }
+            guard (info.st_mode & S_IFMT) == (isFile ? S_IFREG : S_IFDIR) else {
+                throw StorageError.fileReadFailed(path: current.path, underlying: "Unexpected file type in finalized video path")
+            }
+        }
+        return FinalizedVideoIdentity(info)
     }
 
     /// Fast single-frame extraction using AVAssetImageGenerator
@@ -145,17 +231,20 @@ public actor StorageManager: StorageProtocol {
         from videoURL: URL,
         frameIndex: Int,
         frameRate: Double = 30.0,
-        enforceTimestampMatch: Bool = true
-    ) async throws -> Data {
+        enforceTimestampMatch: Bool = true,
+        finalizedFile: FinalizedVideoIdentity? = nil
+    ) throws -> Data {
         let cacheKey = videoURL.path
 
-        // Check if file exists
-        guard FileManager.default.fileExists(atPath: videoURL.path) else {
-            throw StorageError.fileNotFound(path: videoURL.path)
+        let fileSize: Int64
+        if let finalizedFile {
+            fileSize = finalizedFile.size
+        } else {
+            guard FileManager.default.fileExists(atPath: videoURL.path) else {
+                throw StorageError.fileNotFound(path: videoURL.path)
+            }
+            fileSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
         }
-
-        // Check if file is empty
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
         if fileSize == 0 {
             throw StorageError.fileReadFailed(path: videoURL.path, underlying: "Video file is empty (still being written)")
         }
@@ -176,18 +265,15 @@ public actor StorageManager: StorageProtocol {
             let imageGenerator: AVAssetImageGenerator
             var symlinkURL: URL? = nil
 
-            if useCached, var entry = generatorCache[cacheKey] {
+            if useCached, var entry = generatorCache[cacheKey], entry.finalizedFile == finalizedFile {
                 // Use cached generator
                 entry.lastAccessTime = Date()
                 generatorCache[cacheKey] = entry
                 imageGenerator = entry.generator
             } else {
-                // Create fresh generator - invalidate cache first if this is a retry
+                // A changed file at the same path must open a fresh generator.
+                discardGenerator(at: cacheKey)
                 if attempt > 0 {
-                    if let entry = generatorCache.removeValue(forKey: cacheKey),
-                       let oldSymlink = entry.symlinkURL {
-                        try? FileManager.default.removeItem(at: oldSymlink)
-                    }
                     Log.info("[VideoExtract] Invalidated stale cache for \(videoURL.lastPathComponent), creating fresh generator", category: .storage)
                 }
 
@@ -218,6 +304,7 @@ public actor StorageManager: StorageProtocol {
                 generatorCache[cacheKey] = GeneratorCacheEntry(
                     generator: generator,
                     symlinkURL: symlinkURL,
+                    finalizedFile: finalizedFile,
                     lastAccessTime: Date()
                 )
                 imageGenerator = generator
@@ -236,7 +323,7 @@ public actor StorageManager: StorageProtocol {
                 let actualSeconds = actualTime.seconds
                 let diffMs = abs(requestedSeconds - actualSeconds) * 1000
 
-                if enforceTimestampMatch, diffMs > 10 { // More than 10ms difference
+                if enforceTimestampMatch, !actualTime.isNumeric || diffMs > 10 {
                     if useCached {
                         // Cached generator returned wrong frame - retry with fresh generator
                         Log.warning("[VideoExtract] ⚠️ TIME MISMATCH (cached): frameIndex=\(frameIndex), requested=\(String(format: "%.3f", requestedSeconds))s, actual=\(String(format: "%.3f", actualSeconds))s, retrying with fresh generator", category: .storage)
@@ -255,10 +342,7 @@ public actor StorageManager: StorageProtocol {
                 return try convertCGImageToJPEG(cgImage)
             } catch {
                 // Invalidate cache on error
-                if let entry = generatorCache.removeValue(forKey: cacheKey),
-                   let oldSymlink = entry.symlinkURL {
-                    try? FileManager.default.removeItem(at: oldSymlink)
-                }
+                discardGenerator(at: cacheKey)
                 throw StorageError.fileReadFailed(
                     path: videoURL.path,
                     underlying: "Frame extraction failed: \(error.localizedDescription)"
@@ -270,6 +354,12 @@ public actor StorageManager: StorageProtocol {
         throw StorageError.fileReadFailed(path: videoURL.path, underlying: "Frame extraction failed after retries")
     }
 
+    private func discardGenerator(at path: String) {
+        if let symlinkURL = generatorCache.removeValue(forKey: path)?.symlinkURL {
+            try? FileManager.default.removeItem(at: symlinkURL)
+        }
+    }
+
     /// Evict oldest generators when cache is full
     private func evictOldGenerators() {
         guard generatorCache.count > maxCachedGenerators else { return }
@@ -278,12 +368,8 @@ public actor StorageManager: StorageProtocol {
         let sorted = generatorCache.sorted { $0.value.lastAccessTime < $1.value.lastAccessTime }
         let toRemove = sorted.prefix(generatorCache.count - maxCachedGenerators)
 
-        for (key, entry) in toRemove {
-            generatorCache.removeValue(forKey: key)
-            // Clean up symlink
-            if let symlinkURL = entry.symlinkURL {
-                try? FileManager.default.removeItem(at: symlinkURL)
-            }
+        for (path, _) in toRemove {
+            discardGenerator(at: path)
         }
     }
 
@@ -295,7 +381,7 @@ public actor StorageManager: StorageProtocol {
         enforceTimestampMatch: Bool = true
     ) async throws -> Data {
         let videoURL = URL(fileURLWithPath: videoPath)
-        return try await extractSingleFrame(
+        return try extractSingleFrame(
             from: videoURL,
             frameIndex: frameIndex,
             enforceTimestampMatch: enforceTimestampMatch

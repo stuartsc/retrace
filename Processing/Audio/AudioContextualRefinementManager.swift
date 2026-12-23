@@ -14,7 +14,7 @@ public actor AudioContextualRefinementManager {
     private let audioWriter: AudioSegmentWriter
     private let storageRoot: URL
     private let mediaReader: AudioRefinementMediaReader?
-    private let automaticSelection: AutomaticAudioSelection
+    private let automaticReader: AutomaticAudioReviewReader
     private var isRunning = false
     private var automaticProgress = AutomaticRefinementProgression()
 
@@ -42,17 +42,14 @@ public actor AudioContextualRefinementManager {
         audioWriter: AudioSegmentWriter,
         storageRoot: URL,
         mediaReader: AudioRefinementMediaReader? = nil,
-        automaticSelection: AutomaticAudioSelection? = nil
+        automaticReader: AutomaticAudioReviewReader? = nil
     ) {
         self.transcriptionService = transcriptionService
         self.transcriptionQueries = transcriptionQueries
         self.audioWriter = audioWriter
         self.storageRoot = storageRoot
         self.mediaReader = mediaReader
-        self.automaticSelection = automaticSelection ?? { pass, since, before, excluded, context in
-            try await transcriptionQueries.automaticRefinementSelection(inputPass: pass, recentSince: since,
-                before: before, excluding: excluded, requireNearbyContext: context, includeReviewedFirstPass: true)
-        }
+        self.automaticReader = automaticReader ?? { transcriptionQueries }
     }
 
     /// Work through eligible recordings until the batch limit or scheduling gate is reached.
@@ -104,8 +101,9 @@ public actor AudioContextualRefinementManager {
                     let before = automaticProgress.before
                     let excluded = automaticProgress.exclusions(at: .now)
                     let requireNearbyContext = runMode == .automatic
-                    let selection = try await AutomaticRefinementProgression.retryBusyRead { [automaticSelection] in
-                        try await automaticSelection(2, recentSince, before, excluded, requireNearbyContext)
+                    let selection = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
+                        try await automaticReader().selectAutomaticRefinement(inputPass: 2, recentSince: recentSince,
+                            before: before, excluding: excluded, requireNearbyContext: requireNearbyContext)
                     }
                     try BackgroundProcessingContext.checkCancellation()
                     guard let candidate = automaticProgress.take(selection, component: "ContextualRefinement") else { break }
@@ -161,8 +159,8 @@ public actor AudioContextualRefinementManager {
                 do {
                     let original: AudioTranscriptionQueries.RefinementRecording?
                     if let automaticCandidate {
-                        original = try await AutomaticRefinementProgression.retryBusyRead { [transcriptionQueries] in
-                            try await transcriptionQueries.automaticRecordingForRefinement(
+                        original = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
+                            try await automaticReader().automaticRecordingForRefinement(
                                 batchAudioPath: batchPath, inputPass: automaticCandidate.inputPass
                             )
                         }
@@ -279,8 +277,8 @@ public actor AudioContextualRefinementManager {
         let contextSnapshot: String?
         do {
             if automatic {
-                let nearby = try await AutomaticRefinementProgression.retryBusyRead { [transcriptionQueries] in
-                    try await transcriptionQueries.automaticNearbyRefinementText(forBatchPath: batchPath, recording: recording)
+                let nearby = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
+                    try await automaticReader().automaticNearbyRefinementText(forBatchPath: batchPath, recording: recording)
                 }
                 try BackgroundProcessingContext.checkCancellation()
                 guard let nearby else { return .skipped(reason: "no_context") }

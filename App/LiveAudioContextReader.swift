@@ -5,7 +5,7 @@ import Shared
 
 /// One reader lifetime owns its pagination identity and its read-only connection.
 /// The service container joins active reads before releasing the recording store.
-public actor LiveAudioContextReader: PendingAudioQueueReading {
+public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioReviewReading {
     private let openConnection: @Sendable () async throws -> SQLiteConnection
     private var connection: SQLiteConnection?
     private var queries: AudioTranscriptionQueries?
@@ -77,32 +77,48 @@ public actor LiveAudioContextReader: PendingAudioQueueReading {
 
     /// Automatic refinement uses a separate instance so it never queues behind
     /// transcript browsing or the canonical writer's connection mutex.
-    func selectAutomaticRefinement(inputPass: Int, recentSince: Date,
+    public func selectAutomaticRefinement(inputPass: Int, recentSince: Date,
         before cursor: AudioTranscriptionQueries.AutomaticRefinementCandidate?, excluding paths: [String],
         requireNearbyContext: Bool) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection {
-        try BackgroundProcessingContext.checkCancellation()
-        try beginRead()
-        defer { endRead() }
-        let reader = try await acquireReader()
-        try BackgroundProcessingContext.checkCancellation()
-        guard !closed else { throw AudioContextReadError.closed }
-        let selection = try await reader.automaticRefinementSelection(inputPass: inputPass, recentSince: recentSince,
-            before: cursor, excluding: paths, requireNearbyContext: requireNearbyContext,
-            includeReviewedFirstPass: inputPass == 2)
-        try BackgroundProcessingContext.checkCancellation()
-        guard !closed else { throw AudioContextReadError.closed }
-        return selection
+        try await automaticRead {
+            try await $0.selectAutomaticRefinement(inputPass: inputPass, recentSince: recentSince,
+                before: cursor, excluding: paths, requireNearbyContext: requireNearbyContext)
+        }
+    }
+
+    public func automaticRecordingForRefinement(batchAudioPath: String, inputPass: Int) async throws
+        -> AudioTranscriptionQueries.RefinementRecording? {
+        try await automaticRead {
+            try await $0.automaticRecordingForRefinement(batchAudioPath: batchAudioPath, inputPass: inputPass)
+        }
+    }
+
+    public func automaticNearbyRefinementText(forBatchPath path: String,
+        recording: AudioTranscriptionQueries.RefinementRecording) async throws -> String? {
+        try await automaticRead { try await $0.automaticNearbyRefinementText(forBatchPath: path, recording: recording) }
+    }
+
+    public func automaticPendingRawBatchMatches(_ batch: UntranscribedBatch, isRepair: Bool) async throws -> Bool {
+        try await automaticRead { try await $0.automaticPendingRawBatchMatches(batch, isRepair: isRepair) }
+    }
+
+    public func pendingRawBatchMatches(_ batch: UntranscribedBatch) async throws -> Bool {
+        try await automaticRead { try await $0.pendingRawBatchMatches(batch) }
+    }
+
+    public func getRetainedFirstPassEntry(id: Int64) async throws -> AudioTranscription? {
+        try await automaticRead { try await $0.getRetainedFirstPassEntry(id: id) }
     }
 
     public func selectPendingAudio(_ selection: AudioTranscriptionQueries.PendingAudioSelection) async throws -> UntranscribedBatch? {
-        try await readPendingQueue { try await $0.selectPendingAudio(selection) }
+        try await automaticRead { try await $0.selectPendingAudio(selection) }
     }
 
     public func getPendingAudioSummary(limit: Int) async throws -> AudioPreparationStatus {
-        try await readPendingQueue { try await $0.getPendingAudioSummary(limit: limit) }
+        try await automaticRead { try await $0.getPendingAudioSummary(limit: limit) }
     }
 
-    private func readPendingQueue<Value: Sendable>(
+    private func automaticRead<Value: Sendable>(
         _ operation: (AudioTranscriptionQueries) async throws -> Value
     ) async throws -> Value {
         try BackgroundProcessingContext.checkCancellation()
