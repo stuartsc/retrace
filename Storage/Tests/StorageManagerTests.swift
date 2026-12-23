@@ -306,7 +306,7 @@ final class StorageManagerTests: XCTestCase {
             root: root, id: id, date: oldDate, ext: "", size: 16, modDate: oldDate
         )
         let cached = try await storage.getSegmentPath(id: id)
-        XCTAssertEqual(cached.path, otherFile.path)
+        XCTAssertEqual(cached.resolvingSymlinksInPath().path, otherFile.resolvingSymlinksInPath().path)
 
         let path = "chunks/202612/23/\(id.stringValue)"
         let video = root.appendingPathComponent(path)
