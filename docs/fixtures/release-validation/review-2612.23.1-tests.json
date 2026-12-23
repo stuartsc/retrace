@@ -1,0 +1,37 @@
+{
+  "cleanFocusedSwift": {
+    "failures": 0,
+    "host": "M3 Max companion",
+    "selected": 195,
+    "skipped": 2
+  },
+  "nativeReplay": {
+    "criticalHits": [
+      4,
+      4,
+      4
+    ],
+    "criticalTermsPerScenario": 4,
+    "fixture": "WhisperTimedWords",
+    "host": "M1 Max laptop",
+    "metalRequested": true,
+    "model": "large-v3-turbo",
+    "originalAACUnchanged": true,
+    "referenceWordsPerScenario": 32,
+    "scenarios": [
+      "quality",
+      "repeated",
+      "unrelated"
+    ],
+    "wordErrors": [
+      0,
+      0,
+      0
+    ]
+  },
+  "releaseScripts": {
+    "failures": 0,
+    "tests": 75
+  },
+  "remainingOptIn": "Native governor soak"
+}

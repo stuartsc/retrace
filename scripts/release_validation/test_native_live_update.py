@@ -8,11 +8,14 @@ from unittest.mock import patch
 from verify_signed_bundle import (
     AUDIO_REFINEMENT_BUILD, AUDIO_REFINEMENT_COMMIT, AUDIO_REFINEMENT_SOURCES, AUDIO_REFINEMENT_SUPPORT, audio_refinement_update_sources, check_audio_refinement_predecessor,
     AUDIO_REVIEW_SCHEDULING_BASE, AUDIO_REVIEW_SCHEDULING_SOURCES, AUDIO_REVIEW_SCHEDULING_SUPPORT,
+    AUDIO_REVIEW_SCHEDULING_BUILD, AUDIO_REVIEW_SCHEDULING_COMMIT,
     audio_review_scheduling_sources, check_audio_review_scheduling_predecessor,
     CONVERSATION_OVERLAP_SOURCES, COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
     LIVE_RECOVERY_SOURCES, check_live_recovery_build, check_live_recovery_follow_up_predecessor,
     METADATA_BASE, METADATA_PREDECESSOR_SOURCE, METADATA_SOURCES, READER_SCROLL_FOLLOW_UP_BUILD,
     READER_SCROLL_SOURCES, READER_SCROLL_FOLLOW_UP_SOURCES,
+    SAVED_SPEECH_BASE, SAVED_SPEECH_SOURCES, SAVED_SPEECH_SUPPORT, SAVED_SPEECH_TESTS,
+    check_saved_speech_predecessor, saved_speech_sources,
     STORAGE_BUILD, STORAGE_COMMIT, STORAGE_RELEASE_RECORD, STORAGE_SOURCES, STORAGE_SUPPORT,
     check_storage_predecessor, storage_update_sources,
     TRANSCRIPT_QUALITY_BASE, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT,
@@ -40,6 +43,17 @@ class NativeLiveUpdateTests(unittest.TestCase):
     def testAudioReviewSchedulingRequiresExactReviewedSources(self):
         self.assertTranscriptQualitySourceSet(audio_review_scheduling_sources,
                                               AUDIO_REVIEW_SCHEDULING_SOURCES, AUDIO_REVIEW_SCHEDULING_SUPPORT)
+
+    def testSavedSpeechRequiresExactReviewedSourcesAndTests(self):
+        required = SAVED_SPEECH_SOURCES | SAVED_SPEECH_TESTS
+        self.assertEqual(saved_speech_sources(required | SAVED_SPEECH_SUPPORT), sorted(SAVED_SPEECH_SOURCES))
+        for path in required:
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "exact reviewed"):
+                saved_speech_sources(required - {path})
+        for path in ("Package.resolved", "Database/Schema.swift", "App/Tests/Other.swift",
+                     "scripts/release_validation/install_live_reader.py"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "exact reviewed"):
+                saved_speech_sources(required | {path})
 
     def assertTranscriptQualitySourceSet(self, check_sources, sources, support):
         self.assertEqual(check_sources(sources | support), sorted(sources))
@@ -79,16 +93,24 @@ class NativeLiveUpdateTests(unittest.TestCase):
             freeze_error="frozen audio review scheduling",
         )
 
+    def testSavedSpeechChecksPredecessorAndBothSourceBaselines(self):
+        self.assertTranscriptQualityPredecessor(
+            check_saved_speech_predecessor, "SAVED_SPEECH_COMMIT", SAVED_SPEECH_BASE, SAVED_SPEECH_SOURCES,
+            AUDIO_REVIEW_SCHEDULING_BUILD, AUDIO_REVIEW_SCHEDULING_COMMIT,
+            "review-2612.22.2-signing.json", "savedSpeechBaseSource",
+            freeze_error="frozen saved speech", required_tests=SAVED_SPEECH_TESTS,
+        )
+
     def assertTranscriptQualityPredecessor(self, check_predecessor, commit_pin, baseline, sources,
                                            predecessor_build, predecessor_commit, receipt_name, base_field,
-                                           new_source=None, freeze_error="frozen transcript quality"):
+                                           new_source=None, freeze_error="frozen transcript quality", required_tests=()):
         commit = "a" * 40
         receipt_path = f"docs/fixtures/release-validation/{receipt_name}"
         prior_bytes = (Path(__file__).resolve().parents[2] / receipt_path).read_bytes()
         prior = json.loads(prior_bytes)
         pair = prior["packagedBinarySHA256"], prior["candidateInfoPlistSHA256"]
         native = sorted(sources)
-        raw_diff = b"".join(path.encode() + b"\0" for path in native)
+        raw_diff = b"".join(path.encode() + b"\0" for path in sorted(set(native) | set(required_tests)))
         prior_tree = b"".join(path.encode() + b"\0" for path in native
                               if path != new_source)
         git_results = ["", raw_diff, prior_tree] if new_source else ["", raw_diff]

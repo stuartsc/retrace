@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import install_live_reader as installer
 from verify_signed_bundle import LIVE_RECOVERY_BUILD, candidate_directory, rename_exclusive
@@ -78,8 +78,11 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None,
                       metadata=False, storage=False, audio_refinement=False, transcript_quality=False,
-                      transcript_quality_follow_up=False, audio_review_scheduling=False):
-        if audio_review_scheduling:
+                      transcript_quality_follow_up=False, audio_review_scheduling=False, saved_speech=False):
+        if saved_speech:
+            older, newer = installer.AUDIO_REVIEW_SCHEDULING_BUILD, installer.SAVED_SPEECH_BUILD
+            old_pins, new_pins = installer.AUDIO_REVIEW_SCHEDULING_RELEASES, installer.SAVED_SPEECH_RELEASES
+        elif audio_review_scheduling:
             older, newer = installer.TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, installer.AUDIO_REVIEW_SCHEDULING_BUILD
             old_pins, new_pins = installer.TRANSCRIPT_QUALITY_FOLLOW_UP_RELEASES, installer.AUDIO_REVIEW_SCHEDULING_RELEASES
         elif transcript_quality_follow_up:
@@ -122,7 +125,7 @@ class LiveReaderInstallTests(unittest.TestCase):
             older, newer = "2612.7.3", "2612.8.1"
             old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
         pins = {}
-        quality_pair = transcript_quality or transcript_quality_follow_up or audio_review_scheduling
+        quality_pair = transcript_quality or transcript_quality_follow_up or audio_review_scheduling or saved_speech
         old_source = old_pins[older][0] if storage or audio_refinement or quality_pair else "3" * 40
         new_source = new_pins[newer][0] if storage else "8" * 40
         for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
@@ -144,7 +147,10 @@ class LiveReaderInstallTests(unittest.TestCase):
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
             if recovery or scroll or metadata or storage or audio_refinement or quality_pair:
-                if audio_review_scheduling:
+                if saved_speech:
+                    sources = installer.SAVED_SPEECH_SOURCES
+                    self.receipt.update(savedSpeechBaseSource=installer.AUDIO_REVIEW_SCHEDULING_COMMIT)
+                elif audio_review_scheduling:
                     sources = installer.AUDIO_REVIEW_SCHEDULING_SOURCES
                     self.receipt.update(audioReviewSchedulingBaseSource=installer.TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT)
                 elif transcript_quality_follow_up:
@@ -195,6 +201,42 @@ class LiveReaderInstallTests(unittest.TestCase):
             if isinstance(error.__cause__, OSError) and error.__cause__.errno == errno.ENOTSUP:
                 self.skipTest("Use an APFS fixture volume to exercise real app exchange")
             raise
+
+    def prepare_saved_speech_pair(self):
+        self.requireExchange()
+        self.december_pair(saved_speech=True)
+        self.receipt_path.write_text(json.dumps(self.receipt, indent=2, sort_keys=True) + "\n")
+        self.enterContext(patch.dict(installer.SAVED_SPEECH_SIGNING_RECEIPTS,
+                                     {installer.SAVED_SPEECH_BUILD: installer.digest(self.receipt_path)}))
+        self.prepare()
+
+    def testFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped(self):
+        self.prepare_saved_speech_pair()
+        checked_pair = installer.installed_candidate
+        for stopped in [True, False]:
+            with self.subTest(stopped=stopped):
+                original = checked_pair(self.installed, self.recovery / "Alternate.app", installer.read_receipt(self.recovery / "receipt.json"))
+                guard = Mock(side_effect=[None, None if stopped else ValueError("writer started")])
+                with patch.object(installer, "installed_candidate", side_effect=[original, ValueError("post-swap failure")]):
+                    with self.assertRaisesRegex(ValueError, "post-swap failure" if stopped else "writer started"):
+                        self.change("install", guard)
+                self.assertEqual(guard.call_count, 2)
+                self.assertEqual(self.change("status")["readerInstalled"], not stopped)
+
+    def testFailedInstallNeverRestoresDamagedPredecessor(self):
+        self.prepare_saved_speech_pair()
+        original = self.installed.stat().st_ino
+        exchange = installer.exchange
+
+        def damage_previous(left, right):
+            exchange(left, right)
+            (right / "Contents/MacOS/Retrace").write_bytes(b"corrupt")
+
+        with patch.object(installer, "exchange", side_effect=damage_previous) as swap:
+            with self.assertRaisesRegex(ValueError, "differs from the signed release"):
+                self.change("install")
+        self.assertEqual(swap.call_count, 1)
+        self.assertEqual((self.recovery / "Alternate.app").stat().st_ino, original)
 
     def testStagingInstallReentryAndRollbackKeepOriginalFiles(self):
         self.requireExchange()
@@ -608,6 +650,17 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.assertRejectsChangedQualityEvidence(installer.AUDIO_REVIEW_SCHEDULING_BUILD,
                                                  installer.AUDIO_REVIEW_SCHEDULING_SIGNING_RECEIPTS,
                                                  "audioReviewSchedulingBaseSource")
+
+    def testSavedSpeechPinsSignedPairAndPreservesPrivacyDuringRollback(self):
+        self.december_pair(saved_speech=True)
+        self.assertPinnedReceiptPreservesCompatiblePrivacy(installer.SAVED_SPEECH_BUILD,
+                                                           installer.SAVED_SPEECH_SIGNING_RECEIPTS)
+
+    def testSavedSpeechRejectsChangedReleaseEvidence(self):
+        self.december_pair(saved_speech=True)
+        self.assertRejectsChangedQualityEvidence(installer.SAVED_SPEECH_BUILD,
+                                                 installer.SAVED_SPEECH_SIGNING_RECEIPTS,
+                                                 "savedSpeechBaseSource")
 
     def assertRejectsChangedQualityEvidence(self, version, receipt_pins, base_field):
         sources = self.receipt["changedProductionSources"]

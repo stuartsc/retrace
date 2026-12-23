@@ -342,6 +342,34 @@ AUDIO_REVIEW_SCHEDULING_SUPPORT = {
     "scripts/release_validation/test_native_live_update.py",
     "scripts/release_validation/verify_signed_bundle.py",
 }
+SAVED_SPEECH_BUILD = "2612.23.1"
+SAVED_SPEECH_BASE = "484a5658eb9b6334a2d36b40c32132c164823945"
+# The predecessor check rejects this until the final clean source commit is pinned.
+SAVED_SPEECH_COMMIT = "40bede837a72b1d0c8f9cfc3fbe3f00c8f70c476"
+SAVED_SPEECH_SOURCES = {
+    "App/AppCoordinator.swift",
+    "App/LiveAudioContextReader.swift",
+    "App/ServiceContainer.swift",
+    "Database/DatabaseManager.swift",
+    "Database/Queries/AudioTranscriptionQueries.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioProcessingManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift",
+}
+SAVED_SPEECH_TESTS = {
+    "App/Tests/LiveAudioContextReaderTests.swift",
+    "Database/Tests/AudioRepairPolicyTests.swift",
+    "Database/Tests/AutomaticAudioSelectionTests.swift",
+    "Processing/Tests/AudioProcessingFreshnessTests.swift",
+    "Processing/Tests/RecordingLevelTimingTests.swift",
+}
+SAVED_SPEECH_SUPPORT = {
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "docs/transcription-handoff-20261223.md",
+    "App/Tests/LocalQualityReplayTests.swift",
+    "Processing/Tests/AudioRefinementSchedulingPolicyTests.swift",
+}
 
 
 def transcript_quality_follow_up_sources(changes):
@@ -356,6 +384,14 @@ def audio_review_scheduling_sources(changes):
     require(native == AUDIO_REVIEW_SCHEDULING_SOURCES,
             "The audio review scheduling update must match the exact reviewed production files")
     return sorted(native)
+
+
+def saved_speech_sources(changes):
+    paths = set(changes)
+    required = SAVED_SPEECH_SOURCES | SAVED_SPEECH_TESTS
+    require(required <= paths <= required | SAVED_SPEECH_SUPPORT,
+            "The saved speech update must match the exact reviewed production and test files")
+    return sorted(SAVED_SPEECH_SOURCES)
 
 
 def check_transcript_quality_follow_up_predecessor(repo, commit, installed, binary_and_plist):
@@ -377,6 +413,18 @@ def check_audio_review_scheduling_predecessor(repo, commit, installed, binary_an
         receipt_name="review-2612.22.1-signing.json", receipt_sha=TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPT_SHA256,
         check_sources=audio_review_scheduling_sources, base_field="audioReviewSchedulingBaseSource",
         update="audio review scheduling update",
+    )
+
+
+def check_saved_speech_predecessor(repo, commit, installed, binary_and_plist):
+    return check_pinned_review_predecessor(
+        repo, commit, installed, binary_and_plist,
+        expected_commit=SAVED_SPEECH_COMMIT, baseline=SAVED_SPEECH_BASE,
+        predecessor_build=AUDIO_REVIEW_SCHEDULING_BUILD, predecessor_commit=AUDIO_REVIEW_SCHEDULING_COMMIT,
+        receipt_name="review-2612.22.2-signing.json",
+        receipt_sha="8330e2f32d5b4abad43c619eb15542fde0b15ff9e94fd9f2f6ed719ae8037470",
+        check_sources=saved_speech_sources, base_field="savedSpeechBaseSource",
+        update="saved speech update",
     )
 
 
@@ -918,7 +966,8 @@ def main():
                           AUDIO_REFINEMENT_BUILD: check_audio_refinement_predecessor,
                           TRANSCRIPT_QUALITY_BUILD: check_transcript_quality_predecessor,
                           TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD: check_transcript_quality_follow_up_predecessor,
-                          AUDIO_REVIEW_SCHEDULING_BUILD: check_audio_review_scheduling_predecessor}
+                          AUDIO_REVIEW_SCHEDULING_BUILD: check_audio_review_scheduling_predecessor,
+                          SAVED_SPEECH_BUILD: check_saved_speech_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
@@ -926,7 +975,7 @@ def main():
     build_receipt_bytes = None
     if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                                  METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
-                                 TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD):
+                                 TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -937,7 +986,7 @@ def main():
                     "The Conversation overlap repair requires a clean first-party build and the frozen package lock")
         if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
                                      AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
-                                     AUDIO_REVIEW_SCHEDULING_BUILD):
+                                     AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD):
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))

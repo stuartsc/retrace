@@ -4,7 +4,7 @@ Last updated 23 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
-## Unreleased · 23 December 2026
+## Local trial · 23 December 2026 · 2612.23.1
 
 - Recent speech can get another check while older recordings keep moving. A difficult recording no longer blocks the next eligible repair. Older reviews remain eligible beyond seven days.
 - When a second pass disagrees and the draft is safer, a third pass can check it with nearby speech. A rejected change keeps the original searchable words.

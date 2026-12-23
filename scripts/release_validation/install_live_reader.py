@@ -26,6 +26,7 @@ from verify_signed_bundle import (
     METADATA_BASE, METADATA_BUILD, METADATA_SOURCES,
     READER_SCROLL_BUILD, READER_SCROLL_BUILDS, READER_SCROLL_SOURCES,
     READER_SCROLL_FOLLOW_UP_BUILD, READER_SCROLL_FOLLOW_UP_SOURCES,
+    SAVED_SPEECH_BUILD, SAVED_SPEECH_COMMIT, SAVED_SPEECH_SOURCES,
     STORAGE_BASE, STORAGE_BUILD, STORAGE_COMMIT, STORAGE_SIGNING_RECEIPT_SHA256, STORAGE_SOURCES,
     TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT, TRANSCRIPT_QUALITY_SIGNING_RECEIPT_SHA256,
     TRANSCRIPT_QUALITY_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT,
@@ -150,6 +151,17 @@ AUDIO_REVIEW_SCHEDULING_RELEASES = {
 AUDIO_REVIEW_SCHEDULING_SIGNING_RECEIPTS = {
     AUDIO_REVIEW_SCHEDULING_BUILD: "8330e2f32d5b4abad43c619eb15542fde0b15ff9e94fd9f2f6ed719ae8037470",
 }
+# These pins deliberately fail receipt validation until the signed artifacts are retained.
+SAVED_SPEECH_RELEASES = {
+    SAVED_SPEECH_BUILD: (
+        SAVED_SPEECH_COMMIT,
+        "005019fd47872d2b4a8b1201a5ea813e230b82d2ffbcf3560f591c4b21c58744",
+        "a7a52b50f13702fc637fe682f331d554ffaeeb52283b63d91980a39a751fd1bc",
+    ),
+}
+SAVED_SPEECH_SIGNING_RECEIPTS = {
+    SAVED_SPEECH_BUILD: "bf104b89e51e14740fa650b818bdc6298c81e611e6966881bc57f1ec510728ac",
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -170,11 +182,15 @@ def read_receipt(path):
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
     if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                    METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
-                   TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD):
+                   TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD):
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")
-        if version == AUDIO_REVIEW_SCHEDULING_BUILD:
+        if version == SAVED_SPEECH_BUILD:
+            old_version, old_pins = AUDIO_REVIEW_SCHEDULING_BUILD, AUDIO_REVIEW_SCHEDULING_RELEASES
+            new_pins = SAVED_SPEECH_RELEASES
+            required = allowed = SAVED_SPEECH_SOURCES
+        elif version == AUDIO_REVIEW_SCHEDULING_BUILD:
             old_version, old_pins = TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_RELEASES
             new_pins = AUDIO_REVIEW_SCHEDULING_RELEASES
             required = allowed = AUDIO_REVIEW_SCHEDULING_SOURCES
@@ -221,9 +237,11 @@ def read_receipt(path):
                   and preview.get("explicitCPUChoicePreserved") is True)
         if version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
                        AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
-                       AUDIO_REVIEW_SCHEDULING_BUILD):
+                       AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD):
             hashes = receipt.get("changedProductionSourceSHA256")
-            if version == AUDIO_REVIEW_SCHEDULING_BUILD:
+            if version == SAVED_SPEECH_BUILD:
+                signing_pins = SAVED_SPEECH_SIGNING_RECEIPTS
+            elif version == AUDIO_REVIEW_SCHEDULING_BUILD:
                 signing_pins = AUDIO_REVIEW_SCHEDULING_SIGNING_RECEIPTS
             elif version == TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD:
                 signing_pins = TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPTS
@@ -243,8 +261,10 @@ def read_receipt(path):
                       and isinstance(hashes, dict) and set(hashes) == required
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values()))
         if version in (AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
-                       AUDIO_REVIEW_SCHEDULING_BUILD):
-            if version == AUDIO_REVIEW_SCHEDULING_BUILD:
+                       AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD):
+            if version == SAVED_SPEECH_BUILD:
+                base_field, base_source = "savedSpeechBaseSource", AUDIO_REVIEW_SCHEDULING_COMMIT
+            elif version == AUDIO_REVIEW_SCHEDULING_BUILD:
                 base_field, base_source = "audioReviewSchedulingBaseSource", TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT
             elif version == TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD:
                 base_field, base_source = "transcriptQualityFollowUpBaseSource", TRANSCRIPT_QUALITY_COMMIT
@@ -525,8 +545,16 @@ def change(mode, installed, recovery, library, guard=quiescent):
                     verify_november_rollback(library)
                 guard(library)
         except Exception:
-            # A late privacy or work transition must leave the privacy-aware reader in place.
-            if not wanted and (installed.stat().st_dev, installed.stat().st_ino) == before_other and (
+            # Rollback failures must leave the privacy-aware reader in place.
+            # Restore a failed install only while stopped and with an unchanged
+            # library. Otherwise leave the signed pair for explicit inspection.
+            if wanted:
+                if receipt["localBuildVersion"] != SAVED_SPEECH_BUILD:
+                    raise
+                require(verify_bundle(alternate, receipt, False) == before_app, "Recovery application changed")
+                guard(library)
+                require(database_metadata(library) == before_db, "Library changed. Inspect both apps before recovery")
+            if (installed.stat().st_dev, installed.stat().st_ino) == before_other and (
                     alternate.stat().st_dev, alternate.stat().st_ino) == before_app:
                 exchange(installed, alternate)
             raise
