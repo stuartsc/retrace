@@ -54,6 +54,56 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         await owner.close()
     }
 
+    func testPacketBetweenStopAndWakeRegistrationTriggersRecovery() async throws {
+        let input = LiveDraftPacketQueue(source: .microphone)
+        let stoppedAt = input.stop(watch: true)
+        let upcoming = packet()
+        input.offer(upcoming)
+        let wakes = DraftAttemptCounter()
+        input.wakeAfter(stoppedAt) { _ = wakes.next() }
+        XCTAssertEqual(wakes.count, 1)
+        let stream = input.install()
+        input.stop()
+        var received: [UUID] = []
+        for await packet in stream {
+            if let id = packet.sampleIdentity { received.append(id.continuityID) }
+        }
+        XCTAssertEqual(received, [try XCTUnwrap(upcoming.sampleIdentity).continuityID])
+    }
+
+    func testInvalidNativeInputRestartsWithNextValidPacketAndItsLookback() async throws {
+        let attempts = DraftAttemptCounter()
+        let owner = LiveTranscriptionController(changed: {}, makeRecognizer: {
+            attempts.next() == 1 ? InvalidDraftRecognizer() as any VoiceRecognitionProtocol : DraftFixtureRecognizer()
+        })
+        await owner.setRecording(true)
+        await owner.setEnabled(true)
+        try await wait { await owner.snapshot().state == .interrupted }
+        await owner.checkConditions()
+        XCTAssertEqual(attempts.count, 1, "Wait for new audio before restarting")
+        owner.input.offer(packet())
+        try await wait { await owner.snapshot().text == "corrected draft" }
+        XCTAssertEqual(attempts.count, 2)
+        await owner.close()
+    }
+
+    func testPersistentInvalidNativeInputCannotRestartOnEveryPacket() async throws {
+        let attempts = DraftAttemptCounter()
+        let owner = LiveTranscriptionController(changed: {}, makeRecognizer: {
+            _ = attempts.next()
+            return InvalidDraftRecognizer()
+        })
+        await owner.setRecording(true)
+        await owner.setEnabled(true)
+        try await wait { await owner.snapshot().state == .interrupted }
+        owner.input.offer(packet())
+        try await wait { await owner.snapshot().state == .interrupted && attempts.count == 2 }
+        for _ in 0..<10 { owner.input.offer(packet()) }
+        await owner.checkConditions()
+        await owner.close()
+        XCTAssertEqual(attempts.count, 2)
+    }
+
     func testRepeatedRetryIntoSameFailureLogsOnce() {
         var lastKey: String?, lastLogged: TimeInterval?, logged: [TimeInterval] = []
         for cycle in 0...40 {
@@ -175,6 +225,13 @@ private final class DraftAttemptCounter: @unchecked Sendable {
     private var value = 0
     var count: Int { lock.withLock { value } }
     func next() -> Int { lock.withLock { value += 1; return value } }
+}
+
+private actor InvalidDraftRecognizer: VoiceRecognitionProtocol {
+    func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        try await receive(.ready)
+        throw VoiceRecognitionError.invalidInput
+    }
 }
 
 private actor MissingDraftRecognizer: VoiceRecognitionProtocol {

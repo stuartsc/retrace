@@ -36,6 +36,7 @@ public actor LiveTranscriptionController {
         var started = ContinuousClock.now
         var awaitingPacketAfter: UInt64?
         var retryAfter = ContinuousClock.now
+        var nextInvalidInputRecovery = ContinuousClock.now
         var fallbackReason: VoiceRecognitionError?
         var nativePeerAtRefusal: UUID?
         var windowed: Bool { fallbackReason != nil }
@@ -516,7 +517,7 @@ public actor LiveTranscriptionController {
         lane.task = nil
         lane.recognizer = nil
         lane.revision = UUID()
-        lane.packets.stop(watch: recording && enabled && lane.permitted)
+        let stoppedAt = lane.packets.stop(watch: recording && enabled && lane.permitted)
         savedWindows?.discardWindows(source: lane.source)
         lane.coverage.reset()
         lane.snapshot.spans = []
@@ -541,9 +542,15 @@ public actor LiveTranscriptionController {
             start(lane, fallback: reason)
         } else {
             setState(lane, wasWindowed ? .windowedUnavailable : .interrupted)
-            if reason == .discontinuity || reason == .droppedInput || lane.packets.didDrop {
+            // A single rejected native update used to silence Live for the entire
+            // asset retry interval. Renew on valid PCM, keeping the normal backoff
+            // for repeated refusals even if the recogniser announced readiness.
+            let now = ContinuousClock.now
+            let recoverInput = !wasWindowed && reason == .invalidInput && now >= lane.nextInvalidInputRecovery
+            if recoverInput { lane.nextInvalidInputRecovery = now.advanced(by: retryInterval) }
+            if recoverInput || reason == .discontinuity || reason == .droppedInput || lane.packets.didDrop {
                 lane.retryAfter = .now
-                waitForNextPacket(lane, after: lane.packets.packetActivity.serial)
+                waitForNextPacket(lane, after: stoppedAt)
             }
         }
         if lane === mic { await startMacWhenReady() }

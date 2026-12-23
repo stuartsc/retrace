@@ -198,7 +198,10 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             return pair.stream
         }
     }
-    func stop(watch: Bool = false) {
+    /// Capture the handoff position while detaching. A packet offered before
+    /// wakeAfter is armed must count as new input for the next subscription.
+    @discardableResult
+    func stop(watch: Bool = false) -> UInt64 {
         lock.withLock {
             windowStream?.fence.invalidate()
             windowStream = nil
@@ -212,6 +215,7 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
                 packetTime = nil
                 outputAdmission = nil
             }
+            return packetSerial
         }
     }
 }
