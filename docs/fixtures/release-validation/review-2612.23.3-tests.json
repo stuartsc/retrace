@@ -1,10 +1,12 @@
 {
   "cleanFocusedSwift": {
+    "earlierLogSHA256": "7b2151302f4c83a5d7675e54c37001386fefaa70dd3a82376bcfa7617fbf4df3",
     "failures": 0,
     "firstFailure": "Temporary root alias in StorageManagerTests. Resolved both paths in the fixture and reran from empty scratch.",
     "firstRunFailures": 1,
     "fixtureOnlyChange": "6d31ce162290a8e8711362d402b9706d6afb41c9",
     "host": "M3 Max companion",
+    "logSHA256": "ec191e21db3a42a136c91ccfb2e216b023c2c929b713bf0e7a90fb856ffcdf3f",
     "productionSource": "383c71e00ace72045eef388dd356ace6b89811f4",
     "selected": 232,
     "skipped": 4,
@@ -16,6 +18,12 @@
     "scope": "Native buffer conversion, ordered burst delivery and gap rejection. No microphone or recognition-latency claim.",
     "skipped": 0,
     "tests": 2
+  },
+  "nativeMonitor": {
+    "failures": 0,
+    "host": "M1 Max laptop",
+    "seconds": 93.408,
+    "test": "testNativeObserverSustainedWakeAndJoinedRestart"
   },
   "nativeReplay": {
     "companionTestArchiveSHA256": "9cea5c6f62f58aa7b544b6290cbb7e3fc266feea39d193b7d1f5a712f44e9087",
@@ -42,9 +50,15 @@
       0
     ]
   },
+  "nativeStorage": {
+    "failures": 0,
+    "host": "M1 Max laptop",
+    "scope": "Finalised video lookup, replacement, unsafe input and compatibility",
+    "tests": 3
+  },
   "releaseScripts": {
     "failures": 0,
     "tests": 88
   },
-  "remainingOptIn": "Native governor soak"
+  "remainingOptIn": "All four skipped cases passed separately on the laptop. Long matched performance runs and corpus evaluation remain open."
 }
