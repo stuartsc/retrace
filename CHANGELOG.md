@@ -4,6 +4,12 @@ Last updated 23 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
+## Unreleased · 23 December 2026
+
+- Apple Speech pulls preview audio in sample order without a second, smaller input queue. Gaps still interrupt recognition.
+- First-pass selection and backlog counts use a separate reader. A transient read failure gets a shorter, interruptible retry. The writer checks the selected recording before transcription.
+- A slow optional lookup can no longer discard a completed page of third-pass work. [Follow-up checks](docs/transcription-handoff-20261223.md)
+
 ## Local trial · 23 December 2026 · 2612.23.1
 
 - Recent speech can get another check while older recordings keep moving. A difficult recording no longer blocks the next eligible repair. Older reviews remain eligible beyond seven days.

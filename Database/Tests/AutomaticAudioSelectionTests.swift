@@ -475,6 +475,36 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures"), 3)
     }
 
+    func testAllHistoryContextProbeDoesNotReadThousandsOfScatteredPassTwoRows() async throws {
+        // Old, completed second-pass sentences are interleaved with independent
+        // recording times. Recent quiet windows must not trigger a full sort.
+        try exec("""
+            WITH RECURSIVE old(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM old WHERE i<5300)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,
+                                       batch_audio_path,transcript_status,confidence)
+            SELECT 'Old reviewed words',1600000000000+i,1600000000100+i,'microphone',2,
+                   'audio/batch_old_'||i||'.m4a','transcribed',0.99 FROM old
+            """)
+        let (path, _) = try await seedRefinementRecording()
+        try exec("""
+            UPDATE audio_captures SET confidence=0.4 WHERE batch_audio_path='\(path)' AND transcription_pass=2;
+            WITH RECURSIVE quiet(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM quiet WHERE i<300)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,transcript_status)
+            SELECT '',1800000010000+i,1800000010100+i,'microphone',1,'transcribed' FROM quiet
+            """)
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+        let result = try await queries.automaticRefinementSelection(inputPass: 2,
+            recentSince: Date(timeIntervalSince1970: 0), before: nil, excluding: [],
+            requireNearbyContext: true, includeReviewedFirstPass: true)
+        guard case .candidate(let hit) = result else { return XCTFail("A new quality revision should be checked immediately") }
+        XCTAssertEqual(hit.path, path)
+        let reads = trace.entries.filter { $0.sql.contains("pass_probe") }
+        XCTAssertEqual(reads.count, 2)
+        XCTAssertLessThan(reads.reduce(0) { $0 + $1.steps }, 50_000)
+    }
+
     func testAutomaticRecordingReadPreservesGenuineQueryFailures() async throws {
         let (path, _) = try await seedRefinementRecording()
         try exec("DROP TABLE audio_captures")

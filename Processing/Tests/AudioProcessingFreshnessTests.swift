@@ -611,6 +611,31 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.id), [saved])
     }
 
+    func testQueueReadRecoversAndCanonicalLaneChangeRevokesStaleSelection() async throws {
+        let id = try await seed(at: Date().addingTimeInterval(-60))
+        let saved = try await queries.getFreshPendingBatch()
+        let reader = RetainedFreshSelection(queries: queries, selected: try XCTUnwrap(saved))
+        let service = FreshnessTestTranscriber()
+        let governor = FreshnessTestGovernor()
+        let run = start(service: service, governor: governor, automaticQueueReader: reader)
+        let requested = await eventually { await governor.requestCount == 1 }
+        XCTAssertTrue(requested, "A transient read error retries within the recent speech window")
+        let readCount = await reader.freshReads
+        XCTAssertEqual(readCount, 2, "The configured reader owns automatic selection")
+        try await queries.updateBatchOutcome(id: id, text: "", transcriptStatus: "needs_repair",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: nil)
+        await governor.grantOne()
+        let released = await eventually { await governor.releaseCount == 1 }
+        let advanced = await eventually { await reader.excludedStaleCandidate }
+        await stop(run)
+        XCTAssertTrue(released)
+        XCTAssertTrue(advanced, "A stale row must leave the next turn available to other recordings")
+        let calls = await service.callCount
+        XCTAssertEqual(calls, 0, "Canonical revalidation must reject a first-pass candidate now marked for repair")
+        let remaining = try await queries.getOldestRepairBatch()
+        XCTAssertEqual(remaining?.id, id)
+    }
+
     func testCancellationRetainsNewestAndRestartCompletesItExactlyOnce() async throws {
         let now = Date()
         let old = try await seed(at: now.addingTimeInterval(-48 * 3_600))
@@ -858,10 +883,12 @@ final class AudioProcessingFreshnessTests: XCTestCase {
     }
 
     private func start(service: FreshnessTestTranscriber, governor: FreshnessTestGovernor,
-                       repairOwner: AudioProcessingManager.DeferredRepairOwner? = nil) -> FreshnessTestRun {
+                       repairOwner: AudioProcessingManager.DeferredRepairOwner? = nil,
+                       automaticQueueReader: (any PendingAudioQueueReading)? = nil) -> FreshnessTestRun {
         let manager = AudioProcessingManager(transcriptionService: service, transcriptionQueries: queries,
             audioWriter: AudioSegmentWriter(storageRoot: root), governor: governor,
-            config: .init(minimumConfidence: 0, maxQueuedLiveTranscriptionBatches: 1))
+            config: .init(minimumConfidence: 0, maxQueuedLiveTranscriptionBatches: 1),
+            automaticQueueReader: automaticQueueReader)
         let (stream, continuation) = AsyncStream<CapturedAudio>.makeStream()
         let task = Task {
             if let repairOwner { await manager.setDeferredRepairOwner(repairOwner) }
@@ -887,6 +914,35 @@ final class AudioProcessingFreshnessTests: XCTestCase {
 }
 
 private enum FreshnessFixtureError: Error { case wrongFixture }
+private actor RetainedFreshSelection: PendingAudioQueueReading {
+    let queries: AudioTranscriptionQueries
+    let selected: UntranscribedBatch
+    private(set) var freshReads = 0
+    private(set) var excludedStaleCandidate = false
+
+    init(queries: AudioTranscriptionQueries, selected: UntranscribedBatch) {
+        self.queries = queries
+        self.selected = selected
+    }
+
+    func selectPendingAudio(_ selection: AudioTranscriptionQueries.PendingAudioSelection) async throws -> UntranscribedBatch? {
+        if case .fresh(let excluded) = selection {
+            freshReads += 1
+            if freshReads == 1 { throw AudioContextReadError.connectionBusy }
+            if excluded.contains(selected.id) {
+                excludedStaleCandidate = true
+                return nil
+            }
+            return selected
+        }
+        return try await queries.selectPendingAudio(selection)
+    }
+
+    func getPendingAudioSummary(limit: Int) async throws -> AudioPreparationStatus {
+        try await queries.getPendingAudioSummary(limit: limit)
+    }
+}
+
 private actor FreshnessStopReceipt {
     private(set) var isFinished = false
     func finish() { isFinished = true }

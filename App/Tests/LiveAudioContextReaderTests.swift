@@ -35,6 +35,12 @@ final class LiveAudioContextReaderTests: XCTestCase {
         XCTAssertNil(third.nextCursor)
         let refinementReader = try await services.getAutomaticRefinementSelectionReader()
         XCTAssertFalse(refinementReader === firstReader)
+        let pendingReader = try await services.getPendingAudioSelectionReader()
+        let samePendingReader = try await services.getPendingAudioSelectionReader()
+        XCTAssertTrue(pendingReader === samePendingReader)
+        XCTAssertFalse(pendingReader === firstReader)
+        XCTAssertFalse(pendingReader === refinementReader)
+        _ = try await pendingReader.getPendingAudioSummary(limit: 5)
         _ = try await refinementReader.selectAutomaticRefinement(inputPass: 1, recentSince: start,
             before: nil, excluding: [], requireNearbyContext: false)
         // The actual service close must revoke a retained factory result before
@@ -43,6 +49,10 @@ final class LiveAudioContextReaderTests: XCTestCase {
             do {
                 _ = try await firstReader.getContextPage(from: start, to: end)
                 XCTFail("The reader must close before the recording database")
+            } catch AudioContextReadError.closed { }
+            do {
+                _ = try await pendingReader.selectPendingAudio(.fresh(excluding: []))
+                XCTFail("The pending audio reader must close before the recording database")
             } catch AudioContextReadError.closed { }
             do {
                 _ = try await refinementReader.selectAutomaticRefinement(inputPass: 1, recentSince: start,
@@ -87,6 +97,101 @@ final class LiveAudioContextReaderTests: XCTestCase {
     }
 
     #if DEBUG
+    func testPendingQueueReadsCommittedRowsWhileWriterIsLockedAndRechecksPrivacy() async throws {
+        let path = try makePrivateDirectory().appendingPathComponent("pending.sqlite").path
+        let database = DatabaseManager(testingUnencryptedDatabasePath: path)
+        try await database.initialize()
+        let pointer = await database.getConnection()
+        let handle = try XCTUnwrap(pointer)
+        let writer = SQLiteConnection(db: handle)
+        let canonical = AudioTranscriptionQueries(db: handle)
+        let reader = LiveAudioContextReader(database: database, busyTimeoutMilliseconds: 0)
+        let now = Date()
+        let start = now.addingTimeInterval(-15)
+        let earlier = now.addingTimeInterval(-30)
+        let committedPath = "audio/batch_committed.m4a"
+        let pendingPath = "audio/batch_pending.m4a"
+
+        do {
+            _ = try await canonical.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(5),
+                source: .system, audioPath: committedPath, audioSize: 100)
+            try writer.beginTransaction()
+            _ = try await canonical.insertRawBatch(startTime: earlier, endTime: earlier.addingTimeInterval(5),
+                source: .system, audioPath: pendingPath, audioSize: 100)
+            let mutex = UInt(bitPattern: try XCTUnwrap(sqlite3_db_mutex(handle)))
+            let release = DispatchSemaphore(value: 0)
+            let selection: UntranscribedBatch?
+            do {
+                defer { release.signal() }
+                await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().async {
+                        let address = OpaquePointer(bitPattern: mutex)
+                        sqlite3_mutex_enter(address)
+                        entered.resume()
+                        _ = release.wait(timeout: .now() + 5)
+                        sqlite3_mutex_leave(address)
+                    }
+                }
+                let started = ContinuousClock.now
+                selection = try await reader.selectPendingAudio(.fresh(excluding: []))
+                XCTAssertLessThan(started.duration(to: .now), .seconds(3))
+            }
+            XCTAssertEqual(selection?.audioPath, committedPath)
+            try writer.commit()
+            let afterCommit = try await reader.selectPendingAudio(.fresh(excluding: []))
+            XCTAssertEqual(afterCommit?.audioPath, pendingPath)
+            let candidate = try XCTUnwrap(afterCommit)
+            let canonicalBeforeHold = try await canonical.automaticPendingRawBatchMatches(candidate, isRepair: false)
+            XCTAssertTrue(canonicalBeforeHold)
+
+            _ = try await database.holdFiveMinutesOfAudio(id: UUID(), clickedAt: now)
+            let afterHold = try await reader.selectPendingAudio(.fresh(excluding: []))
+            XCTAssertNil(afterHold)
+            let canonicalAfterHold = try await canonical.automaticPendingRawBatchMatches(candidate, isRepair: false)
+            XCTAssertFalse(canonicalAfterHold)
+        } catch {
+            if sqlite3_get_autocommit(handle) == 0 { try? writer.rollback() }
+            await reader.close()
+            try await database.close()
+            throw error
+        }
+        await reader.close()
+        try await database.close()
+    }
+
+    func testPendingQueueContinuesOldestSpeechPagingOnTheSameConnection() async throws {
+        let path = try makePrivateDirectory().appendingPathComponent("pending-pages.sqlite").path
+        let database = DatabaseManager(testingUnencryptedDatabasePath: path)
+        try await database.initialize()
+        let pointer = await database.getConnection()
+        let writer = SQLiteConnection(db: try XCTUnwrap(pointer))
+        let reader = LiveAudioContextReader(database: database, busyTimeoutMilliseconds: 0)
+        do {
+            try writer.execute(sql: """
+                WITH RECURSIVE rows(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM rows WHERE n < 512)
+                INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,audio_size,transcript_status,quality_flags)
+                SELECT '',1700000000000+n,1700000001000+n,'system','audio/batch_quiet_' || n || '.m4a',100,'pending',
+                    '\(AudioPreparationMetadata.lowEnergyPending)' FROM rows;
+                """)
+            _ = try await AudioTranscriptionQueries(db: try XCTUnwrap(pointer)).insertRawBatch(
+                startTime: Date(timeIntervalSince1970: 1_700_000_002),
+                endTime: Date(timeIntervalSince1970: 1_700_000_003), source: .system,
+                audioPath: "audio/batch_old_speech.m4a", audioSize: 100)
+            let request = AudioTranscriptionQueries.PendingAudioSelection.firstPass(preferRecent: false,
+                excluding: [], preferSpeech: true)
+            let firstPage = try await reader.selectPendingAudio(request)
+            XCTAssertEqual(firstPage?.audioPath, "audio/batch_quiet_1.m4a")
+            let secondPage = try await reader.selectPendingAudio(request)
+            XCTAssertEqual(secondPage?.audioPath, "audio/batch_old_speech.m4a")
+        } catch {
+            await reader.close()
+            try await database.close()
+            throw error
+        }
+        await reader.close()
+        try await database.close()
+    }
+
     func testAutomaticSelectionUsesCommittedWALStateAndCurrentPrivacy() async throws {
         let path = try makePrivateDirectory().appendingPathComponent("selection.sqlite").path
         let database = DatabaseManager(testingUnencryptedDatabasePath: path)

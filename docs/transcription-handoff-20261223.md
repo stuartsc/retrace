@@ -1,5 +1,17 @@
 # Retrace transcription checkpoint · 23 December 2026
 
+## Follow-up to the signed trial
+
+The first installed trial continued to report preview interruptions and repeated queue read errors. One local review was interrupted on renewed input. One contextual selection exceeded its time budget. Treating a deferred review as successful would conceal unfinished work.
+
+The Apple Speech adapter could push a burst from a 32-packet subscription into an additional 16-packet queue before the recogniser read it. The follow-up pulls converted samples as requested. The existing upstream limit and discontinuity checks remain. The original logs cannot identify which queue produced every interruption.
+
+Automatic first-pass selection now owns a separate read-only connection through shutdown. Recheck the selected row, current status and privacy fence on the writer before inference. An admission failure leaves the row pending. Retry from 250 ms to two seconds, waking on new audio. No audio paths or words are needed in failure diagnostics.
+
+An optional third-pass lookup could visit all 5,303 second-pass rows on this laptop. Unbounded history now probes the 128 newest second-pass writes alongside normal chronological coverage. An expired shortcut returns the completed page boundary within the same time budget. The chronological cursor still covers older work.
+
+An incremental trial failed to link an old AudioProcessingManager initialiser in previously compiled tests. Use separate empty scratch directories for final debug and optimised builds after the reader interface change.
+
 ## Why recent words were waiting
 
 In the retained log sample on the recording laptop, 653 selection deferrals reported a busy connection and 19 reached the read deadline. The sample contained 187 second-pass decisions that kept the original wording, including 35 equivalent results, and no observed third-pass decision. These are event counts, not a database integrity check or an accuracy score. A quiet classification does not prove silence.

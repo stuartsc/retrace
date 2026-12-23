@@ -54,6 +54,7 @@ public actor ServiceContainer {
     private var sourceConfigurationOwner: SourceConfigurationService?
     private var liveAudioContextReader: LiveAudioContextReader?
     private var automaticRefinementSelectionReader: LiveAudioContextReader?
+    private var pendingAudioSelectionReader: LiveAudioContextReader?
     private var liveAudioContextClosing = false
     private var markerAccessClosed = false
 
@@ -306,6 +307,7 @@ public actor ServiceContainer {
             // views retain a terminal reader; the reopened store gets a new one.
             liveAudioContextReader = nil
             automaticRefinementSelectionReader = nil
+            pendingAudioSelectionReader = nil
             liveAudioContextClosing = false
         }
         await resourceUsage.start { [database] minute in
@@ -408,7 +410,8 @@ public actor ServiceContainer {
             let audioWriter = audioWriterPolicy.makeWriter(storageRoot: audioStorageRoot)
             try await audioProcessing.initialize(
                 transcriptionQueries: audioTranscriptionQueries,
-                audioWriter: audioWriter
+                audioWriter: audioWriter,
+                automaticQueueReader: getPendingAudioSelectionReader()
             )
             await dictation.updateSessionStore(dictationSessionQueries)
             Log.info("✓ Audio processing initialized", category: .app)
@@ -764,6 +767,7 @@ public actor ServiceContainer {
         await liveTranscriptionOwner?.close()
         await liveAudioContextReader?.close()
         await automaticRefinementSelectionReader?.close()
+        await pendingAudioSelectionReader?.close()
         // A failed drain keeps both owners and their databases available for a
         // joined cleanup retry. No processor/context close may pass it.
         try await audioSessionOwner?.close()
@@ -797,6 +801,7 @@ public actor ServiceContainer {
         await liveTranscriptionOwner?.close()
         await liveAudioContextReader?.close()
         await automaticRefinementSelectionReader?.close()
+        await pendingAudioSelectionReader?.close()
         var failures: [any Error] = []
         Log.info("Shutting down all services...", category: .app)
         await backgroundProcessing.cancelAutomaticWork()
@@ -881,6 +886,14 @@ public actor ServiceContainer {
         // Let automatic work defer instead of blocking on SQLite's busy timeout.
         let reader = LiveAudioContextReader(database: database, busyTimeoutMilliseconds: 0)
         automaticRefinementSelectionReader = reader
+        return reader
+    }
+
+    func getPendingAudioSelectionReader() throws -> LiveAudioContextReader {
+        guard !markerAccessClosed, !liveAudioContextClosing else { throw AudioContextReadError.closed }
+        if let pendingAudioSelectionReader { return pendingAudioSelectionReader }
+        let reader = LiveAudioContextReader(database: database, busyTimeoutMilliseconds: 0)
+        pendingAudioSelectionReader = reader
         return reader
     }
 

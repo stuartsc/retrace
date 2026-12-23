@@ -1,10 +1,11 @@
 import Database
 import Foundation
+import Processing
 import Shared
 
 /// One reader lifetime owns its pagination identity and its read-only connection.
 /// The service container joins active reads before releasing the recording store.
-public actor LiveAudioContextReader {
+public actor LiveAudioContextReader: PendingAudioQueueReading {
     private let openConnection: @Sendable () async throws -> SQLiteConnection
     private var connection: SQLiteConnection?
     private var queries: AudioTranscriptionQueries?
@@ -91,6 +92,29 @@ public actor LiveAudioContextReader {
         try BackgroundProcessingContext.checkCancellation()
         guard !closed else { throw AudioContextReadError.closed }
         return selection
+    }
+
+    public func selectPendingAudio(_ selection: AudioTranscriptionQueries.PendingAudioSelection) async throws -> UntranscribedBatch? {
+        try await readPendingQueue { try await $0.selectPendingAudio(selection) }
+    }
+
+    public func getPendingAudioSummary(limit: Int) async throws -> AudioPreparationStatus {
+        try await readPendingQueue { try await $0.getPendingAudioSummary(limit: limit) }
+    }
+
+    private func readPendingQueue<Value: Sendable>(
+        _ operation: (AudioTranscriptionQueries) async throws -> Value
+    ) async throws -> Value {
+        try BackgroundProcessingContext.checkCancellation()
+        try beginRead()
+        defer { endRead() }
+        let reader = try await acquireReader()
+        try BackgroundProcessingContext.checkCancellation()
+        guard !closed else { throw AudioContextReadError.closed }
+        let result = try await operation(reader)
+        try BackgroundProcessingContext.checkCancellation()
+        guard !closed else { throw AudioContextReadError.closed }
+        return result
     }
 
     private func acquireReader() async throws -> AudioTranscriptionQueries {

@@ -240,6 +240,18 @@ public actor AudioTranscriptionQueries {
     }
 
     public func pendingRawBatchMatches(_ batch: UntranscribedBatch) throws -> Bool {
+        try pendingRawBatchMatches(batch, automaticStatus: nil)
+    }
+
+    /// Check an admitted candidate on the canonical writer without joining an
+    /// unrelated transaction or waiting behind another owner's connection mutex.
+    public func automaticPendingRawBatchMatches(_ batch: UntranscribedBatch, isRepair: Bool) throws -> Bool {
+        try withContextReadDeadline(automaticRefinement: true) { _ in
+            try pendingRawBatchMatches(batch, automaticStatus: isRepair ? "needs_repair" : "pending")
+        }
+    }
+
+    private func pendingRawBatchMatches(_ batch: UntranscribedBatch, automaticStatus: String?) throws -> Bool {
         let sql = """
             SELECT 1 FROM audio_captures WHERE id = ? AND audio_path = ? AND source = ?
             AND start_time = ? AND end_time = ? AND audio_size = ?
@@ -249,6 +261,7 @@ public actor AudioTranscriptionQueries {
             AND (CASE WHEN quality_flags = '\(AudioPreparationMetadata.windowedExcerpt)' THEN text END) IS ?
             \(batch.windowedExcerpt == nil ? "" : "AND transcript_status = ?9")
             \(batch.retainedFirstPass == nil ? "" : "AND text = ?10 AND detected_language IS ?11")
+            \(automaticStatus == nil ? "" : "AND transcript_status = ?12")
             LIMIT 1;
             """
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
@@ -272,6 +285,7 @@ public actor AudioTranscriptionQueries {
                 sqlite3_bind_null(statement, 11)
             }
         }
+        if let automaticStatus { sqlite3_bind_text(statement, 12, automaticStatus, -1, SQLITE_TRANSIENT) }
         let result = sqlite3_step(statement)
         guard result == SQLITE_ROW || result == SQLITE_DONE else {
             throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
@@ -1180,6 +1194,7 @@ public actor AudioTranscriptionQueries {
     }
 
     private func withContextReadDeadline<T>(automaticRefinement: Bool = false,
+        until deadline: ContinuousClock.Instant? = nil,
         _ operation: (ContinuousClock.Instant) throws -> T) throws -> T {
         let cancellation = automaticRefinement ? BackgroundProcessingContext.permit?.cancellation : nil
         try Task.checkCancellation()
@@ -1196,7 +1211,7 @@ public actor AudioTranscriptionQueries {
             }
         }
         typealias ReadLimit = (deadline: ContinuousClock.Instant, cancellation: BackgroundProcessingCancellation?)
-        var limit: ReadLimit = (.now.advanced(by: .milliseconds(250)), cancellation)
+        var limit: ReadLimit = (deadline ?? .now.advanced(by: .milliseconds(250)), cancellation)
         return try withUnsafeMutablePointer(to: &limit) { pointer in
             sqlite3_progress_handler(db, 1_000, { context in
                 guard let context else { return 1 }
@@ -1652,6 +1667,37 @@ public actor AudioTranscriptionQueries {
                                         timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true, excluding: ids)
     }
 
+    public enum PendingAudioSelection: Sendable {
+        case fresh(excluding: [Int64])
+        case firstPass(preferRecent: Bool, excluding: [Int64], preferSpeech: Bool)
+        case speech(excluding: [Int64])
+        case oldestRepair(after: (startTimeMilliseconds: Int64, id: Int64)?)
+        case recentRepair(before: (startTimeMilliseconds: Int64, id: Int64)?, now: Date)
+    }
+
+    /// Keep automatic selection and the oldest-speech page cursor on one reader.
+    public func selectPendingAudio(_ selection: PendingAudioSelection) throws -> UntranscribedBatch? {
+        try BackgroundProcessingContext.checkCancellation()
+        do {
+            switch selection {
+            case let .fresh(excluding):
+                return try getFreshPendingBatch(excluding: excluding)
+            case let .firstPass(preferRecent, excluding, preferSpeech):
+                return try getFirstPassPendingBatch(preferRecent: preferRecent, excluding: excluding, preferSpeech: preferSpeech)
+            case let .speech(excluding):
+                return try getSpeechPendingBatch(excluding: excluding)
+            case let .oldestRepair(after):
+                return try getOldestRepairBatch(after: after)
+            case let .recentRepair(before, now):
+                return try getNewestRepairBatch(before: before, recentAt: now)
+            }
+        } catch let error as DatabaseError {
+            let code = sqlite3_errcode(db) & 0xff
+            if code == SQLITE_BUSY || code == SQLITE_LOCKED { throw AudioContextReadError.connectionBusy }
+            throw error
+        }
+    }
+
     /// Reads only the first limit + 1 indexed entries per status. It never counts
     /// the whole library, decodes media, or treats a failed read as an empty queue.
     public func getPendingAudioSummary(limit: Int = 1_000) throws -> AudioPreparationStatus {
@@ -2060,20 +2106,30 @@ public actor AudioTranscriptionQueries {
         before cursor: AutomaticRefinementCandidate?, excluding paths: [String],
         requireNearbyContext: Bool = false, includeReviewedFirstPass: Bool = false) throws -> AutomaticRefinementSelection {
         guard (1...2).contains(inputPass), paths.count <= 64 else { return .exhausted }
-        return try withContextReadDeadline(automaticRefinement: true) { _ in
-            let page = try readRefinementSelection(inputPass: inputPass, recentSince: recentSince, before: cursor,
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
+        let page = try withContextReadDeadline(automaticRefinement: true, until: deadline) { _ in
+            try readRefinementSelection(inputPass: inputPass, recentSince: recentSince, before: cursor,
                 excluding: paths, requireNearbyContext: requireNearbyContext,
                 includeReviewedFirstPass: includeReviewedFirstPass)
-            // A sparse second pass can be far behind many quiet rows. Seek it
-            // independently without skipping intervening retained disagreements.
-            if inputPass == 2, includeReviewedFirstPass, cursor == nil, case .scanIncomplete(let boundary) = page,
-               case .candidate(let sparse) = try readRefinementSelection(inputPass: 2, recentSince: recentSince,
-                   before: nil, excluding: paths, requireNearbyContext: requireNearbyContext) {
+        }
+        // An optional shortcut must not discard a completed page or restart its
+        // deadline. No candidate is published from an interrupted statement.
+        guard inputPass == 2, includeReviewedFirstPass, cursor == nil,
+              case .scanIncomplete(let boundary) = page, ContinuousClock.now < deadline else { return page }
+        do {
+            let probe = try withContextReadDeadline(automaticRefinement: true, until: deadline) { _ in
+                try readRefinementSelection(inputPass: 2, recentSince: recentSince, before: nil,
+                    excluding: paths, requireNearbyContext: requireNearbyContext,
+                    recentInsertionsOnly: recentSince.timeIntervalSince1970 <= 0)
+            }
+            if case .candidate(let sparse) = probe {
                 return .candidate(.init(path: sparse.path, inputPass: 2, start: boundary.start,
                     end: boundary.end, rowID: boundary.rowID))
             }
-            return page
+        } catch AudioContextReadError.budgetExceeded {
+            try BackgroundProcessingContext.checkCancellation()
         }
+        return page
     }
 
     /// One-shot lookup for callers without a scheduling cursor. The whole lookup shares one deadline.
@@ -2097,7 +2153,8 @@ public actor AudioTranscriptionQueries {
 
     private func readRefinementSelection(inputPass: Int, recentSince: Date,
         before cursor: AutomaticRefinementCandidate?, excluding paths: [String],
-        requireNearbyContext: Bool, includeReviewedFirstPass: Bool = false) throws -> AutomaticRefinementSelection {
+        requireNearbyContext: Bool, includeReviewedFirstPass: Bool = false,
+        recentInsertionsOnly: Bool = false) throws -> AutomaticRefinementSelection {
         let limit = Self.refinementScanLimit
         let contextual = inputPass == 2 && includeReviewedFirstPass
         let quality = inputPass == 1
@@ -2116,9 +2173,13 @@ public actor AudioTranscriptionQueries {
         // The pass index lacks a time column. Bound the entire probe using
         // index-only IDs, then page real sentences in time order. Old and
         // legacy word rows must not displace the current window's sentences.
+        // For an unbounded history the shortcut samples the newest *writes*,
+        // regardless of capture time. The chronological scan above still covers
+        // every older row. Scoped lookups retain their full sparse-pass check.
+        let probeWindow = recentInsertionsOnly ? "ORDER BY id DESC LIMIT \(limit)" : "LIMIT 8193"
         let passProbe = inputPass == 2 && !contextual ? """
             SELECT id FROM main.audio_captures INDEXED BY idx_audio_captures_pass
-            WHERE transcription_pass = 2 LIMIT 8193
+            WHERE transcription_pass = 2 \(probeWindow)
             """ : "SELECT 0 AS id WHERE 0"
         let passFits = inputPass == 2 && !contextual ? "SELECT count(*) <= 8192 AS fits FROM pass_probe" : "SELECT 0 AS fits"
         let statusCeilings = ["transcribed", "needs_review", "language_uncertain"].map { status in

@@ -109,11 +109,11 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
         }
         try Task.checkCancellation()
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: .init(priority: .utility, modelRetention: .whileInUse))
-        let (nativeInput, nativeContinuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingOldest(16))
         let (events, eventContinuation) = AsyncThrowingStream<VoiceRecognitionEvent, Error>.makeStream(bufferingPolicy: .bufferingOldest(64))
         let identity = VoiceStreamIdentity()
         let timing = LiveSpeechTimingLedger()
-        let audioSource = self.audioSource
+        let nativeInput = LiveSpeechAnalyzerInput(input: input, format: format, audioSource: audioSource,
+                                                  identity: identity, timing: timing)
         let sessionID = UUID()
         session = (sessionID, analyzer, identity)
         // Finalization is read from the same ordered result consumer below.
@@ -171,38 +171,8 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
                         throw error
                     }
                 }
-                group.addTask {
-                    let converter = try LiveSpeechPCMConverter(format: format)
-                    var expected: Int64?
-                    for await audio in input {
-                        try Task.checkCancellation()
-                        guard audio.source == audioSource, let source = audio.sampleIdentity, source.isValid,
-                              audio.sampleRate == 16_000, audio.channels == 1,
-                              source.sampleCount * 2 == audio.audioData.count else {
-                            throw VoiceRecognitionError.invalidInput
-                        }
-                        if let original = identity.get() {
-                            guard original.recordingGeneration == source.recordingGeneration,
-                                  original.continuityID == source.continuityID,
-                                  original.approximateOrigin == source.approximateOrigin,
-                                  expected == source.startSample else { throw VoiceRecognitionError.discontinuity }
-                        } else { identity.set(source) }
-                        timing.captured(audio)
-                        expected = source.startSample + source.sampleCount
-                        identity.setEnd(expected!)
-                        for value in try converter.append(audio.audioData, sourceStart: source.startSample) {
-                            try Self.submit(value, to: nativeContinuation, timing: timing)
-                        }
-                    }
-                    try Task.checkCancellation()
-                    for value in try converter.finish() {
-                        try Self.submit(value, to: nativeContinuation, timing: timing)
-                    }
-                    nativeContinuation.finish()
-                }
                 do { while try await group.next() != nil {} }
                 catch {
-                    nativeContinuation.finish()
                     eventContinuation.finish(throwing: error)
                     group.cancelAll()
                     await analyzer.cancelAndFinishNow()
@@ -218,7 +188,6 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
                     continuityID: source.continuityID, throughSample: through))
             }
         } catch {
-            nativeContinuation.finish()
             eventContinuation.finish(throwing: error)
             await analyzer.cancelAndFinishNow()
             await joinFinalization(id: sessionID)
@@ -228,20 +197,6 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
                 throw VoiceRecognitionError.insufficientResources
             }
             throw error
-        }
-    }
-
-    private static func submit(_ input: AnalyzerInput, to output: AsyncStream<AnalyzerInput>.Continuation,
-                               timing: LiveSpeechTimingLedger) throws {
-        guard let start = input.bufferStartTime, start.isNumeric else { throw VoiceRecognitionError.invalidInput }
-        let length = CMTime(value: Int64(input.buffer.frameLength), timescale: CMTimeScale(input.buffer.format.sampleRate))
-        let first = CMTimeConvertScale(start, timescale: 16_000, method: .roundHalfAwayFromZero).value
-        let last = CMTimeConvertScale(CMTimeAdd(start, length), timescale: 16_000, method: .roundHalfAwayFromZero).value
-        timing.appended(first..<last, at: AudioCaptureClock.nowNanos())
-        switch output.yield(input) {
-        case .enqueued: return
-        case .terminated: throw CancellationError()
-        default: throw VoiceRecognitionError.droppedInput
         }
     }
 
@@ -274,7 +229,7 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
     }
 }
 
-private final class VoiceStreamIdentity: @unchecked Sendable {
+final class VoiceStreamIdentity: @unchecked Sendable {
     private let lock = NSLock()
     private var source: LiveAudioSampleIdentity?
     private var end: Int64?
@@ -285,6 +240,84 @@ private final class VoiceStreamIdentity: @unchecked Sendable {
     func set(_ value: LiveAudioSampleIdentity) { lock.lock(); source = value; lock.unlock() }
     func lastEnd() -> Int64? { lock.lock(); defer { lock.unlock() }; return end }
     func setEnd(_ value: Int64) { lock.lock(); end = value; lock.unlock() }
+}
+
+/// Let the analyzer pull from the bounded capture subscription. Only one packet
+/// is converted at a time, so a queued startup burst cannot overflow a second FIFO.
+@available(macOS 26.0, *)
+struct LiveSpeechAnalyzerInput: AsyncSequence, Sendable {
+    let input: AsyncStream<CapturedAudio>
+    let format: AVAudioFormat
+    let audioSource: AudioSource
+    let identity: VoiceStreamIdentity
+    let timing: LiveSpeechTimingLedger
+
+    func makeAsyncIterator() -> Iterator {
+        Iterator(input: input.makeAsyncIterator(), format: format, audioSource: audioSource,
+                 identity: identity, timing: timing)
+    }
+
+    struct Iterator: AsyncIteratorProtocol {
+        var input: AsyncStream<CapturedAudio>.Iterator
+        let format: AVAudioFormat
+        let audioSource: AudioSource
+        let identity: VoiceStreamIdentity
+        let timing: LiveSpeechTimingLedger
+        private var converter: LiveSpeechPCMConverter?
+        private var pending: ArraySlice<AnalyzerInput> = []
+        private var finished = false
+
+        fileprivate init(input: AsyncStream<CapturedAudio>.Iterator, format: AVAudioFormat, audioSource: AudioSource,
+                         identity: VoiceStreamIdentity, timing: LiveSpeechTimingLedger) {
+            self.input = input
+            self.format = format
+            self.audioSource = audioSource
+            self.identity = identity
+            self.timing = timing
+        }
+
+        mutating func next() async throws -> AnalyzerInput? {
+            try Task.checkCancellation()
+            let converter = try self.converter ?? LiveSpeechPCMConverter(format: format)
+            self.converter = converter
+            while pending.isEmpty {
+                guard !finished else { return nil }
+                let audio = await input.next()
+                try Task.checkCancellation()
+                guard let audio else {
+                    finished = true
+                    pending = try converter.finish()[...]
+                    continue
+                }
+                let source = try validate(audio)
+                timing.captured(audio)
+                identity.setEnd(source.startSample + source.sampleCount)
+                pending = try converter.append(audio.audioData, sourceStart: source.startSample)[...]
+            }
+            let input = pending.removeFirst()
+            guard let start = input.bufferStartTime, start.isNumeric else { throw VoiceRecognitionError.invalidInput }
+            let length = CMTime(value: Int64(input.buffer.frameLength), timescale: CMTimeScale(input.buffer.format.sampleRate))
+            let first = CMTimeConvertScale(start, timescale: 16_000, method: .roundHalfAwayFromZero).value
+            let last = CMTimeConvertScale(CMTimeAdd(start, length), timescale: 16_000, method: .roundHalfAwayFromZero).value
+            timing.appended(first..<last, at: AudioCaptureClock.nowNanos())
+            return input
+        }
+
+        private func validate(_ audio: CapturedAudio) throws -> LiveAudioSampleIdentity {
+            guard audio.source == audioSource, let source = audio.sampleIdentity, source.isValid,
+                  audio.sampleRate == 16_000, audio.channels == 1,
+                  source.sampleCount * 2 == audio.audioData.count else {
+                throw VoiceRecognitionError.invalidInput
+            }
+            if let original = identity.get() {
+                guard original.recordingGeneration == source.recordingGeneration,
+                      original.continuityID == source.continuityID,
+                      original.approximateOrigin == source.approximateOrigin,
+                      identity.lastEnd() == source.startSample else { throw VoiceRecognitionError.discontinuity }
+            } else { identity.set(source) }
+            return source
+        }
+    }
 }
 
 /// A single stateful native converter survives all packets in one continuity.

@@ -7,6 +7,13 @@ import Storage
 
 private enum PendingAudioCompletionError: Error { case staleRow, modelUnavailable, unreadableExcerpt(Int64) }
 
+public protocol PendingAudioQueueReading: Sendable {
+    func selectPendingAudio(_ selection: AudioTranscriptionQueries.PendingAudioSelection) async throws -> UntranscribedBatch?
+    func getPendingAudioSummary(limit: Int) async throws -> AudioPreparationStatus
+}
+
+extension AudioTranscriptionQueries: PendingAudioQueueReading {}
+
 /// Recheck the same regular file at SQLite commit after decoding and hashing its
 /// bytes. A changed inode, length or nanosecond change time invalidates the read.
 struct SavedAACVersion: Equatable, Sendable {
@@ -214,6 +221,7 @@ public actor AudioProcessingManager {
 
     private var transcriptionService: any TranscriptionProtocol
     private var transcriptionQueries: AudioTranscriptionQueries?
+    private var automaticQueueReader: (any PendingAudioQueueReading)?
     private let blankStorageEnabledSince: @Sendable () -> Double
     private var audioWriter: AudioSegmentWriter?
     private var windowedQualityReader: WindowedExcerptQualityReader?
@@ -315,6 +323,7 @@ public actor AudioProcessingManager {
         governor: (any BackgroundProcessingProtocol)? = nil,
         config: AudioProcessingConfig = .default,
         blankStorageEnabledSince: @escaping @Sendable () -> Double = { 0 },
+        automaticQueueReader: (any PendingAudioQueueReading)? = nil,
         onPersistedBatch: PersistedBatchHandler? = nil
     ) {
         self.blankStorageEnabledSince = blankStorageEnabledSince
@@ -323,6 +332,7 @@ public actor AudioProcessingManager {
         self.audioWriter = audioWriter
         self.config = config
         self.governor = governor
+        self.automaticQueueReader = automaticQueueReader
         self.onPersistedBatch = onPersistedBatch
         self.bufferManager = AudioBufferManager(maxBufferDuration: config.maxBufferDuration)
     }
@@ -422,16 +432,16 @@ public actor AudioProcessingManager {
         repairFailures[id] = (attempts, retryAt)
     }
 
-    func nextUnownedRepair(_ queries: AudioTranscriptionQueries, recentAt now: Date? = nil) async throws -> UntranscribedBatch? {
+    func nextUnownedRepair(_ reader: any PendingAudioQueueReading, recentAt now: Date? = nil) async throws -> UntranscribedBatch? {
         hasMoreRepairCandidates = false
         let isRecent = now != nil
         var cursor = isRecent ? recentRepairCursor : deferredRepairCursor
         // Keep scanning past companion-owned or deferred rows across turns.
         for _ in 0..<64 {
             try BackgroundProcessingContext.checkCancellation()
-            let candidate = isRecent
-                ? try await queries.getNewestRepairBatch(before: cursor, recentAt: now)
-                : try await queries.getOldestRepairBatch(after: cursor)
+            let selection = now.map { AudioTranscriptionQueries.PendingAudioSelection.recentRepair(before: cursor, now: $0) }
+                ?? .oldestRepair(after: cursor)
+            let candidate = try await reader.selectPendingAudio(selection)
             guard let row = candidate else {
                 if isRecent { recentRepairCursor = nil } else { deferredRepairCursor = nil }
                 return nil
@@ -459,13 +469,19 @@ public actor AudioProcessingManager {
     /// Initialize the audio processing manager and transcription service
     public func initialize(
         transcriptionQueries: AudioTranscriptionQueries? = nil,
-        audioWriter: AudioSegmentWriter? = nil
+        audioWriter: AudioSegmentWriter? = nil,
+        automaticQueueReader: (any PendingAudioQueueReading)? = nil
     ) async throws {
         if let queries = transcriptionQueries {
             self.transcriptionQueries = queries
         }
         if let writer = audioWriter {
             self.audioWriter = writer
+        }
+        if let automaticQueueReader {
+            self.automaticQueueReader = automaticQueueReader
+            deferredRepairCursor = nil
+            recentRepairCursor = nil
         }
         guard governor == nil else { return }
         do {
@@ -867,6 +883,7 @@ public actor AudioProcessingManager {
 
     private func processLiveTranscriptionQueue() async {
         defer { liveTranscriptionWorker = nil }
+        var queueReadFailures = 0
         while !Task.isCancelled {
             // Do not race a freshly inserted row before its native publication
             // attempt has been registered by the durable capture writer.
@@ -880,9 +897,10 @@ public actor AudioProcessingManager {
             }
             guard let governor, let queries = transcriptionQueries, let writer = audioWriter,
                   !(transcriptionService is MockTranscriptionService) else { return }
+            let queueReader = automaticQueueReader ?? queries
             if ContinuousClock.now >= nextPreparationStatusRead {
                 nextPreparationStatusRead = ContinuousClock.now.advanced(by: .seconds(30))
-                do { preparationStatus = try await queries.getPendingAudioSummary() }
+                do { preparationStatus = try await queueReader.getPendingAudioSummary(limit: 1_000) }
                 catch { Log.warning("Audio queue summary unavailable; retaining last successful observation", category: .processing) }
             }
             let generation = pendingGeneration
@@ -894,12 +912,12 @@ public actor AudioProcessingManager {
             var divertedPermit: BackgroundProcessingPermit?
             do {
                 let deferred = deferredMediaIDs()
-                let currentSpeech = try await queries.getFreshPendingBatch(excluding: deferred)
+                let currentSpeech = try await queueReader.selectPendingAudio(.fresh(excluding: deferred))
                 if (freshArrivalPending || preferRecent), let currentSpeech {
                     fresh = currentSpeech
                 } else {
-                    fresh = try await queries.getFirstPassPendingBatch(preferRecent: preferRecent, excluding: deferred,
-                                                                      preferSpeech: preferSpeech)
+                    fresh = try await queueReader.selectPendingAudio(.firstPass(preferRecent: preferRecent,
+                        excluding: deferred, preferSpeech: preferSpeech))
                 }
                 if let fresh {
                     kind = currentSpeech?.id == fresh.id ? .freshTranscription : .overdueTranscription
@@ -911,7 +929,7 @@ public actor AudioProcessingManager {
                     repairDue = true
                 } else if currentSpeech == nil, !lastAutomaticTurnWasRepair {
                     if preferRecent {
-                        repairDue = try await queries.getSpeechPendingBatch(excluding: deferred) == nil
+                        repairDue = try await queueReader.selectPendingAudio(.speech(excluding: deferred)) == nil
                     } else {
                         repairDue = true
                     }
@@ -919,12 +937,12 @@ public actor AudioProcessingManager {
                     repairDue = false
                 }
                 if repairDue {
-                    let recent = try await nextUnownedRepair(queries, recentAt: Date())
+                    let recent = try await nextUnownedRepair(queueReader, recentAt: Date())
                     let recentScanIncomplete = hasMoreRepairCandidates
                     // Saved drafts use a paced one-thread turn even while the Mac is active.
                     // At idle, an older repair can still take a turn between recent repairs.
                     if (fresh != nil || recent != nil), (recent == nil || lastRepairWasRecent),
-                       let oldest = try await nextUnownedRepair(queries),
+                       let oldest = try await nextUnownedRepair(queueReader),
                        recent.map({ oldest.startTime < $0.startTime }) ?? true,
                        let repairPermit = try await governor.tryAcquire(.ambientSpeech) {
                         divertedPermit = repairPermit
@@ -936,7 +954,7 @@ public actor AudioProcessingManager {
                         kind = .overdueTranscription
                     } else if fresh == nil {
                         if recentScanIncomplete { continue }
-                        if !deferred.isEmpty, try await nextUnownedRepair(queries) == nil, !hasMoreRepairCandidates {
+                        if !deferred.isEmpty, try await nextUnownedRepair(queueReader) == nil, !hasMoreRepairCandidates {
                             guard generation == pendingGeneration else { continue }
                             await waitToRetryAudio(for: .seconds(5))
                             continue
@@ -951,8 +969,8 @@ public actor AudioProcessingManager {
             }
             catch {
                 if Task.isCancelled { break }
-                Log.warning("[AudioProcessingManager] Fresh queue read failed; retaining pending work", category: .processing)
-                try? await Task.sleep(for: .seconds(5))
+                let delay = Self.queueReadBackoff(error, failures: &queueReadFailures)
+                if generation == pendingGeneration { await waitToRetryAudio(for: delay) }
                 continue
             }
             if let fresh, let publication = nativePublicationTasks[fresh.id] {
@@ -994,6 +1012,7 @@ public actor AudioProcessingManager {
             let wasDiverted = divertedPermit != nil
             var retryDelay: Duration?
             var wasEmpty = false
+            var readingQueue = true
             do {
                 wasEmpty = try await withTaskCancellationHandler {
                     try await BackgroundProcessingContext.$permit.withValue(permit) {
@@ -1001,33 +1020,42 @@ public actor AudioProcessingManager {
                         let row: UntranscribedBatch
                         if recentRepair {
                             let deferred = deferredMediaIDs()
-                            guard try await queries.getFreshPendingBatch(excluding: deferred) == nil,
-                                  let repair = try await nextUnownedRepair(queries, recentAt: Date()) else { return false }
+                            guard try await queueReader.selectPendingAudio(.fresh(excluding: deferred)) == nil,
+                                  let repair = try await nextUnownedRepair(queueReader, recentAt: Date()) else { return false }
                             row = repair
                         } else if kind.isFirstPass {
                             let deferred = deferredMediaIDs()
-                            let selected = kind == .freshTranscription
-                                ? try await queries.getFreshPendingBatch(excluding: deferred)
-                                : try await queries.getFirstPassPendingBatch(preferRecent: preferRecent, excluding: deferred,
-                                                                            preferSpeech: preferSpeech)
+                            let selection: AudioTranscriptionQueries.PendingAudioSelection = kind == .freshTranscription
+                                ? .fresh(excluding: deferred)
+                                : .firstPass(preferRecent: preferRecent, excluding: deferred, preferSpeech: preferSpeech)
+                            let selected = try await queueReader.selectPendingAudio(selection)
                             guard let firstPass = selected else { return false }
                             if kind == .overdueTranscription,
-                               try await queries.getFreshPendingBatch(excluding: deferred)?.id == firstPass.id {
+                               try await queueReader.selectPendingAudio(.fresh(excluding: deferred))?.id == firstPass.id {
                                 return false // New speech gets a fresh admission, not a paced old turn.
                             }
                             row = firstPass
-                        } else if let repair = try await nextUnownedRepair(queries) {
+                        } else if let repair = try await nextUnownedRepair(queueReader) {
                             row = repair
                         } else {
                             // A diverted turn means overdue backlog still waits: keep the worker looping
                             // (false = not empty) when the repair row was claimed while we waited.
                             return wasDiverted ? false : !hasMoreRepairCandidates
                         }
+                        let isRepair = recentRepair || kind == .ambientSpeech
+                        let isCurrent = try await queries.automaticPendingRawBatchMatches(row, isRepair: isRepair)
+                        queueReadFailures = 0
+                        readingQueue = false
                         // Capture can publish while admission or the row read is
                         // suspended. Recheck before starting any CPU work.
+                        guard isCurrent else {
+                            // A changed row or incomplete legacy media identity
+                            // must not win every subsequent admission.
+                            deferAudioRetry(row.id, delay: .seconds(5))
+                            return false
+                        }
                         guard acceptedCaptureWrite == nil, nativePublicationTasks[row.id] == nil else { return false }
                         try BackgroundProcessingContext.checkCancellation()
-                        let isRepair = recentRepair || kind == .ambientSpeech
                         lastAutomaticTurnWasRepair = isRepair
                         if isRepair {
                             lastRepairWasRecent = recentRepair
@@ -1069,6 +1097,8 @@ public actor AudioProcessingManager {
                 } else {
                     deferAudioRetry(id, delay: .seconds(5))
                 }
+            } catch where readingQueue {
+                retryDelay = Self.queueReadBackoff(error, failures: &queueReadFailures)
             } catch {
                 retryDelay = .seconds(5)
                 if let failedRepairID = activeRepairRowID { noteRepairFailure(failedRepairID) }
@@ -1083,6 +1113,24 @@ public actor AudioProcessingManager {
             if wasEmpty && generation == pendingGeneration { return }
             if let retryDelay, generation == pendingGeneration { await waitToRetryAudio(for: retryDelay) }
         }
+    }
+
+    private static func queueReadBackoff(_ error: any Error, failures: inout Int) -> Duration {
+        let reason: String
+        switch error {
+        case AudioContextReadError.connectionBusy: reason = "busy"
+        case AudioContextReadError.budgetExceeded: reason = "read timing budget exceeded"
+        case AudioContextReadError.closed: reason = "reader closed"
+        case AudioPrivacyIntervalError.unavailable: reason = "privacy check unavailable"
+        case let error as DatabaseError: reason = error.errorCode
+        default: reason = "reader unavailable"
+        }
+        if failures < 4 {
+            Log.warning("[AudioProcessingManager] Pending audio queue check deferred (\(reason))", category: .processing)
+        }
+        let delay = Duration.milliseconds(250 << min(failures, 3))
+        failures = min(4, failures + 1)
+        return delay
     }
 
     private func waitToRetryAudio(for delay: Duration) async {
