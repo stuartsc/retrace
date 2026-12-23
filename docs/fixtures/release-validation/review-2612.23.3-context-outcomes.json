@@ -1,0 +1,13 @@
+{
+  "busyDiagnostics": 0,
+  "contextDecisions": 1,
+  "contextKept": 1,
+  "contextReadBudget": 0,
+  "firstPassDecisions": 26,
+  "firstPassRowsWithWordsAndContextReview": 1,
+  "observedAt": "2026-12-23T10:20:28+00:00",
+  "previewInterruptions": 2,
+  "qualityDecisions": 2,
+  "rowsWithReviewFlag": 2,
+  "since": "2026-12-23T10:09:39.359+00:00"
+}

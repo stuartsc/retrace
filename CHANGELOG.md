@@ -4,6 +4,11 @@ Last updated 23 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
+## Unreleased · 23 December 2026
+
+- Resume Live from fresh audio after a single invalid input. Keep a delay for repeated failures.
+- Limit saved first-pass work to one Whisper thread while over the active CPU budget. Live retains its existing allowance.
+
 ## Local trial · 23 December 2026 · 2612.23.3
 
 - Keep pre-transcription checks on dedicated readers and revalidate changes at publication. Report retained wording separately from skipped work.
