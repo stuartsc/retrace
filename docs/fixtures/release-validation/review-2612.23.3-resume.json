@@ -1,0 +1,62 @@
+{
+  "audioSearch": {
+    "exactMatches": 8,
+    "newSinceRestart": 8,
+    "rowsTested": 8
+  },
+  "decoded": [
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    },
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    },
+    {
+      "framesAt16000Hz": 240576,
+      "nonzero": true
+    }
+  ],
+  "frameTimestampIntervalMs": 5857,
+  "largestLaterUncoveredMs": 0,
+  "lastFrameAgeMs": 1170,
+  "lastMicAgeMs": 3574,
+  "lastPreviewDropUTC": "2026-12-23T10:09:44.153",
+  "localBuildVersion": "2612.23.3",
+  "microphoneFilesExist": 44,
+  "microphoneRestartGapMs": 5332,
+  "microphoneRows": 44,
+  "newFrameCount": 121,
+  "newMicrophoneStartUTC": "2026-12-23T10:09:41.542+00:00",
+  "newlyWrittenByPass": [
+    [
+      1,
+      55,
+      19
+    ]
+  ],
+  "observedUTC": "2026-12-23T10:17:11.825+00:00",
+  "previewDroppedInputEvents": 1,
+  "previousMicrophoneEndUTC": "2026-12-23T10:09:36.210+00:00",
+  "reviewEvents": {
+    "Automatic audio review started": 2,
+    "Preview overflow phase=recogniser": 1,
+    "[AudioRefinement] Complete": 2,
+    "[AudioRevision] stage=quality": 2,
+    "reason=discontinuity": 3
+  },
+  "screenSearch": {
+    "exactMatches": 8,
+    "newSinceRestart": 8,
+    "rowsTested": 8
+  },
+  "status": {
+    "needs_repair": 3,
+    "needs_review": 2,
+    "pending": 21,
+    "probable_silence": 3,
+    "transcribed": 15
+  },
+  "verifiedBlankFlags": 0
+}
