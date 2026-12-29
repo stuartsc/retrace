@@ -165,11 +165,22 @@ final class LiveVideoWriterFailureTests: XCTestCase {
         let busy = BusyEncoder()
         await services.storage.useLiveEncoder { HEVCEncoder(selection: .preferHardware, readyLimit: .seconds(60)) { busy.isReady($0) } }
         let recording = Task {
+            defer { busy.finished() }
             try await capture(pictures: 5) { next in if next == 2 { busy.hold() } }
         }
-        while !busy.isHeldUp { try await Task.sleep(for: .milliseconds(5), clock: .continuous) }
+        // If the encoder fails to start it never asks for another picture. Surface
+        // that failure and let the remaining headless checks run.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while busy.waitingForEncoder, ContinuousClock.now < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(5), clock: .continuous)
+        }
+        let reachedBusyEncoder = busy.isHeldUp
         recording.cancel()
         try await recording.value
+        try Task.checkCancellation()
+        guard reachedBusyEncoder else {
+            return XCTFail("The live writer never reached the busy encoder during the stop test")
+        }
 
         let rows = try await database.frameRows()
         XCTAssertEqual(rows.map(\.index), [0, 1])
@@ -306,8 +317,10 @@ final class LiveVideoWriterFailureTests: XCTestCase {
     /// Makes the encoder wait, as a busy one does, until the recording is stopped.
     private final class BusyEncoder: @unchecked Sendable {
         private let lock = NSLock()
-        private var held = false, asked = false
+        private var held = false, asked = false, ended = false
         var isHeldUp: Bool { lock.withLock { asked } }
+        var waitingForEncoder: Bool { lock.withLock { !asked && !ended } }
+        func finished() { lock.withLock { ended = true } }
         func hold() { lock.withLock { held = true } }
         func isReady(_ input: AVAssetWriterInput) -> Bool {
             lock.withLock {
