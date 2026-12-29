@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 30 December 2026
 
+- Give missed recordings from the past day a second listening and a contextual check when needed. Preserve regular turns for the oldest recordings, even while newer speech keeps arriving.
+- Keep a good draft when a later reading disagrees. An omitted short reply can now appear in Conversation and search when two timed readings support it and the earlier words still match. Keep manual corrections in front.
 - Keep the current live sentence when a longer reading returns only a sound label, punctuation or a decoder error. Exclude those results from saved preview excerpts while allowing spoken corrections.
 - Give very quiet speech an earlier transcription turn when a saved recording contains changing voice pitches. Keep quiet recordings available for catch-up, including after a restart.
 - Give the Mac a break between costly transcription jobs for recently saved audio when the app is above its CPU budget during use. Keep recording and live words independent of the pause.
