@@ -1,8 +1,12 @@
 # Updates and changelog
 
-Last updated 29 December 2026.
+Last updated 30 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Unreleased · 30 December 2026
+
+- Give the Mac a break between costly transcription jobs for recently saved audio when the app is above its CPU budget during use. Keep recording and live words independent of the pause.
 
 ## Unreleased · 29 December 2026
 
