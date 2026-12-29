@@ -183,8 +183,11 @@ struct AutomaticRefinementProgression {
     private var recentCursor: Candidate?
     private var resumeRecentAfterTimeout = false
     private var oldestRecentCursor: Candidate?
+    private var checkOldestHead = false
+    private var oldestHeadCursor: Candidate?
     private var missedCursor: Candidate?
     private var checkMissedHead = false
+    private var missedHeadCursor: Candidate?
     private var historicalCursor: Candidate?
     private var newestRecentPicks = 0
     private var scanTurns = 0
@@ -271,19 +274,29 @@ struct AutomaticRefinementProgression {
             for page in 0..<(automatic && missed ? 3 : 1) {
                 let checkingHead = refresh && page == 0
                 let position = missed ? missedCursor : historicalCursor
-                switch try await read(scope, before: checkingHead ? nil : position) {
+                switch try await read(scope, before: checkingHead ? missedHeadCursor : position) {
                 case .candidate(let candidate):
-                    if checkingHead { return candidate }
+                    if checkingHead {
+                        missedHeadCursor = nil
+                        return candidate
+                    }
                     if missed { missedCursor = candidate } else { historicalCursor = candidate }
                     return candidate
                 case .scanIncomplete(let boundary):
-                    if checkingHead { continue }
+                    if checkingHead {
+                        missedHeadCursor = boundary
+                        continue
+                    }
                     if missed { missedCursor = boundary } else { historicalCursor = boundary }
                     selectionIncomplete = true
                     let page = missed ? "missed_page_scanned" : "historical_page_scanned"
                     Log.debug("[\(component)] phase=selection outcome=\(page)", category: .processing)
                 case .exhausted:
-                    if missed { missedCursor = nil } else { historicalCursor = nil }
+                    if missed {
+                        missedCursor = nil
+                        missedHeadCursor = nil
+                        checkMissedHead = false
+                    } else { historicalCursor = nil }
                     selectionIncomplete = false
                     return nil
                 }
@@ -300,8 +313,26 @@ struct AutomaticRefinementProgression {
         // After two newest-first picks, reserve a bounded page for recordings
         // near the recent cutoff that could age into the backlog.
         let reservedOldest = newestRecentPicks == 2
+        var oldestReads = 0
         if reservedOldest {
             newestRecentPicks = 0
+            // After a committed turn, look behind the ascending cursor for a
+            // late first pass. A dense prefix gets a separate continuation.
+            // Do not spend the whole reservation reading it again.
+            if automatic && checkOldestHead {
+                checkOldestHead = false
+                oldestReads += 1
+                switch try await read(.oldestSince(recentSince), before: oldestHeadCursor) {
+                case .candidate(let candidate):
+                    oldestHeadCursor = nil
+                    return candidate
+                case .scanIncomplete(let boundary):
+                    oldestHeadCursor = boundary
+                case .exhausted:
+                    oldestHeadCursor = nil
+                }
+            }
+            oldestReads += 1
             switch try await read(.oldestSince(recentSince), before: oldestRecentCursor) {
             case .candidate(let candidate):
                 oldestRecentCursor = candidate
@@ -312,6 +343,8 @@ struct AutomaticRefinementProgression {
                 Log.debug("[\(component)] phase=selection outcome=oldest_recent_page_scanned", category: .processing)
             case .exhausted:
                 oldestRecentCursor = nil
+                oldestHeadCursor = nil
+                checkOldestHead = false
             }
         }
 
@@ -322,7 +355,7 @@ struct AutomaticRefinementProgression {
         let pendingOldestPage = selectionIncomplete
         if automatic { resumeRecentAfterTimeout = false }
         var continuing = resumeFirst
-        let pages = automatic ? (reservedOldest ? 2 : 3) : (reservedOldest ? 1 : 2)
+        let pages = (automatic ? 3 : 2) - oldestReads
         for _ in 0..<pages {
             let selection: AudioTranscriptionQueries.AutomaticRefinementSelection
             do {
@@ -359,7 +392,7 @@ struct AutomaticRefinementProgression {
         // A committed row no longer competes for this pass. The next oldest
         // turn should see speech which became eligible behind it. Keep the
         // continuation for full screened pages and unsuccessful attempts.
-        if !needsCooldown, oldestRecentCursor == candidate { oldestRecentCursor = nil }
+        if !needsCooldown, oldestRecentCursor == candidate { checkOldestHead = true }
         if moveCursor {
             if before != nil || cursor == nil { cursor = candidate; scanTurns += 1 }
             else { scanTurns = 0 }
