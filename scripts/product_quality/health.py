@@ -42,17 +42,29 @@ RESOURCE_MINUTE_SECONDS = 60
 # floating-point subtraction; it does not admit a millisecond of overlap.
 RESOURCE_ROUNDING_SECONDS = 1e-9
 
-# Keep the identity and all text/flag operations inside SQLite. Unlinked rows
-# get their own identities so they cannot collapse into a single recording.
+# Mirror AudioTranscriptionQueries.hasConversationWords in the protected
+# query process. Only a Boolean returns from this bounded SQLite callback.
+def _has_words(text: str | None) -> bool:
+    if not text:
+        return False
+    value = text.strip().lower()
+    if value in {"[silence]", "[hallucination]", "[decode_error]", "[blank_audio]",
+                 "[no audio]", "[_beg_]"}:
+        return False
+    if value.startswith("[_tt_") and value.endswith("]") and value[5:-1].isnumeric():
+        return False
+    return any(char.isalnum() for char in value)
+
+
+# Unlinked rows get distinct identities. An oversized or non-text value
+# cannot certify that a recording has readable words.
 WINDOW_QUERY = """
-WITH scoped AS (
+WITH scoped AS MATERIALIZED (
     SELECT id, source, start_time, end_time,
            COALESCE(NULLIF(batch_audio_path, ''), audio_path) AS recording,
            transcript_status AS status,
-           trim(text, char(9, 10, 11, 12, 13, 32)) NOT IN (
-               '', '[silence]', '[hallucination]', '[decode_error]',
-               '[blank_audio]', '[no audio]', '[_beg_]'
-           ) AS has_words,
+           CASE WHEN typeof(text) = 'text' AND length(CAST(text AS BLOB)) <= 32768
+                THEN retrace_has_words(text) ELSE 0 END AS has_words,
            transcription_pass AS pass,
            ',' || COALESCE(quality_flags, '') || ',' AS flags
     FROM main.audio_captures INDEXED BY idx_audio_captures_time
@@ -333,7 +345,7 @@ def _read_resource_usage(db: sqlite3.Connection, hour_ms: int, now_ms: int, dead
     }
 
 
-def _read_database(database: Path, now_ms: int, deadline: float) -> dict:
+def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only: bool = False) -> dict:
     _check_deadline(deadline)
     uri = database.absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=SQL_LOCK_WAIT_SECONDS)) as db:
@@ -356,6 +368,9 @@ def _read_database(database: Path, now_ms: int, deadline: float) -> dict:
                           "WHERE state IS NOT 'cancelled' LIMIT 1").fetchone():
                 return {"status": "privacy_blocked"}
 
+        if privacy_only:
+            return {"status": "ok"}
+        db.create_function("retrace_has_words", 1, _has_words, deterministic=True)
         sources = {
             source: {
                 "latest_age_seconds": None,
@@ -429,9 +444,32 @@ READ_BUDGET = re.compile(
     rb"\[(?:AudioRefinement|ContextualRefinement)\] phase=(?:selection|recording) "
     rb"reason=read_budget_exceeded outcome=deferred"
 )
+PREVIEW_SUMMARY = re.compile(
+    rb"\[PERF\] audio\.live\.(microphone|system)\.(cold|warm|rollover|windowedFallback)\."
+    rb"(sample_to_callback|sample_to_append|append_to_partial|partial_to_draw|sample_to_draw)_ms "
+    rb"n=(\d{1,3}) total=(\d{1,12}) latest=(\d{1,10}\.\d)ms p50=(\d{1,10}\.\d)ms "
+    rb"p95=(\d{1,10}\.\d)ms min=(\d{1,10}\.\d)ms max=(\d{1,10}\.\d)ms"
+)
 
 
-def _record_log_event(line: bytes, start: int, counts: dict) -> bool:
+def _record_log_event(line: bytes, start: int, counts: dict, age: float) -> bool:
+    if line.startswith(b"[PERF] audio.live.", start):
+        match = PREVIEW_SUMMARY.fullmatch(line, start)
+        if not match:
+            return False
+        n, total = int(match[4]), int(match[5])
+        latest, median, p95, low, high = map(float, match.groups()[5:])
+        if not (0 < n <= min(200, total) and low <= median <= p95 <= high and low <= latest <= high):
+            return False
+        # App summaries cover overlapping, rolling samples. Never combine
+        # percentiles or count the rotated copy as another observation.
+        scope = (match[1] + b"." + match[2]).decode("ascii")
+        metric = match[3].decode("ascii")
+        group = counts["preview_summaries"].setdefault(scope, {})
+        if metric not in group or age < group[metric]["age_seconds"]:
+            group[metric] = {"age_seconds": age, "samples": n, "latest_ms": latest,
+                             "p50_ms": median, "p95_ms": p95}
+        return True
     if line.startswith(b"[AudioRefinement] Complete:", start):
         match = AUDIO_COMPLETE.fullmatch(line, start)
         bucket = counts["audio_refinement"]
@@ -496,6 +534,7 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
         "audio_refinement": dict.fromkeys(fields, 0),
         "contextual_refinement": dict.fromkeys(fields, 0),
         "live_draft": dict.fromkeys(("interruptions", "resource_pressure", "overflows"), 0),
+        "preview_summaries": {},
         "read_budget_exceeded": 0,
         "denials_with_review_waiting": {},
         "review_permits": dict.fromkeys(("started", "released", "revoked"), 0),
@@ -534,7 +573,7 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
                         oldest = timestamp if oldest is None else min(oldest, timestamp)
                     if oldest_required <= timestamp <= now:
                         entries_in_hour = True
-                        if not _record_log_event(line, prefix.end(), counts):
+                        if not _record_log_event(line, prefix.end(), counts, now - timestamp):
                             gaps.add("malformed_event")
         except FileNotFoundError:
             if name == "retrace.log":
@@ -565,7 +604,16 @@ def _collect(database: Path, log_directory: Path, *, now: float | None = None) -
     if not math.isfinite(now) or not -62_135_596_800 <= now <= 253_402_300_799:
         return {"status": "invalid_time"}
     try:
-        result = _read_database(database, math.floor(now * 1000), deadline - SQL_LOCK_WAIT_SECONDS)
+        now_ms = math.floor(now * 1000)
+        result = _read_database(database, now_ms, deadline - SQL_LOCK_WAIT_SECONDS)
+        if result["status"] == "ok":
+            result["logs"] = _read_logs(log_directory, now, deadline - SQL_LOCK_WAIT_SECONDS)
+            # The first read transaction deliberately pins its snapshot.
+            # Catch a hold committed while aggregating or checking logs in a
+            # fresh read transaction. This is an as-of check, not a lease.
+            fence = _read_database(database, now_ms, deadline, privacy_only=True)
+            if fence["status"] != "ok":
+                return fence
     except _DeadlineExceeded:
         return {"status": "deadline_exceeded"}
     except (sqlite3.Error, OSError, ValueError) as error:
@@ -575,11 +623,6 @@ def _collect(database: Path, log_directory: Path, *, now: float | None = None) -
             return {"status": "deadline_exceeded"}
         return {"status": "database_unavailable"}
 
-    if result["status"] == "ok":
-        try:
-            result["logs"] = _read_logs(log_directory, now, deadline)
-        except _DeadlineExceeded:
-            result["logs"] = {"status": "unavailable", "gaps": ["deadline_exceeded"]}
     return result
 
 

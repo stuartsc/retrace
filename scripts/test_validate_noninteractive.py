@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 from validate_noninteractive import main, validation_environment
@@ -72,12 +73,31 @@ class NoninteractiveValidationTests(unittest.TestCase):
             patch("sys.argv", argv),
             patch("shutil.disk_usage", return_value=SimpleNamespace(free=100 * 1024**3)),
             patch("subprocess.call", return_value=0) as run,
-            patch.dict("os.environ", {"RETRACE_SUSTAINED_PREVIEW_MODEL": "/personal/model.bin"}),
+            patch.dict("os.environ", {"RETRACE_SUSTAINED_PREVIEW_MODEL": "/personal/model.bin",
+                                      "RETRACE_SUSTAINED_PREVIEW_FIXTURES": "/personal/media"}),
         ):
             self.assertEqual(main(), 0)
         self.assertEqual(run.call_args.args[0][-2:], ["--filter", "SustainedLivePreviewTests"])
         self.assertEqual(run.call_args.kwargs["env"]["RETRACE_SUSTAINED_PREVIEW_MODEL"], __file__)
         self.assertEqual(run.call_args.kwargs["env"]["RETRACE_TEST_NONINTERACTIVE"], "1")
+        self.assertNotIn("RETRACE_SUSTAINED_PREVIEW_FIXTURES", run.call_args.kwargs["env"])
+
+    def test_pinned_wav_override_needs_the_explicit_preview_model(self):
+        folder = str(Path(__file__).resolve().parent)
+        argv = ["validate_noninteractive.py", "debug", "--sustained-preview-fixtures", folder]
+        with (
+            patch("sys.argv", argv),
+            patch("sys.stderr"),
+            patch("shutil.disk_usage", return_value=SimpleNamespace(free=100 * 1024**3)),
+            patch("subprocess.call", return_value=0) as run,
+        ):
+            with self.assertRaises(SystemExit):
+                main()
+            run.assert_not_called()
+            argv.extend(["--sustained-preview-model", __file__])
+            self.assertEqual(main(), 0)
+            self.assertEqual(run.call_args.kwargs["env"]["RETRACE_SUSTAINED_PREVIEW_FIXTURES"], folder)
+            self.assertEqual(run.call_args.args[0][-2:], ["--filter", "SustainedLivePreviewTests"])
 
 
 if __name__ == "__main__":

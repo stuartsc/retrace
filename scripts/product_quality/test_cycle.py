@@ -17,6 +17,7 @@ def sample(**hour):
         "status": "ok",
         "sources": {"microphone": {"last_recording_end_age_seconds": 4, "windows": {"1h": rows}}},
         "logs": {"status": "ok", "live_draft": {}},
+        "resource_usage": {"status": "ok"},
         "global_backlog": {"pending_rows": 0, "needs_repair_rows": 0},
     }
 
@@ -148,6 +149,20 @@ class CycleTests(unittest.TestCase):
         self.directory.chmod(0o755)
         with self.assertRaises(PermissionError):
             self.observe(sample())
+
+    def test_slow_draw_flag_uses_only_measured_draws_and_retains_sample_count(self):
+        observed = sample()
+        summaries = {"microphone.warm": {"sample_to_append": {"p95_ms": 2400}}}
+        observed["logs"]["preview_summaries"] = summaries
+        self.assertNotIn("trace_slow_visible_words", self.observe(observed)["investigate"])
+        summaries["system.rollover"] = {"sample_to_draw": {"p95_ms": 2000, "samples": 1}}
+        self.assertIn("trace_slow_visible_words", self.observe(observed)["investigate"])
+
+    def test_missing_resource_data_never_reads_as_healthy(self):
+        for status in ("unavailable", "partial"):
+            observed = sample()
+            observed["resource_usage"] = {"status": status}
+            self.assertIn("check_resource_coverage", self.observe(observed)["investigate"])
 
     def test_recording_risk_and_preview_loss_come_before_review(self):
         snapshot = sample(other_pending=5, words_awaiting_quality=2)

@@ -19,6 +19,8 @@ EXPECTED_TRIALS = 20
 CONTROLLER_LIMIT_SECONDS = 2.0
 MINIMUM_RECALL = 0.75
 SUITE = "SustainedLivePreviewTests"
+WRAPPERS = ("Selected tests", "RetracePackageTests.xctest", SUITE)
+MAX_STAGE_MS = 60_000
 CASES = (
     "testProductionStartupWithAuthoredPCM",
     "testWarmedOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks",
@@ -30,11 +32,13 @@ CASE = re.compile(
     rf"Test Case '-\[AppTests\.{SUITE} (\w+)\]' "
     rf"(started\.|(passed|failed|skipped) \({DECIMAL} seconds\)\.)"
 )
-SUITE_START = re.compile(
-    rf"Test Suite '{SUITE}' started at (\d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}\.\d{{3}})\."
+SUITE_EVENT = re.compile(
+    r"Test Suite '([^']+)' (started|passed|failed) at "
+    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\."
 )
-SUITE_FINISH = re.compile(
-    rf"Test Suite '{SUITE}' (passed|failed) at \d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}\.\d{{3}}\."
+SUITE_COUNTS = re.compile(
+    rf"Executed 2 tests, with (?:([0-2]) tests? skipped and )?([0-9]{{1,3}}) failures "
+    rf"\(([0-9]{{1,3}}) unexpected\) in {DECIMAL} \({DECIMAL}\) seconds"
 )
 STARTUP = re.compile(
     rf"PREVIEW_STARTUP requests_metal=(true|false) required_words=([0-3])/3 elapsed=({DECIMAL}) seconds"
@@ -43,6 +47,17 @@ REPLAY = re.compile(
     rf"PREVIEW_REPLAY source=(microphone|system) expected=14 recall=({DECIMAL}) "
     rf"ending=(true|false) first_controller=(?:Optional\(({DECIMAL}) seconds\)|nil)"
 )
+
+AUTHORED_TIMING = re.compile(
+    r"AUTHORED_TIMING source=(microphone|system) append_ms=([0-9]{1,5}) "
+    r"inference_ms=([0-9]{1,5}) max_feed_late_ms=([0-9]{1,5})"
+)
+
+
+class Stages(NamedTuple):
+    append_ms: int
+    inference_ms: int
+    max_feed_late_ms: int
 
 
 class Track(NamedTuple):
@@ -58,6 +73,7 @@ class Trial:
     skipped: bool
     startup: list[tuple[bool, int]]
     tracks: dict[str, Track]
+    stages: dict[str, Stages]
 
     @property
     def measured(self) -> bool:
@@ -87,29 +103,66 @@ def read_regular_file(path: Path, limit: int) -> str:
     return data.decode("utf-8")
 
 
+def parse_xctest_events(events: list[str]) -> tuple[str, bool, bool]:
+    if len(events) != len(WRAPPERS) * 3 + len(CASES) * 2:
+        raise ValueError
+
+    timestamps = []
+    for event, wrapper in zip(events, WRAPPERS):
+        match = SUITE_EVENT.fullmatch(event)
+        if not match or (match[1], match[2]) != (wrapper, "started"):
+            raise ValueError
+        timestamps.append(match[3])
+
+    outcomes = []
+    case_start = len(WRAPPERS)
+    for index, name in enumerate(CASES):
+        start = CASE.fullmatch(events[case_start + 2 * index])
+        finish = CASE.fullmatch(events[case_start + 2 * index + 1])
+        if not start or not finish or start[1] != name or start[3] or finish[1] != name or not finish[3]:
+            raise ValueError
+        outcomes.append(finish[3])
+
+    passed = "failed" not in outcomes
+    expected_result = "passed" if passed else "failed"
+    skipped = outcomes.count("skipped")
+    next_event = case_start + len(CASES) * 2
+    count_groups = set()
+    for index, wrapper in enumerate(reversed(WRAPPERS)):
+        finish = SUITE_EVENT.fullmatch(events[next_event + 2 * index])
+        counts = SUITE_COUNTS.fullmatch(events[next_event + 2 * index + 1])
+        if not finish or not counts or (finish[1], finish[2]) != (wrapper, expected_result):
+            raise ValueError
+        reported_skips, failures, unexpected = (int(value or 0) for value in counts.groups())
+        if reported_skips != skipped or failures < outcomes.count("failed") or unexpected > failures:
+            raise ValueError
+        if passed and failures != 0:
+            raise ValueError
+        count_groups.add((reported_skips, failures, unexpected))
+        timestamps.append(finish[3])
+    if len(count_groups) != 1 or timestamps != sorted(timestamps):
+        raise ValueError
+    return timestamps[case_start - 1], passed, bool(skipped)
+
+
 def parse_trial(log: str) -> Trial:
-    starts = []
-    finishes = []
-    case_events = []
+    xctest_events = []
     startup = []
     tracks = {}
+    stages = {}
     for line in log.splitlines():
-        if line.startswith(f"Test Suite '{SUITE}'"):
-            if match := SUITE_START.fullmatch(line):
-                starts.append(match[1])
-            elif match := SUITE_FINISH.fullmatch(line):
-                finishes.append(match[1])
-            else:
+        # XCTest can flush the Swift stdout receipts after all suite closures.
+        event = line.lstrip()
+        if event.startswith(("Test Suite ", "Test Case ", "Executed ")):
+            xctest_events.append(event)
+        elif line.startswith("AUTHORED_TIMING"):
+            match = AUTHORED_TIMING.fullmatch(line)
+            if not match or match[1] in stages:
                 raise ValueError
-        elif line.startswith("Test Suite ") and not line.startswith(
-            ("Test Suite 'Selected tests' ", "Test Suite 'RetracePackageTests.xctest' ")
-        ):
-            raise ValueError
-        elif line.startswith("Test Case "):
-            match = CASE.fullmatch(line)
-            if not match or match[1] not in CASES:
+            timing = Stages(*map(int, match.groups()[1:]))
+            if max(timing) > MAX_STAGE_MS:
                 raise ValueError
-            case_events.append((match[1], match[3] or "started"))
+            stages[match[1]] = timing
         elif line.startswith("PREVIEW_STARTUP"):
             match = STARTUP.fullmatch(line)
             if not match or len(startup) == 2:
@@ -124,23 +177,19 @@ def parse_trial(log: str) -> Trial:
                 raise ValueError
             tracks[match[1]] = Track(recall, match[3] == "true", float(match[4]) if match[4] else None)
 
-    if len(starts) != 1 or len(finishes) != 1 or len(case_events) != 4:
-        raise ValueError
-    for index, name in enumerate(CASES):
-        start, finish = case_events[2 * index:2 * index + 2]
-        if start != (name, "started") or finish[0] != name or finish[1] == "started":
-            raise ValueError
-    case_failed = any(outcome == "failed" for _, outcome in case_events)
-    if case_failed != (finishes[0] == "failed"):
-        raise ValueError
-    skipped = any(outcome == "skipped" for _, outcome in case_events)
-    return Trial(starts[0], finishes[0] == "passed", skipped, startup, tracks)
+    started_at, passed, skipped = parse_xctest_events(xctest_events)
+    return Trial(started_at, passed, skipped, startup, tracks, stages)
+
+
+def nearest_rank_p95(values: list[int] | list[float]) -> int | float | None:
+    return sorted(values)[math.ceil(0.95 * len(values)) - 1] if values else None
 
 
 def track_summary(trials: list[tuple[Trial, int | None]], source: str, expected: int) -> dict:
     observations = [(trial.tracks[source], exit_code) for trial, exit_code in trials if source in trial.tracks]
     recalls = [track.recall for track, _ in observations]
-    timings = sorted(track.controller_seconds for track, _ in observations if track.controller_seconds is not None)
+    timings = [track.controller_seconds for track, _ in observations if track.controller_seconds is not None]
+    stages = [trial.stages[source] for trial, _ in trials if source in trial.stages]
     return {
         "observed_trials": len(observations),
         "missing_track_trials": expected - len(observations),
@@ -149,7 +198,12 @@ def track_summary(trials: list[tuple[Trial, int | None]], source: str, expected:
         "failed_trials_with_controller_timing": sum(
             track.controller_seconds is not None and code not in (None, 0) for track, code in observations
         ),
-        "controller_seconds_p95_nearest_rank": timings[math.ceil(0.95 * len(timings)) - 1] if timings else None,
+        "controller_seconds_p95_nearest_rank": nearest_rank_p95(timings),
+        "authored_stage_timing_trials": len(stages),
+        "missing_authored_stage_timing_trials": expected - len(stages),
+        "authored_stage_p95_nearest_rank": {
+            field: nearest_rank_p95([getattr(timing, field) for timing in stages]) for field in Stages._fields
+        },
         "minimum_word_recall": min(recalls) if recalls else None,
         "median_word_recall": median(recalls) if recalls else None,
         "tail_retained_trials": sum(track.tail_retained for track, _ in observations),
@@ -231,6 +285,8 @@ def make_report(directory: Path, expected: int) -> dict:
     if len(profiles) > 1:
         gate_failures.add("mixed_startup_backend_profiles")
     for source, summary in tracks.items():
+        if summary["missing_authored_stage_timing_trials"]:
+            gate_failures.add(f"{source}_missing_authored_stage_timing")
         p95 = summary["controller_seconds_p95_nearest_rank"]
         if p95 is not None and p95 >= CONTROLLER_LIMIT_SECONDS:
             gate_failures.add(f"{source}_controller_p95_limit")

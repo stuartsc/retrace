@@ -17,7 +17,11 @@ python3 -B scripts/product_quality/cycle.py
 The check matches the running image and its open default library to the files
 on disk before and after reading. The checkout can differ from that image.
 It uses a time-limited, read-only database helper and bounded log reads. A
-privacy hold stops the content-dependent counts. Never bypass that fence.
+privacy hold stops the content-dependent counts. The second privacy check runs
+after scanning the logs. Each report describes its read snapshot. It cannot
+authorise future disclosure after another privacy change. The report counts
+readable words using the conversation filter and reports missing CPU sample
+coverage separately. Never bypass the privacy fence.
 Aggregate evidence stays in the owner's private
 `~/Library/Caches/RetraceProductChecks` directory. Keep those receipts and
 build logs out of source control. An interrupted check or a change of image
@@ -70,8 +74,10 @@ keep a fresh private directory with one unmodified direct XCTest log per run
 named `trial-1.log` through `trial-20.log` and a `completed` file with one
 space-separated trial number and exit status per line. Run the entire
 `AppTests.SustainedLivePreviewTests` class each time against the same build,
-backend and workload. Keep failed runs. The report measures when words reach
-the controller. Only an actual draw can establish visible latency.
+backend and workload. Keep failed runs. Each source needs its own timing
+receipt and a passing enclosing suite. The report measures time to append,
+inference, late input delivery and words reaching the controller. Only an
+actual draw can establish visible latency.
 
 ## 4. Release and recheck
 

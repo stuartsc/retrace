@@ -118,6 +118,9 @@ def prioritise(app: dict, sample: dict) -> list[str]:
     logs = sample["logs"]
     if logs.get("live_draft", {}).get("overflows"):
         findings.append("trace_preview_loss")
+    if any(group.get("sample_to_draw", {}).get("p95_ms", 0) >= 2000
+           for group in logs.get("preview_summaries", {}).values()):
+        findings.append("trace_slow_visible_words")
     hour = [s["windows"]["1h"] for s in sample["sources"].values()]
     if any(w["words_awaiting_quality"] for w in hour):
         findings.append("trace_recent_quality_wait")
@@ -127,6 +130,8 @@ def prioritise(app: dict, sample: dict) -> list[str]:
         findings.append("check_saved_draft_coverage")
     if logs.get("status") != "ok":
         findings.append("restore_measurement_coverage")
+    if sample.get("resource_usage", {}).get("status") != "ok":
+        findings.append("check_resource_coverage")
     if logs.get("read_budget_exceeded"):
         findings.append("check_bounded_database_reads")
     if logs.get("live_draft", {}).get("resource_pressure"):

@@ -81,6 +81,28 @@ class HealthTests(unittest.TestCase):
                 prefix = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
                 handle.write(f"[{prefix}] [INFO] [Processing] Fixture.swift:10 - {message}\n".encode())
 
+    def test_privacy_hold_committed_during_log_read_discards_snapshot(self):
+        self.add(20)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+
+        def hold(*_):
+            with closing(sqlite3.connect(self.database)) as db, db:
+                db.execute("INSERT INTO retrace_audio_privacy_interval VALUES ('held')")
+            return {"status": "ok"}
+
+        with patch.object(health, "_read_logs", side_effect=hold):
+            self.assertEqual(self.collect(), {"status": "privacy_blocked"})
+
+    def test_saved_word_counts_match_conversation_placeholders_and_non_latin_speech(self):
+        for index, text in enumerate([" [Hallucination] ", "[_TT_500]", "…?!", "\u2003\u3000",
+                                      "[SiLence]", "[NO AUDIO]", "[_tt_12.3]", "你好", "7",
+                                      "[not blank]", "a" * 33_000]):
+            self.add(30, text=text, batch=f"batch-{index}")
+        snapshot = self.collect()
+        self.assertEqual(snapshot["sources"]["microphone"]["windows"]["1h"]["words"], 4)
+        self.assertNotIn("not blank", json.dumps(snapshot))
+
     def test_privacy_table_with_even_one_row_blocks_all_content_and_logs(self):
         self.add(100)
         with closing(sqlite3.connect(self.database)) as db, db:
@@ -327,6 +349,7 @@ class HealthTests(unittest.TestCase):
 
     def test_queries_require_intended_indexes_and_database_open_is_read_only(self):
         with closing(sqlite3.connect(self.database)) as db:
+            db.create_function("retrace_has_words", 1, health._has_words, deterministic=True)
             detail = " ".join(row[3] for row in db.execute(
                 "EXPLAIN QUERY PLAN " + health.WINDOW_QUERY,
                 dict.fromkeys(("day", "quarter", "hour", "now"), 0),
@@ -390,6 +413,27 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(logs["live_draft"], {"interruptions": 1, "resource_pressure": 1, "overflows": 1})
         self.assertEqual(logs["read_budget_exceeded"], 1)
         self.assertNotIn("do not output me", json.dumps(logs))
+
+    def test_preview_uses_newest_summary_per_track_and_path_only_once(self):
+        def sample(source, run, p95):
+            return (f"[PERF] audio.live.{source}.{run}.sample_to_draw_ms "
+                    f"n=20 total=20 latest=1260.0ms p50=1250.0ms p95={p95}.0ms min=900.0ms max=4120.0ms")
+
+        earlier = sample("microphone", "cold", 3200)
+        current = sample("microphone", "cold", 1540)
+        self.write_logs("retrace.old.log", (3700, "older"), (1900, earlier))
+        self.write_logs("retrace.log", (1200, current), (1100, sample("system", "windowedFallback", 2340)),
+                        (1000, sample("microphone", "warm", 1530).replace("sample_to_draw", "sample_to_append")),
+                        (500, "quoted words " + earlier), (200, sample("private", "cold", 4120)),
+                        (150, earlier + " private suffix"), (-1, earlier))
+        logs = self.collect()["logs"]
+        metrics = logs["preview_summaries"]
+        self.assertEqual(set(metrics), {"microphone.cold", "microphone.warm", "system.windowedFallback"})
+        self.assertEqual(metrics["microphone.cold"]["sample_to_draw"], {
+            "age_seconds": 1200, "samples": 20, "latest_ms": 1260, "p50_ms": 1250, "p95_ms": 1540})
+        self.assertNotIn("sample_to_draw", metrics["microphone.warm"])
+        self.assertIn("malformed_event", logs["gaps"])
+        self.assertNotIn("private", json.dumps(logs))
 
     def test_log_unavailable_and_truncated_coverage(self):
         self.assertEqual(self.collect()["logs"]["status"], "unavailable")

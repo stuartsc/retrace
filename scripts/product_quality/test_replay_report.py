@@ -5,20 +5,27 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from replay_report import CASES, SUITE, make_report
+from replay_report import CASES, SUITE, WRAPPERS, make_report
 
 
-def replay_log(index, *, outcome="passed", mic="1.25", system="1.5", startup_metal="false"):
+def replay_log(index, *, outcome="passed", mic="1.25", system="1.5", startup_metal="false", append=200):
     stamp = f"2026-12-29 18:24:{index:02d}.123."
+    failed = outcome == "failed"
+    skipped = "1 test skipped and " if outcome == "skipped" else ""
+    summary = f"\t Executed 2 tests, with {skipped}{int(failed)} failures (0 unexpected) in 9.05 (9.1) seconds"
     return "\n".join((
-        f"Test Suite '{SUITE}' started at {stamp}",
+        *(f"Test Suite '{name}' started at {stamp}" for name in WRAPPERS),
         f"Test Case '-[AppTests.{SUITE} {CASES[0]}]' started.",
         f"Test Case '-[AppTests.{SUITE} {CASES[0]}]' passed (0.551 seconds).",
         f"Test Case '-[AppTests.{SUITE} {CASES[1]}]' started.",
         f"Test Case '-[AppTests.{SUITE} {CASES[1]}]' {outcome} (8.5 seconds).",
-        f"Test Suite '{SUITE}' {'failed' if outcome == 'failed' else 'passed'} at {stamp}",
+        *(line for name in reversed(WRAPPERS) for line in (
+            f"Test Suite '{name}' {'failed' if failed else 'passed'} at {stamp}", summary
+        )),
         "PREVIEW_STARTUP requests_metal=false required_words=3/3 elapsed=0.5 seconds",
         f"PREVIEW_STARTUP requests_metal={startup_metal} required_words=3/3 elapsed=0.55 seconds",
+        f"AUTHORED_TIMING source=microphone append_ms={append} inference_ms=800 max_feed_late_ms=15",
+        "AUTHORED_TIMING source=system append_ms=100 inference_ms=1000 max_feed_late_ms=15",
         f"PREVIEW_REPLAY source=microphone expected=14 recall=0.7857142857142857 ending=true first_controller={mic if mic == 'nil' else f'Optional({mic} seconds)'}",
         f"PREVIEW_REPLAY source=system expected=14 recall=1.0 ending=true first_controller=Optional({system} seconds)",
         "",
@@ -40,8 +47,8 @@ class ReplayReportTests(unittest.TestCase):
     def test_nearest_rank_and_failed_timings_use_every_trial(self):
         for index in range(1, 19):
             self.write_trial(index)
-        self.write_trial(19, outcome="failed", mic="2.000")
-        self.write_trial(20, outcome="failed", mic="2.75", system="2.8")
+        self.write_trial(19, outcome="failed", mic="2.000", append=300)
+        self.write_trial(20, outcome="failed", mic="2.75", system="2.8", append=400)
         self.completed.write_text("".join(f"{index} {int(index >= 19)}\n" for index in range(1, 21)))
 
         report = make_report(self.directory, 20)
@@ -53,6 +60,9 @@ class ReplayReportTests(unittest.TestCase):
         self.assertEqual(report["tracks"]["microphone"]["controller_seconds_p95_nearest_rank"], 2.0)
         self.assertEqual(report["tracks"]["system"]["controller_seconds_p95_nearest_rank"], 1.5)
         self.assertEqual(report["tracks"]["microphone"]["median_word_recall"], 11 / 14)
+        self.assertEqual(report["tracks"]["microphone"]["authored_stage_p95_nearest_rank"], {
+            "append_ms": 300, "inference_ms": 800, "max_feed_late_ms": 15,
+        })
         self.assertEqual(report["tracks"]["microphone"]["failed_trials_with_controller_timing"], 2)
 
     def test_passes_only_complete_matching_fixture_evidence(self):
@@ -127,6 +137,55 @@ class ReplayReportTests(unittest.TestCase):
         self.assertEqual(report["input_problems"]["invalid_trial_logs"], 1)
         self.assertEqual(report["tracks"]["system"]["minimum_word_recall"], 0.5)
         self.assertEqual(report["tracks"]["system"]["tail_retained_trials"], 1)
+
+    def test_missing_stage_keeps_older_controller_evidence(self):
+        self.completed.write_text("1 0\n")
+        trial = self.write_trial(1)
+        trial.write_text("\n".join(
+            line for line in trial.read_text().splitlines()
+            if not line.startswith("AUTHORED_TIMING source=microphone")
+        ))
+
+        report = make_report(self.directory, 1)
+
+        self.assertEqual(report["gate_failures"], ["microphone_missing_authored_stage_timing"])
+        microphone = report["tracks"]["microphone"]
+        self.assertEqual(microphone["missing_authored_stage_timing_trials"], 1)
+        self.assertIsNone(microphone["authored_stage_p95_nearest_rank"]["inference_ms"])
+        self.assertEqual(microphone["controller_seconds_p95_nearest_rank"], 1.25)
+
+    def test_rejects_invalid_or_repeated_timing_after_wrappers(self):
+        self.completed.write_text("1 0\n")
+        baseline = replay_log(1)
+        trial = self.directory / "trial-1.log"
+        for replacement in (
+            baseline + "AUTHORED_TIMING source=system append_ms=100 inference_ms=1 max_feed_late_ms=0\n",
+            baseline.replace("append_ms=100", "append_ms=60001"),
+            baseline.replace("inference_ms=800", "inference_ms=-1"),
+            baseline.replace("max_feed_late_ms=15", "max_feed_late_ms=0.5"),
+            baseline.replace("source=system append_ms", "source=unknown append_ms"),
+        ):
+            with self.subTest(replacement=replacement):
+                trial.write_text(replacement)
+                self.assertEqual(make_report(self.directory, 1)["input_problems"], {"invalid_trial_logs": 1})
+
+    def test_requires_complete_consistent_xctest_wrappers(self):
+        self.completed.write_text("1 0\n")
+        baseline = replay_log(1)
+        lines = baseline.splitlines()
+        trial = self.directory / "trial-1.log"
+        for replacement in (
+            "\n".join(lines[1:]),  # missing outer wrapper start
+            "\n".join(lines[:11] + lines[12:]),  # missing outer wrapper finish
+            baseline.replace("Selected tests' passed", "Selected tests' failed"),
+            baseline.replace("0 failures (0 unexpected)", "1 failures (0 unexpected)"),
+            baseline.replace("Executed 2 tests", "Executed 3 tests", 1),
+            baseline + lines[0],
+            baseline + f"Test Case '-[AppTests.{SUITE} unrelated]' started.\n",
+        ):
+            with self.subTest(replacement=replacement):
+                trial.write_text(replacement)
+                self.assertEqual(make_report(self.directory, 1)["input_problems"], {"invalid_trial_logs": 1})
 
     def test_cli_returns_only_aggregates_and_refuses_symlinked_receipt(self):
         self.completed.write_text("1 0\n2 0\nprivate-completion-text\n")
