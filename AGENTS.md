@@ -701,6 +701,14 @@ on mains power with Low Power Mode off to exercise the automatic context filter
 and a waiting saved recording. This authored fixture uses private SQLite and AAC.
 It measures the review and the saved job's wait separately from live preview.
 
+Use `AutomaticReviewBacklogTests` to exercise the coordinator, real AAC media,
+SQLite and retained wording with 208,338 pending rows. The injected model and
+grant clock test scheduling and publication only. `BackgroundProcessingGovernorTests`
+covers the single shorter rest after a committed same-day review, including a
+post-release CPU reading, lost grants, sleep, new saved speech and low power.
+`AudioRefinementSchedulingPolicyTests` checks that the extra turn cannot take
+the regular slot reserved for history. Measure real speed separately.
+
 Run `python3 scripts/validate_noninteractive.py debug` for routine tests, optionally with `--filter`; run `release` for a separate optimised build. The runner clears all inherited Retrace opt-ins, disables live file logging, limits Swift concurrency to two and preserves 20 GiB disk headroom. Never use visible windows, native input, AppKit activation or computer use during ordinary validation. Schedule physical acceptance separately. `scripts/test_validate_noninteractive.py` checks environment isolation.
 
 `App/LiveTranscriptionController.swift`, `Shared/Models/LiveTranscription.swift` and `App/Tests/LiveTranscriptionControllerTests.swift` implement the independent default-off microphone draft preview. The controller consumes a bounded secondary subscription to existing PCM and joins native cancellation. The independent `nativeFirstPassReuseTrialEnabled` gate is also off: `Shared/Models/NativeFirstPass.swift`, `App/NativeFirstPassCoverage.swift` and the Processing worker can reuse only explicitly finalized, exact microphone sample coverage tied to a newly saved AAC digest. Reused text remains a searchable `needs_repair` row for separate quiet-time CPU correction; incomplete/system coverage retains CPU fallback. Drafts cannot trigger markers. Source inactivity joins the recognizer until packets return. `NativeFirstPassCoverageTests` and `NativeFirstPassPersistenceTests` cover controlled native output, private AAC/SQLite and restart/cancellation/deletion. The opt-in continuous framework coverage test and recognition/energy acceptance remain separate. See `docs/phased-native-first-pass-20261113.md`.

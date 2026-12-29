@@ -62,6 +62,41 @@ final class AudioRefinementSchedulingPolicyTests: XCTestCase {
         XCTAssertEqual(oldest.before, cutoff)
     }
 
+    func testRecentOnlyTurnCanServeMissedWorkAndSkipsHistoricalFallback() async {
+        var policy = AudioReviewPriority()
+        let missed = ReviewTurnProbe(eligible: [.missedContext, .historicalQuality])
+        await policy.runTurn(recentOnly: true) { await missed.attempt($0) }
+        let missedTurns = await missed.turns
+        XCTAssertEqual(missedTurns, [.recentQuality, .recentContext, .missedQuality, .missedContext])
+
+        let history = ReviewTurnProbe(eligible: [.historicalQuality])
+        await policy.runTurn(recentOnly: true) { await history.attempt($0) }
+        let historicalTurns = await history.turns
+        XCTAssertEqual(historicalTurns, [.recentQuality, .recentContext, .missedQuality, .missedContext])
+    }
+
+    func testRecentOnlyTurnsLeaveDueHistoryForNormalAdmission() async {
+        var policy = AudioReviewPriority()
+        let early = ReviewTurnProbe()
+        for _ in 0..<4 {
+            await policy.runTurn(recentOnly: true) { await early.attempt($0) }
+        }
+        let earlyTurns = await early.turns
+        XCTAssertEqual(earlyTurns, [.recentQuality, .recentQuality, .recentContext])
+        XCTAssertTrue(policy.owesHistoricalTurn)
+
+        let empty = ReviewTurnProbe(eligible: [.historicalQuality])
+        await policy.runTurn(recentOnly: true) { await empty.attempt($0) }
+        let emptyTurns = await empty.turns
+        XCTAssertTrue(emptyTurns.isEmpty)
+
+        let normal = ReviewTurnProbe()
+        await policy.runTurn { await normal.attempt($0) }
+        let normalTurns = await normal.turns
+        XCTAssertEqual(normalTurns, [.historicalQuality])
+        XCTAssertFalse(policy.owesHistoricalTurn)
+    }
+
     func testRecentContextGetsThirdTurnAndHistoryRotatesEveryFourthTurnDuringBurst() async {
         var policy = AudioReviewPriority()
         let expected: [AudioReviewPriority.Lane] = [

@@ -6,8 +6,13 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 30 December 2026
 
+- Let the Mac check another recent recording sooner when it is idle, plugged in and still has background time. A new recording needing text can interrupt that extra check. Slow reviews, older work and active use keep their usual breaks.
+- Keep a spoken draft eligible for review when an attempted repair keeps the original wording and its detected language. Skip standalone sound labels.
 - Give missed recordings from the past day a second listening and a contextual check when needed. Preserve regular turns for the oldest recordings, even while newer speech keeps arriving.
 - Keep a good draft when a later reading disagrees. An omitted short reply can now appear in Conversation and search when two timed readings support it and the earlier words still match. Keep manual corrections in front.
+- Check for a final voice the companion worker heard but left out of its transcript. Two short reads must agree on the wording and location before it proposes the missing reply. Retain the full-window result if an optional read fails. A later retry cannot trade the end of a conversation for extra words earlier in the file.
+- Check each separated reply before carrying a suggested name or linked speaker across a pause. Short responses without enough clean audio stay unlinked. Existing saved results and the recorder’s separate choice of displayed text remain unchanged.
+
 - Keep the current live sentence when a longer reading returns only a sound label, punctuation or a decoder error. Exclude those results from saved preview excerpts while allowing spoken corrections.
 - Give very quiet speech an earlier transcription turn when a saved recording contains changing voice pitches. Keep quiet recordings available for catch-up, including after a restart.
 - Give the Mac a break between costly transcription jobs for recently saved audio when the app is above its CPU budget during use. Keep recording and live words independent of the pause.
