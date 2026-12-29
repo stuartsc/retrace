@@ -532,11 +532,18 @@ public actor ServiceContainer {
             turboNativeService = makeTurbo(useGPU: false)
         }
         let turboService = BackgroundTranscriptionService(service: turboNativeService, governor: backgroundProcessing)
-        let refinementMedia = AudioRefinementMediaReader { [weak self] path, source in
+        let refinementMedia = AudioRefinementMediaReader(authorizeLegacy: { [database] interval in
+            try await database.requireAudioPrivacyAccess(from: interval.start.timeIntervalSince1970,
+                to: interval.end.timeIntervalSince1970)
+        }) { [weak self] path, source in
             guard let self else { throw CancellationError() }
+            let fence = try self.audioPrivacyOutput.permit()
             let markers = try await self.timelineMarkers()
-            guard let manifest = try await markers.audioManifest(relativePath: path, recordMetrics: false),
-                  manifest.source == source else { throw MarkerAudioMediaError.unavailable }
+            guard let manifest = try await markers.audioManifest(relativePath: path, recordMetrics: false) else {
+                try fence.withAdmission {}
+                throw AudioRefinementMediaError.missingManifest(fence)
+            }
+            guard manifest.source == source else { throw MarkerAudioMediaError.invalidMedia }
             let reader = try await self.registeredAudioReader()
             return (manifest, try await reader.verifiedBytes(for: manifest, recordMetrics: false))
         }

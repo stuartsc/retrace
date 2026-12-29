@@ -115,6 +115,43 @@ final class InstalledManualRefinementTests: XCTestCase {
         XCTAssertTrue(calls.isEmpty)
     }
 
+    func testHistoricalPassTwoReviewsLegacySentenceWithoutManifest() async throws {
+        try await assertLegacyReview(pass: 1, media: .missing, expectedPrompt: [nil])
+    }
+
+    func testHistoricalPassThreeReviewsLegacySentenceWithoutManifest() async throws {
+        try await assertLegacyReview(pass: 2, media: .missing, expectedPrompt: [Self.neighbour])
+    }
+
+    func testHistoricalReviewDoesNotFallbackForChangedManifestOrDeniedMedia() async throws {
+        for pass in [1, 2] {
+            try await assertLegacyReview(pass: pass, media: .changed, expectedPrompt: [])
+            try await assertLegacyReview(pass: pass, media: .denied, expectedPrompt: [])
+            try await assertLegacyReview(pass: pass, media: .deniedInterval, expectedPrompt: [])
+        }
+    }
+
+    func testHistoricalReviewRejectsSymlinkInLegacyRecordingPath() async throws {
+        try await assertLegacyReview(pass: 1, media: .symlink, expectedPrompt: [])
+    }
+
+    private enum LegacyReviewMedia: Sendable { case missing, changed, denied, deniedInterval, symlink }
+
+    private func assertLegacyReview(pass: Int, media: LegacyReviewMedia, expectedPrompt: [String?],
+                                    file: StaticString = #filePath, line: UInt = #line) async throws {
+        let fixture = try await makeFixture(installReviews: true, legacyReview: (pass, media))
+        let originals = try await fixture.queries.searchTranscriptions(query: "invoices")
+        let result = await fixture.coordinator.triggerRefinementNow()
+        let calls = await fixture.reviewModel.calls
+        let reviewed = try await fixture.queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(result.reviewAttempted, 1, file: file, line: line)
+        XCTAssertEqual(result.retained, expectedPrompt.count, file: file, line: line)
+        XCTAssertEqual(result.failed, expectedPrompt.isEmpty ? 1 : 0, file: file, line: line)
+        XCTAssertEqual(calls, expectedPrompt, file: file, line: line)
+        XCTAssertEqual(reviewed.map(\.id), originals.map(\.id), file: file, line: line)
+        XCTAssertEqual(reviewed.map(\.text), [Self.original], file: file, line: line)
+    }
+
     private static let original = "Please do not approve the twelve invoices for the Brisbane project."
     private static let neighbour = "The shipping committee has finished its quarterly agenda."
 
@@ -132,7 +169,8 @@ final class InstalledManualRefinementTests: XCTestCase {
     }
 
     private func makeFixture(installReviews: Bool = false, qualityReader: AutomaticAudioReviewReader? = nil,
-                             failBackfillRead: Bool = false) async throws -> Fixture {
+                             failBackfillRead: Bool = false,
+                             legacyReview: (inputPass: Int, media: LegacyReviewMedia)? = nil) async throws -> Fixture {
         let services = ServiceContainer(inMemory: true)
         let database = await services.database
         try await database.initialize()
@@ -161,33 +199,68 @@ final class InstalledManualRefinementTests: XCTestCase {
         let backfill = AudioBackfillManager(
             transcriptionService: BackgroundTranscriptionService(service: service, governor: governor),
             transcriptionQueries: queries, audioWriter: writer, storageRoot: root)
-        await services.installManualRefinementFixture(backfill)
+        if legacyReview == nil { await services.installManualRefinementFixture(backfill) }
         let reviewModel = ManualRefinementTranscriber()
         var reviewedRecordingID: Int64?
         if installReviews {
-            let recent = Date().addingTimeInterval(-30)
-            let saved = try await writer.writeFullBatch(audioData: pcm, sampleRate: 16_000,
-                channels: 1, timestamp: recent, source: .system)
-            let nearbyStart = recent.addingTimeInterval(-10)
+            let reviewedStart: Date
+            let saved: (filePath: String, fileSize: Int64)
+            if legacyReview != nil {
+                reviewedStart = start.addingTimeInterval(60)
+                saved = try await writer.writeAudioSegment(audioData: pcm, startTime: 0, endTime: 1,
+                    timestamp: reviewedStart, source: .system)
+                // A sentence filename carries no batch clock in the selector. Keep the original
+                // capture row that establishes the time and track for this legacy recording.
+                _ = try await queries.insertRawBatch(startTime: reviewedStart, endTime: reviewedStart.addingTimeInterval(1),
+                    source: .system, audioPath: saved.filePath, audioSize: saved.fileSize)
+            } else {
+                reviewedStart = Date().addingTimeInterval(-30)
+                saved = try await writer.writeFullBatch(audioData: pcm, sampleRate: 16_000,
+                    channels: 1, timestamp: reviewedStart, source: .system)
+            }
+            let nearbyStart = reviewedStart.addingTimeInterval(-10)
             let nearby = try await writer.writeFullBatch(audioData: pcm, sampleRate: 16_000,
                 channels: 1, timestamp: nearbyStart, source: .system)
             reviewedRecordingID = try await queries.insertTranscription(sessionID: nil, text: Self.original,
-                startTime: recent, endTime: recent.addingTimeInterval(1), source: .system,
+                startTime: reviewedStart, endTime: reviewedStart.addingTimeInterval(1), source: .system,
                 confidence: 0.98, words: [], audioPath: saved.filePath, batchAudioPath: saved.filePath)
+            if legacyReview?.inputPass == 2 {
+                reviewedRecordingID = try await queries.insertTranscription(sessionID: nil, text: Self.original,
+                    startTime: reviewedStart, endTime: reviewedStart.addingTimeInterval(1), source: .system,
+                    confidence: 0.98, words: [], audioPath: saved.filePath, transcriptionPass: 2,
+                    batchAudioPath: saved.filePath, transcriptStatus: "needs_review")
+            }
             for pass in [1, 3] {
                 _ = try await queries.insertTranscription(sessionID: nil, text: Self.neighbour,
                     startTime: nearbyStart, endTime: nearbyStart.addingTimeInterval(1), source: .system,
                     confidence: nil, words: [], audioPath: nearby.filePath, transcriptionPass: pass,
                     batchAudioPath: nearby.filePath)
             }
+            if legacyReview?.media == .symlink {
+                let day = root.appendingPathComponent(saved.filePath).deletingLastPathComponent()
+                let moved = root.appendingPathComponent("moved-audio")
+                try FileManager.default.moveItem(at: day, to: moved)
+                try FileManager.default.createSymbolicLink(at: day, withDestinationURL: moved)
+            }
             let storeID = try await database.activityStoreID()
             let frameCount = Int64(samples.count)
-            let reader = AudioRefinementMediaReader { requestedPath, source in
+            let reader = AudioRefinementMediaReader(authorizeLegacy: { interval in
+                if legacyReview?.media == .deniedInterval, interval.duration > 0.99 {
+                    throw AudioPrivacyIntervalError.conflict
+                }
+                try await database.requireAudioPrivacyAccess(from: interval.start.timeIntervalSince1970,
+                    to: interval.end.timeIntervalSince1970)
+            }) { requestedPath, source in
                 guard [path, saved.filePath].contains(requestedPath), source == .system else {
                     throw CocoaError(.fileReadNoSuchFile)
                 }
+                let media = requestedPath == saved.filePath ? legacyReview?.media : nil
+                if media == .missing || media == .deniedInterval || media == .symlink {
+                    throw AudioRefinementMediaError.missingManifest(NativeMutationFence())
+                }
+                if media == .denied { throw AudioPrivacyIntervalError.unavailable }
                 let bytes = try Data(contentsOf: root.appendingPathComponent(requestedPath))
-                let manifest = AudioMediaManifest(nativeStoreID: storeID, source: source,
+                let manifest = AudioMediaManifest(nativeStoreID: storeID, source: media == .changed ? .microphone : source,
                     relativePath: requestedPath, sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
                     frameCount: frameCount, sourceRanges: [])
                 return (manifest, bytes)
@@ -197,7 +270,8 @@ final class InstalledManualRefinementTests: XCTestCase {
                 audioWriter: writer, storageRoot: root, mediaReader: reader, automaticReader: qualityReader)
             let context = AudioContextualRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
                 audioWriter: writer, storageRoot: root, mediaReader: reader)
-            await services.installManualReviewFixtures(quality: quality, context: context)
+            await services.installManualReviewFixtures(quality: legacyReview?.inputPass == 2 ? nil : quality,
+                context: legacyReview?.inputPass == 1 ? nil : context)
         }
         let coordinator = AppCoordinator(services: services)
         if failBackfillRead {
@@ -236,7 +310,7 @@ final class InstalledManualRefinementTests: XCTestCase {
 
 private extension ServiceContainer {
     func installManualRefinementFixture(_ backfill: AudioBackfillManager) { audioBackfill = backfill }
-    func installManualReviewFixtures(quality: AudioRefinementManager, context: AudioContextualRefinementManager) {
+    func installManualReviewFixtures(quality: AudioRefinementManager?, context: AudioContextualRefinementManager?) {
         audioRefinement = quality
         audioContextualRefinement = context
     }

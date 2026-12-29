@@ -20,6 +20,12 @@ public enum AudioFileDecoder {
         return .init(data: pcm, sampleRate: 16_000, duration: Double(expectedFrames) / 16_000)
     }
 
+    /// Native legacy AAC carries its frame count in the container when no registration exists.
+    public static func decodeLegacyAAC(_ bytes: Data) throws -> DecodedAudio {
+        let pcm = try ExactAudioDecoder.decodeLegacyAAC(bytes)
+        return .init(data: pcm, sampleRate: 16_000, duration: Double(pcm.count) / 32_000)
+    }
+
     /// Decode an M4A file to PCM Int16 data at 16kHz mono
     /// - Parameter fileURL: Path to the M4A file
     /// - Returns: PCM Int16 data, sample rate, and duration
@@ -44,10 +50,9 @@ public enum AudioFileDecoder {
 
         // Read source file into a float buffer first (AVAudioFile requires float for processing)
         let sourceFormat = audioFile.processingFormat
-        let sourceFrameCount = AVAudioFrameCount(audioFile.length)
-
-        guard sourceFrameCount > 0 else {
-            throw StorageError.fileReadFailed(path: fileURL.path, underlying: "Audio file is empty")
+        let sourceLength = audioFile.length
+        guard sourceLength > 0, let sourceFrameCount = AVAudioFrameCount(exactly: sourceLength) else {
+            throw StorageError.fileReadFailed(path: fileURL.path, underlying: "Invalid audio frame count")
         }
 
         guard let sourceBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: sourceFrameCount) else {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Shared
 import Database
@@ -5,25 +6,118 @@ import Storage
 
 public struct AudioRefinementMediaReader: Sendable {
     private let read: @Sendable (String, AudioSource) async throws -> (AudioMediaManifest, Data)
+    private let authorizeLegacy: @Sendable (DateInterval) async throws -> Void
 
-    public init(read: @escaping @Sendable (String, AudioSource) async throws -> (AudioMediaManifest, Data)) {
+    public init(authorizeLegacy: @escaping @Sendable (DateInterval) async throws -> Void = { _ in throw AudioRefinementMediaError.changed },
+                read: @escaping @Sendable (String, AudioSource) async throws -> (AudioMediaManifest, Data)) {
+        self.authorizeLegacy = authorizeLegacy
         self.read = read
     }
 
-    func decode(path: String, source: AudioSource, file: URL, version: SavedAACVersion) async throws -> AudioFileDecoder.DecodedAudio {
+    func decode(path: String, source: AudioSource, file: URL, version: SavedAACVersion,
+                legacy: (root: URL, start: Date)?) async throws -> (AudioFileDecoder.DecodedAudio, NativeMutationFence?) {
         try BackgroundProcessingContext.checkCancellation()
-        let (manifest, bytes) = try await read(path, source)
+        let manifest: AudioMediaManifest
+        let bytes: Data
+        do {
+            (manifest, bytes) = try await read(path, source)
+        } catch AudioRefinementMediaError.missingManifest(let fence) {
+            guard let legacy else { throw AudioRefinementMediaError.missingManifest(fence) }
+            let audio = try await decodeLegacy(path: path, source: source, version: version, legacy: legacy, fence: fence)
+            return (audio, fence)
+        }
         guard manifest.relativePath == path, manifest.source == source, manifest.sampleRate == 16_000,
               SavedAACVersion(file) == version else {
             throw AudioRefinementMediaError.changed
         }
         let audio = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: manifest.frameCount)
         try BackgroundProcessingContext.checkCancellation()
+        return (audio, nil)
+    }
+
+    static func legacyAccessIsCurrent(_ fence: NativeMutationFence?) -> Bool {
+        do {
+            try fence?.withAdmission {}
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func decodeLegacy(path: String, source: AudioSource, version: SavedAACVersion,
+                              legacy: (root: URL, start: Date), fence: NativeMutationFence) async throws -> AudioFileDecoder.DecodedAudio {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0] == "audio", !path.contains("\0"), path.utf8.count <= 1_024,
+              parts[1].utf8.count == 4, parts[2].utf8.count == 2, parts[3].utf8.count == 2,
+              parts[1...3].allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              (parts[4].hasPrefix("sentence_") || parts[4].hasPrefix("batch_")), parts[4].hasSuffix(".m4a"),
+              version.size > 0, version.size <= 16 * 1_024 * 1_024 else { throw AudioRefinementMediaError.changed }
+        let root = legacy.root.resolvingSymlinksInPath().standardizedFileURL
+        let file = root.appendingPathComponent(path)
+        func requireCurrentFile() throws {
+            try BackgroundProcessingContext.checkCancellation()
+            try fence.withAdmission {
+                guard SavedAACVersion(file) == version else { throw AudioRefinementMediaError.changed }
+            }
+        }
+        try requireCurrentFile()
+        let bytes = try Self.readLegacyBytes(root: root, parts: parts, version: version)
+        try requireCurrentFile()
+        let audio = try AudioFileDecoder.decodeLegacyAAC(bytes)
+        // A recording can run past its last visible sentence. Check the entire decoded interval.
+        try await authorizeLegacy(.init(start: legacy.start, duration: audio.duration))
+        do {
+            _ = try await read(path, source)
+            throw AudioRefinementMediaError.changed
+        } catch AudioRefinementMediaError.missingManifest(let current) {
+            try current.withAdmission {}
+        }
+        try requireCurrentFile()
         return audio
+    }
+
+    /// Pin the same regular file for the complete read without following a symlink
+    /// in any recording path component. The decoder never reopens the pathname.
+    private static func readLegacyBytes(root: URL, parts: [Substring], version: SavedAACVersion) throws -> Data {
+        var directory = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw AudioRefinementMediaError.changed }
+        defer { close(directory) }
+        for part in parts.dropLast() {
+            let child = openat(directory, String(part), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard child >= 0 else { throw AudioRefinementMediaError.changed }
+            close(directory)
+            directory = child
+        }
+        let descriptor = openat(directory, String(parts[4]), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw AudioRefinementMediaError.changed }
+        defer { close(descriptor) }
+        func originalFileIsOpen() -> Bool {
+            var info = stat()
+            return fstat(descriptor, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+                && info.st_dev == version.device && info.st_ino == version.inode && info.st_size == version.size
+                && info.st_ctimespec.tv_sec == version.changedSeconds && info.st_ctimespec.tv_nsec == version.changedNanos
+        }
+        guard originalFileIsOpen() else { throw AudioRefinementMediaError.changed }
+        let reader = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        var bytes = Data()
+        bytes.reserveCapacity(Int(version.size))
+        while bytes.count < Int(version.size) {
+            try BackgroundProcessingContext.checkCancellation()
+            let remaining = Int(version.size) - bytes.count
+            guard let chunk = try reader.read(upToCount: min(remaining, 65_536)), !chunk.isEmpty else {
+                throw AudioRefinementMediaError.changed
+            }
+            bytes.append(chunk)
+        }
+        guard originalFileIsOpen() else { throw AudioRefinementMediaError.changed }
+        return bytes
     }
 }
 
-enum AudioRefinementMediaError: Error { case changed }
+public enum AudioRefinementMediaError: Error {
+    case missingManifest(NativeMutationFence)
+    case changed
+}
 
 enum LocalAudioRefinementDecode {
     static func comparableText(_ value: String) -> String {
@@ -263,7 +357,7 @@ enum AudioRefinementBatchResult {
     case deferred(phase: AudioRefinementPhase, reason: String = "cancelled")
     case refined(sentenceCount: Int)
     case skipped(reason: String)
-    case keptExisting(reason: String, contextSnapshot: String? = nil)
+    case keptExisting(reason: String, contextSnapshot: String? = nil, legacyFence: NativeMutationFence? = nil)
     case failed(phase: AudioRefinementPhase, reason: String)
 
     var diagnostic: String {
@@ -276,7 +370,7 @@ enum AudioRefinementBatchResult {
             return "phase=commit outcome=committed sentences=\(count)"
         case .skipped(let reason):
             return "phase=quality reason=\(reason) outcome=skipped"
-        case .keptExisting(let reason, _):
+        case .keptExisting(let reason, _, _):
             return "phase=quality reason=\(reason) outcome=kept_existing"
         case .failed(let phase, let reason):
             return "phase=\(phase.rawValue) reason=\(reason) outcome=failed"
@@ -544,7 +638,7 @@ public actor AudioRefinementManager {
                 let version = SavedAACVersion(fileURL)
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
-                                                      fileVersion: version, automatic: scope != nil)
+                    fileVersion: version, scoped: scope != nil)
                 if case .failed = result {
                     Log.error("[AudioRefinement] \(result.diagnostic)", category: .processing)
                 } else {
@@ -561,11 +655,13 @@ public actor AudioRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting(let reason, _):
+                case .keptExisting(let reason, _, let legacyFence):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
-                            expected: recording, needsContext: reason != "no_local_improvement", mediaIsCurrent: mediaIsCurrent)
+                            expected: recording, needsContext: reason != "no_local_improvement", mediaIsCurrent: {
+                                mediaIsCurrent() && AudioRefinementMediaReader.legacyAccessIsCurrent(legacyFence)
+                            })
                     } catch {
                         if !BackgroundProcessingContext.isCancelled, !(error is CancellationError),
                            AutomaticRefinementProgression.deferralReason(error) == nil {
@@ -621,7 +717,7 @@ public actor AudioRefinementManager {
     // MARK: - Private
 
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
-                                    fileURL: URL, fileVersion: SavedAACVersion?, automatic: Bool) async -> AudioRefinementBatchResult {
+                                    fileURL: URL, fileVersion: SavedAACVersion?, scoped: Bool) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Resolve batch audio path
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -630,25 +726,32 @@ public actor AudioRefinementManager {
 
         // 2. Decode M4A → PCM
         guard let fileVersion else { return .unavailableSource(phase: .media) }
+        let requiresManifest = scoped || recording.isRetainedWindowedExcerpt
+        let manual = BackgroundProcessingContext.explicitRequest
         let decoded: AudioFileDecoder.DecodedAudio
+        let legacyFence: NativeMutationFence?
         do {
-            if automatic {
+            if requiresManifest {
                 guard let mediaReader else { return .deferred(phase: .media, reason: "reader_unavailable") }
-                decoded = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL, version: fileVersion)
+                let legacy = manual && !recording.isRetainedWindowedExcerpt ? (storageRoot, recording.startTime) : nil
+                (decoded, legacyFence) = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL,
+                    version: fileVersion, legacy: legacy)
             } else {
                 decoded = try AudioFileDecoder.decodeToPCM(fileURL: fileURL)
+                legacyFence = nil
             }
             guard SavedAACVersion(fileURL) == fileVersion else { return .unavailableSource(phase: .media) }
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .media) }
-            return .failed(phase: .media, reason: automatic ? "unverified_refinement_media" : "decode_failed")
+            return .failed(phase: .media, reason: requiresManifest ? "unverified_refinement_media" : "decode_failed")
         }
 
         // This is the independent reading of the target audio. Neighbour
         // prompts belong to pass three, which verifies them again at commit.
         let decision: AudioTranscriptionDecision
         do {
-            if automatic {
+            try legacyFence?.withAdmission {}
+            if scoped {
                 decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: nil)
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
@@ -656,6 +759,7 @@ public actor AudioRefinementManager {
                     transcriptionService: transcriptionService, wordLevel: true, initialPrompt: nil)
             }
             try BackgroundProcessingContext.checkCancellation()
+            try legacyFence?.withAdmission {}
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .inference) }
             return .failed(phase: .inference, reason: "transcription_failed")
@@ -676,11 +780,11 @@ public actor AudioRefinementManager {
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
         let quality = TranscriptRevisionQuality.evaluateRecording(stage: .quality, saved: saved, candidate: candidate,
             result: transcription, candidateIsClean: decision.status == .transcribed,
-            verifiedExcerptDuration: automatic && recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
+            verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
         Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
-        guard quality.accept else { return .keptExisting(reason: "revision_quality") }
-        if automatic, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
-            return .keptExisting(reason: "no_local_improvement")
+        guard quality.accept else { return .keptExisting(reason: "revision_quality", legacyFence: legacyFence) }
+        if scoped, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
+            return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
         }
 
         // Refinement changes text, not source audio. Reuse the raw batch.
@@ -734,7 +838,9 @@ public actor AudioRefinementManager {
             try BackgroundProcessingContext.checkCancellation()
             let inserted = try await transcriptionQueries.replacePass1RecordsForBatch(
                 batchAudioPath: batchPath,
-                with: transcriptionsBatch, expectedRecording: recording, mediaIsCurrent: { SavedAACVersion(fileURL) == fileVersion }
+                with: transcriptionsBatch, expectedRecording: recording, mediaIsCurrent: {
+                    SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.legacyAccessIsCurrent(legacyFence)
+                }
             )
             guard !inserted.isEmpty else {
                 // The writer also returns an empty receipt when it rolls back a revoked permit.

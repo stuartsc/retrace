@@ -14,6 +14,10 @@ public enum ExactAudioDecoder {
         try read(media: aac, expectedFrames: expectedFrames, format: .playback)
     }
 
+    static func decodeLegacyAAC(_ bytes: Data) throws -> Data {
+        try read(media: bytes, expectedFrames: nil, format: .legacyAAC)
+    }
+
     /// Original overlapping capture windows require an AAC packet table that agrees with their sample clock.
     public static func decodeRegisteredAAC(_ bytes: Data, expectedFrames: Int64) throws -> Data {
         try read(media: bytes, expectedFrames: expectedFrames, format: .registeredAAC)
@@ -26,7 +30,7 @@ public enum ExactAudioDecoder {
         return pcm.count == Int(expectedFrames) * 3 && pcm.allSatisfy { $0 == 0 }
     }
 
-    private enum Output { case playback, registeredAAC, canonical24, verifyALAC24 }
+    private enum Output { case playback, legacyAAC, registeredAAC, canonical24, verifyALAC24 }
 
     /// Little-endian, packed, clamped signed 24-bit PCM. Verification additionally
     /// requires the M4A container to identify a 24-bit Apple Lossless source.
@@ -36,10 +40,12 @@ public enum ExactAudioDecoder {
 
     private static let nativeQueue = DispatchQueue(label: "io.retrace.exact-audio-decode", qos: .utility)
 
-    private static func read(media aac: Data, expectedFrames: Int64, format output: Output) throws -> Data {
+    private static let maximumFrames: Int64 = 120 * 16_000
+
+    private static func read(media aac: Data, expectedFrames: Int64?, format output: Output) throws -> Data {
         try Task.checkCancellation()
         guard !aac.isEmpty, aac.count <= 16 * 1_024 * 1_024,
-              expectedFrames > 0, expectedFrames <= 120 * 16_000 else {
+              expectedFrames.map({ (1...maximumFrames).contains($0) }) != false else {
             throw ExactAudioDecodeError.invalidInput
         }
         // Running the same AAC converter from different Swift task execution contexts can
@@ -53,7 +59,7 @@ public enum ExactAudioDecoder {
         return try state.wait()
     }
 
-    private static func nativeRead(_ aac: Data, expectedFrames: Int64, output: Output,
+    private static func nativeRead(_ aac: Data, expectedFrames: Int64?, output: Output,
                                    cancellation: BackgroundProcessingCancellation) throws -> Data {
         if cancellation.isCancelled { throw CancellationError() }
         let bytes = ExactAudioBytes(aac)
@@ -78,8 +84,10 @@ public enum ExactAudioDecoder {
         let isALAC24 = format.mFormatID == kAudioFormatAppleLossless && format.mFormatFlags == kAppleLosslessFormatFlag_24BitSourceData
         guard format.mFormatID == kAudioFormatMPEG4AAC || isALAC24,
               output != .verifyALAC24 || isALAC24,
-              output != .registeredAAC || format.mFormatID == kAudioFormatMPEG4AAC else { throw ExactAudioDecodeError.unsupportedFormat }
-        if output != .playback, format.mFormatID == kAudioFormatMPEG4AAC {
+              (output != .registeredAAC && output != .legacyAAC) || format.mFormatID == kAudioFormatMPEG4AAC else {
+            throw ExactAudioDecodeError.unsupportedFormat
+        }
+        if let expectedFrames, output != .playback, format.mFormatID == kAudioFormatMPEG4AAC {
             // ExtAudioFile returns valid frames with codec priming and remainder
             // already removed. Validate the packet table; do not trim them again.
             var table = AudioFilePacketTableInfo(), packets: UInt64 = 0
@@ -95,11 +103,11 @@ public enum ExactAudioDecoder {
         var length: Int64 = 0
         var lengthSize = UInt32(MemoryLayout<Int64>.size)
         guard ExtAudioFileGetProperty(reader, kExtAudioFileProperty_FileLengthFrames, &lengthSize, &length) == noErr,
-              length == expectedFrames else { throw ExactAudioDecodeError.frameCountMismatch }
-        if output == .playback || output == .registeredAAC {
-            return try playbackPCM(reader, expectedFrames: expectedFrames, cancellation: cancellation)
+              (1...maximumFrames).contains(length), length == (expectedFrames ?? length) else { throw ExactAudioDecodeError.frameCountMismatch }
+        if output == .playback || output == .legacyAAC || output == .registeredAAC {
+            return try playbackPCM(reader, expectedFrames: length, cancellation: cancellation)
         }
-        return try canonicalPCM(reader, expectedFrames: expectedFrames, cancellation: cancellation)
+        return try canonicalPCM(reader, expectedFrames: length, cancellation: cancellation)
     }
 
     /// Preserve the native signed Int16 playback conversion and its exact buffer geometry.

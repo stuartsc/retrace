@@ -199,7 +199,7 @@ public actor AudioContextualRefinementManager {
                 let version = SavedAACVersion(fileURL)
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
-                                                      fileVersion: version, automatic: scope != nil)
+                    fileVersion: version, scoped: scope != nil, manual: runMode == .manual && BackgroundProcessingContext.explicitRequest)
                 if case .failed = result {
                     Log.error("[ContextualRefinement] \(result.diagnostic)", category: .processing)
                 } else {
@@ -216,11 +216,13 @@ public actor AudioContextualRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting(_, let snapshot):
+                case .keptExisting(_, let snapshot, let legacyFence):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
-                            expected: recording, expectedContext: snapshot, mediaIsCurrent: mediaIsCurrent)
+                            expected: recording, expectedContext: snapshot, mediaIsCurrent: {
+                                mediaIsCurrent() && AudioRefinementMediaReader.legacyAccessIsCurrent(legacyFence)
+                            })
                     } catch {
                         if !BackgroundProcessingContext.isCancelled, !(error is CancellationError),
                            AutomaticRefinementProgression.deferralReason(error) == nil {
@@ -289,7 +291,8 @@ public actor AudioContextualRefinementManager {
     // MARK: - Private
 
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
-                                    fileURL: URL, fileVersion: SavedAACVersion?, automatic: Bool) async -> AudioRefinementBatchResult {
+                                    fileURL: URL, fileVersion: SavedAACVersion?, scoped: Bool,
+                                    manual: Bool) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
         let prompt: String
@@ -298,7 +301,7 @@ public actor AudioContextualRefinementManager {
             // Manual and automatic reads need the same track, origin and
             // freshness checks. A closer row can belong to another conversation.
             let nearby: String?
-            if automatic {
+            if scoped {
                 nearby = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
                     try await automaticReader().automaticNearbyRefinementText(forBatchPath: batchPath, recording: recording)
                 }
@@ -313,7 +316,7 @@ public actor AudioContextualRefinementManager {
             prompt = Self.independentContext(nearby, saved: recording.inputText)
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .context) }
-            if automatic, let reason = AutomaticRefinementProgression.deferralReason(error) {
+            if scoped, let reason = AutomaticRefinementProgression.deferralReason(error) {
                 return .deferred(phase: .context, reason: reason)
             }
             return .failed(phase: .context, reason: "neighbor_query_failed")
@@ -329,24 +332,30 @@ public actor AudioContextualRefinementManager {
         }
 
         guard let fileVersion else { return .unavailableSource(phase: .media) }
+        let requiresManifest = scoped || recording.isRetainedWindowedExcerpt
         let decoded: AudioFileDecoder.DecodedAudio
+        let legacyFence: NativeMutationFence?
         do {
-            if automatic {
+            if requiresManifest {
                 guard let mediaReader else { return .deferred(phase: .media, reason: "reader_unavailable") }
-                decoded = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL, version: fileVersion)
+                let legacy = manual && !recording.isRetainedWindowedExcerpt ? (storageRoot, recording.startTime) : nil
+                (decoded, legacyFence) = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL,
+                    version: fileVersion, legacy: legacy)
             } else {
                 decoded = try AudioFileDecoder.decodeToPCM(fileURL: fileURL)
+                legacyFence = nil
             }
             guard SavedAACVersion(fileURL) == fileVersion else { return .unavailableSource(phase: .media) }
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .media) }
-            return .failed(phase: .media, reason: automatic ? "unverified_refinement_media" : "decode_failed")
+            return .failed(phase: .media, reason: requiresManifest ? "unverified_refinement_media" : "decode_failed")
         }
 
         // 4. Re-read the original recording with a text hint.
         let decision: AudioTranscriptionDecision
         do {
-            if automatic {
+            try legacyFence?.withAdmission {}
+            if scoped {
                 decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: prompt)
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
@@ -354,6 +363,7 @@ public actor AudioContextualRefinementManager {
                     transcriptionService: transcriptionService, wordLevel: true, initialPrompt: prompt)
             }
             try BackgroundProcessingContext.checkCancellation()
+            try legacyFence?.withAdmission {}
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .inference) }
             return .failed(phase: .inference, reason: "transcription_failed")
@@ -372,11 +382,13 @@ public actor AudioContextualRefinementManager {
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
         let quality = TranscriptRevisionQuality.evaluateRecording(stage: .context, saved: saved, candidate: candidate,
             result: transcription, candidateIsClean: decision.status == .transcribed,
-            verifiedExcerptDuration: automatic && recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
+            verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
         Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
-        guard quality.accept else { return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot) }
-        guard Self.acceptsContextualRevision(saved: saved, candidate: candidate, prompt: prompt, allowsUnchanged: !automatic) else {
-            return .keptExisting(reason: "no_contextual_improvement", contextSnapshot: contextSnapshot)
+        guard quality.accept else {
+            return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
+        }
+        guard Self.acceptsContextualRevision(saved: saved, candidate: candidate, prompt: prompt, allowsUnchanged: !scoped) else {
+            return .keptExisting(reason: "no_contextual_improvement", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
 
         // Contextual refinement shares the immutable raw batch with earlier passes.
@@ -431,7 +443,9 @@ public actor AudioContextualRefinementManager {
             let inserted = try await transcriptionQueries.replacePass2RecordsForBatch(
                 batchAudioPath: batchPath,
                 with: transcriptionsBatch, expectedRecording: recording, expectedContext: contextSnapshot,
-                mediaIsCurrent: { SavedAACVersion(fileURL) == fileVersion }
+                mediaIsCurrent: {
+                    SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.legacyAccessIsCurrent(legacyFence)
+                }
             )
             guard !inserted.isEmpty else {
                 // The writer also returns an empty receipt when it rolls back a revoked permit.
