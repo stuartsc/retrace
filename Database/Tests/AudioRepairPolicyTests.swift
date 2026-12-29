@@ -521,6 +521,29 @@ final class AudioRepairPolicyTests: XCTestCase {
         guard case .exhausted = end else { return XCTFail("A row before the time window must be excluded") }
     }
 
+    func testThirdPassPrefersNearestIndependentRowAfterAnOlderRepeat() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_target.m4a"
+        for pass in 1...2 {
+            try await seedAutomaticSpeech(queries, path: path, start: start, pass: pass)
+        }
+        let raw = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 2)
+        let recording = try XCTUnwrap(raw)
+        let nearest = "The replacement order is pending."
+        for (offset, text) in [(25, "The earlier order was cancelled."), (5, nearest)] {
+            _ = try await queries.insertTranscription(sessionID: nil, text: text,
+                startTime: start.addingTimeInterval(-Double(offset)),
+                endTime: start.addingTimeInterval(1 - Double(offset)), source: .microphone,
+                confidence: 0.7, words: [], transcriptionPass: 1,
+                batchAudioPath: "audio/batch_\(1_800_000_000_000 - offset * 1000)_microphone_other.m4a")
+        }
+        try await seedAutomaticSpeech(queries, path: "audio/batch_1799999985000_microphone_overlap.m4a",
+                                      start: start.addingTimeInterval(-15), pass: 1)
+        let context = try await queries.getNearbyRefinementText(forBatchPath: path, recording: recording)
+        XCTAssertEqual(context, nearest)
+    }
+
     func testThirdPassLooksThroughAtMostSixOverlappingContextRows() async throws {
         let queries = try await makeQueries()
         let start = Date(timeIntervalSince1970: 1_800_000_000)
