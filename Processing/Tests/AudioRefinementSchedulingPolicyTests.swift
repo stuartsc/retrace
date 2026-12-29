@@ -76,6 +76,50 @@ final class AudioRefinementSchedulingPolicyTests: XCTestCase {
         }
     }
 
+    func testSustainedFreshSpeechStillLetsBothMissedChecksAdvance() async {
+        var policy = AudioReviewPriority()
+        var served: [AudioReviewPriority.Lane] = []
+        for _ in 0..<36 {
+            let probe = ReviewTurnProbe()
+            await policy.runTurn { await probe.attempt($0) }
+            let turns = await probe.turns
+            XCTAssertEqual(turns.count, 1)
+            served.append(contentsOf: turns)
+        }
+        let recovered = served.filter { $0 == .missedQuality || $0 == .missedContext }
+        XCTAssertEqual(recovered, [.missedQuality, .missedQuality, .missedContext])
+        for (index, lane) in served.enumerated() {
+            switch index % 4 {
+            case 0: XCTAssertEqual(lane, .recentQuality)
+            case 1 where index % 12 == 9: XCTAssertTrue(lane == .missedQuality || lane == .missedContext)
+            case 1: XCTAssertEqual(lane, .recentQuality)
+            case 2: XCTAssertEqual(lane, .recentContext)
+            default: XCTAssertEqual(lane, index % 8 == 3 ? .historicalQuality : .historicalContext)
+            }
+        }
+    }
+
+    func testEmptyReservedRecoveryOffersFreshSpeechOnceAndHonoursRevocation() async {
+        var policy = AudioReviewPriority()
+        for _ in 0..<9 { await policy.runTurn { _ in true } }
+        var cancelled = policy
+        let fallback = ReviewTurnProbe(eligible: [.recentQuality])
+        await policy.runTurn { await fallback.attempt($0) }
+        let turns = await fallback.turns
+        XCTAssertEqual(turns, [.missedQuality, .missedContext, .recentQuality])
+
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        let probe = ReviewTurnProbe(eligible: [.recentQuality])
+        await BackgroundProcessingContext.$permit.withValue(permit) {
+            await cancelled.runTurn { lane in
+                if lane == .missedQuality { permit.cancellation.cancel() }
+                return await probe.attempt(lane)
+            }
+        }
+        let cancelledTurns = await probe.turns
+        XCTAssertEqual(cancelledTurns, [.missedQuality])
+    }
+
     func testEmptyForcedContextAndHistoryFallThroughWithinTheSamePermit() async {
         var policy = AudioReviewPriority()
         let qualityOnly = ReviewTurnProbe(eligible: [.recentQuality])
