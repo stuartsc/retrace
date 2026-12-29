@@ -507,6 +507,71 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertLessThan(reads.reduce(0) { $0 + $1.steps }, 50_000)
     }
 
+    func testAutomaticRefinementResolvesVerboseLegacyRecordingOncePerPage() async throws {
+        let scopeStart = now.addingTimeInterval(-60)
+        let start = Schema.dateToTimestamp(scopeStart)
+        let verbose = "audio/batch_\(start)_verbose.m4a"
+        let tied = "audio/batch_\(start)_tied.m4a"
+        let longer = "audio/batch_\(start)_longer.m4a"
+        let visible = "audio/batch_\(start + 65_000)_visible.m4a"
+        let ambiguous = "audio/batch_\(start + 70_000)_ambiguous.m4a"
+        try exec("""
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,transcript_status)
+            VALUES ('Longer sentence',\(start),\(start + 500),'microphone',1,'\(longer)','transcribed'),
+                   ('First sentence',\(start),\(start + 200),'microphone',1,'\(verbose)','transcribed'),
+                   ('Tied sentence',\(start),\(start + 200),'microphone',1,'\(tied)','transcribed'),
+                   ('Separate recording',\(start + 65_000),\(start + 66_000),'microphone',1,'\(visible)','transcribed'),
+                   ('Mixed attribution',\(start + 70_000),\(start + 71_000),'microphone',1,'\(ambiguous)','transcribed'),
+                   ('Conflicting original',\(start + 70_000),\(start + 71_000),'system',1,'\(ambiguous)','transcribed');
+            WITH RECURSIVE sentences(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM sentences WHERE n<127)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,transcript_status)
+            SELECT 'Another sentence',\(start),\(start + 200),'microphone',1,'\(verbose)','transcribed' FROM sentences;
+            WITH RECURSIVE words(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM words WHERE n<1200)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,transcript_status)
+            SELECT 'word',\(start)-2000+n,\(start)-1999+n,'word',1,'\(verbose)','transcribed' FROM words;
+            """)
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+        let first = try await queries.automaticRefinementSelection(inputPass: 1, scope: .oldestSince(scopeStart),
+            cursor: nil, excluding: [])
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        let read = try XCTUnwrap(trace.entries.first { $0.sql.contains("pass_probe") })
+        print("VERBOSE_REFINEMENT_VM_STEPS \(read.steps)")
+        XCTAssertLessThan(read.steps, 50_000, "Legacy word siblings should be checked once per recording, not once per sentence")
+        guard case .candidate(let oldest) = first else { return XCTFail("Expected the oldest visible recording") }
+        XCTAssertEqual(oldest.path, verbose)
+
+        let olderTie = try await queries.automaticRefinementSelection(inputPass: 1, scope: .oldestSince(scopeStart),
+            cursor: oldest, excluding: [])
+        guard case .candidate(let nextOldest) = olderTie else { return XCTFail("Expected the next tied row") }
+        XCTAssertEqual(nextOldest.path, tied, "An ascending cursor must use the earliest eligible sentence ID")
+        let newest = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: scopeStart,
+            before: nil, excluding: [])
+        guard case .candidate(let latest) = newest else { return XCTFail("Expected the newest valid recording") }
+        XCTAssertEqual(latest.path, visible, "Conflicting original tracks must still veto a candidate")
+        let next = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: scopeStart,
+            before: latest, excluding: [])
+        guard case .candidate(let nextLatest) = next else { return XCTFail("Expected the longest tied recording") }
+        XCTAssertEqual(nextLatest.path, longer, "End time precedes row ID when start times tie")
+        let newerTie = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: scopeStart,
+            before: nextLatest, excluding: [])
+        guard case .candidate(let newestTied) = newerTie else { return XCTFail("Expected the largest tied row ID") }
+        XCTAssertEqual(newestTied.path, verbose, "A descending cursor must use the latest eligible sentence ID")
+
+        let hold = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: hold, clickedAt: now)
+        _ = try await database.prepareAudioPrivacyMedia(id: hold)
+        var privatePage = try await queries.automaticRefinementSelection(inputPass: 1, scope: .oldestSince(scopeStart),
+            cursor: nil, excluding: [])
+        if case .scanIncomplete(let boundary) = privatePage {
+            privatePage = try await queries.automaticRefinementSelection(inputPass: 1, scope: .oldestSince(scopeStart),
+                cursor: boundary, excluding: [])
+        }
+        guard case .candidate(let afterHold) = privatePage else { return XCTFail("Expected a recording outside the hold") }
+        XCTAssertEqual(afterHold.path, visible, "Neither hidden paths nor an ambiguous original can enter the queue")
+    }
+
     func testAutomaticRecordingReadPreservesGenuineQueryFailures() async throws {
         let (path, _) = try await seedRefinementRecording()
         try exec("DROP TABLE audio_captures")

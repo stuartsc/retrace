@@ -2289,8 +2289,18 @@ public actor AudioTranscriptionQueries {
             WHERE transcript_status = '\(status)' AND start_time \(cutoffComparison) ?1 \(seekTime)
             """
         }.joined(separator: " UNION ALL ")
-        let origin = Self.originalRecordingSourceSQL(path: recordingPath,
-            requiringContext: inputPass == 2 && requireNearbyContext)
+        let origin: String
+        if inputPass == 2 && requireNearbyContext {
+            origin = Self.originalRecordingSourceSQL(path: "candidate.path", requiringContext: true)
+        } else if contextual {
+            origin = """
+                CASE WHEN candidate.transcription_pass = 1
+                     THEN \(Self.originalRecordingSourceSQL(path: "candidate.path", requiringContext: true))
+                     ELSE \(Self.originalRecordingSourceSQL(path: "candidate.path")) END
+                """
+        } else {
+            origin = Self.originalRecordingSourceSQL(path: "candidate.path")
+        }
         let flags = "(',' || COALESCE(c.quality_flags, '') || ',')"
         let reviewed = "instr(\(flags), ',\(Self.reviewedWordingFlag),')"
         // A comparison that kept the first pass has no synthetic pass-2 rows.
@@ -2299,9 +2309,10 @@ public actor AudioTranscriptionQueries {
             OR (c.transcription_pass = 1 AND \(reviewed) > 0
                 AND c.transcript_status IN ('transcribed','needs_review','language_uncertain')
                 AND instr(\(flags), ',\(Self.contextReviewedFlag),') = 0
-                AND instr(\(flags), ',\(Self.disagreementFlag),') > 0
-                \(requireNearbyContext ? "" : "AND " + Self.originalRecordingSourceSQL(path: recordingPath, requiringContext: true) + " IS NOT NULL"))
+                AND instr(\(flags), ',\(Self.disagreementFlag),') > 0)
             """ : ""
+        // A page may contain many eligible sentences from one recording. Keep its
+        // first eligible key in this scan direction before checking path-wide evidence.
         let sql = """
             SELECT * FROM (
                 WITH pass_probe AS MATERIALIZED (\(passProbe)),
@@ -2323,8 +2334,12 @@ public actor AudioTranscriptionQueries {
                         LIMIT CASE WHEN (SELECT fits FROM pass_fits) THEN 0 ELSE \(limit) END
                     )
                 ),
-                picked AS MATERIALIZED (
-                    SELECT \(recordingPath) AS path, scan.start_time, scan.end_time, scan.id, c.transcription_pass
+                ranked AS (
+                    SELECT \(recordingPath) AS path, scan.start_time, scan.end_time, scan.id, c.transcription_pass,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY \(recordingPath), c.transcription_pass
+                               ORDER BY scan.start_time \(order), scan.end_time \(order), scan.id \(order)
+                           ) AS path_rank
                     FROM scan CROSS JOIN audio_captures AS c ON c.id = scan.id
                     WHERE c.source IN ('microphone','system')
                       AND (c.batch_audio_path != '' OR (\(Self.retainedDraftSQL("c"))
@@ -2333,13 +2348,21 @@ public actor AudioTranscriptionQueries {
                       AND \(recordingPath) != ?6 \(exclusions)
                       AND c.text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
                       AND ((c.transcription_pass = ?5 \(quality) AND \(reviewed) = 0) \(retained))
-                      AND NOT EXISTS (
+                ),
+                representatives AS MATERIALIZED (
+                    SELECT path, start_time, end_time, id, transcription_pass
+                    FROM ranked WHERE path_rank = 1
+                ),
+                picked AS MATERIALIZED (
+                    SELECT path, start_time, end_time, id, transcription_pass
+                    FROM representatives AS candidate
+                    WHERE NOT EXISTS (
                         SELECT 1 FROM audio_captures AS newer
-                        WHERE newer.batch_audio_path = \(recordingPath)
-                          AND newer.source != 'word' AND newer.transcription_pass > c.transcription_pass
+                        WHERE newer.batch_audio_path = candidate.path
+                          AND newer.source != 'word' AND newer.transcription_pass > candidate.transcription_pass
                       )
                       AND \(origin) IS NOT NULL
-                    ORDER BY scan.start_time \(order), scan.end_time \(order), scan.id \(order) LIMIT 1
+                    ORDER BY start_time \(order), end_time \(order), id \(order) LIMIT 1
                 )
                 SELECT path, start_time, end_time, id, transcription_pass FROM picked
                 UNION ALL
