@@ -93,3 +93,30 @@ PYTHONPATH=scripts python3 -m speech_accuracy.naming_policy --fixed-threshold "$
 ```
 
 The command emits a policy only for sources meeting 98% open-set naming precision and 75% correct naming on whole eligible turns in every required cohort. The correct identity must cover at least half of a clean turn longer than three seconds. It returns a failing exit status if no source qualifies. Microphone coverage includes wideband, narrowband Bluetooth and unreported routes. Mac audio includes VoIP and unreported routes. Each cohort needs evaluated unknown people and actual enrolled turns. Review the denominators, false names and threshold before placing the emitted JSON in `UI/Resources/SpeakerNamingCalibration.json` for packaging. A runtime with a different model or a changed voice library reverts to suggestions. Existing signed packages contain an empty policy until eligible evidence exists.
+
+## Public Australian English transcript passes
+
+This opt-in XCTest replays 23 pinned VCTK Australian English clips and eight quieter copies at −45 and −55 dBFS. It uses a prepared 16 kHz corpus and two existing local Whisper model files. Set the four paths below to a private working directory, the isolated debug XCTest bundle, the short-preview/ordinary baseline model and the quality model. Run from the repository root.
+
+```sh
+umask 077
+PYTHONPATH=scripts python3 -m speech_accuracy.public_passes prepare \
+  --inventory "$replay_dir/inventory.json" --pcm "$replay_dir/replay.pcm"
+
+env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+  RETRACE_TEST_DISABLE_FILE_LOGGING=1 RETRACE_TEST_NONINTERACTIVE=1 \
+  RETRACE_PUBLIC_REPLAY_PCM="$replay_dir/replay.pcm" \
+  RETRACE_PUBLIC_REPLAY_PREVIEW="$preview_model" \
+  RETRACE_PUBLIC_REPLAY_QUALITY="$quality_model" \
+  nice -n 15 xcrun xctest -XCTest ProcessingTests.PublicTranscriptReplayTests "$test_bundle" \
+  > "$replay_dir/replay.log" 2>&1 &&
+PYTHONPATH=scripts python3 -m speech_accuracy.public_passes score \
+  --inventory "$replay_dir/inventory.json" --log "$replay_dir/replay.log" \
+  > "$replay_dir/aggregate.json"
+```
+
+Use the prepared ordered `inventory.json` beside its little-endian `.f32` clips. Each entry contains the cohort, speaker, reference, clip filename and SHA-256 of the float PCM. Preparation verifies the inventory, clips and resulting Swift corpus hash before writing a new PCM file. To prepare from scratch, use `prepare --fetch-public` and supply new paths for both the inventory and PCM. That explicit command fetches only the pinned VCTK files, uses local ffmpeg and discards its temporary downloads. A converter that produces different PCM will fail the corpus check. Scoring takes the inventory and a completed direct XCTest log and works offline. Keep the raw log private because it contains the decoded public phrases. Share the aggregate JSON.
+
+The report gives word error rate, exact first words, and matched counts over reference counts for recognised names, numbers and negations. It reports clip-level improvement, regression and ties by edit count, and whether the revision gate selected the reviewed text or kept the draft. Originals and the two attenuation levels appear separately. Timings show the first inference after model initialisation and the median and maximum subsequent inference in each cohort. The reviewed stage includes any retry taken in the production decoder. This small two-speaker comparison measures replay accuracy and local decode time with the chosen models. Live microphone capture, installed scheduling, saved transcript updates, speaker identification and whole-device resource use need separate measurements.
+
+Run the companion's offline tests with `PYTHONPATH=scripts python3 -m unittest speech_accuracy.test_public_passes`.
