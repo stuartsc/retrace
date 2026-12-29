@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.29.2"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.29.3"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "18eeb1cccbaf52f36f5407d294f1d15d5f72b4fedcc27048c6a6bd4fadf09490"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "9cd35fa44d67501747d363afd241caa0163ab77e61d23012d4433cdfe895a85e"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",
@@ -1464,8 +1464,8 @@ def main():
     p.add_argument("--binary-sha256", required=True, help="Independently recorded raw clean-build product hash")
     p.add_argument("--release-log", required=True, type=Path)
     p.add_argument("--clean-build-receipt", type=Path, help="Verified clean SwiftPM build for the selected repair")
-    p.add_argument("--full-test-receipt", type=Path, help="Clean, unfiltered SwiftPM test receipt for 2612.29.2")
-    p.add_argument("--full-test-log", type=Path, help="Raw SwiftPM test transcript for 2612.29.2")
+    p.add_argument("--full-test-receipt", type=Path, help=f"Clean, unfiltered SwiftPM test receipt for {VERIFIED_TRANSCRIPTION_BUILD}")
+    p.add_argument("--full-test-log", type=Path, help=f"Raw SwiftPM test transcript for {VERIFIED_TRANSCRIPTION_BUILD}")
     p.add_argument("--installed", type=Path, default=Path("/Applications/Retrace.app"))
     p.add_argument("--sparkle-archive", type=Path)
     p.add_argument("--preview-model", type=Path, help="Existing, checksum-pinned tiny model for the optional local preview")
@@ -1484,7 +1484,7 @@ def main():
     transcription = a.local_build_version == VERIFIED_TRANSCRIPTION_BUILD
     require((bool(a.full_test_receipt) and bool(a.full_test_log)) if transcription
             else not (a.full_test_receipt or a.full_test_log),
-            "The 2612.29.2 signing workflow requires both the full test receipt and the raw transcript")
+            f"The {VERIFIED_TRANSCRIPTION_BUILD} signing workflow requires both the full test receipt and the raw transcript")
     def check_freeze():
         require(run("/usr/bin/git", "-C", repo, "rev-parse", "HEAD") == expected and not
                 run("/usr/bin/git", "-C", repo, "status", "--porcelain", "--untracked-files=normal"),

@@ -78,7 +78,7 @@ def main():
     parser.add_argument("--filter", help="Swift test filter (debug only)")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--clean-receipt", type=Path,
-                        help="Run isolated 2612.29.2 validation and write a new receipt. Save stdout as the SwiftPM transcript.")
+                        help="Run isolated transcription validation and write a new receipt. Save stdout as the SwiftPM transcript.")
     parser.add_argument(
         "--native-draft",
         action="store_true",
