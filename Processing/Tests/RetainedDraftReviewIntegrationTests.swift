@@ -71,11 +71,19 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
     }
 
     func testTerminalNativeDraftKeepsNegationUntilIndependentContextCanImproveIt() async throws {
+        try await checkReviews(localDraft: false)
+    }
+
+    func testTerminalLocalDraftWithDetectedLanguageStillReceivesBothReviews() async throws {
+        try await checkReviews(localDraft: true)
+    }
+
+    private func checkReviews(localDraft: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("retained-draft-review-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let database = DatabaseManager(databasePath: root.appendingPathComponent("private.sqlite").path)
         do {
-            try await exerciseReviews(database: database, root: root)
+            try await exerciseReviews(database: database, root: root, localDraft: localDraft)
             try await database.close()
             try FileManager.default.removeItem(at: root)
         } catch {
@@ -85,7 +93,7 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         }
     }
 
-    private func exerciseReviews(database: DatabaseManager, root: URL) async throws {
+    private func exerciseReviews(database: DatabaseManager, root: URL, localDraft: Bool) async throws {
         try await database.initialize()
         let connection = await database.getConnection()
         let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
@@ -115,9 +123,12 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
 
         let rawID = try await queries.insertRawBatch(startTime: start, endTime: end, source: source,
                                                      audioPath: path, audioSize: saved.fileSize)
+        let firstFlags = localDraft ? ["variant:raw", "language_hint:en", "attempts:1"]
+            : [AudioPreparationMetadata.nativeFirstPassPending]
+        let language = localDraft ? "nn" : nil
         try await queries.updateBatchOutcome(id: rawID, text: original, transcriptStatus: "needs_repair",
-            detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.nativeFirstPassPending
-                + "," + AudioPreparationMetadata.firstPassRepairPending)
+            detectedLanguage: language, audioVariant: "raw",
+            qualityFlags: (firstFlags + [AudioPreparationMetadata.firstPassRepairPending]).joined(separator: ","))
         let pending = try await queries.getOldestRepairBatch()
         let terminal = try await preserveFirstPassDraft(try XCTUnwrap(pending), queries: queries, media: nil)
         XCTAssertTrue(terminal)
@@ -141,10 +152,10 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         XCTAssertEqual(kept.source, source)
         XCTAssertEqual(kept.audioPath, path)
         XCTAssertNil(kept.batchAudioPath)
-        XCTAssertEqual(Set((kept.qualityFlags ?? "").split(separator: ",").map(String.init)), [
-            AudioPreparationMetadata.nativeFirstPassPending, AudioPreparationMetadata.wordReview,
-            AudioPreparationMetadata.contextRequested
-        ])
+        XCTAssertEqual(kept.detectedLanguage, language)
+        let provenance = localDraft ? firstFlags + ["retained_local_draft_v1"] : firstFlags
+        XCTAssertEqual(Set((kept.qualityFlags ?? "").split(separator: ",").map(String.init)),
+                       Set(provenance + [AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested]))
         let rejected = try await queries.searchTranscriptions(query: "revised")
         XCTAssertTrue(rejected.isEmpty)
         let qualityCandidates = try await queries.getDistinctBatchPathsForRefinement(limit: 1)

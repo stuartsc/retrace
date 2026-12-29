@@ -439,6 +439,29 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
     }
 
+    func testOnlyRetainedSpokenRawDraftsBecomeReviewCandidates() async throws {
+        let cases = [("(fire crackling)", false), ("[silence]", false), ("(door closes)", false),
+                     ("[footsteps]", false), ("*keyboard typing*", false), ("[door slams]", false),
+                     ("Unusable decoder candidate", false), ("Please read the memo.", true)]
+        for (index, item) in cases.enumerated() {
+            let (text, eligible) = item
+            let prefix = text == "Unusable decoder candidate" ? "junk_pattern," : ""
+            let id = try await seed(at: Date().addingTimeInterval(Double(index - 60)))
+            try await queries.updateBatchOutcome(id: id, text: text, transcriptStatus: "needs_repair",
+                detectedLanguage: "en", audioVariant: "raw", qualityFlags: prefix + AudioPreparationMetadata.firstPassRepairPending)
+            let pending = try await queries.getOldestRepairBatch()
+            let row = try XCTUnwrap(pending)
+            XCTAssertEqual(row.id, id)
+            let didFinish = try await preserveFirstPassDraft(row, queries: queries, media: nil)
+            XCTAssertTrue(didFinish)
+            let review = try await queries.recordingForRefinement(batchAudioPath: row.audioPath, inputPass: 1)
+            XCTAssertEqual(review != nil, eligible)
+            let saved = try await queries.getRetainedFirstPassEntry(id: id)
+            XCTAssertEqual(saved?.text, text)
+            XCTAssertEqual(saved?.detectedLanguage, "en")
+        }
+    }
+
     func testManualRepairPreservesRetainedTextOnEmptyInferenceAndDecodeFailure() async throws {
         for missingMedia in [false, true] {
             let now = Date()
