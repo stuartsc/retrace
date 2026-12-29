@@ -247,13 +247,9 @@ struct AutomaticRefinementProgression {
         let deadline = automatic ? min(inherited ?? limit, limit) : inherited
         func read(_ scope: AudioTranscriptionQueries.AutomaticRefinementScope,
                   before: Candidate?) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection {
-            let selection = try await Self.retryBusyRead {
-                try BackgroundProcessingContext.checkCancellation()
-                if let deadline, ContinuousClock.now >= deadline { throw AudioContextReadError.budgetExceeded }
-                return try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(deadline) {
-                    try await reader().selectAutomaticRefinement(inputPass: inputPass, scope: scope,
-                        cursor: before, excluding: excluded, requireNearbyContext: requireNearbyContext)
-                }
+            let selection = try await Self.retryBusyRead(until: deadline) {
+                try await reader().selectAutomaticRefinement(inputPass: inputPass, scope: scope,
+                    cursor: before, excluding: excluded, requireNearbyContext: requireNearbyContext)
             }
             try BackgroundProcessingContext.checkCancellation()
             return selection
@@ -389,15 +385,26 @@ struct AutomaticRefinementProgression {
         }
     }
 
-    static func retryBusyRead<T: Sendable>(_ read: @Sendable () async throws -> T) async throws -> T {
-        try BackgroundProcessingContext.checkCancellation()
+    static func retryBusyRead<T: Sendable>(
+        until deadline: ContinuousClock.Instant? = AudioTranscriptionQueries.reviewSelectionDeadline,
+        _ read: @Sendable () async throws -> T
+    ) async throws -> T {
+        func attempt() async throws -> T {
+            try BackgroundProcessingContext.checkCancellation()
+            if let deadline, ContinuousClock.now >= deadline { throw AudioContextReadError.budgetExceeded }
+            return try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(deadline) {
+                try await read()
+            }
+        }
         do {
-            return try await read()
+            return try await attempt()
         } catch AudioContextReadError.connectionBusy {
             try BackgroundProcessingContext.checkCancellation()
+            if let deadline, ContinuousClock.now.advanced(by: .milliseconds(20)) >= deadline {
+                throw AudioContextReadError.budgetExceeded
+            }
             try await Task.sleep(for: .milliseconds(20))
-            try BackgroundProcessingContext.checkCancellation()
-            return try await read()
+            return try await attempt()
         }
     }
 

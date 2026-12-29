@@ -1268,6 +1268,10 @@ public actor AudioTranscriptionQueries {
         let cancellation = automaticRefinement ? BackgroundProcessingContext.permit?.cancellation : nil
         try Task.checkCancellation()
         if cancellation?.isCancelled == true { throw CancellationError() }
+        // An additional candidate shares the remaining selection time across
+        // its lookup, recording and neighbour reads, including a busy retry.
+        let inherited = automaticRefinement ? Self.reviewSelectionDeadline : nil
+        if let inherited, ContinuousClock.now >= inherited { throw AudioContextReadError.budgetExceeded }
         guard let mutex = sqlite3_db_mutex(db), sqlite3_mutex_try(mutex) == SQLITE_OK else {
             throw AudioContextReadError.connectionBusy
         }
@@ -1280,7 +1284,8 @@ public actor AudioTranscriptionQueries {
             }
         }
         typealias ReadLimit = (deadline: ContinuousClock.Instant, cancellation: BackgroundProcessingCancellation?)
-        var limit: ReadLimit = (deadline ?? .now.advanced(by: .milliseconds(250)), cancellation)
+        let end = deadline ?? ContinuousClock.now.advanced(by: .milliseconds(250))
+        var limit: ReadLimit = (min(inherited ?? end, end), cancellation)
         return try withUnsafeMutablePointer(to: &limit) { pointer in
             sqlite3_progress_handler(db, 1_000, { context in
                 guard let context else { return 1 }

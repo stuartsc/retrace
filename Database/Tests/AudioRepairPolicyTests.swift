@@ -458,6 +458,8 @@ final class AudioRepairPolicyTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let path = "audio/batch_1800000000000_microphone_bounded.m4a"
         try await seedAutomaticSpeech(queries, path: path, start: start, pass: 1)
+        let input = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let recording = try XCTUnwrap(input)
         try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(.now.advanced(by: .seconds(-1))) {
             for pass in [1, 2] {
                 do {
@@ -466,6 +468,14 @@ final class AudioRepairPolicyTests: XCTestCase {
                     XCTFail("A retired turn cannot start a fresh 250 ms SQLite read")
                 } catch AudioContextReadError.budgetExceeded {}
             }
+            do {
+                _ = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                XCTFail("A follow-up recording read cannot renew a spent budget")
+            } catch AudioContextReadError.budgetExceeded {}
+            do {
+                _ = try await queries.automaticNearbyRefinementText(forBatchPath: path, recording: recording)
+                XCTFail("A follow-up context read cannot renew a spent budget")
+            } catch AudioContextReadError.budgetExceeded {}
         }
         let fresh = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: start,
             before: nil, excluding: [])

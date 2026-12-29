@@ -2,7 +2,8 @@ import Foundation
 import Processing
 
 /// Accumulates one explicit run across the same review lanes used by the
-/// automatic scheduler. Only a selected recording uses a batch slot.
+/// automatic scheduler. Rejecting a duplicate prompt advances the scan
+/// without spending one of the requested readings.
 actor ManualTranscriptReviews {
     private struct Pass {
         let limit: Int
@@ -52,8 +53,10 @@ actor ManualTranscriptReviews {
         for _ in 0..<turnLimit {
             guard !Task.isCancelled else { break }
             let attempted = qualityPass.attempted + contextPass.attempted
+            let screened = contextPass.skipped
             await nextPriority.runTurn { lane in await self.attempt(lane) }
-            if qualityPass.attempted + contextPass.attempted == attempted { break }
+            if qualityPass.attempted + contextPass.attempted == attempted,
+               contextPass.skipped == screened { break }
         }
         priority = nextPriority
     }
@@ -83,6 +86,10 @@ actor ManualTranscriptReviews {
                 failed: result.failedCount, sentences: result.totalSentences)
             attempted = result.attemptedCount
             deferred = result.deferredCount
+            // Count a group of screened hints against the outer turn cap.
+            // Leave the next lane to the scheduler instead of scanning all
+            // three age ranges in a single turn.
+            if attempted == 0, result.skippedCount > 0, deferred == 0 { return true }
         }
         // An unavailable selection can retry on the next explicit request.
         if attempted == 0 && deferred > 0 { pausedLanes.insert(lane) }

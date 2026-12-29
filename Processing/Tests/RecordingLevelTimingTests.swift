@@ -801,6 +801,106 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertFalse(rows.first?.qualityFlags?.contains(AudioPreparationMetadata.wordReview) == true)
     }
 
+    func testScheduledPassThreeChecksIndependentContextBehindTwoOverlapOnlyRecordings() async throws {
+        try await assertScopedPassThreeScreensOverlap(runMode: .automatic, overlapCount: 2)
+    }
+
+    func testExplicitPassThreeChecksIndependentContextBehindTwoOverlapOnlyRecordings() async throws {
+        try await assertScopedPassThreeScreensOverlap(runMode: .manual, overlapCount: 2)
+    }
+
+    func testScheduledPassThreeStopsAtOverlapScreeningLimitAndContinuesNextTurn() async throws {
+        try await assertScopedPassThreeScreensOverlap(runMode: .automatic, overlapCount: 3)
+    }
+
+    private func assertScopedPassThreeScreensOverlap(
+        runMode: AudioContextualRefinementManager.RunMode, overlapCount: Int
+    ) async throws {
+        let signal = Self.signal()
+        let savedText = RecordingLevelFixtureModel.earlierText
+        let independentContext = "Previous system conversation."
+        var paths: [String] = []
+        var overlapRows: [AudioTranscription] = []
+        for index in 0...overlapCount {
+            // Each candidate has only its own nearby row within the 30-second prompt window.
+            let date = start.addingTimeInterval(Double(index * 60))
+            let saved = try await writer.writeFullBatch(audioData: signal, timestamp: date, source: .system)
+            paths.append(saved.filePath)
+            let preceding = date.addingTimeInterval(-10)
+            let precedingPath = "audio/batch_\(Int64(preceding.timeIntervalSince1970 * 1000))_system_preceding.m4a"
+            _ = try await seed(path: precedingPath, source: .system, pass: 1, date: preceding,
+                text: index == 0 ? independentContext : savedText)
+            _ = try await seed(path: saved.filePath, source: .system, pass: 1, date: date)
+            let revisionID = try await seed(path: saved.filePath, source: .system, pass: 2, date: date,
+                text: savedText, confidence: 0.5)
+            if index > 0 {
+                let row = try await queries.getContextEntry(id: revisionID)
+                overlapRows.append(try XCTUnwrap(row))
+            }
+        }
+        let eligible = try XCTUnwrap(paths.first)
+        let reader = ScriptedRecordingLevelReviewReader(queries: queries,
+            steps: Array(repeating: .readSQLite, count: 8))
+        let media = try refinementMedia(paths: paths, frames: signal.count / 2) { path in
+            await reader.recordMediaRead(path)
+        }
+        let model = RecordingLevelFixtureModel()
+        let manager = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: media, automaticReader: { reader },
+            power: { (onAC: true, lowPower: false) })
+        let since = start
+        let before = start.addingTimeInterval(300)
+        func runTurn() async -> AudioContextualRefinementManager.RefinementResult {
+            await BackgroundProcessingContext.$explicitRequest.withValue(runMode == .manual) {
+                await BackgroundProcessingContext.$permit.withValue(BackgroundProcessingPermit(threadCount: 1)) {
+                    await manager.processAllPendingRefinements(runMode: runMode, maxBatches: 1,
+                        recentSince: since, historicalBefore: before)
+                }
+            }
+        }
+
+        var result = await runTurn()
+        let firstSelections = await reader.reads
+        let deadlines = firstSelections.compactMap(\.deadline)
+        XCTAssertEqual(firstSelections.count, 3)
+        XCTAssertEqual(deadlines.count, runMode == .manual ? 2 : 3)
+        XCTAssertEqual(Set(deadlines).count, 1, "Extra candidates must not restart the read budget")
+        let recordingDeadlines = await reader.recordingDeadlines
+        let neighbourDeadlines = await reader.neighbourDeadlines
+        XCTAssertEqual(Array(recordingDeadlines.dropFirst()), Array(firstSelections.dropFirst().map(\.deadline)))
+        XCTAssertEqual(Array(neighbourDeadlines.dropFirst()), Array(firstSelections.dropFirst().map(\.deadline)))
+        if overlapCount == 3 {
+            XCTAssertEqual(result.refinedCount, 0)
+            XCTAssertEqual(result.attemptedCount, 0, "An overlap check did not get as far as inference")
+            XCTAssertEqual(result.skippedCount, 3)
+            let mediaReads = await reader.mediaReads
+            let calls = await model.calls
+            XCTAssertTrue(mediaReads.isEmpty)
+            XCTAssertTrue(calls.isEmpty)
+            result = await runTurn()
+        } else {
+            XCTAssertEqual(result.skippedCount, overlapCount)
+        }
+        XCTAssertEqual(result.attemptedCount, 1)
+        XCTAssertEqual(result.refinedCount, 1)
+        let hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(hits.map(\.batchAudioPath), [eligible])
+        try assertRow(try XCTUnwrap(hits.first), pass: 3, path: eligible, duration: Double(signal.count) / 32_000)
+
+        let repeated = await runTurn()
+        XCTAssertEqual(repeated.attemptedCount, 0)
+        let recordingReads = await reader.recordingReads
+        XCTAssertEqual(recordingReads, Array(paths.reversed()), "Each candidate is checked once")
+        let mediaReads = await reader.mediaReads
+        XCTAssertEqual(mediaReads, [eligible], "Only independent context can reach AAC decode")
+        let calls = await model.calls
+        XCTAssertEqual(calls.map(\.prompt), [independentContext])
+        for original in overlapRows {
+            let unchanged = try await queries.getContextEntry(id: original.id)
+            XCTAssertEqual(unchanged, original, "Overlap screening preserves the saved words and flags")
+        }
+    }
+
     func testLocalContextualOmissionKeepsTheCompleteSecondPassSearchable() async throws {
         let signal = Self.signal()
         let saved = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
@@ -1040,7 +1140,9 @@ final class RecordingLevelTimingTests: XCTestCase {
         try refinementMedia(paths: [path], frames: frames)
     }
 
-    private func refinementMedia(paths: [String], frames: Int) throws -> AudioRefinementMediaReader {
+    private func refinementMedia(paths: [String], frames: Int,
+                                 onRead: @escaping @Sendable (String) async -> Void = { _ in }) throws
+        -> AudioRefinementMediaReader {
         let recordings = try Dictionary(uniqueKeysWithValues: paths.map { path in
             let bytes = try Data(contentsOf: root.appendingPathComponent(path))
             let manifest = AudioMediaManifest(nativeStoreID: UUID(), source: .system, relativePath: path,
@@ -1048,6 +1150,7 @@ final class RecordingLevelTimingTests: XCTestCase {
             return (path, (manifest, bytes))
         })
         return AudioRefinementMediaReader { path, _ in
+            await onRead(path)
             guard let recording = recordings[path] else { throw CocoaError(.fileReadNoSuchFile) }
             return recording
         }
@@ -1211,6 +1314,10 @@ private actor ScriptedRecordingLevelReviewReader: AutomaticAudioReviewReading {
     private let queries: AudioTranscriptionQueries
     private let steps: [Step]
     private(set) var reads: [(cursor: Candidate?, deadline: ContinuousClock.Instant?)] = []
+    private(set) var recordingReads: [String] = []
+    private(set) var mediaReads: [String] = []
+    private(set) var recordingDeadlines: [ContinuousClock.Instant?] = []
+    private(set) var neighbourDeadlines: [ContinuousClock.Instant?] = []
 
     init(queries: AudioTranscriptionQueries, steps: [Step]) {
         self.queries = queries
@@ -1236,12 +1343,17 @@ private actor ScriptedRecordingLevelReviewReader: AutomaticAudioReviewReading {
 
     func automaticRecordingForRefinement(batchAudioPath: String, inputPass: Int) async throws
         -> AudioTranscriptionQueries.RefinementRecording? {
-        try await queries.automaticRecordingForRefinement(batchAudioPath: batchAudioPath, inputPass: inputPass)
+        recordingReads.append(batchAudioPath)
+        recordingDeadlines.append(AudioTranscriptionQueries.reviewSelectionDeadline)
+        return try await queries.automaticRecordingForRefinement(batchAudioPath: batchAudioPath, inputPass: inputPass)
     }
+
+    func recordMediaRead(_ path: String) { mediaReads.append(path) }
 
     func automaticNearbyRefinementText(forBatchPath: String,
         recording: AudioTranscriptionQueries.RefinementRecording) async throws -> String? {
-        try await queries.automaticNearbyRefinementText(forBatchPath: forBatchPath, recording: recording)
+        neighbourDeadlines.append(AudioTranscriptionQueries.reviewSelectionDeadline)
+        return try await queries.automaticNearbyRefinementText(forBatchPath: forBatchPath, recording: recording)
     }
 }
 

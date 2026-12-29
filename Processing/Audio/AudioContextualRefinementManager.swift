@@ -105,10 +105,21 @@ public actor AudioContextualRefinementManager {
         var totalSentences = 0
         var batchesInCycle = 0
         var attemptedBatchPaths = Set<String>()
-        var attemptedBatches = 0
+        // An adjacent recording can repeat the exact words we're checking.
+        // Reserve the reading slot for a recording with independent context.
+        // Each scheduled lane can inspect at most three recordings, with the
+        // extra lookups sharing the original quarter-second selection window.
+        let requireNearbyContext = runMode == .automatic || BackgroundProcessingContext.explicitRequest
+        let limit = ContinuousClock.now.advanced(by: .milliseconds(250))
+        let inherited = AudioTranscriptionQueries.reviewSelectionDeadline
+        let screeningDeadline = min(inherited ?? limit, limit)
+        var selectedBatches = 0
+        var sharedOnly = 0
+        var attemptedBatches: Int { selectedBatches - sharedOnly }
 
         processingLoop: while !Task.isCancelled {
             if let batchLimit, attemptedBatches >= batchLimit { break }
+            if sharedOnly > 0 && (selectedBatches >= 3 || ContinuousClock.now >= screeningDeadline) { break }
             // A deferred third pass gives the next scheduling turn back to pass 2.
             if runMode == .automatic && !allowsAutomaticTurn(scheduled: scope != nil) {
                 let reason = BackgroundProcessingContext.isCancelled ? "cancelled" : "idle_or_power_gate"
@@ -127,9 +138,15 @@ public actor AudioContextualRefinementManager {
                 if let scope {
                     var progress = automaticProgress
                     defer { automaticProgress = progress }
-                    guard let candidate = try await progress.selectForReview(inputPass: 2, scope: scope,
-                        freshOnly: freshOnly, requireNearbyContext: runMode == .automatic || BackgroundProcessingContext.explicitRequest,
-                        component: "ContextualRefinement", reader: automaticReader) else { break }
+                    // Keep the first explicit search's usual multi-page allowance.
+                    let initialExplicit = BackgroundProcessingContext.explicitRequest && sharedOnly == 0
+                    let deadline = initialExplicit ? inherited : screeningDeadline
+                    let selected = try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(deadline) {
+                        try await progress.selectForReview(inputPass: 2, scope: scope,
+                            freshOnly: freshOnly, requireNearbyContext: requireNearbyContext,
+                            component: "ContextualRefinement", reader: automaticReader)
+                    }
+                    guard let candidate = selected else { break }
                     automaticCandidate = candidate
                     batchPaths = [candidate.path]
                 } else {
@@ -163,7 +180,7 @@ public actor AudioContextualRefinementManager {
                 if Task.isCancelled, automaticCandidate == nil { break }
 
                 attemptedBatchPaths.insert(batchPath)
-                attemptedBatches += 1
+                selectedBatches += 1
                 var committed = false
                 // Release the turn even when a read or inference is interrupted.
                 defer {
@@ -181,11 +198,12 @@ public actor AudioContextualRefinementManager {
                     break processingLoop
                 }
 
+                let lookupDeadline = sharedOnly == 0 ? inherited : screeningDeadline
                 let recording: AudioTranscriptionQueries.RefinementRecording
                 do {
                     let original: AudioTranscriptionQueries.RefinementRecording?
                     if let automaticCandidate {
-                        original = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
+                        original = try await AutomaticRefinementProgression.retryBusyRead(until: lookupDeadline) { [automaticReader] in
                             try await automaticReader().automaticRecordingForRefinement(
                                 batchAudioPath: batchPath, inputPass: automaticCandidate.inputPass
                             )
@@ -218,7 +236,8 @@ public actor AudioContextualRefinementManager {
                 let version = SavedAACVersion(fileURL)
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
-                    fileVersion: version, scoped: scope != nil, manual: runMode == .manual && BackgroundProcessingContext.explicitRequest)
+                    fileVersion: version, scoped: scope != nil, manual: runMode == .manual && BackgroundProcessingContext.explicitRequest,
+                    lookupDeadline: lookupDeadline)
                 if case .failed = result {
                     Log.error("[ContextualRefinement] \(result.diagnostic)", category: .processing)
                 } else {
@@ -257,6 +276,12 @@ public actor AudioContextualRefinementManager {
                     }
                 case .skipped(let reason):
                     totalSkipped += 1
+                    if automaticCandidate != nil, requireNearbyContext, reason == "overlap_only" {
+                        // Keep the old words untouched. The existing defer advances
+                        // the cursor and cools this path before the next selection.
+                        sharedOnly += 1
+                        continue
+                    }
                     if automaticCandidate == nil, reason != "overlap_only", reason != "no_context" {
                         await retireBatchCandidate(batchPath, status: .refinementSkipped, reason: reason, recording: recording, mediaIsCurrent: mediaIsCurrent)
                     }
@@ -275,7 +300,7 @@ public actor AudioContextualRefinementManager {
             }
         }
 
-        if attemptedBatches > 0 {
+        if selectedBatches > 0 {
             Log.info("[ContextualRefinement] Complete: attempted=\(attemptedBatches) deferred=\(totalDeferred) kept=\(totalKept) \(totalRefined) refined, \(totalSkipped) skipped, \(totalFailed) failed, \(totalSentences) sentences", category: .processing)
         }
         return RefinementResult(
@@ -312,7 +337,7 @@ public actor AudioContextualRefinementManager {
 
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
                                     fileURL: URL, fileVersion: SavedAACVersion?, scoped: Bool,
-                                    manual: Bool) async -> AudioRefinementBatchResult {
+                                    manual: Bool, lookupDeadline: ContinuousClock.Instant?) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
         let prompt: String
@@ -322,7 +347,7 @@ public actor AudioContextualRefinementManager {
             // freshness checks. A closer row can belong to another conversation.
             let nearby: String?
             if scoped {
-                nearby = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
+                nearby = try await AutomaticRefinementProgression.retryBusyRead(until: lookupDeadline) { [automaticReader] in
                     try await automaticReader().automaticNearbyRefinementText(forBatchPath: batchPath, recording: recording)
                 }
             } else {
@@ -504,7 +529,7 @@ public actor AudioContextualRefinementManager {
     // MARK: - Helpers
 
     /// Remove repeated context only from the hint. Never trim words from either
-    /// transcript. A fully repeated hint gets an independent, unprompted read.
+    /// transcript. A fully repeated hint cannot support an independent read.
     static func independentContext(_ prior: String, saved: String) -> String {
         guard prior.utf8.count <= 4096, saved.utf8.count <= 4096 else { return "" }
         func phrases(_ text: String) -> Set<[Substring]> {
