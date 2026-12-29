@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 30 December 2026
 
+- Only separate a third-pass hint from a preceding repeat if the repeat ends at a sentence boundary and all of its words occur together in the recording. This protects split negatives and amounts.
 - Reject audio searches and previously selected playback links when the open library has moved, even if the cached reader can still fetch the old words.
 - Keep the nearest useful sentence even if the one before it repeats the current recording. When both repeat, check up to four more from the same track in the previous 30 seconds. Use one independent hint for the third pass and discard the result if that hint changed during recognition.
 - Keep audio results and exact playback links available while a screen search is reading. Audio search opens its own read-only connection and checks the current privacy rules even if the screen results are older.
