@@ -1857,10 +1857,11 @@ public actor AudioTranscriptionQueries {
     /// A returned match still needs admission, so keep its preceding page position.
     private func speechSweepPage(from sweep: PendingSpeechSweep?, in range: (lower: Int64, upper: Int64),
                                  excluding ids: [Int64]) throws -> (UntranscribedBatch?, PendingSpeechSweep?) {
-        let upper = min(sweep?.upper ?? range.upper, range.upper)
-        guard range.lower <= upper else { return (nil, nil) }
-        let previous = sweep?.after
-        let after = previous.flatMap { (range.lower...upper).contains($0.start) ? $0 : nil }
+        // A clock reset or an aged-out cursor starts a new sweep immediately.
+        // Do not reuse its former end date with a newly opened time range.
+        let current = sweep.flatMap { $0.upper <= range.upper && $0.after.start >= range.lower ? $0 : nil }
+        let upper = current?.upper ?? range.upper
+        let after = current?.after
         let (row, next) = try speechPage(after: after, in: (lower: range.lower, upper: upper), excluding: ids)
         let position = row == nil ? next : after
         return (row, position.map { (after: $0, upper: upper) })
@@ -1878,14 +1879,15 @@ public actor AudioTranscriptionQueries {
             SELECT id AS page_id, start_time AS page_start
             FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
             WHERE transcript_status = 'pending'
-            AND start_time BETWEEN :lower AND :upper
             """
+        // The validated cursor is already in range. A second lower bound on
+        // the later-time seek can make SQLite revisit every tied key.
         let page = after == nil
-            ? rawKeys
+            ? "\(rawKeys) AND start_time BETWEEN :lower AND :upper"
             : """
                 \(rawKeys) AND start_time = :afterStart AND id > :afterID
                 UNION ALL
-                \(rawKeys) AND start_time > :afterStart
+                \(rawKeys) AND start_time > :afterStart AND start_time <= :upper
                 """
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         let sql = """
@@ -1902,8 +1904,9 @@ public actor AudioTranscriptionQueries {
         if let after {
             sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":afterStart"), after.start)
             sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":afterID"), after.id)
+        } else {
+            sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":lower"), range.lower)
         }
-        sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":lower"), range.lower)
         sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":upper"), range.upper)
         sqlite3_bind_text(statement, sqlite3_bind_parameter_index(statement, ":lowEnergy"),
             AudioPreparationMetadata.lowEnergyPending, -1, SQLITE_TRANSIENT)
