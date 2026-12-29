@@ -70,6 +70,14 @@ class CompanionReleaseTests(TestCase):
                 ),
             },
         )
+        self.assertEqual(
+            release.MANAGED_WORKER_PREDECESSOR,
+            "889337dfe8aef8e6f5837b5016f132818254b4b45046389d6e291d3327160b63",
+        )
+        self.assertEqual(
+            release.MANAGED_WORKER_PLIST_SHA256,
+            "5cac7b295fc4cf0c5a2b280c8f3bfd960aafa9973a25fdac1df3adfa8a7bfd86",
+        )
 
     def test_pinned_predecessor_manifest_matches_retained_source(self):
         commit = "0e3f67699b14a1057de0a61bd4ff389f111fcd78"
@@ -78,6 +86,21 @@ class CompanionReleaseTests(TestCase):
         capsule = release.stage(self.repo, self.output, commit)
         self.assertEqual(capsule.name, release.MANAGED_PREDECESSOR)
         self.assertEqual(len(release.validate(capsule)["files"]), 26)
+
+    def test_retained_source_matches_the_mixed_worker_pin_and_tail_recovery_allowlist(self):
+        worker_commit = "3285be4805feb6300205d00dac48611f4179fbc4"
+        tail_recovery_commit = "df5310ad83d042e0ed2389c7fae074bcbfcecaf1"
+        if not all(self.has_commit(commit) for commit in (worker_commit, tail_recovery_commit)):
+            self.skipTest("The shallow checkout omits the reviewed tail-recovery commits")
+        worker = release.stage(self.repo, self.output, worker_commit)
+        tail_recovery = release.stage(self.repo, self.output, tail_recovery_commit)
+        self.assertEqual(worker.name, release.MANAGED_WORKER_PREDECESSOR)
+        older = release.validate(worker)["files"]
+        newer = release.validate(tail_recovery)["files"]
+        self.assertEqual(older.keys(), newer.keys())
+        self.assertEqual(
+            {path for path in newer if older[path] != newer[path]}, release.TAIL_RECOVERY_FILES
+        )
 
     def test_working_capsule_detects_changed_payload_and_fences_production(self):
         capsule = release.stage(self.repo, self.output, None, working=True)
@@ -251,13 +274,19 @@ class ManagedCompanionReleaseTests(TestCase):
         self.worker = "scripts/audio_worker/outlook_backend.py"
         self.lock = "scripts/audio_worker/runtime-lock.json"
         self.server = "scripts/retrace_companion/server.py"
+        self.worker_contract = "scripts/audio_worker/contract.py"
+        self.companion_contract = "scripts/retrace_companion/contract.py"
+        self.repair = "scripts/retrace_companion/repair.py"
+        self.orchestration = "scripts/retrace_companion/worker.py"
         self.files = {
             self.worker: b"# predecessor worker\n",
             self.lock: b"{}\n",
             self.server: b"# receiver\n",
+            self.worker_contract: b"# original audio contract\n",
+            self.companion_contract: b"# original companion contract\n",
             "scripts/audio_worker/readiness.wav": b"synthetic audio",
-            "scripts/retrace_companion/worker.py": b"# predecessor orchestration\n",
-            "scripts/retrace_companion/repair.py": b"# predecessor repair\n",
+            self.orchestration: b"# predecessor orchestration\n",
+            self.repair: b"# predecessor repair\n",
             "scripts/retrace_companion/worker_health.py": b"# predecessor health\n",
         }
         self.old = self.capsule(self.releases, self.files, installed=True)
@@ -298,8 +327,14 @@ class ManagedCompanionReleaseTests(TestCase):
             self.addCleanup(override.stop)
         self.new_files = self.files | {
             self.worker: b"# updated worker\n",
-            "scripts/retrace_companion/worker.py": b"# updated orchestration\n",
-            "scripts/retrace_companion/repair.py": b"# updated repair\n",
+            self.orchestration: b"# updated orchestration\n",
+            self.repair: b"# updated repair\n",
+        }
+        self.tail_recovery_files = self.new_files | {
+            self.worker_contract: b"# tail recovery audio contract\n",
+            self.companion_contract: b"# tail recovery companion contract\n",
+            self.orchestration: b"# tail recovery orchestration\n",
+            self.repair: b"# tail recovery repair\n",
         }
 
     def directory(self, path):
@@ -332,6 +367,29 @@ class ManagedCompanionReleaseTests(TestCase):
             predecessor=self.old.name if predecessor is None else predecessor,
         )
 
+    def configure_mixed_predecessors(self, worker_files=None):
+        worker = self.capsule(
+            self.releases, self.new_files if worker_files is None else worker_files,
+            installed=True,
+        )
+        worker_launchd = self.directory(self.launchd.parent / worker.name)
+        active = self.agents / "com.retrace.companion-worker.plist"
+        data = plistlib.loads(active.read_bytes())
+        data["ProgramArguments"][2] = str(worker / "launcher.py")
+        updated = plistlib.dumps(data)
+        proposed = worker_launchd / active.name
+        proposed.write_bytes(updated)
+        active.unlink()
+        active.symlink_to(proposed)
+        for name, value in {
+            "MANAGED_WORKER_PREDECESSOR": worker.name,
+            "MANAGED_WORKER_PLIST_SHA256": release.sha(updated),
+        }.items():
+            override = patch.object(release, name, value)
+            override.start()
+            self.addCleanup(override.stop)
+        return worker
+
     def cache(self, capsule, name):
         source = capsule / name
         target = Path(importlib.util.cache_from_source(str(source), optimization=""))
@@ -343,8 +401,8 @@ class ManagedCompanionReleaseTests(TestCase):
         target.chmod(0o600)
         return target
 
-    def assert_unpublished(self):
-        self.assertEqual(list(self.releases.iterdir()), [self.old])
+    def assert_unpublished(self, *other_releases):
+        self.assertEqual(set(self.releases.iterdir()), {self.old, *other_releases})
         self.assertEqual(list(self.receipts.iterdir()), [])
 
     def test_verified_predecessor_caches_are_preserved_and_omitted_from_stage(self):
@@ -444,6 +502,105 @@ class ManagedCompanionReleaseTests(TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected saved launch configuration"):
             self.prepare(candidate)
         self.assertEqual(saved.read_bytes(), b"damaged rollback plist")
+
+    def test_mixed_predecessors_prepare_both_services_and_retry(self):
+        worker = self.configure_mixed_predecessors()
+        caches = [self.cache(self.old, self.server), self.cache(worker, self.worker)]
+        cache_bytes = {path: path.read_bytes() for path in caches}
+        previous = {
+            agent: (agent.readlink(), agent.read_bytes()) for agent in self.agents.iterdir()
+        }
+        candidate = self.capsule(self.output, self.tail_recovery_files)
+        receipt = self.prepare(candidate, worker.name)
+        self.assertEqual(self.prepare(candidate, worker.name), receipt)
+        ready = self.releases / candidate.name
+        self.assertEqual((ready / "launcher.py").read_bytes(), self.launcher)
+        self.assertEqual(list(ready.rglob("__pycache__")), [])
+        self.assertEqual({path: path.read_bytes() for path in caches}, cache_bytes)
+        self.assertEqual(
+            {agent: (agent.readlink(), agent.read_bytes()) for agent in self.agents.iterdir()},
+            previous,
+        )
+        for agent, (_, original) in previous.items():
+            self.assertEqual((receipt / "original" / agent.name).read_bytes(), original)
+            expected = plistlib.loads(original)
+            expected["ProgramArguments"][2] = str(ready / "launcher.py")
+            self.assertEqual(
+                plistlib.loads((receipt / "proposed" / agent.name).read_bytes()), expected
+            )
+        self.assertEqual(
+            set(self.launchd.parent.iterdir()), {self.launchd, self.launchd.parent / worker.name}
+        )
+        proposed = receipt / "proposed/com.retrace.companion-receiver.plist"
+        proposed.write_bytes(b"tampered proposal")
+        with self.assertRaisesRegex(ValueError, "Unexpected saved launch configuration"):
+            self.prepare(candidate, worker.name)
+        self.assertEqual(proposed.read_bytes(), b"tampered proposal")
+
+    def test_mixed_predecessors_reject_manifest_code_and_launcher_tampering(self):
+        worker = self.configure_mixed_predecessors()
+        candidate = self.capsule(self.output, self.tail_recovery_files)
+        for predecessor in (self.old, worker):
+            for name in ("manifest.json", self.server, "launcher.py"):
+                with self.subTest(predecessor=predecessor, file=name):
+                    path = predecessor / name
+                    original = path.read_bytes()
+                    path.write_bytes(original + b"\n")
+                    with self.assertRaisesRegex(ValueError, "manifest hash|differ"):
+                        self.prepare(candidate, worker.name)
+                    path.write_bytes(original)
+                    self.assert_unpublished(worker)
+
+    def test_mixed_predecessors_require_exact_targets_and_configuration_bytes(self):
+        worker = self.configure_mixed_predecessors()
+        candidate = self.capsule(self.output, self.tail_recovery_files)
+        for agent in self.agents.iterdir():
+            with self.subTest(agent=agent.name):
+                target = agent.readlink()
+                original = target.read_bytes()
+                elsewhere = self.root / agent.name
+                elsewhere.write_bytes(original)
+                agent.unlink()
+                agent.symlink_to(elsewhere)
+                with self.assertRaisesRegex(ValueError, "Unexpected launch agent link"):
+                    self.prepare(candidate, worker.name)
+                agent.unlink()
+                agent.symlink_to(target)
+                target.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, "since the read-only inventory"):
+                    self.prepare(candidate, worker.name)
+                target.write_bytes(original)
+                target.chmod(0o620)
+                with self.assertRaisesRegex(ValueError, "Unexpected launch agent file"):
+                    self.prepare(candidate, worker.name)
+                target.chmod(0o600)
+                self.assert_unpublished(worker)
+
+    def test_mixed_predecessors_allow_only_the_previous_reviewed_worker_changes(self):
+        changed_receiver = {self.server: b"changed receiver in the worker-only rollout"}
+        worker = self.configure_mixed_predecessors(self.new_files | changed_receiver)
+        candidate = self.capsule(self.output, self.tail_recovery_files | changed_receiver)
+        with self.assertRaisesRegex(ValueError, "between the installed companion releases"):
+            self.prepare(candidate, worker.name)
+        self.assert_unpublished(worker)
+
+    def test_mixed_predecessors_require_complete_recovery_change_and_reject_other_changes(self):
+        worker = self.configure_mixed_predecessors()
+        variations = (
+            (self.worker_contract, self.files[self.worker_contract], "contract"),
+            (self.companion_contract, self.files[self.companion_contract], "contract"),
+            (self.orchestration, self.new_files[self.orchestration], "tail-recovery"),
+            (self.repair, self.new_files[self.repair], "tail-recovery"),
+            (self.worker, b"changed installed backend", "tail-recovery"),
+            (self.server, b"changed receiver", "tail-recovery"),
+            (self.lock, b"changed lock", "locked runtime"),
+        )
+        for name, data, error in variations:
+            with self.subTest(file=name):
+                candidate = self.capsule(self.output, self.tail_recovery_files | {name: data})
+                with self.assertRaisesRegex(ValueError, error):
+                    self.prepare(candidate, worker.name)
+                self.assert_unpublished(worker)
 
     def test_unknown_predecessor_and_provisional_candidate_are_refused(self):
         candidate = self.capsule(self.output, self.new_files)

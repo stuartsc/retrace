@@ -21,6 +21,8 @@ from verify_signed_bundle import rename_exclusive
 OLD_RELEASE = "5ce1cec12d98f8a96c4bd375cd46618fc6406983d9a6dd295446c0c937eb0688"
 OLD_LAUNCHER = "ef91abf691dd34d008bc75f69da33344e9207ab1091dd30e12e80606b5a8e703"
 MANAGED_PREDECESSOR = "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a"
+MANAGED_WORKER_PREDECESSOR = "889337dfe8aef8e6f5837b5016f132818254b4b45046389d6e291d3327160b63"
+MANAGED_WORKER_PLIST_SHA256 = "5cac7b295fc4cf0c5a2b280c8f3bfd960aafa9973a25fdac1df3adfa8a7bfd86"
 AGENTS = {
     "receiver": (
         "serve",
@@ -45,6 +47,14 @@ WORKER_UPGRADE_FILES = {
     "scripts/audio_worker/outlook_backend.py",
     "scripts/retrace_companion/worker.py",
     "scripts/retrace_companion/repair.py",
+}
+TAIL_RECOVERY_CONTRACTS = {
+    "scripts/audio_worker/contract.py",
+    "scripts/retrace_companion/contract.py",
+}
+TAIL_RECOVERY_FILES = TAIL_RECOVERY_CONTRACTS | {
+    "scripts/retrace_companion/repair.py",
+    "scripts/retrace_companion/worker.py",
 }
 WORKERS = ("audio_worker", "retrace_companion")
 RUNTIME_LOCK = "scripts/audio_worker/runtime-lock.json"
@@ -235,7 +245,9 @@ def check_cache_file(cache, source, raw, mtime):
 def read_release(capsule, *, allow_working=False, installed=False, verify_caches=False):
     private(capsule)
     require(
-        not verify_caches or (installed and capsule.name == MANAGED_PREDECESSOR),
+        not verify_caches or (
+            installed and capsule.name in (MANAGED_PREDECESSOR, MANAGED_WORKER_PREDECESSOR)
+        ),
         "Python caches require the pinned installed predecessor",
     )
     raw = read_release_file(capsule / "manifest.json")
@@ -365,12 +377,20 @@ def installed_configuration(
     return data
 
 
+def verify_package_changes(before, after, allowed, *, required=frozenset(), detail):
+    changed = {name for name in after if after[name] != before.get(name)}
+    require(
+        before.keys() == after.keys() and changed and required <= changed <= allowed,
+        detail,
+    )
+
+
 def prepare_on_host(
     capsule, expected, user, minimum_free=RESERVE, *, predecessor=OLD_RELEASE
 ):
     """Create a new release and save original/proposed service settings. Never touch the running service."""
     require(
-        predecessor in (OLD_RELEASE, MANAGED_PREDECESSOR),
+        predecessor in (OLD_RELEASE, MANAGED_PREDECESSOR, MANAGED_WORKER_PREDECESSOR),
         "Unknown companion release predecessor",
     )
     require(
@@ -385,23 +405,48 @@ def prepare_on_host(
         "Companion recording reserve is low",
     )
     old = releases / predecessor
-    launcher = old / "launcher.py"
-    managed = predecessor == MANAGED_PREDECESSOR
+    managed = predecessor != OLD_RELEASE
+    mixed = predecessor == MANAGED_WORKER_PREDECESSOR
+    agents = MANAGED_AGENTS if managed else AGENTS
+    installed_releases = dict.fromkeys(agents, predecessor)
     scripts = manifest["files"]
     if managed:
         # The fixed directory digest attests the exact earlier manifest and shipped code.
         old_manifest, old_payload = read_release(old, installed=True, verify_caches=True)
         old_scripts = old_manifest["files"]
-        changed = {name for name in scripts if scripts[name] != old_scripts.get(name)}
-        require(
-            scripts.keys() == old_scripts.keys() and changed
-            and changed <= WORKER_UPGRADE_FILES,
-            "Unexpected code changes in the companion worker-only upgrade",
-        )
         launcher_code = old_payload["launcher.py"]
+        if mixed:
+            receiver_manifest, receiver_payload = read_release(
+                releases / MANAGED_PREDECESSOR, installed=True, verify_caches=True
+            )
+            receiver_scripts = receiver_manifest["files"]
+            require(
+                receiver_payload["launcher.py"] == launcher_code
+                and RUNTIME_LOCK in scripts
+                and scripts[RUNTIME_LOCK] == old_scripts.get(RUNTIME_LOCK)
+                and scripts[RUNTIME_LOCK] == receiver_scripts.get(RUNTIME_LOCK),
+                "The companion launcher or locked runtime differs across the mixed releases",
+            )
+            verify_package_changes(
+                receiver_scripts, old_scripts, WORKER_UPGRADE_FILES,
+                detail="Unexpected changes between the installed companion releases",
+            )
+            # The repair code, publisher and both result readers are a single
+            # wire change. An older publisher puts the proof at the wrong level.
+            verify_package_changes(
+                old_scripts, scripts, TAIL_RECOVERY_FILES, required=TAIL_RECOVERY_FILES,
+                detail="Unexpected companion tail-recovery changes or incomplete contract upgrade",
+            )
+            installed_releases["receiver"] = MANAGED_PREDECESSOR
+            agents = MANAGED_AGENTS | {"worker": ("worker", MANAGED_WORKER_PLIST_SHA256)}
+        else:
+            verify_package_changes(
+                old_scripts, scripts, WORKER_UPGRADE_FILES,
+                detail="Unexpected code changes in the companion worker-only upgrade",
+            )
     else:
         private(old)
-        launcher_code = read_release_file(launcher)
+        launcher_code = read_release_file(old / "launcher.py")
         require(
             sha(launcher_code) == OLD_LAUNCHER,
             "The deployed service launcher changed",
@@ -418,11 +463,13 @@ def prepare_on_host(
     )
     identities = {}
     original_python = runtime / "bin/python" if managed else user / "outlook/.venv/bin/python"
-    for suffix, (mode, checksum) in (MANAGED_AGENTS if managed else AGENTS).items():
+    for suffix, (mode, checksum) in agents.items():
         label = "com.retrace.companion-" + suffix
         target = user / "Library/LaunchAgents" / (label + ".plist")
+        installed_release = installed_releases[suffix]
+        installed_launcher = releases / installed_release / "launcher.py"
         original = installed_configuration(
-            target, service, managed_release=predecessor, require_managed=managed
+            target, service, managed_release=installed_release, require_managed=managed
         )
         require(
             sha(original) == checksum,
@@ -433,10 +480,10 @@ def prepare_on_host(
             configuration.get("Label") == label
             and not configuration.get("EnvironmentVariables")
             and configuration.get("ProgramArguments")
-            == [str(original_python), "-I", str(launcher), mode],
+            == [str(original_python), "-I", str(installed_launcher), mode],
             "Unexpected managed service configuration",
         )
-        if managed and suffix == "receiver":
+        if managed and not mixed and suffix == "receiver":
             # Worker-only rollout. Preserve the receiver link, arguments and
             # exact bytes so a manual rollback doesn't restart ingestion.
             identities[target.name] = (original, original)
@@ -499,9 +546,9 @@ def main():
     prepare.add_argument("--expect", required=True)
     prepare.add_argument(
         "--predecessor",
-        choices=(OLD_RELEASE, MANAGED_PREDECESSOR),
+        choices=(OLD_RELEASE, MANAGED_PREDECESSOR, MANAGED_WORKER_PREDECESSOR),
         default=OLD_RELEASE,
-        help="Release whose launch agents are currently installed",
+        help="Release whose worker launch agent is currently installed",
     )
     options = parser.parse_args()
     if options.action == "build":
