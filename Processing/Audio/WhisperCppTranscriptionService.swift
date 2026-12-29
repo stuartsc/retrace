@@ -270,7 +270,8 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         var previousSegmentEnd: Int64 = 0
         let timestampLimit = Int64(samples.count / 160) // native centiseconds at 16 kHz
         let endOfText = whisper_token_eot(ctx)
-        for segment in 0..<whisper_full_n_segments(ctx) {
+        let segmentCount = whisper_full_n_segments(ctx)
+        for segment in 0..<segmentCount {
             guard let nativeText = whisper_full_get_segment_text(ctx, segment) else { continue }
             let text = String(cString: nativeText)
             fullText += text
@@ -286,7 +287,8 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
                 return WordToken(text: String(cString: value), start: data.t0, end: data.t1, confidence: Double(data.p))
             }
             guard let timed = Self.timedWords(text: cleaned, tokens: tokens, start: start, end: end,
-                                              after: previousSegmentEnd, limit: timestampLimit) else {
+                                              after: previousSegmentEnd, limit: timestampLimit,
+                                              finalSampleCount: segment == segmentCount - 1 ? samples.count : nil) else {
                 // Whisper can place a whole segment in decoder padding. Its text
                 // survives, but individual words from that alignment cannot be placed.
                 withheldTiming = true
@@ -394,8 +396,17 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     /// Native times are absolute centiseconds within this recording. If any
     /// lexical token conflicts with its segment, retain the segment as untimed.
     static func timedWords(text: String, tokens: [WordToken], start: Int64, end: Int64,
-                           after previousSegmentEnd: Int64, limit: Int64) -> [TranscriptionWord]? {
-        guard start >= 0, start >= previousSegmentEnd, end > start, end <= limit else { return nil }
+                           after previousSegmentEnd: Int64, limit: Int64,
+                           finalSampleCount: Int? = nil) -> [TranscriptionWord]? {
+        guard start >= 0, start >= previousSegmentEnd, end > start, start < limit else { return nil }
+        if end > limit {
+            // The last segment can end at the next 20 ms decoder boundary.
+            // Every lexical token must still fit within the recorded samples.
+            guard let finalSampleCount, finalSampleCount > 0,
+                  Int64(finalSampleCount / 160) == limit, !finalSampleCount.isMultiple(of: 320),
+                  end == 2 * (Int64(finalSampleCount / 320) + 1) else { return nil }
+        }
+        let tokenLimit = min(end, limit)
         var result: [TranscriptionWord] = []
         var nativeWords: [String] = []
         var word = ""
@@ -423,7 +434,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             let piece = token.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !piece.isEmpty else { continue }
             guard token.start >= lastStart, token.end >= token.start, token.end >= lastEnd,
-                  token.end <= end else { return nil }
+                  token.end <= tokenLimit else { return nil }
             if word.isEmpty { wordStart = token.start }
             word += piece
             lastStart = token.start

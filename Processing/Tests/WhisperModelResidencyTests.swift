@@ -259,6 +259,45 @@ final class WhisperModelResidencyTests: XCTestCase {
         }
     }
 
+    func testNativeLastFrameKeepsOnlyTimesInsideTheRecording() {
+        typealias Token = WhisperCppTranscriptionService.WordToken
+        // Real final frame boundaries from public speech, with invented words.
+        for (samples, segmentEnd, wordEnd) in [(43_040, 270, 268), (100_006, 626, 625), (56_785, 356, 354)] {
+            let last = Int64(wordEnd)
+            let words = WhisperCppTranscriptionService.timedWords(text: "Two notes.", tokens: [
+                Token(text: " Two", start: 0, end: 22, confidence: 0.8),
+                Token(text: " notes", start: 30, end: last, confidence: 0.9),
+                Token(text: ".", start: last, end: last, confidence: 0.95)
+            ], start: 0, end: Int64(segmentEnd), after: 0, limit: Int64(samples / 160), finalSampleCount: samples)
+            XCTAssertEqual(words?.map(\.word), ["Two", "notes."], "Lost timing for \(samples) samples")
+            XCTAssertEqual(words?.map(\.start), [0, 0.30])
+            XCTAssertEqual(words?.map(\.end), [0.22, Double(wordEnd) / 100])
+        }
+    }
+
+    func testRoundingTheLastSegmentCannotGrantTimeToAPaddedToken() {
+        typealias Token = WhisperCppTranscriptionService.WordToken
+        func aligned(_ samples: Int? = 43_040, limit: Int64 = 269, end: Int64 = 270,
+                     wordEnd: Int64 = 268, punctuationEnd: Int64 = 268,
+                     after: Int64 = 0) -> [TranscriptionWord]? {
+            WhisperCppTranscriptionService.timedWords(text: "Two notes.", tokens: [
+                Token(text: " Two", start: 0, end: 22, confidence: 0.8),
+                Token(text: " notes", start: 30, end: wordEnd, confidence: 0.9),
+                Token(text: ".", start: wordEnd, end: punctuationEnd, confidence: 0.95)
+            ], start: 0, end: end, after: after, limit: limit, finalSampleCount: samples)
+        }
+        XCTAssertNotNil(aligned())
+        XCTAssertNil(aligned(nil), "Earlier segments have no rounding allowance")
+        XCTAssertNil(aligned(-1))
+        XCTAssertNil(aligned(43_200), "Inconsistent sample count and recording limit")
+        XCTAssertNil(aligned(42_880, limit: 268), "An exact frame has no remainder")
+        XCTAssertNil(aligned(end: 271), "The next frame boundary is the only acceptable excess")
+        XCTAssertNil(aligned(end: 272))
+        XCTAssertNil(aligned(wordEnd: 270, punctuationEnd: 270))
+        XCTAssertNil(aligned(punctuationEnd: 270), "Punctuation cannot extend a valid word past the recording")
+        XCTAssertNil(aligned(after: 1), "A final segment must still follow its predecessor")
+    }
+
     func testUnsupportedSegmentOrLexicalTokenWithholdsTheWholeAlignment() {
         typealias Token = WhisperCppTranscriptionService.WordToken
         let first = Token(text: " The", start: 758, end: 855, confidence: 0.7)
