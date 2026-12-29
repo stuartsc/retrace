@@ -1,8 +1,15 @@
 # Updates and changelog
 
-Last updated 28 December 2026.
+Last updated 29 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Unreleased · 29 December 2026
+
+- Check recent speech before older repairs, including recordings whose original draft survived a rejected replacement. Keep the checked outcome separate from a wording change. Reject proposed changes that lose critical wording, quantities or repetition. Context comes from verified nearby recordings on the same track.
+- Give **Process now** a bounded turn on recent quality and context work before historical backfill. Report retained wording, interruptions and errors. **Live → Details** explains the current wait for local review when the scheduler has a request.
+- Keep speech input in order during native start-up. Use one early preview for new speech without letting a speculative fragment become saved history. Check the graphics backend before allocating an accelerated model and measure host recovery from regular CPU samples.
+- Add [repeatable operator checks](scripts/product_quality/README.md) for the running build, recording and review queues, resource pressure and replay failures. See the [verification journal](docs/transcription-handoff-20261229.md) for deployment and acceptance limits.
 
 ## Unreleased · 28 December 2026
 

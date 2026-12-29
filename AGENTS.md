@@ -1,6 +1,6 @@
 # Retrace - Agent Guide
 
-For the recent-speech and repair scheduling changes, read the [23 December checkpoint](docs/transcription-handoff-20261223.md). Treat a review attempt, a retained draft, a published revision and measured accuracy as separate outcomes.
+For transcription, read the [29 December handoff](docs/transcription-handoff-20261229.md) and the [operator checks](scripts/product_quality/README.md). The [23 December checkpoint](docs/transcription-handoff-20261223.md) describes the preceding scheduling work. Treat a review attempt, a retained draft, a published revision and measured accuracy as separate outcomes.
 
 ## Codex model choices
 
