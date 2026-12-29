@@ -121,6 +121,35 @@ class CompanionReleaseTests(TestCase):
             {path for path in newer if older[path] != newer[path]}, release.TAIL_RECOVERY_FILES
         )
 
+    def test_frozen_worker_priority_release_has_the_installed_payload(self):
+        predecessor_commit = "c7e430b8f1518a62ff361eff5d0804e9ed86be9d"
+        priority_commit = "ab591ec2dbd442f0455010c65f9124805fa1f33d"
+        if not all(self.has_commit(commit) for commit in (predecessor_commit, priority_commit)):
+            self.skipTest("The shallow checkout omits the frozen worker priority commits")
+        predecessor = release.stage(self.repo, self.output, predecessor_commit)
+        candidate = release.stage(self.repo, self.output, priority_commit)
+        self.assertEqual(predecessor.name, release.MANAGED_WORKER_PRIORITY_PREDECESSOR)
+        self.assertEqual(candidate.name, release.WORKER_PRIORITY_RELEASE)
+        self.assertEqual(priority_commit, release.WORKER_PRIORITY_COMMIT)
+        self.assertNotEqual(candidate.name, predecessor.name)
+        self.assertEqual(release.validate(candidate)["files"], release.validate(predecessor)["files"])
+
+    def test_prepare_parser_accepts_the_worker_priority_predecessor(self):
+        capsule = self.output / release.WORKER_PRIORITY_RELEASE
+        with (
+            patch("sys.argv", [
+                "stage_companion.py", "prepare", "--capsule", str(capsule), "--expect", capsule.name,
+                "--predecessor", release.MANAGED_WORKER_PRIORITY_PREDECESSOR,
+            ]),
+            patch.object(Path, "home", return_value=self.root),
+            patch.object(release, "prepare_on_host") as prepare,
+            patch("builtins.print"),
+        ):
+            release.main()
+        prepare.assert_called_once_with(
+            capsule, capsule.name, self.root, predecessor=release.MANAGED_WORKER_PRIORITY_PREDECESSOR,
+        )
+
     def test_working_capsule_detects_changed_payload_and_fences_production(self):
         capsule = release.stage(self.repo, self.output, None, working=True)
         with self.assertRaisesRegex(ValueError, "frozen"):
@@ -436,11 +465,11 @@ class ManagedCompanionReleaseTests(TestCase):
         path.mkdir(parents=True, mode=0o700)
         return path
 
-    def capsule(self, parent, files, *, installed=False, provisional=False):
+    def capsule(self, parent, files, *, installed=False, provisional=False, commit=None):
         data = release.encoded(
             {
                 "version": 1,
-                "commit": ("1" if installed else "2") * 40,
+                "commit": commit or ("1" if installed else "2") * 40,
                 "provisional": provisional,
                 "originalLauncherSHA256": release.sha(self.launcher),
                 "files": {name: release.sha(content) for name, content in files.items()},
@@ -492,6 +521,29 @@ class ManagedCompanionReleaseTests(TestCase):
             override.start()
             self.addCleanup(override.stop)
         return predecessor
+
+    def configure_worker_priority_predecessor(self):
+        files = self.tail_recovery_files | self.remote_speech_retry_changes
+        predecessor = self.capsule(self.releases, files, installed=True)
+        launchd = self.directory(self.launchd.parent / predecessor.name)
+        pins = {}
+        for suffix, mode in (("receiver", "serve"), ("worker", "worker")):
+            self.point_agent_at_release(suffix, launchd)
+            managed = launchd / f"com.retrace.companion-{suffix}.plist"
+            configuration = plistlib.loads(managed.read_bytes())
+            if suffix == "worker":
+                configuration.update(ProcessType="Background", Nice=10, LowPriorityIO=True)
+            data = plistlib.dumps(configuration) + b"\n"
+            managed.write_bytes(data)
+            pins[suffix] = (mode, release.sha(data))
+        for name, value in {
+            "MANAGED_WORKER_PRIORITY_PREDECESSOR": predecessor.name,
+            "MANAGED_WORKER_PRIORITY_AGENTS": pins,
+        }.items():
+            override = patch.object(release, name, value)
+            override.start()
+            self.addCleanup(override.stop)
+        return predecessor, files
 
     def point_agent_at_release(self, suffix, launchd):
         active = self.agents / f"com.retrace.companion-{suffix}.plist"
@@ -787,6 +839,99 @@ class ManagedCompanionReleaseTests(TestCase):
         launcher.write_bytes(b"# changed launcher\n")
         with self.assertRaisesRegex(ValueError, "differ"):
             self.prepare(candidate, predecessor.name)
+        self.assert_unpublished(predecessor)
+
+    def test_worker_priority_changes_only_worker_arguments_and_process_type(self):
+        predecessor, files = self.configure_worker_priority_predecessor()
+        cache = self.cache(predecessor, self.execution)
+        cached = cache.read_bytes()
+        agents = {agent: (agent.readlink(), agent.read_bytes()) for agent in self.agents.iterdir()}
+        candidate = self.capsule(self.output, files, commit=release.WORKER_PRIORITY_COMMIT)
+        with patch.object(release, "WORKER_PRIORITY_RELEASE", candidate.name):
+            receipt = self.prepare(candidate, predecessor.name)
+            self.assertEqual(self.prepare(candidate, predecessor.name), receipt)
+        ready = self.releases / candidate.name
+        self.assertEqual(
+            release.read_release(ready, installed=True)[1],
+            files | {"launcher.py": self.launcher, "manifest.json": (candidate / "manifest.json").read_bytes()},
+        )
+        self.assertEqual(cache.read_bytes(), cached)
+        self.assertEqual(list(ready.rglob("__pycache__")), [])
+        for agent, (target, original) in agents.items():
+            self.assertEqual(agent.readlink(), target)
+            self.assertEqual(agent.read_bytes(), original)
+            self.assertEqual((receipt / "original" / agent.name).read_bytes(), original)
+            proposed = (receipt / "proposed" / agent.name).read_bytes()
+            if agent.name.endswith("-receiver.plist"):
+                self.assertEqual(proposed, original)
+            else:
+                expected = plistlib.loads(original)
+                expected["ProcessType"] = "Standard"
+                expected["ProgramArguments"] = [
+                    "/usr/sbin/taskpolicy", "-c", "utility", "-d", "throttle",
+                    str(self.python), "-I", str(ready / "launcher.py"), "worker",
+                ]
+                self.assertEqual(plistlib.loads(proposed), expected)
+
+    def test_worker_priority_refuses_an_unpinned_or_reused_release(self):
+        predecessor, files = self.configure_worker_priority_predecessor()
+        candidate = self.capsule(self.output, files, commit=release.WORKER_PRIORITY_COMMIT)
+        with self.assertRaisesRegex(ValueError, "frozen worker priority release"):
+            self.prepare(candidate, predecessor.name)
+        for wrong_commit in ("1" * 40, "3" * 40):
+            with self.subTest(commit=wrong_commit):
+                candidate = self.capsule(self.output, files, commit=wrong_commit)
+                with (
+                    patch.object(release, "WORKER_PRIORITY_RELEASE", candidate.name),
+                    self.assertRaisesRegex(ValueError, "frozen worker priority release"),
+                ):
+                    self.prepare(candidate, predecessor.name)
+        self.assert_unpublished(predecessor)
+
+    def test_worker_priority_refuses_any_payload_change(self):
+        predecessor, files = self.configure_worker_priority_predecessor()
+        variations = (
+            files | {self.worker: b"changed worker"},
+            files | {self.server: b"changed receiver"},
+            files | {self.lock: b"changed runtime lock"},
+            files | {"scripts/audio_worker/extra.py": b"extra module"},
+            {name: data for name, data in files.items() if name != self.execution},
+        )
+        for variant in variations:
+            candidate = self.capsule(self.output, variant, commit=release.WORKER_PRIORITY_COMMIT)
+            with (
+                patch.object(release, "WORKER_PRIORITY_RELEASE", candidate.name),
+                self.assertRaisesRegex(ValueError, "preserve the installed companion payload"),
+            ):
+                self.prepare(candidate, predecessor.name)
+        self.assert_unpublished(predecessor)
+
+    def test_worker_priority_refuses_drift_in_both_services_and_original_launcher(self):
+        predecessor, files = self.configure_worker_priority_predecessor()
+        candidate = self.capsule(self.output, files, commit=release.WORKER_PRIORITY_COMMIT)
+        with patch.object(release, "WORKER_PRIORITY_RELEASE", candidate.name):
+            for agent in self.agents.iterdir():
+                with self.subTest(agent=agent.name):
+                    linked = agent.readlink()
+                    data = linked.read_bytes()
+                    agent.unlink()
+                    agent.symlink_to(self.launchd / agent.name)
+                    with self.assertRaisesRegex(ValueError, "Unexpected launch agent link"):
+                        self.prepare(candidate, predecessor.name)
+                    agent.unlink()
+                    agent.symlink_to(linked)
+                    linked.write_bytes(data + b"\n")
+                    with self.assertRaisesRegex(ValueError, "since the read-only inventory"):
+                        self.prepare(candidate, predecessor.name)
+                    linked.write_bytes(data)
+            launcher = predecessor / "launcher.py"
+            launcher.write_bytes(b"# changed launcher\n")
+            with self.assertRaisesRegex(ValueError, "differ"):
+                self.prepare(candidate, predecessor.name)
+            launcher.write_bytes(self.launcher)
+            (self.runtime / ".retrace-ready").write_text("wrong\n")
+            with self.assertRaisesRegex(ValueError, "locked runtime"):
+                self.prepare(candidate, predecessor.name)
         self.assert_unpublished(predecessor)
 
     def test_unknown_predecessor_and_provisional_candidate_are_refused(self):

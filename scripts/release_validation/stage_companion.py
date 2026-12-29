@@ -27,6 +27,9 @@ MANAGED_PREDECESSOR = "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7
 MANAGED_WORKER_PREDECESSOR = "889337dfe8aef8e6f5837b5016f132818254b4b45046389d6e291d3327160b63"
 MANAGED_WORKER_PLIST_SHA256 = "5cac7b295fc4cf0c5a2b280c8f3bfd960aafa9973a25fdac1df3adfa8a7bfd86"
 MANAGED_TAIL_RECOVERY_PREDECESSOR = "c7414786fe0ab65ed48e49540970bd559e9da14e66d9d5a4dd04cfde0c63ea95"
+MANAGED_WORKER_PRIORITY_PREDECESSOR = "1c1727981f9aae659601cf1ac9f9964b0a7aaa4cf0867a4c3181673468e5d66e"
+WORKER_PRIORITY_COMMIT = "ab591ec2dbd442f0455010c65f9124805fa1f33d"
+WORKER_PRIORITY_RELEASE = "ae173a1eb8ff13298279488ad93986e25dc81791f8f6a891be0fdb8723453ab5"
 AGENTS = {
     "receiver": (
         "serve",
@@ -55,6 +58,16 @@ MANAGED_TAIL_RECOVERY_AGENTS = {
     "worker": (
         "worker",
         "063fdc8169a5f64c6ff7f6c2322759c06d9340d375c3a18e3099dafa2eb0e10e",
+    ),
+}
+MANAGED_WORKER_PRIORITY_AGENTS = {
+    "receiver": (
+        "serve",
+        "177cf56eeff9537a71ed4194b50a6a73939a075b6dd26b79a56602e63432bf9c",
+    ),
+    "worker": (
+        "worker",
+        "bbca28bc49d6608663b9e97defab081cddc87e8171584893526ce0a2fdde7d53",
     ),
 }
 WORKER_UPGRADE_FILES = {
@@ -313,6 +326,7 @@ def read_release(capsule, *, allow_working=False, installed=False, verify_caches
                 MANAGED_PREDECESSOR,
                 MANAGED_WORKER_PREDECESSOR,
                 MANAGED_TAIL_RECOVERY_PREDECESSOR,
+                MANAGED_WORKER_PRIORITY_PREDECESSOR,
             )
         ),
         "Python caches require the pinned installed predecessor",
@@ -462,6 +476,7 @@ def prepare_on_host(
             MANAGED_PREDECESSOR,
             MANAGED_WORKER_PREDECESSOR,
             MANAGED_TAIL_RECOVERY_PREDECESSOR,
+            MANAGED_WORKER_PRIORITY_PREDECESSOR,
         ),
         "Unknown companion release predecessor",
     )
@@ -470,6 +485,13 @@ def prepare_on_host(
         "Expected capsule digest required",
     )
     manifest, payload = read_release(capsule)
+    worker_priority = predecessor == MANAGED_WORKER_PRIORITY_PREDECESSOR
+    if worker_priority:
+        require(
+            expected != predecessor and expected == WORKER_PRIORITY_RELEASE
+            and manifest["commit"] == WORKER_PRIORITY_COMMIT,
+            "Expected the frozen worker priority release",
+        )
     service = private(user / "retrace-services/companion")
     releases, receipts = private(service / "releases"), private(service / "receipts")
     require(
@@ -521,6 +543,12 @@ def prepare_on_host(
                 detail="Unexpected companion remote-speech retry changes or incomplete upgrade",
             )
             agents = MANAGED_TAIL_RECOVERY_AGENTS
+        elif worker_priority:
+            require(
+                RUNTIME_LOCK in scripts and scripts == old_scripts,
+                "The worker priority release must preserve the installed companion payload",
+            )
+            agents = MANAGED_WORKER_PRIORITY_AGENTS
         else:
             verify_package_changes(
                 old_scripts, scripts, WORKER_UPGRADE_FILES,
@@ -565,17 +593,26 @@ def prepare_on_host(
             == [str(original_python), "-I", str(installed_launcher), mode],
             "Unexpected managed service configuration",
         )
-        if predecessor == MANAGED_PREDECESSOR and suffix == "receiver":
+        if suffix == "receiver" and (predecessor == MANAGED_PREDECESSOR or worker_priority):
             # Worker-only rollout. Preserve the receiver link, arguments and
             # exact bytes so a manual rollback doesn't restart ingestion.
             identities[target.name] = (original, original)
             continue
-        configuration["ProgramArguments"] = [
+        arguments = [
             str(runtime / "bin/python"),
             "-I",
             str(releases / expected / "launcher.py"),
             mode,
         ]
+        if worker_priority:
+            require(
+                "Program" not in configuration and configuration.get("ProcessType") == "Background"
+                and configuration.get("Nice") == 10 and configuration.get("LowPriorityIO") is True,
+                "Unexpected installed worker scheduling configuration",
+            )
+            configuration["ProcessType"] = "Standard"
+            arguments = ["/usr/sbin/taskpolicy", "-c", "utility", "-d", "throttle", *arguments]
+        configuration["ProgramArguments"] = arguments
         identities[target.name] = (original, plistlib.dumps(configuration))
     release = releases / expected
     # A retry verifies previous bytes. Existing directories are never overwritten.
@@ -633,6 +670,7 @@ def main():
             MANAGED_PREDECESSOR,
             MANAGED_WORKER_PREDECESSOR,
             MANAGED_TAIL_RECOVERY_PREDECESSOR,
+            MANAGED_WORKER_PRIORITY_PREDECESSOR,
         ),
         default=OLD_RELEASE,
         help="Release whose worker launch agent is currently installed",
