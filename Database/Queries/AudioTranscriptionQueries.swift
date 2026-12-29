@@ -1731,6 +1731,7 @@ public actor AudioTranscriptionQueries {
         case speech(excluding: [Int64])
         case oldestRepair(after: (startTimeMilliseconds: Int64, id: Int64)?)
         case recentRepair(before: (startTimeMilliseconds: Int64, id: Int64)?, now: Date)
+        case reservedRepair(id: Int64)
     }
 
     /// Keep automatic selection and the oldest-speech page cursor on one reader.
@@ -1750,6 +1751,8 @@ public actor AudioTranscriptionQueries {
                 return try getOldestRepairBatch(after: after)
             case let .recentRepair(before, now):
                 return try getNewestRepairBatch(before: before, recentAt: now)
+            case let .reservedRepair(id):
+                return try selectAutomaticBatch(status: "needs_repair", newestFirst: true, matching: id)
             }
         } catch let error as DatabaseError {
             let code = sqlite3_errcode(db) & 0xff
