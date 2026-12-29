@@ -95,6 +95,89 @@ final class InstalledManualRefinementTests: XCTestCase {
         XCTAssertEqual(result.deferred, 0)
     }
 
+    func testExplicitContextReviewContinuesAfterAnOverlapOnlyTurn() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("manual-context-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let database = DatabaseManager(databasePath: root.appendingPathComponent("private.sqlite").path)
+        addTeardownBlock {
+            try await database.close()
+            try FileManager.default.removeItem(at: root)
+        }
+        try await database.initialize()
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let samples = (0..<16_000).map { index in
+            Int16(sin(2 * Double.pi * 220 * Double(index) / 16_000) * 1_000)
+        }
+        let pcm = samples.withUnsafeBytes { Data($0) }
+        let cutoff = Date(timeIntervalSince1970: 1_700_000_000)
+        var overlapRows: [AudioTranscription] = []
+        var independentRow: AudioTranscription?
+        for index in 0..<4 {
+            // Recent review takes the two newest recordings, then the oldest.
+            // Put independent context on the remaining recording.
+            let independent = index == 1
+            let start = cutoff.addingTimeInterval(Double(30 + 60 * index))
+            let preceding = start.addingTimeInterval(-10)
+            let saved = try await writer.writeFullBatch(audioData: pcm, timestamp: start, source: .system)
+            let nearby = try await writer.writeFullBatch(audioData: pcm, timestamp: preceding, source: .system)
+            _ = try await queries.insertTranscription(sessionID: nil,
+                text: independent ? Self.neighbour : Self.original, startTime: preceding,
+                endTime: preceding.addingTimeInterval(1), source: .system, confidence: nil, words: [],
+                audioPath: nearby.filePath, batchAudioPath: nearby.filePath)
+            _ = try await queries.insertTranscription(sessionID: nil, text: Self.original,
+                startTime: start, endTime: start.addingTimeInterval(1), source: .system, confidence: 0.5, words: [],
+                audioPath: saved.filePath, batchAudioPath: saved.filePath)
+            let id = try await queries.insertTranscription(sessionID: nil, text: Self.original,
+                startTime: start, endTime: start.addingTimeInterval(1), source: .system, confidence: 0.5, words: [],
+                audioPath: saved.filePath, transcriptionPass: 2, batchAudioPath: saved.filePath)
+            let entry = try await queries.getContextEntry(id: id)
+            let row = try XCTUnwrap(entry)
+            if independent {
+                independentRow = row
+            } else {
+                overlapRows.append(row)
+            }
+        }
+        let independent = try XCTUnwrap(independentRow)
+        let expectedPath = try XCTUnwrap(independent.batchAudioPath)
+        let storeID = try await database.activityStoreID()
+        let frames = Int64(samples.count)
+        let reader = AudioRefinementMediaReader { path, source in
+            guard path == expectedPath, source == .system else { throw CocoaError(.fileReadNoSuchFile) }
+            let bytes = try Data(contentsOf: root.appendingPathComponent(path))
+            let manifest = AudioMediaManifest(nativeStoreID: storeID, source: source, relativePath: path,
+                sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+                frameCount: frames, sourceRanges: [])
+            return (manifest, bytes)
+        }
+        let model = ManualRefinementTranscriber()
+        let context = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: reader)
+        let reviews = ManualTranscriptReviews(quality: nil, context: context, recentSince: cutoff,
+            qualityLimit: 0, contextLimit: 1)
+        await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            await reviews.runTurns(upTo: 3)
+        }
+
+        let result = await reviews.result(backfill: nil)
+        let calls = await model.calls
+        XCTAssertEqual(result.reviewAttempted, 1)
+        XCTAssertEqual(result.skipped, 3)
+        XCTAssertEqual(result.retained, 1)
+        XCTAssertEqual(result.failed, 0)
+        XCTAssertEqual(result.deferred, 0)
+        XCTAssertEqual(calls, [Self.neighbour])
+        let reviewed = try await queries.getContextEntry(id: independent.id)
+        XCTAssertEqual(reviewed?.text, independent.text)
+        XCTAssertTrue(reviewed?.qualityFlags?.contains(AudioPreparationMetadata.wordReview) == true)
+        for original in overlapRows {
+            let unchanged = try await queries.getContextEntry(id: original.id)
+            XCTAssertEqual(unchanged, original)
+        }
+    }
+
     func testSelectionFailureIsReportedOnceWithoutUsingAReviewSlot() async throws {
         let failedReader: AutomaticAudioReviewReader = { throw CocoaError(.fileReadCorruptFile) }
         let fixture = try await makeFixture(installReviews: true, qualityReader: failedReader)
