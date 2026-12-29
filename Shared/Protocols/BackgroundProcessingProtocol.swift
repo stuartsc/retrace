@@ -41,12 +41,16 @@ public protocol BackgroundProcessingProtocol: Sendable {
     func acquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit
     /// Optional work may skip model enrichment without delaying an explicit UI request.
     func tryAcquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit?
+    /// True only during the extra rest imposed on a paced recording.
+    /// A selection hint, never a substitute for acquiring a permit.
+    func isRestingPacedTranscription(_ kind: BackgroundProcessingKind) async -> Bool
     func release(_ permit: BackgroundProcessingPermit) async
     /// Whether finished work may start another small piece on the same permit instead of releasing it.
     func mayContinue(_ permit: BackgroundProcessingPermit) async -> Bool
 }
 
 public extension BackgroundProcessingProtocol {
+    func isRestingPacedTranscription(_ kind: BackgroundProcessingKind) async -> Bool { false }
     func tryAcquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit? { nil }
     func mayContinue(_ permit: BackgroundProcessingPermit) async -> Bool { false }
 }

@@ -243,6 +243,12 @@ public actor AudioProcessingManager {
     private var consecutiveRecentAutomaticAttempts = 0
     private var preferSpeechOnOldestTurn = true
     private var freshArrivalPending = false
+    // A new saved batch can pass an owed recording once. Repeated saves
+    // alone must not keep cancelling it. Real live speech and all governor
+    // cancellations remain independent of this queue ordering decision.
+    private enum SavedArrivalPolicy { case ordinary, yieldReservation, keepReservation }
+    private var savedArrivalPolicy: SavedArrivalPolicy = .ordinary
+    private var reservationOvertaken = false
     public private(set) var preparationStatus: AudioPreparationStatus?
     private var nextPreparationStatusRead = ContinuousClock.now
     public private(set) var isTranscribing = false
@@ -850,6 +856,10 @@ public actor AudioProcessingManager {
         mediaRetryWait?.cancel()
         if governor != nil, persistedBatch.pendingRecord != nil {
             // The legacy SQLite pending row is the queue. No deferred PCM or metadata array.
+            guard savedArrivalPolicy != .keepReservation else { return }
+            if savedArrivalPolicy == .yieldReservation, persistedBatch.hasSpeechPriority {
+                reservationOvertaken = true
+            }
             if admissionKind == .ambientSpeech ||
                 (admissionKind?.isPacedTranscription == true && persistedBatch.hasSpeechPriority) {
                 freshArrivalPending = freshArrivalPending || persistedBatch.hasSpeechPriority
@@ -916,6 +926,7 @@ public actor AudioProcessingManager {
             var fresh: UntranscribedBatch?
             var kind: BackgroundProcessingKind
             var recentRepair = false
+            var reservationResting = false
             var divertedPermit: BackgroundProcessingPermit?
             do {
                 let deferred = deferredMediaIDs()
@@ -936,6 +947,15 @@ public actor AudioProcessingManager {
                     }
                 } else {
                     kind = .ambientSpeech
+                }
+                // Never hold newly saved speech behind the extra 30–90 s
+                // cooldown for older audio. Keep the debt until a real attempt.
+                if !preferRecent, kind.isPacedTranscription, reservationOvertaken {
+                    reservationResting = await governor.isRestingPacedTranscription(kind)
+                    if reservationResting, let currentSpeech {
+                        fresh = currentSpeech
+                        kind = .freshTranscription
+                    }
                 }
                 let repairDue: Bool
                 if fresh == nil {
@@ -990,6 +1010,14 @@ public actor AudioProcessingManager {
                 await publication.value
                 continue // Reread status; a native draft now belongs to repair.
             }
+            // A reserved selection may have advanced past a whole quiet page.
+            // Keep the chosen identity with this permit request and revalidate
+            // it against current privacy, media and priority before inference.
+            let reserved = !preferRecent && kind.isPacedTranscription && !recentRepair ? fresh : nil
+            if reserved != nil {
+                savedArrivalPolicy = reservationOvertaken && !reservationResting ? .keepReservation : .yieldReservation
+            }
+            defer { savedArrivalPolicy = .ordinary }
             let permit: BackgroundProcessingPermit
             if let divertedPermit {
                 permit = divertedPermit
@@ -1023,10 +1051,7 @@ public actor AudioProcessingManager {
             activeAutomaticPermit = permit
             activeAutomaticKind = kind
             let wasDiverted = divertedPermit != nil
-            // A reserved selection may have advanced past a whole quiet page.
-            // Keep the chosen identity with this permit request, never on the
-            // shared reader where another call could consume it.
-            let reserved = !preferRecent && kind.isPacedTranscription && !recentRepair ? fresh : nil
+            if reserved != nil, reservationOvertaken { savedArrivalPolicy = .keepReservation }
             var retryDelay: Duration?
             var wasEmpty = false
             var readingQueue = true
@@ -1105,6 +1130,7 @@ public actor AudioProcessingManager {
                                 consecutiveRecentAutomaticAttempts = min(3, consecutiveRecentAutomaticAttempts + 1)
                             } else {
                                 consecutiveRecentAutomaticAttempts = 0
+                                reservationOvertaken = false
                                 preferSpeechOnOldestTurn.toggle()
                             }
                         }

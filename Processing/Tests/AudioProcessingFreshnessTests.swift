@@ -170,6 +170,113 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertTrue(remaining.isEmpty)
     }
 
+    func testFurtherSavedSpeechPreservesOwedAdmissionAndInferenceAfterTheFirstOvertake() async throws {
+        try await assertOwedSpeechTurnSurvivesFurtherArrivals(allowFreshDuringRest: false)
+    }
+
+    func testFreshSpeechCanProceedDuringPacedRestWithoutExtendingTheOwedTurnAfterRest() async throws {
+        try await assertOwedSpeechTurnSurvivesFurtherArrivals(allowFreshDuringRest: true)
+    }
+
+    private func assertOwedSpeechTurnSurvivesFurtherArrivals(allowFreshDuringRest: Bool) async throws {
+        let now = Date()
+        let oldID = try await seed(at: now.addingTimeInterval(-3_600))
+        for seconds in [180.0, 240.0, 300.0] { _ = try await seed(at: now.addingTimeInterval(-seconds)) }
+        let initialRows = try await queries.getUntranscribedBatches(limit: 10)
+        let old = try XCTUnwrap(initialRows.first { $0.id == oldID })
+        let service = FreshnessTestTranscriber()
+        let governor = FreshnessTestGovernor()
+        let input = AcknowledgedFreshnessCapture()
+        let manager = AudioProcessingManager(transcriptionService: service, transcriptionQueries: queries,
+            audioWriter: AudioSegmentWriter(storageRoot: root), governor: governor,
+            config: .init(minimumConfidence: 0, maxQueuedLiveTranscriptionBatches: 1))
+        let stream = AsyncStream<CapturedAudio>(unfolding: { await input.next() })
+        let task = Task { await manager.startProcessing(audioStream: stream) }
+        addTeardownBlock {
+            await service.allowCompletion()
+            await input.finish()
+            await manager.stopProcessing()
+            await task.value
+        }
+
+        for _ in 0..<3 { await governor.grantOne() }
+        var requests: [BackgroundProcessingKind] = [.recentTranscription, .recentTranscription,
+            .recentTranscription, .overdueTranscription]
+        await assertRequests(requests, from: governor)
+
+        let speech = try paddedSpeechPCM()
+        _ = try await saveFreshSpeech(speech, through: input)
+        requests.append(.freshTranscription)
+        await assertRequests(requests, from: governor)
+        await governor.setRestingPacedTranscription(allowFreshDuringRest)
+        await governor.grantOne()
+        requests.append(.overdueTranscription)
+        await assertRequests(requests, from: governor)
+
+        if allowFreshDuringRest {
+            _ = try await saveFreshSpeech(speech, through: input)
+            requests.append(.freshTranscription)
+            await assertRequests(requests, from: governor)
+            await governor.setRestingPacedTranscription(false)
+            await governor.grantOne()
+            requests.append(.overdueTranscription)
+            await assertRequests(requests, from: governor)
+        }
+
+        let beforeOwedAdmission = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(beforeOwedAdmission.map(\.id), [oldID])
+        let queued = try await saveFreshSpeech(speech, through: input)
+        let pendingWhileWaiting = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(pendingWhileWaiting.map(\.id), [oldID, queued.id])
+
+        await service.holdCompletion()
+        await governor.grantOne()
+        let completedBeforeOldest = allowFreshDuringRest ? 5 : 4
+        let entered = await eventually { await service.callCount == completedBeforeOldest + 1 }
+        XCTAssertTrue(entered, "The original overdue admission must reach inference")
+        let requestsWhileRunning = await governor.requestedKinds
+        XCTAssertEqual(requestsWhileRunning, requests, "Newly saved speech must not replace the owed admission request")
+
+        let queuedDuringInference = try await saveFreshSpeech(speech, through: input, excluding: [queued.id])
+        let cancelled = await governor.currentPermitCancelled
+        XCTAssertEqual(cancelled, false, "Another durable speech arrival must not revoke the owed running inference")
+
+        await service.allowCompletion()
+        requests.append(.freshTranscription)
+        await assertRequests(requests, from: governor)
+        let pendingAfterOldest = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(pendingAfterOldest.map(\.id), [queued.id, queuedDuringInference.id])
+        let committed = try await queries.getContextBatchEntries(batchAudioPath: old.audioPath)
+        XCTAssertEqual(committed.map(\.text), ["The invoice total is twelve dollars."])
+
+        await governor.grantOne()
+        let checkedNewSpeech = await eventually { await governor.releaseCount == completedBeforeOldest + 2 }
+        XCTAssertTrue(checkedNewSpeech)
+        let pendingAfterFresh = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(pendingAfterFresh.map(\.id), [queuedDuringInference.id], "Fresh speech should resume in capture order")
+    }
+
+    private func assertRequests(_ expected: [BackgroundProcessingKind], from governor: FreshnessTestGovernor,
+                                file: StaticString = #filePath, line: UInt = #line) async {
+        let reached = await eventually { await governor.requestedKinds.count >= expected.count }
+        XCTAssertTrue(reached, "Expected the next admission request", file: file, line: line)
+        let requests = await governor.requestedKinds
+        XCTAssertEqual(requests, expected, file: file, line: line)
+    }
+
+    private func saveFreshSpeech(_ speech: Data, through input: AcknowledgedFreshnessCapture,
+                                 excluding: [Int64] = []) async throws -> UntranscribedBatch {
+        let accepted = expectation(description: "Capture finished writing and queuing this input packet")
+        let duration = Double(speech.count) / 32_000
+        await input.send(.init(timestamp: Date().addingTimeInterval(-duration), audioData: speech,
+            duration: duration, source: .microphone), thenFulfill: accepted)
+        await fulfillment(of: [accepted], timeout: 5)
+        let pending = try await queries.getFreshPendingBatch(excluding: excluding)
+        let saved = try XCTUnwrap(pending, "The capture must produce a durable row eligible for fresh speech")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(saved.audioPath).path))
+        return saved
+    }
+
     func testNewSpeechCancelsRunningOverdueInferenceAndJoinsNativeExitBeforeFreshWork() async throws {
         try await assertSpeechCancelsRunningOverdueInferenceAndJoinsNativeExitBeforeFreshWork(speech: paddedSpeechPCM())
     }
@@ -1072,6 +1179,50 @@ private struct FreshnessTestRun {
     let continuation: AsyncStream<CapturedAudio>.Continuation
 }
 
+/// Capture requests the next packet only after the previous packet's accepted write has joined.
+private actor AcknowledgedFreshnessCapture {
+    private struct Packet {
+        let audio: CapturedAudio
+        let accepted: XCTestExpectation
+    }
+
+    private var queued: Packet?
+    private var waiting: CheckedContinuation<Packet?, Never>?
+    private var lastAccepted: XCTestExpectation?
+    private var finished = false
+
+    func send(_ audio: CapturedAudio, thenFulfill accepted: XCTestExpectation) {
+        let packet = Packet(audio: audio, accepted: accepted)
+        if let waiting {
+            self.waiting = nil
+            waiting.resume(returning: packet)
+        } else {
+            queued = packet
+        }
+    }
+
+    func next() async -> CapturedAudio? {
+        lastAccepted?.fulfill()
+        let packet: Packet?
+        if let queued {
+            self.queued = nil
+            packet = queued
+        } else if finished {
+            packet = nil
+        } else {
+            packet = await withCheckedContinuation { waiting = $0 }
+        }
+        lastAccepted = packet?.accepted
+        return packet?.audio
+    }
+
+    func finish() {
+        finished = true
+        waiting?.resume(returning: nil)
+        waiting = nil
+    }
+}
+
 private actor FreshnessTestGovernor: BackgroundProcessingProtocol {
     private var grants = 0
     private var current: BackgroundProcessingPermit?
@@ -1080,6 +1231,13 @@ private actor FreshnessTestGovernor: BackgroundProcessingProtocol {
     private(set) var peakActivePermits = 0
     private(set) var lastReleasedCancellation = false
     private(set) var requestedKinds: [BackgroundProcessingKind] = []
+    var currentPermitCancelled: Bool? { current?.cancellation.isCancelled }
+    private var restingPacedTranscription = false
+
+    func setRestingPacedTranscription(_ value: Bool) { restingPacedTranscription = value }
+    func isRestingPacedTranscription(_ kind: BackgroundProcessingKind) async -> Bool {
+        restingPacedTranscription && kind.isPacedTranscription
+    }
 
     func acquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit {
         requestCount += 1
