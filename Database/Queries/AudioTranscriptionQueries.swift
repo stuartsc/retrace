@@ -2969,6 +2969,7 @@ public actor AudioTranscriptionQueries {
             if pair == nil {
                 let combined = part + " " + newest
                 if !AudioRefinementHint.independentContext(combined, saved: saved).isEmpty { return combined }
+                if AudioRefinementHint.canUseNewerRow(older: part, newer: newest, saved: saved) { return newest }
                 pair = combined
             } else if !AudioRefinementHint.independentContext(part, saved: saved).isEmpty {
                 // Two overlap-only rows can mask real earlier speech. Use a

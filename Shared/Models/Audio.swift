@@ -78,6 +78,23 @@ public enum AudioRefinementHint {
         value.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
     }
 
+    /// A repeated older row may be followed by a useful newer sentence, or
+    /// just by the last few words of that same repeat. Any four-word match
+    /// spanning the join lies within three words on either side of it.
+    public static func canUseNewerRow(older: String, newer: String, saved: String) -> Bool {
+        guard independentContext(older, saved: saved).isEmpty,
+              !independentContext(newer, saved: saved).isEmpty else { return false }
+        let next = comparableText(newer)
+        let words = next.split(separator: " ")
+        guard !words.isEmpty else { return false }
+        if words.count < 4, (" " + comparableText(saved) + " ").contains(" " + next + " ") {
+            return false
+        }
+        let tail = comparableText(older).split(separator: " ").suffix(3)
+        let boundary = (tail + words.prefix(3)).joined(separator: " ")
+        return !independentContext(boundary, saved: saved).isEmpty
+    }
+
     /// Remove repeated context only from the hint. Never trim words from either
     /// transcript. A fully repeated hint cannot support an independent read.
     public static func independentContext(_ prior: String, saved: String) -> String {
