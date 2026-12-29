@@ -202,6 +202,139 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(set(profile), {"status", "pending_rows", "age_buckets"})
         self.assertEqual(run.stderr, b"")
 
+    def test_broken_text_does_not_hide_the_rest_of_the_recordings(self):
+        self.add(20, raw="batch_ok", batch=None)
+        self.add(10, raw="batch_bad", batch=None, status="needs_repair", flags="first_pass_repair_pending_v1")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE audio_captures SET text=CAST(x'ff' AS TEXT) WHERE audio_path='batch_bad'")
+        result = self.collect()
+        self.assertEqual(result["status"], "ok")
+        window = result["sources"]["microphone"]["windows"]["15m"]
+        self.assertEqual((window["recordings"], window["words"]), (2, 1))
+        if sqlite3.sqlite_version_info >= (3, 43, 0):
+            repairs = self.collect(profile_repairs=True)
+            self.assertEqual(repairs["age_buckets"]["up_to_15m"]["first_pass_repair_unchecked"], 1)
+            self.assertEqual(repairs["needs_repair_rows"], 1)
+
+    def test_repair_profile_requires_safe_byte_check_without_limiting_pending_profile(self):
+        with patch.object(health.sqlite3, "sqlite_version_info", (3, 42, 0)):
+            self.assertEqual(self.collect(profile_repairs=True), {"status": "sqlite_upgrade_required"})
+            self.assertEqual(self.collect(profile_pending=True)["status"], "ok")
+
+    def test_word_filter_uses_database_encoding_for_bounded_bytes(self):
+        for encoding in ("UTF-8", "UTF-16le", "UTF-16be"):
+            with self.subTest(encoding=encoding):
+                self.database = self.root / f"{encoding}.sqlite"
+                with closing(sqlite3.connect(self.database)) as db:
+                    db.execute(f"PRAGMA encoding='{encoding}'")
+                    db.executescript(SCHEMA)
+                self.add(20, raw="batch_a", batch=None, text="[silence]", status="needs_repair")
+                self.add(10, raw="batch_b", batch=None, text="今日", status="needs_repair")
+                self.assertEqual(self.collect()["sources"]["microphone"]["windows"]["15m"]["words"], 1)
+                if sqlite3.sqlite_version_info >= (3, 43, 0):
+                    counts = self.collect(profile_repairs=True)["age_buckets"]["up_to_15m"]
+                    self.assertEqual((counts["other_repair_without_words"], counts["other_repair_with_words"]), (1, 1))
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 43, 0), "Repair profile requires SQLite octet_length")
+    def test_repair_profile_classifies_exact_flags_path_shapes_and_ages(self):
+        repair = "first_pass_repair_pending_v1"
+        excerpt = "windowed_recording_excerpt_v1"
+        path = "private/audio/batch_test"
+        byte_limit = "好" + "a" * 32765
+        with patch.object(health, "_read_logs", side_effect=AssertionError("profile read logs")), \
+             patch.object(health, "_has_words", wraps=health._has_words) as words:
+            empty = self.collect(profile_repairs=True)
+            self.assertEqual(empty["needs_repair_rows"], 0)
+            self.assertEqual(sum(sum(bucket.values()) for bucket in empty["age_buckets"].values()), 0)
+            for age, raw, flags, text in (
+                (0, None, repair, "unlinked phrase"),
+                (900, "private/audio/plain.aac", excerpt, "unlinked excerpt"),
+                (900, path, excerpt, "linked excerpt"),
+                (901, path, f"other,{repair},keep", "本日"),
+                (86400, path, repair, "[silence]"),
+                (86400, path, repair, "好" + "a" * 32766),
+                (86401, path, repair + "_old", byte_limit),
+                (86401, path, f"{excerpt},other", "saved prose"),
+                (604800, path, " " + repair, "[_tt_24]"),
+                (604801, path, None, sqlite3.Binary(b"binary content")),
+                (604801, path, repair, None),
+                (-1, "private/audio/batchX", None, "future phrase"),
+            ):
+                self.add(age, status="needs_repair", flags=flags, text=text, batch=path, raw=raw)
+            self.add(10, status="pending", raw=path, text="ignored phrase")
+            self.add(10, status="needs_review", raw=path)
+            with closing(sqlite3.connect(self.database)) as db, db:
+                for start in (None, "invalid", NOW * 1000 - 0.5, health.MAX_UNIX_SECONDS * 1000 + 1000):
+                    db.execute("INSERT INTO audio_captures(start_time, transcript_status) VALUES (?, 'needs_repair')",
+                               (start,))
+            result = self.collect(profile_repairs=True)
+
+        self.assertCountEqual([call.args[0] for call in words.call_args_list],
+                              ["本日", "[silence]", byte_limit, "saved prose", "[_tt_24]", "future phrase"])
+        self.assertEqual(set(result), {"status", "needs_repair_rows", "age_buckets"})
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["needs_repair_rows"], 16)
+        kinds = ("no_automatic_batch_path", "saved_excerpt", "first_pass_repair_with_words",
+                 "first_pass_repair_without_words", "other_repair_with_words", "other_repair_without_words",
+                 "first_pass_repair_unchecked", "other_repair_unchecked")
+        self.assertEqual(result["age_buckets"], {age: dict(zip(kinds, counts)) for age, counts in {
+            "up_to_15m": (2, 1, 0, 0, 0, 0, 0, 0),
+            "over_15m_to_24h": (0, 0, 1, 1, 0, 0, 1, 0),
+            "over_24h_to_7d": (0, 0, 0, 0, 2, 1, 0, 0),
+            "over_7d": (0, 0, 0, 1, 0, 0, 0, 1),
+            "undated_or_invalid": (4, 0, 0, 0, 0, 0, 0, 0),
+            "future": (0, 0, 0, 0, 1, 0, 0, 0),
+        }.items()})
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 43, 0), "Repair profile requires SQLite octet_length")
+    def test_repair_profile_checks_privacy_before_and_after_aggregation(self):
+        self.add(15, status="needs_repair", raw="private/audio/batch_test")
+        profile = health._read_repair_profile
+        with closing(sqlite3.connect(self.database)) as writer, writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+
+        def hold_after_read(*args):
+            result = profile(*args)
+            self.assertEqual(result["needs_repair_rows"], 1)
+            with closing(sqlite3.connect(self.database)) as writer, writer:
+                writer.execute("INSERT INTO retrace_audio_privacy_interval VALUES ('held')")
+            return result
+
+        with patch.object(health, "_read_repair_profile", side_effect=hold_after_read) as read:
+            self.assertEqual(self.collect(profile_repairs=True), {"status": "privacy_blocked"})
+            self.assertEqual(self.collect(profile_repairs=True), {"status": "privacy_blocked"})
+            read.assert_called_once()
+
+    def test_repair_profile_times_out_without_partial_counts_or_fallback(self):
+        busy_query = ("WITH RECURSIVE busy(x) AS (VALUES (0) UNION ALL SELECT x + 1 FROM busy) "
+                      "SELECT count(*) FROM busy")
+        with patch.object(health, "REPAIR_PROFILE_QUERY", busy_query), \
+             patch.object(health, "TOTAL_BUDGET_SECONDS", 0.3):
+            self.assertEqual(self.collect(profile_repairs=True), {"status": "deadline_exceeded"})
+        for failure, status in ((subprocess.TimeoutExpired("probe", 4), "deadline_exceeded"),
+                                (FileNotFoundError(), "protected_probe_unavailable")):
+            with self.subTest(status=status), patch.object(health.subprocess, "run", side_effect=failure), \
+                 patch.object(health.sqlite3, "connect") as db:
+                self.assertEqual(health.collect(self.database, None, profile_repairs=True), {"status": status})
+                db.assert_not_called()
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "Mac sandbox required")
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 43, 0), "Repair profile requires SQLite octet_length")
+    def test_repair_profile_cli_uses_protected_helper_and_rejects_both_profiles(self):
+        self.add(0, status="needs_repair", flags="first_pass_repair_pending_v1", raw="private/audio/batch_test")
+        command = [sys.executable, "-B", health.__file__, "--database", str(self.database), "--profile-repairs"]
+        run = subprocess.run(command, capture_output=True, check=True, timeout=6)
+        profile = json.loads(run.stdout)
+        self.assertEqual(set(profile), {"status", "needs_repair_rows", "age_buckets"})
+        self.assertEqual(profile["needs_repair_rows"], 1)
+        self.assertEqual(sum(bucket["first_pass_repair_with_words"] for bucket in profile["age_buckets"].values()), 1)
+        self.assertEqual(run.stderr, b"")
+        conflicting = subprocess.run(command + ["--profile-pending"], capture_output=True, timeout=6)
+        self.assertEqual(conflicting.returncode, 2)
+        self.assertEqual(conflicting.stdout, b"")
+        self.assertIn(b"not allowed with argument", conflicting.stderr)
+
     def create_resource_table(self):
         with closing(sqlite3.connect(self.database)) as db:
             db.executescript(RESOURCE_SCHEMA)

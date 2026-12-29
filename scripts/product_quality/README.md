@@ -62,6 +62,26 @@ and other pending rows. These markers describe queue state only. The command
 runs the same privacy checks without reading logs or reporting any recording
 content or identifiers. It leaves the regular cycle and its comparison alone.
 
+For repair rows, use `--profile-repairs` with the same database argument.
+It reports `needs_repair_rows` and the same age buckets. The classifications
+apply in order.
+
+1. `no_automatic_batch_path` counts rows whose `audio_path` fails the automatic
+   selector's batch pattern. This check does not access recorded files.
+2. `saved_excerpt` counts rows with the exact `windowed_recording_excerpt_v1`
+   field value.
+3. `first_pass_repair` counts rows carrying the exact comma-delimited
+   `first_pass_repair_pending_v1` flag.
+4. `other_repair` counts the rest.
+
+The last two groups use the suffixes `_with_words` and `_without_words` for
+the Conversation filter. An absent transcript counts as without words.
+Non-text values, invalid encodings and text above 32 KiB count as `_unchecked`.
+The counts describe database rows and do not establish audio availability,
+recognition accuracy or distinct recordings. Run one queue profile at a time.
+The repair profile returns `sqlite_upgrade_required` on SQLite older than 3.43,
+which lacks the required byte-size check.
+
 The last hour of `revision_checks` separates second-pass (`quality`) and
 third-pass (`context`) reasons for keeping the draft from eligible candidates.
 An eligible equivalent can still leave the words unchanged. A decision in

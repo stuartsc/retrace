@@ -39,6 +39,11 @@ BACKLOG_COMPARISON_SECONDS = 86_400
 BACKLOG_KEYS = ("pending_rows", "needs_repair_rows")
 PENDING_AGES = ("up_to_15m", "over_15m_to_24h", "over_24h_to_7d", "over_7d", "undated_or_invalid", "future")
 PENDING_KINDS = ("unclassified_batch", "low_energy_hint", "saved_excerpt", "other_pending")
+REPAIR_KINDS = (
+    "no_automatic_batch_path", "saved_excerpt", "first_pass_repair_with_words",
+    "first_pass_repair_without_words", "other_repair_with_words", "other_repair_without_words",
+    "first_pass_repair_unchecked", "other_repair_unchecked",
+)
 LOG_BYTES_PER_FILE = 1024 * 1024
 RESOURCE_ROW_LIMIT = 120
 RESOURCE_METADATA_BYTES_PER_ROW = 4096  # Native persistence limit.
@@ -70,7 +75,7 @@ WITH scoped AS MATERIALIZED (
            COALESCE(NULLIF(batch_audio_path, ''), audio_path) AS recording,
            transcript_status AS status,
            CASE WHEN typeof(text) = 'text' AND length(CAST(text AS BLOB)) <= 32768
-                THEN retrace_has_words(text) ELSE 0 END AS has_words,
+                THEN coalesce(retrace_has_words(CAST(text AS BLOB)), 0) ELSE 0 END AS has_words,
            transcription_pass AS pass,
            ',' || COALESCE(quality_flags, '') || ',' AS flags
     FROM main.audio_captures INDEXED BY idx_audio_captures_time
@@ -117,20 +122,24 @@ WHERE transcript_status IN ('pending', 'needs_repair')
 GROUP BY transcript_status
 """
 
+PROFILE_AGE_SQL = """
+CASE
+    WHEN typeof(start_time) != 'integer' OR start_time < :minimum OR start_time > :maximum
+        THEN 'undated_or_invalid'
+    WHEN start_time > :now THEN 'future'
+    WHEN start_time >= :quarter THEN 'up_to_15m'
+    WHEN start_time >= :day THEN 'over_15m_to_24h'
+    WHEN start_time >= :week THEN 'over_24h_to_7d'
+    ELSE 'over_7d'
+END
+"""
+
 # Match the native selector's exact metadata values and batch path predicate.
 # Fixed counts avoid sorting. LIMIT -1 OFFSET 0 keeps SQLite from flattening
 # the co-routine and evaluating both classifiers again for each of 24 counts.
-PENDING_PROFILE_QUERY = """
+PENDING_PROFILE_QUERY = f"""
 WITH pending AS (
-    SELECT CASE
-               WHEN typeof(start_time) != 'integer' OR start_time < :minimum OR start_time > :maximum
-                   THEN 'undated_or_invalid'
-               WHEN start_time > :now THEN 'future'
-               WHEN start_time >= :quarter THEN 'up_to_15m'
-               WHEN start_time >= :day THEN 'over_15m_to_24h'
-               WHEN start_time >= :week THEN 'over_24h_to_7d'
-               ELSE 'over_7d'
-           END AS age,
+    SELECT {PROFILE_AGE_SQL} AS age,
            CASE
                WHEN quality_flags = 'pending_low_energy_v1' THEN 'low_energy_hint'
                WHEN quality_flags = 'windowed_recording_excerpt_v1' THEN 'saved_excerpt'
@@ -146,6 +155,35 @@ SELECT count(*),
     f"count(*) FILTER (WHERE age = '{age}' AND kind = '{kind}')"
     for age in PENDING_AGES for kind in PENDING_KINDS
 ) + "\nFROM pending"
+
+# The automatic selector uses audio_path and SQL LIKE's wildcard underscore.
+# Test exact queue metadata before inspecting bounded text.
+REPAIR_PROFILE_QUERY = f"""
+WITH repairs AS (
+    SELECT {PROFILE_AGE_SQL} AS age,
+           CASE
+               WHEN audio_path IS NULL OR audio_path NOT LIKE '%batch_%' THEN 'no_automatic_batch_path'
+               WHEN quality_flags = 'windowed_recording_excerpt_v1' THEN 'saved_excerpt'
+               ELSE
+                   CASE WHEN instr(',' || COALESCE(quality_flags, '') || ',',
+                                   ',first_pass_repair_pending_v1,') > 0
+                        THEN 'first_pass_repair' ELSE 'other_repair' END ||
+                   CASE WHEN typeof(text) = 'null' THEN '_without_words'
+                        WHEN typeof(text) != 'text' OR octet_length(text) > 32768 THEN '_unchecked'
+                        ELSE CASE retrace_has_words(CAST(text AS BLOB))
+                             WHEN 1 THEN '_with_words' WHEN 0 THEN '_without_words'
+                             ELSE '_unchecked' END
+                   END
+           END AS kind
+    FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
+    WHERE transcript_status = 'needs_repair'
+    LIMIT -1 OFFSET 0
+)
+SELECT count(*),
+""" + ",\n".join(
+    f"count(*) FILTER (WHERE age = '{age}' AND kind = '{kind}')"
+    for age in PENDING_AGES for kind in REPAIR_KINDS
+) + "\nFROM repairs"
 
 RESOURCE_QUERY = """
 SELECT timestamp,
@@ -386,9 +424,10 @@ def _read_resource_usage(db: sqlite3.Connection, hour_ms: int, now_ms: int, dead
     }
 
 
-def _read_pending_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -> dict:
+def _read_queue_profile(db: sqlite3.Connection, now_ms: int, deadline: float, *,
+                        query: str, total_key: str, kinds: tuple[str, ...]) -> dict:
     _check_deadline(deadline)
-    total, *counts = db.execute(PENDING_PROFILE_QUERY, {
+    total, *counts = db.execute(query, {
         "minimum": MIN_UNIX_SECONDS * 1000,
         "maximum": MAX_UNIX_SECONDS * 1000 + 999,
         "now": now_ms,
@@ -400,13 +439,26 @@ def _read_pending_profile(db: sqlite3.Connection, now_ms: int, deadline: float) 
     values = iter(counts)
     return {
         "status": "ok",
-        "pending_rows": total,
-        "age_buckets": {age: {kind: next(values) for kind in PENDING_KINDS} for age in PENDING_AGES},
+        total_key: total,
+        "age_buckets": {age: {kind: next(values) for kind in kinds} for age in PENDING_AGES},
     }
 
 
+def _read_pending_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -> dict:
+    return _read_queue_profile(db, now_ms, deadline, query=PENDING_PROFILE_QUERY,
+                               total_key="pending_rows", kinds=PENDING_KINDS)
+
+
+def _read_repair_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -> dict:
+    if sqlite3.sqlite_version_info < (3, 43, 0):
+        return {"status": "sqlite_upgrade_required"}
+    return _read_queue_profile(db, now_ms, deadline, query=REPAIR_PROFILE_QUERY,
+                               total_key="needs_repair_rows", kinds=REPAIR_KINDS)
+
+
 def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only: bool = False,
-                   prior_as_of_ms: int | None = None, profile_pending: bool = False) -> dict:
+                   prior_as_of_ms: int | None = None, profile_pending: bool = False,
+                   profile_repairs: bool = False) -> dict:
     _check_deadline(deadline)
     uri = database.absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=SQL_LOCK_WAIT_SECONDS)) as db:
@@ -433,7 +485,19 @@ def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only
             return {"status": "ok"}
         if profile_pending:
             return _read_pending_profile(db, now_ms, deadline)
-        db.create_function("retrace_has_words", 1, _has_words, deterministic=True)
+        # SQLite permits malformed TEXT. Passing it directly to Python can
+        # abort every count before the callback gets a chance to check it.
+        encoding = db.execute("PRAGMA encoding").fetchone()[0]
+
+        def check_words(raw: bytes) -> bool | None:
+            try:
+                return _has_words(raw.decode(encoding))
+            except UnicodeDecodeError:
+                return None
+
+        db.create_function("retrace_has_words", 1, check_words, deterministic=True)
+        if profile_repairs:
+            return _read_repair_profile(db, now_ms, deadline)
         sources = {
             source: {
                 "latest_age_seconds": None,
@@ -741,8 +805,11 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
 
 
 def _collect(database: Path, log_directory: Path | None, *, now: float | None = None,
-             prior_as_of_ms: int | None = None, profile_pending: bool = False) -> dict:
+             prior_as_of_ms: int | None = None, profile_pending: bool = False,
+             profile_repairs: bool = False) -> dict:
     """Collect counters without exposing paths, transcripts or log payloads."""
+    if profile_pending and profile_repairs:
+        return {"status": "invalid_profile"}
     deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
     now = time.time() if now is None else now
     if not math.isfinite(now) or not MIN_UNIX_SECONDS <= now <= MAX_UNIX_SECONDS:
@@ -753,9 +820,10 @@ def _collect(database: Path, log_directory: Path | None, *, now: float | None = 
                 or not 0 < now_ms - prior_as_of_ms <= BACKLOG_COMPARISON_SECONDS * 1000):
             prior_as_of_ms = None
         result = _read_database(database, now_ms, deadline - SQL_LOCK_WAIT_SECONDS,
-                                prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending)
+                                prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending,
+                                profile_repairs=profile_repairs)
         if result["status"] == "ok":
-            if not profile_pending:
+            if not (profile_pending or profile_repairs):
                 if log_directory is None:
                     raise ValueError
                 result["logs"] = _read_logs(log_directory, now, deadline - SQL_LOCK_WAIT_SECONDS)
@@ -778,22 +846,24 @@ def _collect(database: Path, log_directory: Path | None, *, now: float | None = 
 
 
 def collect(database: Path, log_directory: Path | None, *, now: float | None = None,
-            prior_as_of_ms: int | None = None, profile_pending: bool = False) -> dict:
+            prior_as_of_ms: int | None = None, profile_pending: bool = False,
+            profile_repairs: bool = False) -> dict:
     """Deny file writes at OS level. SQLite RO alone can recreate missing WAL sidecars."""
     child = """
 import json, runpy, sys
 from pathlib import Path
-database, logs, now, prior_as_of_ms, profile_pending = json.load(sys.stdin)
+database, logs, now, prior_as_of_ms, profile_pending, profile_repairs = json.load(sys.stdin)
 probe = runpy.run_path(sys.argv[1])['_collect']
 result = probe(Path(database), Path(logs) if logs is not None else None,
-               now=now, prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending)
+               now=now, prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending,
+               profile_repairs=profile_repairs)
 print(json.dumps(result, allow_nan=False))
 """
     command = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)(deny network*)",
                sys.executable, "-I", "-B", "-c", child, str(Path(__file__).resolve())]
     try:
         arguments = [str(database), str(log_directory) if log_directory is not None else None,
-                     now, prior_as_of_ms, profile_pending]
+                     now, prior_as_of_ms, profile_pending, profile_repairs]
         run = subprocess.run(command, input=json.dumps(arguments).encode(),
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              timeout=TOTAL_BUDGET_SECONDS + 1, check=True, env={"PATH": "/usr/bin:/bin"})
@@ -809,11 +879,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--log-directory", type=Path)
-    parser.add_argument("--profile-pending", action="store_true", help="report only pending queue counts by age")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--profile-pending", action="store_true", help="report only pending queue counts by age")
+    profiles.add_argument("--profile-repairs", action="store_true", help="report only repair queue counts by age")
     args = parser.parse_args()
-    if args.log_directory is None and not args.profile_pending:
-        parser.error("--log-directory is required without --profile-pending")
-    result = collect(args.database, args.log_directory, profile_pending=args.profile_pending)
+    if args.log_directory is None and not (args.profile_pending or args.profile_repairs):
+        parser.error("--log-directory is required without a queue profile")
+    result = collect(args.database, args.log_directory, profile_pending=args.profile_pending,
+                     profile_repairs=args.profile_repairs)
     print(json.dumps(result, sort_keys=True))
     return 0 if result["status"] == "ok" else 1
 
