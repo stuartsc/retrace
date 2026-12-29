@@ -1,4 +1,4 @@
-"""Summarise XCTest evidence from the authored SustainedLivePreviewTests replay."""
+"""Summarise XCTest evidence from an authored warmed or cold live preview replay."""
 
 from __future__ import annotations
 
@@ -24,6 +24,9 @@ BACKLOG_RECEIPT = (
 )
 SUITE = "SustainedLivePreviewTests"
 WRAPPERS = ("Selected tests", "RetracePackageTests.xctest", SUITE)
+COLD_SUITE = "ColdLivePreviewTests"
+COLD_CASE = "testColdOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks"
+COLD_RECEIPT = "PREVIEW_COLD unprimed=true"
 MAX_STAGE_MS = 60_000
 CASES = (
     "testProductionStartupWithAuthoredPCM",
@@ -33,7 +36,7 @@ DECIMAL = r"[0-9]{1,6}(?:\.[0-9]{1,18})?"
 COMPLETED = re.compile(r"([1-9][0-9]{0,3}) ([0-9]{1,3})")
 TRIAL_NAME = re.compile(r"trial-([1-9][0-9]{0,3})\.log")
 CASE = re.compile(
-    rf"Test Case '-\[AppTests\.{SUITE} (\w+)\]' "
+    r"Test Case '-\[AppTests\.(\w+) (\w+)\]' "
     rf"(started\.|(passed|failed|skipped) \({DECIMAL} seconds\)\.)"
 )
 SUITE_EVENT = re.compile(
@@ -41,7 +44,7 @@ SUITE_EVENT = re.compile(
     r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\."
 )
 SUITE_COUNTS = re.compile(
-    rf"Executed 2 tests, with (?:([0-2]) tests? skipped and )?([0-9]{{1,3}}) failures "
+    rf"Executed (1 test|2 tests), with (?:([0-2]) tests? skipped and )?([0-9]{{1,3}}) failures "
     rf"\(([0-9]{{1,3}}) unexpected\) in {DECIMAL} \({DECIMAL}\) seconds"
 )
 STARTUP = re.compile(
@@ -53,6 +56,11 @@ REPLAY = re.compile(
 )
 INPUT = re.compile(
     r"PREVIEW_INPUT binary=([0-9a-f]{64}) fixtures=(pinned|rendered) model=tiny_c26419bb requests_metal=(true|false)"
+)
+
+SERVICE = re.compile(
+    r"PREVIEW_SERVICE source=(microphone|system) starts=[0-9]{1,5} completed=[0-9]{1,5} "
+    r"results=[0-9]{1,5} displaced=[0-9]{1,5} deferred=[0-9]{1,5} max_inference_ms=[0-9]{1,8}"
 )
 
 AUTHORED_TIMING = re.compile(
@@ -84,10 +92,11 @@ class Trial:
     stages: dict[str, Stages]
     backlog_exercised: bool
     identity: tuple[str, str, bool] | None
+    cold: bool = False
 
     @property
     def measured(self) -> bool:
-        return len(self.startup) == 2 and all(
+        return (self.cold or len(self.startup) == 2) and all(
             source in self.tracks and self.tracks[source].controller_seconds is not None
             for source in SOURCES
         )
@@ -113,37 +122,42 @@ def read_regular_file(path: Path, limit: int) -> str:
     return data.decode("utf-8")
 
 
-def parse_xctest_events(events: list[str]) -> tuple[str, bool, bool]:
-    if len(events) != len(WRAPPERS) * 3 + len(CASES) * 2:
+def parse_xctest_events(events: list[str], *, cold: bool = False) -> tuple[str, bool, bool]:
+    suite = COLD_SUITE if cold else SUITE
+    wrappers = (*WRAPPERS[:-1], suite)
+    cases = (COLD_CASE,) if cold else CASES
+    if len(events) != len(wrappers) * 3 + len(cases) * 2:
         raise ValueError
 
     timestamps = []
-    for event, wrapper in zip(events, WRAPPERS):
+    for event, wrapper in zip(events, wrappers):
         match = SUITE_EVENT.fullmatch(event)
         if not match or (match[1], match[2]) != (wrapper, "started"):
             raise ValueError
         timestamps.append(match[3])
 
     outcomes = []
-    case_start = len(WRAPPERS)
-    for index, name in enumerate(CASES):
+    case_start = len(wrappers)
+    for index, name in enumerate(cases):
         start = CASE.fullmatch(events[case_start + 2 * index])
         finish = CASE.fullmatch(events[case_start + 2 * index + 1])
-        if not start or not finish or start[1] != name or start[3] or finish[1] != name or not finish[3]:
+        if (not start or not finish or start.group(1, 2) != (suite, name) or start[4]
+                or finish.group(1, 2) != (suite, name) or not finish[4]):
             raise ValueError
-        outcomes.append(finish[3])
+        outcomes.append(finish[4])
 
     passed = "failed" not in outcomes
     expected_result = "passed" if passed else "failed"
     skipped = outcomes.count("skipped")
-    next_event = case_start + len(CASES) * 2
+    next_event = case_start + len(cases) * 2
     count_groups = set()
-    for index, wrapper in enumerate(reversed(WRAPPERS)):
+    for index, wrapper in enumerate(reversed(wrappers)):
         finish = SUITE_EVENT.fullmatch(events[next_event + 2 * index])
         counts = SUITE_COUNTS.fullmatch(events[next_event + 2 * index + 1])
-        if not finish or not counts or (finish[1], finish[2]) != (wrapper, expected_result):
+        if (not finish or not counts or (finish[1], finish[2]) != (wrapper, expected_result)
+                or counts[1] != ("1 test" if cold else "2 tests")):
             raise ValueError
-        reported_skips, failures, unexpected = (int(value or 0) for value in counts.groups())
+        reported_skips, failures, unexpected = (int(value or 0) for value in counts.groups()[1:])
         if reported_skips != skipped or failures < outcomes.count("failed") or unexpected > failures:
             raise ValueError
         if passed and failures != 0:
@@ -155,28 +169,41 @@ def parse_xctest_events(events: list[str]) -> tuple[str, bool, bool]:
     return timestamps[case_start - 1], passed, bool(skipped)
 
 
-def parse_trial(log: str) -> Trial:
+def parse_trial(log: str, *, cold: bool = False) -> Trial:
     xctest_events = []
     startup = []
     tracks = {}
     stages = {}
     backlog = False
+    unprimed = False
+    services = set()
     identity = None
     for line in log.splitlines():
         # XCTest can flush the Swift stdout receipts after all suite closures.
         event = line.lstrip()
         if event.startswith(("Test Suite ", "Test Case ", "Executed ")):
             xctest_events.append(event)
-        elif line.startswith("PREVIEW_INPUT"):
+        elif event.startswith("PREVIEW_COLD"):
+            if not cold or unprimed or line != COLD_RECEIPT:
+                raise ValueError
+            unprimed = True
+        elif cold and not unprimed and event.startswith(("PREVIEW_", "AUTHORED_TIMING")):
+            raise ValueError
+        elif event.startswith("PREVIEW_SERVICE"):
+            match = SERVICE.fullmatch(line)
+            if not match or match[1] in services:
+                raise ValueError
+            services.add(match[1])
+        elif event.startswith("PREVIEW_INPUT"):
             match = INPUT.fullmatch(line)
             if identity is not None or not match:
                 raise ValueError
             identity = match[1], match[2], match[3] == "true"
-        elif line.startswith("PREVIEW_BACKLOG"):
+        elif event.startswith("PREVIEW_BACKLOG"):
             if backlog or line != BACKLOG_RECEIPT:
                 raise ValueError
             backlog = True
-        elif line.startswith("AUTHORED_TIMING"):
+        elif event.startswith("AUTHORED_TIMING"):
             match = AUTHORED_TIMING.fullmatch(line)
             if not match or match[1] in stages:
                 raise ValueError
@@ -184,12 +211,12 @@ def parse_trial(log: str) -> Trial:
             if max(timing) > MAX_STAGE_MS:
                 raise ValueError
             stages[match[1]] = timing
-        elif line.startswith("PREVIEW_STARTUP"):
+        elif event.startswith("PREVIEW_STARTUP"):
             match = STARTUP.fullmatch(line)
-            if not match or len(startup) == 2:
+            if cold or not match or len(startup) == 2:
                 raise ValueError
             startup.append((match[1] == "true", int(match[2])))
-        elif line.startswith("PREVIEW_REPLAY"):
+        elif event.startswith("PREVIEW_REPLAY"):
             match = REPLAY.fullmatch(line)
             if not match or match[1] in tracks:
                 raise ValueError
@@ -197,9 +224,13 @@ def parse_trial(log: str) -> Trial:
             if not 0 <= recall <= 1 or not math.isclose(recall * 14, round(recall * 14), abs_tol=1e-12):
                 raise ValueError
             tracks[match[1]] = Track(recall, match[3] == "true", match[4] == "true", float(match[5]) if match[5] else None)
+        elif cold and event.startswith("PREVIEW_"):
+            raise ValueError
 
-    started_at, passed, skipped = parse_xctest_events(xctest_events)
-    return Trial(started_at, passed, skipped, startup, tracks, stages, backlog, identity)
+    if cold and (not unprimed or services != set(SOURCES)):
+        raise ValueError
+    started_at, passed, skipped = parse_xctest_events(xctest_events, cold=cold)
+    return Trial(started_at, passed, skipped, startup, tracks, stages, backlog, identity, cold=cold)
 
 
 def nearest_rank_p95(values: list[int] | list[float]) -> int | float | None:
@@ -233,7 +264,7 @@ def track_summary(trials: list[tuple[Trial, int | None]], source: str, expected:
     }
 
 
-def make_report(directory: Path, expected: int) -> dict:
+def make_report(directory: Path, expected: int, *, cold: bool = False) -> dict:
     problems = Counter()
     expected_ids = set(range(1, expected + 1))
     dispositions = {}
@@ -265,7 +296,7 @@ def make_report(directory: Path, expected: int) -> dict:
     start_counts = Counter()
     for trial_id in sorted(expected_ids):
         try:
-            trial = parse_trial(read_regular_file(directory / f"trial-{trial_id}.log", 1024 * 1024))
+            trial = parse_trial(read_regular_file(directory / f"trial-{trial_id}.log", 1024 * 1024), cold=cold)
         except FileNotFoundError:
             problems["missing_trial_logs"] += 1
         except (OSError, ValueError):
@@ -324,6 +355,7 @@ def make_report(directory: Path, expected: int) -> dict:
 
     return {
         "evidence_scope": "authored_synthetic_sustained_live_preview",
+        "replay_mode": "cold_fresh_process" if cold else "warmed",
         "controller_time_origin": "start_of_fixture_stream_including_leading_silence",
         "installed_ui_measured": False,
         "test_executable_sha256": identity[0] if identity else None,
@@ -347,7 +379,7 @@ def make_report(directory: Path, expected: int) -> dict:
             "missing_measurement": expected - measured_runs,
             "failed_and_measured": sum(trial.measured and code not in (None, 0) for trial, code in trials),
         },
-        "startup_model_word_coverage": {
+        "startup_model_word_coverage": {"status": "not_applicable"} if cold else {
             "checks_expected": expected_startup_checks,
             "checks_observed": len(startup),
             "checks_missing": expected_startup_checks - len(startup),
@@ -365,8 +397,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trial_directory", type=Path)
     parser.add_argument("--expected", type=int, choices=range(1, 1001), metavar="COUNT", default=EXPECTED_TRIALS)
+    parser.add_argument("--cold", action="store_true", help="require the unprimed cold replay suite")
     args = parser.parse_args()
-    report = make_report(args.trial_directory, args.expected)
+    report = make_report(args.trial_directory, args.expected, cold=args.cold)
     print(json.dumps(report, sort_keys=True, allow_nan=False))
     return 0 if report["passed"] else 1
 

@@ -97,7 +97,11 @@ def main():
                         help="Replay sustained authored speech on both Live tracks with the pinned local tiny model")
     parser.add_argument("--sustained-preview-fixtures", type=Path,
                         help="Use the pinned authored microphone.wav and system.wav when local synthesis is unavailable")
+    parser.add_argument("--cold-preview", action="store_true",
+                        help="Start both preview tracks without decoder priming, using the pinned model and WAVs")
     args = parser.parse_args()
+    if args.cold_preview and not (args.sustained_preview_model and args.sustained_preview_fixtures):
+        parser.error("--cold-preview requires --sustained-preview-model and --sustained-preview-fixtures")
     if args.clean_receipt and (args.filter or args.skip_build or args.native_draft or args.native_coverage
                                or args.spelling_comparison or args.room_tone_model or args.sustained_preview_model
                                or args.sustained_preview_fixtures):
@@ -154,7 +158,9 @@ def main():
     if args.sustained_preview_model:
         if not args.sustained_preview_model.is_file():
             parser.error("The pinned tiny model must already exist")
-        command += ["--filter", "SustainedLivePreviewTests"]
+        command += ["--filter", "ColdLivePreviewTests" if args.cold_preview else "SustainedLivePreviewTests"]
+        if args.cold_preview:
+            environment["RETRACE_COLD_PREVIEW"] = "1"
         environment["RETRACE_SUSTAINED_PREVIEW_MODEL"] = str(args.sustained_preview_model.resolve())
         if args.sustained_preview_fixtures:
             environment["RETRACE_SUSTAINED_PREVIEW_FIXTURES"] = str(args.sustained_preview_fixtures.resolve())

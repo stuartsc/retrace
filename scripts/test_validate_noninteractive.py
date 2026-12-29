@@ -153,6 +153,28 @@ class NoninteractiveValidationTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["env"]["RETRACE_TEST_NONINTERACTIVE"], "1")
         self.assertNotIn("RETRACE_SUSTAINED_PREVIEW_FIXTURES", run.call_args.kwargs["env"])
 
+    def test_cold_preview_runs_alone_with_explicit_audio_and_no_inherited_switch(self):
+        folder = str(Path(__file__).resolve().parent)
+        selection = ["validate_noninteractive.py", "debug", "--sustained-preview-model", __file__]
+        with (
+            patch("sys.stderr"),
+            patch("shutil.disk_usage", return_value=SimpleNamespace(free=100 * 1024**3)),
+            patch("subprocess.call", return_value=0) as run,
+            patch.dict("os.environ", {"RETRACE_COLD_PREVIEW": "1", "RETRACE_SUSTAINED_PREVIEW_FIXTURES": folder}),
+        ):
+            for argv in (selection[:2] + ["--cold-preview"], selection + ["--cold-preview"]):
+                with patch("sys.argv", argv), self.assertRaises(SystemExit):
+                    main()
+            run.assert_not_called()
+            with patch("sys.argv", selection):
+                self.assertEqual(main(), 0)
+            self.assertNotIn("RETRACE_COLD_PREVIEW", run.call_args.kwargs["env"])
+            with patch("sys.argv", selection + ["--sustained-preview-fixtures", folder, "--cold-preview"]):
+                self.assertEqual(main(), 0)
+            self.assertEqual(run.call_args.args[0][-2:], ["--filter", "ColdLivePreviewTests"])
+            self.assertEqual(run.call_args.kwargs["env"]["RETRACE_COLD_PREVIEW"], "1")
+            self.assertEqual(run.call_args.kwargs["env"]["RETRACE_SUSTAINED_PREVIEW_FIXTURES"], folder)
+
     def test_pinned_wav_override_needs_the_explicit_preview_model(self):
         folder = str(Path(__file__).resolve().parent)
         argv = ["validate_noninteractive.py", "debug", "--sustained-preview-fixtures", folder]

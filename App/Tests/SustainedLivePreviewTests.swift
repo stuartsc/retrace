@@ -9,6 +9,28 @@ import XCTest
 @testable import Database
 
 final class SustainedLivePreviewTests: XCTestCase {
+    func testProductionStartupWithAuthoredPCM() async throws {
+        try await AuthoredPreviewReplay().verifyStartup()
+    }
+
+    func testWarmedOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks() async throws {
+        try await AuthoredPreviewReplay().run(primed: true)
+    }
+}
+
+/// Run in a fresh test process. A warm-up in the same suite would mask the
+/// cost of loading the decoder or discovering that the accelerator is unavailable.
+final class ColdLivePreviewTests: XCTestCase {
+    func testColdOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["RETRACE_COLD_PREVIEW"] == "1", env["RETRACE_SUSTAINED_PREVIEW_FIXTURES"] != nil else {
+            throw XCTSkip("Run --cold-preview separately with the pinned two-track WAV fixtures")
+        }
+        try await AuthoredPreviewReplay().run(primed: false)
+    }
+}
+
+private final class AuthoredPreviewReplay {
     /// Uses only authored, file-rendered Australian speech. The model is supplied
     /// explicitly so ordinary tests never read recordings, request an asset or open a device.
     private func pinnedModel() throws -> LocalWindowedPreviewModel {
@@ -55,7 +77,7 @@ final class SustainedLivePreviewTests: XCTestCase {
         }
     }
 
-    func testProductionStartupWithAuthoredPCM() async throws {
+    func verifyStartup() async throws {
         let model = try pinnedModel()
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
@@ -66,7 +88,7 @@ final class SustainedLivePreviewTests: XCTestCase {
         await governor.close()
     }
 
-    func testWarmedOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks() async throws {
+    func run(primed: Bool) async throws {
         let model = try pinnedModel()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("retrace-sustained-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
@@ -123,8 +145,14 @@ final class SustainedLivePreviewTests: XCTestCase {
         await governor.updateEnvironment(.init(idleSeconds: 0))
         do { try await model.acquire() }
         catch { await governor.close(); throw error }
-        do { try await warm(model, governor: governor) }
-        catch { await model.release(); await governor.close(); throw error }
+        if primed {
+            do { try await warm(model, governor: governor) }
+            catch { await model.release(); await governor.close(); throw error }
+        } else {
+            let status = await model.status
+            XCTAssertEqual(status?.state, .selected)
+            print("PREVIEW_COLD unprimed=true")
+        }
         let microphone = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .microphone)
         let mac = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .system)
         let controller = LiveTranscriptionController(changed: {}, makeSystemRecognizer: { throw VoiceRecognitionError.missingAssets },
@@ -215,7 +243,7 @@ final class SustainedLivePreviewTests: XCTestCase {
                 XCTAssertTrue(opening, "\(source.rawValue) first preview must contain the actual opening pair")
                 XCTAssertGreaterThanOrEqual(recall, 0.75, "\(source.rawValue) sentence word recall: \(recall)")
                 XCTAssertEqual(canonical.last, expected.last, "The end of the authored sentence must survive")
-                XCTAssertLessThan(try XCTUnwrap(firstWords[source]), .seconds(2), "Warmed onset to Live controller, including leading fixture silence")
+                XCTAssertLessThan(try XCTUnwrap(firstWords[source]), .seconds(2), "Onset to Live controller, including leading fixture silence")
             }
 
             let reads = try await selectorReads

@@ -131,6 +131,27 @@ and one governed recheck during the paced feed. It verifies that no rows
 changed. This exercises the actual queue and a local model failure. A remote
 worker outage and native speech session rollover need separate checks.
 
+For a cold check, start a fresh process without first decoding a warm-up clip.
+The test requires the pinned audio pair so synthesis cannot prime the audio stack.
+
+```sh
+python3 -B scripts/validate_noninteractive.py debug --cold-preview --sustained-preview-model "$TINY" --sustained-preview-fixtures "$WAV_DIR"
+```
+
+For a series, use a separate directory and a new XCTest process per trial.
+Select only `AppTests.ColdLivePreviewTests`, set `RETRACE_COLD_PREVIEW=1`
+and use the same explicit model and pinned fixture variables as the warmed test.
+Keep the same `trial-N.log` and `completed` format. Score the cold runs separately.
+
+```sh
+python3 -B scripts/product_quality/replay_report.py "$COLD_TRIAL_DIR" --cold
+```
+
+The cold report requires an unprimed feed receipt from the single cold test
+and reports the backend request from the replay identity. Startup checks are
+inapplicable. Timing, transcript and queue evidence must meet the same gates
+as the warmed replay. Keep cold and warmed logs in separate directories.
+
 ## 4. Release and recheck
 
 Record the source hash, clean debug results including skips, a separate clean

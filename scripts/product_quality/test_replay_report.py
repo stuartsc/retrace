@@ -5,25 +5,37 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from replay_report import BACKLOG_RECEIPT, CASES, SUITE, WRAPPERS, make_report
+from replay_report import BACKLOG_RECEIPT, CASES, COLD_CASE, COLD_RECEIPT, COLD_SUITE, SUITE, WRAPPERS, make_report
 
 
-def replay_log(index, *, outcome="passed", mic="1.25", system="1.5", startup_metal="false", append=200):
+def replay_log(index, *, outcome="passed", mic="1.25", system="1.5", startup_metal="false", append=200, cold=False):
     stamp = f"2026-12-29 18:24:{index:02d}.123."
     failed = outcome == "failed"
     skipped = "1 test skipped and " if outcome == "skipped" else ""
-    summary = f"\t Executed 2 tests, with {skipped}{int(failed)} failures (0 unexpected) in 9.05 (9.1) seconds"
-    return "\n".join((
-        *(f"Test Suite '{name}' started at {stamp}" for name in WRAPPERS),
+    count = "1 test" if cold else "2 tests"
+    summary = f"\t Executed {count}, with {skipped}{int(failed)} failures (0 unexpected) in 9.05 (9.1) seconds"
+    suite = COLD_SUITE if cold else SUITE
+    wrappers = (*WRAPPERS[:-1], suite)
+    replay = COLD_CASE if cold else CASES[1]
+    warm_case = (
         f"Test Case '-[AppTests.{SUITE} {CASES[0]}]' started.",
         f"Test Case '-[AppTests.{SUITE} {CASES[0]}]' passed (0.551 seconds).",
-        f"Test Case '-[AppTests.{SUITE} {CASES[1]}]' started.",
-        f"Test Case '-[AppTests.{SUITE} {CASES[1]}]' {outcome} (8.5 seconds).",
-        *(line for name in reversed(WRAPPERS) for line in (
-            f"Test Suite '{name}' {'failed' if failed else 'passed'} at {stamp}", summary
-        )),
+    )
+    warm_receipts = (
         "PREVIEW_STARTUP requests_metal=false required_words=3/3 elapsed=0.5 seconds",
         f"PREVIEW_STARTUP requests_metal={startup_metal} required_words=3/3 elapsed=0.55 seconds",
+    )
+    return "\n".join((
+        *(f"Test Suite '{name}' started at {stamp}" for name in wrappers),
+        *(() if cold else warm_case),
+        f"Test Case '-[AppTests.{suite} {replay}]' started.",
+        f"Test Case '-[AppTests.{suite} {replay}]' {outcome} (8.5 seconds).",
+        *(line for name in reversed(wrappers) for line in (
+            f"Test Suite '{name}' {'failed' if failed else 'passed'} at {stamp}", summary
+        )),
+        *((COLD_RECEIPT,) if cold else warm_receipts),
+        "PREVIEW_SERVICE source=microphone starts=6 completed=6 results=6 displaced=0 deferred=0 max_inference_ms=201",
+        "PREVIEW_SERVICE source=system starts=6 completed=6 results=6 displaced=0 deferred=0 max_inference_ms=186",
         f"AUTHORED_TIMING source=microphone append_ms={append} inference_ms=800 max_feed_late_ms=15",
         "AUTHORED_TIMING source=system append_ms=100 inference_ms=1000 max_feed_late_ms=15",
         BACKLOG_RECEIPT,
@@ -80,6 +92,60 @@ class ReplayReportTests(unittest.TestCase):
         self.assertFalse(report["installed_ui_measured"])
         self.assertEqual(report["startup_model_word_coverage"]["required_word_hits"], 12)
         self.assertEqual(report["tracks"]["system"]["tail_coverage"], 1)
+
+    def test_cold_cli_requires_unprimed_suite_and_reports_requested_backend(self):
+        self.completed.write_text("".join(f"{i} 0\n" for i in range(1, 21)))
+        for i in range(1, 21):
+            self.write_trial(i, cold=True, startup_metal="true")
+        args = [sys.executable, "-B", str(Path(__file__).with_name("replay_report.py")), str(self.directory)]
+        run = subprocess.run([*args, "--cold"], capture_output=True, text=True, check=True)
+        report = json.loads(run.stdout)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["replay_mode"], "cold_fresh_process")
+        self.assertTrue(report["requests_metal_during_replay"])
+        self.assertEqual(report["startup_model_word_coverage"], {"status": "not_applicable"})
+        self.assertEqual(report["trials"]["measured"], 20)
+        warm = make_report(self.directory, 20)
+        self.assertEqual(warm["replay_mode"], "warmed")
+        self.assertEqual(warm["input_problems"], {"invalid_trial_logs": 20})
+        mixed_backend = self.write_trial(20, cold=True)
+        self.assertIn("missing_mixed_or_unpinned_inputs", make_report(self.directory, 20, cold=True)["gate_failures"])
+        mixed_backend.write_text(replay_log(20))
+        self.assertEqual(make_report(self.directory, 20, cold=True)["input_problems"], {"invalid_trial_logs": 1})
+
+    def test_cold_rejects_missing_late_extra_or_mixed_evidence(self):
+        self.completed.write_text("1 0\n")
+        trial = self.write_trial(1, cold=True)
+        cold = trial.read_text()
+        for raw in (
+            cold.replace(COLD_RECEIPT, ""),
+            cold.replace(COLD_RECEIPT, "PREVIEW_COLD unprimed=false"),
+            cold + COLD_RECEIPT + "\n",
+            cold.replace(COLD_RECEIPT, "") + COLD_RECEIPT + "\n",
+            cold + "PREVIEW_STARTUP requests_metal=false required_words=3/3 elapsed=0.55 seconds\n",
+            cold + " Test Case '-[AppTests.SustainedLivePreviewTests extra]' started.\n",
+            cold.replace("Executed 1 test", "Executed 2 tests", 1),
+            cold.replace("COLD unprimed=true", "COLD unprimed=true unexpected=example"),
+            cold.replace("PREVIEW_SERVICE source=system", "PREVIEW_SERVICE source=microphone"),
+            cold.replace("max_inference_ms=201", "max_inference_ms=incomplete"),
+            cold.replace("PREVIEW_SERVICE source=system", "OMITTED"),
+            cold + "PREVIEW_EXTRA some_receipt\n",
+        ):
+            with self.subTest(raw=raw):
+                trial.write_text(raw)
+                self.assertEqual(make_report(self.directory, 1, cold=True)["input_problems"], {"invalid_trial_logs": 1})
+        trial.write_text(replay_log(1) + COLD_RECEIPT + "\n")
+        self.assertEqual(make_report(self.directory, 1)["input_problems"], {"invalid_trial_logs": 1})
+
+    def test_cold_keeps_the_timing_words_and_queue_gates(self):
+        self.completed.write_text("1 0\n")
+        trial = self.write_trial(1, cold=True, mic="2.0")
+        raw = trial.read_text().replace(BACKLOG_RECEIPT, "").replace("opening=true", "opening=false")
+        trial.write_text("\n".join(line for line in raw.splitlines() if not line.startswith("AUTHORED_TIMING source=system")))
+        self.assertEqual(make_report(self.directory, 1, cold=True)["gate_failures"], [
+            "fixture_quality_shortfall", "microphone_controller_p95_limit",
+            "missing_backlog_and_worker_fault_evidence", "system_missing_authored_stage_timing",
+        ])
 
     def test_full_cohort_requires_consistent_inputs_and_correct_opening(self):
         self.completed.write_text("".join(f"{i} 0\n" for i in range(1, 21)))
