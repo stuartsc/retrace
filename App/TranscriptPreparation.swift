@@ -60,22 +60,10 @@ public enum TranscriptPreparation {
     }
 
     public static func label(_ row: AudioTranscription) -> String {
-        if row.qualityFlags == AudioPreparationMetadata.verifiedBlank { return "Verified blank" }
-        guard let revision = revision(row) else {
+        let revision = revision(row)
+        if let label = checkedWordingLabel(row, revision: revision) { return label }
+        guard let revision else {
             return row.transcriptStatus == "pending" ? "Text pending" : "Audio saved · no readable text"
-        }
-        if row.qualityFlags == AudioPreparationMetadata.windowedExcerpt {
-            return row.transcriptStatus == "needs_repair" ? "Draft excerpt · full transcript being checked" : "Draft excerpt · full transcript pending"
-        }
-        if AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags) {
-            return "Draft excerpt · no full transcript available"
-        }
-        if revision.stage == .preview, row.transcriptStatus == "needs_review" {
-            let flags = Set((row.qualityFlags ?? "").split(separator: ",").map(String.init))
-            if flags.contains(AudioPreparationMetadata.wordReview),
-               !flags.contains(AudioPreparationMetadata.contextRequested) || flags.contains(AudioPreparationMetadata.contextReview) {
-                return "Reviewed · original draft kept"
-            }
         }
         switch row.transcriptStatus {
         case "pending", "needs_repair", "needs_review": return "Draft · improving text"
@@ -86,5 +74,36 @@ public enum TranscriptPreparation {
             case .resolved: return "Reviewed transcript"
             }
         }
+    }
+
+    public static func recordingWindowLabel(_ row: AudioTranscription) -> String? {
+        if row.qualityFlags != nil, let label = checkedWordingLabel(row, revision: revision(row)) { return label }
+        switch row.transcriptStatus.lowercased() {
+        case "pending": return "Text not ready — waiting for background processing"
+        case "needs_repair", "needs_review":
+            return row.text.isEmpty ? "Text needs another processing pass" : "Draft · improving text"
+        case "transcribed" where row.transcriptionPass <= 1: return "Draft"
+        default: return nil
+        }
+    }
+
+    private static func checkedWordingLabel(_ row: AudioTranscription, revision: AudioTranscriptRevision?) -> String? {
+        if row.qualityFlags == AudioPreparationMetadata.verifiedBlank { return "Verified blank" }
+        guard let revision, let qualityFlags = row.qualityFlags else { return nil }
+        if qualityFlags == AudioPreparationMetadata.windowedExcerpt {
+            return row.transcriptStatus == "needs_repair" ? "Draft excerpt · full transcript being checked" : "Draft excerpt · full transcript pending"
+        }
+        if AudioPreparationMetadata.isReviewedWindowedExcerpt(qualityFlags) {
+            return "Draft excerpt · no full transcript available"
+        }
+        let flags = qualityFlags.split(separator: ",")
+        guard revision.stage == .preview, ["transcribed", "needs_review"].contains(row.transcriptStatus),
+              !flags.contains(Substring(AudioPreparationMetadata.firstPassRepairPending)),
+              flags.contains(Substring(AudioPreparationMetadata.wordReview)) else { return nil }
+        if flags.contains(Substring(AudioPreparationMetadata.contextRequested)),
+           !flags.contains(Substring(AudioPreparationMetadata.contextReview)) {
+            return "Original draft kept · context check pending"
+        }
+        return "Reviewed · original draft kept"
     }
 }

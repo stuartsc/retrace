@@ -1,4 +1,5 @@
 import AVFoundation
+import App
 import AppKit
 import CryptoKit
 import XCTest
@@ -10,6 +11,67 @@ import Storage
 @MainActor
 final class TranscriptRecordingVisibilityTests: XCTestCase {
     private let base = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testIntactDraftShowsWhatWasCheckedWithoutPromotingItsRevision() throws {
+        let word = AudioPreparationMetadata.wordReview
+        let request = AudioPreparationMetadata.contextRequested
+        let context = AudioPreparationMetadata.contextReview
+        let reviewed = "Reviewed · original draft kept"
+        let awaitingContext = "Original draft kept · context check pending"
+        for status in ["transcribed", "needs_review"] {
+            let unreviewed = status == "transcribed" ? "Draft" : "Draft · improving text"
+            for (flags, expected) in [
+                (nil, unreviewed),
+                ("before_\(word),\(word)_after", unreviewed),
+                ("other,\(word),later", reviewed),
+                ("\(word),\(request)_suffix", reviewed),
+                ("\(word),\(request)", awaitingContext),
+                ("\(word),\(request),fake_\(context)", awaitingContext),
+                ("\(word),\(request),\(context)", reviewed),
+                ("\(word),\(AudioPreparationMetadata.firstPassRepairPending)", unreviewed)
+            ] as [(String?, String)] {
+                let row = preparationRow(status: status, flags: flags)
+                let presented = try XCTUnwrap(TranscriptPresentationPolicy.presentationRows(from: [row]).first)
+                XCTAssertEqual(presented.textPreparationLabel, expected, "\(status), \(flags ?? "no flags")")
+                XCTAssertEqual(TranscriptPreparation.label(row), expected)
+                XCTAssertEqual(presented.displayText, row.text)
+                XCTAssertEqual(TranscriptPreparation.revision(row)?.stage, .preview)
+                XCTAssertEqual(TranscriptPreparation.revision(row)?.provisional, true)
+            }
+        }
+    }
+
+    func testReviewReceiptDoesNotDisguisePendingExcerptsOrRepairs() throws {
+        let word = AudioPreparationMetadata.wordReview
+        let excerpt = AudioPreparationMetadata.windowedExcerpt
+        let reviewedExcerpt = AudioPreparationMetadata.reviewedWindowedExcerpt
+        for (status, flags, expected) in [
+            ("pending", excerpt, "Draft excerpt · full transcript pending"),
+            ("needs_repair", excerpt, "Draft excerpt · full transcript being checked"),
+            ("needs_review", reviewedExcerpt + "," + word, "Draft excerpt · no full transcript available"),
+            ("needs_repair", word, "Draft · improving text")
+        ] {
+            let row = preparationRow(status: status, flags: flags)
+            let presented = try XCTUnwrap(TranscriptPresentationPolicy.presentationRows(from: [row]).first)
+            XCTAssertEqual(presented.textPreparationLabel, expected)
+            XCTAssertEqual(TranscriptPreparation.label(row), expected)
+        }
+        let unsupported = preparationRow(status: "pending", flags: excerpt + "," + word)
+        XCTAssertFalse(AudioPreparationMetadata.isWindowedExcerpt(unsupported.qualityFlags))
+        XCTAssertEqual(TranscriptPreparation.recordingWindowLabel(unsupported), "Text not ready — waiting for background processing")
+        XCTAssertEqual(TranscriptPreparation.label(unsupported), "Draft · improving text")
+    }
+
+    func testLaterRefinedTextKeepsItsExistingPresentation() throws {
+        for flags in [nil, AudioPreparationMetadata.wordReview] {
+            let row = preparationRow(status: "transcribed", flags: flags, pass: 2)
+            let presented = try XCTUnwrap(TranscriptPresentationPolicy.presentationRows(from: [row]).first)
+            XCTAssertNil(presented.textPreparationLabel)
+            XCTAssertEqual(TranscriptPreparation.label(row), "Refined transcript")
+            XCTAssertEqual(TranscriptPreparation.revision(row)?.stage, .verified)
+            XCTAssertEqual(TranscriptPreparation.revision(row)?.provisional, false)
+        }
+    }
 
     func testPendingAACLoadsWithoutTranscribingOrPlayingAndRetainsItsExactRange() async throws {
         let fixture = try await makeRecording()
@@ -341,6 +403,13 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
         await failedRefresh.value
         XCTAssertNil(controller.refreshIfNeeded(now: now.addingTimeInterval(1)))
         XCTAssertNil(playback.player)
+    }
+
+    private func preparationRow(status: String, flags: String?, pass: Int = 1) -> AudioTranscription {
+        AudioTranscription(id: 1, sessionID: nil, text: "Please keep the original words.",
+            startTime: base, endTime: base.addingTimeInterval(3), source: .microphone,
+            confidence: nil, createdAt: base, transcriptStatus: status, qualityFlags: flags,
+            transcriptionPass: pass)
     }
 
     private func insert(_ queries: AudioTranscriptionQueries, text: String, status: String = "transcribed",
