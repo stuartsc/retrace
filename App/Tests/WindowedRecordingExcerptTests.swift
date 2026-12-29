@@ -1,6 +1,7 @@
 import CryptoKit
 @testable import Database
 import Foundation
+import os
 import Processing
 import Shared
 import Storage
@@ -470,9 +471,9 @@ final class WindowedRecordingExcerptTests: XCTestCase {
             config: .init(maxBufferDuration: 0.5))
         let registration = await manager.setPersistedBatchRegistration { try await media.register($0) }
         XCTAssertTrue(registration)
-        let attempted = AsyncStream<Void>.makeStream()
+        let attempted = OSAllocatedUnfairLock(initialState: false)
         let installed = await manager.setWindowedExcerptProvider(late: { ledger.awaitWindow(for: $0, originalPCM: $1) }) { proof, original in
-            defer { attempted.continuation.finish() }
+            defer { attempted.withLock { $0 = true } }
             return ledger.take(for: proof, originalPCM: original)
         }
         XCTAssertTrue(installed)
@@ -482,7 +483,9 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         input.continuation.yield(sound)
         input.continuation.finish()
         await run.value
-        for await _ in attempted.stream {}
+        // Ingestion joins accepted writes and publications. If encoding failed
+        // the callback will never arrive, so waiting here can never recover.
+        XCTAssertTrue(attempted.withLock { $0 }, "Expected the saved recording to reach the excerpt provider")
         let sample = try XCTUnwrap(sound.sampleIdentity)
         ledger.receive(.init(source: sample, startSample: 0, endSample: sample.sampleCount,
             text: "Afterwards", tokens: [], isFinal: false), pcm: sound.audioData, source: .microphone, lane: .init(), output: nil)
@@ -792,10 +795,10 @@ final class WindowedRecordingExcerptTests: XCTestCase {
             config: .init(maxBufferDuration: [.quality, .failedQuality].contains(outcome) ? 0.5 : 2))
         let registration = await manager.setPersistedBatchRegistration { try await media.register($0) }
         XCTAssertTrue(registration)
-        let captured = AsyncStream<Bool>.makeStream()
+        let captured = OSAllocatedUnfairLock(initialState: Optional<Bool>.none)
         let installed = await manager.setWindowedExcerptProvider(when: { ledger.isEnabled }, late: { recording, pcm in
             let pending = ledger.awaitWindow(for: recording, originalPCM: pcm)
-            captured.continuation.yield(pending != nil); captured.continuation.finish()
+            captured.withLock { if $0 == nil { $0 = pending != nil } }
             return pending
         }) { ledger.take(for: $0, originalPCM: $1) }
         XCTAssertTrue(installed)
@@ -811,8 +814,10 @@ final class WindowedRecordingExcerptTests: XCTestCase {
             try await wait { await model.inputs.count == 1 }
             stream.continuation.yield(sound)
             if ![.quality, .failedQuality].contains(outcome) { stream.continuation.finish() } // Natural short flush with live permission.
-            var iterator = captured.stream.makeAsyncIterator()
-            let waiting = await iterator.next()
+            // A failed AAC write never submits a window. Use the bounded wait
+            // so the catch path can release the model and join both streams.
+            try await wait { captured.withLock { $0 != nil } }
+            let waiting = captured.withLock { $0 }
             XCTAssertEqual(waiting, true, "The actual submitted window matched the original PCM before inference finished")
             let original = try await queries.getOldestUntranscribedBatch()
             let row = try XCTUnwrap(original)
