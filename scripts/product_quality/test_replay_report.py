@@ -1,0 +1,153 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from replay_report import CASES, SUITE, make_report
+
+
+def replay_log(index, *, outcome="passed", mic="1.25", system="1.5", startup_metal="false"):
+    stamp = f"2026-12-29 18:24:{index:02d}.123."
+    return "\n".join((
+        f"Test Suite '{SUITE}' started at {stamp}",
+        f"Test Case '-[AppTests.{SUITE} {CASES[0]}]' started.",
+        f"Test Case '-[AppTests.{SUITE} {CASES[0]}]' passed (0.551 seconds).",
+        f"Test Case '-[AppTests.{SUITE} {CASES[1]}]' started.",
+        f"Test Case '-[AppTests.{SUITE} {CASES[1]}]' {outcome} (8.5 seconds).",
+        f"Test Suite '{SUITE}' {'failed' if outcome == 'failed' else 'passed'} at {stamp}",
+        "PREVIEW_STARTUP requests_metal=false required_words=3/3 elapsed=0.5 seconds",
+        f"PREVIEW_STARTUP requests_metal={startup_metal} required_words=3/3 elapsed=0.55 seconds",
+        f"PREVIEW_REPLAY source=microphone expected=14 recall=0.7857142857142857 ending=true first_controller={mic if mic == 'nil' else f'Optional({mic} seconds)'}",
+        f"PREVIEW_REPLAY source=system expected=14 recall=1.0 ending=true first_controller=Optional({system} seconds)",
+        "",
+    ))
+
+
+class ReplayReportTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.completed = self.directory / "completed"
+
+    def write_trial(self, index, **kwargs):
+        path = self.directory / f"trial-{index}.log"
+        path.write_text(replay_log(index, **kwargs), encoding="utf-8")
+        return path
+
+    def test_nearest_rank_and_failed_timings_use_every_trial(self):
+        for index in range(1, 19):
+            self.write_trial(index)
+        self.write_trial(19, outcome="failed", mic="2.000")
+        self.write_trial(20, outcome="failed", mic="2.75", system="2.8")
+        self.completed.write_text("".join(f"{index} {int(index >= 19)}\n" for index in range(1, 21)))
+
+        report = make_report(self.directory, 20)
+
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["gate_failures"], ["failed_trials", "microphone_controller_p95_limit"])
+        self.assertEqual(report["trials"]["failed_and_measured"], 2)
+        self.assertEqual(report["trials"]["measured"], 20)
+        self.assertEqual(report["tracks"]["microphone"]["controller_seconds_p95_nearest_rank"], 2.0)
+        self.assertEqual(report["tracks"]["system"]["controller_seconds_p95_nearest_rank"], 1.5)
+        self.assertEqual(report["tracks"]["microphone"]["median_word_recall"], 11 / 14)
+        self.assertEqual(report["tracks"]["microphone"]["failed_trials_with_controller_timing"], 2)
+
+    def test_passes_only_complete_matching_fixture_evidence(self):
+        self.completed.write_text("1 0\n2 0\n")
+        self.write_trial(1)
+        self.write_trial(2)
+
+        report = make_report(self.directory, 2)
+
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["installed_ui_measured"])
+        self.assertEqual(report["startup_model_word_coverage"]["required_word_hits"], 12)
+        self.assertEqual(report["tracks"]["system"]["tail_coverage"], 1)
+
+    def test_missing_log_duration_and_exit_are_distinct(self):
+        self.completed.write_text("1 0\n2 1\n")
+        self.write_trial(1, mic="nil")
+        self.write_trial(3)
+
+        report = make_report(self.directory, 3)
+
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["input_problems"]["missing_trial_logs"], 1)
+        self.assertEqual(report["trials"]["failed"], 1)
+        self.assertEqual(report["trials"]["missing_completion_status"], 1)
+        self.assertEqual(report["trials"]["missing_measurement"], 2)
+        self.assertEqual(report["tracks"]["microphone"]["missing_track_trials"], 1)
+        self.assertEqual(report["tracks"]["microphone"]["missing_controller_trials"], 2)
+
+    def test_duplicate_rows_logs_and_receipts_are_inadmissible(self):
+        self.completed.write_text("1 0\n1 0\n2 0\n3 0\n")
+        first = self.write_trial(1)
+        (self.directory / "trial-2.log").write_bytes(first.read_bytes())
+        extra_marker = replay_log(3).splitlines()[-1]
+        third = self.write_trial(3)
+        third.write_text(third.read_text() + extra_marker + "\n")
+
+        report = make_report(self.directory, 3)
+
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["input_problems"]["duplicate_completion_rows"], 1)
+        self.assertEqual(report["input_problems"]["duplicate_trial_logs"], 2)
+        self.assertEqual(report["input_problems"]["invalid_trial_logs"], 1)
+        self.assertEqual(report["trials"]["measured"], 0)
+
+    def test_mixed_backend_and_xctest_status_fail(self):
+        self.completed.write_text("1 0\n2 0\n")
+        self.write_trial(1)
+        self.write_trial(2, outcome="failed", startup_metal="true")
+
+        report = make_report(self.directory, 2)
+
+        self.assertFalse(report["passed"])
+        self.assertIn("mixed_startup_backend_profiles", report["gate_failures"])
+        self.assertIn("conflicting_trial_statuses", report["gate_failures"])
+        self.assertEqual(report["trials"]["measured"], 2)
+
+    def test_skipped_case_quality_and_other_suite_fail(self):
+        self.completed.write_text("1 0\n2 0\n3 0\n")
+        first = self.write_trial(1)
+        first.write_text(first.read_text().replace("required_words=3/3", "required_words=2/3")
+                         .replace("recall=1.0 ending=true", "recall=0.5 ending=false"))
+        self.write_trial(2, outcome="skipped")
+        third = self.write_trial(3)
+        third.write_text(third.read_text() + "Test Suite 'OtherSuite' started at other.\n")
+
+        report = make_report(self.directory, 3)
+
+        self.assertFalse(report["passed"])
+        self.assertIn("fixture_quality_shortfall", report["gate_failures"])
+        self.assertIn("skipped_fixture_tests", report["gate_failures"])
+        self.assertEqual(report["input_problems"]["invalid_trial_logs"], 1)
+        self.assertEqual(report["tracks"]["system"]["minimum_word_recall"], 0.5)
+        self.assertEqual(report["tracks"]["system"]["tail_retained_trials"], 1)
+
+    def test_cli_returns_only_aggregates_and_refuses_symlinked_receipt(self):
+        self.completed.write_text("1 0\n2 0\nprivate-completion-text\n")
+        valid = self.write_trial(1)
+        valid.write_text(valid.read_text() + "/private/input-path and private-text\n")
+        (self.directory / "trial-2.log").symlink_to(valid)
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).with_name("replay_report.py")),
+             str(self.directory), "--expected", "2"],
+            capture_output=True, text=True, check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn("private-", result.stdout)
+        self.assertNotIn(str(self.directory), result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["input_problems"]["invalid_trial_logs"], 1)
+        self.assertEqual(report["input_problems"]["invalid_completion_rows"], 1)
+        self.assertEqual(report["trials"]["measured"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,102 @@
+# Retrace transcription checks
+
+Use one cycle per meaningful decision. Start with the running recorder, reproduce
+one failure on private test data, change the smallest responsible component,
+repeat the same measurements and inspect what got worse. No part of this
+workflow schedules a task, edits a library, installs an app or sends recordings.
+
+## 1. Inspect the laptop
+
+Run from the checkout root with Python 3.10 or later.
+
+```sh
+umask 077
+python3 -B scripts/product_quality/cycle.py
+```
+
+The check matches the running image and its open default library to the files
+on disk before and after reading. The checkout can differ from that image.
+It uses a time-limited, read-only database helper and bounded log reads. A
+privacy hold stops the content-dependent counts. Never bypass that fence.
+Aggregate evidence stays in the owner's private
+`~/Library/Caches/RetraceProductChecks` directory. Keep those receipts and
+build logs out of source control. An interrupted check or a change of image
+or store starts a fresh comparison.
+
+Exit 2 means the check itself could not run. Exit 1 means investigate the
+listed conditions. Exit 0 still requires independent acceptance evidence.
+First check for deliberate pause, missing evidence or capture gaps. Next
+separate missing words from stalled quality reviews, missing context and
+retained wording. Compare review permits, pressure reasons, persistence and
+sampling coverage before changing CPU policy. Low activity alone cannot prove
+that a recording is blank. Net queue movement includes new arrivals. Overlapping
+windows, sentence rows and distinct recordings have different denominators.
+
+## 2. Challenge consequential decisions
+
+Request a single read-only second opinion after two fixes fail the same
+reproduction, when observations conflict, or before a consequential change
+to architecture, privacy, data integrity or release safety. Routine patches
+use tests. Name the unresolved question, the alternatives and what measurement
+would disprove the preferred explanation.
+
+```sh
+python3 -B scripts/product_quality/cycle.py --advice release_risk --check-auth
+```
+
+Other triggers are `repeated_failure`, `conflicting_observations`,
+`architecture_risk` and `privacy_risk`. The optional check only inspects
+local Claude Code status. It never invokes a model. Stuart's requested route
+is Opus at maximum effort within included Claude Pro usage. An account type
+alone cannot verify included usage. If the plan, charge route or requested
+effort is unverified, record the block and run the local counter-test. Do
+not change accounts, consume extra usage, send data via API or fall back to
+another subscription. Keep advisory input to de-identified, authored cases
+and aggregate measurements. Validate advice independently.
+
+## 3. Reproduce and measure
+
+```sh
+python3 -B -m unittest discover -s scripts/product_quality
+python3 -B scripts/validate_noninteractive.py debug --filter 'LiveTranscriptionControllerTests|LocalWindowedPreviewAdmissionTests|AutomaticAudioSelectionTests|RetainedDraftReviewIntegrationTests|SavedDraftSearchLatencyTests|InstalledManualRefinementTests|ManualRefinementPresentationTests'
+python3 -B scripts/validate_noninteractive.py debug --sustained-preview-model "$TINY" --sustained-preview-fixtures "$WAV_DIR"
+python3 -B scripts/product_quality/replay_report.py "$TRIAL_DIR"
+```
+
+The paced replay requires the pinned tiny model. Omit the fixtures option to
+render the two authored sentences locally with Karen, or supply the verified
+pair `microphone.wav` and `system.wav`. Do not supply recordings. For a series,
+keep a fresh private directory with one unmodified direct XCTest log per run
+named `trial-1.log` through `trial-20.log` and a `completed` file with one
+space-separated trial number and exit status per line. Run the entire
+`AppTests.SustainedLivePreviewTests` class each time against the same build,
+backend and workload. Keep failed runs. The report measures when words reach
+the controller. Only an actual draw can establish visible latency.
+
+## 4. Release and recheck
+
+Record the source hash, clean debug results including skips, a separate clean
+optimised build, bundle and model hashes, signature, permissions and verified
+rollback before replacing anything. Keep capture and storage changes separate.
+Run the same checks against the mapped installed image after any approved
+change. A signed bundle on disk cannot prove a running upgrade.
+
+- Under 500 queued recordings and broken quality work, measure missing words
+  and p95 below two seconds on each track, separately for cold, warm, rollover
+  and refusal cases. Measure search from recording commit separately.
+- Use [independently labelled speech](../speech_accuracy/README.md) for word
+  errors, critical terms, leading words, uncertain speech and speaker precision
+  and recall. A saved review receipt does not establish accuracy. Keep speaker
+  names gated at 98% precision and 75% recall on eligible enrolled turns.
+- Require exact playback, surviving corrections, non-leaking captions and
+  continuous coverage. Rehearse failure, cancellation, restart and rollback
+  with private fixtures. An untested privacy or storage change stays off.
+- Use [matched performance comparisons](../live_context_acceptance/README.md)
+  for three hour-long dual-source pairs. CPU, memory, energy and foreground
+  latency must stay within 10% of the baseline. Report the one-core CPU
+  target and active-use reduction separately. Include the measurement gaps.
+
+Keep installation, performance and acceptance open until independently
+verified. Recheck after an observed regression, host or route change, or a
+new build. A quiet interval and a green test suite alone cannot close a
+reported defect.
