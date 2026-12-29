@@ -129,7 +129,8 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(self.observe({**observed, "status": "privacy_blocked"})["review_observations"], [])
 
     def test_review_gaps_and_backlog_comparison_are_distinct(self):
-        old = sample(words=3, words_awaiting_quality=2, quality_checked=1, context_outstanding=1, context_checked=1)
+        old = sample(recordings=3, words=3, words_awaiting_quality=2, quality_checked=1,
+                     context_outstanding=1, context_checked=1)
         old["global_backlog"]["pending_rows"] = 95
         first = self.observe(old)
         self.assertEqual(first["investigate"], [
@@ -144,6 +145,58 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(json.loads((self.directory / "latest.json").read_bytes()), next_check)
         self.assertEqual(len(list(self.directory.glob("*.json"))), 3)
         self.assertTrue(all((f.stat().st_mode & 0o077) == 0 for f in self.directory.iterdir()))
+
+    def test_quiet_hour_still_surfaces_older_transcription_work(self):
+        snapshot = sample()
+        windows = snapshot["sources"]["microphone"]["windows"]
+        windows["24h"] = {
+            **windows["1h"], "recordings": 1400, "words": 405, "words_awaiting_quality": 405,
+            "context_requested": 31, "context_outstanding": 31, "other_pending": 930,
+            "pending_without_words": 930,
+        }
+        result = self.observe(snapshot)
+        self.assertEqual(result["investigate"], [
+            "trace_older_quality_wait", "trace_older_context_wait", "check_older_saved_draft_coverage",
+        ])
+        self.assertEqual(result["schema"], 1)
+        self.assertEqual(result["sample"], snapshot)
+        self.assertEqual(result["acceptance"], "investigate")
+        self.assertEqual(cycle.prioritise(RUNNING, {**snapshot, "status": "privacy_blocked"}),
+                         ["respect_privacy_hold"])
+        self.assertEqual(cycle.prioritise({"status": "not_running"}, snapshot), ["verify_running_build"])
+
+    def test_recent_findings_come_first_and_older_counts_use_matching_sources(self):
+        snapshot = sample(recordings=3, words=3, words_awaiting_quality=3)
+        mic = snapshot["sources"]["microphone"]["windows"]
+        system = sample()["sources"]["microphone"]
+        system["windows"]["24h"] = {
+            **system["windows"]["1h"], "recordings": 3, "words": 3, "words_awaiting_quality": 3,
+        }
+        snapshot["sources"]["system"] = system
+        self.assertEqual(cycle.prioritise(RUNNING, snapshot), [
+            "trace_recent_quality_wait", "trace_older_quality_wait",
+        ])
+        mic["24h"] = dict(mic["1h"])
+        del system["windows"]["24h"]
+        self.assertEqual(cycle.prioritise(RUNNING, snapshot), ["trace_recent_quality_wait"])
+
+    def test_incomplete_or_invalid_windows_do_not_supply_older_findings(self):
+        snapshot = sample(recordings=3, words=2, words_awaiting_quality=2)
+        windows = snapshot["sources"]["microphone"]["windows"]
+        hour = windows["1h"]
+        day = {**hour, "recordings": 5, "words": 4, "words_awaiting_quality": 4}
+        for bad_day in (
+            None, [], {"words_awaiting_quality": 4},
+            {**day, "words_awaiting_quality": True}, {**day, "words_awaiting_quality": -1},
+            {**day, "words_awaiting_quality": "4"}, {**day, "words_awaiting_quality": 1},
+            {**day, "recordings": 3}, {**day, "recordings": 4},
+        ):
+            with self.subTest(day=bad_day):
+                windows["24h"] = bad_day
+                self.assertEqual(cycle.prioritise(RUNNING, snapshot), ["trace_recent_quality_wait"])
+        windows["24h"] = day
+        hour["words_awaiting_quality"] = True
+        self.assertEqual(cycle.prioritise(RUNNING, snapshot), [])
 
     def test_older_status_changes_are_visible_despite_offsetting_arrivals(self):
         self.observe(dated_sample(100250), now=100.250)
@@ -253,7 +306,7 @@ class CycleTests(unittest.TestCase):
             self.assertIn("check_resource_coverage", self.observe(observed)["investigate"])
 
     def test_recording_risk_and_preview_loss_come_before_review(self):
-        snapshot = sample(other_pending=5, words_awaiting_quality=2)
+        snapshot = sample(recordings=5, other_pending=5, words_awaiting_quality=2)
         snapshot["sources"]["microphone"]["last_recording_end_age_seconds"] = 120
         snapshot["logs"] = {"status": "partial", "live_draft": {"overflows": 1, "resource_pressure": 2}}
         result = self.observe(snapshot)

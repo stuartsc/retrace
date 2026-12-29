@@ -27,6 +27,11 @@ HISTORY = Path.home() / "Library/Caches/RetraceProductChecks"
 DB = Path.home() / "Library/Application Support/Retrace/retrace.db"
 LOGS = Path.home() / "Library/Logs/Retrace"
 VERSION = 1
+TRANSCRIPTION_CHECKS = (
+    ("words_awaiting_quality", "trace_recent_quality_wait", "trace_older_quality_wait"),
+    ("context_outstanding", "trace_recent_context_wait", "trace_older_context_wait"),
+    ("pending_without_words", "check_saved_draft_coverage", "check_older_saved_draft_coverage"),
+)
 
 
 def _command(command: list[str]) -> bytes:
@@ -103,6 +108,35 @@ def installed() -> dict:
         return {"status": "unverified"}
 
 
+def _transcription_window(window: object) -> bool:
+    if not isinstance(window, dict):
+        return False
+    total = window.get("recordings")
+    return (type(total) is int and total >= 0
+            and all(type(count) is int and 0 <= count <= total
+                    for count in (window.get(metric) for metric, _, _ in TRANSCRIPTION_CHECKS)))
+
+
+def _transcription_findings(sources: dict) -> list[str]:
+    recent, older = set(), set()
+    for source in sources.values():
+        windows = source["windows"]
+        hour = windows.get("1h")
+        if not _transcription_window(hour):
+            continue
+        recent.update(metric for metric, _, _ in TRANSCRIPTION_CHECKS if hour[metric] > 0)
+        day = windows.get("24h")
+        if not _transcription_window(day):
+            continue
+        # Both windows use the same recording groups and observation time.
+        available = day["recordings"] - hour["recordings"]
+        differences = {metric: day[metric] - hour[metric] for metric, _, _ in TRANSCRIPTION_CHECKS}
+        if all(0 <= count <= available for count in differences.values()):
+            older.update(metric for metric, count in differences.items() if count > 0)
+    return ([finding for metric, finding, _ in TRANSCRIPTION_CHECKS if metric in recent]
+            + [finding for metric, _, finding in TRANSCRIPTION_CHECKS if metric in older])
+
+
 def prioritise(app: dict, sample: dict) -> list[str]:
     """Ordered reasons to investigate, never a declaration that speech was absent."""
     findings = []
@@ -122,13 +156,7 @@ def prioritise(app: dict, sample: dict) -> list[str]:
     if any(group.get("sample_to_draw", {}).get("p95_ms", 0) >= 2000
            for group in logs.get("preview_summaries", {}).values()):
         findings.append("trace_slow_visible_words")
-    hour = [s["windows"]["1h"] for s in sample["sources"].values()]
-    if any(w["words_awaiting_quality"] for w in hour):
-        findings.append("trace_recent_quality_wait")
-    if any(w["context_outstanding"] for w in hour):
-        findings.append("trace_recent_context_wait")
-    if any(w["pending_without_words"] for w in hour):
-        findings.append("check_saved_draft_coverage")
+    findings.extend(_transcription_findings(sample["sources"]))
     if logs.get("status") != "ok":
         findings.append("restore_measurement_coverage")
     if sample.get("resource_usage", {}).get("status") != "ok":

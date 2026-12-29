@@ -39,6 +39,17 @@ sampling coverage before changing CPU policy. Low activity alone cannot prove
 that a recording is blank. Overlapping windows, sentence rows and distinct
 recordings have different denominators.
 
+The report lists the last hour's transcription findings first. It then flags
+recordings older than one hour and up to 24 hours for three separate checks.
+`trace_older_quality_wait` points to saved words awaiting a quality review,
+`trace_older_context_wait` to outstanding context requests, and
+`check_older_saved_draft_coverage` to pending recordings where the check found
+no saved words. To see how many, subtract each source's `1h` count from its
+`24h` count for the corresponding measure. Each window uses the latest start
+time within a recording group. Missing or inconsistent windows supply no
+older finding for that source. The three categories can overlap, and their
+counts cannot establish silence or transcription accuracy.
+
 The global queue change includes arrivals. On consecutive valid checks at most
 24 hours apart, `comparison.dated_backlog` compares pending and repair row
 counts strictly before the previous check's millisecond timestamp, using the
