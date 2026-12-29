@@ -26,6 +26,8 @@ public actor DataAdapter {
 
     private let retraceConnection: DatabaseConnection
     private let retraceConfig: DatabaseConfig
+    private var audioSearchReader: LiveAudioContextReader?
+    private var audioSearchIdentity = UUID()
 
     private var rewindConnection: DatabaseConnection?
     private var rewindConfig: DatabaseConfig?
@@ -149,6 +151,20 @@ public actor DataAdapter {
 
     /// Initialize the adapter
     public func initialize() async throws {
+        if audioSearchReader == nil {
+            // Screen FTS reads can suspend the actor between step and finalise.
+            // A separate audio handle must acquire its own current privacy snapshot.
+            audioSearchIdentity = UUID()
+            audioSearchReader = LiveAudioContextReader(openConnection: { [database, retraceConnection] in
+                let reader = try await database.makeRecallReadConnection()
+                let path = try Self.validatedDatabasePath(retraceConnection)
+                guard let audio = reader.getConnection(), let screen = retraceConnection.getConnection(),
+                      try Self.validatedDatabasePath(reader) == path,
+                      path == nil ? audio == screen : (audio != screen && sqlite3_db_readonly(audio, "main") == 1)
+                else { throw AudioSearchError.unavailable }
+                return reader
+            })
+        }
         isInitialized = true
 
         // Cache the hidden tag ID
@@ -165,6 +181,9 @@ public actor DataAdapter {
     /// Shutdown the adapter
     public func shutdown() async {
         isInitialized = false
+        let oldReader = audioSearchReader
+        audioSearchReader = nil
+        await oldReader?.close()
         await disconnectRewind()
         cachedHiddenTagId = nil
         Log.info("[DataAdapter] Shutdown complete", category: .app)
@@ -1060,7 +1079,7 @@ public actor DataAdapter {
                     stamp.nativeRevision = try Self.searchInteger(request.connection,
                         sql: "SELECT revision FROM recall_search_revision WHERE id=1")
                 } else {
-                    _ = try Self.validatedImportedDatabasePath(request.connection)
+                    _ = try Self.validatedDatabasePath(request.connection)
                     stamp.rewindDataVersion = try Self.searchInteger(request.connection, sql: "PRAGMA data_version")
                     stamp.rewindTotalChanges = sqlite3_total_changes64(request.connection.getConnection())
                 }
@@ -1211,7 +1230,7 @@ public actor DataAdapter {
                 return SearchIndexStamp(nativeRevision: try Self.searchInteger(connection,
                     sql: "SELECT revision FROM recall_search_revision WHERE id=1"))
             }
-            _ = try Self.validatedImportedDatabasePath(connection)
+            _ = try Self.validatedDatabasePath(connection)
             return SearchIndexStamp(rewindDataVersion: try Self.searchInteger(connection, sql: "PRAGMA data_version"),
                                     rewindTotalChanges: sqlite3_total_changes64(connection.getConnection()))
         }
@@ -1253,7 +1272,7 @@ public actor DataAdapter {
     /// An open SQLite reader can outlive the file at its pathname. Its version
     /// counter then remains unchanged, so ask the VFS whether that exact opened
     /// file moved before using any pathname-derived registry identity.
-    private static func validatedImportedDatabasePath(_ connection: DatabaseConnection,
+    private static func validatedDatabasePath(_ connection: DatabaseConnection,
                                                        requireFile: Bool = false) throws -> String? {
         guard let db = connection.getConnection(), let filename = sqlite3_db_filename(db, "main") else {
             throw EvidenceUnavailableReason.integrityFailure
@@ -1274,7 +1293,7 @@ public actor DataAdapter {
     }
 
     private static func importedStoreIdentity(_ connection: DatabaseConnection) throws -> String {
-        guard let path = try validatedImportedDatabasePath(connection, requireFile: true) else {
+        guard let path = try validatedDatabasePath(connection, requireFile: true) else {
             throw EvidenceUnavailableReason.integrityFailure
         }
         let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
@@ -1283,7 +1302,7 @@ public actor DataAdapter {
               let created = (attributes[.creationDate] as? Date)?.timeIntervalSince1970 else {
             throw EvidenceUnavailableReason.integrityFailure
         }
-        _ = try validatedImportedDatabasePath(connection, requireFile: true)
+        _ = try validatedDatabasePath(connection, requireFile: true)
         return "\(url.path)|\(fileID)|\(created)"
     }
 
@@ -3543,19 +3562,28 @@ public actor DataAdapter {
             parts.excludeTerms.map { " NOT \($0)" }.joined()
     }
 
-    public func searchAudio(query: SearchQuery) throws -> AudioSearchPage {
-        guard isInitialized else { throw DataAdapterError.notInitialized }
+    public func searchAudio(query: SearchQuery) async throws -> AudioSearchPage {
+        guard isInitialized, let reader = audioSearchReader else { throw DataAdapterError.notInitialized }
         let parts = Self.parseFTSQueryComponents(query.text)
         guard !parts.includeParts.isEmpty else { return AudioSearchPage() }
         let match = "(" + parts.includeParts.joined(separator: " ") + ")" +
             parts.excludeTerms.map { " NOT \($0)" }.joined()
-        return try AudioSearchReader.search(connection: retraceConnection, owner: searchConnectionIdentity,
-                                            query: query, match: match)
+        let owner = audioSearchIdentity
+        let result = try await reader.withSearchConnection { connection in
+            try AudioSearchReader.search(connection: connection, owner: owner, query: query, match: match)
+        }
+        guard audioSearchReader === reader else { throw AudioSearchError.changed }
+        return result
     }
 
-    public func resolveAudioSearchHit(_ hit: AudioSearchHit) throws -> AudioTranscription {
-        guard isInitialized else { throw AudioSearchError.changed }
-        return try AudioSearchReader.resolve(hit, connection: retraceConnection, owner: searchConnectionIdentity)
+    public func resolveAudioSearchHit(_ hit: AudioSearchHit) async throws -> AudioTranscription {
+        guard isInitialized, let reader = audioSearchReader else { throw AudioSearchError.changed }
+        let owner = audioSearchIdentity
+        let record = try await reader.withSearchConnection { connection in
+            try AudioSearchReader.resolve(hit, connection: connection, owner: owner)
+        }
+        guard audioSearchReader === reader else { throw AudioSearchError.changed }
+        return record
     }
 
     private nonisolated static func parseFTSQueryComponents(_ text: String) -> FTSQueryComponents {
