@@ -35,6 +35,14 @@ In the next 20 runs the microphone and Mac tracks each kept 20 opening pairs and
 
 On the companion GPU the pinned MLX large model made five word edits in 283 reference words from 23 VCTK clips. It retained 22/23 opening words, 9/9 entities, 11/11 numbers and 4/4 negations. Cold inference took 2.92 s, with a warm median of 1.316 s. Four repeated clips at each of −45 and −55 dBFS retained all 22 words per group. These two speakers and attenuated clips are a small diagnostic, not a held-out speaker-naming or whispered-speech evaluation. No personal recordings were sent. The separate one-thread CPU test uses different hardware and a different model.
 
+## Companion and CPU follow-up
+
+The second machine initially used its own acceptance flag for saved speaker text. A private test with real AAC and SQLite reproduced a dropped negation, disagreement between the text on screen and its searchable aggregate, and an unsafe later repair. Ten assertions failed on the old path. The recorder now checks the original and the prior accepted reading, source coverage and the words that actually appear on screen. A rejected replacement cannot displace the draft, own a repair slot or reappear on an automatic search recheck. An acceptable earlier quality reading remains available. Direct playback of an explicit reference still resolves its own audio.
+
+The first attempt also hid offline label editing. Two assertions failed in the wider run. Separated the explicit correction sheet from automatic publication, added the draft for comparison, and tested manual correction and undo. A second regression reproduced a late refresh overwriting a newer CPU reading. After both fixes the companion ran 265 targeted tests with three skips and no failures. These are headless tests against private stores. No paired recording was transmitted.
+
+The running build at 19:33 Brisbane time still reported 207,577 pending windows and 27,722 repairs. In 24 hours, 321 microphone windows had saved words, 72 had a recorded quality check and one had a promoted revision. A checked window and a changed transcript count different things. No local review permit opened in the sampled last hour. The one-thread debug CPU replay took over 53 seconds on each of its first four large-model reads. A 15-second short-pause permit cannot accommodate that workload. Long quiet-period permits, the optimised app and accelerated execution must be measured separately.
+
 ## Release state at the first source checkpoint
 
 The candidate is a source repair. No installation, capture change, library repair, cleanup or model download has been performed. Preserve the running app and rollback material. A signing identity was unavailable to this session. Native permissions, physical dual-source display timing and all matched performance gates remain open. Do not use an unsigned replacement or restart the recorder to work round this.
