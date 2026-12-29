@@ -37,6 +37,7 @@ def remote_monitor(root: Path, job: str):
                 sys.executable,
                 "-m",
                 "retrace_companion.lease_watchdog",
+                "--supervisor-pipe",
                 "--database",
                 str(root / "delivery.sqlite"),
                 "--job",
@@ -47,7 +48,7 @@ def remote_monitor(root: Path, job: str):
                 str(write_fd),
             ],
             pass_fds=(write_fd,),
-            stdin=subprocess.DEVNULL,
+            stdin=0,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -76,6 +77,13 @@ def remote_monitor(root: Path, job: str):
         os.close(native_lock)
 
 
+def await_remote_owner():
+    # A crashed supervisor closes the pipe without a grant. Do not open
+    # the request, a decoder or any model before the durable handoff.
+    if not select.select([0], [], [], 3)[0] or os.read(0, 1) != b"G":
+        raise SystemExit(2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -91,6 +99,8 @@ def main():
     digest(args.job)
     if args.wait_for_claim and args.remote:
         parser.error("the local readiness handshake cannot be used for a remote lease")
+    if args.remote:
+        await_remote_owner()
     from audio_worker.readiness import EXIT_CODES, WorkerFault, load_backend, probe
 
     ready_backend = None

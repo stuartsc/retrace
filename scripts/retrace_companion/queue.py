@@ -269,6 +269,17 @@ class CompanionQueue:
             from .execution import initialize
 
             initialize(self.db)
+            # Older workers do not know about process ownership and attempt
+            # to reset every running job on startup. A rollback must not
+            # make unresolved native readers look safe to retire.
+            self.db.execute("""
+                CREATE TRIGGER IF NOT EXISTS guard_execution_owner
+                BEFORE UPDATE OF state ON jobs
+                WHEN OLD.state='running' AND NEW.state IS NOT 'running'
+                     AND EXISTS (SELECT 1 FROM execution_owner WHERE job_id=OLD.id)
+                BEGIN
+                    SELECT RAISE(ABORT,'execution_unjoined');
+                END""")
             self.db.execute("PRAGMA application_id=1381253968")
             if version < 2:
                 self.db.execute("PRAGMA user_version=2")
@@ -430,8 +441,17 @@ class CompanionQueue:
             raise CompanionError("media_capacity")
 
     def recover_interrupted(self):
+        from .execution import group_alive
+
         self.db.execute("UPDATE execution_grants SET revoked=2 WHERE revoked=0")
-        # Caller holds the process lock for the sole model-owning inference process.
+        # The worker lock proves the old supervisor is gone, not its native
+        # descendants. Probe the recorded group only, never signal a reused ID.
+        owner = self.db.execute("SELECT pgid FROM execution_owner WHERE singleton=1").fetchone()
+        if owner is not None:
+            group = owner[0]
+            if type(group) is not int or not 1 < group <= 2_147_483_647 or group_alive(group):
+                raise CompanionError("execution_unjoined")
+            self.db.execute("DELETE FROM execution_owner WHERE singleton=1 AND pgid=?", (group,))
         self.db.execute(
             "UPDATE jobs SET state='pending',retry_after=0,reason='interrupted' WHERE state='running'"
         )

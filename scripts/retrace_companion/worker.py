@@ -299,6 +299,11 @@ def run_worker(root, outlook, once=False):
         queue.close()
 
 
+def _require_drained(db, error):
+    if db.execute("SELECT 1 FROM execution_owner LIMIT 1").fetchone():
+        raise CompanionError("execution_unjoined") from error
+
+
 def serve_queue(queue, outlook, once):
     from audio_worker.readiness import WorkerFault
     from .execution import report_worker_state
@@ -353,10 +358,12 @@ def serve_queue(queue, outlook, once):
                     result = processor.process(work["jobID"], work["request"])
                     queue.complete(work["jobID"], encode(result))
             except WorkerFault as fault:
+                _require_drained(queue.db, fault)
                 report_worker_state(queue.db, "unavailable", fault.reason)
                 next_check = time.monotonic() + 60
                 queue.fail(work["jobID"], fault.reason)
             except Exception as error:
+                _require_drained(queue.db, error)
                 # Never expose paths, model diagnostics or captured text through status.
                 reason = (
                     str(error)
@@ -365,11 +372,11 @@ def serve_queue(queue, outlook, once):
                 )
                 queue.fail(work["jobID"], reason)
             finally:
-                # The native supervisor has already joined its process group.
-                # This final handoff also covers pure-context work and permits
-                # cleanup after a tombstone arrived while the child was exiting.
+                # A failed stop must leave the running fence in place, even
+                # when a privacy tombstone arrived during the final handoff.
                 queue.db.execute("""INSERT OR IGNORE INTO privacy_execution_joined
-                    SELECT job_id FROM privacy_jobs WHERE job_id=? AND retired=0""", (work["jobID"],))
+                    SELECT job_id FROM privacy_jobs WHERE job_id=? AND retired=0
+                    AND NOT EXISTS(SELECT 1 FROM execution_owner)""", (work["jobID"],))
         if once:
             return
         if not work:

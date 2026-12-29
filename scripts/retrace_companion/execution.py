@@ -47,6 +47,11 @@ def initialize(db):
     db.execute(
         "CREATE TABLE IF NOT EXISTS execution_worker(singleton INTEGER PRIMARY KEY, heartbeat REAL NOT NULL)"
     )
+    # The sole worker records its new process group before that process may
+    # read the request. An interrupted release must survive a worker restart.
+    db.execute("""CREATE TABLE IF NOT EXISTS execution_owner(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), job_id TEXT NOT NULL,
+        pgid INTEGER NOT NULL CHECK(pgid BETWEEN 2 AND 2147483647))""")
 
     db.execute("""CREATE TABLE IF NOT EXISTS audio_worker_state(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL, reason TEXT)""")
@@ -166,7 +171,7 @@ def revoke(db, job_id, attempt):
     return {"joined": joined, "attempt": attempt}
 
 
-def _signal_group(group, sig):
+def _signal_group(group, sig, process=None):
     try:
         os.killpg(group, sig)
         return True
@@ -177,6 +182,10 @@ def _signal_group(group, sig):
         # Probe only. Never repeat a denied signal or infer exit from EPERM.
         for _ in range(5):
             time.sleep(0.02)
+            if process is not None:
+                # Darwin can keep reporting EPERM for our own zombie until
+                # the leader is reaped, even without any live descendants.
+                process.poll()
             try:
                 os.killpg(group, 0)
             except ProcessLookupError:
@@ -197,10 +206,10 @@ def stop_and_join(process):
     # The direct Python child can exit before an ffmpeg/native descendant.
     # Ownership is released only once the entire group has left.
     group = process.pid
-    if _signal_group(group, signal.SIGTERM):
+    if _signal_group(group, signal.SIGTERM, process):
         deadline = time.monotonic() + 1
-        while group_alive(group):
-            if time.monotonic() >= deadline and not _signal_group(group, signal.SIGKILL):
+        while _signal_group(group, 0, process):
+            if time.monotonic() >= deadline and not _signal_group(group, signal.SIGKILL, process):
                 break
             process.poll()  # reap the leader while waiting for descendants
             time.sleep(0.02)
@@ -250,18 +259,33 @@ def supervised(queue, work, outlook, *, speaker_fd=None):
             ],
             pass_fds=(() if speaker_fd is None else (speaker_fd,)),
             env=worker_environment(),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
     except OSError as error:
         raise WorkerFault("runtime_missing") from error
+    registered = False
     try:
-        while process.poll() is None:
-            if not permitted(queue.db, job_id):
+        with process.stdin:
+            if queue.db.in_transaction:
+                raise CompanionError("execution_uncommitted")
+            queue.db.execute(
+                "INSERT INTO execution_owner(singleton,job_id,pgid) VALUES(1,?,?)",
+                (job_id, process.pid),
+            )
+            registered = True
+            if queue.db.in_transaction or not permitted(queue.db, job_id):
                 raise CompanionError("execution_expired")
-            time.sleep(0.1)
+            process.stdin.write(b"G")
+            process.stdin.flush()
+            # The independent watchdog inherits the read end. EOF means
+            # this supervisor disappeared even for an older, unleased job.
+            while process.poll() is None:
+                if not permitted(queue.db, job_id):
+                    raise CompanionError("execution_expired")
+                time.sleep(0.1)
         for reason, status in EXIT_CODES.items():
             if process.returncode == status:
                 raise WorkerFault(reason)
@@ -273,3 +297,10 @@ def supervised(queue, work, outlook, *, speaker_fd=None):
         return decode(read_private(output, MAX_RESULT), MAX_RESULT)
     finally:
         stop_and_join(process)
+        if registered:
+            removed = queue.db.execute(
+                "DELETE FROM execution_owner WHERE singleton=1 AND job_id=? AND pgid=?",
+                (job_id, process.pid),
+            )
+            if removed.rowcount != 1:
+                raise CompanionError("execution_unjoined")

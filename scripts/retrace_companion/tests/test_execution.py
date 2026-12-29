@@ -80,7 +80,7 @@ class ExecutionTests(unittest.TestCase):
                     with patch.object(local_job, "main", side_effect=CompanionError(reason)), self.assertRaises(SystemExit) as exit:
                         local_job.run()
                     self.assertEqual(exit.exception.code, code)
-                    binary.write_text(f"#!/bin/sh\nexit {code}\n")
+                    binary.write_text(f'#!/bin/sh\n[ "$(dd bs=1 count=1 2>/dev/null)" = G ] || exit 1\nexit {code}\n')
                     binary.chmod(0o700)
                     with patch("retrace_companion.execution.locked_runtime", return_value=(root, None)):
                         with self.assertRaisesRegex(CompanionError, reason):
@@ -95,6 +95,45 @@ class ExecutionTests(unittest.TestCase):
         with self.assertRaises(CompanionError):
             grant(self.db, self.job, self.request())
         self.assertFalse(permitted(self.db, self.job))
+
+    def test_child_observes_committed_group_before_grant_and_parent_requires_a_join(self):
+        import shlex
+        from contextlib import closing
+        from retrace_companion import execution
+        from retrace_companion.contract import REPAIR_DEFERRAL_EXITS
+
+        reason, status = next(iter(REPAIR_DEFERRAL_EXITS.items()))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "queue.db"
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                initialize(db)
+                db.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY,state TEXT)")
+                heartbeat(db)
+                report_worker_state(db, "ready")
+                grant(db, self.job, self.request())
+                binary = root / "bin" / "python"
+                binary.parent.mkdir()
+                probe = (
+                    "import os, sqlite3, sys\n"
+                    "if os.read(0, 1) != b'G': sys.exit(1)\n"
+                    f"db = sqlite3.connect({str(path)!r})\n"
+                    "row = db.execute('SELECT job_id,pgid FROM execution_owner').fetchone()\n"
+                    f"sys.exit({status} if row == ({self.job!r}, os.getpgrp()) else 1)\n"
+                )
+                binary.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -IB -c {shlex.quote(probe)}\n")
+                binary.chmod(0o700)
+                queue = SimpleNamespace(db=db, root=root)
+                with patch.object(execution, "locked_runtime", return_value=(root, None)):
+                    with self.assertRaisesRegex(CompanionError, reason):
+                        supervised(queue, {"jobID": self.job}, root)
+                    self.assertIsNone(db.execute("SELECT 1 FROM execution_owner").fetchone())
+                    with (
+                        patch.object(execution, "stop_and_join", side_effect=PermissionError()),
+                        self.assertRaises(PermissionError),
+                    ):
+                        supervised(queue, {"jobID": self.job}, root)
+                    self.assertEqual(db.execute("SELECT job_id FROM execution_owner").fetchone(), (self.job,))
 
     def test_restart_fence_can_resume_same_attempt_but_explicit_revoke_cannot(self):
         grant(self.db, self.job, self.request())
@@ -176,6 +215,22 @@ class ExecutionTests(unittest.TestCase):
 
 
 class ExitRaceTests(unittest.TestCase):
+    def test_kill_denied_is_not_a_join_even_after_termination_deadline(self):
+        import signal
+        from unittest.mock import Mock
+        from retrace_companion import execution
+
+        child = Mock(pid=123)
+        with (
+            patch.object(execution.os, "killpg", side_effect=[None, None, PermissionError(), None]) as send,
+            patch.object(execution.time, "monotonic", side_effect=[0, 2]),
+            patch.object(execution.time, "sleep"),
+            self.assertRaises(PermissionError),
+        ):
+            execution.stop_and_join(child)
+        self.assertEqual([c.args[1] for c in send.call_args_list], [signal.SIGTERM, 0, signal.SIGKILL, 0])
+        child.wait.assert_not_called()
+
     def test_transient_denial_requires_group_disappearance_and_leader_join(self):
         import signal
         from unittest.mock import Mock
@@ -250,9 +305,22 @@ class LocalJobRoutingTests(unittest.TestCase):
         if remote:
             args.append("--remote")
         self.processor.process.reset_mock()
-        with patch.object(sys, "argv", args):
+        with patch.object(sys, "argv", args), patch.object(local_job, "await_remote_owner"):
             local_job.main()
         self.processor.process.assert_called_once_with(job_id, job)
+
+    def test_missing_start_permission_stops_before_any_recording_access(self):
+        with (
+            patch.object(sys, "argv", ["local_job", "--root", str(self.root), "--job", "a" * 64,
+                                      "--outlook", str(self.root), "--remote"]),
+            patch.object(local_job.os, "read", return_value=b""),
+            patch.object(local_job.select, "select", return_value=([0], [], [])),
+            patch.object(local_job, "read_private") as read,
+            self.assertRaises(SystemExit),
+        ):
+            local_job.main()
+        read.assert_not_called()
+        self.processor.process.assert_not_called()
 
     def test_only_remote_repair_selects_the_repair_backend(self):
         for job, remote, repair_only in (
@@ -385,6 +453,40 @@ class WatchdogProcessTests(unittest.TestCase):
                 stop_and_join(owner)
                 db.close()
 
+    def test_hung_legacy_owner_stops_when_supervisor_pipe_closes(self):
+        import select
+        import signal
+        import subprocess
+        from contextlib import closing
+        from retrace_companion.execution import stop_and_join
+
+        with tempfile.TemporaryDirectory() as directory:
+            with closing(sqlite3.connect(Path(directory) / "delivery.sqlite", isolation_level=None)) as db:
+                initialize(db)
+                db.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY,state TEXT)")
+                self.assertTrue(permitted(db, "a" * 64))
+            code = (
+                "import time\n"
+                "from pathlib import Path\n"
+                "from retrace_companion.local_job import await_remote_owner, remote_monitor\n"
+                "await_remote_owner()\n"
+                f"with remote_monitor(Path({directory!r}), {'a' * 64!r}):\n"
+                "    print('ready',flush=True)\n"
+                "    time.sleep(20)\n"
+            )
+            with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, start_new_session=True) as owner:
+                try:
+                    owner.stdin.write(b"G")
+                    owner.stdin.flush()
+                    self.assertTrue(select.select([owner.stdout], [], [], 5)[0])
+                    self.assertEqual(owner.stdout.readline(), b"ready\n")
+                    self.assertIsNone(owner.poll())
+                    owner.stdin.close()
+                    self.assertEqual(owner.wait(timeout=3), -signal.SIGKILL)
+                finally:
+                    stop_and_join(owner)
+
     def test_remote_monitor_is_joined_on_orderly_return(self):
         import os
         from pathlib import Path
@@ -416,11 +518,13 @@ class WatchdogProcessTests(unittest.TestCase):
             ) % (directory, "a" * 64)
             owner = subprocess.Popen(
                 [sys.executable, "-c", code],
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
             )
             try:
+                owner.wait(timeout=5)
                 output, error = owner.communicate(timeout=5)
                 self.assertEqual(owner.returncode, 0, error.decode())
                 watchdog_pid = int(output.strip())
