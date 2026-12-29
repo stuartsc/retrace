@@ -764,6 +764,40 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertEqual(hits.map(\.transcriptStatus), ["transcribed"])
     }
 
+    func testLowPowerContextStopsWhenUnpluggedDuringMediaReadOrRecognition() async throws {
+        let signal = Self.signal()
+        let saved = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
+        _ = try await seed(path: "audio/batch_1799999990000_system_near.m4a", source: .system, pass: 1,
+                           date: start.addingTimeInterval(-10), text: "Previous system conversation.")
+        _ = try await seed(path: saved.filePath, source: .system, pass: 1, date: start)
+        let id = try await seed(path: saved.filePath, source: .system, pass: 2, date: start,
+                                text: RecordingLevelFixtureModel.earlierText, confidence: 0.5)
+        let original = try await queries.getContextEntry(id: id)
+        for duringRead in [true, false] {
+            let unplugged = BackgroundProcessingCancellation()
+            let media = try refinementMedia(paths: [saved.filePath], frames: signal.count / 2) { _ in
+                if duringRead { unplugged.cancel() }
+            }
+            let model = RecordingLevelFixtureModel()
+            if !duringRead { await model.beforeReturn { unplugged.cancel() } }
+            let manager = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                audioWriter: writer, storageRoot: root, mediaReader: media, power: { (!unplugged.isCancelled, true) })
+            let permit = BackgroundProcessingPermit(threadCount: 1)
+            let since = start.addingTimeInterval(-30)
+            let result = await BackgroundProcessingContext.$permit.withValue(permit) {
+                await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, idleLowPowerPermitID: permit.id)
+            }
+            let calls = await model.calls
+            XCTAssertTrue(unplugged.isCancelled)
+            XCTAssertEqual(calls.count, duringRead ? 0 : 1)
+            XCTAssertEqual(result.deferredCount, 1)
+            XCTAssertEqual(result.refinedCount + result.keptCount, 0)
+            let after = try await queries.getContextEntry(id: id)
+            XCTAssertEqual(after?.text, original?.text)
+            XCTAssertEqual(after?.qualityFlags, original?.qualityFlags)
+        }
+    }
+
     func testContextualRefinementUsesItsGovernorPermitWithoutAnIndependentIdleDelay() {
         XCTAssertTrue(AudioContextualRefinementManager.allowsAutomaticTurn(onAC: true, lowPower: false, hasPermit: true, idleSeconds: 0))
         XCTAssertFalse(AudioContextualRefinementManager.allowsAutomaticTurn(onAC: true, lowPower: false, hasPermit: false, idleSeconds: 0))

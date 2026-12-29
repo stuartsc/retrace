@@ -43,6 +43,48 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         await governor.close()
     }
 
+    func testUnplugRevokesLowPowerContextEvenWhenMacOSKeepsItsGrant() async throws {
+        let unplugged = BackgroundProcessingCancellation()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { 1 },
+                                                     reviewOnMains: { !unplugged.isCancelled })
+        await governor.updateEnvironment(quietReviewEnvironment(1, lowPower: true))
+        let active = try await governor.tryAcquire(.localAudioRefinement)
+        let permit = try XCTUnwrap(active)
+        let id = await governor.idleLowPowerContextPermitID(permit)
+        XCTAssertEqual(id, permit.id)
+        unplugged.cancel()
+        await governor.updateEnvironment(quietReviewEnvironment(2, lowPower: true))
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        await governor.release(permit)
+        await governor.close()
+    }
+
+    func testLowPowerContextRequiresTheActivePluggedInQuietReview() async throws {
+        for pluggedIn in [true, false] {
+            let grant = ConsumableBackgroundGrant()
+            let governor = BackgroundProcessingGovernor(scheduler: grant, monotonicNow: { 1 },
+                                                         reviewOnMains: { pluggedIn })
+            await governor.updateEnvironment(quietReviewEnvironment(1, idle: 299, lowPower: true))
+            let early = try await governor.tryAcquire(.localAudioRefinement)
+            XCTAssertNil(early)
+            grant.grant()
+            await governor.updateEnvironment(quietReviewEnvironment(1, idle: 300, lowPower: true))
+            let admitted = try await governor.tryAcquire(.localAudioRefinement)
+            let permit = try XCTUnwrap(admitted)
+            let id = await governor.idleLowPowerContextPermitID(permit)
+            XCTAssertEqual(id, pluggedIn ? permit.id : nil)
+            let unrelated = await governor.idleLowPowerContextPermitID(.init(threadCount: 1))
+            XCTAssertNil(unrelated)
+            await governor.livePreviewSpeechWindowArrived()
+            let revoked = await governor.idleLowPowerContextPermitID(permit)
+            XCTAssertNil(revoked)
+            await governor.release(permit)
+            let stale = await governor.idleLowPowerContextPermitID(permit)
+            XCTAssertNil(stale)
+            await governor.close()
+        }
+    }
+
     func testOrdinaryRestSurvivesNoProgressSlowChecksBatteryAndActiveUse() async throws {
         enum Scenario: CaseIterable { case empty, cancelled, slow, battery, shortPause, lowPower, busy, noCoverage, historyDue }
         for scenario in Scenario.allCases {

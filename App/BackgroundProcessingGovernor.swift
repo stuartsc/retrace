@@ -87,6 +87,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         let startedAt: TimeInterval
         let admission: Admission
         let usedShortRest: Bool
+        var needsMainsForContext = false
         var checkedRecentRecording = false
         var revoked = false
     }
@@ -315,6 +316,17 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     func reviewIsRecentOnly(_ permit: BackgroundProcessingPermit) -> Bool {
         active?.id != permit.id || automaticReview?.usedShortRest == true
+    }
+
+    /// A normal review can start during a short pause. In Low Power Mode
+    /// contextual inference needs an actual quiet grant and the full rest.
+    func idleLowPowerContextPermitID(_ permit: BackgroundProcessingPermit) -> UUID? {
+        guard environment.lowPowerMode, active?.id == permit.id, activeKind == .localAudioRefinement,
+              let review = automaticReview, review.admission == .quietWindow, !review.usedShortRest,
+              activeUsesScheduledWindow, !processNow, automaticReviewRevocationReason == nil,
+              reviewOnMains() else { return nil }
+        automaticReview?.needsMainsForContext = true
+        return permit.id
     }
 
     /// The caller and the governor must both use the selected rest. The
@@ -752,6 +764,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         if originalSpoolUnderPressure { return .spool }
         guard let review = automaticReview else { return nil }
         if review.usedShortRest && (environment.lowPowerMode || !reviewOnMains()) { return .deferral }
+        if review.needsMainsForContext && !reviewOnMains() { return .deferral }
         if !processNow || review.admission == .quietWindow {
             if resourcePolicy.reason == .measurementsUnavailable { return .measurement }
             if resourcePolicy.reason == .systemBusy { return .systemBusy }
