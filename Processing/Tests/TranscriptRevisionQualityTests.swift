@@ -112,6 +112,56 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
         )
     }
 
+    func testHighSentenceMeanCannotRescueReplacementOfAShortWord() {
+        assertRevision(
+            "The courier carried the folders in the office",
+            "The courier carried the folders into the office",
+            accept: false, changedWord: ("into", 0.817), confidence: 0.93
+        )
+    }
+
+    func testReplacementWithAShortWordAlsoRequiresHigherConfidence() {
+        assertRevision(
+            "The samples shipped from the field laboratory yesterday",
+            "The samples shipped for the field laboratory yesterday",
+            accept: false, changedWord: ("for", 0.849), confidence: 0.93
+        )
+    }
+
+    func testShortWordReplacementAcceptsThresholdWithLowerSentenceMean() {
+        assertRevision(
+            "The courier carried the folders in the office",
+            "The courier carried the folders into the office",
+            accept: true, changedWord: ("into", 0.85), confidence: 0.84
+        )
+        assertRevision(
+            "We need the paper cups in a clean towel",
+            "We need the paper cups and a clean towel",
+            accept: true, changedWord: ("and", 0.872), confidence: 0.97
+        )
+        assertRevision(
+            "We need the paper cups in a clean towel",
+            "We need the paper cups and a clean towel",
+            accept: false, changedWord: ("and", 0.97), confidence: 0.79
+        )
+    }
+
+    func testLongWordReplacementKeepsUsualWordConfidenceFloor() {
+        assertRevision(
+            "The unexpected delays usually happen during the inspection",
+            "The unexpected delays usually happened during the inspection",
+            accept: true, changedWord: ("happened", 0.843), confidence: 0.84
+        )
+    }
+
+    func testShortWordInsertionKeepsUsualWordConfidenceFloor() {
+        assertRevision(
+            "The technician checked the pressure the valve",
+            "The technician checked the pressure at the valve",
+            accept: true, changedWord: ("at", 0.843), confidence: 0.84
+        )
+    }
+
     func testSentenceInitialNameAfterExtendedGraphemesRetainsProtection() {
         assertKept(
             "We checked 🧑🏽‍💻 the cafe\u{301} queue. Rose filed the revised notes this morning.",
@@ -128,12 +178,23 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
     }
 
     private func assertRevision(
-        _ saved: String, _ candidate: String, accept: Bool, file: StaticString, line: UInt
+        _ saved: String, _ candidate: String, accept: Bool,
+        changedWord: (text: String, score: Double)? = nil, confidence: Double = 0.95,
+        file: StaticString = #filePath, line: UInt = #line
     ) {
-        let evidence: [(String, Double?)] = candidate.split(whereSeparator: \.isWhitespace).map { (String($0), 0.95) }
+        let words = candidate.split(whereSeparator: \.isWhitespace).map(String.init)
+        var unchangedScore = confidence
+        if let changedWord {
+            XCTAssertEqual(words.filter { $0 == changedWord.text }.count, 1, file: file, line: line)
+            unchangedScore = (confidence * Double(words.count) - changedWord.score) / Double(words.count - 1)
+        }
+        let evidence: [(String, Double?)] = words.map { word in
+            if let changedWord, word == changedWord.text { return (word, changedWord.score) }
+            return (word, unchangedScore)
+        }
         for stage in [TranscriptRevisionQuality.Stage.quality, .context] {
             let decision = TranscriptRevisionQuality.evaluate(
-                stage: stage, saved: saved, candidate: candidate, confidence: 0.95,
+                stage: stage, saved: saved, candidate: candidate, confidence: confidence,
                 candidateIsClean: true, wordEvidence: evidence
             )
             XCTAssertEqual(decision.accept, accept, decision.diagnostic, file: file, line: line)

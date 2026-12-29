@@ -283,9 +283,13 @@ public struct TranscriptRevisionQuality: Sendable {
         // A strong whole-file score cannot excuse a weak changed word. Match
         // the recogniser's lexical scores to the actual words being published.
         // Partial timing alone never asserts a seek position.
-        func supportedChange(minimum: Double = 0.80, requireEachWord: Bool = false) -> Bool {
+        func supportedChange(minimum: Double = 0.80, requireEachWord: Bool = false,
+                             shortSubstitution: Bool = false) -> Bool {
             guard !excerpt, let confidence, confidence >= minimum,
                   wordEvidence.count <= 512, !wordEvidence.isEmpty else { return false }
+            // A sentence can score highly while a short word changes meaning.
+            // Apply the stronger evidence requirement to the replacement alone.
+            let wordMinimum = shortSubstitution ? max(minimum, 0.85) : minimum
             var index = 0, bytes = 0
             for (raw, score) in wordEvidence {
                 bytes += raw.utf8.count
@@ -295,7 +299,7 @@ public struct TranscriptRevisionQuality: Sendable {
                 for token in recognised {
                     guard index < new.count, token.value == new[index].value else { return false }
                     if requireEachWord || !unchanged.contains(index) {
-                        guard let score, (minimum...1).contains(score) else { return false }
+                        guard let score, (wordMinimum...1).contains(score) else { return false }
                     }
                     index += 1
                 }
@@ -304,16 +308,20 @@ public struct TranscriptRevisionQuality: Sendable {
         }
 
         var substitutions = 0
+        var shortSubstitution = false
         for (a, b) in zip(pairs, pairs.dropFirst()) {
             let removed = b.0 - a.0 - 1, inserted = b.1 - a.1 - 1
             if removed > 0 {
                 guard removed == 1, inserted == 1 else { return verdict(false, .loss) }
                 substitutions += 1
+                shortSubstitution = old[a.0 + 1].value.count <= 3 || new[a.1 + 1].value.count <= 3
             } else if inserted > 0 && (excerpt || inserted > 1) { return verdict(false, .unsupported) }
         }
         if substitutions > 0 {
             guard !excerpt, substitutions == 1, oldCount >= 8, matched * 8 >= oldCount * 7,
-                  newCount == oldCount, supportedChange() else { return verdict(false, .unsupported) }
+                  newCount == oldCount, supportedChange(shortSubstitution: shortSubstitution) else {
+                return verdict(false, .unsupported)
+            }
             return verdict(true, .correction)
         }
         guard matched == oldCount else { return verdict(false, .loss) }
