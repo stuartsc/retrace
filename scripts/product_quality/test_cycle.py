@@ -93,6 +93,14 @@ class CycleTests(unittest.TestCase):
             self.assertEqual(result["comparison"]["status"], "no_comparable_sample")
             self.assertEqual(result["sample"]["status"], "ok")
 
+    def test_failed_review_receipt_is_a_finding_but_a_safe_veto_is_not(self):
+        observed = sample()
+        observed["logs"]["revision_checks"] = {"quality": {"kept": {"loss": 4}}}
+        observed["logs"]["review_receipt_errors"] = {"failed": 0, "deferred": 1}
+        self.assertNotIn("check_review_writes", self.observe(observed)["investigate"])
+        observed["logs"]["review_receipt_errors"]["failed"] = 1
+        self.assertIn("check_review_writes", self.observe(observed)["investigate"])
+
     def test_review_gaps_and_backlog_comparison_are_distinct(self):
         old = sample(words=3, words_awaiting_quality=2, quality_checked=1, context_outstanding=1, context_checked=1)
         old["global_backlog"]["pending_rows"] = 95

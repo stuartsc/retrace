@@ -134,6 +134,8 @@ def prioritise(app: dict, sample: dict) -> list[str]:
         findings.append("check_resource_coverage")
     if logs.get("read_budget_exceeded"):
         findings.append("check_bounded_database_reads")
+    if logs.get("review_receipt_errors", {}).get("failed"):
+        findings.append("check_review_writes")
     if logs.get("live_draft", {}).get("resource_pressure"):
         findings.append("check_host_load_recovery")
     if any(sample["global_backlog"].values()):

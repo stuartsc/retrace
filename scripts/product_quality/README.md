@@ -36,6 +36,14 @@ sampling coverage before changing CPU policy. Low activity alone cannot prove
 that a recording is blank. Net queue movement includes new arrivals. Overlapping
 windows, sentence rows and distinct recordings have different denominators.
 
+The last hour of `revision_checks` separates second-pass (`quality`) and
+third-pass (`context`) reasons for keeping the draft from eligible candidates.
+An eligible equivalent can still leave the words unchanged. A decision in
+the log does not prove a committed change. Compare the database counts,
+`review_receipt_errors`, log coverage and source ages. A failed write needs
+investigation. A deferred write or a protected term alone does not show a
+database failure. No hypothesis, source path or transcript is reported.
+
 ## 2. Challenge consequential decisions
 
 Request a single read-only second opinion after two fixes fail the same

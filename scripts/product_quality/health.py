@@ -440,6 +440,19 @@ GOVERNOR_REVIEW = re.compile(
     rb"\[Governor\] Automatic audio review (started|released|revoked)"
     rb"(?: reason=[A-Za-z]+)?(?: elapsedMs=\d{1,12})?"
 )
+# Only a fixed vocabulary survives. A gate decision is made before the
+# transaction that either stores new wording or records a retained reading.
+REVISION_CHECK = re.compile(
+    rb"\[AudioRevision\] stage=(quality|context) reason=([a-zA-Z]{1,24}) "
+    rb"before=\d{1,4} after=\d{1,4} matched=\d{1,4} "
+    rb"coveragePct=(?:na|100|\d\d?) modelConfidencePct=(?:na|100|\d\d?) gate=(keep|eligible)"
+)
+REVISION_REASONS = {
+    b"keep": {b"bounds", b"empty", b"flagged", b"confidence", b"repetition", b"protectedTerm",
+              b"loss", b"unsupported", b"masking"},
+    b"eligible": {b"initial", b"equivalent", b"extensionAccepted", b"correction"},
+}
+RECEIPT_ERROR = re.compile(rb"\[AudioRevision\] outcome=review_receipt_(failed|deferred)")
 READ_BUDGET = re.compile(
     rb"\[(?:AudioRefinement|ContextualRefinement)\] phase=(?:selection|recording) "
     rb"reason=read_budget_exceeded outcome=deferred"
@@ -453,6 +466,21 @@ PREVIEW_SUMMARY = re.compile(
 
 
 def _record_log_event(line: bytes, start: int, counts: dict, age: float) -> bool:
+    if line.startswith((b"[AudioRevision] stage=quality", b"[AudioRevision] stage=context"), start):
+        check = REVISION_CHECK.fullmatch(line, start)
+        if not check or check[2] not in REVISION_REASONS[check[3]]:
+            return False
+        stage = counts["revision_checks"][check[1].decode("ascii")]
+        reasons = stage["kept" if check[3] == b"keep" else "eligible"]
+        reason = check[2].decode("ascii")
+        reasons[reason] = reasons.get(reason, 0) + 1
+        return True
+    if line.startswith(b"[AudioRevision] outcome=review_receipt_", start):
+        receipt = RECEIPT_ERROR.fullmatch(line, start)
+        if not receipt:
+            return False
+        counts["review_receipt_errors"][receipt[1].decode("ascii")] += 1
+        return True
     if line.startswith(b"[PERF] audio.live.", start):
         match = PREVIEW_SUMMARY.fullmatch(line, start)
         if not match:
@@ -538,6 +566,8 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
         "read_budget_exceeded": 0,
         "denials_with_review_waiting": {},
         "review_permits": dict.fromkeys(("started", "released", "revoked"), 0),
+        "revision_checks": {stage: {"kept": {}, "eligible": {}} for stage in ("quality", "context")},
+        "review_receipt_errors": {"failed": 0, "deferred": 0},
     }
     gaps: set[str] = set()
     seen = set()

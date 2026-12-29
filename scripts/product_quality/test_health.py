@@ -209,6 +209,31 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(result["microphone"]["windows"]["15m"]["words_awaiting_quality"], 0)
         self.assertEqual(result["system"]["windows"]["15m"]["words_awaiting_quality"], 1)
 
+    def test_revision_reasons_are_separate_from_receipts_and_never_contain_words(self):
+        def event(stage, reason, gate):
+            return (f"[AudioRevision] stage={stage} reason={reason} before=4 after=4 matched=3 "
+                    f"coveragePct=75 modelConfidencePct=93 gate={gate}")
+
+        self.write_logs("retrace.log",
+                        (3900, event("quality", "loss", "keep")),
+                        (2280, event("quality", "protectedTerm", "keep")),
+                        (2200, event("context", "correction", "eligible")),
+                        (2100, event("quality", "equivalent", "eligible")),
+                        (2000, "[AudioRevision] outcome=review_receipt_failed"),
+                        (1950, "[AudioRevision] outcome=review_receipt_deferred"),
+                        (1890, event("quality", "namesPrivate", "keep")),
+                        (1850, event("quality", "confidence", "eligible")),
+                        (1800, event("quality", "loss", "keep") + " private words"),
+                        (1700, "private " + event("quality", "loss", "keep")))
+        logs = self.collect()["logs"]
+        self.assertEqual(logs["revision_checks"], {
+            "quality": {"kept": {"protectedTerm": 1}, "eligible": {"equivalent": 1}},
+            "context": {"kept": {}, "eligible": {"correction": 1}},
+        })
+        self.assertEqual(logs["review_receipt_errors"], {"failed": 1, "deferred": 1})
+        self.assertIn("malformed_event", logs["gaps"])
+        self.assertNotIn("private", json.dumps(logs).lower())
+
     def test_counts_only_allowed_governor_events_with_queued_review(self):
         self.write_logs("retrace.log",
                         (3700, "section"),
