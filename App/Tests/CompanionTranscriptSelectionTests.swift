@@ -39,6 +39,8 @@ final class CompanionTranscriptSelectionTests: XCTestCase {
         XCTAssertFalse(CompanionTranscriptSelection.admits(result(after, score: nil), for: original))
         XCTAssertFalse(CompanionTranscriptSelection.admits(result(after, overlap: true), for: original))
         XCTAssertFalse(CompanionTranscriptSelection.admits(result(after), for: input(before, trimmed: true)))
+        XCTAssertFalse(CompanionTranscriptSelection.admits(result(before), for: input(before, trimmed: true)),
+                       "Matching the original words does not prove they came from this subwindow")
         XCTAssertFalse(CompanionTranscriptSelection.admits(result(before, override: after), for: original))
     }
 

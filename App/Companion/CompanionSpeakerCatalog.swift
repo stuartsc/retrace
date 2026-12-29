@@ -124,15 +124,9 @@ struct CompanionSpeakerCatalog: Sendable {
             guard let source = reading.request.speaker, let value = reading.result.speakerEnrichment else { return false }
             // A user can replace a rejected hypothesis explicitly. One edit
             // must never unlock a different automatic turn in the same job.
-            if let wording = reading.wording, wording.pending.isEmpty, !wording.revisions.isEmpty,
-               wording.revisions.count == wording.enhancement.turns.count,
-               wording.enhancement.turns.count == value.turns.count,
-               (source.firstPassSourceIdentity ?? source.sourceIdentity) == source.sourceIdentity,
-               value.turns.enumerated().allSatisfy({ index, turn in
-                   guard let expected = try? TranscriptWordingProjection.samples(of: turn, in: source.sourceIdentity)
-                   else { return false }
-                   return wording.revisions[index] != nil && wording.samples[index] == expected
-               }) { return true }
+            if let wording = reading.wording,
+               CompanionTranscriptSelection.admitsCorrection(wording, replacing: value,
+                                                             for: source, after: prior) { return true }
             return CompanionTranscriptSelection.admits(value, for: source, after: prior)
         }
         guard let pair = proposed.pair else {

@@ -152,6 +152,23 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
         try await fixture.close()
     }
 
+    func testFragmentCannotRepublishWholeRecordingTextAgainstItsLastSecond() async throws {
+        let fixture = try await Fixture.make()
+        let held = try await fixture.publish(offset: 0, text: "The opening words belong to the original.", suffixOnly: true)
+        try await fixture.indexAndRemoveLegacyFiles([held.jobID])
+        let reference = try await fixture.owner.speakerPresentation(jobID: held.jobID)
+        XCTAssertEqual(reference?.enhancement.sourceIdentity.sampleCount, 16_000)
+        XCTAssertEqual(reference?.firstPassSourceIdentity.sampleCount, 32_000)
+        let from = fixture.time.addingTimeInterval(-1), to = fixture.time.addingTimeInterval(5)
+        let page = try await fixture.owner.speakerHistory(from: from, to: to)
+        XCTAssertTrue(page.items.isEmpty)
+        let hits = try await fixture.owner.searchSpeakerPresentations(query: "opening words")
+        XCTAssertTrue(hits.items.isEmpty)
+        let firstPass = try await fixture.audio.getContextPage(from: from, to: to)
+        XCTAssertEqual(firstPass.entries.map(\.id), [held.rowID])
+        try await fixture.close()
+    }
+
     func testHeldProposalStaysEditableAndAWholeTurnManualCorrectionWinsUntilUndone() async throws {
         let fixture = try await Fixture.make()
         let saved = try await fixture.publish(offset: 0, text: "Please do not approve this transfer.",
@@ -173,6 +190,41 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
         XCTAssertNil(undone)
         let stale = try await fixture.owner.searchSpeakerPresentations(query: "hold this")
         XCTAssertTrue(stale.items.isEmpty)
+        try await fixture.close()
+    }
+
+    func testExactManualCorrectionPublishesAlongsideAnUnchangedTurnOnly() async throws {
+        let fixture = try await Fixture.make()
+        let baseline = "Please do not approve this transfer. Check the envelope first."
+        let first = "Please do approve this transfer."
+        let safe = "Check the envelope first."
+        let unsafe = "Check the envelope last."
+        let allowed = try await fixture.publish(offset: 0, text: baseline, enhancedText: "\(first) \(safe)",
+            turnText: first, secondTurn: safe)
+        let blocked = try await fixture.publish(offset: 6, text: baseline, enhancedText: "\(first) \(unsafe)",
+            turnText: first, secondTurn: unsafe)
+        try await fixture.indexAndRemoveLegacyFiles([allowed.jobID, blocked.jobID])
+        let replacement = "Hold the transfer until Monday."
+        for job in [allowed, blocked] {
+            let prior = try await fixture.owner.currentSpeakerPresentation(jobID: job.jobID)
+            XCTAssertNil(prior)
+            let editor = try await fixture.owner.speakerPresentation(jobID: job.jobID)
+            _ = try await fixture.owner.correctTranscriptWording(XCTUnwrap(editor?.turnReferences.first), text: replacement)
+        }
+        let page = try await fixture.owner.speakerHistory(from: fixture.time.addingTimeInterval(-1),
+                                                         to: fixture.time.addingTimeInterval(10))
+        XCTAssertEqual(page.items.map(\.jobID), [allowed.jobID])
+        let result = try await fixture.owner.searchSpeakerPresentations(query: "until Monday")
+        XCTAssertEqual(result.items.map(\.jobID), [allowed.jobID])
+        let visible = try XCTUnwrap(result.items.first)
+        XCTAssertEqual(visible.enhancement.turns.map(\.text), [replacement, safe])
+        XCTAssertEqual(visible.turnSamples[0]?.sampleCount, 16_000)
+        XCTAssertEqual(visible.turnSamples[1]?.startSample, 16_000)
+        let leaked = try await fixture.owner.searchSpeakerPresentations(query: "envelope last")
+        XCTAssertTrue(leaked.items.isEmpty)
+        _ = try await fixture.owner.correctTranscriptWording(XCTUnwrap(visible.turnReferences.first), text: nil)
+        let undone = try await fixture.owner.searchSpeakerPresentations(query: "until Monday")
+        XCTAssertTrue(undone.items.isEmpty)
         try await fixture.close()
     }
 
@@ -321,7 +373,8 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
                 transportWrapper: { _ in PagingFixtureTransport() })
         }
         func publish(offset: TimeInterval, text: String, tracked: String? = nil, clock: (UUID, UUID)? = nil,
-                     enhancedText: String? = nil, turnText: String? = nil, reviewEvidence: String? = nil) async throws -> (jobID: String, rowID: Int64) {
+                     enhancedText: String? = nil, turnText: String? = nil, reviewEvidence: String? = nil,
+                     suffixOnly: Bool = false, secondTurn: String? = nil) async throws -> (jobID: String, rowID: Int64) {
             let start = time.addingTimeInterval(offset)
             let samples = (0..<32000).map { Int16(sin(Double($0) * 2 * .pi * 220 / 16000) * 4000) }
             let pcm = samples.withUnsafeBytes { Data($0) }
@@ -337,15 +390,20 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
                 sampleRate: 16000, channels: 1, source: .microphone, startTimestamp: start,
                 endTimestamp: start.addingTimeInterval(2), sourceRanges: [.init(source: identity, batchStartSample: 0)]))
             let rows = try await audio.getContextBatchEntries(batchAudioPath: saved.filePath)
-            let request = CompanionJobRequest(sourceStoreID: native, observedAt: start,
-                speaker: .init(sourceIdentity: identity, firstPassText: text,
+            let skip: Int64 = suffixOnly ? 16000 : 0
+            let window = LiveAudioSampleIdentity(recordingGeneration: identity.recordingGeneration,
+                continuityID: identity.continuityID, startSample: sample + skip, sampleCount: 32000 - skip,
+                sampleRate: 16000, approximateOrigin: identity.approximateOrigin)
+            let request = CompanionJobRequest(sourceStoreID: native, observedAt: start.addingTimeInterval(Double(skip) / 16000),
+                speaker: .init(sourceIdentity: window, firstPassText: text,
                     media: [.init(sha256: manifest.sha256, byteCount: Int(saved.fileSize),
                         mediaID: CompanionWire.digest(Data(manifest.id.uuidString.lowercased().utf8)),
-                        offsetSamples: 0, countSamples: 32000, sourceStartSample: sample)],
-                    firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native)))
+                        offsetSamples: skip, countSamples: 32000 - skip, sourceStartSample: sample + skip)],
+                    firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native),
+                    firstPassSourceIdentity: suffixOnly ? identity : nil))
             let bytes = try CompanionWire.encode(request), id = CompanionWire.digest(bytes)
             let resultBytes = try resultPayload(request: request, id: id, enhancedText: enhancedText ?? text,
-                turnText: turnText ?? text, tracked: tracked, reviewEvidence: reviewEvidence)
+                turnText: turnText ?? text, tracked: tracked, reviewEvidence: reviewEvidence, secondTurn: secondTurn)
             let spool = CompanionSpool(root: root.appendingPathComponent("companion/delivery"), nativeStoreID: native)
             try spool.publish(bytes, to: spool.path("requests", id))
             try spool.publish(resultBytes, to: spool.path("results", id))
@@ -353,10 +411,11 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
             return (id, rowID)
         }
         private func resultPayload(request: CompanionJobRequest, id: String, enhancedText: String, turnText: String,
-                                   tracked: String? = nil, reviewEvidence: String? = nil) throws -> Data {
+                                   tracked: String? = nil, reviewEvidence: String? = nil, secondTurn: String? = nil) throws -> Data {
             let speaker = try XCTUnwrap(request.speaker)
             let sourceObject = try JSONSerialization.jsonObject(with: CompanionWire.encode(speaker.sourceIdentity))
-            var turn: [String: Any] = ["start": 0, "end": 2, "text": turnText, "speakerID": id + ":state:unknown",
+            var turn: [String: Any] = ["start": 0, "end": Double(speaker.sourceIdentity.sampleCount) / 16000,
+                                       "text": turnText, "speakerID": id + ":state:unknown",
                                        "speakerLabel": "Unknown speaker", "speakerStatus": "unknown"]
             if let tracked {
                 turn["speakerID"] = id + ":cluster:" + tracked
@@ -364,9 +423,17 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
                 turn["continuitySpeakerID"] = CompanionWire.digest(Data(tracked.utf8))
                 turn["continuitySpeakerLabel"] = "Speaker " + tracked
             }
+            var turns = [turn]
+            if let secondTurn {
+                var second = turn
+                turns[0]["end"] = 1.0
+                second["start"] = 1.0
+                second["text"] = secondTurn
+                turns.append(second)
+            }
             var enrichment: [String: Any] = ["sourceIdentity": sourceObject,
                 "firstPassSHA256": CompanionWire.digest(Data(speaker.firstPassText.utf8)), "enhancedText": enhancedText,
-                "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "a", count: 64), "turns": [turn]]
+                "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "a", count: 64), "turns": turns]
             if let reviewEvidence {
                 enrichment["qualityEvidenceSHA256"] = reviewEvidence
                 enrichment["reviewReasons"] = [CompanionReviewReason.faint.rawValue]
