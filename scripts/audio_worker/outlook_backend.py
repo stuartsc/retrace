@@ -230,7 +230,9 @@ def _read_repair_pcm(wav: Path, duration: float) -> bytes:
     return pcm
 
 
-class OutlookBackend:
+class RepairBackend:
+    """A verified, offline speech-only pass over an existing set of speaker turns."""
+
     def __init__(
         self, outlook: Path, *, local_governed: bool = False, threads: int = 2
     ):
@@ -240,47 +242,9 @@ class OutlookBackend:
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
         os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
         os.environ["PYANNOTE_METRICS_ENABLED"] = "0"
-        sys.path.insert(0, str(outlook))
-        configure_torch_runtime(threads)
-
-    @cached_property
-    def diarizer(self):
-        from src.intelligence.audio import retrace_diarizer
-
-        return retrace_diarizer
-
-    @cached_property
-    def voices(self):
-        from src.intelligence.audio import voice_match
-
-        return voice_match
-
-    @cached_property
-    def library(self):
-        return self.voices.load_voice_library()
-
-    @cached_property
-    def library_digest(self):
-        return library_fingerprint(self.library)
-
-    @cached_property
-    def pipeline(self):
-        """Only quality and the readiness fixture need speaker models or enrolled voices."""
-        import torch
-        from pyannote.audio import Pipeline
-        # Outlook's singleton resolves mutable Hub IDs. Build from the same
-        # verified config with all component paths bound to pinned snapshots.
-        pipeline = Pipeline.from_pretrained(
-            pinned_pipeline_config(self.pins, self.cache),
-            token=False,
-            cache_dir=str(self.cache),
-        )
-        if pipeline is None:
-            raise JobError("pipeline_unavailable")
-        pipeline.to(
-            torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-        )
-        return pipeline
+        if type(threads) is not int or not 1 <= threads <= 4:
+            raise ValueError("invalid_thread_budget")
+        os.environ["OMP_NUM_THREADS"] = str(threads)
 
     def repair(
         self, wav: Path, duration: float, original: dict[str, Any]
@@ -332,6 +296,68 @@ class OutlookBackend:
             - started,
         )
         return candidate, self.average_logprob(value)
+
+    @staticmethod
+    def average_logprob(value):
+        scores = [
+            item.get("avg_logprob")
+            for item in value.get("segments", [])
+            if isinstance(item, dict)
+        ]
+        scores = [
+            score
+            for score in scores
+            if isinstance(score, (float, int)) and math.isfinite(score)
+        ]
+        return sum(scores) / len(scores) if scores else None
+
+
+class OutlookBackend(RepairBackend):
+    def __init__(
+        self, outlook: Path, *, local_governed: bool = False, threads: int = 2
+    ):
+        super().__init__(outlook, local_governed=local_governed, threads=threads)
+        sys.path.insert(0, str(outlook))
+        configure_torch_runtime(threads)
+
+    @cached_property
+    def diarizer(self):
+        from src.intelligence.audio import retrace_diarizer
+
+        return retrace_diarizer
+
+    @cached_property
+    def voices(self):
+        from src.intelligence.audio import voice_match
+
+        return voice_match
+
+    @cached_property
+    def library(self):
+        return self.voices.load_voice_library()
+
+    @cached_property
+    def library_digest(self):
+        return library_fingerprint(self.library)
+
+    @cached_property
+    def pipeline(self):
+        """Only quality and the readiness fixture need speaker models or enrolled voices."""
+        import torch
+        from pyannote.audio import Pipeline
+        # Outlook's singleton resolves mutable Hub IDs. Build from the same
+        # verified config with all component paths bound to pinned snapshots.
+        pipeline = Pipeline.from_pretrained(
+            pinned_pipeline_config(self.pins, self.cache),
+            token=False,
+            cache_dir=str(self.cache),
+        )
+        if pipeline is None:
+            raise JobError("pipeline_unavailable")
+        pipeline.to(
+            torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        )
+        return pipeline
 
     def read_tail(
         self, wav: Path, duration: float, span: tuple[float, float]
@@ -404,20 +430,6 @@ class OutlookBackend:
                 "words": placed, "unplacedWords": unplaced,
             })
         return readings
-
-    @staticmethod
-    def average_logprob(value):
-        scores = [
-            item.get("avg_logprob")
-            for item in value.get("segments", [])
-            if isinstance(item, dict)
-        ]
-        scores = [
-            score
-            for score in scores
-            if isinstance(score, (float, int)) and math.isfinite(score)
-        ]
-        return sum(scores) / len(scores) if scores else None
 
     def transcribe(
         self, wav: Path, duration: float, *, deterministic: bool = False

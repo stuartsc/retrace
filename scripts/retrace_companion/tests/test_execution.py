@@ -1,12 +1,16 @@
+import hashlib
 import sqlite3
+import sys
 import tempfile
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, sentinel
 
-from retrace_companion.contract import CompanionError
+from retrace_companion import local_job
+from retrace_companion.contract import CompanionError, encode
 from retrace_companion.execution import (
     grant,
     heartbeat,
@@ -17,6 +21,8 @@ from retrace_companion.execution import (
     report_worker_state,
     supervised,
 )
+from retrace_companion.queue import publish_file
+from audio_worker import readiness
 from audio_worker.readiness import WorkerFault
 
 
@@ -62,7 +68,6 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(fault.exception.reason, "runtime_missing")
 
     def test_repair_evidence_exit_codes_defer_one_job_without_a_host_fault(self):
-        from retrace_companion import local_job
         from retrace_companion.contract import REPAIR_DEFERRAL_EXITS
 
         grant(self.db, self.job, self.request())
@@ -170,12 +175,84 @@ class ExecutionTests(unittest.TestCase):
             revoke(self.db, self.job, self.attempt)
 
 
+class LocalJobRoutingTests(unittest.TestCase):
+    def setUp(self):
+        import test_companion
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.archive = self.root / "request-archive"
+        self.archive.mkdir(mode=0o700)
+        fixture = test_companion.CompanionTests()
+        fixture.store = "6a6b46ea-551c-42a5-b760-a8c20a47aa9a"
+        self.quality_job = fixture.speaker_job()
+        self.repair_job = dict(
+            self.quality_job,
+            processingStage="repair",
+            repairBaselineSHA256="c" * 64,
+            repairQualityEvidenceSHA256="d" * 64,
+        )
+        self.enterContext(patch.object(local_job.os, "setsid"))
+        self.enterContext(
+            patch.object(local_job, "remote_monitor", side_effect=lambda *_: nullcontext())
+        )
+        processor_type = self.enterContext(patch.object(local_job, "Processor"))
+        self.processor = processor_type.return_value
+        self.processor.process.return_value = {}
+
+    def run_job(self, job, *, remote):
+        data = encode(job)
+        job_id = hashlib.sha256(data).hexdigest()
+        publish_file(self.archive / (job_id + ".json"), data)
+        args = [
+            "local_job", "--root", str(self.root), "--job", job_id,
+            "--outlook", str(self.root), "--threads", "2",
+        ]
+        if remote:
+            args.append("--remote")
+        self.processor.process.reset_mock()
+        with patch.object(sys, "argv", args):
+            local_job.main()
+        self.processor.process.assert_called_once_with(job_id, job)
+
+    def test_only_remote_repair_selects_the_repair_backend(self):
+        for job, remote, repair_only in (
+            (self.quality_job, True, False),
+            (dict(self.quality_job, processingStage="quality"), True, False),
+            (self.repair_job, True, True),
+            (self.repair_job, False, False),
+        ):
+            with (
+                self.subTest(stage=job.get("processingStage"), remote=remote),
+                patch.object(
+                    readiness, "load_backend", return_value=(sentinel.backend, sentinel.lock)
+                ) as load,
+                patch.object(readiness, "exercise") as exercise,
+            ):
+                self.run_job(job, remote=remote)
+                load.assert_called_once()
+                self.assertEqual(load.call_args.args, (self.root,))
+                self.assertEqual(load.call_args.kwargs["threads"], 2)
+                self.assertIs(load.call_args.kwargs.get("repair_only", False), repair_only)
+                self.assertIs(load.call_args.kwargs.get("local", False), not remote)
+                self.assertIs(self.processor.audio, sentinel.backend)
+                if remote:
+                    exercise.assert_not_called()
+                else:
+                    exercise.assert_called_once_with(sentinel.backend, sentinel.lock)
+
+    def test_invalid_remote_repair_is_rejected_before_the_backend_loads(self):
+        job = dict(self.repair_job, repairBaselineSHA256="invalid")
+        with patch.object(readiness, "load_backend") as load:
+            with self.assertRaisesRegex(CompanionError, "invalid_digest"):
+                self.run_job(job, remote=True)
+        load.assert_not_called()
+        self.processor.process.assert_not_called()
+
+
 class ExecutionQueueTests(unittest.TestCase):
     def test_more_than_256_acknowledged_jobs_do_not_exhaust_grants(self):
-        import hashlib
         import test_companion
         from retrace_companion.context import propose_context
-        from retrace_companion.contract import encode
 
         fixture = test_companion.CompanionTests()
         fixture.setUp()

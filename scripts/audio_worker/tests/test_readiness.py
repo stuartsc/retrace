@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import re
 import sys
 import unittest
@@ -8,10 +9,59 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from audio_worker import readiness
+from audio_worker import outlook_backend, readiness
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_remote_repair_checks_full_pins_without_opening_the_speaker_runtime(self):
+        project = Path("/authored/primary")
+        pins = {"models": {}}
+        lock = object()
+        with (
+            patch.dict(os.environ),
+            patch.object(sys, "path", sys.path.copy()),
+            patch.object(readiness, "verify_environment", return_value=lock) as checks,
+            patch.object(outlook_backend, "preflight", return_value=pins) as preflight,
+            patch.object(outlook_backend, "configure_torch_runtime") as torch,
+        ):
+            backend, actual = readiness.load_backend(project, repair_only=True, threads=1)
+            checks.assert_called_once_with()
+            preflight.assert_called_once_with(project, backend.cache, local_governed=False)
+            self.assertIs(actual, lock)
+            self.assertIs(backend.pins, pins)
+            self.assertTrue(callable(backend.repair))
+            self.assertFalse(hasattr(type(backend), "transcribe"))
+            self.assertFalse(hasattr(type(backend), "library"))
+            self.assertNotIn(str(project), sys.path)
+            self.assertEqual(os.environ["OMP_NUM_THREADS"], "1")
+            torch.assert_not_called()
+            for options in ({}, {"local": True, "repair_only": True}):
+                backend, _ = readiness.load_backend(project, threads=2, **options)
+                self.assertIsInstance(backend, outlook_backend.OutlookBackend)
+                torch.assert_called_once_with(2)
+                torch.reset_mock()
+
+    def test_repair_only_rejects_environment_model_and_thread_mismatches(self):
+        project = Path("/authored/primary")
+        with (
+            patch.dict(os.environ),
+            patch.object(readiness, "verify_environment") as checks,
+            patch.object(outlook_backend, "preflight") as preflight,
+            patch.object(outlook_backend, "configure_torch_runtime") as torch,
+        ):
+            checks.side_effect = readiness.WorkerFault("dependency_mismatch")
+            with self.assertRaisesRegex(readiness.WorkerFault, "dependency_mismatch"):
+                readiness.load_backend(project, repair_only=True)
+            preflight.assert_not_called()
+            checks.side_effect = None
+            preflight.side_effect = outlook_backend.JobError("model_bytes_changed")
+            with self.assertRaisesRegex(readiness.WorkerFault, "model_mismatch"):
+                readiness.load_backend(project, repair_only=True)
+            preflight.side_effect = None
+            with self.assertRaisesRegex(readiness.WorkerFault, "model_mismatch"):
+                readiness.load_backend(project, repair_only=True, threads=0)
+            torch.assert_not_called()
+
     def test_content_addressed_runtime_pins_each_audio_and_context_dependency(self):
         root, lock = readiness.locked_runtime(Path("/authored/home"))
         self.assertEqual(

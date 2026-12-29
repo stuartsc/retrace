@@ -14,7 +14,7 @@ import wave
 from pathlib import Path
 
 from .contract import JobError
-from .outlook_backend import OutlookBackend
+from .outlook_backend import OutlookBackend, RepairBackend
 
 HERE = Path(__file__).resolve().parent
 REASONS = {
@@ -140,13 +140,16 @@ def exercise(backend, lock):
         raise WorkerFault("fixture_failed")
 
 
-def load_backend(outlook, *, local=False, threads=2):
+def load_backend(outlook, *, local=False, threads=2, repair_only=False):
     lock = verify_environment()
     os.environ.update(
         HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", PYANNOTE_METRICS_ENABLED="0"
     )
     try:
-        return OutlookBackend(outlook, local_governed=local, threads=threads), lock
+        # The remote supervisor already exercised full speaker inference before
+        # accepting work. Its one-shot retry child reuses the verified turns.
+        backend = RepairBackend if repair_only and not local else OutlookBackend
+        return backend(outlook, local_governed=local, threads=threads), lock
     except (ImportError, importlib.metadata.PackageNotFoundError) as error:
         raise WorkerFault("dependency_mismatch") from error
     except JobError as error:

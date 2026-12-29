@@ -131,7 +131,10 @@ def main():
         )
         if args.remote:
             try:
-                ready_backend, _ = load_backend(args.outlook, threads=args.threads)
+                ready_backend, _ = load_backend(
+                    args.outlook, threads=args.threads,
+                    repair_only=job.get("processingStage") == "repair",
+                )
             except WorkerFault as error:
                 raise SystemExit(EXIT_CODES[error.reason]) from None
         processor.audio = ready_backend
