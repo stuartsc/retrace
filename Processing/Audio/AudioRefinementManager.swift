@@ -184,6 +184,7 @@ struct AutomaticRefinementProgression {
     private var resumeRecentAfterTimeout = false
     private var oldestRecentCursor: Candidate?
     private var missedCursor: Candidate?
+    private var checkMissedHead = false
     private var historicalCursor: Candidate?
     private var newestRecentPicks = 0
     private var scanTurns = 0
@@ -262,12 +263,21 @@ struct AutomaticRefinementProgression {
         case .oldestBefore, .missed:
             let missed: Bool
             if case .missed = scope { missed = true } else { missed = false }
-            for _ in 0..<(automatic && missed ? 3 : 1) {
-                switch try await read(scope, before: missed ? missedCursor : historicalCursor) {
+            // Completed first passes can arrive above the saved descending
+            // position. Alternate a head check with an uninterrupted older
+            // turn, still using at most three pages and the same deadline.
+            let refresh = automatic && missed && checkMissedHead && missedCursor != nil
+            if automatic && missed { checkMissedHead = !refresh }
+            for page in 0..<(automatic && missed ? 3 : 1) {
+                let checkingHead = refresh && page == 0
+                let position = missed ? missedCursor : historicalCursor
+                switch try await read(scope, before: checkingHead ? nil : position) {
                 case .candidate(let candidate):
+                    if checkingHead { return candidate }
                     if missed { missedCursor = candidate } else { historicalCursor = candidate }
                     return candidate
                 case .scanIncomplete(let boundary):
+                    if checkingHead { continue }
                     if missed { missedCursor = boundary } else { historicalCursor = boundary }
                     selectionIncomplete = true
                     let page = missed ? "missed_page_scanned" : "historical_page_scanned"
@@ -346,6 +356,10 @@ struct AutomaticRefinementProgression {
 
     mutating func advance(_ candidate: Candidate, needsCooldown: Bool, at now: ContinuousClock.Instant = .now,
                           moveCursor: Bool = true) {
+        // A committed row no longer competes for this pass. The next oldest
+        // turn should see speech which became eligible behind it. Keep the
+        // continuation for full screened pages and unsuccessful attempts.
+        if !needsCooldown, oldestRecentCursor == candidate { oldestRecentCursor = nil }
         if moveCursor {
             if before != nil || cursor == nil { cursor = candidate; scanTurns += 1 }
             else { scanTurns = 0 }
