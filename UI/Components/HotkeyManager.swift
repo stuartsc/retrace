@@ -5,19 +5,6 @@ import Shared
 enum HotkeyHoldReleasePolicy {
     static let shortTriggerTapGraceSeconds: TimeInterval = 0.45
 
-    static func shouldSkipBeforeKeyTranslation(
-        eventType: CGEventType,
-        hasModifierLessHotkey: Bool,
-        hasRelevantModifiers: Bool,
-        hasActiveHold: Bool
-    ) -> Bool {
-        if eventType == .keyUp && hasActiveHold {
-            return false
-        }
-
-        return !hasModifierLessHotkey && !hasRelevantModifiers
-    }
-
     static func shouldReleaseActiveHoldOnKeyUp(
         eventType: CGEventType,
         keyMatches: Bool,
@@ -45,7 +32,68 @@ enum HotkeyHoldReleasePolicy {
     }
 }
 
-/// Manages global keyboard shortcuts for the application
+/// One hold shortcut from press to release. Times are event times, so a busy main thread
+/// that handles a press late does not make a long hold look like a tap.
+struct HotkeyHold {
+    let requiredModifiers: NSEvent.ModifierFlags
+    private(set) var startedAt: TimeInterval?
+
+    var isActive: Bool { startedAt != nil }
+
+    init(requiredModifiers: NSEvent.ModifierFlags) {
+        self.requiredModifiers = requiredModifiers.intersection([.command, .shift, .option, .control])
+    }
+
+    mutating func press(at time: TimeInterval) {
+        startedAt = time
+    }
+
+    /// Returns true when the hold ends. A quick tap of the key keeps the hold going until a
+    /// modifier is let go, unless nothing is watching the modifiers.
+    mutating func keyReleased(at time: TimeInterval, modifiers: NSEvent.ModifierFlags, modifiersAreWatched: Bool) -> Bool {
+        guard let startedAt else { return false }
+        let ends = !modifiersAreWatched || HotkeyHoldReleasePolicy.shouldReleaseActiveHoldOnKeyUp(
+            eventType: .keyUp,
+            keyMatches: true,
+            isActiveHold: true,
+            requiredModifiersStillPressed: modifiers.isSuperset(of: requiredModifiers),
+            elapsedSeconds: time - startedAt
+        )
+        if ends { self.startedAt = nil }
+        return ends
+    }
+
+    /// Returns true when the hold ends.
+    mutating func modifiersChanged(to modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard HotkeyHoldReleasePolicy.shouldReleaseActiveHoldOnModifierChange(
+            eventType: .flagsChanged,
+            isActiveHold: isActive,
+            requiredModifiersStillPressed: modifiers.isSuperset(of: requiredModifiers)
+        ) else { return false }
+        startedAt = nil
+        return true
+    }
+}
+
+/// How a saved shortcut maps to what macOS registers.
+enum HotkeyMapping {
+    /// Every key that types `key` on the current layout, so number-pad digits keep working.
+    static func keyCodes(for key: String, nameOf: (UInt16) -> String) -> [UInt16] {
+        (UInt16(0)..<128).filter { nameOf($0).lowercased() == key.lowercased() }
+    }
+
+    static func carbonModifiers(_ modifiers: NSEvent.ModifierFlags) -> UInt32 {
+        var result = 0
+        if modifiers.contains(.command) { result |= cmdKey }
+        if modifiers.contains(.shift) { result |= shiftKey }
+        if modifiers.contains(.option) { result |= optionKey }
+        if modifiers.contains(.control) { result |= controlKey }
+        return UInt32(result)
+    }
+}
+
+/// Manages global keyboard shortcuts for the application. macOS matches them and tells
+/// Retrace, so no key press waits for this process. Use on the main thread only.
 /// Allows timeline to be triggered even when app is not in focus
 public class HotkeyManager: NSObject {
 
@@ -55,32 +103,30 @@ public class HotkeyManager: NSObject {
 
     // MARK: - Properties
 
-    private let stateLock = NSLock()
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var eventTapRunLoop: CFRunLoop?
-    private var isSettingUpEventTap = false
-
     private enum HotkeyRegistrationKind {
         case press(callback: () -> Void)
         case hold(onKeyDown: () -> Void, onKeyUp: () -> Void)
     }
 
     private struct HotkeyRegistration {
-        let id: UUID
         let key: String
         let modifiers: NSEvent.ModifierFlags
         let kind: HotkeyRegistrationKind
     }
 
-    /// Registered hotkeys with their callbacks.
-    /// Uses character-based matching to support non-QWERTY keyboard layouts (DVORAK, Colemak, etc.)
-    private var hotkeys: [HotkeyRegistration] = []
-    private var activeHoldIDs: Set<UUID> = []
-    private var activeHoldStartedAt: [UUID: Date] = [:]
+    private static let signature: OSType = 0x5254_5243 // "RTRC"
 
-    /// Whether hotkeys are pending registration (waiting for permissions)
-    private var pendingSetup = false
+    /// Registered hotkeys by the number macOS reports back.
+    /// Uses character-based lookup to support non-QWERTY keyboard layouts (DVORAK, Colemak, etc.)
+    private var hotkeys: [UInt32: HotkeyRegistration] = [:]
+    private var nextHotkeyID: UInt32 = 1
+    private var systemReferences: [EventHotKeyRef] = []
+    private var eventHandler: EventHandlerRef?
+    private var holds: [UInt32: HotkeyHold] = [:]
+
+    /// Listens for modifier changes only, and exists only while a hold shortcut is down.
+    private var modifierTap: CFMachPort?
+    private var modifierTapSource: CFRunLoopSource?
 
     /// Cached keyboard layout data. The CFData must be retained while using
     /// the UCKeyboardLayout pointer derived from its bytes.
@@ -100,13 +146,6 @@ public class HotkeyManager: NSObject {
 
     deinit {
         DistributedNotificationCenter.default().removeObserver(self)
-    }
-
-    // MARK: - Permission Check
-
-    /// Check if accessibility permission is granted (required for global hotkeys)
-    private func hasAccessibilityPermission() -> Bool {
-        return AXIsProcessTrusted()
     }
 
     // MARK: - Public API
@@ -139,17 +178,7 @@ public class HotkeyManager: NSObject {
         callback: @escaping () -> Void
     ) {
         Log.info("[HotkeyManager] Registering hotkey: key='\(key)' modifiers=\(modifierDescription(modifiers))", category: .ui)
-        withStateLock {
-            hotkeys.append(HotkeyRegistration(
-                id: UUID(),
-                key: key,
-                modifiers: modifiers,
-                kind: .press(callback: callback)
-            ))
-        }
-
-        // Start monitoring if not already
-        startEventTap()
+        add(HotkeyRegistration(key: key, modifiers: modifiers, kind: .press(callback: callback)))
     }
 
     /// Register a hold hotkey with separate key-down and key-up callbacks.
@@ -160,28 +189,17 @@ public class HotkeyManager: NSObject {
         onKeyUp: @escaping () -> Void
     ) {
         Log.info("[HotkeyManager] Registering hold hotkey: key='\(key)' modifiers=\(modifierDescription(modifiers))", category: .ui)
-        withStateLock {
-            hotkeys.append(HotkeyRegistration(
-                id: UUID(),
-                key: key,
-                modifiers: modifiers,
-                kind: .hold(onKeyDown: onKeyDown, onKeyUp: onKeyUp)
-            ))
-        }
-
-        startEventTap()
+        add(HotkeyRegistration(key: key, modifiers: modifiers, kind: .hold(onKeyDown: onKeyDown, onKeyUp: onKeyUp)))
     }
 
     /// Unregister all hotkeys
     public func unregisterAll() {
-        let count = withStateLock { hotkeys.count }
-        Log.info("[HotkeyManager] Unregistering all hotkeys (count: \(count))", category: .ui)
-        stopEventTap()
-        withStateLock {
-            hotkeys.removeAll()
-            activeHoldIDs.removeAll()
-            activeHoldStartedAt.removeAll()
-        }
+        dispatchPrecondition(condition: .onQueue(.main))
+        Log.info("[HotkeyManager] Unregistering all hotkeys (count: \(hotkeys.count))", category: .ui)
+        unregisterFromSystem()
+        hotkeys.removeAll()
+        holds.removeAll()
+        stopWatchingModifiers()
     }
 
     /// Helper to describe modifiers for logging
@@ -194,20 +212,9 @@ public class HotkeyManager: NSObject {
         return parts.isEmpty ? "none" : parts.joined(separator: "+")
     }
 
-    /// Retry setting up event tap if permissions are now available
-    /// Call this after user grants accessibility permission
-    public func retrySetupIfNeeded() {
-        let shouldRetry = withStateLock {
-            pendingSetup && !hotkeys.isEmpty
-        }
-        guard shouldRetry else { return }
-        startEventTap()
-    }
-
     // MARK: - Keyboard Layout Cache
 
     /// Refresh the cached keyboard layout (MUST be called on main thread)
-    /// This caches the layout data so we can safely use it from background threads
     private func refreshKeyboardLayoutCache() {
         dispatchPrecondition(condition: .onQueue(.main))
 
@@ -218,9 +225,7 @@ public class HotkeyManager: NSObject {
         }
 
         let layoutData = unsafeBitCast(layoutDataPtr, to: CFData.self)
-        withStateLock {
-            cachedLayoutData = layoutData
-        }
+        cachedLayoutData = layoutData
 
         Log.debug("[HotkeyManager] Keyboard layout cache refreshed", category: .ui)
     }
@@ -234,298 +239,154 @@ public class HotkeyManager: NSObject {
         ) { [weak self] _ in
             Log.debug("[HotkeyManager] Keyboard layout changed, refreshing cache", category: .ui)
             self?.refreshKeyboardLayoutCache()
+            self?.registerAllWithSystem()
         }
     }
 
-    // MARK: - Event Tap
+    // MARK: - System Registration
 
-    private func startEventTap() {
-        // Check accessibility permission first - don't attempt if not granted
-        guard hasAccessibilityPermission() else {
-            // Silently skip - hotkeys will be set up when permissions are granted
-            // and the app restarts or when retrySetupIfNeeded() is called
-            withStateLock {
-                pendingSetup = true
+    private func add(_ hotkey: HotkeyRegistration) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let id = nextHotkeyID
+        nextHotkeyID += 1
+        hotkeys[id] = hotkey
+        if case .hold = hotkey.kind { holds[id] = HotkeyHold(requiredModifiers: hotkey.modifiers) }
+        installEventHandlerIfNeeded()
+        registerWithSystem(id: id, hotkey)
+    }
+
+    /// Key positions depend on the layout, so a layout change registers every shortcut again.
+    private func registerAllWithSystem() {
+        unregisterFromSystem()
+        for (id, hotkey) in hotkeys.sorted(by: { $0.key < $1.key }) { registerWithSystem(id: id, hotkey) }
+    }
+
+    private func unregisterFromSystem() {
+        systemReferences.forEach { UnregisterEventHotKey($0) }
+        systemReferences.removeAll()
+    }
+
+    private func registerWithSystem(id: UInt32, _ hotkey: HotkeyRegistration) {
+        let name = "key='\(hotkey.key)' modifiers=\(modifierDescription(hotkey.modifiers))"
+        let keyCodes = HotkeyMapping.keyCodes(for: hotkey.key, nameOf: keyName)
+        if keyCodes.isEmpty {
+            Log.error("[HotkeyManager] No key on this keyboard layout types this hotkey: \(name)", category: .ui)
+        }
+        for keyCode in keyCodes {
+            var status = register(keyCode, hotkey.modifiers, id: id, options: OptionBits(kEventHotKeyExclusive))
+            if status == OSStatus(eventHotKeyExistsErr) {
+                // macOS only admits to a clash when asked for exclusive use. Share it rather than lose it.
+                Log.error("[HotkeyManager] Hotkey is already in use, probably by another app: \(name)", category: .ui)
+                status = register(keyCode, hotkey.modifiers, id: id, options: OptionBits(kEventHotKeyNoOptions))
             }
-            return
-        }
-
-        // If tap already exists, just ensure it is enabled.
-        if let tap = withStateLock({ eventTap }) {
-            CGEvent.tapEnable(tap: tap, enable: true)
-            withStateLock {
-                pendingSetup = false
+            if status != noErr {
+                Log.error("[HotkeyManager] Failed to register hotkey (\(status)): \(name)", category: .ui)
             }
-            return
-        }
-
-        let shouldSetup = withStateLock { () -> Bool in
-            guard !isSettingUpEventTap else {
-                return false
-            }
-            isSettingUpEventTap = true
-            return true
-        }
-
-        guard shouldSetup else {
-            return
-        }
-
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            self?.setupEventTapOnBackgroundRunLoop()
         }
     }
 
-    private func setupEventTapOnBackgroundRunLoop() {
-        let eventMask = (1 << CGEventType.keyDown.rawValue)
-            | (1 << CGEventType.keyUp.rawValue)
-            | (1 << CGEventType.flagsChanged.rawValue)
+    private func register(_ keyCode: UInt16, _ modifiers: NSEvent.ModifierFlags, id: UInt32, options: OptionBits) -> OSStatus {
+        var reference: EventHotKeyRef?
+        let status = RegisterEventHotKey(UInt32(keyCode), HotkeyMapping.carbonModifiers(modifiers),
+                                         EventHotKeyID(signature: Self.signature, id: id),
+                                         GetEventDispatcherTarget(), options, &reference)
+        if let reference { systemReferences.append(reference) }
+        return status
+    }
 
+    private func installEventHandlerIfNeeded() {
+        guard eventHandler == nil else { return }
+        let events = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
+        let status = InstallEventHandler(GetEventDispatcherTarget(), { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            var id = EventHotKeyID()
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                    nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
+                  id.signature == HotkeyManager.signature else { return OSStatus(eventNotHandledErr) }
+            Unmanaged<HotkeyManager>.fromOpaque(context).takeUnretainedValue()
+                .handleHotkey(id: id.id, isPressed: GetEventKind(event) == UInt32(kEventHotKeyPressed), at: GetEventTime(event))
+            return noErr
+        }, events.count, events, Unmanaged.passUnretained(self).toOpaque(), &eventHandler)
+        if status != noErr {
+            Log.error("[HotkeyManager] Failed to install the hotkey handler (\(status))", category: .ui)
+        }
+    }
+
+    private func handleHotkey(id: UInt32, isPressed: Bool, at time: TimeInterval) {
+        guard let hotkey = hotkeys[id] else { return }
+        switch hotkey.kind {
+        case .press(let callback):
+            if isPressed { callback() }
+        case .hold(let onKeyDown, let onKeyUp):
+            if isPressed {
+                holds[id]?.press(at: time)
+                watchModifiers()
+                Log.debug("[HotkeyManager] Hold hotkey pressed: key='\(hotkey.key)'", category: .ui)
+                onKeyDown()
+            } else if holds[id]?.keyReleased(
+                at: time,
+                modifiers: modifierFlags(from: CGEventSource.flagsState(.combinedSessionState)),
+                modifiersAreWatched: modifierTap != nil
+            ) == true {
+                stopWatchingModifiers()
+                Log.debug("[HotkeyManager] Hold hotkey released: key='\(hotkey.key)'", category: .ui)
+                onKeyUp()
+            }
+        }
+    }
+
+    // MARK: - Modifier Release
+
+    /// macOS reports the key of a shortcut going up, not a modifier. This tap cannot delay or
+    /// change an event, and never sees which keys are typed.
+    private func watchModifiers() {
+        guard modifierTap == nil else { return }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: CGEventMask(eventMask),
-            callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
-                guard let refcon = refcon else {
-                    return Unmanaged.passUnretained(event)
+            place: .tailAppendEventTap,
+            options: .listenOnly,
+            eventsOfInterest: CGEventMask(1 << CGEventType.flagsChanged.rawValue),
+            callback: { _, type, event, context in
+                if let context {
+                    Unmanaged<HotkeyManager>.fromOpaque(context).takeUnretainedValue().modifierEvent(type, event)
                 }
-
-                let manager = Unmanaged<HotkeyManager>.fromOpaque(refcon).takeUnretainedValue()
-                return manager.handleEvent(proxy: proxy, type: type, event: event)
+                return Unmanaged.passUnretained(event)
             },
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
-            withStateLock {
-                isSettingUpEventTap = false
-            }
-            Log.error("[HotkeyManager] Failed to create event tap. Check accessibility permissions.", category: .ui)
+            Log.error("[HotkeyManager] Cannot watch modifier keys; a hold ends when its key is released. Check accessibility permissions.", category: .ui)
             return
         }
-
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        let runLoop = CFRunLoopGetCurrent()
-
-        withStateLock {
-            eventTap = tap
-            runLoopSource = source
-            eventTapRunLoop = runLoop
-            pendingSetup = false
-            isSettingUpEventTap = false
-        }
-
-        if let source {
-            CFRunLoopAddSource(runLoop, source, .commonModes)
-        }
-
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        Log.info("[HotkeyManager] Global hotkey monitoring started", category: .ui)
-
-        // Keep this thread alive so the event tap remains active.
-        CFRunLoopRun()
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        modifierTap = tap
+        modifierTapSource = source
     }
 
-    private func stopEventTap() {
-        if let tap = withStateLock({ eventTap }) {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
+    private func stopWatchingModifiers() {
+        guard let modifierTap, !holds.values.contains(where: \.isActive) else { return }
+        CFMachPortInvalidate(modifierTap)
+        if let modifierTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), modifierTapSource, .commonModes) }
+        self.modifierTap = nil
+        modifierTapSource = nil
     }
 
-    private func handleEvent(
-        proxy: CGEventTapProxy,
-        type: CGEventType,
-        event: CGEvent
-    ) -> Unmanaged<CGEvent>? {
-        // Handle tap disabled event
+    private func modifierEvent(_ type: CGEventType, _ event: CGEvent) {
+        var flags = event.flags
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            Log.warning("[HotkeyManager] Event tap disabled by \(type.rawValue); re-enabling", category: .ui)
-            // Re-enable the tap
-            if let tap = withStateLock({ eventTap }) {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
-            return Unmanaged.passUnretained(event)
+            if let modifierTap { CGEvent.tapEnable(tap: modifierTap, enable: true) }
+            // A change may have been missed while the tap was off.
+            flags = CGEventSource.flagsState(.combinedSessionState)
         }
-
-        // Only handle key down/up events
-        guard type == .keyDown || type == .keyUp || type == .flagsChanged else {
-            return Unmanaged.passUnretained(event)
+        for (id, hotkey) in hotkeys {
+            guard case .hold(_, let onKeyUp) = hotkey.kind,
+                  holds[id]?.modifiersChanged(to: modifierFlags(from: flags)) == true else { continue }
+            Log.debug("[HotkeyManager] Hold hotkey released by modifier change: key='\(hotkey.key)'", category: .ui)
+            onKeyUp()
         }
-
-        let (hotkeysSnapshot, activeHoldIDsSnapshot, activeHoldStartedAtSnapshot) = withStateLock {
-            (hotkeys, activeHoldIDs, activeHoldStartedAt)
-        }
-        guard !hotkeysSnapshot.isEmpty else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let flags = event.flags
-        let relevantModifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
-        let eventModifiers = modifierFlags(from: flags)
-
-        if type == .flagsChanged {
-            for hotkey in hotkeysSnapshot {
-                guard case .hold(_, let onKeyUp) = hotkey.kind else {
-                    continue
-                }
-
-                let isActiveHold = activeHoldIDsSnapshot.contains(hotkey.id)
-                let modifiersStillPressed = requiredModifiersStillPressed(
-                    required: hotkey.modifiers,
-                    current: eventModifiers,
-                    relevantModifiers: relevantModifiers
-                )
-                guard HotkeyHoldReleasePolicy.shouldReleaseActiveHoldOnModifierChange(
-                    eventType: type,
-                    isActiveHold: isActiveHold,
-                    requiredModifiersStillPressed: modifiersStillPressed
-                ) else {
-                    continue
-                }
-
-                withStateLock {
-                    activeHoldIDs.remove(hotkey.id)
-                    activeHoldStartedAt.removeValue(forKey: hotkey.id)
-                }
-
-                Log.debug(
-                    "[HotkeyManager] Hold hotkey released by modifier change: key='\(hotkey.key)' modifiers=\(modifierDescription(eventModifiers))",
-                    category: .ui
-                )
-                DispatchQueue.main.async {
-                    onKeyUp()
-                }
-                return Unmanaged.passUnretained(event)
-            }
-
-            return Unmanaged.passUnretained(event)
-        }
-
-        // Fast path: if all registered hotkeys require modifiers and this event has
-        // no relevant modifiers, skip expensive keyboard-layout translation work.
-        let hasModifierLessHotkey = hotkeysSnapshot.contains {
-            $0.modifiers.intersection(relevantModifiers).isEmpty
-        }
-        let hasRelevantModifiers = !eventModifiers.intersection(relevantModifiers).isEmpty
-        if HotkeyHoldReleasePolicy.shouldSkipBeforeKeyTranslation(
-            eventType: type,
-            hasModifierLessHotkey: hasModifierLessHotkey,
-            hasRelevantModifiers: hasRelevantModifiers,
-            hasActiveHold: !activeHoldIDsSnapshot.isEmpty
-        ) {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        // Get the character for this key event, respecting keyboard layout
-        let pressedKey = characterForEvent(event, keyCode: keyCode)
-
-        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-
-        if type == .keyUp {
-            for hotkey in hotkeysSnapshot {
-                guard case .hold(_, let onKeyUp) = hotkey.kind else {
-                    continue
-                }
-
-                let keysMatch = pressedKey.lowercased() == hotkey.key.lowercased()
-                let isActiveHold = activeHoldIDsSnapshot.contains(hotkey.id)
-                let modifiersStillPressed = requiredModifiersStillPressed(
-                    required: hotkey.modifiers,
-                    current: eventModifiers,
-                    relevantModifiers: relevantModifiers
-                )
-                let elapsedSeconds = activeHoldStartedAtSnapshot[hotkey.id].map {
-                    Date().timeIntervalSince($0)
-                } ?? .infinity
-
-                if keysMatch && isActiveHold && modifiersStillPressed && elapsedSeconds < HotkeyHoldReleasePolicy.shortTriggerTapGraceSeconds {
-                    Log.debug(
-                        "[HotkeyManager] Ignoring short trigger key release while modifier remains held: key='\(hotkey.key)' elapsed=\(String(format: "%.3f", elapsedSeconds))s",
-                        category: .ui
-                    )
-                    return nil
-                }
-
-                guard HotkeyHoldReleasePolicy.shouldReleaseActiveHoldOnKeyUp(
-                    eventType: type,
-                    keyMatches: keysMatch,
-                    isActiveHold: isActiveHold,
-                    requiredModifiersStillPressed: modifiersStillPressed,
-                    elapsedSeconds: elapsedSeconds
-                ) else {
-                    continue
-                }
-
-                withStateLock {
-                    activeHoldIDs.remove(hotkey.id)
-                    activeHoldStartedAt.removeValue(forKey: hotkey.id)
-                }
-
-                Log.debug(
-                    "[HotkeyManager] Hold hotkey released: key='\(hotkey.key)' modifiersAtRelease=\(modifierDescription(eventModifiers))",
-                    category: .ui
-                )
-                DispatchQueue.main.async {
-                    onKeyUp()
-                }
-                return nil
-            }
-        }
-
-        // Check if this matches any registered hotkey using character-based comparison
-        for hotkey in hotkeysSnapshot {
-            // Compare characters case-insensitively for letter keys
-            let keysMatch = pressedKey.lowercased() == hotkey.key.lowercased()
-            let modifiersMatch = eventModifiers.intersection(relevantModifiers) == hotkey.modifiers.intersection(relevantModifiers)
-
-            if keysMatch && modifiersMatch {
-                switch hotkey.kind {
-                case .press(let callback):
-                    guard type == .keyDown, !isAutoRepeat else {
-                        return nil
-                    }
-                    DispatchQueue.main.async {
-                        callback()
-                    }
-                case .hold(let onKeyDown, _):
-                    guard type == .keyDown, !isAutoRepeat else {
-                        return nil
-                    }
-
-                    withStateLock {
-                        activeHoldIDs.insert(hotkey.id)
-                        activeHoldStartedAt[hotkey.id] = Date()
-                    }
-
-                    Log.debug(
-                        "[HotkeyManager] Hold hotkey pressed: key='\(hotkey.key)' modifiers=\(modifierDescription(eventModifiers))",
-                        category: .ui
-                    )
-                    DispatchQueue.main.async {
-                        onKeyDown()
-                    }
-                }
-
-                // Consume the event to prevent system beep
-                // Return nil to indicate the event was handled
-                return nil
-            }
-        }
-
-        return Unmanaged.passUnretained(event)
-    }
-
-    private func requiredModifiersStillPressed(
-        required: NSEvent.ModifierFlags,
-        current: NSEvent.ModifierFlags,
-        relevantModifiers: NSEvent.ModifierFlags
-    ) -> Bool {
-        let requiredRelevantModifiers = required.intersection(relevantModifiers)
-        guard !requiredRelevantModifiers.isEmpty else {
-            return true
-        }
-        return current.intersection(requiredRelevantModifiers) == requiredRelevantModifiers
+        stopWatchingModifiers()
     }
 
     private func modifierFlags(from flags: CGEventFlags) -> NSEvent.ModifierFlags {
@@ -537,19 +398,8 @@ public class HotkeyManager: NSObject {
         return modifiers
     }
 
-    @discardableResult
-    private func withStateLock<T>(_ block: () -> T) -> T {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return block()
-    }
-
-    /// Get the character for a CGEvent, respecting the current keyboard layout
-    /// - Parameters:
-    ///   - event: The CGEvent to extract the character from
-    ///   - keyCode: The key code (used for special keys like Space, Return, etc.)
-    /// - Returns: The character string representing the pressed key
-    private func characterForEvent(_ event: CGEvent, keyCode: UInt16) -> String {
+    /// Name of a key on the current keyboard layout, as saved in a shortcut.
+    private func keyName(_ keyCode: UInt16) -> String {
         // Handle special keys that don't have character representations
         switch keyCode {
         case 49: return "Space"
@@ -579,15 +429,13 @@ public class HotkeyManager: NSObject {
         }
 
         // Use UCKeyTranslate to get the keyboard-layout-aware base character
-        // without any modifier influence. CGEvent.keyboardGetUnicodeString returns
-        // the already-computed character with modifiers applied (e.g., Option+D = "∂"),
-        // and setting event.flags doesn't change the cached Unicode string.
+        // without any modifier influence.
         // UCKeyTranslate with modifierKeyState=0 gives us the true base character,
         // respecting Dvorak/Colemak/etc. layouts.
         //
-        // IMPORTANT: Snapshot CFData under lock and derive pointer from the
-        // local snapshot so memory stays valid for the full translate call.
-        if let layoutData = withStateLock({ cachedLayoutData }) {
+        // IMPORTANT: Derive the pointer from a local reference so memory stays valid
+        // for the full translate call.
+        if let layoutData = cachedLayoutData {
             let keyboardLayout = unsafeBitCast(
                 CFDataGetBytePtr(layoutData),
                 to: UnsafePointer<UCKeyboardLayout>.self
@@ -620,7 +468,7 @@ public class HotkeyManager: NSObject {
 
     /// Convert a key code to its string representation (for special keys and fallback)
     /// - Note: This uses QWERTY positions for letter keys as a fallback only.
-    ///         The primary matching uses character-based comparison via characterForEvent().
+    ///         The primary lookup is character-based, via keyName(_:).
     private func stringForKeyCode(_ keyCode: UInt16) -> String {
         switch keyCode {
         case 49: return "Space"

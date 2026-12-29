@@ -2,14 +2,15 @@ import Darwin
 import Foundation
 import Shared
 
-/// Periodic metadata accounting has a separate owner from capture's storage writer.
+/// On-demand metadata accounting has a separate owner from capture's storage writer.
 /// The constructor and snapshot accessor do no filesystem work.
 public actor StorageUsageMonitor: StorageUsageReportingProtocol {
     private let roots: [StorageUsageRoot]
     private let omittedRootCount: Int
     private let configuration: StorageUsageConfiguration
     private let shouldDefer: @Sendable () async -> Bool
-    private var periodicTask: Task<Void, Never>?
+    private var requested: Task<Void, Never>?
+    private var lastFinished: ContinuousClock.Instant?
     private var scan: (id: UUID, task: Task<StorageUsageReport, Never>)?
     private var latestReport: StorageUsageReport?
     private var lastCompleteReport: StorageUsageReport?
@@ -25,20 +26,15 @@ public actor StorageUsageMonitor: StorageUsageReportingProtocol {
         self.shouldDefer = shouldDefer
     }
 
-    public func start() async {
-        guard !isClosed else { return }
-        if periodicTask == nil {
-            let interval = configuration.refreshInterval
-            periodicTask = Task(priority: .background) { [weak self] in
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(interval)) }
-                    catch { return }
-                    guard !Task.isCancelled else { return }
-                    guard let snapshot = await self?.refresh(), !snapshot.isClosed else { return }
-                }
-            }
+    /// Starts one background scan if the last one is older than the refresh interval, and
+    /// returns without waiting for it. Nothing else begins a scan on its own.
+    public func refreshIfStale() {
+        guard !isClosed, scan == nil, requested == nil else { return }
+        if let lastFinished, lastFinished.duration(to: .now) < .seconds(configuration.refreshInterval) { return }
+        requested = Task(priority: .background) {
+            await self.refresh()
+            self.requested = nil
         }
-        await refresh()
     }
 
     public func snapshot() -> StorageUsageSnapshot {
@@ -74,21 +70,20 @@ public actor StorageUsageMonitor: StorageUsageReportingProtocol {
 
     public func close() async {
         isClosed = true
-        let periodic = periodicTask
+        let request = requested
         let pending = scan
-        periodic?.cancel()
         pending?.task.cancel()
         if let pending {
             let report = await pending.task.value
             publish(report, scanID: pending.id)
         }
-        await periodic?.value
-        periodicTask = nil
+        await request?.value
     }
 
     private func publish(_ report: StorageUsageReport, scanID: UUID) {
         guard scan?.id == scanID else { return }
         latestReport = report
+        lastFinished = .now
         if report.isComplete { lastCompleteReport = report }
         scan = nil
     }

@@ -24,6 +24,7 @@ from verify_signed_bundle import (
     LIVE_RECOVERY_BUILDS, LIVE_RECOVERY_FIRST_RELEASE_SOURCE, LIVE_RECOVERY_FOLLOW_UP_BUILD, LIVE_RECOVERY_SOURCES,
     LIVE_REPAIR_BUILD, LIVE_REPAIR_PACKAGING, LIVE_REPAIR_REQUIRED, LIVE_REPAIR_SOURCES,
     METADATA_BASE, METADATA_BUILD, METADATA_SOURCES,
+    QUIET_BACKGROUND_BUILD, QUIET_BACKGROUND_COMMIT, QUIET_BACKGROUND_SIGNING_RECEIPT_SHA256, QUIET_BACKGROUND_SOURCES,
     READER_SCROLL_BUILD, READER_SCROLL_BUILDS, READER_SCROLL_SOURCES,
     READER_SCROLL_FOLLOW_UP_BUILD, READER_SCROLL_FOLLOW_UP_SOURCES,
     SAVED_SPEECH_BUILD, SAVED_SPEECH_COMMIT, SAVED_SPEECH_SIGNING_RECEIPT_SHA256, SAVED_SPEECH_SOURCES,
@@ -185,6 +186,16 @@ SAVED_SPEECH_CONTENTION_RELEASES = {
 SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS = {
     SAVED_SPEECH_CONTENTION_BUILD: SAVED_SPEECH_CONTENTION_SIGNING_RECEIPT_SHA256,
 }
+QUIET_BACKGROUND_RELEASES = {
+    QUIET_BACKGROUND_BUILD: (
+        QUIET_BACKGROUND_COMMIT,
+        "9d5b9995fb33b08abd249ccea5bebe8f68cf300395283c8b5afb31eef1d3a30d",
+        "d495e6b58ae527dc63a9283ff71eb8be27791a42121c508472d0b2e58082dc98",
+    ),
+}
+QUIET_BACKGROUND_SIGNING_RECEIPTS = {
+    QUIET_BACKGROUND_BUILD: QUIET_BACKGROUND_SIGNING_RECEIPT_SHA256,
+}
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -206,11 +217,16 @@ def read_receipt(path):
     if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                    METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
                    TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD,
-                   SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_CONTENTION_BUILD):
+                   SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_CONTENTION_BUILD,
+                   QUIET_BACKGROUND_BUILD):
         sources = receipt.get("changedProductionSources")
         preview = receipt.get("optionalLivePreview")
         worker = receipt.get("worker")
-        if version == SAVED_SPEECH_CONTENTION_BUILD:
+        if version == QUIET_BACKGROUND_BUILD:
+            old_version, old_pins = SAVED_SPEECH_CONTENTION_BUILD, SAVED_SPEECH_CONTENTION_RELEASES
+            new_pins = QUIET_BACKGROUND_RELEASES
+            required = allowed = QUIET_BACKGROUND_SOURCES
+        elif version == SAVED_SPEECH_CONTENTION_BUILD:
             old_version, old_pins = SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_FOLLOW_UP_RELEASES
             new_pins = SAVED_SPEECH_CONTENTION_RELEASES
             required = allowed = SAVED_SPEECH_CONTENTION_SOURCES
@@ -270,9 +286,11 @@ def read_receipt(path):
         if version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
                        AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
                        AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
-                       SAVED_SPEECH_CONTENTION_BUILD):
+                       SAVED_SPEECH_CONTENTION_BUILD, QUIET_BACKGROUND_BUILD):
             hashes = receipt.get("changedProductionSourceSHA256")
-            if version == SAVED_SPEECH_CONTENTION_BUILD:
+            if version == QUIET_BACKGROUND_BUILD:
+                signing_pins = QUIET_BACKGROUND_SIGNING_RECEIPTS
+            elif version == SAVED_SPEECH_CONTENTION_BUILD:
                 signing_pins = SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS
             elif version == SAVED_SPEECH_FOLLOW_UP_BUILD:
                 signing_pins = SAVED_SPEECH_FOLLOW_UP_SIGNING_RECEIPTS
@@ -299,8 +317,10 @@ def read_receipt(path):
                       and all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values()))
         if version in (AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
                        AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
-                       SAVED_SPEECH_CONTENTION_BUILD):
-            if version == SAVED_SPEECH_CONTENTION_BUILD:
+                       SAVED_SPEECH_CONTENTION_BUILD, QUIET_BACKGROUND_BUILD):
+            if version == QUIET_BACKGROUND_BUILD:
+                base_field, base_source = "quietBackgroundBaseSource", SAVED_SPEECH_CONTENTION_COMMIT
+            elif version == SAVED_SPEECH_CONTENTION_BUILD:
                 base_field, base_source = "savedSpeechContentionBaseSource", SAVED_SPEECH_FOLLOW_UP_COMMIT
             elif version == SAVED_SPEECH_FOLLOW_UP_BUILD:
                 base_field, base_source = "savedSpeechFollowUpBaseSource", SAVED_SPEECH_COMMIT
@@ -592,7 +612,7 @@ def change(mode, installed, recovery, library, guard=quiescent):
             # library. Otherwise leave the signed pair for explicit inspection.
             if wanted:
                 if receipt["localBuildVersion"] not in (SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
-                                                        SAVED_SPEECH_CONTENTION_BUILD):
+                                                        SAVED_SPEECH_CONTENTION_BUILD, QUIET_BACKGROUND_BUILD):
                     raise
                 require(verify_bundle(alternate, receipt, False) == before_app, "Recovery application changed")
                 guard(library)

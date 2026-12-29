@@ -48,6 +48,8 @@ public actor FrameProcessingQueue {
     private var pendingAdmissions: [FrameProcessingLane: (id: UUID, task: Task<Void, Never>)] = [:]
     private var readyAdmissions: [FrameProcessingLane: BackgroundProcessingPermit] = [:]
     private var consecutiveFreshAdmissions = 0
+    /// Old screen text's turn, kept from one frame to the next while the governor allows it.
+    private var keptTurn: BackgroundProcessingPermit?
 
     private let config: ProcessingQueueConfig
     private var workers: [Task<Void, Never>] = []
@@ -272,6 +274,21 @@ public actor FrameProcessingQueue {
 
     private func dequeueAdmitted() async throws -> (QueuedFrame, BackgroundProcessingPermit?)? {
         guard let governor else { return try await dequeue().map { ($0, nil) } }
+        if let permit = keptTurn {
+            keptTurn = nil
+            do {
+                if await governor.mayContinue(permit),
+                   let next = try await databaseManager.dequeueFrameForProcessing(lane: .historical) {
+                    currentQueueDepth = max(0, currentQueueDepth - 1)
+                    return (QueuedFrame(queueID: next.queueID, frameID: next.frameID,
+                                        retryCount: next.retryCount, lane: .historical), permit)
+                }
+            } catch {
+                await governor.release(permit)
+                throw error
+            }
+            await governor.release(permit)
+        }
         let available = try await databaseManager.pendingFrameProcessingLanes()
         for lane in Array(pendingAdmissions.keys) where !available.contains(lane) {
             let pending = pendingAdmissions.removeValue(forKey: lane)
@@ -346,8 +363,8 @@ public actor FrameProcessingQueue {
 
     private func clearAdmissions() async {
         let requests = Array(pendingAdmissions.values)
-        let permits = Array(readyAdmissions.values)
-        pendingAdmissions.removeAll(); readyAdmissions.removeAll()
+        let permits = Array(readyAdmissions.values) + [keptTurn].compactMap { $0 }
+        pendingAdmissions.removeAll(); readyAdmissions.removeAll(); keptTurn = nil
         requests.forEach { $0.task.cancel() }
         for permit in permits {
             permit.cancellation.cancel()
@@ -362,7 +379,13 @@ public actor FrameProcessingQueue {
                 try BackgroundProcessingContext.checkCancellation()
                 return try await processFrame(frame)
             }
-            if let permit { await governor?.release(permit) }
+            if let permit, let governor {
+                if frame.lane == .historical, result != .deferredSourceNotReady, await governor.mayContinue(permit) {
+                    keptTurn = permit
+                } else {
+                    await governor.release(permit)
+                }
+            }
             return result
         } catch {
             if let permit { await governor?.release(permit) }

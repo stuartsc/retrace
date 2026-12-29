@@ -419,6 +419,69 @@ SAVED_SPEECH_CONTENTION_SUPPORT = {
     "CHANGELOG.md",
     "docs/transcription-handoff-20261223.md",
 }
+QUIET_BACKGROUND_BUILD = "2612.28.3"
+QUIET_BACKGROUND_BASE = "11bf5f54f1f862bfa94cb37ca278f08516302fd6"
+QUIET_BACKGROUND_COMMIT = "5b5e89fca46ecc76d7abcd7a547870b64d87e050"
+QUIET_BACKGROUND_SIGNING_RECEIPT_SHA256 = "f867550651dc485ef98b0a2494cec15c5060781ec7ac1d5ec2548a4315fc6bd5"
+QUIET_BACKGROUND_SOURCES = {
+    "App/AppCoordinator.swift",
+    "App/BackgroundProcessingGovernor.swift",
+    "App/LiveTranscriptionController.swift",
+    "App/LiveTranscriptionInput.swift",
+    "App/ServiceContainer.swift",
+    "App/StorageUsageService.swift",
+    "App/ThermalPressure.swift",
+    "Capture/CaptureManager.swift",
+    "Capture/ScreenCapture/CGWindowListCapture.swift",
+    "Capture/ScreenCapture/ScreenPixelConverter.swift",
+    "Processing/FrameProcessingQueue.swift",
+    "Shared/EmergencyDiagnostics.swift",
+    "Shared/Protocols/BackgroundProcessingProtocol.swift",
+    "Shared/Protocols/StorageUsageReportingProtocol.swift",
+    "Storage/FileManager/StorageUsageMonitor.swift",
+    "Storage/StorageModuleError.swift",
+    "Storage/VideoEncoder/HEVCEncoder.swift",
+    "UI/Components/HotkeyManager.swift",
+    "UI/Components/MenuBarManager.swift",
+    "UI/Components/StorageUsageCard.swift",
+    "UI/Views/Dashboard/DashboardView.swift",
+    "UI/Views/Onboarding/OnboardingView.swift",
+}
+QUIET_BACKGROUND_NEW_SOURCES = {
+    "App/ThermalPressure.swift",
+    "Capture/ScreenCapture/ScreenPixelConverter.swift",
+}
+QUIET_BACKGROUND_TESTS = {
+    "App/Tests/BackgroundProcessingGovernorTests.swift",
+    "App/Tests/EmergencyDiagnosticsTests.swift",
+    "App/Tests/LiveTranscriptionControllerTests.swift",
+    "App/Tests/RefinementLoopPolicyTests.swift",
+    "App/Tests/StartupRecoverySequencingTests.swift",
+    "App/Tests/StorageUsageServiceTests.swift",
+    "App/Tests/ThermalPressureTests.swift",
+    "Capture/Tests/CaptureStreamLifecycleTests.swift",
+    "Capture/Tests/ScreenPixelConverterTests.swift",
+    "Processing/Tests/FrameProcessingSourceReadinessTests.swift",
+    "Storage/Tests/HEVCEncoderTests.swift",
+    "Storage/Tests/StorageUsageMonitorTests.swift",
+    "UI/Tests/HotkeyHoldReleasePolicyTests.swift",
+    "UI/Tests/HotkeyShortcutTests.swift",
+}
+QUIET_BACKGROUND_SUPPORT = {
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "Capture/AGENTS.md",
+    "UI/AGENTS.md",
+    "docs/fixtures/release-validation/review-2612.23.3-context-outcomes.json",
+    "docs/fixtures/release-validation/review-2612.23.3-context-resume.json",
+    "docs/fixtures/release-validation/review-2612.23.3-cpu.json",
+    "docs/fixtures/release-validation/review-2612.23.3-installation.json",
+    "docs/fixtures/release-validation/review-2612.23.3-outcomes.json",
+    "docs/fixtures/release-validation/review-2612.23.3-resume.json",
+    "docs/fixtures/release-validation/review-2612.23.3-settled.json",
+    "docs/fixtures/release-validation/review-2612.23.3-tests.json",
+    "docs/transcription-handoff-20261223.md",
+}
 
 
 def transcript_quality_follow_up_sources(changes):
@@ -457,6 +520,14 @@ def saved_speech_contention_sources(changes):
     require(required <= paths <= required | SAVED_SPEECH_CONTENTION_SUPPORT,
             "The saved speech contention repair must match the exact reviewed production and test files")
     return sorted(SAVED_SPEECH_CONTENTION_SOURCES)
+
+
+def quiet_background_sources(changes):
+    paths = set(changes)
+    required = QUIET_BACKGROUND_SOURCES | QUIET_BACKGROUND_TESTS
+    require(required <= paths <= required | QUIET_BACKGROUND_SUPPORT,
+            "The quiet background update must match the exact reviewed production and test files")
+    return sorted(QUIET_BACKGROUND_SOURCES)
 
 
 def check_transcript_quality_follow_up_predecessor(repo, commit, installed, binary_and_plist):
@@ -515,9 +586,20 @@ def check_saved_speech_contention_predecessor(repo, commit, installed, binary_an
     )
 
 
+def check_quiet_background_predecessor(repo, commit, installed, binary_and_plist):
+    return check_pinned_review_predecessor(
+        repo, commit, installed, binary_and_plist,
+        expected_commit=QUIET_BACKGROUND_COMMIT, baseline=QUIET_BACKGROUND_BASE,
+        predecessor_build=SAVED_SPEECH_CONTENTION_BUILD, predecessor_commit=SAVED_SPEECH_CONTENTION_COMMIT,
+        receipt_name="review-2612.23.3-signing.json", receipt_sha=SAVED_SPEECH_CONTENTION_SIGNING_RECEIPT_SHA256,
+        check_sources=quiet_background_sources, base_field="quietBackgroundBaseSource",
+        update="quiet background update", new_sources=QUIET_BACKGROUND_NEW_SOURCES,
+    )
+
+
 def check_pinned_review_predecessor(repo, commit, installed, binary_and_plist, *, expected_commit, baseline,
                                     predecessor_build, predecessor_commit, receipt_name, receipt_sha, check_sources,
-                                    base_field, update):
+                                    base_field, update, new_sources=frozenset()):
     require(re.fullmatch(r"[a-f0-9]{40}", commit) and commit == expected_commit, f"Expected the frozen {update}")
     prior_bytes = tracked_bytes(repo, baseline, f"docs/fixtures/release-validation/{receipt_name}")
     require(sha(prior_bytes) == receipt_sha, f"The {predecessor_build} signing receipt differs from its pin")
@@ -532,7 +614,11 @@ def check_pinned_review_predecessor(repo, commit, installed, binary_and_plist, *
     paths = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-only", "-z", baseline, commit, raw=True)
     native = check_sources(os.fsdecode(path) for path in paths.split(b"\0") if path)
     hashes = {path: digest(tracked(repo, commit, path)) for path in native}
-    require(all(hashes[path] != sha(tracked_bytes(repo, predecessor_commit, path)) for path in native),
+    if new_sources:
+        require(set(native) - set(checked_sources(repo, predecessor_commit, native)) == new_sources,
+                "Files new in this build must be exactly the reviewed ones")
+    require(all(hashes[path] != sha(tracked_bytes(repo, predecessor_commit, path)) for path in native
+                if path not in new_sources),
             "All reviewed production sources must differ from the previous build")
     return {"compatiblePredecessorBuild": info["CFBundleVersion"], base_field: predecessor_commit,
             "changedProductionSources": native, "changedProductionSourceSHA256": hashes,
@@ -1056,7 +1142,8 @@ def main():
                           AUDIO_REVIEW_SCHEDULING_BUILD: check_audio_review_scheduling_predecessor,
                           SAVED_SPEECH_BUILD: check_saved_speech_predecessor,
                           SAVED_SPEECH_FOLLOW_UP_BUILD: check_saved_speech_follow_up_predecessor,
-                          SAVED_SPEECH_CONTENTION_BUILD: check_saved_speech_contention_predecessor}
+                          SAVED_SPEECH_CONTENTION_BUILD: check_saved_speech_contention_predecessor,
+                          QUIET_BACKGROUND_BUILD: check_quiet_background_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
@@ -1065,7 +1152,8 @@ def main():
     if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                                  METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
                                  TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD,
-                                 SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_CONTENTION_BUILD):
+                                 SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_CONTENTION_BUILD,
+                                 QUIET_BACKGROUND_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -1077,7 +1165,7 @@ def main():
         if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
                                      AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
                                      AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
-                                     SAVED_SPEECH_CONTENTION_BUILD):
+                                     SAVED_SPEECH_CONTENTION_BUILD, QUIET_BACKGROUND_BUILD):
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))

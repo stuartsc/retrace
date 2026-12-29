@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import os
 import XCTest
 import VideoToolbox
 import Shared
@@ -235,6 +236,51 @@ final class HEVCEncoderTests: XCTestCase {
         let resetStatus = await encoder.accelerationStatus()
         XCTAssertNil(resetStatus.hardwareAvailable)
         XCTAssertNil(resetStatus.actualHardwareUse)
+    }
+
+    /// On a stalled Mac each look at the encoder can take far longer than the millisecond asked for.
+    func testEncoderThatNeverRecoversIsGivenUpOnInRealTimeAndKeepsItsVideo() async throws {
+        let stuck = OSAllocatedUnfairLock(initialState: false)
+        let encoder = HEVCEncoder(selection: .preferHardware, readyLimit: .milliseconds(300)) { input in
+            guard stuck.withLock({ $0 }) else { return input.isReadyForMoreMediaData }
+            Thread.sleep(forTimeInterval: 0.03)
+            return false
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("stuck_\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await encoder.initialize(width: 64, height: 64, config: .default, outputURL: url, segmentStartTime: Date())
+        func encode(_ index: Int) async throws {
+            let buffer = try FrameConverter.createPixelBuffer(from: createTestFrame(width: 64, height: 64, value: UInt8(index * 50)))
+            try await encoder.encode(pixelBuffer: buffer, timestamp: CMTime(value: Int64(index), timescale: 30))
+        }
+        for index in 0..<3 { try await encode(index) }
+        stuck.withLock { $0 = true }
+
+        let started = ContinuousClock.now
+        do {
+            try await encode(3)
+            XCTFail("A stuck encoder cannot accept a frame")
+        } catch StorageModuleError.encoderTimedOut(let videoClosed) {
+            XCTAssertTrue(videoClosed)
+        }
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(3))
+        let frames = try await AVURLAsset(url: url).loadTracks(withMediaType: .video).first?.load(.timeRange)
+        XCTAssertEqual(frames?.duration.seconds ?? 0, 0.1, accuracy: 0.04, "The three frames before it are kept")
+    }
+
+    func testEncoderThatIsReadyAfterALongPauseStillTakesTheFrame() async throws {
+        let looks = OSAllocatedUnfairLock(initialState: 0)
+        let encoder = HEVCEncoder(selection: .preferHardware, readyLimit: .milliseconds(50)) { input in
+            guard looks.withLock({ count -> Int in count += 1; return count }) == 1 else { return input.isReadyForMoreMediaData }
+            Thread.sleep(forTimeInterval: 0.2)
+            return false
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("late_\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await encoder.initialize(width: 64, height: 64, config: .default, outputURL: url, segmentStartTime: Date())
+        let buffer = try FrameConverter.createPixelBuffer(from: createTestFrame(width: 64, height: 64, value: 90))
+        try await encoder.encode(pixelBuffer: buffer, timestamp: .zero)
+        try await encoder.finalize()
     }
 
     private func createTestFrame(width: Int, height: Int, value: UInt8) -> CapturedFrame {

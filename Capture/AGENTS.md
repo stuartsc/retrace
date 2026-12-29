@@ -15,6 +15,7 @@ Capture/
 ├── ScreenCapture/
 │   ├── CGWindowListCapture.swift  # Legacy CGWindowList API wrapper
 │   ├── CapturePollingTimer.swift # Main-run-loop common-mode timer shared by initial and rescheduled capture
+│   ├── ScreenPixelConverter.swift # Display colours to stored BGRA; converts only the rows that changed, byte-identical to a whole draw
 │   ├── DisplayMonitor.swift       # Track available displays
 │   ├── DisplaySwitchMonitor.swift # Detect display changes
 │   ├── PrivateWindowMonitor.swift # Detect private browsing
@@ -58,6 +59,7 @@ Capture/
     ├── CaptureContextSequencingTests.swift # Pixel capture bracketed by identity, notification revision and lifecycle admission
     ├── CaptureSamplingSourceTests.swift # Screenshot admission independent of held optional AX document reads; exact-visit enrichment reuse
     ├── CapturePollingTimerTests.swift # Native default/tracking mode cadence and invalidation without device access
+    ├── ScreenPixelConverterTests.swift # Byte equality with a whole draw across profiles, padding, odd sizes and changed rows
     ├── CaptureDisplaySelectionTests.swift # Native CG geometry decoding, invalid windows and consistent display routing
     ├── DisplaySwitchMonitorTests.swift # Real Foundation activation events, held registration and stop/restart ownership
     ├── ObservedWindowGenerationTests.swift # Real WindowServer identity and process/session generation invalidation

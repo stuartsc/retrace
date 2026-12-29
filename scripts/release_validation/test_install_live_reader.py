@@ -79,8 +79,11 @@ class LiveReaderInstallTests(unittest.TestCase):
     def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None,
                       metadata=False, storage=False, audio_refinement=False, transcript_quality=False,
                       transcript_quality_follow_up=False, audio_review_scheduling=False, saved_speech=False,
-                      saved_speech_follow_up=False, saved_speech_contention=False):
-        if saved_speech_contention:
+                      saved_speech_follow_up=False, saved_speech_contention=False, quiet_background=False):
+        if quiet_background:
+            older, newer = installer.SAVED_SPEECH_CONTENTION_BUILD, installer.QUIET_BACKGROUND_BUILD
+            old_pins, new_pins = installer.SAVED_SPEECH_CONTENTION_RELEASES, installer.QUIET_BACKGROUND_RELEASES
+        elif saved_speech_contention:
             older, newer = installer.SAVED_SPEECH_FOLLOW_UP_BUILD, installer.SAVED_SPEECH_CONTENTION_BUILD
             old_pins, new_pins = installer.SAVED_SPEECH_FOLLOW_UP_RELEASES, installer.SAVED_SPEECH_CONTENTION_RELEASES
         elif saved_speech_follow_up:
@@ -133,7 +136,7 @@ class LiveReaderInstallTests(unittest.TestCase):
             old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
         pins = {}
         quality_pair = (transcript_quality or transcript_quality_follow_up or audio_review_scheduling
-                        or saved_speech or saved_speech_follow_up or saved_speech_contention)
+                        or saved_speech or saved_speech_follow_up or saved_speech_contention or quiet_background)
         old_source = old_pins[older][0] if storage or audio_refinement or quality_pair else "3" * 40
         new_source = new_pins[newer][0] if storage else "8" * 40
         for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
@@ -155,7 +158,10 @@ class LiveReaderInstallTests(unittest.TestCase):
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
             if recovery or scroll or metadata or storage or audio_refinement or quality_pair:
-                if saved_speech_contention:
+                if quiet_background:
+                    sources = installer.QUIET_BACKGROUND_SOURCES
+                    self.receipt.update(quietBackgroundBaseSource=installer.SAVED_SPEECH_CONTENTION_COMMIT)
+                elif saved_speech_contention:
                     sources = installer.SAVED_SPEECH_CONTENTION_SOURCES
                     self.receipt.update(savedSpeechContentionBaseSource=installer.SAVED_SPEECH_FOLLOW_UP_COMMIT)
                 elif saved_speech_follow_up:
@@ -216,9 +222,13 @@ class LiveReaderInstallTests(unittest.TestCase):
                 self.skipTest("Use an APFS fixture volume to exercise real app exchange")
             raise
 
-    def prepare_saved_speech_pair(self, follow_up=False, contention=False):
+    def prepare_saved_speech_pair(self, follow_up=False, contention=False, quiet=False):
         self.requireExchange()
-        if contention:
+        if quiet:
+            self.december_pair(quiet_background=True)
+            version = installer.QUIET_BACKGROUND_BUILD
+            signing_pins = installer.QUIET_BACKGROUND_SIGNING_RECEIPTS
+        elif contention:
             self.december_pair(saved_speech_contention=True)
             version = installer.SAVED_SPEECH_CONTENTION_BUILD
             signing_pins = installer.SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS
@@ -244,6 +254,10 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def testFailedContentionRepairInstallRestoresUnchangedPairOnlyWhileStopped(self):
         self.prepare_saved_speech_pair(contention=True)
+        self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
+
+    def testFailedQuietBackgroundInstallRestoresUnchangedPairOnlyWhileStopped(self):
+        self.prepare_saved_speech_pair(quiet=True)
         self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
 
     def assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped(self):
@@ -726,6 +740,21 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.assertRejectsChangedQualityEvidence(installer.SAVED_SPEECH_CONTENTION_BUILD,
                                                  installer.SAVED_SPEECH_CONTENTION_SIGNING_RECEIPTS,
                                                  "savedSpeechContentionBaseSource")
+
+    def testSavedSpeechContentionSigningReceiptRemainsAccepted(self):
+        path = Path(__file__).resolve().parents[2] / "docs/fixtures/release-validation/review-2612.23.3-signing.json"
+        self.assertEqual(installer.read_receipt(path)["localBuildVersion"], installer.SAVED_SPEECH_CONTENTION_BUILD)
+
+    def testQuietBackgroundPinsSignedPairAndPreservesPrivacyDuringRollback(self):
+        self.december_pair(quiet_background=True)
+        self.assertPinnedReceiptPreservesCompatiblePrivacy(installer.QUIET_BACKGROUND_BUILD,
+                                                           installer.QUIET_BACKGROUND_SIGNING_RECEIPTS)
+
+    def testQuietBackgroundRejectsChangedReleaseEvidence(self):
+        self.december_pair(quiet_background=True)
+        self.assertRejectsChangedQualityEvidence(installer.QUIET_BACKGROUND_BUILD,
+                                                 installer.QUIET_BACKGROUND_SIGNING_RECEIPTS,
+                                                 "quietBackgroundBaseSource")
 
     def assertRejectsChangedQualityEvidence(self, version, receipt_pins, base_field):
         sources = self.receipt["changedProductionSources"]

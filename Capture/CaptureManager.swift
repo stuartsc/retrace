@@ -19,6 +19,20 @@ struct CaptureFrameStreamSession: Sendable {
     let task: Task<Void, Never>
 }
 
+/// A frame can be 92 MB and the writer can stall for minutes, so only a few may wait in memory.
+/// The oldest are skipped: comparison remembers the last frame it kept, so losing the newest
+/// could leave a screen that then stops changing out of the recording.
+enum FrameBacklog {
+    static let captured = 2
+    static let waitingForWriter = 8
+
+    static func add(_ frame: CapturedFrame, to queue: AsyncStream<CapturedFrame>.Continuation, waitingFor stage: String) {
+        if case .dropped = queue.yield(frame) {
+            Log.warning("[Capture] Skipped the oldest frame waiting for \(stage)", category: .capture)
+        }
+    }
+}
+
 /// The native source boundary used by the manager's actual lifecycle. Tests own
 /// the source stream without starting a WindowServer capture or a screen timer.
 protocol CaptureFrameSource: Actor {
@@ -419,7 +433,8 @@ public actor CaptureManager: CaptureProtocol {
         }
 
         // Create new stream if none exists
-        let (stream, continuation) = AsyncStream<CapturedFrame>.makeStream()
+        let (stream, continuation) = AsyncStream<CapturedFrame>.makeStream(
+            bufferingPolicy: .bufferingNewest(FrameBacklog.waitingForWriter))
         self.dedupedFrameContinuation = continuation
         self._frameStream = stream
         return stream
@@ -653,8 +668,10 @@ public actor CaptureManager: CaptureProtocol {
         dedupedFrameContinuation?.finish()
         lastKeptFrame = nil
         let id = UUID()
-        let (rawStream, rawContinuation) = AsyncStream<CapturedFrame>.makeStream()
-        let (output, outputContinuation) = AsyncStream<CapturedFrame>.makeStream()
+        let (rawStream, rawContinuation) = AsyncStream<CapturedFrame>.makeStream(
+            bufferingPolicy: .bufferingNewest(FrameBacklog.captured))
+        let (output, outputContinuation) = AsyncStream<CapturedFrame>.makeStream(
+            bufferingPolicy: .bufferingNewest(FrameBacklog.waitingForWriter))
         rawFrameContinuation = rawContinuation
         dedupedFrameContinuation = outputContinuation
         _frameStream = output
@@ -712,7 +729,7 @@ public actor CaptureManager: CaptureProtocol {
                     lastKeptFrame = frame
                     let enrichedFrame = await enrich(frame)
                     guard !Task.isCancelled else { break }
-                    output.yield(enrichedFrame)
+                    FrameBacklog.add(enrichedFrame, to: output, waitingFor: "the writer")
 
                     // Update stats
                     stats = CaptureStatistics(
@@ -736,7 +753,7 @@ public actor CaptureManager: CaptureProtocol {
                 // No deduplication - pass through all frames
                 let enrichedFrame = await enrich(frame)
                 guard !Task.isCancelled else { break }
-                output.yield(enrichedFrame)
+                FrameBacklog.add(enrichedFrame, to: output, waitingFor: "the writer")
 
                 stats = CaptureStatistics(
                     totalFramesCaptured: totalFrames,

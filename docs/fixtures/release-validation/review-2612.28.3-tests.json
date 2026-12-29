@@ -1,0 +1,41 @@
+{
+  "buildHost": "M3 Max companion, macOS 15.8.5",
+  "fullSuite": {
+    "failedTests": 7,
+    "failures": {
+      "ProcessingTests.NativeFirstPassPersistenceTests/testNativeCoveredAACIsSearchableWithoutCPUAndCorrectionRemainsDurableAcrossReopen": "also fails on 383c71e, the installed build's source, with the same number of errors",
+      "RetraceTests.InFrameSearchTests/testNavigateToFrameKeepsHighlightWhenInFrameSearchIsActive": "waits 350 ms for a delayed highlight; in 24 repeat runs each, this group's failures were as common on 383c71e, the installed build's source",
+      "RetraceTests.InFrameSearchTests/testToggleInFrameSearchClosesWhenAlreadyVisible": "waits 350 ms for a delayed highlight; in 24 repeat runs each, this group's failures were as common on 383c71e, the installed build's source",
+      "RetraceTests.LiveContextScrollInteractionTests/testGenericReadingOwnerSurvivesSameWindowReparentAndStopsOnDetach": "also fails on 383c71e, the installed build's source, in four of four repeat runs",
+      "RetraceTests.LiveContextScrollInteractionTests/testKeyboardLiveScrollStartWithoutEndCannotResumeFollowingOrBlockLaterReading": "also fails on 383c71e, the installed build's source, in four of four repeat runs",
+      "StorageTests.AudioMediaReplacementTests/testAuthoredCorrectionTwoSecondsBeforeCutAndPostCutSamplesSurviveUnderNewGeneration": "also fails on 383c71e, the installed build's source, with the same number of errors",
+      "StorageTests.ExactAudioDecoderTests/testIndependentAACDecodesMatchNativeFilePlaybackAcrossConcurrentTasks": "also fails on 383c71e, the installed build's source, with the same number of errors"
+    },
+    "passed": 2160,
+    "seconds": 451.2,
+    "skipped": 35,
+    "source": "5b5e89f, compared file by file",
+    "tests": 2202
+  },
+  "notRun": [
+    "Tests that need macOS 26",
+    "The staged app itself: not launched, live processor use not measured",
+    "A real encoder timeout inside the running recording pipeline"
+  ],
+  "releasedSource": "5b5e89fca46ecc76d7abcd7a547870b64d87e050",
+  "testFirst": {
+    "failedBeforeTheFix": [
+      "testAStalledWriterKeepsOnlyTheNewestEightFrames",
+      "testAStalledComparisonKeepsOnlyTheNewestTwoCaptures",
+      "testEncoderThatNeverRecoversIsGivenUpOnInRealTimeAndKeepsItsVideo",
+      "testATimedOutWriterFinishesItsVideoOnlyWhenTheEncoderClosedIt",
+      "testOldScreenTextKeepsItsQuietTurnForTenSecondsUnlessSomethingLiveArrives",
+      "testOldFramesShareOneQuietTurnAndGiveItBack"
+    ],
+    "focusedAfterTheFix": {
+      "failures": 0,
+      "skipped": 1,
+      "tests": 138
+    }
+  }
+}

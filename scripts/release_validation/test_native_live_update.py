@@ -13,6 +13,9 @@ from verify_signed_bundle import (
     CONVERSATION_OVERLAP_SOURCES, COVERAGE_DECODING, LIVE_REPAIR_REQUIRED, MANIFEST_READERS, check_live_repair_build,
     LIVE_RECOVERY_SOURCES, check_live_recovery_build, check_live_recovery_follow_up_predecessor,
     METADATA_BASE, METADATA_PREDECESSOR_SOURCE, METADATA_SOURCES, READER_SCROLL_FOLLOW_UP_BUILD,
+    QUIET_BACKGROUND_BASE, QUIET_BACKGROUND_NEW_SOURCES, QUIET_BACKGROUND_SOURCES, QUIET_BACKGROUND_SUPPORT,
+    QUIET_BACKGROUND_TESTS, check_quiet_background_predecessor, quiet_background_sources,
+    SAVED_SPEECH_CONTENTION_BUILD, SAVED_SPEECH_CONTENTION_COMMIT,
     READER_SCROLL_SOURCES, READER_SCROLL_FOLLOW_UP_SOURCES,
     SAVED_SPEECH_BASE, SAVED_SPEECH_BUILD, SAVED_SPEECH_COMMIT,
     SAVED_SPEECH_SOURCES, SAVED_SPEECH_SUPPORT, SAVED_SPEECH_TESTS,
@@ -62,6 +65,10 @@ class NativeLiveUpdateTests(unittest.TestCase):
     def testSavedSpeechContentionRequiresExactReviewedSourcesAndTests(self):
         self.assertExactReviewSources(saved_speech_contention_sources, SAVED_SPEECH_CONTENTION_SOURCES,
                                       SAVED_SPEECH_CONTENTION_TESTS, SAVED_SPEECH_CONTENTION_SUPPORT)
+
+    def testQuietBackgroundRequiresExactReviewedSourcesAndTests(self):
+        self.assertExactReviewSources(quiet_background_sources, QUIET_BACKGROUND_SOURCES,
+                                      QUIET_BACKGROUND_TESTS, QUIET_BACKGROUND_SUPPORT)
 
     def assertExactReviewSources(self, check_sources, sources, tests, support):
         required = sources | tests
@@ -142,6 +149,17 @@ class NativeLiveUpdateTests(unittest.TestCase):
             freeze_error="frozen saved speech contention repair", required_tests=SAVED_SPEECH_CONTENTION_TESTS,
         )
 
+    def testQuietBackgroundChecksPredecessorAndNewFiles(self):
+        check = lambda **changed: self.assertTranscriptQualityPredecessor(
+            check_quiet_background_predecessor, "QUIET_BACKGROUND_COMMIT", QUIET_BACKGROUND_BASE, QUIET_BACKGROUND_SOURCES,
+            SAVED_SPEECH_CONTENTION_BUILD, SAVED_SPEECH_CONTENTION_COMMIT,
+            "review-2612.23.3-signing.json", "quietBackgroundBaseSource",
+            freeze_error="frozen quiet background update", required_tests=QUIET_BACKGROUND_TESTS, **changed,
+        )
+        check(new_source=QUIET_BACKGROUND_NEW_SOURCES)
+        with self.assertRaisesRegex(ValueError, "exactly the reviewed ones"):
+            check(new_source={"App/ThermalPressure.swift"})
+
     def assertTranscriptQualityPredecessor(self, check_predecessor, commit_pin, baseline, sources,
                                            predecessor_build, predecessor_commit, receipt_name, base_field,
                                            new_source=None, freeze_error="frozen transcript quality", required_tests=()):
@@ -153,7 +171,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
         native = sorted(sources)
         raw_diff = b"".join(path.encode() + b"\0" for path in sorted(set(native) | set(required_tests)))
         prior_tree = b"".join(path.encode() + b"\0" for path in native
-                              if path != new_source)
+                              if path != new_source and path not in (new_source or ()))
         git_results = ["", raw_diff, prior_tree] if new_source else ["", raw_diff]
         with TemporaryDirectory() as temp:
             root = Path(temp)

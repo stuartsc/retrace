@@ -276,25 +276,47 @@ final class StorageUsageMonitorTests: XCTestCase {
         XCTAssertEqual(closed.lastCompleteReport?.id, complete.latestReport?.id)
         XCTAssertTrue(try XCTUnwrap(closed.latestReport).isCancelled)
         XCTAssertFalse(try XCTUnwrap(closed.latestReport).isComplete)
-        await monitor.start()
+        await monitor.refreshIfStale()
         let unchanged = await monitor.refresh()
         XCTAssertEqual(unchanged, closed)
     }
 
-    func testStartPerformsInitialAndPeriodicRefresh() async throws {
+    func testStaleRequestScansOnceThenWaitsForTheInterval() async throws {
         try write("file", bytes: 3)
         let monitor = makeMonitor([.init(id: "native", url: directory)],
-                                  configuration: .init(refreshInterval: 0.05))
-        await monitor.start()
-        let initial = await monitor.snapshot()
-        XCTAssertEqual(initial.latestReport?.total.logicalBytes, 3)
+                                  configuration: .init(refreshInterval: 3))
+        await monitor.refreshIfStale()
+        await monitor.refreshIfStale()
+        try await waitUntil { await monitor.snapshot().latestReport != nil }
+        let first = await monitor.snapshot()
+        XCTAssertEqual(first.latestReport?.total.logicalBytes, 3)
+
         try write("file", bytes: 5)
+        await monitor.refreshIfStale()
+        let recent = await monitor.snapshot()
+        XCTAssertFalse(recent.isScanning, "A recent total must not be measured again")
+        XCTAssertEqual(recent.latestReport?.id, first.latestReport?.id)
+
+        try await Task.sleep(for: .milliseconds(3_200))
+        let unrequested = await monitor.snapshot()
+        XCTAssertEqual(unrequested.latestReport?.id, first.latestReport?.id, "Nothing may scan unless asked")
+        await monitor.refreshIfStale()
         try await waitUntil { await monitor.snapshot().latestReport?.total.logicalBytes == 5 }
+    }
+
+    func testStaleRequestReturnsBeforeItsScanAndCloseJoinsIt() async throws {
+        for index in 0..<50 { try write("file-\(index)", bytes: 1) }
+        let monitor = makeMonitor([.init(id: "native", url: directory)], configuration: .init(batchSize: 1),
+                                  shouldDefer: { true })
+        await monitor.refreshIfStale()
+        try await waitUntil { await monitor.snapshot().isScanning }
         await monitor.close()
         let closed = await monitor.snapshot()
-        try await Task.sleep(for: .milliseconds(100))
-        let later = await monitor.snapshot()
-        XCTAssertEqual(closed, later)
+        XCTAssertFalse(closed.isScanning)
+        XCTAssertEqual(closed.latestReport?.isCancelled, true)
+        await monitor.refreshIfStale()
+        let after = await monitor.snapshot()
+        XCTAssertEqual(after, closed)
     }
 
     func testDepthAndHardLinkLimitsProducePartialReports() async throws {

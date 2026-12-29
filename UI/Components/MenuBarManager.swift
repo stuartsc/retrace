@@ -105,7 +105,7 @@ public class MenuBarManager: ObservableObject {
             setupTimelineNotifications()
 
             // Only setup global hotkeys if onboarding is past the permissions step (step 3)
-            // This prevents HotkeyManager from calling AXIsProcessTrusted() before user grants permission
+            // so that shortcuts do nothing before the user has set the app up
             let onboardingStep = UserDefaults.standard.integer(forKey: "onboardingCurrentStep")
             let hasCompletedOnboarding = await onboardingManager.hasCompletedOnboarding
             if hasCompletedOnboarding || onboardingStep >= 4 {

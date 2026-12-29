@@ -167,7 +167,7 @@ public actor ServiceContainer {
         self.transcriptionService = transcriptionService
 
         self.audioProcessing = AudioProcessingManager(
-            transcriptionService: transcriptionService,
+            transcriptionService: Self.firstPassService(cpu: transcriptionService, modelPath: modelPath),
             transcriptionQueries: nil,  // Set during initialization
             audioWriter: audioWriter,
             governor: backgroundProcessing,
@@ -715,6 +715,16 @@ public actor ServiceContainer {
         }
     }
 
+    /// Saved first drafts only, off unless chosen. Dictation keeps the CPU service, which is
+    /// also the fallback here, so a failed Metal model costs time rather than a recording.
+    static func firstPassService(cpu: any TranscriptionProtocol, modelPath: String,
+                                 defaults: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard) -> any TranscriptionProtocol {
+        guard defaults.bool(forKey: "firstPassMetalTrialEnabled"), !(cpu is MockTranscriptionService),
+              MTLCreateSystemDefaultDevice() != nil else { return cpu }
+        return LocalQualityBackend(accelerator: WhisperCppTranscriptionService(modelPath: modelPath, useGPU: true,
+            modelResidency: .onDemand(idleTimeout: .seconds(45))), cpu: cpu)
+    }
+
     /// Upgrade from MockTranscriptionService to real WhisperCppTranscriptionService
     /// Called after whisper model is downloaded at runtime
     public func upgradeToRealTranscription() async throws {
@@ -733,7 +743,7 @@ public actor ServiceContainer {
         self.transcriptionService = realService
 
         // Hot-swap the service in the audio processing manager
-        await audioProcessing.updateTranscriptionService(realService)
+        await audioProcessing.updateTranscriptionService(Self.firstPassService(cpu: realService, modelPath: modelURL.path))
         await dictation.updateTranscriptionService(realService)
         Log.info("[ServiceContainer] Upgraded to real WhisperCppTranscriptionService", category: .app)
 

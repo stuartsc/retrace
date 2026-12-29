@@ -37,6 +37,78 @@ final class CaptureStreamLifecycleTests: XCTestCase {
         await manager.stopFrameProcessing()
     }
 
+    /// A frame can be 92 MB and the writer can stall for minutes, so few may wait in memory.
+    func testAStalledWriterKeepsOnlyTheNewestEightFrames() async throws {
+        let manager = CaptureManager(config: CaptureConfig(adaptiveCaptureEnabled: false))
+        let (seen, record) = AsyncStream<Void>.makeStream()
+        let session = await manager.startFrameProcessing { frame in
+            record.yield()
+            return frame
+        }
+        var arrivals = seen.makeAsyncIterator()
+        for index in 0..<12 {
+            session.input.yield(numberedFrame(index))
+            _ = await arrivals.next()
+        }
+        session.input.finish()
+        await session.task.value
+
+        let written = await numbers(in: session.output)
+        XCTAssertEqual(written, Array(4..<12), "The newest screen must survive: an unchanged screen is never sent again")
+        await manager.stopFrameProcessing()
+    }
+
+    func testAStalledComparisonKeepsOnlyTheNewestTwoCaptures() async throws {
+        let manager = CaptureManager(config: CaptureConfig(adaptiveCaptureEnabled: false))
+        let gate = CaptureMetadataGate()
+        let entered = expectation(description: "first capture is being compared")
+        let session = await manager.startFrameProcessing { frame in
+            if frame.timestamp.timeIntervalSince1970 == 0 {
+                entered.fulfill()
+                await gate.wait()
+            }
+            return frame
+        }
+        session.input.yield(numberedFrame(0))
+        await fulfillment(of: [entered], timeout: 2)
+        (1..<6).forEach { session.input.yield(numberedFrame($0)) }
+        session.input.finish()
+        await gate.release()
+        await session.task.value
+
+        let compared = await numbers(in: session.output)
+        XCTAssertEqual(compared, [0, 4, 5])
+        await manager.stopFrameProcessing()
+    }
+
+    func testComparisonDropsNothingWhileTheWriterKeepsUp() async throws {
+        let manager = CaptureManager(config: CaptureConfig(adaptiveCaptureEnabled: false))
+        let session = await manager.startFrameProcessing { $0 }
+        var output = session.output.makeAsyncIterator()
+        for index in 0..<30 {
+            session.input.yield(numberedFrame(index))
+            let frame = await output.next()
+            XCTAssertEqual(frame?.timestamp, numberedFrame(index).timestamp)
+        }
+        await manager.stopFrameProcessing()
+    }
+
+    func testComparingFramesRunsNoLowerThanTheCaptureThatFeedsIt() async throws {
+        let manager = CaptureManager()
+        let frame = try renderedFrame(white: true)
+        let priority = await Task(priority: .userInitiated) {
+            let (seen, record) = AsyncStream<TaskPriority?>.makeStream()
+            let session = await manager.startFrameProcessing { frame in
+                record.yield(Task.basePriority)
+                return frame
+            }
+            session.input.yield(frame)
+            return await seen.first { _ in true } ?? nil
+        }.value
+        XCTAssertEqual(priority, .userInitiated)
+        await manager.stopFrameProcessing()
+    }
+
     func testStopJoinsMetadataWorkAndDiscardsFramesAcrossCancellation() async throws {
         let manager = CaptureManager()
         let gate = CaptureMetadataGate()
@@ -176,6 +248,17 @@ final class CaptureStreamLifecycleTests: XCTestCase {
         for await _ in replacement.output { frameCount += 1 }
         XCTAssertEqual(frameCount, 1)
         await manager.stopFrameProcessing()
+    }
+
+    private func numberedFrame(_ number: Int) -> CapturedFrame {
+        CapturedFrame(timestamp: Date(timeIntervalSince1970: Double(number)), imageData: Data(count: 4),
+                      width: 1, height: 1, bytesPerRow: 4)
+    }
+
+    private func numbers(in stream: AsyncStream<CapturedFrame>) async -> [Int] {
+        var result: [Int] = []
+        for await frame in stream { result.append(Int(frame.timestamp.timeIntervalSince1970)) }
+        return result
     }
 
     private func renderedFrame(white: Bool) throws -> CapturedFrame {

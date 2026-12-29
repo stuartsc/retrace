@@ -80,6 +80,40 @@ final class StorageUsageServiceTests: XCTestCase {
         await service.close()
     }
 
+    func testStartingNeverScansAndADisplayRequestWaitsForTheMacToCool() async throws {
+        let allocated = try XCTUnwrap(realpath(NSTemporaryDirectory(), nil))
+        let temporary = URL(fileURLWithPath: String(cString: allocated)); free(allocated)
+        let root = temporary.appendingPathComponent("storage-demand-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(repeating: 1, count: 64).write(to: root.appendingPathComponent("authored.m4a"))
+        let heat = HeatSwitch()
+        let service = StorageUsageService(roots: [.init(id: "native", url: root)], resources: ResourceUsageMonitor(),
+                                          isHeldBack: { heat.isOn })
+        await service.start()
+        try await Task.sleep(for: .milliseconds(200))
+        let idle = await service.snapshot()
+        XCTAssertNil(idle.latestReport, "Launching must not walk the recording library")
+        XCTAssertFalse(idle.isScanning)
+
+        heat.set(true)
+        await service.refreshIfStale()
+        try await Task.sleep(for: .milliseconds(200))
+        let hot = await service.snapshot()
+        XCTAssertNil(hot.latestReport)
+        XCTAssertFalse(hot.isScanning)
+
+        heat.set(false)
+        await service.refreshIfStale()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await service.snapshot().latestReport == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let cool = await service.snapshot()
+        XCTAssertEqual(cool.latestReport?.total.logicalBytes, 64)
+        await service.close()
+    }
+
     func testImmediateCloseJoinsDeferredStartupWithoutLeavingAScanner() async throws {
         let service = StorageUsageService(roots: [], resources: ResourceUsageMonitor())
         await service.start()
@@ -93,4 +127,11 @@ final class StorageUsageServiceTests: XCTestCase {
         let after = await service.snapshot()
         XCTAssertEqual(after, closed)
     }
+}
+
+private final class HeatSwitch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isOn: Bool { lock.withLock { value } }
+    func set(_ on: Bool) { lock.withLock { value = on } }
 }

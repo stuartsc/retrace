@@ -452,6 +452,12 @@ public actor AppCoordinator {
         await services.storageUsage.snapshot()
     }
 
+    /// For visible totals only. Commands use the cached snapshot and never cause a scan.
+    public func storageUsageForDisplay() async -> StorageUsageSnapshot {
+        await services.storageUsage.refreshIfStale()
+        return await services.storageUsage.snapshot()
+    }
+
     public func refreshStorageUsage() async -> StorageUsageSnapshot {
         try? await services.database.recordMetricEvent(metricType: .storageUsage,
             metadata: "{\"action\":\"refreshRequested\"}")
@@ -654,6 +660,7 @@ public actor AppCoordinator {
     public func endDictation() async -> DictationSession? {
         endingDictationCount += 1
         defer { endingDictationCount -= 1 }
+        await services.backgroundProcessing.yieldToDictation()
         await conversationOverlapVerifier.yieldToDictation()
         do {
             let context = await MainActor.run {
@@ -2221,14 +2228,14 @@ public actor AppCoordinator {
     // MARK: - Pipeline Implementation
 
     /// Buffered frame entry - tracks frames pending readability confirmation
-    private struct BufferedFrame {
+    struct BufferedFrame {
         let frameID: Int64
         /// The frame's index in the video segment (0-based)
         let frameIndexInSegment: Int
     }
 
     /// State for tracking a video writer by resolution
-    private struct VideoWriterState {
+    struct VideoWriterState {
         var writer: SegmentWriter
         var videoDBID: Int64
         var frameCount: Int
@@ -2485,6 +2492,14 @@ public actor AppCoordinator {
                     }
                 }
                 continue
+            } catch StorageModuleError.encoderTimedOut(let videoClosed) {
+                totalErrors += 1
+                statusHolder.incrementErrors()
+                Log.error("[Pipeline] Video encoder timed out; the next frame starts a new video", category: .app)
+                if let timedOut = writersByResolution.removeValue(forKey: "\(frame.width)x\(frame.height)") {
+                    await retireTimedOutWriter(timedOut, videoClosed: videoClosed)
+                }
+                continue
             } catch {
                 totalErrors += 1
                 statusHolder.incrementErrors()
@@ -2670,6 +2685,18 @@ public actor AppCoordinator {
         defer { liveVideoWriterPaths.remove(finalizedWriterPath) }
         let fileSize = await writer.currentFileSize
         try await services.database.markVideoFinalized(id: videoDBID, frameCount: frameCount, fileSize: fileSize)
+    }
+
+    /// A stopped encoder refuses every later frame, so this writer cannot be used again.
+    /// If its file could not be closed, its raw frames stay on disk for recovery at the next launch.
+    func retireTimedOutWriter(_ writerState: VideoWriterState, videoClosed: Bool) async {
+        guard videoClosed else { return }
+        var finished = writerState
+        do {
+            try await finalizeWriter(&finished, processingQueue: await services.processingQueue)
+        } catch {
+            Log.error("[Pipeline] Failed to record a video whose encoder timed out", category: .app, error: error)
+        }
     }
 
     private func finalizeWriter(_ writerState: inout VideoWriterState, processingQueue: FrameProcessingQueue?) async throws {

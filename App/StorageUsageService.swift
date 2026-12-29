@@ -2,20 +2,22 @@ import Foundation
 import Shared
 import Storage
 
-/// Owns periodic accounting independently of capture writers and UI lifetime.
-/// Construction performs no scan; startup never awaits directory enumeration.
+/// Owns storage accounting independently of capture writers and UI lifetime.
+/// Construction and startup perform no scan. One begins only when a screen needs the total.
 public actor StorageUsageService: StorageUsageReportingProtocol {
     private let roots: [StorageUsageRoot]
     private let resources: any ResourceUsageProviding
+    private let isHeldBack: @Sendable () -> Bool
     private var monitor: StorageUsageMonitor?
-    private var startup: Task<Void, Never>?
     private var closing: Task<Void, Never>?
     private var previous = StorageUsageSnapshot()
     private var lifecycleGeneration: UInt64 = 0
 
-    public init(roots: [StorageUsageRoot], resources: any ResourceUsageProviding) {
+    public init(roots: [StorageUsageRoot], resources: any ResourceUsageProviding,
+                isHeldBack: @escaping @Sendable () -> Bool = { ThermalPressure.shared.isHoldingBack }) {
         self.roots = roots
         self.resources = resources
+        self.isHeldBack = isHeldBack
     }
 
     public static func roots(native: URL, includeRelatedLibraries: Bool) -> [StorageUsageRoot] {
@@ -55,17 +57,22 @@ public actor StorageUsageService: StorageUsageReportingProtocol {
             self.closing = nil
         }
         guard monitor == nil else { return }
-        let monitor = StorageUsageMonitor(roots: roots, shouldDefer: { [resources] in
+        monitor = StorageUsageMonitor(roots: roots, shouldDefer: { [resources, isHeldBack] in
+            if isHeldBack() { return true }
             let sample = await resources.snapshot()
             return sample.systemFiveSecondCPUPercent.map { $0 > 80 } ?? false
         })
-        self.monitor = monitor
-        startup = Task { await monitor.start() }
     }
 
     public func snapshot() async -> StorageUsageSnapshot {
         if let monitor { return await monitor.snapshot() }
         return previous
+    }
+
+    /// Waits for a cooler moment while macOS limits the processor. The Refresh button does not.
+    public func refreshIfStale() async {
+        guard !isHeldBack() else { return }
+        await monitor?.refreshIfStale()
     }
 
     public func refresh() async -> StorageUsageSnapshot {
@@ -76,12 +83,10 @@ public actor StorageUsageService: StorageUsageReportingProtocol {
     public func close() async {
         lifecycleGeneration &+= 1
         if let closing { await closing.value; return }
-        let monitor = self.monitor, startup = self.startup
+        let monitor = self.monitor
         self.monitor = nil
-        self.startup = nil
-        let task = Task {
+        let task = Task<Void, Never> {
             await monitor?.close()
-            await startup?.value
         }
         closing = task
         await task.value

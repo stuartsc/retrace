@@ -2,8 +2,8 @@ import SwiftUI
 import Shared
 import App
 
-/// Only cached snapshots are read by this view. Directory traversal belongs to
-/// the App-owned periodic service, including when this view is not on screen.
+/// Only cached snapshots are read by this view. While it is on screen it asks the
+/// App-owned service to measure again when the cached total is old.
 struct StorageUsageCard: View {
     let coordinator: AppCoordinator
     @State private var snapshot = StorageUsageSnapshot()
@@ -52,7 +52,7 @@ struct StorageUsageCard: View {
                     Text("Volume free space: \(Self.bytes(volume.availableBytes)) of \(Self.bytes(volume.totalBytes))")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("Updated \(report.finishedAt.formatted(date: .abbreviated, time: .shortened)). Checked every 15 minutes.")
+                Text("Updated \(report.finishedAt.formatted(date: .abbreviated, time: .shortened)). Checked while shown, at most every 15 minutes.")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("Shared APFS blocks can appear in several files. Allocated totals are not a promise of space recovered by deletion.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -78,7 +78,7 @@ struct StorageUsageCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .task {
             while !Task.isCancelled {
-                snapshot = await coordinator.storageUsageSnapshot()
+                snapshot = await coordinator.storageUsageForDisplay()
                 do { try await Task.sleep(for: .seconds(5)) } catch { break }
             }
         }

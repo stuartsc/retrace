@@ -26,6 +26,7 @@ public actor CGWindowListCapture {
     private var refusalTracker = CaptureRefusalTracker()
     private let contextSource = ActivityContextSource.live
     private let samplingDiagnostics = CaptureSamplingDiagnostics()
+    private var pixelConverter = ScreenPixelConverter()
     private let processPath: @Sendable (pid_t) -> String?
 
     /// `processPath` is replaceable only so tests can name a window's owner executable.
@@ -87,7 +88,7 @@ public actor CGWindowListCapture {
 
         // Set up frame callback
         self.onFrameCaptured = { frame in
-            frameContinuation.yield(frame)
+            FrameBacklog.add(frame, to: frameContinuation, waitingFor: "comparison")
         }
 
         // Use provided display ID or fall back to main display
@@ -105,6 +106,7 @@ public actor CGWindowListCapture {
         guard isActive else { return }
 
         isActive = false
+        pixelConverter.reset()
         refusalTracker.reset()
         recordingSession = UUID()
         timerAdmission.invalidate()
@@ -289,10 +291,12 @@ public actor CGWindowListCapture {
             Log.warning("[CGWindowListCapture] Failed to capture CGImage for displayID=\(displayID), excludedCount=\(excludedIDs.count)", category: .capture)
             return nil
         }
+        // Recording may have stopped while the picture was taken; keep none of it.
+        guard isActive else { return nil }
         let cgImage = captureResult.image
 
         // Convert CGImage to BGRA data format (matching ScreenCaptureKit output)
-        guard let frameData = convertCGImageToBGRAData(cgImage) else {
+        guard let frameData = pixelConverter.bgraData(from: cgImage) else {
             Log.warning("[CGWindowListCapture] Failed to convert CGImage to BGRA data for displayID=\(displayID)", category: .capture)
             return nil
         }
@@ -823,38 +827,5 @@ public actor CGWindowListCapture {
         }
 
         return result
-    }
-
-    /// Convert CGImage to BGRA Data format (matching ScreenCaptureKit's kCVPixelFormatType_32BGRA)
-    private func convertCGImageToBGRAData(_ cgImage: CGImage) -> Data? {
-        let width = cgImage.width
-        let height = cgImage.height
-        let bytesPerRow = width * 4 // BGRA = 4 bytes per pixel
-        let dataSize = bytesPerRow * height
-
-        guard width > 0, height > 0, dataSize > 0 else { return nil }
-
-        let pixelBuffer = UnsafeMutableRawPointer.allocate(byteCount: dataSize, alignment: 64)
-        pixelBuffer.initializeMemory(as: UInt8.self, repeating: 0, count: dataSize)
-
-        guard let context = CGContext(
-            data: pixelBuffer,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else {
-            pixelBuffer.deallocate()
-            return nil
-        }
-
-        // Draw into manually-owned memory rather than Swift Data's mutable storage.
-        // Crash reports showed CoreGraphics aborting inside this draw during rapid
-        // window-change captures; a stable raw buffer avoids Data storage movement.
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        return Data(bytesNoCopy: pixelBuffer, count: dataSize, deallocator: .free)
     }
 }

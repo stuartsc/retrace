@@ -2631,9 +2631,7 @@ public struct OnboardingView: View {
                     accessibilityRequested = true
                 }
 
-                // If accessibility was just granted, retry setting up global hotkeys
                 if !previousAccessibility && hasAccessibilityPermission {
-                    HotkeyManager.shared.retrySetupIfNeeded()
                     bringOnboardingToFront(reason: "accessibility-granted")
                 }
 

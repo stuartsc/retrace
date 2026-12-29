@@ -39,10 +39,13 @@ public protocol BackgroundProcessingProtocol: Sendable {
     /// Optional work may skip model enrichment without delaying an explicit UI request.
     func tryAcquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit?
     func release(_ permit: BackgroundProcessingPermit) async
+    /// Whether finished work may start another small piece on the same permit instead of releasing it.
+    func mayContinue(_ permit: BackgroundProcessingPermit) async -> Bool
 }
 
 public extension BackgroundProcessingProtocol {
     func tryAcquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit? { nil }
+    func mayContinue(_ permit: BackgroundProcessingPermit) async -> Bool { false }
 }
 
 /// Real speech arriving from an authorised capture stream may defer a saved audio pass.

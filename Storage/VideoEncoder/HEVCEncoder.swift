@@ -30,6 +30,8 @@ public actor HEVCEncoder {
     }
 
     private let hardwareSelection: HardwareSelection
+    private let readyLimit: Duration
+    private let isReady: @Sendable (AVAssetWriterInput) -> Bool
     private var hardwareAvailable: Bool?
 
     // Store initialization parameters for potential re-initialization if file is deleted
@@ -47,7 +49,14 @@ public actor HEVCEncoder {
     private var flushedFrameCount: Int = 0
 
     public init(selection: HardwareSelection = .automatic) {
+        self.init(selection: selection, readyLimit: .seconds(5), isReady: { $0.isReadyForMoreMediaData })
+    }
+
+    init(selection: HardwareSelection = .automatic, readyLimit: Duration,
+         isReady: @escaping @Sendable (AVAssetWriterInput) -> Bool) {
         self.hardwareSelection = selection
+        self.readyLimit = readyLimit
+        self.isReady = isReady
     }
 
     /// These supported VideoToolbox keys belong at the top level of AVVideoSettings,
@@ -234,15 +243,16 @@ public actor HEVCEncoder {
             adaptor = newAdaptor
         }
 
-        // Wait for input to be ready with timeout (5 seconds max)
-        let maxWaitIterations = 5000 // 5000 * 1ms = 5 seconds
-        var waitIterations = 0
-        while !input.isReadyForMoreMediaData {
-            waitIterations += 1
-            if waitIterations >= maxWaitIterations {
-                Log.error("[HEVCEncoder] Encoder timeout: isReadyForMoreMediaData never became true after 5s, auto-finalizing. frameCount=\(frameCount), outputURL=\(outputURL?.lastPathComponent ?? "nil")", category: .storage)
-                try await finalize()
-                throw StorageModuleError.encodingFailed(underlying: "Encoder timeout waiting for input ready - auto-finalized")
+        // Time awake, not a count of sleeps: on a stalled Mac a 1 ms sleep can take seconds.
+        // The clock is read before each look, so the encoder always gets one more after the limit.
+        let deadline = SuspendingClock.now.advanced(by: readyLimit)
+        while true {
+            let expired = SuspendingClock.now >= deadline
+            if isReady(input) { break }
+            if expired {
+                Log.error("[HEVCEncoder] Encoder timeout: isReadyForMoreMediaData never became true after \(readyLimit), auto-finalizing. frameCount=\(frameCount), outputURL=\(outputURL?.lastPathComponent ?? "nil")", category: .storage)
+                do { try await finalize() } catch { throw StorageModuleError.encoderTimedOut(videoClosed: false) }
+                throw StorageModuleError.encoderTimedOut(videoClosed: true)
             }
             try await Task.sleep(for: .nanoseconds(Int64(1_000_000)), clock: .continuous) // 1ms
         }

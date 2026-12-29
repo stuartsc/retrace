@@ -238,6 +238,7 @@ UI/
     ├── SearchQueryPreservationTests.swift # Native input/replay, real SQLite dispatch/metrics, exclusions and continuation regressions
     ├── AppResourceBundleTests.swift      # Real app/resource bundle layout and lazy fallback checks
     ├── TestLogger.swift                  # UI behavior + deeplink parsing tests
+    ├── HotkeyShortcutTests.swift       # Hold timing and mapping to the shortcuts macOS registers
     ├── HotkeyHoldReleasePolicyTests.swift # Hold-hotkey modifier release regression tests
     ├── DashboardVoiceLayoutTests.swift   # Voice-first dashboard layout policy tests
     ├── DashboardSelectedFrameRefreshTests.swift # Real SQLite selected-frame OCR refresh and cancellation regressions

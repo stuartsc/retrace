@@ -203,7 +203,7 @@ public enum EmergencyDiagnostics {
     /// Capture the main thread's stack trace from a background thread.
     /// Uses pthread_kill + signal handler to sample the main thread.
     /// Falls back to a descriptive message if sampling fails.
-    private static func captureMainThreadBacktrace() -> String {
+    static func captureMainThreadBacktrace() -> String {
         // We can't directly get another thread's stack from Swift.
         // Instead, check if main thread appears responsive.
         var info = ""
@@ -219,17 +219,15 @@ public enum EmergencyDiagnostics {
             info += "(Captured from background thread - main thread may be frozen)\n"
             info += "Main thread is NOT responding to emergency escape on main queue.\n"
 
-            // Try to detect if main thread is blocked by dispatching a probe
-            let probeCompleted = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
-            probeCompleted.pointee = false
+            // Try to detect if main thread is blocked by dispatching a probe. A frozen main
+            // thread answers long after this returns, so the closure must own what it touches.
+            let answered = DispatchSemaphore(value: 0)
             DispatchQueue.main.async {
-                probeCompleted.pointee = true
+                answered.signal()
             }
 
             // Wait briefly (50ms) to see if main thread responds
-            usleep(50_000)
-            let mainResponded = probeCompleted.pointee
-            probeCompleted.deallocate()
+            let mainResponded = answered.wait(timeout: .now() + .milliseconds(50)) == .success
 
             if mainResponded {
                 info += "Main thread probe: RESPONDED within 50ms (may be intermittently blocked)\n"

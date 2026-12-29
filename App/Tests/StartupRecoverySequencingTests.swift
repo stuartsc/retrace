@@ -347,6 +347,38 @@ final class OrphanVideoFinalizationTests: XCTestCase {
         XCTAssertFalse(remaining.contains { $0.id == id })
     }
 
+    func testATimedOutWriterFinishesItsVideoOnlyWhenTheEncoderClosedIt() async throws {
+        for videoClosed in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("TimedOutWriter-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let storage = StorageManager(storageRoot: root)
+            try await storage.initialize(config: StorageConfig(storageRootPath: root.path))
+            let writer = try await storage.createSegmentWriter()
+            let path = await writer.relativePath
+            let now = Date()
+            let id = try await coordinator.insertLiveVideoSegment(VideoSegment(
+                id: VideoSegmentID(value: 0), startTime: now, endTime: now, frameCount: 0,
+                fileSizeBytes: 0, relativePath: path, width: 64, height: 64))
+            for value in [UInt8(90), 140] {
+                try await writer.appendFrame(CapturedFrame(imageData: Data(repeating: value, count: 64 * 64 * 4),
+                    width: 64, height: 64, bytesPerRow: 256))
+            }
+
+            await coordinator.retireTimedOutWriter(.init(writer: writer, videoDBID: id, frameCount: 2, isReadable: true,
+                pendingFrames: [], width: 64, height: 64), videoClosed: videoClosed)
+
+            let unfinished = try await database.getAllUnfinalisedVideos().contains { $0.id == id }
+            let raw = try await storage.getWALManager().listActiveSessions()
+            XCTAssertEqual(unfinished, !videoClosed)
+            XCTAssertEqual(raw.count, videoClosed ? 0 : 1, "An unfinished video keeps its raw frames for the next launch")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path))
+            if videoClosed {
+                let video = try await database.getVideoSegment(id: VideoSegmentID(value: id))
+                XCTAssertEqual(video?.frameCount, 2)
+            }
+        }
+    }
+
     func testOrphanSweepNeverFinalizesVideoInsertedAfterCandidateSnapshot() async throws {
         let orphan = try await database.insertVideoSegment(video(pathID: 1_788_710_000_001))
         let database = try XCTUnwrap(database)

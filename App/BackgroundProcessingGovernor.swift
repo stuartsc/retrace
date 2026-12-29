@@ -9,14 +9,17 @@ public struct BackgroundProcessingEnvironment: Sendable {
     public let pressureAllowsProcessing: Bool
     public let systemAllowsProcessing: Bool
     public let resourceUsage: ResourceUsageSnapshot?
+    /// macOS is limiting the processor because of heat, short of the serious state that stops all work.
+    public let heldBackByHeat: Bool
     public init(idleSeconds: TimeInterval, lowPowerMode: Bool = false,
                 pressureAllowsProcessing: Bool = true, systemAllowsProcessing: Bool = true,
-                resourceUsage: ResourceUsageSnapshot? = nil) {
+                resourceUsage: ResourceUsageSnapshot? = nil, heldBackByHeat: Bool = false) {
         self.idleSeconds = idleSeconds
         self.lowPowerMode = lowPowerMode
         self.pressureAllowsProcessing = pressureAllowsProcessing
         self.systemAllowsProcessing = systemAllowsProcessing
         self.resourceUsage = resourceUsage
+        self.heldBackByHeat = heldBackByHeat
     }
 }
 
@@ -89,6 +92,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     // Short-pause work and a review holding up a saved recording get a single
     // budget from admission, regardless of new requests or native grants.
     private static let reviewTurnBudget: TimeInterval = 15
+    /// Whisper's helper threads ignore the caller's utility priority and run level with the
+    /// apps in front, spinning while they wait. One thread is the caller's own, so it has none.
+    private static let nativeThreads = 1
     private var automaticReview: AutomaticReviewTurn?
     private let reviewLog: @Sendable (AutomaticReviewEvent) -> Void
     private var processNow = false
@@ -109,6 +115,11 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private var scheduledWindowStarted: TimeInterval?
     private var activeUsesScheduledWindow = false
     private var nextOverdueAdmission: TimeInterval = 0
+    /// Saved audio keeps moving while macOS limits the processor, resting twice as long as each job took.
+    private var nextFirstPassAdmissionInHeat: TimeInterval = 0
+    private static let longestFirstPassRestInHeat: TimeInterval = 60
+    private var activeSince: TimeInterval = 0
+    private var dictationYieldUntil: TimeInterval = 0
     /// Earliest next fresh-OCR admission; only enforced while the CPU budget is exceeded.
     private var nextFreshOCRAdmission: TimeInterval = 0
     private var lastDenialLog: TimeInterval?
@@ -116,6 +127,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     // Camera and microphone writes keep running. Defer only text extraction
     // from retained frames while sustained CPU is high during interaction.
     private var freshOCRPaceSeconds: TimeInterval {
+        if environment.heldBackByHeat && !originalSpoolUnderPressure { return 8 }
         guard !originalSpoolUnderPressure, resourcePolicy.reason == .cpuBudget,
               let cpu = environment.resourceUsage?.oneMinute.cpuPercent else { return 2 }
         if cpu >= 80 { return 8 }
@@ -126,6 +138,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private static let denialLogIntervalSeconds: TimeInterval = 600
     private var monotonicNow: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private static let scheduledWindowBudget: TimeInterval = 20
+    /// An old frame takes under a second, and each turn given back waits behind seconds of saved speech.
+    private static let oldScreenTextTurn: TimeInterval = 10
     private var memoryPressure: BackgroundMemoryPressureBridge?
     private var closing: [CheckedContinuation<Void, Never>] = []
 
@@ -174,7 +188,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         }
         guard active == nil, !waiters.contains(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }),
               mayProcess(kind: kind, explicitRequest: explicitRequest) else { return nil }
-        let permit = BackgroundProcessingPermit(threadCount: threadCount(for: kind))
+        let permit = BackgroundProcessingPermit(threadCount: Self.nativeThreads)
         activate(permit, kind: kind, explicitRequest: explicitRequest)
         consecutiveSpeech = kind == .ambientSpeech || kind.isFreshAudio ? min(consecutiveSpeech + 1, 3) : 0
         consecutiveFreshOCR = kind == .freshOCR ? min(consecutiveFreshOCR + 1, 3) : 0
@@ -189,6 +203,19 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         if !activeExplicitRequest, activeKind?.isFirstPass == true || activeKind == .conversationOverlap || activeKind == .localAudioRefinement {
             revokeActive(reason: .liveSpeech)
         }
+    }
+
+    /// Dictation shares the first-pass model and somebody is waiting for its words.
+    /// Stop saved-audio inference now and keep it off the model until dictation has reached it.
+    public func yieldToDictation() {
+        dictationYieldUntil = monotonicNow() + Self.liveSpeechQuietSeconds
+        if !activeExplicitRequest, let activeKind, Self.sharesDictationModel(activeKind) {
+            revokeActive(reason: .input)
+        }
+    }
+
+    private static func sharesDictationModel(_ kind: BackgroundProcessingKind) -> Bool {
+        kind.isFirstPass || kind == .ambientSpeech || kind == .ambientSilence
     }
 
     public func acquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit {
@@ -241,6 +268,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         // window before the historical lane gets a chance to claim its work.
         let usedScheduledWindow = activeUsesScheduledWindow
         if activeKind == .overdueTranscription { nextOverdueAdmission = monotonicNow() + 30 }
+        if activeKind?.isFirstPass == true && !permit.cancellation.isCancelled {
+            let now = monotonicNow()
+            nextFirstPassAdmissionInHeat = now + min(2 * (now - activeSince), Self.longestFirstPassRestInHeat)
+        }
         if activeKind == .localAudioRefinement {
             if permit.cancellation.isCancelled { recordRevocation(.caller) }
             if let review = automaticReview {
@@ -273,13 +304,22 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         }
     }
 
+    /// Only old screen text in a macOS quiet window, and only until something live or requested waits.
+    public func mayContinue(_ permit: BackgroundProcessingPermit) async -> Bool {
+        let now = monotonicNow()
+        return active?.id == permit.id && !permit.cancellation.isCancelled
+            && activeKind == .historicalOCR && activeUsesScheduledWindow && quietWindowAvailable
+            && now - activeSince < Self.oldScreenTextTurn && now >= savedAudioMayResumeAt
+            && !waiters.contains { ($0.explicitRequest || $0.kind.isFresh) && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }
+    }
+
     public func updateEnvironment(_ value: BackgroundProcessingEnvironment) {
         environment = value
         if let sample = value.resourceUsage { resourcePolicy.update(sample, idleSeconds: value.idleSeconds) }
         // An admitted, bounded fresh utterance may finish its own CPU burst. Killing
         // it for raising the app average would repeatedly redo the same audio.
         let finishingFreshBurst = activeKind?.isFresh == true && value.pressureAllowsProcessing &&
-            resourcePolicy.reason == .cpuBudget
+            (resourcePolicy.reason == .cpuBudget || (resourcePolicy.reason == nil && value.heldBackByHeat))
         let lostScheduledGrant = activeUsesScheduledWindow &&
             (!value.idleSeconds.isFinite || value.idleSeconds < 300 ||
              !value.systemAllowsProcessing || !(scheduler?.allowsProcessing ?? true))
@@ -353,6 +393,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         scheduledWindowStarted = nil
         activeUsesScheduledWindow = false
         nextOverdueAdmission = 0
+        nextFirstPassAdmissionInHeat = 0
+        dictationYieldUntil = 0
         nextFreshOCRAdmission = 0
         savedAudioMayResumeAt = 0
         nextConversationOverlapAdmission = 0
@@ -391,6 +433,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     private func mayProcess(kind: BackgroundProcessingKind?, explicitRequest: Bool) -> Bool {
         guard !closed, environment.pressureAllowsProcessing else { return false }
+        if !explicitRequest, let kind, Self.sharesDictationModel(kind), monotonicNow() < dictationYieldUntil { return false }
+        if environment.heldBackByHeat && !processNow && !explicitRequest && mustWaitForCooling(kind) { return false }
         if kind == .conversationOverlap {
             // Recording alone can exceed the app's soft budget throughout active use.
             // One paced slot still honours host load, measurement, thermal and memory limits.
@@ -423,7 +467,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         }
         guard resourcePolicy.reason == nil ||
                 (cpuOnly && (kind?.isFirstPass == true || kind?.isFresh == true)) else { return false }
-        if kind == .freshOCR && cpuOnly && monotonicNow() < nextFreshOCRAdmission { return false }
+        if kind == .freshOCR && (cpuOnly || environment.heldBackByHeat) && monotonicNow() < nextFreshOCRAdmission { return false }
         if kind?.isFresh == true { return true }
         if kind == .overdueTranscription {
             if quietWindowAvailable { return true }
@@ -435,10 +479,24 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             environment.systemAllowsProcessing && (scheduler?.allowsProcessing ?? true)
     }
 
+    /// Everything waiting here is durable. Live words and current capture keep their own pace,
+    /// and old frames still get their turn if unprocessed originals are filling the disk.
+    private func mustWaitForCooling(_ kind: BackgroundProcessingKind?) -> Bool {
+        guard let kind else { return !originalSpoolUnderPressure }
+        if kind.isFirstPass {
+            let working = !environment.idleSeconds.isFinite || environment.idleSeconds < 300
+            return working && monotonicNow() < nextFirstPassAdmissionInHeat
+        }
+        return !kind.isFresh && !(kind == .historicalOCR && originalSpoolUnderPressure)
+    }
+
     private var waitReason: BackgroundProcessingWaitReason? {
         if closed { return .closed }
         if !environment.pressureAllowsProcessing { return .resourcePressure }
         if processNow || activeExplicitRequest { return nil }
+        if environment.heldBackByHeat && !waiters.isEmpty && waiters.allSatisfy({ mustWaitForCooling($0.kind) }) {
+            return .resourcePressure
+        }
         if let reason = resourcePolicy.reason, reason != .cpuBudget { return reason }
         if !waiters.isEmpty && waiters.allSatisfy({ $0.kind.isFirstPass }) &&
             monotonicNow() < savedAudioMayResumeAt { return .audioPacing }
@@ -469,6 +527,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private func activate(_ permit: BackgroundProcessingPermit, kind: BackgroundProcessingKind, explicitRequest: Bool) {
         active = permit
         activeKind = kind
+        activeSince = monotonicNow()
         activeExplicitRequest = explicitRequest
         beginScheduledWindowIfNeeded(kind: kind, explicitRequest: explicitRequest)
         if kind == .localAudioRefinement && !explicitRequest {
@@ -490,7 +549,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     private var automaticReviewRevocationReason: AutomaticReviewEndReason? {
         if active?.cancellation.isCancelled == true { return .caller }
-        if !environment.pressureAllowsProcessing { return .thermalOrMemory }
+        if !environment.pressureAllowsProcessing || (environment.heldBackByHeat && !processNow) { return .thermalOrMemory }
         if originalSpoolUnderPressure { return .spool }
         guard let review = automaticReview else { return nil }
         if !processNow || review.admission == .quietWindow {
@@ -533,14 +592,6 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             Log.info("[Governor] Automatic audio review revoked reason=\(reason.rawValue) elapsedMs=\(elapsedMs)",
                      category: .processing)
         }
-    }
-
-    private func threadCount(for kind: BackgroundProcessingKind) -> Int {
-        if kind == .localAudioRefinement { return quietWindowAvailable && !environment.lowPowerMode ? 2 : 1 }
-        if kind == .overdueTranscription || kind == .conversationOverlap { return 1 }
-        if kind == .freshTranscription && resourcePolicy.reason == .cpuBudget { return 1 }
-        if kind.isFreshAudio { return environment.lowPowerMode ? 1 : 2 }
-        return environment.lowPowerMode ? 2 : 4
     }
 
     private var quietWindowAvailable: Bool {
@@ -619,7 +670,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
                 $0.kind != .ambientSpeech && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
             }) {
                 index = other
-            } else if consecutiveSpeech < 3, let speech = waiters.firstIndex(where: { $0.kind == .ambientSpeech }) {
+            } else if consecutiveSpeech < 3, let speech = waiters.firstIndex(where: {
+                $0.kind == .ambientSpeech && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+            }) {
                 index = speech
             } else if let eligible = waiters.firstIndex(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }) {
                 index = eligible
@@ -637,7 +690,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             consecutivePreferred = waiter.kind.isFresh || waiter.kind == .ambientSpeech
                 ? min(consecutivePreferred + 1, 3) : 0
             if waiter.kind == .freshOCR { nextFreshOCRAdmission = monotonicNow() + freshOCRPaceSeconds }
-            let permit = BackgroundProcessingPermit(id: waiter.id, threadCount: threadCount(for: waiter.kind),
+            let permit = BackgroundProcessingPermit(id: waiter.id, threadCount: Self.nativeThreads,
                                                     cancellation: waiter.cancellation)
             activate(permit, kind: waiter.kind, explicitRequest: waiter.explicitRequest)
             waiter.continuation.resume(returning: permit)
@@ -727,7 +780,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             lowPowerMode: process.isLowPowerModeEnabled,
             pressureAllowsProcessing: pressure,
             systemAllowsProcessing: scheduler?.allowsProcessing ?? false,
-            resourceUsage: sample))
+            resourceUsage: sample,
+            heldBackByHeat: ThermalPressure.shared.isHoldingBack))
     }
 }
 

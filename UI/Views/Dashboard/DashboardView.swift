@@ -281,7 +281,7 @@ public struct DashboardView: View {
         }
         .task(id: isDashboardActive) {
             while isDashboardActive && !Task.isCancelled {
-                let snapshot = await coordinatorWrapper.coordinator.storageUsageSnapshot()
+                let snapshot = await coordinatorWrapper.coordinator.storageUsageForDisplay()
                 guard !Task.isCancelled, isDashboardActive else { return }
                 if storageSnapshot != snapshot { storageSnapshot = snapshot }
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }

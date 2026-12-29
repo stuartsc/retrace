@@ -64,6 +64,35 @@ final class FrameProcessingSourceReadinessTests: XCTestCase {
         XCTAssertEqual(outstanding, 0, "Every empty lane, cancellation and success releases its permit")
     }
 
+    func testOldFramesShareOneQuietTurnAndGiveItBack() async throws {
+        let processor = try XCTUnwrap(processor)
+        let governor = QuietHistoryGovernor(framesPerTurn: 3) { await processor.frames.count }
+        var old: [Int64] = []
+        for value in 0..<4 {
+            let fixture = try await makeFinalizedFixture(createEmptyVideo: true, capturedAt: Date().addingTimeInterval(-3600))
+            let wal = await storage.getWALManager()
+            var session = try await wal.createSession(videoID: fixture.pathID)
+            try await wal.appendFrame(rawFrame(value: UInt8(value)), to: &session)
+            try await wal.registerFrameID(videoID: fixture.pathID, frameID: fixture.frameID, frameIndex: 0)
+            old.append(fixture.frameID)
+        }
+        let search = SearchManager(database: database,
+            ftsEngine: FTSManager(databasePath: root.appendingPathComponent("test.db").path))
+        queue = FrameProcessingQueue(database: database, storage: storage, processing: processor, search: search,
+            config: ProcessingQueueConfig(workerCount: 1), governor: governor)
+        for frameID in old { try await queue.enqueue(frameID: frameID, priority: 0) }
+        await queue.startWorkers()
+        for frameID in old {
+            let status = try await waitForTerminalStatus(frameID)
+            XCTAssertEqual(status, 2)
+        }
+        await queue.stopWorkers()
+        let turns = await governor.turns
+        XCTAssertEqual(turns, 2, "Four frames, three to a turn")
+        let outstanding = await governor.outstanding
+        XCTAssertEqual(outstanding, 0, "A turn kept for the next frame is given back when there is none, or on stop")
+    }
+
     func testExactWALFrameOverridesFinalizedMetadataAndEmptyEncodedVideo() async throws {
         let fixture = try await makeFinalizedFixture(createEmptyVideo: true)
         let wal = await storage.getWALManager()
@@ -241,6 +270,28 @@ private extension DatabaseManager {
             sqlite3_column_type(statement, 2) == SQLITE_NULL ? nil : Int(sqlite3_column_int(statement, 2)),
             sqlite3_column_type(statement, 3) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, 3))
     }
+}
+
+private actor QuietHistoryGovernor: BackgroundProcessingProtocol {
+    private let framesPerTurn: Int
+    private let framesRead: @Sendable () async -> Int
+    private var framesAtStart = 0
+    private(set) var turns = 0
+    private(set) var outstanding = 0
+    init(framesPerTurn: Int, framesRead: @escaping @Sendable () async -> Int) {
+        self.framesPerTurn = framesPerTurn
+        self.framesRead = framesRead
+    }
+    func acquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit {
+        while kind != .historicalOCR { try await Task.sleep(for: .seconds(60)) }
+        XCTAssertEqual(outstanding, 0)
+        outstanding += 1
+        turns += 1
+        framesAtStart = await framesRead()
+        return .init(threadCount: 1)
+    }
+    func release(_ permit: BackgroundProcessingPermit) { outstanding -= 1 }
+    func mayContinue(_ permit: BackgroundProcessingPermit) async -> Bool { await framesRead() - framesAtStart < framesPerTurn }
 }
 
 private actor FreshOnlySourceGovernor: BackgroundProcessingProtocol {

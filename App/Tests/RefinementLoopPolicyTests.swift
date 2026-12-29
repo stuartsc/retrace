@@ -1,10 +1,41 @@
 import XCTest
+import Metal
+import Processing
 import Shared
 @testable import App
 
 final class RefinementLoopPolicyTests: XCTestCase {
+    func testFirstDraftsUseMetalOnlyWhenChosenAndNeverReplaceTheMock() throws {
+        let suite = "io.retrace.tests.first-pass.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cpu = WhisperCppTranscriptionService(modelPath: "/nonexistent/model.bin")
+        func service(_ base: any TranscriptionProtocol) -> any TranscriptionProtocol {
+            ServiceContainer.firstPassService(cpu: base, modelPath: "/nonexistent/model.bin", defaults: defaults)
+        }
+        XCTAssertTrue(service(cpu) is WhisperCppTranscriptionService)
+        defaults.set(true, forKey: "firstPassMetalTrialEnabled")
+        if MTLCreateSystemDefaultDevice() != nil { XCTAssertTrue(service(cpu) is LocalQualityBackend) }
+        XCTAssertTrue(service(MockTranscriptionService()) is MockTranscriptionService)
+    }
+
     func testQualityBackendRetiresFaultyAcceleratorAndKeepsLanguageAndContext() async throws {
         let accelerator = RefinementBackendProbe(failure: .modelLoadFailed("fixture"))
+        let cpu = RefinementBackendProbe()
+        let service = LocalQualityBackend(accelerator: accelerator, cpu: cpu)
+        for _ in 0..<2 {
+            let result = try await service.transcribeWithTimestamps(Data([0, 1]), wordLevel: true,
+                                                                   initialPrompt: "River", languageHint: "en")
+            XCTAssertEqual(result.text, "River en")
+        }
+        let gpuEvents = await accelerator.events
+        let cpuEvents = await cpu.events
+        XCTAssertEqual(gpuEvents, ["infer", "release"])
+        XCTAssertEqual(cpuEvents, ["infer", "infer"])
+    }
+
+    func testAFailedGraphicsTranscriptionIsRetriedOnTheCPUAndStaysThere() async throws {
+        let accelerator = RefinementBackendProbe(failure: .transcriptionFailed)
         let cpu = RefinementBackendProbe()
         let service = LocalQualityBackend(accelerator: accelerator, cpu: cpu)
         for _ in 0..<2 {

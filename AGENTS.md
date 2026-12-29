@@ -77,7 +77,7 @@ regressions live in `NativeAnnotationPersistenceTests` and `NativeAnnotationServ
 
 - **Recovery implementation (19 October)**: [docs/recovery-20261019.md](docs/recovery-20261019.md). Root coordinates Shared/App/Processing/Database/Search/UI/Storage contracts in the isolated recovery checkout; installation and acceptance are separate.
 - **Capture display local trial**: `Capture/Metadata/CapturedWindowGeometry.swift` unifies routing and attribution; `CaptureSamplingDiagnostics.swift` provides bounded categorical rejection counts. `CaptureDisplaySelectionTests`, `DisplaySwitchMonitorTests` and the capture sequencing/admission tests cover native CG geometry, real Foundation notifications and owned stop/restart boundaries. Source validation and sustained installed capture-gap acceptance are separate.
-- **Periodic storage accounting**: `Shared/Models/StorageUsage.swift`, `Shared/Protocols/StorageUsageReportingProtocol.swift`, `Storage/FileManager/StorageUsageMonitor.swift`, `App/StorageUsageService.swift` and `App/Tests/StorageUsageServiceTests.swift` own bounded metadata scans and joined shutdown. The UI reads cached reports; allocated totals do not imply reclaimable APFS space.
+- **On-demand storage accounting** (scans begin only for a visible total or the Refresh button): `Shared/Models/StorageUsage.swift`, `Shared/Protocols/StorageUsageReportingProtocol.swift`, `Storage/FileManager/StorageUsageMonitor.swift`, `App/StorageUsageService.swift` and `App/Tests/StorageUsageServiceTests.swift` own bounded metadata scans and joined shutdown. The UI reads cached reports; allocated totals do not imply reclaimable APFS space.
 - **Audio and metadata search**: `App/AudioSearch.swift` performs bounded native audio FTS on the owned reader and validates an ephemeral exact row proof before opening. `ProgressiveRecallSearchTests` and `UI/Tests/SearchQueryPreservationTests.swift` cover real SQLite phrase/exclusion/date/latest-pass matching and the shared query field. Speaker search, semantic integration and immutable V30 audio references remain separate.
 - **Fresh processing and audio timing**: `Shared/Models/FrameProcessingLane.swift` coordinates manual/current/historical OCR admission. `Processing/Tests/AudioBufferTimingTests.swift` checks real PCM batch timing and duplicate shutdown-tail prevention. Governed OCR keeps one stable worker through power-setting changes.
 - **Whisper device discovery**: `Vendors/whisper/tests/lazy-metal-library.cpp` checks that CPU device discovery compiles no shaders and concurrent Metal sessions share one shader library. `Vendors/whisper/tests/lazy-metal-validation.json` records the comparison.
@@ -327,6 +327,11 @@ and existing screen OCR retain their existing route in this narrow branch.
 integration; governor/resource tests cover pressure, cancellation, bounded
 delivery, rolling measurement coverage and scheduling. Final validation after
 actor/protocol changes requires clean debug and optimized builds.
+
+`App/ThermalPressure.swift` reads `com.apple.system.thermalpressurelevel`. Use it, not
+`ProcessInfo.thermalState` alone, to decide whether macOS is holding the processor back:
+`thermalState` still reports `.fair` at level 2. `App/Tests/ThermalPressureTests.swift` uses the
+real notification service under a private name. The governor's heat rules defer only durable work.
 
 `BackgroundProcessingMonitorDelay` remains in `App/BackgroundProcessingGovernor.swift`.
 The source mitigation replaces only the governor monitor's one-second task sleep
