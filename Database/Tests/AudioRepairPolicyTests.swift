@@ -521,6 +521,39 @@ final class AudioRepairPolicyTests: XCTestCase {
         guard case .exhausted = end else { return XCTFail("A row before the time window must be excluded") }
     }
 
+    func testThirdPassLooksThroughAtMostSixOverlappingContextRows() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_target.m4a"
+        for pass in 1...2 {
+            try await seedAutomaticSpeech(queries, path: path, start: start, pass: pass)
+        }
+        let raw = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 2)
+        let recording = try XCTUnwrap(raw)
+        let independent = "Earlier plans cover the northern station."
+        _ = try await queries.insertTranscription(sessionID: nil, text: independent,
+            startTime: start.addingTimeInterval(-25), endTime: start.addingTimeInterval(-24), source: .microphone,
+            confidence: 0.7, words: [], transcriptionPass: 1,
+            batchAudioPath: "audio/batch_1799999975000_microphone_first.m4a")
+        for offset in 1...6 {
+            let overlap = "audio/batch_\(1_800_000_000_000 - offset * 1000)_microphone_overlap.m4a"
+            try await seedAutomaticSpeech(queries, path: overlap,
+                                          start: start.addingTimeInterval(-Double(offset)), pass: 1)
+            guard offset >= 5 else { continue }
+            let context = try await queries.getNearbyRefinementText(forBatchPath: path, recording: recording)
+            let automatic = try await queries.automaticNearbyRefinementText(forBatchPath: path, recording: recording)
+            XCTAssertEqual(automatic, context)
+            if offset == 5 {
+                XCTAssertEqual(context, independent)
+            } else {
+                let sentence = "The invented recording includes readable speech."
+                XCTAssertEqual(context, sentence + " " + sentence)
+                XCTAssertTrue(AudioRefinementHint.independentContext(try XCTUnwrap(context),
+                                                                     saved: recording.inputText).isEmpty)
+            }
+        }
+    }
+
     func testAutomaticPassThreeRequiresVisiblePrecedingTextOnTheOriginalTrack() async throws {
         let queries = try await makeQueries()
         let start = Date(timeIntervalSince1970: 1_800_000_000)
