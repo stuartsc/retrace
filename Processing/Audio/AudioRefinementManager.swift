@@ -176,12 +176,14 @@ enum AudioRefinementSchedulingPolicy {
     }
 }
 
-/// Each pass tracks both scans independently and shares one retry cooldown.
+/// Each pass tracks its scans independently and shares one retry cooldown.
 struct AutomaticRefinementProgression {
     typealias Candidate = AudioTranscriptionQueries.AutomaticRefinementCandidate
     private var cursor: Candidate?
     private var recentCursor: Candidate?
+    private var oldestRecentCursor: Candidate?
     private var historicalCursor: Candidate?
+    private var newestRecentPicks = 0
     private var scanTurns = 0
     private var cooldown: [String: ContinuousClock.Instant] = [:]
     private var selectionIncomplete = false
@@ -222,7 +224,8 @@ struct AutomaticRefinementProgression {
                                  component: String, reader: AutomaticAudioReviewReader) async throws -> Candidate? {
         selectionIncomplete = false
         let excluded = exclusions(at: .now)
-        func read(before: Candidate?) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection {
+        func read(_ scope: AudioTranscriptionQueries.AutomaticRefinementScope,
+                  before: Candidate?) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection {
             let selection = try await Self.retryBusyRead {
                 try await reader().selectAutomaticRefinement(inputPass: inputPass, scope: scope,
                     cursor: before, excluding: excluded, requireNearbyContext: requireNearbyContext)
@@ -234,7 +237,7 @@ struct AutomaticRefinementProgression {
         if case .oldestBefore = scope {
             // Finish the forward scan before wrapping to check older work
             // that became eligible behind the cursor.
-            switch try await read(before: historicalCursor) {
+            switch try await read(scope, before: historicalCursor) {
             case .candidate(let candidate):
                 historicalCursor = candidate
                 return candidate
@@ -248,27 +251,47 @@ struct AutomaticRefinementProgression {
             return nil
         }
 
-        if !freshOnly {
-            let selection = try await read(before: before)
+        guard freshOnly, case .newestSince(let recentSince) = scope else {
+            let selection = try await read(scope, before: before)
             return take(selection, component: component)
         }
 
-        // New speech always gets the head probe. If the head was screened,
-        // resume one saved page without restarting a deeper scan.
-        switch try await read(before: nil) {
+        // After two newest-first picks, reserve a bounded page for recordings
+        // near the recent cutoff that could age into the backlog.
+        let reservedOldest = newestRecentPicks == 2
+        if reservedOldest {
+            newestRecentPicks = 0
+            switch try await read(.oldestSince(recentSince), before: oldestRecentCursor) {
+            case .candidate(let candidate):
+                oldestRecentCursor = candidate
+                return candidate
+            case .scanIncomplete(let boundary):
+                oldestRecentCursor = boundary
+                selectionIncomplete = true
+                Log.debug("[\(component)] phase=selection outcome=oldest_recent_page_scanned", category: .processing)
+            case .exhausted:
+                oldestRecentCursor = nil
+            }
+        }
+
+        // Probe new speech first on ordinary recent turns. If the head was
+        // screened, resume one saved page unless the reserved read used it.
+        switch try await read(scope, before: nil) {
         case .candidate(let candidate):
+            newestRecentPicks += 1
             return candidate
         case .exhausted:
             recentCursor = nil
         case .scanIncomplete(let headBoundary):
-            guard let continuation = recentCursor else {
-                recentCursor = headBoundary
+            guard !reservedOldest, let continuation = recentCursor else {
+                recentCursor = recentCursor ?? headBoundary
                 selectionIncomplete = true
                 return nil
             }
-            switch try await read(before: continuation) {
+            switch try await read(scope, before: continuation) {
             case .candidate(let candidate):
                 recentCursor = candidate
+                newestRecentPicks += 1
                 return candidate
             case .scanIncomplete(let boundary):
                 recentCursor = boundary

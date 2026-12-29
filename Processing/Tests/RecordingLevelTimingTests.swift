@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import Database
 import Shared
+import SQLCipher
 import Storage
 @testable import Processing
 
@@ -233,6 +234,137 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertEqual(fresh.failedCount, 1)
         let historical = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: Date(timeIntervalSince1970: 0))
         XCTAssertEqual(historical.attemptedCount, 0)
+    }
+
+    func testFreshQualityReviewsOldestRecentRecordingDespiteNewArrivals() async throws {
+        try await assertFreshReviewMakesRoomForOldestRecent(inputPass: 1)
+    }
+
+    func testFreshContextReviewsOldestRecentRecordingDespiteNewArrivals() async throws {
+        try await assertFreshReviewMakesRoomForOldestRecent(inputPass: 2)
+    }
+
+    func testFreshQualityContinuesPastExpiredRetriesAndProbesNewestWhenOldestScanWraps() async throws {
+        let failing = try await seedFreshQuality(offset: 0)
+        let waiting = try await seedFreshQuality(offset: 4)
+        var progress = AutomaticRefinementProgression()
+        for turn in 1...8 {
+            let expected: String
+            switch turn {
+            case 3: expected = failing
+            case 6: expected = waiting
+            default: expected = try await seedFreshQuality(offset: 10 + turn)
+            }
+            let selection = try await selectFreshQuality(&progress)
+            let candidate = try XCTUnwrap(selection)
+            XCTAssertEqual(candidate.path, expected, "Recent turn \(turn)")
+            let attemptTime = candidate.path == failing ? ContinuousClock.now.advanced(by: .seconds(-121)) : .now
+            progress.advance(candidate, needsCooldown: true, at: attemptTime, moveCursor: false)
+        }
+
+        // This completed first pass falls behind the saved ascending cursor.
+        let late = try await seedFreshQuality(offset: 2)
+        let selected = try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            try await selectFreshQuality(&progress)
+        }
+        let candidate = try XCTUnwrap(selected, "The exhausted reserved page must give the head its probe")
+        XCTAssertEqual(candidate.path, late)
+        progress.advance(candidate, needsCooldown: true, moveCursor: false)
+
+        let newest = try await seedFreshQuality(offset: 30)
+        let head = try await selectFreshQuality(&progress)
+        let headCandidate = try XCTUnwrap(head)
+        XCTAssertEqual(headCandidate.path, newest)
+        progress.advance(headCandidate, needsCooldown: true, moveCursor: false)
+        let wrapped = try await selectFreshQuality(&progress)
+        XCTAssertEqual(wrapped?.path, failing, "The next reserved turn starts from the recent cutoff")
+    }
+
+    func testFreshQualityResumesNewestAfterAnOldestReadDeferral() async throws {
+        _ = try await seedFreshQuality(offset: 0)
+        var progress = AutomaticRefinementProgression()
+        for offset in [1, 2] {
+            let newest = try await seedFreshQuality(offset: offset)
+            let selection = try await selectFreshQuality(&progress)
+            let candidate = try XCTUnwrap(selection)
+            XCTAssertEqual(candidate.path, newest)
+            progress.advance(candidate, needsCooldown: true, moveCursor: false)
+        }
+
+        let connection = await database.getConnection()
+        let db = try XCTUnwrap(connection)
+        do {
+            guard sqlite3_exec(db, "BEGIN DEFERRED", nil, nil, nil) == SQLITE_OK else {
+                return XCTFail("Expected a private SQLite transaction")
+            }
+            defer { XCTAssertEqual(sqlite3_exec(db, "ROLLBACK", nil, nil, nil), SQLITE_OK) }
+            do {
+                _ = try await selectFreshQuality(&progress)
+                XCTFail("The reserved read must defer while a writer owns this connection")
+            } catch AudioPrivacyIntervalError.unavailable {}
+        }
+
+        let newest = try await seedFreshQuality(offset: 3)
+        let recovered = try await selectFreshQuality(&progress)
+        XCTAssertEqual(recovered?.path, newest)
+    }
+
+    private func seedFreshQuality(offset: Int) async throws -> String {
+        let path = "audio/batch_\(1_800_000_000_000 + offset * 1000)_system_fresh_quality.m4a"
+        _ = try await seed(path: path, source: .system, pass: 1, date: start.addingTimeInterval(Double(offset)))
+        return path
+    }
+
+    private func selectFreshQuality(_ progress: inout AutomaticRefinementProgression) async throws
+        -> AutomaticRefinementProgression.Candidate? {
+        let queries = try XCTUnwrap(self.queries)
+        return try await progress.selectForReview(inputPass: 1, scope: .newestSince(start), freshOnly: true,
+            requireNearbyContext: false, component: "test", reader: { queries })
+    }
+
+    private func assertFreshReviewMakesRoomForOldestRecent(inputPass: Int) async throws {
+        let queries = try XCTUnwrap(self.queries)
+        let needsContext = inputPass == 2
+
+        func seedCandidate(offset: Int, retainedFirstPass: Bool = false) async throws -> String {
+            let date = start.addingTimeInterval(Double(offset))
+            let path = "audio/batch_\(1_800_000_000_000 + offset * 1000)_system_fresh_review.m4a"
+            let flags = retainedFirstPass
+                ? [AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested].joined(separator: ",")
+                : nil
+            _ = try await queries.insertTranscription(sessionID: nil, text: "Saved fixture speech", startTime: date,
+                endTime: date.addingTimeInterval(1), source: .system, confidence: nil, words: [], audioPath: path,
+                transcriptionPass: 1, batchAudioPath: path, qualityFlags: flags)
+            if needsContext && !retainedFirstPass {
+                _ = try await seed(path: path, source: .system, pass: 2, date: date, confidence: 0.5)
+            }
+            return path
+        }
+
+        // Keep a visible, already-reviewed hint even for the first historical candidate.
+        if needsContext {
+            let hint = "audio/batch_1799999980000_system_hint.m4a"
+            let date = start.addingTimeInterval(-20)
+            _ = try await seed(path: hint, source: .system, pass: 1, date: date)
+            _ = try await seed(path: hint, source: .system, pass: 3, date: date)
+        }
+        let historical = try await seedCandidate(offset: -10)
+        let oldestRecent = try await seedCandidate(offset: 0, retainedFirstPass: needsContext)
+        var progress = AutomaticRefinementProgression()
+        for turn in 1...4 {
+            let newest = try await seedCandidate(offset: turn * 2)
+            let selected = try await progress.selectForReview(inputPass: inputPass, scope: .newestSince(start),
+                freshOnly: true, requireNearbyContext: needsContext, component: "test", reader: { queries })
+            let candidate = try XCTUnwrap(selected)
+            XCTAssertEqual(candidate.path, turn == 3 ? oldestRecent : newest, "Recent turn \(turn)")
+            XCTAssertEqual(candidate.inputPass, turn == 3 && needsContext ? 1 : inputPass)
+            // A claimed turn uses the normal shared cooldown when it does not commit.
+            progress.advance(candidate, needsCooldown: true, moveCursor: false)
+        }
+
+        let old = try await progress.selectForReview(inputPass: inputPass, scope: .oldestBefore(start),
+            freshOnly: false, requireNearbyContext: needsContext, component: "test", reader: { queries })
+        XCTAssertEqual(old?.path, historical)
     }
 
     func testScheduledAndManualPassTwoPreserveSavedOpeningWhenLargerModelOmitsIt() async throws {

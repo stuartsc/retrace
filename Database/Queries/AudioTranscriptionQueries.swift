@@ -2173,6 +2173,7 @@ public actor AudioTranscriptionQueries {
 
     public enum AutomaticRefinementScope: Sendable {
         case newestSince(Date)
+        case oldestSince(Date)
         case oldestBefore(Date)
     }
 
@@ -2242,14 +2243,15 @@ public actor AudioTranscriptionQueries {
         let limit = Self.refinementScanLimit
         let oldestFirst: Bool
         let cutoff: Date
+        let cutoffComparison: String
         switch scope {
-        case .newestSince(let date): (oldestFirst, cutoff) = (false, date)
-        case .oldestBefore(let date): (oldestFirst, cutoff) = (true, date)
+        case .newestSince(let date): (oldestFirst, cutoff, cutoffComparison) = (false, date, ">=")
+        case .oldestSince(let date): (oldestFirst, cutoff, cutoffComparison) = (true, date, ">=")
+        case .oldestBefore(let date): (oldestFirst, cutoff, cutoffComparison) = (true, date, "<")
         }
         // Historical and recent eligibility share a cutoff with no overlap.
         // Time bounds and cursor values are bound parameters in both directions.
         let order = oldestFirst ? "ASC" : "DESC"
-        let cutoffComparison = oldestFirst ? "<" : ">="
         let cursorComparison = oldestFirst ? ">" : "<"
         let cursorTimeComparison = oldestFirst ? ">=" : "<="
         let nearestStatusTime = oldestFirst ? "MIN" : "MAX"
