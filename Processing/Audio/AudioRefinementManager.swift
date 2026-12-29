@@ -181,6 +181,7 @@ struct AutomaticRefinementProgression {
     typealias Candidate = AudioTranscriptionQueries.AutomaticRefinementCandidate
     private var cursor: Candidate?
     private var recentCursor: Candidate?
+    private var resumeRecentAfterTimeout = false
     private var oldestRecentCursor: Candidate?
     private var missedCursor: Candidate?
     private var historicalCursor: Candidate?
@@ -238,37 +239,49 @@ struct AutomaticRefinementProgression {
                                  component: String, reader: AutomaticAudioReviewReader) async throws -> Candidate? {
         selectionIncomplete = false
         let excluded = exclusions(at: .now)
+        // Scanning an already reviewed page should not cost an entire model
+        // turn. Up to three pages share the original 250 ms selection budget.
+        let automatic = !BackgroundProcessingContext.explicitRequest
+        let limit = ContinuousClock.now.advanced(by: .milliseconds(250))
+        let inherited = AudioTranscriptionQueries.reviewSelectionDeadline
+        let deadline = automatic ? min(inherited ?? limit, limit) : inherited
         func read(_ scope: AudioTranscriptionQueries.AutomaticRefinementScope,
                   before: Candidate?) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection {
             let selection = try await Self.retryBusyRead {
-                try await reader().selectAutomaticRefinement(inputPass: inputPass, scope: scope,
-                    cursor: before, excluding: excluded, requireNearbyContext: requireNearbyContext)
+                try BackgroundProcessingContext.checkCancellation()
+                if let deadline, ContinuousClock.now >= deadline { throw AudioContextReadError.budgetExceeded }
+                return try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(deadline) {
+                    try await reader().selectAutomaticRefinement(inputPass: inputPass, scope: scope,
+                        cursor: before, excluding: excluded, requireNearbyContext: requireNearbyContext)
+                }
             }
             try BackgroundProcessingContext.checkCancellation()
             return selection
         }
 
         // Keep the chronological catch-up cursor separate from the reverse
-        // scan for yesterday's missed speech. A screened page advances only
-        // its own scan. At the end we wrap for newly eligible recordings.
+        // scan for yesterday's missed speech. Checkpoint every completed
+        // page, including when the following read times out.
         switch scope {
         case .oldestBefore, .missed:
             let missed: Bool
             if case .missed = scope { missed = true } else { missed = false }
-            let next: Candidate?
-            switch try await read(scope, before: missed ? missedCursor : historicalCursor) {
-            case .candidate(let candidate):
-                if missed { missedCursor = candidate } else { historicalCursor = candidate }
-                return candidate
-            case .scanIncomplete(let boundary):
-                next = boundary
-                selectionIncomplete = true
-                let page = missed ? "missed_page_scanned" : "historical_page_scanned"
-                Log.debug("[\(component)] phase=selection outcome=\(page)", category: .processing)
-            case .exhausted:
-                next = nil
+            for _ in 0..<(automatic && missed ? 3 : 1) {
+                switch try await read(scope, before: missed ? missedCursor : historicalCursor) {
+                case .candidate(let candidate):
+                    if missed { missedCursor = candidate } else { historicalCursor = candidate }
+                    return candidate
+                case .scanIncomplete(let boundary):
+                    if missed { missedCursor = boundary } else { historicalCursor = boundary }
+                    selectionIncomplete = true
+                    let page = missed ? "missed_page_scanned" : "historical_page_scanned"
+                    Log.debug("[\(component)] phase=selection outcome=\(page)", category: .processing)
+                case .exhausted:
+                    if missed { missedCursor = nil } else { historicalCursor = nil }
+                    selectionIncomplete = false
+                    return nil
+                }
             }
-            if missed { missedCursor = next } else { historicalCursor = next }
             return nil
         default: break
         }
@@ -296,30 +309,39 @@ struct AutomaticRefinementProgression {
             }
         }
 
-        // Probe new speech first on ordinary recent turns. If the head was
-        // screened, resume one saved page unless the reserved read used it.
-        switch try await read(scope, before: nil) {
-        case .candidate(let candidate):
-            newestRecentPicks += 1
-            return candidate
-        case .exhausted:
-            recentCursor = nil
-        case .scanIncomplete(let headBoundary):
-            guard !reservedOldest, let continuation = recentCursor else {
-                recentCursor = recentCursor ?? headBoundary
-                selectionIncomplete = true
-                return nil
+        // A slow head can spend the whole budget, even if it returned
+        // a page. Give that continuation one fresh budget before checking
+        // the head again. A slow continuation must not starve new speech.
+        let resumeFirst = automatic && resumeRecentAfterTimeout && recentCursor != nil && !reservedOldest
+        let pendingOldestPage = selectionIncomplete
+        if automatic { resumeRecentAfterTimeout = false }
+        var continuing = resumeFirst
+        let pages = automatic ? (reservedOldest ? 2 : 3) : (reservedOldest ? 1 : 2)
+        for _ in 0..<pages {
+            let selection: AudioTranscriptionQueries.AutomaticRefinementSelection
+            do {
+                selection = try await read(scope, before: continuing ? recentCursor : nil)
+            } catch AudioContextReadError.budgetExceeded {
+                try BackgroundProcessingContext.checkCancellation()
+                if automatic && !resumeFirst && recentCursor != nil { resumeRecentAfterTimeout = true }
+                throw AudioContextReadError.budgetExceeded
             }
-            switch try await read(scope, before: continuation) {
+            switch selection {
             case .candidate(let candidate):
-                recentCursor = candidate
+                if continuing { recentCursor = candidate }
                 newestRecentPicks += 1
                 return candidate
             case .scanIncomplete(let boundary):
-                recentCursor = boundary
+                if continuing || recentCursor == nil { recentCursor = boundary }
+                continuing = true
                 selectionIncomplete = true
             case .exhausted:
                 recentCursor = nil
+                selectionIncomplete = pendingOldestPage
+                // On a catch-up turn with no more pages, still give any
+                // new speech a chance within the same deadline.
+                if resumeFirst && continuing { continuing = false; continue }
+                return nil
             }
             Log.debug("[\(component)] phase=selection outcome=recent_page_scanned", category: .processing)
         }

@@ -189,37 +189,170 @@ final class RecordingLevelTimingTests: XCTestCase {
         try assertRow(try XCTUnwrap(hits.first), pass: 2, path: saved.filePath, duration: Double(signal.count) / 32_000)
     }
 
+    func testFreshQualityReachesEligibleRecordingAcrossThreePagesInOneTurn() async throws {
+        let signal = Self.signal()
+        let saved = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
+        _ = try await seed(path: saved.filePath, source: .system, pass: 1, date: start)
+        try await seedScreenedRecentRecordings(count: 260)
+        let model = RecordingLevelFixtureModel()
+        let manager = AudioRefinementManager(transcriptionService: model, transcriptionQueries: queries, audioWriter: writer,
+            storageRoot: root, mediaReader: try refinementMedia(path: saved.filePath, frames: signal.count / 2))
+
+        let result = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: start.addingTimeInterval(-30),
+                                                               freshOnly: true)
+        let calls = await model.calls
+        let hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(result.attemptedCount, 1)
+        XCTAssertEqual(result.refinedCount, 1)
+        XCTAssertEqual(calls.map(\.bytes), [signal.count])
+        XCTAssertEqual(hits.count, 1)
+        try assertRow(try XCTUnwrap(hits.first), pass: 2, path: saved.filePath, duration: Double(signal.count) / 32_000)
+    }
+
     func testFreshQualityResumesDenseRecentPagesAndStillTakesNewSpeechImmediately() async throws {
         let signal = Self.signal()
         let deep = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
-        let newDate = start.addingTimeInterval(300)
+        let newDate = start.addingTimeInterval(500)
         let newest = try await writer.writeFullBatch(audioData: signal, timestamp: newDate, source: .system)
         _ = try await seed(path: deep.filePath, source: .system, pass: 1, date: start)
-        for second in 1...260 {
-            let date = start.addingTimeInterval(Double(second))
-            _ = try await seed(path: "audio/screened-\(second).m4a", source: .system, pass: 3, date: date)
-        }
+        try await seedScreenedRecentRecordings(count: 440)
         let model = RecordingLevelFixtureModel()
         let manager = AudioRefinementManager(transcriptionService: model, transcriptionQueries: queries, audioWriter: writer,
             storageRoot: root, mediaReader: try refinementMedia(paths: [deep.filePath, newest.filePath], frames: signal.count / 2))
         let since = start.addingTimeInterval(-30)
 
-        let firstPage = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
-        XCTAssertEqual(firstPage.attemptedCount, 0)
+        let firstTurn = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
+        XCTAssertEqual(firstTurn.attemptedCount, 0)
+        XCTAssertEqual(firstTurn.deferredCount, 0)
+        let initialCalls = await model.calls
+        XCTAssertTrue(initialCalls.isEmpty)
         _ = try await seed(path: newest.filePath, source: .system, pass: 1, date: newDate)
         let head = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
         XCTAssertEqual(head.refinedCount, 1)
         let headHits = try await queries.searchTranscriptions(query: "invoices")
         XCTAssertEqual(headHits.map(\.batchAudioPath), [newest.filePath])
 
-        let secondPage = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
-        XCTAssertEqual(secondPage.attemptedCount, 0)
         let resumed = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
         XCTAssertEqual(resumed.refinedCount, 1)
+        let finished = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
+        XCTAssertEqual(finished.attemptedCount, 0)
         let hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(hits.count, 2)
         XCTAssertEqual(Set(hits.compactMap(\.batchAudioPath)), Set([deep.filePath, newest.filePath]))
+        XCTAssertEqual(hits.map(\.transcriptionPass), [2, 2])
         let calls = await model.calls
         XCTAssertEqual(calls.count, 2)
+    }
+
+    func testFreshQualityResumesSavedPageAfterHeadTimeoutThenChecksNewestAgain() async throws {
+        let db = try XCTUnwrap(queries)
+        let deep = try await seedFreshQuality(offset: 0)
+        try await seedScreenedRecentRecordings(count: 440)
+        var boundaries = [AutomaticRefinementProgression.Candidate]()
+        for _ in 0..<3 {
+            let page = try await db.automaticRefinementSelection(inputPass: 1, scope: .newestSince(start),
+                cursor: boundaries.last, excluding: [])
+            guard case .scanIncomplete(let boundary) = page else {
+                return XCTFail("Expected a SQLite continuation after a screened page")
+            }
+            boundaries.append(boundary)
+        }
+        let reader = ScriptedRecordingLevelReviewReader(queries: db, steps:
+            boundaries.map { .result(.scanIncomplete(before: $0)) } + [.budgetExceeded, .readSQLite, .readSQLite])
+        var progress = AutomaticRefinementProgression()
+
+        let first = try await selectFreshQuality(&progress, reader: { reader })
+        XCTAssertNil(first)
+        let firstReads = await reader.reads
+        XCTAssertEqual(firstReads.map(\.cursor), [nil, boundaries[0], boundaries[1]])
+        let deadline = try XCTUnwrap(firstReads.first?.deadline)
+        XCTAssertEqual(firstReads.compactMap(\.deadline), [deadline, deadline, deadline])
+
+        do {
+            _ = try await selectFreshQuality(&progress, reader: { reader })
+            XCTFail("Expected the fresh head read to run out of time")
+        } catch AudioContextReadError.budgetExceeded {}
+        let timeoutReads = await reader.reads
+        XCTAssertEqual(timeoutReads.map(\.cursor), [nil, boundaries[0], boundaries[1], nil])
+
+        let newest = try await seedFreshQuality(offset: 500)
+        let resumed = try await selectFreshQuality(&progress, reader: { reader })
+        XCTAssertEqual(resumed?.path, deep)
+        let head = try await selectFreshQuality(&progress, reader: { reader })
+        XCTAssertEqual(head?.path, newest)
+        let recoveredReads = await reader.reads
+        XCTAssertEqual(recoveredReads.map(\.cursor), [nil, boundaries[0], boundaries[1], nil, boundaries[2], nil])
+    }
+
+    func testSlowScreenedHeadGivesItsContinuationOneFullBudgetThenChecksNewest() async throws {
+        let db = try XCTUnwrap(queries)
+        let deep = try await seedFreshQuality(offset: 0)
+        try await seedScreenedRecentRecordings(count: 130)
+        let reader = ScriptedRecordingLevelReviewReader(queries: db,
+            steps: [.readSQLite, .budgetExceeded, .readSQLite, .readSQLite])
+        var progress = AutomaticRefinementProgression()
+        do {
+            _ = try await selectFreshQuality(&progress, reader: { reader })
+            XCTFail("Expected the continuation to exceed the shared head deadline")
+        } catch AudioContextReadError.budgetExceeded {}
+        let newest = try await seedFreshQuality(offset: 500)
+        let resumed = try await selectFreshQuality(&progress, reader: { reader })
+        let head = try await selectFreshQuality(&progress, reader: { reader })
+        XCTAssertEqual(resumed?.path, deep)
+        XCTAssertEqual(head?.path, newest)
+        let reads = await reader.reads
+        let boundary = try XCTUnwrap(reads.dropFirst().first?.cursor)
+        XCTAssertEqual(reads.map(\.cursor), [nil, boundary, boundary, nil])
+    }
+
+    func testExplicitReviewStopsAfterProvingTheScreenedContinuationIsEmpty() async throws {
+        let db = try XCTUnwrap(queries)
+        try await seedScreenedRecentRecordings(count: 130)
+        let reader = ScriptedRecordingLevelReviewReader(queries: db, steps: [.readSQLite, .readSQLite])
+        var progress = AutomaticRefinementProgression()
+        let result = try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            try await selectFreshQuality(&progress, reader: { reader })
+        }
+        XCTAssertNil(result)
+        let reads = await reader.reads
+        XCTAssertEqual(reads.count, 2)
+        XCTAssertNil(reads.first?.cursor)
+        XCTAssertNotNil(reads.last?.cursor)
+    }
+
+    func testFreshQualityCancellationAfterScreenedPageStopsBeforeContinuation() async throws {
+        let db = try XCTUnwrap(queries)
+        _ = try await seedFreshQuality(offset: 0)
+        try await seedScreenedRecentRecordings(count: 130)
+        let page = try await db.automaticRefinementSelection(inputPass: 1, scope: .newestSince(start),
+            cursor: nil, excluding: [])
+        guard case .scanIncomplete = page else { return XCTFail("Expected a screened SQLite page") }
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        let reader = ScriptedRecordingLevelReviewReader(queries: db, steps: [.cancel(permit.cancellation, returning: page),
+                                                                              .readSQLite])
+        var progress = AutomaticRefinementProgression()
+
+        do {
+            _ = try await BackgroundProcessingContext.$permit.withValue(permit) {
+                try await selectFreshQuality(&progress, reader: { reader })
+            }
+            XCTFail("Expected cancellation during the screened read")
+        } catch is CancellationError {}
+        let cancelledReads = await reader.reads
+        XCTAssertEqual(cancelledReads.map(\.cursor), [nil])
+
+        let newest = try await seedFreshQuality(offset: 500)
+        let head = try await selectFreshQuality(&progress, reader: { reader })
+        XCTAssertEqual(head?.path, newest)
+        let recoveredReads = await reader.reads
+        XCTAssertEqual(recoveredReads.map(\.cursor), [nil, nil])
+    }
+
+    private func seedScreenedRecentRecordings(count: Int) async throws {
+        for second in 1...count {
+            _ = try await seed(path: "audio/screened-\(second).m4a", source: .system, pass: 3,
+                               date: start.addingTimeInterval(Double(second)))
+        }
     }
 
     func testFreshQualityDeferralSharesCooldownWithHistoricalQuality() async throws {
@@ -315,11 +448,12 @@ final class RecordingLevelTimingTests: XCTestCase {
         return path
     }
 
-    private func selectFreshQuality(_ progress: inout AutomaticRefinementProgression) async throws
+    private func selectFreshQuality(_ progress: inout AutomaticRefinementProgression,
+                                    reader: AutomaticAudioReviewReader? = nil) async throws
         -> AutomaticRefinementProgression.Candidate? {
         let queries = try XCTUnwrap(self.queries)
         return try await progress.selectForReview(inputPass: 1, scope: .newestSince(start), freshOnly: true,
-            requireNearbyContext: false, component: "test", reader: { queries })
+            requireNearbyContext: false, component: "test", reader: reader ?? { queries })
     }
 
     private func assertFreshReviewMakesRoomForOldestRecent(inputPass: Int) async throws {
@@ -423,6 +557,29 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertEqual(calls.count, 1)
         XCTAssertEqual(calls.first?.prompt, "Previous system conversation.")
         try assertRow(try XCTUnwrap(hits.first), pass: 3, path: saved.filePath, duration: Double(signal.count) / 32_000)
+    }
+
+    func testMissedContextReachesEligibleSpeechBehindTwoScreenedPagesInOneAdmission() async throws {
+        let signal = Self.signal()
+        let original = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
+        let context = "Previous system conversation."
+        _ = try await seed(path: "audio/batch_1799999990000_system_near.m4a", source: .system,
+                           pass: 1, date: start.addingTimeInterval(-10), text: context)
+        _ = try await seed(path: original.filePath, source: .system, pass: 1, date: start)
+        _ = try await seed(path: original.filePath, source: .system, pass: 2, date: start, confidence: 0.5)
+        try await seedScreenedRecentRecordings(count: 260)
+        let model = RecordingLevelFixtureModel()
+        let manager = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: try refinementMedia(path: original.filePath, frames: signal.count / 2))
+        let result = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1,
+            recentSince: start, historicalBefore: start.addingTimeInterval(300))
+        let calls = await model.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.prompt, context)
+        XCTAssertEqual(result.refinedCount, 1)
+        let hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(hits.count, 1)
+        try assertRow(try XCTUnwrap(hits.first), pass: 3, path: original.filePath, duration: Double(signal.count) / 32_000)
     }
 
     func testFreshContextCanImproveNewDisagreementWhileHistoricalCursorIsOlder() async throws {
@@ -1037,6 +1194,54 @@ final class RecordingLevelTimingTests: XCTestCase {
 
     private static func signal(frequency: Double = 0.09) -> Data {
         (0..<48_000).map { Int16(6000 * sin(Double($0) * frequency)) }.withUnsafeBytes { Data($0) }
+    }
+}
+
+private actor ScriptedRecordingLevelReviewReader: AutomaticAudioReviewReading {
+    typealias Candidate = AudioTranscriptionQueries.AutomaticRefinementCandidate
+    typealias Selection = AudioTranscriptionQueries.AutomaticRefinementSelection
+
+    enum Step: Sendable {
+        case result(Selection)
+        case budgetExceeded
+        case cancel(BackgroundProcessingCancellation, returning: Selection)
+        case readSQLite
+    }
+
+    private let queries: AudioTranscriptionQueries
+    private let steps: [Step]
+    private(set) var reads: [(cursor: Candidate?, deadline: ContinuousClock.Instant?)] = []
+
+    init(queries: AudioTranscriptionQueries, steps: [Step]) {
+        self.queries = queries
+        self.steps = steps
+    }
+
+    func selectAutomaticRefinement(inputPass: Int, scope: AudioTranscriptionQueries.AutomaticRefinementScope,
+        cursor: Candidate?, excluding: [String], requireNearbyContext: Bool) async throws -> Selection {
+        let index = reads.count
+        reads.append((cursor, AudioTranscriptionQueries.reviewSelectionDeadline))
+        guard steps.indices.contains(index) else { throw AudioContextReadError.invalidContinuation }
+        switch steps[index] {
+        case .result(let result): return result
+        case .budgetExceeded: throw AudioContextReadError.budgetExceeded
+        case .cancel(let cancellation, let result):
+            cancellation.cancel()
+            return result
+        case .readSQLite:
+            return try await queries.selectAutomaticRefinement(inputPass: inputPass, scope: scope, cursor: cursor,
+                excluding: excluding, requireNearbyContext: requireNearbyContext)
+        }
+    }
+
+    func automaticRecordingForRefinement(batchAudioPath: String, inputPass: Int) async throws
+        -> AudioTranscriptionQueries.RefinementRecording? {
+        try await queries.automaticRecordingForRefinement(batchAudioPath: batchAudioPath, inputPass: inputPass)
+    }
+
+    func automaticNearbyRefinementText(forBatchPath: String,
+        recording: AudioTranscriptionQueries.RefinementRecording) async throws -> String? {
+        try await queries.automaticNearbyRefinementText(forBatchPath: forBatchPath, recording: recording)
     }
 }
 
