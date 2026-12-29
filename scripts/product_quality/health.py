@@ -516,8 +516,14 @@ GOVERNOR_DENIED = re.compile(
 )
 GOVERNOR_REVIEW = re.compile(
     rb"\[Governor\] Automatic audio review (started|released|revoked)"
-    rb"(?: reason=[A-Za-z]+)?(?: elapsedMs=\d{1,12})?"
+    rb"(?: reason=([A-Za-z]{1,24}))?(?: elapsedMs=(\d{1,12}))?"
 )
+# Mirror BackgroundProcessingGovernor.AutomaticReviewEndReason and reviewTurnBudget.
+REVIEW_REVOCATION_REASONS = (
+    "liveSpeech", "input", "thermalOrMemory", "measurement", "systemBusy",
+    "timeout", "spool", "explicit", "deferral", "shutdown", "caller",
+)
+REVIEW_TURN_BUDGET_MS = 15_000
 # Only a fixed vocabulary survives. A gate decision is made before the
 # transaction that either stores new wording or records a retained reading.
 REVISION_CHECK = re.compile(
@@ -543,7 +549,36 @@ PREVIEW_SUMMARY = re.compile(
 )
 
 
+def _record_review_permit(line: bytes, start: int, counts: dict) -> bool:
+    event = GOVERNOR_REVIEW.fullmatch(line, start)
+    if not event:
+        return False
+    state, reason, elapsed_ms = event.groups()
+    # Bare events remain countable in older logs. Detailed fields have the
+    # exact shape emitted by the native governor for that event.
+    if reason is not None or elapsed_ms is not None:
+        if state == b"revoked" and reason is not None and elapsed_ms is not None:
+            key = reason.decode("ascii")
+            if key not in REVIEW_REVOCATION_REASONS:
+                return False
+            counts["review_revocations_by_reason"][key] += 1
+            if key == "timeout" and int(elapsed_ms) >= REVIEW_TURN_BUDGET_MS:
+                counts["review_turn_budget_exhaustions"] += 1
+        elif state == b"released" and reason is None and elapsed_ms is not None:
+            elapsed = int(elapsed_ms)
+            releases = counts["review_release_elapsed_ms"]
+            releases["samples"] += 1
+            releases["at_least_15s"] += int(elapsed >= REVIEW_TURN_BUDGET_MS)
+            releases["max"] = elapsed if releases["max"] is None else max(releases["max"], elapsed)
+        else:
+            return False
+    counts["review_permits"][state.decode("ascii")] += 1
+    return True
+
+
 def _record_log_event(line: bytes, start: int, counts: dict, age: float) -> bool:
+    if line.startswith(b"[Governor] Automatic audio review ", start):
+        return _record_review_permit(line, start, counts)
     if line.startswith((b"[AudioRevision] stage=quality", b"[AudioRevision] stage=context"), start):
         check = REVISION_CHECK.fullmatch(line, start)
         if not check or check[2] not in REVISION_REASONS[check[3]]:
@@ -595,15 +630,12 @@ def _record_log_event(line: bytes, start: int, counts: dict, age: float) -> bool
             counts["read_budget_exceeded"] += 1
         elif line.startswith(b"[Governor] ", start):
             denial = GOVERNOR_DENIED.fullmatch(line, start)
-            review = GOVERNOR_REVIEW.fullmatch(line, start)
             if denial and b"localAudioRefinement" in denial[2].split(b","):
                 # The governor logs the whole queue. This is not the duration
                 # of a hold or proof that a specific lane was denied for it.
                 reasons = counts["denials_with_review_waiting"]
                 key = denial[1].decode("ascii")
                 reasons[key] = reasons.get(key, 0) + 1
-            elif review:
-                counts["review_permits"][review[1].decode("ascii")] += 1
         return True
     if match is None:
         return False
@@ -644,6 +676,9 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
         "read_budget_exceeded": 0,
         "denials_with_review_waiting": {},
         "review_permits": dict.fromkeys(("started", "released", "revoked"), 0),
+        "review_revocations_by_reason": dict.fromkeys(REVIEW_REVOCATION_REASONS, 0),
+        "review_turn_budget_exhaustions": 0,
+        "review_release_elapsed_ms": {"samples": 0, "at_least_15s": 0, "max": None},
         "revision_checks": {stage: {"kept": {}, "eligible": {}} for stage in ("quality", "context")},
         "review_receipt_errors": {"failed": 0, "deferred": 0},
     }

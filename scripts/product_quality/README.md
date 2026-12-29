@@ -70,6 +70,15 @@ the log does not prove a committed change. Compare the database counts,
 investigation. A deferred write or a protected term alone does not show a
 database failure. No hypothesis, source path or transcript is reported.
 
+`review_observations` reports automatic review turns revoked after exhausting
+the 15-second budget separately from interruptions by input, live speech or
+other governor reasons. These observations do not change the cycle's exit
+status. `review_release_elapsed_ms` counts releases with a measured duration,
+shows how many logged at least 15 seconds after rounding to milliseconds
+and reports the maximum. The governor can
+release a turn after revocation. Check saved review receipts to establish
+whether a result was committed.
+
 ## 2. Challenge consequential decisions
 
 Request a single read-only second opinion after two fixes fail the same

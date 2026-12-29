@@ -110,6 +110,24 @@ class CycleTests(unittest.TestCase):
         observed["logs"]["review_receipt_errors"]["failed"] = 1
         self.assertIn("check_review_writes", self.observe(observed)["investigate"])
 
+    def test_review_observations_distinguish_cancellation_causes_without_blocking(self):
+        observed = sample()
+        observed["logs"]["review_permits"] = {"started": 4, "released": 4, "revoked": 3}
+        self.assertEqual(self.observe(observed)["review_observations"], [])
+        observed["logs"]["review_release_elapsed_ms"] = {"samples": 4, "at_least_15s": 2, "max": 19_001}
+        observed["logs"]["review_revocations_by_reason"] = {"timeout": 1}
+        self.assertEqual(self.observe(observed)["review_observations"], [])
+        observed["logs"]["review_revocations_by_reason"].update(input=1, liveSpeech=1, spool=1)
+        observed["logs"]["review_turn_budget_exhaustions"] = 1
+        result = self.observe(observed)
+        self.assertEqual(result["review_observations"], [
+            "review_turn_budget_exhausted", "review_revoked_for_input_or_live_speech",
+            "review_revoked_for_other_reason",
+        ])
+        self.assertEqual(result["investigate"], [])
+        self.assertEqual(result["acceptance"], "requires_matched_evidence")
+        self.assertEqual(self.observe({**observed, "status": "privacy_blocked"})["review_observations"], [])
+
     def test_review_gaps_and_backlog_comparison_are_distinct(self):
         old = sample(words=3, words_awaiting_quality=2, quality_checked=1, context_outstanding=1, context_checked=1)
         old["global_backlog"]["pending_rows"] = 95

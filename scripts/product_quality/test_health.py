@@ -399,6 +399,35 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(logs["review_permits"], {"started": 1, "revoked": 1, "released": 1})
         self.assertNotIn("private", json.dumps(logs))
 
+    def test_review_revocation_reasons_and_release_elapsed_use_exact_events(self):
+        prefix = "[Governor] Automatic audio review "
+        reasons = ("liveSpeech", "input", "thermalOrMemory", "measurement", "systemBusy",
+                   "timeout", "spool", "explicit", "deferral", "shutdown", "caller")
+        events = [(3600, f"{prefix}revoked reason={reason} elapsedMs=14999") for reason in reasons]
+        events += [(10, prefix + event) for event in (
+            "started", "revoked", "released",
+            "revoked reason=timeout elapsedMs=15000",
+            "revoked reason=input elapsedMs=15001",
+            "released elapsedMs=0", "released elapsedMs=14999",
+            "released elapsedMs=15000", "released elapsedMs=15001",
+        )]
+        events += [(5, prefix + event) for event in (
+            "revoked reason=PrivateData elapsedMs=15001",
+            "revoked reason=timeout", "revoked elapsedMs=15000",
+            "revoked reason=timeout elapsedMs=-1", "revoked reason=Timeout elapsedMs=15000",
+            "released reason=caller elapsedMs=15001", "started elapsedMs=1",
+            "released elapsedMs=1234567890123", "released elapsedMs=15010 extra",
+        )]
+        self.write_logs("retrace.log", (3600.001, prefix + "revoked reason=timeout elapsedMs=15001"),
+                        *events, (-1, prefix + "revoked reason=timeout elapsedMs=15001"))
+        logs = self.collect()["logs"]
+        self.assertEqual(logs["review_permits"], {"started": 1, "revoked": 14, "released": 5})
+        self.assertEqual(logs["review_revocations_by_reason"], {**dict.fromkeys(reasons, 1), "input": 2, "timeout": 2})
+        self.assertEqual(logs["review_turn_budget_exhaustions"], 1)
+        self.assertEqual(logs["review_release_elapsed_ms"], {"samples": 4, "at_least_15s": 2, "max": 15001})
+        self.assertEqual(logs["gaps"], ["malformed_event"])
+        self.assertNotIn("PrivateData", json.dumps(logs))
+
     def test_resource_usage_weights_app_cpu_and_reports_independent_measurements(self):
         self.create_resource_table()
         self.add_resource(5, sampled=15, average=20, peak=40, host=80, memory=None, drops=2)

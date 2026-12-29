@@ -144,6 +144,22 @@ def prioritise(app: dict, sample: dict) -> list[str]:
     return findings
 
 
+def review_observations(sample: dict) -> list[str]:
+    if sample["status"] != "ok":
+        return []
+    logs = sample.get("logs", {})
+    reasons = logs.get("review_revocations_by_reason", {})
+    observations = []
+    if logs.get("review_turn_budget_exhaustions"):
+        observations.append("review_turn_budget_exhausted")
+    if reasons.get("input") or reasons.get("liveSpeech"):
+        observations.append("review_revoked_for_input_or_live_speech")
+    if any(reasons.get(reason) for reason in health.REVIEW_REVOCATION_REASONS
+           if reason not in {"timeout", "input", "liveSpeech"}):
+        observations.append("review_revoked_for_other_reason")
+    return observations
+
+
 def _backlog_counts(counts: object) -> bool:
     return (isinstance(counts, dict) and counts.keys() == set(health.BACKLOG_KEYS)
             and all(type(n) is int and n >= 0 for n in counts.values()))
@@ -295,6 +311,7 @@ def observe(history: Path, trigger: advice.AdviceTrigger, check_auth: bool = Fal
         result = {
             "schema": VERSION, "observed_at": now, "interrupted_previous_check": interrupted,
             "checkout": checkout, "installed": bundle, "sample": sample, "investigate": findings,
+            "review_observations": review_observations(sample),
         }
         result["comparison"] = compare(previous, result, now_ms, prior)
         dated = sample.get("dated_backlog")
