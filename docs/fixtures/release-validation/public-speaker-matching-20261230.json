@@ -1,0 +1,196 @@
+{
+  "measured_local_date": "2026-12-30",
+  "source": "30a9d21599a9e63c68e93ecb753bd82f05c85973",
+  "experiment": "public_held_out_two_reference_speakers",
+  "profiles_enabled": 0,
+  "independent_reference_utterances": 6,
+  "automatic_use_approved": false,
+  "report_sha256": {
+    "studio": "0b7f742ee946ee4c41be480d8bbfc265eecfbde0b7cd5cf4fbcda3af395b48ce",
+    "studio-plus-phone": "af88eb6068058704a6ea11ac62c0bff24542cd55c1c5953fef435e96aa86c13a"
+  },
+  "runs": {
+    "studio": {
+      "routes_used_for_references": [
+        "studio"
+      ],
+      "reference_vector_counts": [
+        3,
+        3
+      ],
+      "results": {
+        "studio": {
+          "held_out_files": 29,
+          "eligible_enrolled": 13,
+          "unknown": 12,
+          "missing_timing_eligible_or_unknown": 0,
+          "rejected": 0,
+          "aggregate_issues": {
+            "nonfinite_aggregate_of_expected_shape": 9,
+            "independent_clean_embeddings_returned": 5
+          },
+          "at_0_65": {
+            "open_set_precision": "13/13",
+            "enrolled_recall": "13/13",
+            "supported_turn_recall": "13/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          },
+          "at_0_55": {
+            "open_set_precision": "13/13",
+            "enrolled_recall": "13/13",
+            "supported_turn_recall": "13/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          }
+        },
+        "simulated_8khz_mulaw": {
+          "held_out_files": 29,
+          "eligible_enrolled": 13,
+          "unknown": 12,
+          "missing_timing_eligible_or_unknown": 0,
+          "rejected": 0,
+          "aggregate_issues": {
+            "nonfinite_aggregate_of_expected_shape": 9,
+            "independent_clean_embeddings_returned": 5
+          },
+          "at_0_65": {
+            "open_set_precision": "3/3",
+            "enrolled_recall": "3/13",
+            "supported_turn_recall": "3/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          },
+          "at_0_55": {
+            "open_set_precision": "12/12",
+            "enrolled_recall": "12/13",
+            "supported_turn_recall": "12/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          }
+        },
+        "simulated_16kbps_opus": {
+          "held_out_files": 29,
+          "eligible_enrolled": 13,
+          "unknown": 12,
+          "missing_timing_eligible_or_unknown": 0,
+          "rejected": 0,
+          "aggregate_issues": {
+            "nonfinite_aggregate_of_expected_shape": 9,
+            "independent_clean_embeddings_returned": 5
+          },
+          "at_0_65": {
+            "open_set_precision": "12/12",
+            "enrolled_recall": "12/13",
+            "supported_turn_recall": "12/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          },
+          "at_0_55": {
+            "open_set_precision": "13/13",
+            "enrolled_recall": "13/13",
+            "supported_turn_recall": "13/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          }
+        }
+      }
+    },
+    "studio-plus-phone": {
+      "routes_used_for_references": [
+        "studio",
+        "simulated_8khz_mulaw"
+      ],
+      "reference_vector_counts": [
+        6,
+        6
+      ],
+      "results": {
+        "studio": {
+          "held_out_files": 29,
+          "eligible_enrolled": 13,
+          "unknown": 12,
+          "missing_timing_eligible_or_unknown": 0,
+          "rejected": 0,
+          "aggregate_issues": {
+            "nonfinite_aggregate_of_expected_shape": 9,
+            "independent_clean_embeddings_returned": 5
+          },
+          "at_0_65": {
+            "open_set_precision": "12/12",
+            "enrolled_recall": "12/13",
+            "supported_turn_recall": "12/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          },
+          "at_0_55": {
+            "open_set_precision": "13/13",
+            "enrolled_recall": "13/13",
+            "supported_turn_recall": "13/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          }
+        },
+        "simulated_8khz_mulaw": {
+          "held_out_files": 29,
+          "eligible_enrolled": 13,
+          "unknown": 12,
+          "missing_timing_eligible_or_unknown": 0,
+          "rejected": 0,
+          "aggregate_issues": {
+            "nonfinite_aggregate_of_expected_shape": 9,
+            "independent_clean_embeddings_returned": 5
+          },
+          "at_0_65": {
+            "open_set_precision": "12/12",
+            "enrolled_recall": "12/13",
+            "supported_turn_recall": "12/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          },
+          "at_0_55": {
+            "open_set_precision": "13/13",
+            "enrolled_recall": "13/13",
+            "supported_turn_recall": "13/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          }
+        },
+        "simulated_16kbps_opus": {
+          "held_out_files": 29,
+          "eligible_enrolled": 13,
+          "unknown": 12,
+          "missing_timing_eligible_or_unknown": 0,
+          "rejected": 0,
+          "aggregate_issues": {
+            "nonfinite_aggregate_of_expected_shape": 9,
+            "independent_clean_embeddings_returned": 5
+          },
+          "at_0_65": {
+            "open_set_precision": "12/12",
+            "enrolled_recall": "12/13",
+            "supported_turn_recall": "12/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          },
+          "at_0_55": {
+            "open_set_precision": "13/13",
+            "enrolled_recall": "13/13",
+            "supported_turn_recall": "13/13",
+            "unknown_false_claim_rate": "0/12",
+            "australian_leave_own_voice_out": "0/17"
+          }
+        }
+      }
+    }
+  },
+  "model": "pyannote/wespeaker-voxceleb-resnet34-LM",
+  "model_sha256": "366edf44f4c80889a3eb7a9d7bdf02c4aede3127f7dd15e274dcdb826b143c56",
+  "worker_source_sha256": "cf7e58f354a74131c64c8ac08424791944b21f7cb5d1cb9c647410d61003afe4",
+  "verified_outlook_matcher_sha256": "2132d1a32e5aad3301cc878a517fce95438f6f3bce4ccefcb2b85aa0bc705127",
+  "runtime_lock_sha256": "b1f63aa1023502223f90d11cb140bbd0ac2638b7ff984ca870dc606a6deb86ad",
+  "split_sha256": "d94f01f8d852a4b26200df1da055536b33de7b85755ac9dbc3890da3d990bf07",
+  "base_manifest_sha256": "f08870945d45b91a171f86baeb7edc5c04522a9c04c0025115fba74e92956670",
+  "primary_library_size": 2,
+  "held_out_unknown_voices": 2
+}

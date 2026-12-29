@@ -56,4 +56,20 @@ On the repaired worker, precision at 0.65 was 13/13 for studio, 3/3 for telephon
 
 Automatic naming remains disabled. With the high cut-off, ten of 13 eligible telephone clips lacked a correct identity. Two enrolled and two unseen speakers from one studio cannot establish the required 98% precision and 75% recall on real calls. Meeting the gate still requires a broader held-out population, physical input routes and a check of which names reach the saved words.
 
+## 30 December 2026 paired comparison
+
+The current worker reproduced the 7 December results on the companion Mac. The control used the original three studio samples for each person. A second experiment added a telephone simulation of each **reference** recording to that person's average. Each speaker still contributed only three independent readings. The two runs used the same model, matcher, thresholds and held-out audio. No personal voice samples or active profiles were used. [Aggregate results and fingerprints](../../docs/fixtures/release-validation/public-speaker-matching-20261230.json)
+
+| Held-out condition | Correct at 0.65 with studio references | Correct at 0.65 with paired references | Correct at 0.55 with paired references |
+|---|---:|---:|---:|
+| Studio | 13/13 | 12/13 | 13/13 |
+| Simulated 8 kHz telephone | 3/13 | 12/13 | 13/13 |
+| Simulated 16 kbps VoIP | 12/13 | 12/13 | 13/13 |
+
+With paired references, 12 of 12 claims at 0.65 were correct for each condition. At both thresholds there were zero false claims across 12 unfamiliar recordings and zero in the 17-recording leave-one-reader-out check per condition. For both reference sets the worker detected nine unusable aggregate vectors per condition. It recovered five through independent clean samples. Every eligible and unknown recording returned a timed turn, which can still be unnamed.
+
+The gain on telephone speech cost one studio match. Keep automatic naming disabled. Two enrolled voices and two unseen voices are too few to validate new profiles or the required 98% naming precision and 75% recall on real routes. Labels reaching the reader, Bluetooth calls and simultaneous speakers remain untested by this experiment.
+
+To reproduce, use the [paired evaluator](https://github.com/stuartsc/retrace/commit/30a9d21599a9e63c68e93ecb753bd82f05c85973) in the isolated worker runtime with the same verified media cache. Run once with `--enrolment-mode studio-plus-phone` and once with `--enrolment-mode studio`. Compare the enrolment counts and the held-out, model, worker and matcher fingerprints before comparing rates.
+
 The CSTR VCTK 0.92 corpus is credited to Junichi Yamagishi, Christophe Veaux and Kirsten MacDonald, University of Edinburgh, 2019, under CC BY 4.0. This experiment decodes, resamples and applies the two transport simulations. Published material contains only source metadata, test code and aggregate counts. [Corpus and attribution](https://doi.org/10.7488/ds/2645) · [Licence](https://creativecommons.org/licenses/by/4.0/)
