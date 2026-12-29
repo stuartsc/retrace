@@ -1023,6 +1023,10 @@ public actor AudioProcessingManager {
             activeAutomaticPermit = permit
             activeAutomaticKind = kind
             let wasDiverted = divertedPermit != nil
+            // A reserved selection may have advanced past a whole quiet page.
+            // Keep the chosen identity with this permit request, never on the
+            // shared reader where another call could consume it.
+            let reserved = !preferRecent && kind.isPacedTranscription && !recentRepair ? fresh : nil
             var retryDelay: Duration?
             var wasEmpty = false
             var readingQueue = true
@@ -1039,17 +1043,31 @@ public actor AudioProcessingManager {
                             row = repair
                         } else if kind.isFirstPass {
                             let deferred = deferredMediaIDs()
-                            let selection: AudioTranscriptionQueries.PendingAudioSelection = kind == .freshTranscription
-                                ? .fresh(excluding: deferred)
-                                : .firstPass(preferRecent: preferRecent, excluding: deferred, preferSpeech: preferSpeech)
+                            let selection: AudioTranscriptionQueries.PendingAudioSelection
+                            if let reserved {
+                                selection = .reservedFirstPass(id: reserved.id, excluding: deferred)
+                            } else if kind == .freshTranscription {
+                                selection = .fresh(excluding: deferred)
+                            } else {
+                                selection = .firstPass(preferRecent: preferRecent, excluding: deferred, preferSpeech: preferSpeech)
+                            }
                             let selected = try await queueReader.selectPendingAudio(selection)
                             guard let firstPass = selected else { return false }
+                            if let reserved {
+                                guard firstPass.id == reserved.id,
+                                      firstPass.source == reserved.source,
+                                      firstPass.startTimeMilliseconds == reserved.startTimeMilliseconds,
+                                      firstPass.endTimeMilliseconds == reserved.endTimeMilliseconds,
+                                      firstPass.audioPath == reserved.audioPath,
+                                      firstPass.audioSize == reserved.audioSize,
+                                      firstPass.hasSpeechPriority == reserved.hasSpeechPriority else { return false }
+                            }
                             if kind.isPacedTranscription {
                                 let current = try await queueReader.selectPendingAudio(.fresh(excluding: deferred))
                                 if current?.id == firstPass.id { return false }
                                 // Recheck the selected row itself. The reserved oldest turn
                                 // can have other, newer speech waiting behind it.
-                                if kind == .recentTranscription && !Self.isRecentFirstPass(firstPass) { return false }
+                                guard (kind == .recentTranscription) == Self.isRecentFirstPass(firstPass) else { return false }
                             }
                             row = firstPass
                         } else if let repair = try await nextUnownedRepair(queueReader) {

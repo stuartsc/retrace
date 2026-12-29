@@ -514,6 +514,34 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(remaining.first?.retainedFirstPass?.text, draft)
     }
 
+    func testReservedSpeechPermitNeverMovesToAnotherRecordingWhileWaiting() async throws {
+        let now = Date()
+        let first = try await seed(at: now.addingTimeInterval(-72 * 3_600))
+        let next = try await seed(at: now.addingTimeInterval(-8 * 60))
+        for minute in 3...5 { _ = try await seed(at: now.addingTimeInterval(Double(-minute * 60))) }
+        let governor = FreshnessTestGovernor()
+        let service = FreshnessTestTranscriber()
+        let run = start(service: service, governor: governor)
+        for _ in 0..<3 { await governor.grantOne() }
+        let waiting = await eventually { await governor.requestedKinds.count == 4 }
+        XCTAssertTrue(waiting)
+        let before = await governor.requestedKinds
+        XCTAssertEqual(before, [.recentTranscription, .recentTranscription, .recentTranscription, .overdueTranscription])
+        // Simulate an independent deletion while the worker waits. The only
+        // remaining recording is recent and must get its own budget.
+        try await queries.deleteTranscription(id: first)
+        await governor.grantOne()
+        let requestedAgain = await eventually { await governor.requestedKinds.count >= 5 }
+        let after = await governor.requestedKinds
+        let pending = try await queries.getUntranscribedBatches(limit: 10)
+        let calls = await service.callCount
+        await stop(run)
+        XCTAssertTrue(requestedAgain)
+        XCTAssertEqual(after.last, .recentTranscription)
+        XCTAssertEqual(pending.map(\.id), [next])
+        XCTAssertEqual(calls, 3, "An old permit cannot be reused to run a newer recording")
+    }
+
     func testOlderSpeechProgressesBeforeQuietRowsAndQuietStillGetsATurn() async throws {
         let now = Date()
         let quiet = try await seed(at: now.addingTimeInterval(-96 * 3_600))

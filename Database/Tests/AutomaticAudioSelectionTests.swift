@@ -62,6 +62,139 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures WHERE transcript_status='pending'"), 1102)
     }
 
+    func testReservedSpeechTurnRecoversThePastDayAndStillAdvancesThroughHistory() async throws {
+        let start = Schema.dateToTimestamp(now.addingTimeInterval(-5 * 86_400))
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM quiet WHERE i<207306)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(start),\(start)+10,'microphone','audio/batch_quiet_'||i,'pending',
+                   CASE WHEN i=700 THEN NULL ELSE 'pending_low_energy_v1' END FROM quiet
+            """)
+        let older = try scalar("SELECT id FROM audio_captures WHERE audio_path='audio/batch_quiet_700'")
+        let lastTiedSpeech = try await seed(at: Schema.timestampToDate(start))
+        let recovery = try await seed(at: now.addingTimeInterval(-23 * 3_600))
+        let newer = try await seed(at: now.addingTimeInterval(-18 * 3_600))
+        _ = try await seed(at: now.addingTimeInterval(-600))
+        let recentSpeech = try await seed(at: now.addingTimeInterval(-180))
+        let live = try await seed(at: now.addingTimeInterval(-70))
+        let recent = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+        XCTAssertEqual(recent?.id, live)
+        let noFresh = try await queries.getFirstPassPendingBatch(now: now, excluding: [live], preferSpeech: true)
+        XCTAssertEqual(noFresh?.id, recentSpeech)
+
+        let cancelledPermit = BackgroundProcessingPermit(threadCount: 1)
+        cancelledPermit.cancellation.cancel()
+        do {
+            _ = try await BackgroundProcessingContext.$permit.withValue(cancelledPermit) {
+                try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+            }
+            XCTFail("A cancelled permit must leave both speech pages unread")
+        } catch is CancellationError {}
+
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+        let selected = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        XCTAssertEqual(selected?.id, recovery, "A deep quiet queue must not hide yesterday's oldest speech-like batch")
+        let steps = trace.entries.reduce(0) { $0 + $1.steps }
+        print("RESERVED_SPEECH_QUERY_VM_STEPS \(steps)")
+        XCTAssertLessThan(steps, 40_000, "Both speech reads must page through the status index")
+        for entry in trace.entries where entry.sql.contains("audio_captures") {
+            let plans = try plan(entry.sql)
+            XCTAssertTrue(plans.contains { $0.contains("idx_audio_captures_transcript_status") })
+            XCTAssertFalse(plans.contains { $0.contains("TEMP B-TREE") })
+        }
+
+        let admitted = try await queries.selectPendingAudio(.reservedFirstPass(id: recovery, excluding: []))
+        XCTAssertEqual(admitted?.id, recovery, "The admission reread must keep the recovery batch")
+        let deferred = try await queries.selectPendingAudio(.reservedFirstPass(id: recovery, excluding: [recovery]))
+        XCTAssertNil(deferred, "An admission reread must respect newly deferred work")
+        try await queries.deleteTranscription(id: recovery)
+        let historyTrace = AutomaticAudioSQLTrace()
+        beginTracing(historyTrace)
+        let oldestSpeech = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        XCTAssertEqual(oldestSpeech?.id, Int64(older), "The historical sweep must continue after serving recovery")
+        let historySteps = historyTrace.entries.reduce(0) { $0 + $1.steps }
+        print("TIED_HISTORY_SPEECH_QUERY_VM_STEPS \(historySteps)")
+        XCTAssertLessThan(historySteps, 20_000, "A timestamp tie must seek by row ID")
+        let historyPlans = try historyTrace.entries.flatMap { try plan($0.sql) }
+        XCTAssertTrue(historyPlans.contains { $0.contains("rowid>?") }, "The index must seek inside a timestamp tie")
+        try await queries.deleteTranscription(id: Int64(older))
+        let nextRecovery = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        XCTAssertEqual(nextRecovery?.id, newer)
+
+        var lastHistorical: Int64?
+        for _ in 0..<410 {
+            let next = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+            if next?.id == lastTiedSpeech {
+                lastHistorical = next?.id
+                break
+            }
+        }
+        XCTAssertEqual(lastHistorical, lastTiedSpeech, "The historical sweep must reach the end of the timestamp tie")
+
+        let quietTurn = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now)
+        XCTAssertEqual(quietTurn?.startTimeMilliseconds, start)
+        let quiet = try XCTUnwrap(quietTurn)
+        let quietAdmission = try await queries.selectPendingAudio(.reservedFirstPass(id: quiet.id, excluding: []))
+        XCTAssertEqual(quietAdmission?.id, quiet.id, "A reserved quiet batch also remains eligible for admission")
+        XCTAssertFalse(quiet.hasSpeechPriority)
+    }
+
+    func testRecoveryPagesPastEqualTimeQuietRowsAndRevalidatesPrivacyAndExclusions() async throws {
+        let start = Schema.dateToTimestamp(now.addingTimeInterval(-85_800))
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM quiet WHERE i<4096)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(start - 86_400_000),\(start - 86_399_990),'microphone','audio/batch_old_'||i,'pending',
+                   'pending_low_energy_v1' FROM quiet
+            UNION ALL
+            SELECT '',\(start),\(start + 10),'microphone','audio/batch_quiet_'||i,'pending',
+                   'pending_low_energy_v1' FROM quiet WHERE i <= 512
+            """)
+        let nonBatch = try await seed(at: now.addingTimeInterval(-85_800), path: "audio/segment.m4a")
+        let tied = try await seed(at: now.addingTimeInterval(-85_800))
+        let eligible = try await seed(at: now.addingTimeInterval(-85_800))
+        let held = try await seed(at: now.addingTimeInterval(-15))
+        let future = try await seed(at: now.addingTimeInterval(10))
+        let hold = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: hold, clickedAt: now)
+        _ = try await database.prepareAudioPrivacyMedia(id: hold)
+        _ = try await database.confirmAudioPrivacyHold(id: hold)
+
+        let firstPage = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        XCTAssertEqual(firstPage?.startTimeMilliseconds, start - 86_400_000)
+        let nextPage = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now,
+            excluding: [tied], preferSpeech: true)
+        XCTAssertEqual(nextPage?.id, eligible)
+
+        let tieHold = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: tieHold, clickedAt: now.addingTimeInterval(-85_790))
+        let blockedAdmission = try await queries.selectPendingAudio(.reservedFirstPass(id: eligible, excluding: []))
+        XCTAssertNil(blockedAdmission, "The admission reread must obey newly committed privacy holds")
+        let unreadyHold = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        XCTAssertNil(unreadyHold, "A hold without media coverage suspends automatic selection")
+        _ = try await database.prepareAudioPrivacyMedia(id: tieHold)
+        let blocked = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        XCTAssertEqual(blocked?.id, firstPage?.id, "A newly held selection and future-dated audio cannot win recovery")
+        XCTAssertNotEqual(blocked?.id, nonBatch)
+        XCTAssertNotEqual(blocked?.id, held)
+
+        let inserted = try await seed(at: now.addingTimeInterval(-86_395))
+        let endOfSweep = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        XCTAssertEqual(endOfSweep?.id, firstPage?.id)
+        let newSweep = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        XCTAssertEqual(newSweep?.id, inserted, "A new sweep can see a late insertion before the old cursor")
+        let beforeInsertion = try await queries.getFirstPassPendingBatch(preferRecent: false,
+            now: now.addingTimeInterval(-86_400), preferSpeech: true)
+        XCTAssertEqual(beforeInsertion?.id, firstPage?.id, "A backwards clock excludes future-dated recovery rows")
+        let afterExpiry = try await queries.getFirstPassPendingBatch(preferRecent: false,
+            now: now.addingTimeInterval(650), preferSpeech: true)
+        XCTAssertEqual(afterExpiry?.id, future, "The recovery window ages forward and admits newly current rows")
+    }
+
     func testRecentRepairCursorDoesNotPromoteAncientOrFutureWorkToRecent() async throws {
         let old = try await seed(at: now.addingTimeInterval(-90_000), status: "needs_repair")
         let current = try await seed(at: now.addingTimeInterval(-100), status: "needs_repair")

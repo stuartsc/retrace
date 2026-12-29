@@ -1734,6 +1734,7 @@ public actor AudioTranscriptionQueries {
     public enum PendingAudioSelection: Sendable {
         case fresh(excluding: [Int64])
         case firstPass(preferRecent: Bool, excluding: [Int64], preferSpeech: Bool)
+        case reservedFirstPass(id: Int64, excluding: [Int64])
         case speech(excluding: [Int64])
         case oldestRepair(after: (startTimeMilliseconds: Int64, id: Int64)?)
         case recentRepair(before: (startTimeMilliseconds: Int64, id: Int64)?, now: Date)
@@ -1748,6 +1749,8 @@ public actor AudioTranscriptionQueries {
                 return try getFreshPendingBatch(excluding: excluding)
             case let .firstPass(preferRecent, excluding, preferSpeech):
                 return try getFirstPassPendingBatch(preferRecent: preferRecent, excluding: excluding, preferSpeech: preferSpeech)
+            case let .reservedFirstPass(id, excluding):
+                return try selectAutomaticBatch(status: "pending", newestFirst: false, matching: id, excluding: excluding)
             case let .speech(excluding):
                 return try getSpeechPendingBatch(excluding: excluding)
             case let .oldestRepair(after):
@@ -1814,58 +1817,117 @@ public actor AudioTranscriptionQueries {
                                          excluding ids: [Int64] = [], preferSpeech: Bool = false) throws -> UntranscribedBatch? {
         if preferRecent {
             if let fresh = try getFreshPendingBatch(now: now, excluding: ids) { return fresh }
-            let lower = now.addingTimeInterval(-24 * 60 * 60).timeIntervalSince1970 * 1_000
-            let upper = now.timeIntervalSince1970 * 1_000
-            guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
-                throw DatabaseError.queryExecutionFailed("First-pass audio selection requires a representable clock")
-            }
+            let range = try firstPassDay(at: now)
             if let recent = try selectAutomaticBatch(status: "pending", newestFirst: true,
-                timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true, excluding: ids) {
+                timeRange: range, excludeLowEnergy: true, excluding: ids) {
                 return recent
             }
         }
-        if preferSpeech, let speech = try oldestSpeechPage(excluding: ids) { return speech }
+        if preferSpeech {
+            if preferRecent {
+                if let speech = try oldestSpeechPage(excluding: ids) { return speech }
+            } else if let speech = try reservedSpeechPage(in: firstPassDay(at: now), excluding: ids) {
+                return speech
+            }
+        }
         return try selectAutomaticBatch(status: "pending", newestFirst: false, excluding: ids)
     }
 
-    private var speechCursor: (startTimeMilliseconds: Int64, id: Int64)?
+    private typealias PendingAudioKey = (start: Int64, id: Int64)
 
-    /// Seek one bounded page of keys. The privacy-filtered read below is the
-    /// only source of recordings. Keep the cursor on a hit until admission.
+    private var speechCursor: PendingAudioKey?
+    private var recoverySpeechCursor: PendingAudioKey?
+    private var recoverySpeechUpper: Int64?
+
+    private func firstPassDay(at now: Date) throws -> (lower: Int64, upper: Int64) {
+        let lower = now.addingTimeInterval(-86_400).timeIntervalSince1970 * 1_000
+        let upper = now.timeIntervalSince1970 * 1_000
+        guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
+            throw DatabaseError.queryExecutionFailed("First-pass audio selection requires a representable clock")
+        }
+        return (Int64(lower), Int64(upper))
+    }
+
+    /// Keep the page position when a match still needs admission.
     private func oldestSpeechPage(excluding ids: [Int64]) throws -> UntranscribedBatch? {
-        let after = speechCursor
-        // Release the seek statement's read transaction before preparing the
-        // privacy-filtered query. A stepped SELECT may predate a new hold.
-        let last = try speechPageEnd(after: after)
-        let row = try selectAutomaticBatch(status: "pending", newestFirst: false, excludeLowEnergy: true,
-            after: after, through: last, excluding: ids)
-        if row == nil { speechCursor = last }
+        let (row, next) = try speechPage(after: speechCursor, excluding: ids)
+        if row == nil { speechCursor = next }
         return row
     }
 
-    private func speechPageEnd(after: (startTimeMilliseconds: Int64, id: Int64)?) throws
-        -> (startTimeMilliseconds: Int64, id: Int64)? {
-        let seek = after == nil ? "" : "AND start_time >= ?1 AND (start_time,id) > (?1,?2)"
-        let sql = """
-            SELECT start_time,id FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
-            WHERE transcript_status='pending' \(seek)
-            ORDER BY start_time,id LIMIT 1 OFFSET 511
-            """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw DatabaseError.queryPreparationFailed("Unable to seek pending audio")
+    private func reservedSpeechPage(in range: (lower: Int64, upper: Int64),
+                                    excluding ids: [Int64]) throws -> UntranscribedBatch? {
+        try BackgroundProcessingContext.checkCancellation()
+        if let previousUpper = recoverySpeechUpper, range.upper < previousUpper {
+            recoverySpeechCursor = nil
         }
+        recoverySpeechUpper = range.upper
+        if let historical = try oldestSpeechPage(excluding: ids) { return historical }
+        let after = recoverySpeechCursor.flatMap { $0.start >= range.lower ? $0 : nil }
+        let (row, next) = try speechPage(after: after, in: range, excluding: ids)
+        recoverySpeechCursor = row == nil ? next : after
+        return row
+    }
+
+    private static let speechPageLimit = 512
+
+    /// Page by indexed raw keys first, then look up visible batch rows. Separate
+    /// same-time and later-time seeks keep even a long run of tied timestamps bounded.
+    private func speechPage(after: PendingAudioKey?, in range: (lower: Int64, upper: Int64)? = nil,
+                            excluding ids: [Int64]) throws -> (UntranscribedBatch?, PendingAudioKey?) {
+        try BackgroundProcessingContext.checkCancellation()
+        guard ids.count <= 256 else { throw DatabaseError.queryExecutionFailed("Too many deferred audio rows") }
+        let rawKeys = """
+            SELECT id AS page_id, start_time AS page_start
+            FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
+            WHERE transcript_status = 'pending'
+            """
+        let window = range == nil ? "" : "AND start_time BETWEEN :lower AND :upper"
+        let page = after == nil
+            ? "\(rawKeys) \(window)"
+            : """
+                \(rawKeys) AND start_time = :afterStart AND id > :afterID \(window)
+                UNION ALL
+                \(rawKeys) AND start_time > :afterStart \(window)
+                """
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let sql = """
+            SELECT \(Self.automaticBatchColumns), page_start, page_id
+            FROM (\(page) ORDER BY page_start, page_id LIMIT \(Self.speechPageLimit)) AS page
+            LEFT JOIN audio_captures ON id = page_id
+                AND COALESCE(quality_flags, '') != :lowEnergy
+                AND audio_path LIKE '%batch_%'
+                \(ids.isEmpty ? "" : "AND id NOT IN (\(placeholders))")
+            ORDER BY page_start, page_id
+            """
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(statement) }
         if let after {
-            sqlite3_bind_int64(statement, 1, after.startTimeMilliseconds)
-            sqlite3_bind_int64(statement, 2, after.id)
+            sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":afterStart"), after.start)
+            sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":afterID"), after.id)
         }
-        let code = sqlite3_step(statement)
-        guard code == SQLITE_ROW || code == SQLITE_DONE else {
-            throw DatabaseError.queryExecutionFailed("Unable to page pending audio")
+        if let range {
+            sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":lower"), range.lower)
+            sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":upper"), range.upper)
         }
-        return code == SQLITE_ROW
-            ? (sqlite3_column_int64(statement, 0), sqlite3_column_int64(statement, 1)) : nil
+        sqlite3_bind_text(statement, sqlite3_bind_parameter_index(statement, ":lowEnergy"),
+            AudioPreparationMetadata.lowEnergyPending, -1, SQLITE_TRANSIENT)
+        let firstExcluded = sqlite3_bind_parameter_count(statement) - Int32(ids.count) + 1
+        for (offset, id) in ids.enumerated() { sqlite3_bind_int64(statement, firstExcluded + Int32(offset), id) }
+        var last: PendingAudioKey?
+        for _ in 0..<Self.speechPageLimit {
+            let code = sqlite3_step(statement)
+            try BackgroundProcessingContext.checkCancellation()
+            if code == SQLITE_DONE { return (nil, nil) }
+            guard code == SQLITE_ROW else {
+                throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            if sqlite3_column_type(statement, 0) != SQLITE_NULL {
+                return (Self.automaticBatch(from: statement), nil)
+            }
+            last = (sqlite3_column_int64(statement, 12), sqlite3_column_int64(statement, 13))
+        }
+        return (nil, last)
     }
 
     /// Heavy repair owns a separate quiet-time admission; first-pass recordings
@@ -1941,33 +2003,27 @@ public actor AudioTranscriptionQueries {
                                      excludeLowEnergy: Bool = false,
                                      after: (startTimeMilliseconds: Int64, id: Int64)? = nil,
                                      before: (startTimeMilliseconds: Int64, id: Int64)? = nil,
-                                     through: (startTimeMilliseconds: Int64, id: Int64)? = nil,
+                                     matching id: Int64? = nil,
                                      excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
         try Task.checkCancellation()
         guard ids.count <= 256 else { throw DatabaseError.queryExecutionFailed("Too many deferred audio rows") }
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         let order = newestFirst ? "DESC" : "ASC"
         let sql = """
-            SELECT id, start_time, end_time, source, audio_path, audio_size,
-                   transcript_status = 'needs_repair' AND
-                   instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0,
-                   text, detected_language, CASE WHEN quality_flags = '\(AudioPreparationMetadata.windowedExcerpt)' THEN text END,
-                   transcript_status='needs_repair',
-                   transcript_status='pending' AND COALESCE(quality_flags, '') != '\(AudioPreparationMetadata.lowEnergyPending)'
-            FROM audio_captures
+            SELECT \(Self.automaticBatchColumns) FROM audio_captures
             WHERE transcript_status = ?
             \(timeRange == nil ? "" : "AND start_time BETWEEN ? AND ?")
             \(excludeLowEnergy ? "AND COALESCE(quality_flags, '') != ?" : "")
             \(after == nil ? "" : "AND start_time >= ? AND (start_time > ? OR id > ?)")
             \(before == nil ? "" : "AND start_time <= ? AND (start_time < ? OR id < ?)")
-            \(through == nil ? "" : "AND start_time <= ? AND (start_time,id) <= (?,?)")
+            \(id == nil ? "" : "AND id = ?")
             \(ids.isEmpty ? "" : "AND id NOT IN (\(placeholders))")
             AND audio_path IS NOT NULL
             AND audio_path LIKE '%batch_%'
             ORDER BY start_time \(order), id \(order)
             LIMIT 1;
             """
-        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, statusIndex: true)
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, statusIndex: id == nil)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_text(statement, 1, status, -1, SQLITE_TRANSIENT)
         if let timeRange {
@@ -1990,11 +2046,7 @@ public actor AudioTranscriptionQueries {
             sqlite3_bind_int64(statement, index + 2, before.id)
         }
         let firstExcluded = sqlite3_bind_parameter_count(statement) - Int32(ids.count) + 1
-        if let through {
-            sqlite3_bind_int64(statement, firstExcluded - 3, through.startTimeMilliseconds)
-            sqlite3_bind_int64(statement, firstExcluded - 2, through.startTimeMilliseconds)
-            sqlite3_bind_int64(statement, firstExcluded - 1, through.id)
-        }
+        if let id { sqlite3_bind_int64(statement, firstExcluded - 1, id) }
         for (offset, id) in ids.enumerated() { sqlite3_bind_int64(statement, firstExcluded + Int32(offset), id) }
         let result = sqlite3_step(statement)
         try Task.checkCancellation()
@@ -2002,6 +2054,19 @@ public actor AudioTranscriptionQueries {
         guard result == SQLITE_ROW else {
             throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
         }
+        return Self.automaticBatch(from: statement)
+    }
+
+    private static let automaticBatchColumns = """
+        id, start_time, end_time, source, audio_path, audio_size,
+        transcript_status = 'needs_repair' AND
+        instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0,
+        text, detected_language, CASE WHEN quality_flags = '\(AudioPreparationMetadata.windowedExcerpt)' THEN text END,
+        transcript_status = 'needs_repair',
+        transcript_status = 'pending' AND COALESCE(quality_flags, '') != '\(AudioPreparationMetadata.lowEnergyPending)'
+        """
+
+    private static func automaticBatch(from statement: OpaquePointer) -> UntranscribedBatch {
         let start = sqlite3_column_int64(statement, 1)
         let end = sqlite3_column_int64(statement, 2)
         return UntranscribedBatch(
