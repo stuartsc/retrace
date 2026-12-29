@@ -34,6 +34,24 @@ def dated_sample(now_ms, pending=4, repair=2, **dated):
             "dated_backlog": {"as_of_ms": now_ms, "before_observation": backlog(pending, repair), **dated}}
 
 
+def review_samples():
+    first = dated_sample(100250)
+    second = dated_sample(120750, relative_to_previous={
+        "as_of_ms": 100250, "before_observation": backlog(4, 2),
+        "at_or_after_observation": backlog(0, 0),
+    })
+    earlier = {}
+    for source in cycle.health.SOURCES:
+        counts = dict.fromkeys(cycle.health.METRICS, 0)
+        counts.update(recordings=8, words=5, quality_checked=2, words_awaiting_quality=3,
+                      context_requested=1, context_outstanding=1)
+        first["sources"][source] = {"last_recording_end_age_seconds": 4,
+                                    "windows": {k: counts.copy() for k in cycle.health.WINDOWS}}
+        earlier[source] = {k: counts.copy() for k in cycle.health.WINDOWS}
+    second["previous_review_windows"] = {"as_of_ms": 100250, "sources": earlier}
+    return first, second
+
+
 class CycleTests(unittest.TestCase):
     def setUp(self):
         scratch = TemporaryDirectory()
@@ -234,6 +252,68 @@ class CycleTests(unittest.TestCase):
             "current_older_rows": backlog(2, 3), "current_rows_from_prior_observation": backlog(2, 1),
             "older_net_status_change": backlog(-2, 1),
         })
+
+    def test_fixed_windows_distinguish_checks_from_promotion_and_arrivals(self):
+        first, second = review_samples()
+        for counts in second["previous_review_windows"]["sources"]["microphone"].values():
+            counts.update(quality_checked=4, words_awaiting_quality=1, context_checked=1,
+                          context_outstanding=0, quality_promoted=1)
+        # The new rolling hour is empty. That alone cannot show completed reviews.
+        self.observe(first, now=100.250)
+        result = self.observe(second, now=120.750)
+        self.assertNotIn("previous_review_windows", result["sample"])
+        change = result["comparison"]["review_windows"]
+        self.assertEqual(change["as_of_ms"], 100250)
+        for label in cycle.health.WINDOWS:
+            mic = change["net_change"]["microphone"][label]
+            self.assertEqual(mic["recordings"], 0)
+            self.assertEqual(mic["words_awaiting_quality"], -2)
+            self.assertEqual(mic["quality_checked"], 2)
+            self.assertEqual(mic["context_requested"], 0)
+            self.assertEqual(mic["context_outstanding"], -1)
+            self.assertEqual(mic["context_checked"], 1)
+            self.assertEqual(mic["quality_promoted"], 1)
+            self.assertEqual(mic["context_promoted"], 0)
+            self.assertFalse(any(change["net_change"]["system"][label].values()))
+
+    def test_invalid_review_counts_do_not_invalidate_backlog_or_publish_a_delta(self):
+        for kind in ("stamp", "missing", "negative", "boolean", "excess", "request", "words", "nested", "unexpected"):
+            with self.subTest(kind=kind):
+                first, second = review_samples()
+                prior = first["sources"]["system"]["windows"]["15m"]
+                fixed = second["previous_review_windows"]
+                day = fixed["sources"]["microphone"]["24h"]
+                if kind == "stamp":
+                    fixed["as_of_ms"] += 1
+                elif kind == "missing":
+                    del prior["quality_checked"]
+                elif kind == "negative":
+                    day["quality_promoted"] = -1
+                elif kind == "boolean":
+                    prior["quality_checked"] = True
+                elif kind == "excess":
+                    day["context_checked"] = 9
+                elif kind == "request":
+                    day["context_outstanding"] = 2
+                elif kind == "words":
+                    day["words_awaiting_quality"] = 6
+                elif kind == "nested":
+                    prior["recordings"] = 9
+                else:
+                    prior["unexpected"] = "do not echo"
+                self.observe(first, now=100.250)
+                result = self.observe(second, now=120.750)
+                self.assertIn("dated_backlog", result["comparison"])
+                self.assertNotIn("review_windows", result["comparison"])
+                self.assertNotIn("previous_review_windows", result["sample"])
+                self.assertNotIn("do not echo", json.dumps(result))
+
+    def test_fixed_windows_cannot_cross_installations(self):
+        first, second = review_samples()
+        self.observe(first, now=100.250)
+        result = self.observe(second, now=120.750, app={**RUNNING, "bundle_version": "changed"})
+        self.assertEqual(result["comparison"], {"status": "no_comparable_sample"})
+        self.assertNotIn("previous_review_windows", result["sample"])
 
     def test_dated_comparison_withholds_unreliable_boundaries(self):
         for kind in ("missing", "malformed", "invalid_boundary", "interrupted", "too_old", "clock_reversed",

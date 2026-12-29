@@ -75,6 +75,25 @@ reclassification, backdated rows and deletions. Completed transcriptions require
 separate evidence. Without a valid prior baseline, the next valid check supplies
 one for a later comparison.
 
+On the same pair of observations, `comparison.review_windows` measures the
+net change in each source's 15-minute, one-hour and 24-hour counts. All six
+intervals end at the **previous** observation. The new read uses the same
+transaction as the current windows. It may use up to 400 ms within the
+overall limit and leaves 1.2 seconds for logs plus the separate privacy
+check allowance. A slow reread drops only the optional comparison. Read
+`net_change.microphone.24h` for the earlier day's microphone activity.
+Use `quality_checked` and `context_checked` for saved review evidence, and
+`quality_promoted` and `context_promoted` for saved later-pass words. A check
+can leave the original words intact. A change in pass number can also move
+a group from one category to another.
+
+Each figure is a difference in totals. New recordings dated after the
+cutoff are excluded. Late writes, deletions or corrected times inside that
+period can still change group membership. Check `recordings`, `words` and
+the pending counts before attributing an improvement to a worker. Invalid or
+missing evidence withholds this comparison. No recording IDs or words appear
+in the report.
+
 For a one-off breakdown of the pending queue, run:
 
 ```sh

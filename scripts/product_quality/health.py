@@ -34,6 +34,8 @@ METRICS = (
 )
 TOTAL_BUDGET_SECONDS = 3.0
 SQL_LOCK_WAIT_SECONDS = 0.20
+COMPARISON_BUDGET_SECONDS = 0.40
+LOG_RESERVE_SECONDS = 1.2
 MIN_UNIX_SECONDS = -62_135_596_800
 MAX_UNIX_SECONDS = 253_402_300_799
 BACKLOG_COMPARISON_SECONDS = 86_400
@@ -678,6 +680,59 @@ def _read_review_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -
     return {"status": "ok", "sources": sources}
 
 
+def _read_window_sources(db: sqlite3.Connection, as_of_ms: int, deadline: float) -> dict:
+    sources = {
+        source: {
+            "latest_age_seconds": None,
+            "last_recording_end_age_seconds": None,
+            "windows": {label: dict.fromkeys(METRICS, 0) for label in WINDOWS},
+        }
+        for source in SOURCES
+    }
+    _check_deadline(deadline)
+    parameters = {
+        "now": as_of_ms,
+        "quarter": as_of_ms - WINDOWS["15m"] * 1000,
+        "hour": as_of_ms - WINDOWS["1h"] * 1000,
+        "day": as_of_ms - WINDOWS["24h"] * 1000,
+    }
+    for source, label, latest, saved_end, *counts in db.execute(WINDOW_QUERY, parameters):
+        sources[source]["windows"][label] = dict(zip(METRICS, (count or 0 for count in counts)))
+        if label == "24h":
+            sources[source]["latest_age_seconds"] = (as_of_ms - latest) / 1000
+            if saved_end is not None:
+                sources[source]["last_recording_end_age_seconds"] = (as_of_ms - saved_end) / 1000
+    return sources
+
+
+def _previous_review_windows(db: sqlite3.Connection, prior: int, deadline: float) -> dict | None:
+    """Drop an expensive comparison before sacrificing the current sample or privacy check."""
+    start = time.monotonic()
+    limit = min(start + COMPARISON_BUDGET_SECONDS, deadline - LOG_RESERVE_SECONDS)
+    if start >= limit:
+        return None
+    interrupted = False
+
+    def stop() -> int:
+        nonlocal interrupted
+        interrupted = time.monotonic() >= limit
+        return int(interrupted)
+
+    db.set_progress_handler(stop, 1000)
+    try:
+        earlier = _read_window_sources(db, prior, limit)
+        _check_deadline(limit)
+    except _DeadlineExceeded:
+        return None
+    except sqlite3.OperationalError:
+        if interrupted:
+            return None
+        raise
+    finally:
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+    return {"as_of_ms": prior, "sources": {key: data["windows"] for key, data in earlier.items()}}
+
+
 def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only: bool = False,
                    prior_as_of_ms: int | None = None, profile_pending: bool = False,
                    profile_repairs: bool = False, profile_reviews: bool = False) -> dict:
@@ -729,27 +784,7 @@ def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only
 
             db.create_function("retrace_batch_start", 1, check_batch_start, deterministic=True)
             return _read_review_profile(db, now_ms, deadline)
-        sources = {
-            source: {
-                "latest_age_seconds": None,
-                "last_recording_end_age_seconds": None,
-                "windows": {label: dict.fromkeys(METRICS, 0) for label in WINDOWS},
-            }
-            for source in SOURCES
-        }
-        _check_deadline(deadline)
-        parameters = {
-            "now": now_ms,
-            "quarter": now_ms - WINDOWS["15m"] * 1000,
-            "hour": now_ms - WINDOWS["1h"] * 1000,
-            "day": now_ms - WINDOWS["24h"] * 1000,
-        }
-        for source, label, latest, saved_end, *counts in db.execute(WINDOW_QUERY, parameters):
-            sources[source]["windows"][label] = dict(zip(METRICS, (count or 0 for count in counts)))
-            if label == "24h":
-                sources[source]["latest_age_seconds"] = (now_ms - latest) / 1000
-                if saved_end is not None:
-                    sources[source]["last_recording_end_age_seconds"] = (now_ms - saved_end) / 1000
+        sources = _read_window_sources(db, now_ms, deadline)
 
         _check_deadline(deadline)
         backlog = dict.fromkeys(BACKLOG_KEYS, 0)
@@ -772,14 +807,21 @@ def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only
         _check_deadline(deadline)
         ages = [item["latest_age_seconds"] for item in sources.values()
                 if item["latest_age_seconds"] is not None]
-        return {
+        result = {
             "status": "ok",
             "latest_age_seconds": min(ages, default=None),
             "sources": sources,
             "global_backlog": backlog,
             "dated_backlog": dated_backlog,
-            "resource_usage": _read_resource_usage(db, parameters["hour"], now_ms, deadline),
+            "resource_usage": _read_resource_usage(db, now_ms - WINDOWS["1h"] * 1000, now_ms, deadline),
         }
+        if prior_as_of_ms is not None:
+            # Read current receipts for recording rows inside the earlier windows.
+            earlier = _previous_review_windows(db, prior_as_of_ms, deadline)
+            _check_deadline(deadline)
+            if earlier is not None:
+                result["previous_review_windows"] = earlier
+        return result
 
 
 # Retrace's file logger uses an ISO timestamp, level, category and file:line.

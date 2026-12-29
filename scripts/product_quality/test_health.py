@@ -95,14 +95,94 @@ class HealthTests(unittest.TestCase):
             with patch.object(health, "_has_words", side_effect=change_status):
                 result = self.collect(prior_as_of_ms=(NOW - 10) * 1000)
             self.assertEqual(result["sources"]["microphone"]["windows"]["1h"]["other_pending"], 1)
+            self.assertEqual(result["previous_review_windows"]["sources"]["microphone"]["1h"]["other_pending"], 1)
             self.assertEqual(result["dated_backlog"]["relative_to_previous"]["before_observation"],
                              {"pending_rows": 1, "needs_repair_rows": 0})
             self.assertEqual(self.collect()["global_backlog"]["pending_rows"], 0)
 
     def test_invalid_prior_dates_never_split_the_backlog(self):
-        for boundary in (True, "1", NOW * 1000, (NOW + 1) * 1000, (NOW - 86_401) * 1000):
+        for boundary in (None, True, "1", NOW * 1000, (NOW + 1) * 1000, (NOW - 86_401) * 1000):
             with self.subTest(boundary=boundary):
-                self.assertNotIn("relative_to_previous", self.collect(prior_as_of_ms=boundary)["dated_backlog"])
+                result = self.collect(prior_as_of_ms=boundary)
+                self.assertNotIn("relative_to_previous", result["dated_backlog"])
+                self.assertNotIn("previous_review_windows", result)
+
+    def test_previous_review_windows_keep_exact_bounds_and_report_current_receipts(self):
+        prior = (NOW - 30) * 1000
+        self.add(930, batch="fixed quarter", flags="word_review_v2,context_requested_v1")
+        self.add(3630, source="system", batch="fixed hour")
+        self.add(86430, batch="fixed day")
+        self.add(86430, batch="outside fixed day")
+        self.add(30, batch="at observation")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE audio_captures SET start_time=start_time-1 WHERE batch_audio_path=?",
+                       ("outside fixed day",))
+        before = health._collect(self.database, self.logs, now=NOW - 30)
+        self.add(30, batch="later arrival", stage=3)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE audio_captures SET start_time=start_time+1 WHERE batch_audio_path=?",
+                       ("later arrival",))
+            db.execute("UPDATE audio_captures SET transcription_pass=3 WHERE batch_audio_path=?", ("fixed quarter",))
+            db.execute("UPDATE audio_captures SET transcription_pass=2 WHERE batch_audio_path=?", ("fixed hour",))
+
+        result = self.collect(prior_as_of_ms=prior)
+        expected = {source: data["windows"] for source, data in before["sources"].items()}
+        self.assertEqual([counts["recordings"] for counts in expected["microphone"].values()], [2, 2, 3])
+        self.assertEqual([counts["recordings"] for counts in expected["system"].values()], [0, 1, 1])
+        for counts in expected["microphone"].values():
+            self.assertEqual(counts["context_outstanding"], 1)
+            counts.update(context_checked=1, context_outstanding=0, context_promoted=1)
+        for label in ("1h", "24h"):
+            counts = expected["system"][label]
+            self.assertEqual(counts["words_awaiting_quality"], 1)
+            counts.update(quality_checked=1, words_awaiting_quality=0, quality_promoted=1)
+        fixed = result["previous_review_windows"]
+        self.assertEqual(fixed, {"as_of_ms": prior, "sources": expected})
+        self.assertEqual(result["sources"]["microphone"]["windows"]["24h"]["context_promoted"], 2)
+        self.assertEqual(result["sources"]["microphone"]["windows"]["15m"]["context_promoted"], 1)
+        for private in ("sensitive words", "fixed quarter", "fixed day", "later arrival"):
+            self.assertNotIn(private, json.dumps(fixed))
+
+    def test_slow_optional_comparison_keeps_current_readings_logs_and_privacy_fence(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executemany("INSERT INTO audio_captures(start_time, source, text, audio_path) "
+                           "VALUES (?, 'microphone', 'sentinel test', ?)",
+                           [((NOW - 60) * 1000, f"test-{n}") for n in range(200)])
+            db.execute("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+        read = health._read_window_sources
+        prior = (NOW - 10) * 1000
+        now = 100.0
+
+        def expire_second_read(db, end, deadline):
+            nonlocal now
+            if end == prior:
+                now += 1.0
+            return read(db, end, deadline)
+
+        with (patch.object(health, "_read_window_sources", side_effect=expire_second_read),
+              patch.object(health.time, "monotonic", side_effect=lambda: now)):
+            sample = self.collect(prior_as_of_ms=prior)
+            self.assertEqual(sample["status"], "ok")
+            self.assertNotIn("previous_review_windows", sample)
+            self.assertEqual(sample["sources"]["microphone"]["windows"]["1h"]["words"], 200)
+            self.assertIn("relative_to_previous", sample["dated_backlog"])
+            self.assertIn("logs", sample)
+
+            def hold(*_):
+                with closing(sqlite3.connect(self.database)) as db, db:
+                    db.execute("INSERT INTO retrace_audio_privacy_interval VALUES ('held')")
+                return {"status": "ok"}
+
+            with patch.object(health, "_read_logs", side_effect=hold):
+                self.assertEqual(self.collect(prior_as_of_ms=prior), {"status": "privacy_blocked"})
+
+    def test_previous_review_windows_are_absent_in_every_profile(self):
+        self.add(20)
+        for profile in ("profile_pending", "profile_repairs", "profile_reviews"):
+            with self.subTest(profile=profile):
+                result = self.collect(prior_as_of_ms=(NOW - 10) * 1000, **{profile: True})
+                self.assertEqual(result["status"], "ok")
+                self.assertNotIn("previous_review_windows", result)
 
     @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "Mac sandbox required")
     def test_split_passes_through_protected_helper(self):
@@ -110,6 +190,7 @@ class HealthTests(unittest.TestCase):
         result = health.collect(self.database, self.logs, now=NOW, prior_as_of_ms=(NOW - 10) * 1000)
         self.assertEqual(result["dated_backlog"]["relative_to_previous"]["before_observation"],
                          {"pending_rows": 1, "needs_repair_rows": 0})
+        self.assertEqual(result["previous_review_windows"]["sources"]["microphone"]["15m"]["other_pending"], 1)
 
     def test_pending_profile_classifies_every_row_at_exact_age_boundaries(self):
         with patch.object(health, "_read_logs", side_effect=AssertionError("logs accessed")), \

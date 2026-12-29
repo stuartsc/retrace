@@ -253,6 +253,45 @@ def _compare_dated_backlog(prior: dict, sample: dict, now_ms: int) -> dict | Non
             "older_net_status_change": {k: older[k] - old[k] for k in health.BACKLOG_KEYS}}
 
 
+def _valid_review_window(counts: object) -> bool:
+    return (isinstance(counts, dict) and counts.keys() == set(health.METRICS)
+            and type(counts["recordings"]) is int
+            and all(type(n) is int and 0 <= n <= counts["recordings"] for n in counts.values())
+            and counts["words_awaiting_quality"] <= counts["words"]
+            and counts["context_outstanding"] <= counts["context_requested"])
+
+
+def _compare_review_windows(previous: dict, sample: dict, boundary: int) -> dict | None:
+    """Net changes over identical time bounds. Late imports can also change these totals."""
+    reread = sample.get("previous_review_windows")
+    if (not isinstance(reread, dict) or type(reread.get("as_of_ms")) is not int
+            or reread["as_of_ms"] != boundary):
+        return None
+    before = previous.get("sources")
+    after = reread.get("sources")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    changes = {}
+    for source in health.SOURCES:
+        original = before.get(source)
+        baseline = original.get("windows") if isinstance(original, dict) else None
+        current = after.get(source)
+        if not isinstance(baseline, dict) or not isinstance(current, dict):
+            return None
+        changes[source] = {}
+        lower_bounds = {}
+        for label in sorted(health.WINDOWS, key=health.WINDOWS.get):
+            old, new = baseline.get(label), current.get(label)
+            if not _valid_review_window(old) or not _valid_review_window(new):
+                return None
+            # The three intervals nest within one another in each snapshot.
+            if any(old[k] < a or new[k] < b for k, (a, b) in lower_bounds.items()):
+                return None
+            lower_bounds = {k: (old[k], new[k]) for k in health.METRICS}
+            changes[source][label] = {key: new[key] - old[key] for key in health.METRICS}
+    return {"as_of_ms": boundary, "net_change": changes}
+
+
 def compare(previous: dict | None, current: dict, now_ms: int, prior: dict | None) -> dict:
     """Compare queue rows for the same target and, when available, date boundary."""
     sample = current["sample"]
@@ -272,6 +311,9 @@ def compare(previous: dict | None, current: dict, now_ms: int, prior: dict | Non
         dated = _compare_dated_backlog(prior, sample, now_ms)
         if dated is not None:
             result["dated_backlog"] = dated
+            reviews = _compare_review_windows(previous["sample"], sample, prior["as_of_ms"])
+            if reviews is not None:
+                result["review_windows"] = reviews
     return result
 
 
@@ -352,6 +394,7 @@ def observe(history: Path, trigger: advice.AdviceTrigger, check_auth: bool = Fal
             "review_observations": review_observations(sample),
         }
         result["comparison"] = compare(previous, result, now_ms, prior)
+        sample.pop("previous_review_windows", None)
         dated = sample.get("dated_backlog")
         if isinstance(dated, dict) and "relative_to_previous" in dated:
             result["sample"] = {**sample, "dated_backlog": {k: v for k, v in dated.items()
