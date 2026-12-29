@@ -2872,7 +2872,7 @@ public actor AppCoordinator {
             recall: recall, markers: markers, captureState: { try await self.captureCommandState() },
             speakerPage: { from, to, cursor, limit in
                 try await self.companion().speakerHistory(from: from, to: to, before: cursor, limit: limit)
-            }, speaker: { try await self.companion().speakerPresentation(jobID: $0) },
+            }, speaker: { try await self.companion().currentSpeakerPresentation(jobID: $0) },
             contextRanges: try await contextRanges(),
             turn: { try await self.companion().resolveTurn($0) },
             preferredRevisions: { try await self.savedQuality(for: $0) })

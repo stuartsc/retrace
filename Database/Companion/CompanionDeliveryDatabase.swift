@@ -324,7 +324,8 @@ public actor CompanionDeliveryDatabase {
         try run("INSERT INTO speaker_search(job_id,text) VALUES(?,?)", [.text(id), .text(searchable)])
     }
     /// Literal phrase matching, not the global query language. Results still need native revalidation.
-    public func searchSpeakers(query: String, from: Date?, to: Date?, limit: Int, matchExpression: String? = nil, oldestFirst: Bool = false) throws -> (jobIDs: [String], incomplete: Bool) {
+    public func searchSpeakers(query: String, from: Date?, to: Date?, limit: Int, matchExpression: String? = nil, oldestFirst: Bool = false,
+                               includeQualityFallback: Bool = false) throws -> (jobIDs: [String], incomplete: Bool) {
         try initialize()
         guard (1...100).contains(limit), !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               query.utf8.count <= 1024 else { throw CompanionError.invalidPayload }
@@ -333,8 +334,12 @@ public actor CompanionDeliveryDatabase {
         guard phrase.utf8.count <= 2048 else { throw CompanionError.invalidPayload }
         let lo = from?.timeIntervalSince1970 ?? 0, hi = to?.timeIntervalSince1970 ?? Date.distantFuture.timeIntervalSince1970
         guard lo.isFinite, hi.isFinite, lo <= hi else { throw CompanionError.invalidPayload }
-        let statement = try prepare("SELECT j.id FROM speaker_search s JOIN jobs j ON j.id=s.job_id WHERE speaker_search MATCH ? AND j.stage IN ('imported','acknowledged') \(try currentSpeakerFilter()) AND j.source_start>=? AND j.source_start<? ORDER BY j.source_start \(oldestFirst ? "ASC" : "DESC"),j.id \(oldestFirst ? "ASC" : "DESC") LIMIT ?",
-                                    [.text(phrase), .real(lo), .real(hi), .integer(Int64(limit + 1))])
+        // The owner's wording check can hold a worker-accepted repair. Include
+        // both candidates so the preceding quality hit remains discoverable.
+        // The owner must confirm the exact matching ID before returning text.
+        let scanLimit = includeQualityFallback ? 2 * limit : limit
+        let statement = try prepare("SELECT j.id FROM speaker_search s JOIN jobs j ON j.id=s.job_id WHERE speaker_search MATCH ? AND j.stage IN ('imported','acknowledged') \(try currentSpeakerFilter(includeQualityFallback: includeQualityFallback)) AND j.source_start>=? AND j.source_start<? ORDER BY j.source_start \(oldestFirst ? "ASC" : "DESC"),j.id \(oldestFirst ? "ASC" : "DESC") LIMIT ?",
+                                    [.text(phrase), .real(lo), .real(hi), .integer(Int64(scanLimit + 1))])
         defer { sqlite3_finalize(statement) }
         var ids: [String] = []
         while true {
@@ -343,7 +348,7 @@ public actor CompanionDeliveryDatabase {
             try Task.checkCancellation(); ids.append(try text(statement, 0))
         }
         let pending = try scalar("SELECT EXISTS(SELECT 1 FROM jobs j JOIN results r ON r.job_id=j.id WHERE j.sequence>(SELECT sequence FROM speaker_search_progress WHERE singleton=1) LIMIT 1)") != 0
-        return (Array(ids.prefix(limit)), ids.count > limit || pending)
+        return (Array(ids.prefix(scanLimit)), ids.count > scanLimit || pending)
     }
     public func storeResult(jobID: String, payload: Data) throws {
         try writable(); try transaction { try insertResult(jobID: jobID, payload: payload) }
@@ -397,12 +402,27 @@ public actor CompanionDeliveryDatabase {
     }
     /// Older read-only catalogues predate refinement links. A rejected retry and the
     /// superseded quality text are kept for exact anchors but omitted from default reads.
-    private func currentSpeakerFilter() throws -> String {
+    /// These links express the worker's vote only. Immutable bytes, native
+    /// evidence and the wording decision still need to agree on the laptop.
+    public func acceptedSpeakerPair(for id: String) throws -> (quality: String, repair: String)? {
+        try check()
+        try CompanionBounds.digest(id)
+        guard try scalar("SELECT count(*) FROM sqlite_master WHERE name='speaker_refinements'") != 0 else { return nil }
+        let statement = try prepare("SELECT quality_id,repair_id FROM speaker_refinements WHERE accepted=1 AND (quality_id=? OR repair_id=?) LIMIT 2", [.text(id), .text(id)])
+        defer { sqlite3_finalize(statement) }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw CompanionError.unavailable }
+        let quality = try text(statement, 0), repair = try text(statement, 1)
+        guard quality != repair, sqlite3_step(statement) == SQLITE_DONE else { throw CompanionError.staleEvidence }
+        return (quality, repair)
+    }
+
+    private func currentSpeakerFilter(includeQualityFallback: Bool = false) throws -> String {
         guard try scalar("SELECT count(*) FROM sqlite_master WHERE name='speaker_refinements'") != 0 else { return "" }
-        return """
-             AND NOT EXISTS(SELECT 1 FROM speaker_refinements f WHERE f.quality_id=j.id AND f.accepted=1)
-             AND NOT EXISTS(SELECT 1 FROM speaker_refinements f WHERE f.repair_id=j.id AND f.accepted=0)
-            """
+        let suppressQuality = " AND NOT EXISTS(SELECT 1 FROM speaker_refinements f WHERE f.quality_id=j.id AND f.accepted=1)"
+        let suppressRepair = " AND NOT EXISTS(SELECT 1 FROM speaker_refinements f WHERE f.repair_id=j.id AND f.accepted=0)"
+        return (includeQualityFallback ? "" : suppressQuality) + suppressRepair
     }
     public func transition(jobID: String, stage: CompanionDeliveryStage) throws { try writable(); try transaction { try advance(jobID, stage) } }
     private func advance(_ id: String, _ stage: CompanionDeliveryStage) throws {

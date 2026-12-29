@@ -76,7 +76,7 @@ extension AppCoordinator {
             guard current[hit.record.id] == nil else { throw AudioSearchError.changed }
             return hit
         }
-        guard let current = try await companion().speakerPresentation(jobID: expected.jobID),
+        guard let current = try await companion().currentSpeakerPresentation(jobID: expected.jobID),
               current.nativeStoreID == expected.nativeStoreID,
               current.enhancement == expected.enhancement, current.corrections == expected.corrections,
               current.wordingSnapshot == expected.wordingSnapshot,

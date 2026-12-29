@@ -34,7 +34,8 @@ struct CompanionSpeakerCatalog: Sendable {
     func indexedSearch(query: String, from: Date?, to: Date?, limit: Int, matchExpression: String? = nil, oldestFirst: Bool = false) async throws -> (jobIDs: [String], incomplete: Bool) {
         guard let index = try await openIndex() else { return ([], true) }
         do {
-            let page = try await index.searchSpeakers(query: query, from: from, to: to, limit: limit, matchExpression: matchExpression, oldestFirst: oldestFirst)
+            let page = try await index.searchSpeakers(query: query, from: from, to: to, limit: limit,
+                matchExpression: matchExpression, oldestFirst: oldestFirst, includeQualityFallback: true)
             try await index.close(); return page
         } catch { try? await index.close(); throw error }
     }
@@ -52,7 +53,7 @@ struct CompanionSpeakerCatalog: Sendable {
                 guard completed || includePending else { continue }
                 // Retained improvements protect their original proof even after remote
                 // delivery is disconnected, but only while both result and sources validate.
-                if completed, try await retained(record.jobID) == nil { continue }
+                if completed, try await selected(record.jobID, mode: .exactHit) == nil { continue }
                 let request = try CompanionWire.decode(CompanionJobRequest.self, data: record.requestPayload, limit: 768 * 1024)
                 guard let speaker = request.speaker, speaker.firstPassReferences.contains(where: { $0.rowID == rowID }) else { continue }
                 try await reader.revalidate(request)
@@ -106,7 +107,69 @@ struct CompanionSpeakerCatalog: Sendable {
         }.sorted { $0.1.observedAt == $1.1.observedAt ? $0.0 < $1.0 : $0.1.observedAt > $1.1.observedAt }
     }
 
-    func retained(_ id: String, includeWording: Bool = false) async throws -> (CompanionJobRequest, CompanionResult, resultSHA256: String, wording: TranscriptWordingProjection?, linked: [String: CompanionLinkedVoice])? {
+    typealias Retained = (request: CompanionJobRequest, result: CompanionResult, resultSHA256: String,
+                          wording: TranscriptWordingProjection?, linked: [String: CompanionLinkedVoice],
+                          pair: (quality: String, repair: String)?)
+
+    enum ReadingMode: Sendable {
+        case preferred   // a failed repair may fall back to its earlier quality reading
+        case exactHit    // search and ownership must match the actual winning ID
+        case reference   // an explicit recording/turn reference must never be redirected
+    }
+
+    func selected(_ id: String, mode: ReadingMode) async throws -> Retained? {
+        guard let proposed = try await retained(id, includeWording: true) else { return nil }
+        if mode == .reference { return proposed }
+        func eligible(_ reading: Retained, after prior: CompanionSpeakerEnrichment? = nil) -> Bool {
+            guard let source = reading.request.speaker, let value = reading.result.speakerEnrichment else { return false }
+            // A user can replace a rejected hypothesis explicitly. One edit
+            // must never unlock a different automatic turn in the same job.
+            if let wording = reading.wording, wording.pending.isEmpty, !wording.revisions.isEmpty,
+               wording.revisions.count == wording.enhancement.turns.count,
+               wording.enhancement.turns.count == value.turns.count,
+               (source.firstPassSourceIdentity ?? source.sourceIdentity) == source.sourceIdentity,
+               value.turns.enumerated().allSatisfy({ index, turn in
+                   guard let expected = try? TranscriptWordingProjection.samples(of: turn, in: source.sourceIdentity)
+                   else { return false }
+                   return wording.revisions[index] != nil && wording.samples[index] == expected
+               }) { return true }
+            return CompanionTranscriptSelection.admits(value, for: source, after: prior)
+        }
+        guard let pair = proposed.pair else {
+            // No linked repair may promote itself, even via a legacy receipt.
+            guard proposed.request.processingStage != .repair, eligible(proposed) else { return nil }
+            return proposed
+        }
+        let otherID = id == pair.quality ? pair.repair : pair.quality
+        guard let other = try await retained(otherID, includeWording: true),
+              other.pair?.quality == pair.quality, other.pair?.repair == pair.repair else {
+            throw CompanionError.staleEvidence
+        }
+        let quality = id == pair.quality ? proposed : other
+        let repair = id == pair.quality ? other : proposed
+        guard quality.request.processingStage != .repair,
+              let original = quality.result.speakerEnrichment,
+              let resolution = repair.result.speakerEnrichment,
+              let evidence = original.qualityEvidenceSHA256 else { throw CompanionError.staleEvidence }
+        var expected = quality.request
+        expected.processingStage = .repair
+        expected.repairBaselineSHA256 = CompanionWire.digest(Data(original.enhancedText.utf8))
+        expected.repairQualityEvidenceSHA256 = evidence
+        guard repair.request == expected, resolution.publishedStage(for: expected) == .repair else {
+            throw CompanionError.staleEvidence
+        }
+        let keepQuality = eligible(quality)
+        let winner: Retained?
+        if eligible(repair, after: keepQuality ? original : nil) {
+            winner = repair
+        } else {
+            winner = keepQuality ? quality : nil
+        }
+        if mode == .exactHit, winner?.result.jobID != id { return nil }
+        return winner
+    }
+
+    func retained(_ id: String, includeWording: Bool = false) async throws -> Retained? {
         try CompanionBounds.digest(id)
         if let index = try await openIndex() {
             do {
@@ -128,8 +191,9 @@ struct CompanionSpeakerCatalog: Sendable {
                 if includeWording, let enhancement = result.speakerEnrichment { wording = try await index.wordingProjection(for: enhancement) }
                 let linked: [String: CompanionLinkedVoice]
                 if let wording { linked = try await index.linkedVoices(for: wording.enhancement) } else { linked = [:] }
+                let pair = includeWording ? try await index.acceptedSpeakerPair(for: id) : nil
                 try Task.checkCancellation(); try await index.close()
-                return (request, result, CompanionWire.digest(bytes), wording, linked)
+                return (request, result, CompanionWire.digest(bytes), wording, linked, pair)
             } catch { try? await index.close(); throw error }
         }
         guard try available(), try invalidated(id) == false else { return nil }
@@ -145,7 +209,7 @@ struct CompanionSpeakerCatalog: Sendable {
         try await reader.revalidate(request)
         guard try available(), try invalidated(id) == false, try spool.read(imported, limit: 64) == digest else { throw CompanionError.staleEvidence }
         try Task.checkCancellation()
-        return (request, result, CompanionWire.digest(bytes), nil, [:])
+        return (request, result, CompanionWire.digest(bytes), nil, [:], nil)
     }
 
     func correctWording(_ reference: CompanionTurnReference, text: String?, clientID: String, requestID: UUID,

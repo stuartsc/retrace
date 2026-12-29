@@ -398,7 +398,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
         }, loadSpeakers: { interval, cursor in
             try await coordinator.companion().speakerHistory(from: interval.start, to: interval.end, before: cursor, limit: 16)
         }, resolveTurn: { try await coordinator.companion().resolveTurn($0) },
-           readSpeaker: { try await coordinator.companion().speakerPresentation(jobID: $0) },
+           readSpeaker: { try await coordinator.companion().currentSpeakerPresentation(jobID: $0) },
            speakerChanges: { try await coordinator.companion() }, referenceRecordings: { rows in
                try await coordinator.liveContextSearch().transcriptReferences(rows).compactMap {
                    if case .transcript(let reference) = $0 { return reference }; return nil

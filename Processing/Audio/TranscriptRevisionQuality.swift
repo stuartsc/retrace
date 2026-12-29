@@ -100,6 +100,20 @@ public struct TranscriptRevisionQuality: Sendable {
         word.hasSuffix("n't") || word.hasSuffix("nʼt")
     }
 
+    /// The turn and aggregate views of one hypothesis must carry the same
+    /// words. Compare linearly before considering any change to a saved draft.
+    public static func sameWords(_ left: String, _ right: String) -> Bool {
+        guard left.utf8.count <= 4_096, right.utf8.count <= 4_096,
+              left.contains("*") == right.contains("*") else { return false }
+        let a = tokens(left)
+        guard !a.isEmpty, a.count <= 256 else { return false }
+        if left == right { return true }
+        let b = tokens(right)
+        return a.count == b.count && zip(a, b).allSatisfy {
+            $0.value == $1.value && $0.caseSensitiveSpelling == $1.caseSensitiveSpelling
+        }
+    }
+
     /// Only an unmatched title-cased opener needs lexical classification. Keep
     /// ambiguous nouns and unclassified words protected along with recognised names.
     private static func unmatchedProtectedTerms(_ words: [Token], in text: String,

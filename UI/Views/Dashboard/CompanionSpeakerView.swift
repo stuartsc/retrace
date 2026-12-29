@@ -41,6 +41,14 @@ struct CompanionSpeakerView: View {
                             let source = presentation.enhancement.sourceIdentity
                             Text("\(presentation.enhancement.captureTrack.displayName) · \(source.approximateOrigin.addingTimeInterval(Double(source.startSample) / Double(source.sampleRate)).formatted(date: .abbreviated, time: .standard))")
                                 .font(.headline)
+                            if !presentation.firstPassText.isEmpty,
+                               presentation.enhancement.enhancedText != presentation.firstPassText {
+                                DisclosureGroup("Compare with the original draft") {
+                                    Text(presentation.firstPassText).textSelection(.enabled)
+                                    Text("This editor includes suggested wording that may have been kept out of the conversation.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
                             if !presentation.pendingWording.isEmpty {
                                 DisclosureGroup("Wording awaiting alignment around an edit") {
                                     ForEach(Array(presentation.pendingWording.enumerated()), id: \.offset) { _, idea in

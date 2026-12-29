@@ -554,8 +554,20 @@ public actor CompanionController {
         return epoch.uuidString + ":" + source
     }
     public func speakerPresentation(jobID: String) async throws -> CompanionSpeakerPresentation? {
+        try await lookupSpeaker(jobID: jobID, mode: .reference)
+    }
+
+    /// Revalidate a presentation that the app chose. Do not resurrect a held
+    /// proposal or follow a different job when a search result goes stale.
+    public func currentSpeakerPresentation(jobID: String) async throws -> CompanionSpeakerPresentation? {
+        try await lookupSpeaker(jobID: jobID, mode: .exactHit)
+    }
+
+    private func lookupSpeaker(jobID: String, mode: CompanionSpeakerCatalog.ReadingMode) async throws -> CompanionSpeakerPresentation? {
         let epoch = speakerChanges.snapshot()
-        let result: CompanionSpeakerPresentation? = try await performLocal { catalog in try await self.presentation(jobID, catalog: catalog) }
+        let result: CompanionSpeakerPresentation? = try await performLocal { catalog in
+            try await self.presentation(jobID, catalog: catalog, mode: mode)
+        }
         try speakerChanges.check(epoch); return result
     }
     /// Resolve current saved quality by immutable row, source and store identity.
@@ -570,7 +582,7 @@ public actor CompanionController {
         let result: [Int64: CompanionSpeakerPresentation] = try await performLocal { catalog in
             var preferred: [Int64: CompanionSpeakerPresentation] = [:]
             for id in try await catalog.publishedOwnerIDs(rowIDs: Set(byID.keys)) {
-                guard let candidate = try await self.presentation(id, catalog: catalog),
+                guard let candidate = try await self.presentation(id, catalog: catalog, mode: .preferred),
                       !candidate.enhancement.enhancedText.isEmpty,
                       PreparedTranscriptProjection.coversOriginal(candidate) else { continue }
                 for proof in candidate.firstPassReferences where byID[proof.rowID]?.contains(proof) == true {
@@ -602,9 +614,11 @@ public actor CompanionController {
     public nonisolated func removeSpeakerChangeObserver(_ id: UUID) { speakerChanges.remove(id) }
     /// App mutation owners may join output teardown after SQLite callbacks have returned.
     public func drainSpeakerOutput() async { await speakerChanges.drain() }
-    private func presentation(_ id: String, catalog: CompanionSpeakerCatalog) async throws -> CompanionSpeakerPresentation? {
-        guard let (request, result, digest, overlay, availableLinks) = try await catalog.retained(id, includeWording: true), let speaker = request.speaker,
+    private func presentation(_ proposedID: String, catalog: CompanionSpeakerCatalog,
+                              mode: CompanionSpeakerCatalog.ReadingMode = .reference) async throws -> CompanionSpeakerPresentation? {
+        guard let (request, result, digest, overlay, availableLinks, _) = try await catalog.selected(proposedID, mode: mode), let speaker = request.speaker,
               let immutable = result.speakerEnrichment else { return nil }
+        let id = result.jobID
         let wording = overlay ?? TranscriptWordingProjection(immutable)
         let enhancement = wording.enhancement
         let corrections = try await corrections.list(speakerIDs: Set(enhancement.turns.map(\.speakerID)),
@@ -652,7 +666,8 @@ public actor CompanionController {
             let matches = try await catalog.indexedSearch(query: query, from: from, to: to, limit: limit, matchExpression: matchExpression, oldestFirst: oldestFirst)
             var items: [CompanionSpeakerPresentation] = [], incomplete = matches.incomplete
             for id in matches.jobIDs {
-                do { if let value = try await self.presentation(id, catalog: catalog) { items.append(value) } }
+                if items.count == limit { incomplete = true; break }
+                do { if let value = try await self.presentation(id, catalog: catalog, mode: .exactHit) { items.append(value) } }
                 catch where Self.isUnavailableCatalogEntry(error) { incomplete = true }
             }
             return .init(items: items, nextCursor: nil, incomplete: incomplete)
@@ -670,6 +685,21 @@ public actor CompanionController {
     }
 
     public func speakerPresentations(from: Date, to: Date, before: String? = nil, limit: Int = 32) async throws -> CompanionSpeakerPage {
+        try await speakerPage(from: from, to: to, before: before, limit: limit, mode: .preferred)
+    }
+
+    /// Only the explicit correction sheet may browse proposals held back from
+    /// automatic display. Labels and user edits remain addressable offline.
+    public func speakerProposalsForEditing(from: Date, to: Date) async throws -> CompanionSpeakerPage {
+        guard let interval = try CompanionBounds.speakerHistoryInterval(from: from, to: to) else {
+            return .init(items: [], nextCursor: nil, incomplete: false)
+        }
+        return try await speakerPage(from: interval.lowerBound, to: interval.upperBound,
+                                     before: nil, limit: 32, mode: .reference)
+    }
+
+    private func speakerPage(from: Date, to: Date, before: String?, limit: Int,
+                             mode: CompanionSpeakerCatalog.ReadingMode) async throws -> CompanionSpeakerPage {
         try CompanionBounds.date(from); try CompanionBounds.date(to)
         guard from <= to, (1...64).contains(limit) else { throw CompanionError.invalidPayload }
         let epoch = speakerChanges.snapshot()
@@ -680,7 +710,7 @@ public actor CompanionController {
                     for id in page.jobIDs {
                         scanned += 1
                         do {
-                            if let item = try await self.presentation(id, catalog: catalog) { items.append(item) }
+                            if let item = try await self.presentation(id, catalog: catalog, mode: mode) { items.append(item) }
                         } catch where Self.isUnavailableCatalogEntry(error) { continue }
                     }
                     guard items.count < limit, scanned < 64, let next = page.nextCursor else {
@@ -709,7 +739,7 @@ public actor CompanionController {
             while offset < requests.count && items.count < limit && scanned < 64 {
                 let id = requests[offset].0; offset += 1; scanned += 1
                 do {
-                    if let item = try await self.presentation(id, catalog: catalog) { items.append(item) }
+                    if let item = try await self.presentation(id, catalog: catalog, mode: mode) { items.append(item) }
                 } catch where Self.isUnavailableCatalogEntry(error) {
                     // A terminally stale individual recording cannot starve later retained
                     // jobs. The outer owner still checks cancellation, policy and epoch.

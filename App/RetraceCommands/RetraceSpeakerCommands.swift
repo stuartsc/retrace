@@ -24,7 +24,7 @@ actor RetraceSpeakerCommands {
         let page = try await service.speakerPresentations(from: input.from, to: input.to, before: native, limit: 1)
         var values: [RetraceJSON] = []
         for item in page.items {
-            guard let current = try await service.speakerPresentation(jobID: item.jobID),
+            guard let current = try await service.currentSpeakerPresentation(jobID: item.jobID),
                   current.enhancement == item.enhancement, current.corrections == item.corrections, current.turnReferences == item.turnReferences,
                   current.firstPassText == item.firstPassText,
                   current.firstPassSourceIdentity == item.firstPassSourceIdentity else { throw RetraceCommandError.revisionConflict }

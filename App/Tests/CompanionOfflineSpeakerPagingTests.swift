@@ -71,6 +71,111 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
         try await exerciseDeletedFirst(indexed: true)
     }
 
+    func testAutomaticQualityCannotDropNegationFromAggregateOrTurnAcrossIndexAndReconnect() async throws {
+        let fixture = try await Fixture.make()
+        let original = "Please do not approve the payment."
+        let reversed = "Please do approve the payment."
+        let aggregate = try await fixture.publish(offset: 0, text: original, enhancedText: reversed, turnText: reversed)
+        let turn = try await fixture.publish(offset: 10, text: original, turnText: reversed)
+        let safe = try await fixture.publish(offset: 20, text: "Please do not approve the invoice.")
+        let from = fixture.time.addingTimeInterval(-1), to = fixture.time.addingTimeInterval(30)
+        let legacy = try await fixture.owner.speakerHistory(from: from, to: to)
+        XCTAssertEqual(legacy.items.map(\.jobID), [safe.jobID])
+        try await fixture.indexAndRemoveLegacyFiles([aggregate.jobID, turn.jobID, safe.jobID])
+
+        let firstPassRows = try await fixture.audio.getContextPage(from: from, to: to).entries
+        let originals = firstPassRows.filter { $0.id == aggregate.rowID || $0.id == turn.rowID }
+        XCTAssertEqual(originals.map(\.text), [original, original])
+
+        func assertSavedResults(_ owner: CompanionController, disconnected: Bool) async throws {
+            let history = try await owner.speakerHistory(from: from, to: to)
+            XCTAssertEqual(history.items.map(\.jobID), [safe.jobID])
+            let originalPhrase = try await owner.searchSpeakerPresentations(query: "do not approve")
+            XCTAssertEqual(originalPhrase.items.map(\.jobID), [safe.jobID])
+            let reversedPhrase = try await owner.searchSpeakerPresentations(query: "do approve")
+            XCTAssertTrue(reversedPhrase.items.isEmpty)
+            let preferred = try await owner.preferredRevisions(for: firstPassRows)
+            XCTAssertEqual(preferred.mapValues(\.jobID), [safe.rowID: safe.jobID])
+            if disconnected {
+                let aggregateOwned = await owner.ownsFirstPassRepair(rowID: aggregate.rowID)
+                let turnOwned = await owner.ownsFirstPassRepair(rowID: turn.rowID)
+                let safeOwned = await owner.ownsFirstPassRepair(rowID: safe.rowID)
+                XCTAssertFalse(aggregateOwned)
+                XCTAssertFalse(turnOwned)
+                XCTAssertTrue(safeOwned)
+            }
+        }
+
+        try await fixture.owner.configure(nil)
+        try await assertSavedResults(fixture.owner, disconnected: true)
+        try await fixture.owner.configure(.init(endpoint: URL(string: "https://companion.invalid")!,
+            bearerToken: String(repeating: "a", count: 32)))
+        try await assertSavedResults(fixture.owner, disconnected: false)
+        try await fixture.owner.close()
+        let reopened = fixture.makeOwner()
+        try await assertSavedResults(reopened, disconnected: true)
+        try await reopened.close()
+        try await fixture.close()
+    }
+
+    func testWorkerAcceptedRepairCannotDisplaceAgreeingNativePassTwoOrSafeQuality() async throws {
+        let fixture = try await Fixture.make()
+        let original = "Please do not approve the payment."
+        let passTwo = "Please, do not approve the payment."
+        let reversed = "Please do approve the payment."
+        let evidence = String(repeating: "f", count: 64)
+        let quality = try await fixture.publish(offset: 0, text: original, reviewEvidence: evidence)
+        let firstPass = try await fixture.audio.getRetainedFirstPassEntry(id: quality.rowID)
+        let native = try XCTUnwrap(firstPass)
+        let passTwoID = try await fixture.audio.insertTranscription(sessionID: nil, text: passTwo,
+            startTime: native.startTime, endTime: native.endTime, source: native.source, confidence: nil, words: [],
+            audioPath: native.audioPath, transcriptionPass: 2, batchAudioPath: native.batchAudioPath)
+        let repairID = try await fixture.indexAcceptedRepair(qualityID: quality.jobID, reversedText: reversed, evidence: evidence)
+
+        let from = fixture.time.addingTimeInterval(-1), to = fixture.time.addingTimeInterval(10)
+        let companionHistory = try await fixture.owner.speakerHistory(from: from, to: to)
+        XCTAssertEqual(companionHistory.items.map(\.jobID), [quality.jobID])
+        XCTAssertEqual(companionHistory.items.first?.enhancement.turns.map(\.text), [original])
+        let compatible = try await fixture.owner.searchSpeakerPresentations(query: "do not approve")
+        XCTAssertEqual(compatible.items.map(\.jobID), [quality.jobID])
+        let incompatible = try await fixture.owner.searchSpeakerPresentations(query: "do approve")
+        XCTAssertTrue(incompatible.items.isEmpty, "Worker attestation must not publish \(repairID)")
+        let preferred = try await fixture.owner.preferredRevisions(for: [native])
+        XCTAssertEqual(preferred[quality.rowID]?.jobID, quality.jobID)
+
+        let nativeHistory = try await fixture.audio.getContextPage(from: from, to: to)
+        XCTAssertEqual(nativeHistory.entries.map(\.id), [passTwoID])
+        XCTAssertEqual(nativeHistory.entries.map(\.text), [passTwo])
+        let nativeSearch = try await fixture.adapter.searchAudio(query: .init(text: "\"do not approve\""))
+        XCTAssertEqual(nativeSearch.hits.map(\.record.id), [passTwoID])
+        XCTAssertEqual(nativeSearch.hits.map(\.record.text), [passTwo])
+        try await fixture.close()
+    }
+
+    func testHeldProposalStaysEditableAndAWholeTurnManualCorrectionWinsUntilUndone() async throws {
+        let fixture = try await Fixture.make()
+        let saved = try await fixture.publish(offset: 0, text: "Please do not approve this transfer.",
+            enhancedText: "Please do approve this transfer.", turnText: "Please do approve this transfer.")
+        try await fixture.indexAndRemoveLegacyFiles([saved.jobID])
+        let from = fixture.time.addingTimeInterval(-1), to = fixture.time.addingTimeInterval(5)
+        let held = try await fixture.owner.currentSpeakerPresentation(jobID: saved.jobID)
+        XCTAssertNil(held)
+        let editor = try await fixture.owner.speakerProposalsForEditing(from: from, to: to)
+        let turn = try XCTUnwrap(editor.items.first?.turnReferences.first)
+        let correction = "Please hold this transfer."
+        _ = try await fixture.owner.correctTranscriptWording(turn, text: correction)
+        let visible = try await fixture.owner.currentSpeakerPresentation(jobID: saved.jobID)
+        XCTAssertEqual(visible?.enhancement.enhancedText, correction)
+        let results = try await fixture.owner.searchSpeakerPresentations(query: "hold this")
+        XCTAssertEqual(results.items.map(\.jobID), [saved.jobID])
+        _ = try await fixture.owner.correctTranscriptWording(XCTUnwrap(visible?.turnReferences.first), text: nil)
+        let undone = try await fixture.owner.currentSpeakerPresentation(jobID: saved.jobID)
+        XCTAssertNil(undone)
+        let stale = try await fixture.owner.searchSpeakerPresentations(query: "hold this")
+        XCTAssertTrue(stale.items.isEmpty)
+        try await fixture.close()
+    }
+
     func testEditedWordsAppearInExactTurnSearchAndRejectStalePlaybackWhenCompanionIsOffline() async throws {
         let fixture = try await Fixture.make()
         let saved = try await fixture.publish(offset: 0, text: "Authored first pass")
@@ -198,16 +303,25 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
             let native = try await adapter.evidenceStoreID(source: .native)
             let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { native })
             let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { native })
-            let recall = ProgressiveRecallService(database: database, adapter: adapter, configuration: { Shared.CaptureConfig() },
-                imageReader: { _ in throw EvidenceUnavailableReason.recordingMissing })
-            let owner = CompanionController(storageRoot: root.appendingPathComponent("companion"), nativeStoreID: native,
-                databasePath: path, adapter: adapter, recall: recall, markers: markers,
-                verifiedBytes: { try await media.verifiedBytes(for: $0) }, policy: {})
+            let owner = makeOwner(root: root, database: database, adapter: adapter, markers: markers, media: media, native: native)
             let spool = CompanionSpool(root: root.appendingPathComponent("companion/delivery"), nativeStoreID: native)
             try spool.initialize()
             return .init(root: root, database: database, adapter: adapter, audio: audio, markers: markers, media: media, owner: owner, native: native)
         }
-        func publish(offset: TimeInterval, text: String, tracked: String? = nil, clock: (UUID, UUID)? = nil) async throws -> (jobID: String, rowID: Int64) {
+        func makeOwner() -> CompanionController {
+            Self.makeOwner(root: root, database: database, adapter: adapter, markers: markers, media: media, native: native)
+        }
+        private static func makeOwner(root: URL, database: DatabaseManager, adapter: DataAdapter,
+                                      markers: TimelineMarkerService, media: MarkerAudioMediaService, native: UUID) -> CompanionController {
+            let recall = ProgressiveRecallService(database: database, adapter: adapter, configuration: { Shared.CaptureConfig() },
+                imageReader: { _ in throw EvidenceUnavailableReason.recordingMissing })
+            return CompanionController(storageRoot: root.appendingPathComponent("companion"), nativeStoreID: native,
+                databasePath: root.appendingPathComponent("recording.db").path, adapter: adapter, recall: recall, markers: markers,
+                verifiedBytes: { try await media.verifiedBytes(for: $0) }, policy: {},
+                transportWrapper: { _ in PagingFixtureTransport() })
+        }
+        func publish(offset: TimeInterval, text: String, tracked: String? = nil, clock: (UUID, UUID)? = nil,
+                     enhancedText: String? = nil, turnText: String? = nil, reviewEvidence: String? = nil) async throws -> (jobID: String, rowID: Int64) {
             let start = time.addingTimeInterval(offset)
             let samples = (0..<32000).map { Int16(sin(Double($0) * 2 * .pi * 220 / 16000) * 4000) }
             let pcm = samples.withUnsafeBytes { Data($0) }
@@ -230,8 +344,19 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
                         offsetSamples: 0, countSamples: 32000, sourceStartSample: sample)],
                     firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native)))
             let bytes = try CompanionWire.encode(request), id = CompanionWire.digest(bytes)
-            let sourceObject = try JSONSerialization.jsonObject(with: CompanionWire.encode(identity))
-            var turn: [String: Any] = ["start": 0, "end": 2, "text": text, "speakerID": id + ":state:unknown",
+            let resultBytes = try resultPayload(request: request, id: id, enhancedText: enhancedText ?? text,
+                turnText: turnText ?? text, tracked: tracked, reviewEvidence: reviewEvidence)
+            let spool = CompanionSpool(root: root.appendingPathComponent("companion/delivery"), nativeStoreID: native)
+            try spool.publish(bytes, to: spool.path("requests", id))
+            try spool.publish(resultBytes, to: spool.path("results", id))
+            try spool.publish(Data(CompanionWire.digest(resultBytes).utf8), to: spool.path("receipts", id, suffix: ".imported"))
+            return (id, rowID)
+        }
+        private func resultPayload(request: CompanionJobRequest, id: String, enhancedText: String, turnText: String,
+                                   tracked: String? = nil, reviewEvidence: String? = nil) throws -> Data {
+            let speaker = try XCTUnwrap(request.speaker)
+            let sourceObject = try JSONSerialization.jsonObject(with: CompanionWire.encode(speaker.sourceIdentity))
+            var turn: [String: Any] = ["start": 0, "end": 2, "text": turnText, "speakerID": id + ":state:unknown",
                                        "speakerLabel": "Unknown speaker", "speakerStatus": "unknown"]
             if let tracked {
                 turn["speakerID"] = id + ":cluster:" + tracked
@@ -239,16 +364,43 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
                 turn["continuitySpeakerID"] = CompanionWire.digest(Data(tracked.utf8))
                 turn["continuitySpeakerLabel"] = "Speaker " + tracked
             }
+            var enrichment: [String: Any] = ["sourceIdentity": sourceObject,
+                "firstPassSHA256": CompanionWire.digest(Data(speaker.firstPassText.utf8)), "enhancedText": enhancedText,
+                "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "a", count: 64), "turns": [turn]]
+            if let reviewEvidence {
+                enrichment["qualityEvidenceSHA256"] = reviewEvidence
+                enrichment["reviewReasons"] = [CompanionReviewReason.faint.rawValue]
+            }
+            if let evidence = request.repairQualityEvidenceSHA256 {
+                enrichment["qualityEvidenceSHA256"] = evidence
+                enrichment["repairDisposition"] = CompanionRepairDisposition.accepted.rawValue
+            }
             let result: [String: Any] = ["version": 1, "jobID": id, "kind": "speaker", "sourceStoreID": native.uuidString,
-                "speakerEnrichment": ["sourceIdentity": sourceObject, "firstPassSHA256": CompanionWire.digest(Data(text.utf8)),
-                    "enhancedText": text, "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "a", count: 64),
-                    "turns": [turn]]]
-            let resultBytes = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+                "speakerEnrichment": enrichment]
+            return try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+        }
+        func indexAcceptedRepair(qualityID: String, reversedText: String, evidence: String) async throws -> String {
+            try await indexAndRemoveLegacyFiles([qualityID])
             let spool = CompanionSpool(root: root.appendingPathComponent("companion/delivery"), nativeStoreID: native)
-            try spool.publish(bytes, to: spool.path("requests", id))
-            try spool.publish(resultBytes, to: spool.path("results", id))
-            try spool.publish(Data(CompanionWire.digest(resultBytes).utf8), to: spool.path("receipts", id, suffix: ".imported"))
-            return (id, rowID)
+            let index = CompanionDeliveryDatabase(databasePath: spool.root.appendingPathComponent("delivery.db").path, nativeStoreID: native)
+            try await index.initialize()
+            let record = try await index.record(jobID: qualityID)
+            let quality = try XCTUnwrap(record)
+            let result = try CompanionWire.decode(CompanionResult.self, data: XCTUnwrap(quality.resultPayload), limit: 2 * 1024 * 1024)
+            let original = try XCTUnwrap(result.speakerEnrichment?.enhancedText)
+            var repair = try CompanionWire.decode(CompanionJobRequest.self, data: quality.requestPayload, limit: 768 * 1024)
+            repair.processingStage = .repair
+            repair.repairBaselineSHA256 = CompanionWire.digest(Data(original.utf8))
+            repair.repairQualityEvidenceSHA256 = evidence
+            let bytes = try CompanionWire.encode(repair), id = CompanionWire.digest(bytes)
+            try await index.acknowledgeWithRepair(qualityID: qualityID, payload: bytes)
+            let repaired = try resultPayload(request: repair, id: id, enhancedText: reversedText, turnText: reversedText)
+            let attestation = try CompanionWire.decode(CompanionResult.self, data: repaired, limit: 2 * 1024 * 1024)
+            try CompanionWire.validate(attestation, request: repair, id: id)
+            XCTAssertEqual(attestation.speakerEnrichment?.publishedStage(for: repair), .repair)
+            try await index.importLegacy(requestPayload: bytes, resultPayload: repaired, stage: .acknowledged)
+            try await index.close()
+            return id
         }
         func indexAndRemoveLegacyFiles(_ ids: [String], queuedIDs: [String] = []) async throws {
             let spool = CompanionSpool(root: root.appendingPathComponent("companion/delivery"), nativeStoreID: native)
@@ -274,4 +426,12 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
             try FileManager.default.removeItem(at: root)
         }
     }
+}
+
+private struct PagingFixtureTransport: CompanionTransport {
+    func publishObject(sha256: String, data: Data) async throws {}
+    func publishJob(id: String, data: Data) async throws {}
+    func result(id: String) async throws -> Data? { nil }
+    func acknowledge(id: String, resultSHA256: String) async throws {}
+    func close() async {}
 }
