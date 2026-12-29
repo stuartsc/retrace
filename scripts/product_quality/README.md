@@ -76,6 +76,23 @@ and other pending rows. These markers describe queue state only. The command
 runs the same privacy checks without reading logs or reporting any recording
 content or identifiers. It leaves the regular cycle and its comparison alone.
 
+For review work, use `--profile-reviews` with the same database argument. It
+groups the last 24 hours by source and recording, using the same word and
+receipt checks as the regular report. The highest saved pass tracks what was
+published. A reviewer can finish successfully and retain an earlier version.
+Compare `words_awaiting_quality_by_kind` with its repair breakdown to separate
+saved sentences, unfinished repairs and drafts that were kept. These are
+metadata counts. The recorder still needs valid media, matching ownership,
+current visibility and an execution permit.
+
+For outstanding context requests, the report seeks other transcribed batches
+on the same track within 30 seconds. It uses an agreeing raw recording start
+from the reporting window, then a valid canonical batch timestamp. It reports
+legacy estimates and unavailable anchors separately. A following-only match
+cannot supply an earlier prompt. Even an earlier match can fail the recorder's
+checks for current text, recording origin or duplicated speech. No paths,
+timestamps or words are included in the report.
+
 For repair rows, use `--profile-repairs` with the same database argument.
 It reports `needs_repair_rows` and the same age buckets. The classifications
 apply in order.

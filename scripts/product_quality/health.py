@@ -45,6 +45,17 @@ REPAIR_KINDS = (
     "first_pass_repair_without_words", "other_repair_with_words", "other_repair_without_words",
     "first_pass_repair_unchecked", "other_repair_unchecked",
 )
+REVIEW_PASSES = ("first_pass", "second_pass", "third_or_later_pass", "unknown_pass")
+REVIEW_QUALITY_KINDS = (
+    "batched_sentence", "needs_repair", "native_retained_needs_review", "reviewed_excerpt",
+    "retained_local", "other_retained_needs_review", "other",
+)
+REVIEW_REPAIR_KINDS = ("native_first_pass_with_words", "other_with_words", "without_repair_row_words")
+REVIEW_CONTEXT_KINDS = ("potential_earlier", "potential_following_only", "no_potential_nearby")
+REVIEW_ANCHOR_KINDS = ("saved_raw_start", "canonical_batch_start", "estimated_first_row_start", "unavailable")
+REVIEW_NEARBY_MS = 30_000
+REVIEW_PATH_BYTES = 4096
+NONCANONICAL_BATCH_START = -1
 LOG_BYTES_PER_FILE = 1024 * 1024
 RESOURCE_ROW_LIMIT = 120
 RESOURCE_METADATA_BYTES_PER_ROW = 4096  # Native persistence limit.
@@ -90,20 +101,50 @@ def _has_words(text: str | None) -> bool:
     return any(c.isalnum() or (not c.isascii() and unicodedata.category(c).startswith("M")) for c in value)
 
 
-# Unlinked rows get distinct identities. An oversized or non-text value
-# cannot certify that a recording has readable words.
-WINDOW_QUERY = """
+def _canonical_batch_start(path: str) -> int | None:
+    if "\0" in path:
+        return None
+    # Match the native parser's basename, separator and ASCII digit rules.
+    name = path.rsplit("/", 1)[-1]
+    match = re.match(r"batch_([0-9]{1,18})_", name)
+    return int(match[1]) if match else NONCANONICAL_BATCH_START
+
+
+# The normal windows and review profile must agree on recording identity,
+# readable words and group-level review receipts. Unlinked rows stay distinct.
+RECORDING_SQL = "COALESCE(NULLIF(batch_audio_path, ''), audio_path)"
+RECORDING_GROUP_SQL = "source, recording, CASE WHEN recording IS NULL OR recording = '' THEN id END"
+WINDOW_SCOPE_SQL = """
+FROM main.audio_captures INDEXED BY idx_audio_captures_time
+WHERE start_time >= :day AND start_time <= :now
+  AND source IN ('microphone', 'system')
+"""
+HAS_WORDS_SQL = """
+CASE WHEN typeof(text) = 'text' AND length(CAST(text AS BLOB)) <= 32768
+     THEN coalesce(retrace_has_words(CAST(text AS BLOB)), 0) ELSE 0 END
+"""
+WORDS_SQL = "MAX(has_words AND recording IS NOT NULL AND recording != '')"
+QUALITY_CHECKED_SQL = "MAX(pass >= 2 OR instr(flags, ',word_review_v2,') > 0)"
+CONTEXT_REQUESTED_SQL = "MAX(instr(flags, ',context_requested_v1,') > 0)"
+CONTEXT_CHECKED_SQL = """
+MAX(pass >= 3 OR instr(flags, ',context_review_v1,') > 0 OR
+    (pass = 2 AND instr(flags, ',word_review_v2,') > 0))
+"""
+HELD_DRAFT_SQL = """
+MAX(has_words AND status = 'needs_repair' AND pass = 1 AND
+    instr(flags, ',native_first_pass_pending_v1,') > 0 AND
+    instr(flags, ',first_pass_repair_pending_v1,') > 0)
+"""
+
+WINDOW_QUERY = f"""
 WITH scoped AS MATERIALIZED (
     SELECT id, source, start_time, end_time,
-           COALESCE(NULLIF(batch_audio_path, ''), audio_path) AS recording,
+           {RECORDING_SQL} AS recording,
            transcript_status AS status,
-           CASE WHEN typeof(text) = 'text' AND length(CAST(text AS BLOB)) <= 32768
-                THEN coalesce(retrace_has_words(CAST(text AS BLOB)), 0) ELSE 0 END AS has_words,
+           ({HAS_WORDS_SQL}) AS has_words,
            transcription_pass AS pass,
            ',' || COALESCE(quality_flags, '') || ',' AS flags
-    FROM main.audio_captures INDEXED BY idx_audio_captures_time
-    WHERE start_time >= :day AND start_time <= :now
-      AND source IN ('microphone', 'system')
+    {WINDOW_SCOPE_SQL}
 ), recordings AS (
     SELECT source, MAX(start_time) AS latest,
            MAX(CASE WHEN recording IS NOT NULL AND recording != ''
@@ -111,18 +152,15 @@ WITH scoped AS MATERIALIZED (
            MAX(status = 'pending' AND instr(flags, ',pending_low_energy_v1,') > 0) AS probable_quiet_pending,
            MAX(status = 'pending' AND instr(flags, ',pending_low_energy_v1,') = 0) AS other_pending,
            MAX(status = 'needs_repair') AS needs_repair,
-           MAX(has_words AND recording IS NOT NULL AND recording != '') AS words,
+           {WORDS_SQL} AS words,
            MAX(pass = 2 AND has_words) AS quality_promoted,
            MAX(pass = 3 AND has_words) AS context_promoted,
-           MAX(pass >= 2 OR instr(flags, ',word_review_v2,') > 0) AS quality_checked,
-           MAX(instr(flags, ',context_requested_v1,') > 0) AS context_requested,
-           MAX(pass >= 3 OR instr(flags, ',context_review_v1,') > 0 OR
-               (pass = 2 AND instr(flags, ',word_review_v2,') > 0)) AS context_checked,
-           MAX(has_words AND status = 'needs_repair' AND pass = 1 AND
-               instr(flags, ',native_first_pass_pending_v1,') > 0 AND
-               instr(flags, ',first_pass_repair_pending_v1,') > 0) AS held_drafts
+           {QUALITY_CHECKED_SQL} AS quality_checked,
+           {CONTEXT_REQUESTED_SQL} AS context_requested,
+           {CONTEXT_CHECKED_SQL} AS context_checked,
+           {HELD_DRAFT_SQL} AS held_drafts
     FROM scoped
-    GROUP BY source, recording, CASE WHEN recording IS NULL OR recording = '' THEN id END
+    GROUP BY {RECORDING_GROUP_SQL}
 ), periods(label, since) AS (VALUES ('15m', :quarter), ('1h', :hour), ('24h', :day))
 SELECT source, label, MAX(latest), MAX(saved_end), count(*), SUM(probable_quiet_pending),
        SUM(other_pending), SUM(needs_repair), SUM(words), SUM(quality_checked),
@@ -131,6 +169,128 @@ SELECT source, label, MAX(latest), MAX(saved_end), count(*), SUM(probable_quiet_
        SUM(quality_promoted), SUM(context_promoted), SUM(other_pending AND NOT words)
 FROM periods JOIN recordings ON latest >= since
 GROUP BY source, label
+"""
+
+# Use two time-index seeks per outstanding group. Earlier takes precedence.
+# Distinct saved batches can overlap. Source, ordering and spoken words are
+# hints here. The native selector also checks origin, current pass and media.
+REVIEW_NEARBY_SQL = f"""
+SELECT 1 FROM main.audio_captures AS nearby INDEXED BY idx_audio_captures_time
+WHERE {{time_bounds}} AND nearby.start_time <= :now
+  AND typeof(nearby.start_time) = 'integer' AND typeof(nearby.end_time) = 'integer'
+  AND nearby.end_time > nearby.start_time AND nearby.end_time <= :now
+  AND nearby.source = r.source AND nearby.transcript_status = 'transcribed'
+  AND typeof(nearby.batch_audio_path) = 'text' AND nearby.batch_audio_path != ''
+  AND nearby.batch_audio_path != r.recording
+  AND ({HAS_WORDS_SQL})
+"""
+REVIEW_EARLIER_SQL = REVIEW_NEARBY_SQL.format(time_bounds=(
+    "nearby.start_time >= r.anchor - :nearby AND nearby.start_time < r.anchor"
+))
+REVIEW_FOLLOWING_SQL = REVIEW_NEARBY_SQL.format(time_bounds=(
+    "nearby.start_time > r.anchor AND nearby.start_time <= r.anchor + :nearby"
+))
+
+# The first matching category wins for each group. A saved batch with a
+# pass-one sentence wins over a repair row that shares its recording identity.
+REVIEW_PROFILE_QUERY = f"""
+WITH scoped AS MATERIALIZED (
+    SELECT id, source, start_time, {RECORDING_SQL} AS recording,
+           transcript_status AS status, ({HAS_WORDS_SQL}) AS has_words,
+           transcription_pass AS pass, ',' || COALESCE(quality_flags, '') || ',' AS flags,
+           typeof(batch_audio_path) = 'text' AND batch_audio_path != '' AS batched,
+           batch_audio_path IS NULL AND typeof(audio_path) = 'text' AND audio_path != ''
+               AND transcription_pass = 1 AND transcript_status IS NOT NULL AS raw_path
+    {WINDOW_SCOPE_SQL}
+), retained_flags AS (
+    SELECT *, raw_path AND status = 'needs_review' AS retained_review,
+           instr(flags, ',native_first_pass_pending_v1,') > 0 AS native_draft,
+           instr(flags, ',windowed_excerpt_without_full_text_v1,') > 0 AS reviewed_excerpt,
+           instr(flags, ',retained_local_draft_v1,') > 0 AS retained_local,
+           instr(flags, ',first_pass_repair_pending_v1,') > 0 OR
+               instr(flags, ',windowed_recording_excerpt_v1,') > 0 AS unfinished
+    FROM scoped
+), review_rows AS (
+    SELECT *, CASE WHEN raw_path AND typeof(start_time) = 'integer' THEN start_time END AS raw_start,
+           CASE WHEN retained_review THEN
+                CASE WHEN unfinished OR native_draft + reviewed_excerpt + retained_local > 1
+                     THEN 'other_retained_needs_review'
+                     WHEN native_draft THEN 'native_retained_needs_review'
+                     WHEN reviewed_excerpt THEN 'reviewed_excerpt'
+                     WHEN retained_local THEN 'retained_local'
+                     ELSE 'other_retained_needs_review'
+                END
+           END AS retained_kind
+    FROM retained_flags
+), recordings AS (
+    SELECT source, recording, MIN(CASE WHEN typeof(start_time) = 'integer' THEN start_time END) AS first_start,
+           MIN(raw_start) AS first_raw, MAX(raw_start) AS last_raw,
+           MAX(CASE WHEN typeof(pass) = 'integer' THEN pass END) AS highest_pass,
+           {WORDS_SQL} AS words, {QUALITY_CHECKED_SQL} AS quality_checked,
+           {CONTEXT_REQUESTED_SQL} AS context_requested, {CONTEXT_CHECKED_SQL} AS context_checked,
+           {HELD_DRAFT_SQL} AS held_drafts, MAX(status = 'needs_repair' AND has_words) AS repair_words,
+           CASE
+               WHEN MAX(batched AND pass = 1 AND has_words AND
+                        status IN ('transcribed', 'needs_review', 'language_uncertain')) THEN 'batched_sentence'
+               WHEN MAX(status = 'needs_repair') THEN 'needs_repair'
+               WHEN MAX(retained_review AND has_words) THEN
+                    CASE WHEN MIN(retained_kind) = MAX(retained_kind) THEN MAX(retained_kind)
+                         ELSE 'other_retained_needs_review' END
+               ELSE 'other'
+           END AS quality_kind
+    FROM review_rows
+    GROUP BY {RECORDING_GROUP_SQL}
+), parsed AS MATERIALIZED (
+    SELECT *, CASE WHEN context_requested AND NOT context_checked AND first_raw IS NULL
+                        AND typeof(recording) = 'text'
+                        AND length(CAST(recording AS BLOB)) BETWEEN 1 AND :path_bytes
+                   THEN retrace_batch_start(CAST(recording AS BLOB)) END AS batch_start
+    FROM recordings
+), anchor_kinds AS (
+    -- A name can predate the day when the first sentence crosses its edge.
+    -- Bound this extra lookback while leaving the full 30s around the anchor.
+    SELECT *, CASE WHEN context_requested AND NOT context_checked THEN
+                CASE WHEN first_raw = last_raw THEN 'saved_raw_start'
+                     WHEN first_raw IS NOT NULL THEN 'unavailable'
+                     WHEN batch_start BETWEEN :day - :nearby AND first_start THEN 'canonical_batch_start'
+                     WHEN batch_start = {NONCANONICAL_BATCH_START} AND first_start IS NOT NULL
+                     THEN 'estimated_first_row_start'
+                     ELSE 'unavailable' END
+              END AS anchor_kind
+    FROM parsed
+), anchored AS (
+    SELECT *, CASE anchor_kind
+                   WHEN 'saved_raw_start' THEN first_raw
+                   WHEN 'canonical_batch_start' THEN batch_start
+                   WHEN 'estimated_first_row_start' THEN first_start
+              END AS anchor
+    FROM anchor_kinds
+), classified AS MATERIALIZED (
+    SELECT source,
+           CASE WHEN highest_pass >= 3 THEN 'third_or_later_pass'
+                WHEN highest_pass = 2 THEN 'second_pass'
+                WHEN highest_pass = 1 THEN 'first_pass' ELSE 'unknown_pass' END AS pass_kind,
+           CASE WHEN words AND NOT quality_checked THEN quality_kind END AS awaiting_kind,
+           CASE WHEN words AND NOT quality_checked AND quality_kind = 'needs_repair' THEN
+                CASE WHEN held_drafts THEN 'native_first_pass_with_words'
+                     WHEN repair_words THEN 'other_with_words'
+                     ELSE 'without_repair_row_words'
+                END
+           END AS repair_kind,
+           anchor_kind,
+           CASE WHEN anchor_kind IS NOT NULL THEN
+                CASE
+                    WHEN anchor IS NULL THEN 'no_potential_nearby'
+                    WHEN EXISTS ({REVIEW_EARLIER_SQL}) THEN 'potential_earlier'
+                    WHEN EXISTS ({REVIEW_FOLLOWING_SQL}) THEN 'potential_following_only'
+                    ELSE 'no_potential_nearby'
+                END
+           END AS context_kind
+    FROM anchored AS r
+)
+SELECT source, pass_kind, awaiting_kind, repair_kind, anchor_kind, context_kind, count(*)
+FROM classified
+GROUP BY source, pass_kind, awaiting_kind, repair_kind, anchor_kind, context_kind
 """
 
 # Split the same index range used for the global totals. The date bounds also
@@ -479,9 +639,48 @@ def _read_repair_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -
                                total_key="needs_repair_rows", kinds=REPAIR_KINDS)
 
 
+def _read_review_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -> dict:
+    _check_deadline(deadline)
+    sources = {
+        source: {
+            "recordings": 0,
+            "recordings_by_highest_saved_pass": dict.fromkeys(REVIEW_PASSES, 0),
+            "words_awaiting_quality": 0,
+            "words_awaiting_quality_by_kind": dict.fromkeys(REVIEW_QUALITY_KINDS, 0),
+            "words_awaiting_quality_repair_by_kind": dict.fromkeys(REVIEW_REPAIR_KINDS, 0),
+            "context_outstanding": 0,
+            "context_outstanding_by_neighbor": dict.fromkeys(REVIEW_CONTEXT_KINDS, 0),
+            "context_outstanding_by_anchor": {
+                anchor: dict.fromkeys(REVIEW_CONTEXT_KINDS, 0) for anchor in REVIEW_ANCHOR_KINDS
+            },
+        }
+        for source in SOURCES
+    }
+    for source, stage, awaiting, repair, anchor, context, count in db.execute(REVIEW_PROFILE_QUERY, {
+        "day": now_ms - WINDOWS["24h"] * 1000,
+        "now": now_ms,
+        "nearby": REVIEW_NEARBY_MS,
+        "path_bytes": REVIEW_PATH_BYTES,
+    }):
+        counts = sources[source]
+        counts["recordings"] += count
+        counts["recordings_by_highest_saved_pass"][stage] += count
+        if awaiting is not None:
+            counts["words_awaiting_quality"] += count
+            counts["words_awaiting_quality_by_kind"][awaiting] += count
+        if repair is not None:
+            counts["words_awaiting_quality_repair_by_kind"][repair] += count
+        if context is not None:
+            counts["context_outstanding"] += count
+            counts["context_outstanding_by_neighbor"][context] += count
+            counts["context_outstanding_by_anchor"][anchor][context] += count
+    _check_deadline(deadline)
+    return {"status": "ok", "sources": sources}
+
+
 def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only: bool = False,
                    prior_as_of_ms: int | None = None, profile_pending: bool = False,
-                   profile_repairs: bool = False) -> dict:
+                   profile_repairs: bool = False, profile_reviews: bool = False) -> dict:
     _check_deadline(deadline)
     uri = database.absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=SQL_LOCK_WAIT_SECONDS)) as db:
@@ -521,6 +720,15 @@ def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only
         db.create_function("retrace_has_words", 1, check_words, deterministic=True)
         if profile_repairs:
             return _read_repair_profile(db, now_ms, deadline)
+        if profile_reviews:
+            def check_batch_start(raw: bytes) -> int | None:
+                try:
+                    return _canonical_batch_start(raw.decode(encoding))
+                except UnicodeDecodeError:
+                    return None
+
+            db.create_function("retrace_batch_start", 1, check_batch_start, deterministic=True)
+            return _read_review_profile(db, now_ms, deadline)
         sources = {
             source: {
                 "latest_age_seconds": None,
@@ -838,9 +1046,10 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
 
 def _collect(database: Path, log_directory: Path | None, *, now: float | None = None,
              prior_as_of_ms: int | None = None, profile_pending: bool = False,
-             profile_repairs: bool = False) -> dict:
+             profile_repairs: bool = False, profile_reviews: bool = False) -> dict:
     """Collect counters without exposing paths, transcripts or log payloads."""
-    if profile_pending and profile_repairs:
+    selected_profiles = sum((profile_pending, profile_repairs, profile_reviews))
+    if selected_profiles > 1:
         return {"status": "invalid_profile"}
     deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
     now = time.time() if now is None else now
@@ -853,9 +1062,9 @@ def _collect(database: Path, log_directory: Path | None, *, now: float | None = 
             prior_as_of_ms = None
         result = _read_database(database, now_ms, deadline - SQL_LOCK_WAIT_SECONDS,
                                 prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending,
-                                profile_repairs=profile_repairs)
+                                profile_repairs=profile_repairs, profile_reviews=profile_reviews)
         if result["status"] == "ok":
-            if not (profile_pending or profile_repairs):
+            if not selected_profiles:
                 if log_directory is None:
                     raise ValueError
                 result["logs"] = _read_logs(log_directory, now, deadline - SQL_LOCK_WAIT_SECONDS)
@@ -879,23 +1088,23 @@ def _collect(database: Path, log_directory: Path | None, *, now: float | None = 
 
 def collect(database: Path, log_directory: Path | None, *, now: float | None = None,
             prior_as_of_ms: int | None = None, profile_pending: bool = False,
-            profile_repairs: bool = False) -> dict:
+            profile_repairs: bool = False, profile_reviews: bool = False) -> dict:
     """Deny file writes at OS level. SQLite RO alone can recreate missing WAL sidecars."""
     child = """
 import json, runpy, sys
 from pathlib import Path
-database, logs, now, prior_as_of_ms, profile_pending, profile_repairs = json.load(sys.stdin)
+database, logs, now, prior_as_of_ms, profile_pending, profile_repairs, profile_reviews = json.load(sys.stdin)
 probe = runpy.run_path(sys.argv[1])['_collect']
 result = probe(Path(database), Path(logs) if logs is not None else None,
                now=now, prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending,
-               profile_repairs=profile_repairs)
+               profile_repairs=profile_repairs, profile_reviews=profile_reviews)
 print(json.dumps(result, allow_nan=False))
 """
     command = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)(deny network*)",
                sys.executable, "-I", "-B", "-c", child, str(Path(__file__).resolve())]
     try:
         arguments = [str(database), str(log_directory) if log_directory is not None else None,
-                     now, prior_as_of_ms, profile_pending, profile_repairs]
+                     now, prior_as_of_ms, profile_pending, profile_repairs, profile_reviews]
         run = subprocess.run(command, input=json.dumps(arguments).encode(),
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              timeout=TOTAL_BUDGET_SECONDS + 1, check=True, env={"PATH": "/usr/bin:/bin"})
@@ -914,11 +1123,12 @@ def main() -> int:
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--profile-pending", action="store_true", help="report only pending queue counts by age")
     profiles.add_argument("--profile-repairs", action="store_true", help="report only repair queue counts by age")
+    profiles.add_argument("--profile-reviews", action="store_true", help="report only review groups in the last 24 hours")
     args = parser.parse_args()
-    if args.log_directory is None and not (args.profile_pending or args.profile_repairs):
+    if args.log_directory is None and not (args.profile_pending or args.profile_repairs or args.profile_reviews):
         parser.error("--log-directory is required without a queue profile")
     result = collect(args.database, args.log_directory, profile_pending=args.profile_pending,
-                     profile_repairs=args.profile_repairs)
+                     profile_repairs=args.profile_repairs, profile_reviews=args.profile_reviews)
     print(json.dumps(result, sort_keys=True))
     return 0 if result["status"] == "ok" else 1
 

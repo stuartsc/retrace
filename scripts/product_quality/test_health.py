@@ -333,6 +333,247 @@ class HealthTests(unittest.TestCase):
         conflicting = subprocess.run(command + ["--profile-pending"], capture_output=True, timeout=6)
         self.assertEqual(conflicting.returncode, 2)
         self.assertEqual(conflicting.stdout, b"")
+
+    def test_review_profile_matches_window_cohorts_and_uses_disjoint_quality_categories(self):
+        native = "native_first_pass_pending_v1"
+        excerpt = "windowed_excerpt_without_full_text_v1"
+        local = "retained_local_draft_v1"
+        self.add(86400, batch="day boundary with private path")
+        self.add(86401, batch="day boundary with private path", stage=3)
+        self.add(100, batch="day boundary with private path", text="[blank_audio]")
+        self.add(200, batch=None, raw="day boundary with private path", status="needs_repair")
+        self.add(300, batch=None, raw="private repair", status="needs_repair", flags=native)
+        self.add(310, batch=None, raw="private native repair", status="needs_repair",
+                 flags=f"{native},first_pass_repair_pending_v1")
+        self.add(311, batch=None, raw="private native repair", status="needs_repair")
+        self.add(320, batch=None, raw="private wordless repair", status="needs_repair", text="[silence]")
+        self.add(321, batch=None, raw="private wordless repair", status="pending")
+        self.add(400, batch=None, raw="private draft", status="needs_review", flags=native)
+        self.add(500, batch=None, raw="private excerpt", status="needs_review", flags=excerpt)
+        self.add(510, batch=None, raw="private locally retained", status="needs_review", flags=local)
+        self.add(520, batch=None, raw="private competing flags", status="needs_review", flags=f"{native},{local}")
+        self.add(530, batch=None, raw="private competing excerpt", status="needs_review", flags=f"{excerpt},{local}")
+        self.add(540, batch=None, raw="private unfinished excerpt", status="needs_review",
+                 flags=f"{excerpt},first_pass_repair_pending_v1")
+        self.add(550, batch=None, raw="private conflicting rows", status="needs_review", flags=local)
+        self.add(550, batch=None, raw="private conflicting rows", status="needs_review", flags=excerpt)
+        self.add(600, batch=None, raw="private other draft", status="needs_review", flags=f"almost_{native},{local}_extra")
+        self.add(700, batch="private unclear status", status="private unknown status", flags="private arbitrary flag")
+        self.add(800, batch="private promoted", stage=1)
+        self.add(801, batch="private promoted", stage=2, text="")
+        self.add(900, batch="private context checked", stage=3)
+        self.add(1000, batch="private retained wording", flags="word_review_v2")
+        self.add(1100, batch="private unknown pass", stage=0)
+        self.add(1200, batch="private unset pass", stage=None)
+        self.add(1300, batch=None, raw=None)
+        self.add(1400, batch=None, raw=None)
+        self.add(0, batch="day boundary with private path", source="system")
+        self.add(-1, batch="private future")
+        self.add(1, batch="private nonnative", source="word")
+        self.add(700, batch="private oversized text", text="private char " * 3000)
+        self.add(720, batch="private binary text", text=b"private bytes")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE audio_captures SET text=CAST(X'FF' AS TEXT) WHERE batch_audio_path=?",
+                       ("private binary text",))
+
+        normal = self.collect()["sources"]
+        with patch.object(health, "_read_logs", side_effect=AssertionError("profile read logs")), \
+             patch.object(health, "_read_resource_usage", side_effect=AssertionError("profile read resources")), \
+             patch.object(health, "BACKLOG_QUERY", "invalid SQL that cannot run"):
+            profile = self.collect(profile_reviews=True)
+        self.assertEqual(set(profile), {"status", "sources"})
+        self.assertEqual(profile["status"], "ok")
+        mic = profile["sources"]["microphone"]
+        self.assertEqual(mic["recordings_by_highest_saved_pass"], {
+            "first_pass": 18, "second_pass": 1, "third_or_later_pass": 1, "unknown_pass": 2,
+        })
+        self.assertEqual(mic["words_awaiting_quality_by_kind"], {
+            "batched_sentence": 1, "needs_repair": 3, "native_retained_needs_review": 1,
+            "reviewed_excerpt": 1, "retained_local": 1, "other_retained_needs_review": 5, "other": 2,
+        })
+        self.assertEqual(mic["words_awaiting_quality_repair_by_kind"], {
+            "native_first_pass_with_words": 1, "other_with_words": 1, "without_repair_row_words": 1,
+        })
+        for source, counts in profile["sources"].items():
+            for metric in ("recordings", "words_awaiting_quality", "context_outstanding"):
+                self.assertEqual(counts[metric], normal[source]["windows"]["24h"][metric])
+            self.assertEqual(counts["recordings"], sum(counts["recordings_by_highest_saved_pass"].values()))
+            self.assertEqual(counts["words_awaiting_quality"], sum(counts["words_awaiting_quality_by_kind"].values()))
+            self.assertEqual(counts["words_awaiting_quality_by_kind"]["needs_repair"],
+                             sum(counts["words_awaiting_quality_repair_by_kind"].values()))
+            self.assertEqual(counts["context_outstanding"], sum(counts["context_outstanding_by_neighbor"].values()))
+            for kind, count in counts["context_outstanding_by_neighbor"].items():
+                self.assertEqual(count, sum(anchor[kind] for anchor in counts["context_outstanding_by_anchor"].values()))
+        encoded = json.dumps(profile)
+        for private in ("private", "sensitive words", "native_first_pass_pending_v1", str(NOW)):
+            self.assertNotIn(private, encoded)
+
+    def test_review_profile_classifies_potential_context_without_conflating_nearby_rows(self):
+        requested = "word_review_v2,context_requested_v1"
+        self.add(86400, batch=None, raw="edge target", status="needs_review", flags=requested)
+        self.add(86430, batch="earlier at 30s outside target cohort")
+
+        self.add(200, batch="first target", flags=requested)
+        self.add(190, batch="first target", flags=requested)
+        self.add(201, batch="earlier overlapping sentence")
+        self.add(170, batch="also following")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE audio_captures SET end_time=? WHERE batch_audio_path=?",
+                       ((NOW - 196) * 1000, "earlier overlapping sentence"))
+
+        self.add(400, batch="second target", flags=requested)
+        self.add(370, batch="following at 30s")
+        self.add(430.001, batch="too far earlier")
+
+        self.add(600, batch="third target", flags=requested)
+        self.add(600, batch="tied start")
+        self.add(595, batch="third target")
+        self.add(601, batch="wrong source", source="system")
+        self.add(602, batch="pending neighbor", status="pending")
+        self.add(603, batch="cue neighbor", text="[silence]")
+        self.add(604, batch="oversized neighbor", text="sensitive words " * 2400)
+        self.add(605, batch="bad end neighbor")
+        self.add(606, batch="bad encoding neighbor")
+        self.add(607, batch=None, raw="raw only neighbor")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE audio_captures SET end_time=start_time WHERE batch_audio_path=?", ("bad end neighbor",))
+            db.execute("UPDATE audio_captures SET text=CAST(X'FF' AS TEXT) WHERE batch_audio_path=?",
+                       ("bad encoding neighbor",))
+
+        self.add(800, batch=None, raw=None, flags=requested)
+        self.add(805, batch="independent but anchor unlinked")
+        self.add(900, batch="checked in same group", flags=requested)
+        self.add(899, batch="checked in same group", stage=2, flags="word_review_v2")
+        self.add(1000, batch="context already checked", flags=f"{requested},context_review_v1")
+        self.add(1100, batch="inexact flag", flags="word_review_v2,context_requested_v1_extra")
+        self.add(1200, source="system", batch="same source target", flags="context_requested_v1", stage=2)
+        self.add(1201, source="system", batch="same source earlier")
+        self.add(0, source="system", batch="newest target", flags=requested)
+        self.add(-1, source="system", batch="future neighbor")
+
+        normal = self.collect()["sources"]
+        profile = self.collect(profile_reviews=True)["sources"]
+        self.assertEqual(profile["microphone"]["context_outstanding_by_neighbor"], {
+            "potential_earlier": 2, "potential_following_only": 1, "no_potential_nearby": 2,
+        })
+        self.assertEqual(profile["system"]["context_outstanding_by_neighbor"], {
+            "potential_earlier": 1, "potential_following_only": 0, "no_potential_nearby": 1,
+        })
+        for source, counts in profile.items():
+            self.assertEqual(counts["context_outstanding"], normal[source]["windows"]["24h"]["context_outstanding"])
+
+    def test_review_profile_uses_recording_start_and_labels_estimated_and_unavailable_anchors(self):
+        requested = "word_review_v2,context_requested_v1"
+
+        def path(start_age, label):
+            return f"private/batch_123_directory/batch_{(NOW - start_age) * 1000}_{label}.m4a"
+
+        # Both neighbours are earlier than the first sentence, and following
+        # the real start. The raw start wins over a differently dated basename.
+        with_raw = path(500, "raw precedence")
+        self.add(200, batch=with_raw, flags=requested)
+        self.add(210, batch=None, raw=with_raw, status="pending", text="")
+        self.add(210, batch=None, raw=with_raw, status="pending", text="")
+        self.add(205, batch="private neighbour after raw start")
+        with_name = path(410, "canonical")
+        self.add(400, batch=with_name, flags=requested)
+        self.add(405, batch="private neighbour after canonical start")
+
+        self.add(600, batch="private/batch_١٨٠٠٠٠٠٠٠٠٠٠٠_legacy.m4a", flags=requested)
+        self.add(605, batch="private neighbour before estimate")
+        self.add(800, batch="private/batch_1234567890123456789_legacy.m4a", flags=requested)
+        self.add(805, batch="private neighbour before long digit estimate")
+
+        ambiguous = path(1010, "conflicting raw starts")
+        self.add(1000, batch=ambiguous, flags=requested)
+        self.add(1010, batch=None, raw=ambiguous, status="pending", text="")
+        self.add(1011, batch=None, raw=ambiguous, status="pending", text="")
+        self.add(1005, batch="private ambiguous neighbour")
+        self.add(1200, batch=path(1190, "impossible origin after sentence"), flags=requested)
+        self.add(1205, batch="private neighbour before impossible origin")
+        self.add(1400, batch="p" * 5000 + "/" + path(1410, "oversized path"), flags=requested)
+        self.add(1405, batch="private neighbour to oversized path")
+        self.add(1600, batch="private path with embedded separator\0" + path(1610, "nul"), flags=requested)
+        self.add(1605, batch="private neighbour to broken path")
+        self.add(86400, batch=path(86431, "outside bounded scope"), flags=requested)
+        self.add(86400, batch=path(86430, "bounded canonical origin"), flags=requested)
+        self.add(86460, batch="private neighbour at tightest lookback limit")
+
+        profile = self.collect(profile_reviews=True)["sources"]["microphone"]
+        self.assertEqual(profile["context_outstanding"], 10)
+        self.assertEqual(profile["context_outstanding_by_anchor"], {
+            "saved_raw_start": {"potential_earlier": 0, "potential_following_only": 1, "no_potential_nearby": 0},
+            "canonical_batch_start": {"potential_earlier": 1, "potential_following_only": 1, "no_potential_nearby": 0},
+            "estimated_first_row_start": {"potential_earlier": 2, "potential_following_only": 0, "no_potential_nearby": 0},
+            "unavailable": {"potential_earlier": 0, "potential_following_only": 0, "no_potential_nearby": 5},
+        })
+        self.assertNotIn("private", json.dumps(profile))
+        self.assertNotIn(str(NOW)[:8], json.dumps(profile))
+
+    def test_review_profile_requires_time_index_for_scope_and_nearby_lookups(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.create_function("retrace_has_words", 1, health._has_words, deterministic=True)
+            db.create_function("retrace_batch_start", 1, health._canonical_batch_start, deterministic=True)
+            detail = [row[3] for row in db.execute(
+                "EXPLAIN QUERY PLAN " + health.REVIEW_PROFILE_QUERY,
+                dict.fromkeys(("day", "now", "nearby", "path_bytes"), 0),
+            )]
+            for name in ("main.audio_captures", "nearby"):
+                index_seeks = [line for line in detail
+                               if f"SEARCH {name} USING INDEX idx_audio_captures_time" in line
+                               and "(start_time>? AND start_time<?)" in line]
+                self.assertEqual(len(index_seeks), 1 if name == "main.audio_captures" else 2)
+            db.execute("DROP INDEX idx_audio_captures_time")
+        self.assertEqual(self.collect(profile_reviews=True), {"status": "database_unavailable"})
+
+    def test_review_profile_checks_privacy_before_and_after_aggregation(self):
+        self.add(15)
+        profile = health._read_review_profile
+        with closing(sqlite3.connect(self.database)) as writer, writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+
+        def hold_after_read(*args):
+            result = profile(*args)
+            self.assertEqual(result["sources"]["microphone"]["words_awaiting_quality"], 1)
+            with closing(sqlite3.connect(self.database)) as writer, writer:
+                writer.execute("INSERT INTO retrace_audio_privacy_interval VALUES ('held')")
+            return result
+
+        with patch.object(health, "_read_review_profile", side_effect=hold_after_read) as read:
+            self.assertEqual(self.collect(profile_reviews=True), {"status": "privacy_blocked"})
+            self.assertEqual(self.collect(profile_reviews=True), {"status": "privacy_blocked"})
+            read.assert_called_once()
+
+    def test_review_profile_timeout_and_protection_failure_publish_no_partial_counts(self):
+        busy_query = ("WITH RECURSIVE busy(x) AS (VALUES (0) UNION ALL SELECT x + 1 FROM busy) "
+                      "SELECT count(*) FROM busy")
+        with patch.object(health, "REVIEW_PROFILE_QUERY", busy_query), \
+             patch.object(health, "TOTAL_BUDGET_SECONDS", 0.3):
+            self.assertEqual(self.collect(profile_reviews=True), {"status": "deadline_exceeded"})
+        for failure, status in ((subprocess.TimeoutExpired("probe", 4), "deadline_exceeded"),
+                                (FileNotFoundError(), "protected_probe_unavailable")):
+            with self.subTest(status=status), patch.object(health.subprocess, "run", side_effect=failure), \
+                 patch.object(health.sqlite3, "connect") as db:
+                self.assertEqual(health.collect(self.database, None, profile_reviews=True), {"status": status})
+                db.assert_not_called()
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "Mac sandbox required")
+    def test_review_profile_cli_runs_protected_without_logs_and_rejects_conflicting_profiles(self):
+        command = [sys.executable, "-B", health.__file__, "--database", str(self.database), "--profile-reviews"]
+        run = subprocess.run(command, capture_output=True, check=True, timeout=6)
+        profile = json.loads(run.stdout)
+        self.assertEqual(set(profile), {"status", "sources"})
+        self.assertEqual(profile["status"], "ok")
+        self.assertEqual(run.stderr, b"")
+        for source in health.SOURCES:
+            self.assertEqual(profile["sources"][source]["recordings"], 0)
+        for flag in ("--profile-pending", "--profile-repairs"):
+            conflicting = subprocess.run(command + [flag], capture_output=True, timeout=6)
+            self.assertEqual(conflicting.returncode, 2)
+            self.assertEqual(conflicting.stdout, b"")
+        self.assertEqual(self.collect(profile_reviews=True, profile_pending=True), {"status": "invalid_profile"})
+        self.assertEqual(self.collect(profile_reviews=True, profile_repairs=True), {"status": "invalid_profile"})
         self.assertIn(b"not allowed with argument", conflicting.stderr)
 
     def create_resource_table(self):
