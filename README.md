@@ -10,7 +10,9 @@ See [Updates and changelog](CHANGELOG.md) for bug fixes, improvements, validatio
 The audio repair branch gives Live one transcript for the microphone and permitted Mac audio.
 Words appear as speech is recognised. Better wording and speaker labels update the same paragraph.
 Scroll back to older speech, play the original audio for a saved passage, or use **Return to live**.
-Recording status and transcription progress are available in **Details**. [Preview the new reader](docs/fixtures/live-transcript-reading/conversation-reader.png)
+Recording status and transcription progress are available in **Details**. [See the conversation at two widths and across a quiet stretch](docs/fixtures/release-validation/2612.30.13/README.md)
+
+**30 December 2026 · Recorder candidate `2612.30.13`.** The last verified laptop installation was `2612.29.1`. The candidate gives recent speech another chance when a draft arrives late. It checks the original audio and keeps the earlier words if a proposed correction lacks support. A completed review can leave the text unchanged. [Test results and limits](docs/fixtures/release-validation/2612.30.13/README.md#release-checks) · [Engineering journal](docs/transcription-handoff-20261229.md) · [Run the read-only checks](scripts/product_quality/README.md)
 
 [Follow one sentence from live speech to a corrected transcript](docs/retrace-transcription.html) · [View the one-page illustrated guide (PDF)](docs/retrace-transcription.pdf)
 
@@ -19,7 +21,7 @@ Recording status and transcription progress are available in **Details**. [Previ
 Signed build `2612.10.2` introduced overlap checks in Conversation. The reader checks the five seconds shared by neighbouring recordings before combining matching words. It checks the audio unique to each recording for genuine repetitions and keeps both readings when the words are uncertain. Each original recording still opens. During a short load spike, the local preview keeps the words already on screen and their links to the original recording. It retains the last 400 ms of microphone audio so it can resume partway through a word. Expand **Overlapping recordings** to play the originals. Sending personal recordings to the companion Mac is an opt-in under **Settings → Audio → Private companion**. [Missing words and Live delays](docs/live-speech-coverage.md) · [Installation checks](docs/local-live-reader-update.md)
 
 In the `2612.10.1` preview timing test, with 500 recordings waiting and a saved transcription occupying the decoder, the first correct microphone word reached Live in 1.31 seconds, down from 2.40 seconds on the previous build. Mac audio went from 2.49 to 1.24 seconds. The paired headless test measured delivery to the Live controller and opened both original recordings from search. The physical display has a separate timing check. [Two-source timing and search results](docs/fixtures/release-validation/live-repair-2612.10.1-signed-contention.json)
-[Recording and transcription diagram](docs/live-conversation-delivery.md#how-a-recording-becomes-searchable) · [Builds, measurements and installation status](docs/live-conversation-delivery.md) · [Earlier phased audio journal](docs/phased-audio-delivery-20261113.md)
+[Recording and transcription diagram](docs/live-conversation-delivery.md#how-a-recording-becomes-searchable) · [Earlier build history](docs/live-conversation-delivery.md) · [November repair journal](docs/repair-20261113-journal.md)
 
 Progressive recall Phase 0/1 is in development on `feature/push-to-dictate`: an opt-in activity timeline, metadata search during OCR backlog, confirmed organisation changes, and exact saved evidence navigation. Activity context starts disabled and can be enabled with **Collect activity context while recording**; master pause still applies. [Validation and remaining Mac/Timely acceptance](docs/progressive-recall-validation.md) are tracked separately from installation and release.
 

@@ -2,6 +2,8 @@
 
 8 December 2026
 
+For the 30 December candidate, see [the native Conversation checks and installation status](fixtures/release-validation/2612.30.13/README.md#release-checks). The installation details below describe earlier builds.
+
 The first release must show words from the microphone and permitted Mac audio
 while recording continues. A broken quality worker or a long transcription
 queue must not delay either preview. Speaker-labelled history is independently switchable. Recent erasure and verified-blank storage have separate opt-ins. Floating captions and vocabulary hints are optional.
