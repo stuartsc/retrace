@@ -31,7 +31,17 @@ actor LocalWindowedPreviewModel {
     private struct Choice {
         let decoder: any TranscriptionProtocol
         let status: LivePreviewDecoderRuntime?
+        var useCPU: (@Sendable () -> Choice)?
         var useConfigured: (@Sendable () -> Choice)?
+
+        static func selected(_ url: URL, metal: Bool, replacing: URL?, make: @escaping MakeDecoder) -> Choice {
+            var choice = Choice(decoder: make(url, metal), status: .init(modelURL: url,
+                requestsMetal: metal, replacedModelURL: replacing, state: .selected))
+            if metal {
+                choice.useCPU = { .selected(url, metal: false, replacing: replacing, make: make) }
+            }
+            return choice
+        }
     }
     private let spellingHints: LiveSpellingHints?
     private let initialChoice: @Sendable () throws -> Choice
@@ -55,19 +65,17 @@ actor LocalWindowedPreviewModel {
             if let modelURL {
                 let metal = UserDefaults.standard.bool(forKey: LivePreviewDecoderSelection.metalTrialKey)
                 guard FileManager.default.isReadableFile(atPath: modelURL.path) else { throw VoiceRecognitionError.missingAssets }
-                return Choice(decoder: makeDecoder(modelURL, metal), status: .init(modelURL: modelURL,
-                    requestsMetal: metal, replacedModelURL: nil, state: .selected))
+                return .selected(modelURL, metal: metal, replacing: nil, make: makeDecoder)
             }
             let choice = selection()
             guard choice.modelIsReadable else { throw VoiceRecognitionError.missingAssets }
             let requested = choice.modelURL, metal = choice.requestsMetal
-            var primary = Choice(decoder: makeDecoder(requested, metal), status: .init(modelURL: requested,
-                requestsMetal: metal, replacedModelURL: choice.selectedFileUnavailable ? choice.selectedURL : nil, state: .selected))
+            var primary = Choice.selected(requested, metal: metal,
+                replacing: choice.selectedFileUnavailable ? choice.selectedURL : nil, make: makeDecoder)
             let configured = choice.configuredURL
             if requested.standardizedFileURL != configured.standardizedFileURL {
                 primary.useConfigured = {
-                    Choice(decoder: makeDecoder(configured, metal), status: .init(modelURL: configured,
-                        requestsMetal: metal, replacedModelURL: requested, state: .selected))
+                    .selected(configured, metal: metal, replacing: requested, make: makeDecoder)
                 }
             }
             return primary
@@ -104,13 +112,23 @@ actor LocalWindowedPreviewModel {
                     initialPrompt: lease?.whisperPrompt, languageHint: "en")
                 if let lease, spellingHints?.admits(lease) != true { throw CancellationError() }
                 try BackgroundProcessingContext.checkCancellation()
+                try admission?.withAdmission {}
                 status?.state = .decoded
                 return result
             } catch let error as TranscriptionError {
                 guard case .modelLoadFailed = error else { throw error }
                 try BackgroundProcessingContext.checkCancellation()
-                guard let fallback = choice.useConfigured else { status?.state = .unavailable; throw error }
+                // A backend outage affects every model. Keep the small selected
+                // model and the original CPU budget. Never retry an inference.
+                let backendFailed = WhisperCppTranscriptionService.isMetalUnavailable(error)
+                let retry = backendFailed ? choice.useCPU : choice.useConfigured
+                guard let fallback = retry, !backendFailed || BackgroundProcessingContext.permit != nil else {
+                    status?.state = .unavailable
+                    throw error
+                }
                 await choice.decoder.cleanup()
+                try BackgroundProcessingContext.checkCancellation()
+                try admission?.withAdmission {}
                 choice = fallback()
                 current = choice
                 status = choice.status

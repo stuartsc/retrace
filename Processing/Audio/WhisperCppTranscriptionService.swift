@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Darwin
 import Shared
 import CWhisper
 
@@ -24,6 +25,8 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     internal static let recallFirstEntropyThreshold: Float = 8.0
     internal static let recallFirstTemperatureIncrement: Float = 0.2
     internal static let recallFirstMaxInitialTimestamp: Float = 1.0
+    private static let metalBackendAvailable = WhisperCppTranscriptionService.probeMetalBackend()
+    private static let metalUnavailableMessage = "Whisper Metal backend is unavailable. Restart Retrace to retry Metal."
 
     /// Controls whisper.cpp decoding strategy
     public enum SamplingStrategy: Sendable {
@@ -48,8 +51,13 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
 
     #if DEBUG
     private var nativeInferenceStartedForTesting: (@Sendable () -> Void)?
+    private var probeMetalBackendForTesting: (@Sendable () -> Bool)?
     func setNativeInferenceStartedForTesting(_ callback: (@Sendable () -> Void)?) {
         nativeInferenceStartedForTesting = callback
+    }
+
+    func setMetalBackendProbeForTesting(_ probe: @escaping @Sendable () -> Bool) {
+        probeMetalBackendForTesting = probe
     }
     #endif
 
@@ -69,11 +77,32 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
 
     // MARK: - Initialization
 
+    /// Failure returned when the native Metal backend cannot be prepared.
+    public nonisolated static var metalUnavailable: TranscriptionError {
+        .modelLoadFailed(Self.metalUnavailableMessage)
+    }
+
+    /// Distinguishes an unavailable accelerator from a problem with the model file.
+    public nonisolated static func isMetalUnavailable(_ error: TranscriptionError) -> Bool {
+        guard case .modelLoadFailed(let message) = error else { return false }
+        return message == Self.metalUnavailableMessage
+    }
+
     /// Initialize whisper.cpp with the specified model
     public func initialize() async throws {
         try BackgroundProcessingContext.checkCancellation()
         cancelScheduledUnload()
         guard !isInitialized else { return }
+
+        if useGPU {
+            #if DEBUG
+            let metalAvailable = probeMetalBackendForTesting?() ?? Self.metalBackendAvailable
+            #else
+            let metalAvailable = Self.metalBackendAvailable
+            #endif
+            try BackgroundProcessingContext.checkCancellation()
+            guard metalAvailable else { throw Self.metalUnavailable }
+        }
 
         let expandedPath = NSString(string: modelPath).expandingTildeInPath
 
@@ -91,6 +120,24 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             "[WhisperCppTranscriptionService] Initialized with model: \(expandedPath), requestedBackend=\(useGPU ? "gpu" : "cpu")",
             category: .processing
         )
+    }
+
+    private static func probeMetalBackend() -> Bool {
+        // Loading a model on Metal before ggml has compiled its shaders can leave
+        // GPU tensors in a CPU fallback graph and abort the process. Initialize
+        // the same backend with no model first. The shared device keeps its library.
+        // Look up the public ggml APIs in Whisper's already loaded dependencies.
+        typealias InitializeBackend = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>?) -> OpaquePointer?
+        typealias FreeBackend = @convention(c) (OpaquePointer) -> Void
+        guard let loadedImages = dlopen(nil, RTLD_LAZY) else { return false }
+        defer { dlclose(loadedImages) }
+        guard let initializeAddress = dlsym(loadedImages, "ggml_backend_init_by_name"),
+              let freeAddress = dlsym(loadedImages, "ggml_backend_free") else { return false }
+        let initialize = unsafeBitCast(initializeAddress, to: InitializeBackend.self)
+        let freeBackend = unsafeBitCast(freeAddress, to: FreeBackend.self)
+        guard let backend = "Metal".withCString({ initialize($0, nil) }) else { return false }
+        freeBackend(backend)
+        return true
     }
 
     /// Cleanup

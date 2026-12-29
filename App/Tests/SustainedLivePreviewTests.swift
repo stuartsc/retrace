@@ -9,7 +9,7 @@ import XCTest
 final class SustainedLivePreviewTests: XCTestCase {
     /// Uses only authored, file-rendered Australian speech. The model is supplied
     /// explicitly so ordinary tests never read recordings, request an asset or open a device.
-    func testWarmedOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks() async throws {
+    private func pinnedModel() throws -> LocalWindowedPreviewModel {
         guard let modelPath = ProcessInfo.processInfo.environment["RETRACE_SUSTAINED_PREVIEW_MODEL"] else {
             throw XCTSkip("Supply the pinned local tiny model for the paced two-track sentence replay")
         }
@@ -17,9 +17,55 @@ final class SustainedLivePreviewTests: XCTestCase {
         let digest = SHA256.hash(data: try Data(contentsOf: modelURL, options: .mappedIfSafe))
             .map { String(format: "%02x", $0) }.joined()
         guard digest == "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b" else {
-            XCTFail("The supplied model does not match the production tiny model")
-            return
+            throw VoiceRecognitionError.invalidInput
         }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "io.retrace.test.\(UUID())"))
+        let selected = LivePreviewDecoderSelection.read(from: defaults, configuredPath: modelPath, includedModel: modelURL)
+        guard selected.modelURL == modelURL, selected.requestsMetal else { throw VoiceRecognitionError.invalidInput }
+        return LocalWindowedPreviewModel(selection: { selected })
+    }
+
+    /// Exercise the normal selected decoder, startup checks and governed CPU
+    /// retry with speech independent of permission to use macOS speech synthesis.
+    private func warm(_ model: LocalWindowedPreviewModel, governor: BackgroundProcessingGovernor) async throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts/audio_worker/readiness.wav")
+        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: false)
+        guard file.processingFormat.channelCount == 1, file.processingFormat.sampleRate == 16_000,
+              file.length == 48_000,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 48_000) else {
+            throw VoiceRecognitionError.invalidInput
+        }
+        try file.read(into: buffer)
+        let pcm = Data(bytes: try XCTUnwrap(buffer.int16ChannelData?[0]), count: Int(buffer.frameLength) * 2)
+        let started = ContinuousClock.now
+        _ = try await model.withTurn(for: .microphone) {
+            try await BackgroundProcessingContext.run(governor: governor, kind: .livePreview) {
+                let result = try await model.transcribe(pcm, admission: nil)
+                let words = Set(result.text.lowercased().split { !$0.isLetter }.map(String.init))
+                let hits = words.intersection(["blue", "proposal", "draft"]).count
+                let status = await model.status
+                print("PREVIEW_STARTUP requests_metal=\(status?.requestsMetal == true) required_words=\(hits)/3 elapsed=\(started.duration(to: .now))")
+                XCTAssertEqual(status?.state, .decoded)
+                XCTAssertEqual(hits, 3)
+            }
+            return nil
+        }
+    }
+
+    func testProductionStartupWithAuthoredPCM() async throws {
+        let model = try pinnedModel()
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        try await model.acquire()
+        do { try await warm(model, governor: governor) }
+        catch { await model.release(); await governor.close(); throw error }
+        await model.release()
+        await governor.close()
+    }
+
+    func testWarmedOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks() async throws {
+        let model = try pinnedModel()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("retrace-sustained-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                attributes: [.posixPermissions: 0o700])
@@ -34,9 +80,9 @@ final class SustainedLivePreviewTests: XCTestCase {
         }
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
-        let service = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: true, modelResidency: .onDemand(idleTimeout: .seconds(30)))
-        try await service.initialize()
-        let model = LocalWindowedPreviewModel { service }
+        try await model.acquire()
+        do { try await warm(model, governor: governor) }
+        catch { await model.release(); await governor.close(); throw error }
         let microphone = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .microphone)
         let mac = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .system)
         let controller = LiveTranscriptionController(changed: {}, makeSystemRecognizer: { UnavailableSentenceStream() },
@@ -85,10 +131,12 @@ final class SustainedLivePreviewTests: XCTestCase {
             }
         } catch {
             await controller.close()
+            await model.release()
             await governor.close()
             throw error
         }
         await controller.close()
+        await model.release()
         await governor.close()
     }
 
@@ -107,6 +155,10 @@ final class SustainedLivePreviewTests: XCTestCase {
         }
         try file.read(into: buffer)
         let channel = try XCTUnwrap(buffer.int16ChannelData?[0])
+        guard UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)).contains(where: { $0 != 0 }) else {
+            XCTFail("macOS rendered digital silence. The sustained preview test did not run.")
+            throw VoiceRecognitionError.invalidInput
+        }
         return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))) + Array(repeating: 0, count: 32_000)
     }
 

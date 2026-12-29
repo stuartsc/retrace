@@ -1,4 +1,5 @@
 import Foundation
+import Processing
 import Shared
 import XCTest
 @testable import App
@@ -152,6 +153,67 @@ final class LivePreviewDecoderSelectionTests: XCTestCase {
         await governor.close()
     }
 
+    func testMetalOutageKeepsTheSelectedModelAndSamePermitForBothLanes() async throws {
+        defaults.set(true, forKey: LivePreviewDecoderSelection.metalTrialKey)
+        let selected = selection()
+        let gpu = TestPreviewDecoder(file: alternate, failure: WhisperCppTranscriptionService.metalUnavailable)
+        let cpu = TestPreviewDecoder(file: alternate)
+        let shared = LocalWindowedPreviewModel(selection: { selected }, makeDecoder: { url, metal in
+            XCTAssertEqual(url, selected.modelURL)
+            return metal ? gpu : cpu
+        })
+        try await shared.acquire()
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        for source in [AudioSource.microphone, .system] {
+            _ = try await shared.withTurn(for: source) {
+                try await BackgroundProcessingContext.run(governor: governor, kind: .livePreview) {
+                    _ = try await shared.transcribe(Data(), admission: NativeMutationFence())
+                }
+                return nil
+            }
+        }
+        let gpuAttempts = await gpu.permits, cpuAttempts = await cpu.permits
+        XCTAssertEqual(gpuAttempts.count, 1)
+        XCTAssertEqual(cpuAttempts.count, 2)
+        XCTAssertEqual(gpuAttempts.first, cpuAttempts.first)
+        XCTAssertNotNil(cpuAttempts.first ?? nil)
+        let status = await shared.status
+        XCTAssertEqual(status?.state, .decoded)
+        XCTAssertEqual(status?.modelURL, alternate)
+        XCTAssertFalse(status?.requestsMetal ?? true)
+        XCTAssertNil(status?.replacedModelURL)
+        await shared.release()
+        await governor.close()
+    }
+
+    func testCPUFallbackNeedsAnActivePermitAndStillPermittedAudio() async throws {
+        defaults.set(true, forKey: LivePreviewDecoderSelection.metalTrialKey)
+        let selected = selection()
+        for withPermit in [false, true] {
+            let fence = NativeMutationFence()
+            let gpu = TestPreviewDecoder(file: alternate, failure: WhisperCppTranscriptionService.metalUnavailable,
+                onCleanup: { fence.invalidate() })
+            let cpu = TestPreviewDecoder(file: alternate)
+            let shared = LocalWindowedPreviewModel(selection: { selected }, makeDecoder: { _, metal in metal ? gpu : cpu })
+            try await shared.acquire()
+            do {
+                _ = try await BackgroundProcessingContext.$permit.withValue(withPermit ? .init(threadCount: 1) : nil) {
+                    try await shared.transcribe(Data(), admission: fence)
+                }
+                XCTFail("An ungoverned or revoked retry must never run")
+            } catch is CancellationError {
+                XCTAssertTrue(withPermit)
+            } catch let error as TranscriptionError {
+                XCTAssertFalse(withPermit)
+                XCTAssertTrue(WhisperCppTranscriptionService.isMetalUnavailable(error))
+            }
+            let attempts = await cpu.permits
+            XCTAssertTrue(attempts.isEmpty)
+            await shared.release()
+        }
+    }
+
     func testInferenceErrorIsNotRetriedAndBrokenConfiguredModelHasNoFurtherFallback() async throws {
         defaults.set(true, forKey: LivePreviewDecoderSelection.metalTrialKey)
         let selected = selection()
@@ -193,9 +255,12 @@ private actor TestPreviewDecoder: TranscriptionProtocol {
     private let file: URL
     private let failure: TranscriptionError?
     private(set) var permits: [UUID?] = []
-    init(file: URL, failure: TranscriptionError? = nil) { self.file = file; self.failure = failure }
+    private let onCleanup: @Sendable () -> Void
+    init(file: URL, failure: TranscriptionError? = nil, onCleanup: @escaping @Sendable () -> Void = {}) {
+        self.file = file; self.failure = failure; self.onCleanup = onCleanup
+    }
     func initialize() {}
-    func cleanup() {}
+    func cleanup() { onCleanup() }
     func transcribe(_ pcm: Data) throws -> TranscriptionResult { throw TranscriptionError.notImplemented("fixture") }
     func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?) throws -> DetailedTranscriptionResult {
         permits.append(BackgroundProcessingContext.permit?.id)

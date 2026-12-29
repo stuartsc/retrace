@@ -8,6 +8,53 @@ import Shared
 
 final class WhisperModelResidencyTests: XCTestCase {
     #if DEBUG
+    func testUnavailableMetalStopsBeforeLoadingTheModel() async throws {
+        let modelPath = Self.missingModelPath()
+        let service = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: true,
+            modelResidency: .onDemand(idleTimeout: .seconds(1)))
+        await service.setMetalBackendProbeForTesting { false }
+
+        do {
+            _ = try await service.transcribe(Data(repeating: 0, count: 32_000))
+            XCTFail("An unavailable Metal backend must stop before GPU model load")
+        } catch let error as TranscriptionError {
+            XCTAssertTrue(WhisperCppTranscriptionService.isMetalUnavailable(error))
+        }
+    }
+
+    func testCPUModelLoadsWithoutCheckingMetal() async throws {
+        let modelPath = Self.missingModelPath()
+        let service = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: false)
+        await service.setMetalBackendProbeForTesting {
+            XCTFail("CPU model loading must not probe Metal")
+            return false
+        }
+
+        do {
+            try await service.initialize()
+            XCTFail("The missing CPU model must fail to load")
+        } catch TranscriptionError.modelLoadFailed(let message) {
+            XCTAssertTrue(message.contains(modelPath))
+            XCTAssertFalse(WhisperCppTranscriptionService.isMetalUnavailable(.modelLoadFailed(message)))
+        }
+    }
+
+    func testMetalProbeRechecksPermitBeforeLoadingTheModel() async throws {
+        let service = WhisperCppTranscriptionService(modelPath: Self.missingModelPath(), useGPU: true)
+        let permit = BackgroundProcessingPermit(threadCount: 2)
+        await service.setMetalBackendProbeForTesting {
+            permit.cancellation.cancel()
+            return true
+        }
+
+        do {
+            try await BackgroundProcessingContext.$permit.withValue(permit) {
+                try await service.initialize()
+            }
+            XCTFail("A permit revoked during the Metal probe must stop model loading")
+        } catch is CancellationError {}
+    }
+
     func testNativePermitRevocationJoinsInferenceAndModelRemainsUsable() async throws {
         try await assertNativePermitRevocation(languageHint: "en")
     }
