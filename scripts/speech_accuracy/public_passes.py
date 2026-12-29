@@ -24,6 +24,8 @@ HERE = Path(__file__).resolve().parent
 INVENTORY_SHA256 = "50cdc35aea3bcf141153bcc31c8522a6a0db42166b099082d1803e62ab3a3396"
 SOURCE_SHA256 = "f08870945d45b91a171f86baeb7edc5c04522a9c04c0025115fba74e92956670"
 PCM_SHA256 = "e0dd61f0d59fc52f3a83ec466dae7a66123c88820a5d210acecf317096331b06"
+PREVIEW_MODEL_SHA256 = "c26419bb99127753009166b219390016d7db37c5c6c1279e3c2cda201639352b"
+QUALITY_MODEL_SHA256 = "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
 SAMPLE_COUNTS = (
     40987, 61471, 112000, 82548, 104971, 100480, 75957, 53234, 120167, 67851, 45121,
     42775, 67754, 133440, 98928, 133544, 100006, 83839, 56785, 122305, 49850, 43040,
@@ -33,7 +35,26 @@ PASSES = ("baseline", "draft", "quality", "selected")
 TIMED_PASSES = PASSES[:3]
 COHORTS = ("vctk_sentences", "attenuated_45dbfs", "attenuated_55dbfs")
 CASE = "-[ProcessingTests.PublicTranscriptReplayTests testShortAndFullReadingsOnPinnedPublicAudio]"
+CASE_MARKER = re.escape(f"Test Case '{CASE}'")
 PREFIX = "PUBLIC_REPLAY "
+RECEIPT_PREFIX = "PUBLIC_REPLAY_RECEIPT "
+SUITES = ("Selected tests", "RetracePackageTests.xctest", "PublicTranscriptReplayTests")
+XCTEST_MARKER = re.compile(r"(?:Test (?:Suite|Case) |\s*Executed )")
+ELAPSED = r"[0-9]+(?:\.[0-9]+)?"
+DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\."
+SUMMARY = rf"\s*Executed 1 test, with 0 failures \(0 unexpected\) in {ELAPSED} \({ELAPSED}\) seconds"
+XCTEST_EVENTS = (
+    *(rf"Test Suite '{re.escape(suite)}' started at {DATE}" for suite in SUITES),
+    rf"{CASE_MARKER} started\.",
+    rf"{CASE_MARKER} passed \({ELAPSED} seconds\)\.",
+    *(event for suite in reversed(SUITES)
+      for event in (rf"Test Suite '{re.escape(suite)}' passed at {DATE}", SUMMARY)),
+)
+CASE_STARTED = len(SUITES) + 1
+DECISION = re.compile(r"stage=quality reason=[A-Za-z]+ before=[0-9]+ after=[0-9]+ matched=[0-9]+ "
+                      r"coveragePct=(?:[0-9]+|na) modelConfidencePct=(?:[0-9]+|na) gate=(eligible|keep)")
+ROW_KEYS = {*PASSES, *(name + "_ms" for name in TIMED_PASSES),
+            "corpus", "index", "samples", "decision", "changes_words"}
 
 
 def canonical_json(value):
@@ -42,6 +63,14 @@ def canonical_json(value):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def digest_file(path):
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
 
 
 def validate_inventory(rows):
@@ -105,55 +134,76 @@ def write_private(path, data):
         stream.write(data)
 
 
-def parse_log(text):
-    rows = []
-    case_events = []
-    suite_passed = False
-    suite_failed = False
-    summaries = []
-    for line in text.split("\n"):
-        if line.startswith(PREFIX):
-            public.fail_unless(len(rows) < len(SAMPLE_COUNTS) and len(line) <= 32_768,
-                               "Unexpected replay row count or size")
-            rows.append(json.loads(line[len(PREFIX):]))
-        elif line.startswith(f"Test Case '{CASE}' "):
-            case_events.append(line[len(f"Test Case '{CASE}' "):])
-        elif line.startswith("Test Suite 'Selected tests' passed at "):
-            suite_passed = True
-        elif line.startswith("Test Suite ") and "' failed at " in line:
-            suite_failed = True
-        elif re.match(r"\s*Executed \d+ tests?, with ", line):
-            summaries.append(line.lstrip())
+def unique_fields(pairs):
+    fields = dict(pairs)
+    public.fail_unless(len(fields) == len(pairs), "Duplicate field in replay log")
+    return fields
+
+
+def validate_receipt(receipt, test_executable_sha256):
+    expected = {
+        "version": 1,
+        "corpus_sha256": PCM_SHA256,
+        "preview_model_sha256": PREVIEW_MODEL_SHA256,
+        "quality_model_sha256": QUALITY_MODEL_SHA256,
+        "test_executable_sha256": test_executable_sha256,
+        "use_gpu": False,
+        "threads": 1,
+    }
     public.fail_unless(
-        suite_passed and not suite_failed and summaries
-        and all(line.startswith("Executed 1 test, with 0 failures (0 unexpected) in ") for line in summaries)
-        and len(case_events) == 2
-        and case_events[0] == "started."
-        and re.fullmatch(r"passed \(\d+(?:\.\d+)? seconds\)\.", case_events[1]),
+        isinstance(receipt, dict) and receipt.keys() == expected.keys()
+        and all(type(receipt[key]) is type(value) and receipt[key] == value for key, value in expected.items())
+        and re.fullmatch(r"[0-9a-f]{64}", test_executable_sha256),
+        "Replay receipt differs from the pinned models, CPU settings or XCTest executable",
+    )
+
+
+def parse_log(text, test_executable_sha256):
+    rows = []
+    receipt = None
+    event_index = 0
+    for line in text.split("\n"):
+        if XCTEST_MARKER.match(line):
+            public.fail_unless(
+                event_index < len(XCTEST_EVENTS) and re.fullmatch(XCTEST_EVENTS[event_index], line),
+                "XCTest replay has unexpected or out-of-order completion markers",
+            )
+            event_index += 1
+        elif line.startswith(RECEIPT_PREFIX):
+            public.fail_unless(event_index >= CASE_STARTED and receipt is None and len(line) <= 4096,
+                               "Unexpected replay receipt count, order or size")
+            receipt = json.loads(line[len(RECEIPT_PREFIX):], object_pairs_hook=unique_fields)
+            validate_receipt(receipt, test_executable_sha256)
+        elif line.startswith(PREFIX):
+            public.fail_unless(receipt is not None and len(rows) < len(SAMPLE_COUNTS) and len(line) <= 32_768,
+                               "Unexpected replay row count, order or size")
+            rows.append(json.loads(line[len(PREFIX):], object_pairs_hook=unique_fields))
+    public.fail_unless(
+        event_index == len(XCTEST_EVENTS),
         "XCTest replay did not complete successfully",
     )
+    public.fail_unless(receipt is not None, "Missing replay receipt")
     public.fail_unless(len(rows) == len(SAMPLE_COUNTS), "Missing replay rows")
     for index, (row, count) in enumerate(zip(rows, SAMPLE_COUNTS)):
         public.fail_unless(
-            isinstance(row, dict) and row.get("corpus") == PCM_SHA256
-            and type(row.get("index")) is int and row["index"] == index
-            and type(row.get("samples")) is int and row["samples"] == count,
+            isinstance(row, dict) and row.keys() == ROW_KEYS and row["corpus"] == PCM_SHA256
+            and type(row["index"]) is int and row["index"] == index
+            and type(row["samples"]) is int and row["samples"] == count,
             "Unexpected replay identity, order or sample count",
         )
-        decision = row.get("decision")
+        decision = DECISION.fullmatch(row["decision"]) if isinstance(row["decision"], str) else None
         public.fail_unless(
-            all(isinstance(row.get(name), str) for name in PASSES)
-            and isinstance(decision, str)
-            and decision.endswith((" gate=eligible", " gate=keep"))
-            and (row["selected"] == row["draft"]
-                 or (decision.endswith(" gate=eligible") and row["selected"] == row["quality"])),
+            all(isinstance(row[name], str) for name in PASSES)
+            and decision is not None and type(row["changes_words"]) is bool
+            and (not row["changes_words"] or row["quality"] != row["draft"])
+            and row["selected"] == row["quality" if decision[1] == "eligible" and row["changes_words"] else "draft"],
             "Invalid transcript pass or selection result",
         )
         for name in TIMED_PASSES:
             elapsed = row.get(name + "_ms")
             public.fail_unless(type(elapsed) in (int, float) and 0 <= elapsed <= 3_600_000,
                                "Invalid inference elapsed time")
-    return rows
+    return receipt, rows
 
 
 def timing(rows, indices):
@@ -189,7 +239,7 @@ def selection_outcome(row):
     return "draft_retained_by_gate"
 
 
-def report(rows, replay):
+def report(rows, replay, receipt):
     clips = [(cohort, speaker, reference, None) for cohort, speaker, reference, _, _ in rows]
     errors = {
         name: [
@@ -218,7 +268,8 @@ def report(rows, replay):
             "selection": dict(Counter(map(selection_outcome, selected))),
             "timing": timing(replay, indices),
         }
-    return {"corpus_sha256": PCM_SHA256, "inventory_sha256": INVENTORY_SHA256, "cohorts": groups}
+    return {"corpus_sha256": PCM_SHA256, "inventory_sha256": INVENTORY_SHA256,
+            "replay_receipt": receipt, "cohorts": groups}
 
 
 def main():
@@ -232,12 +283,15 @@ def main():
     score = commands.add_parser("score")
     score.add_argument("--inventory", required=True, type=Path)
     score.add_argument("--log", required=True, type=Path)
+    score.add_argument("--test-executable", required=True, type=Path,
+                       help="executable within the same XCTest bundle used for replay")
     args = parser.parse_args()
     try:
         if args.command == "score":
             rows = load_inventory(args.inventory)
-            replay = parse_log(read_bounded(args.log, 16 * 1024 * 1024).decode("utf-8"))
-            print(json.dumps(report(rows, replay), indent=2))
+            receipt, replay = parse_log(read_bounded(args.log, 16 * 1024 * 1024).decode("utf-8"),
+                                        digest_file(args.test_executable))
+            print(json.dumps(report(rows, replay, receipt), indent=2))
         elif args.fetch_public:
             public.fail_unless(not args.pcm.exists() and not args.inventory.exists()
                                and args.pcm.resolve() != args.inventory.resolve(),
