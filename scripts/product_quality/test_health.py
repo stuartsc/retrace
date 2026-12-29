@@ -3,6 +3,8 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -103,6 +105,102 @@ class HealthTests(unittest.TestCase):
         result = health.collect(self.database, self.logs, now=NOW, prior_as_of_ms=(NOW - 10) * 1000)
         self.assertEqual(result["dated_backlog"]["relative_to_previous"]["before_observation"],
                          {"pending_rows": 1, "needs_repair_rows": 0})
+
+    def test_pending_profile_classifies_every_row_at_exact_age_boundaries(self):
+        with patch.object(health, "_read_logs", side_effect=AssertionError("logs accessed")), \
+             patch.object(health, "_read_resource_usage", side_effect=AssertionError("telemetry accessed")), \
+             patch.object(health, "_has_words", side_effect=AssertionError("text accessed")):
+            empty = self.collect(profile_pending=True)
+            self.assertEqual(empty["pending_rows"], 0)
+            self.assertTrue(all(not any(bucket.values()) for bucket in empty["age_buckets"].values()))
+
+            rows = (
+                (0, None, "private/audio/batch_first"),
+                (900, "pending_low_energy_v1", "private/audio/batch_hint"),
+                (900.001, "pending_low_energy_v1,unknown-private-flag", "private/audio/batch_mixed"),
+                (86_400, "windowed_recording_excerpt_v1", "private/audio/batch_excerpt"),
+                (86_400.001, "windowed_recording_excerpt_v1,unknown-private-flag", "private/audio/batch_mixed"),
+                (604_800, "not_pending_low_energy_v1", "private/audio/batch_old"),
+                (604_800.001, None, "private/audio/other"),
+                (-0.001, None, "private/audio/batch_clock"),
+            )
+            for age, flags, path in rows:
+                self.add(age, status="pending", source="private source", flags=flags, raw=path)
+            self.add(10, status="needs_repair", raw="private/audio/batch_repair")
+            self.add(10, status="needs_review", flags="windowed_recording_excerpt_v1")
+            with closing(sqlite3.connect(self.database)) as db, db:
+                for start in (None, "invalid date", sqlite3.Binary(b"bad"), NOW * 1000 - 0.5,
+                              health.MIN_UNIX_SECONDS * 1000 - 1, health.MAX_UNIX_SECONDS * 1000 + 1000):
+                    db.execute("INSERT INTO audio_captures(start_time, transcript_status) VALUES (?, 'pending')",
+                               (start,))
+            result = self.collect(profile_pending=True)
+
+        self.assertEqual(set(result), {"status", "pending_rows", "age_buckets"})
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["pending_rows"], 14)
+        kinds = ("unclassified_batch", "low_energy_hint", "saved_excerpt", "other_pending")
+        self.assertEqual(result["age_buckets"], {age: dict(zip(kinds, counts)) for age, counts in {
+            "up_to_15m": (1, 1, 0, 0),
+            "over_15m_to_24h": (1, 0, 1, 0),
+            "over_24h_to_7d": (2, 0, 0, 0),
+            "over_7d": (0, 0, 0, 1),
+            "undated_or_invalid": (0, 0, 0, 6),
+            "future": (1, 0, 0, 0),
+        }.items()})
+
+    def test_pending_profile_uses_index_and_no_temporary_sort(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            detail = " ".join(row[3] for row in db.execute(
+                "EXPLAIN QUERY PLAN " + health.PENDING_PROFILE_QUERY,
+                dict.fromkeys(("minimum", "maximum", "now", "quarter", "day", "week"), 0),
+            ))
+            self.assertIn("SEARCH main.audio_captures USING INDEX idx_audio_captures_transcript_status", detail)
+            self.assertNotIn("TEMP B-TREE", detail)
+            self.assertIn("CO-ROUTINE pending", detail)
+            db.execute("DROP INDEX idx_audio_captures_transcript_status")
+        self.assertEqual(self.collect(profile_pending=True), {"status": "database_unavailable"})
+
+    def test_pending_profile_checks_privacy_before_and_after_aggregation(self):
+        self.add(15, status="pending")
+        profile = health._read_pending_profile
+        with closing(sqlite3.connect(self.database)) as writer, writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+
+        def hold_after_read(*args):
+            result = profile(*args)
+            self.assertEqual(result["pending_rows"], 1)
+            with closing(sqlite3.connect(self.database)) as writer, writer:
+                writer.execute("INSERT INTO retrace_audio_privacy_interval VALUES ('held')")
+            return result
+
+        with patch.object(health, "_read_pending_profile", side_effect=hold_after_read) as read:
+            self.assertEqual(self.collect(profile_pending=True), {"status": "privacy_blocked"})
+            self.assertEqual(self.collect(profile_pending=True), {"status": "privacy_blocked"})
+            read.assert_called_once()
+
+    def test_pending_profile_times_out_without_partial_counts_or_fallback(self):
+        busy_query = ("WITH RECURSIVE busy(x) AS (VALUES (0) UNION ALL SELECT x + 1 FROM busy) "
+                      "SELECT count(*) FROM busy")
+        with patch.object(health, "PENDING_PROFILE_QUERY", busy_query), \
+             patch.object(health, "TOTAL_BUDGET_SECONDS", 0.3):
+            self.assertEqual(self.collect(profile_pending=True), {"status": "deadline_exceeded"})
+        with patch.object(health.subprocess, "run", side_effect=subprocess.TimeoutExpired("probe", 4)) as run, \
+             patch.object(health.sqlite3, "connect") as db:
+            self.assertEqual(health.collect(self.database, None, profile_pending=True),
+                             {"status": "deadline_exceeded"})
+            self.assertEqual(run.call_args.kwargs["timeout"], health.TOTAL_BUDGET_SECONDS + 1)
+            db.assert_not_called()
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "Mac sandbox required")
+    def test_pending_profile_cli_uses_protected_helper_without_log_directory(self):
+        self.add(0, status="pending", raw="private/audio/batch_test")
+        run = subprocess.run([sys.executable, "-B", health.__file__, "--database", str(self.database),
+                              "--profile-pending"], capture_output=True, check=True, timeout=6)
+        profile = json.loads(run.stdout)
+        self.assertEqual(profile["pending_rows"], 1)
+        self.assertEqual(set(profile), {"status", "pending_rows", "age_buckets"})
+        self.assertEqual(run.stderr, b"")
 
     def create_resource_table(self):
         with closing(sqlite3.connect(self.database)) as db:

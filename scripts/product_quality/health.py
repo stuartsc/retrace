@@ -37,6 +37,8 @@ MIN_UNIX_SECONDS = -62_135_596_800
 MAX_UNIX_SECONDS = 253_402_300_799
 BACKLOG_COMPARISON_SECONDS = 86_400
 BACKLOG_KEYS = ("pending_rows", "needs_repair_rows")
+PENDING_AGES = ("up_to_15m", "over_15m_to_24h", "over_24h_to_7d", "over_7d", "undated_or_invalid", "future")
+PENDING_KINDS = ("unclassified_batch", "low_energy_hint", "saved_excerpt", "other_pending")
 LOG_BYTES_PER_FILE = 1024 * 1024
 RESOURCE_ROW_LIMIT = 120
 RESOURCE_METADATA_BYTES_PER_ROW = 4096  # Native persistence limit.
@@ -114,6 +116,36 @@ FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
 WHERE transcript_status IN ('pending', 'needs_repair')
 GROUP BY transcript_status
 """
+
+# Match the native selector's exact metadata values and batch path predicate.
+# Fixed counts avoid sorting. LIMIT -1 OFFSET 0 keeps SQLite from flattening
+# the co-routine and evaluating both classifiers again for each of 24 counts.
+PENDING_PROFILE_QUERY = """
+WITH pending AS (
+    SELECT CASE
+               WHEN typeof(start_time) != 'integer' OR start_time < :minimum OR start_time > :maximum
+                   THEN 'undated_or_invalid'
+               WHEN start_time > :now THEN 'future'
+               WHEN start_time >= :quarter THEN 'up_to_15m'
+               WHEN start_time >= :day THEN 'over_15m_to_24h'
+               WHEN start_time >= :week THEN 'over_24h_to_7d'
+               ELSE 'over_7d'
+           END AS age,
+           CASE
+               WHEN quality_flags = 'pending_low_energy_v1' THEN 'low_energy_hint'
+               WHEN quality_flags = 'windowed_recording_excerpt_v1' THEN 'saved_excerpt'
+               WHEN audio_path LIKE '%batch_%' THEN 'unclassified_batch'
+               ELSE 'other_pending'
+           END AS kind
+    FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
+    WHERE transcript_status = 'pending'
+    LIMIT -1 OFFSET 0
+)
+SELECT count(*),
+""" + ",\n".join(
+    f"count(*) FILTER (WHERE age = '{age}' AND kind = '{kind}')"
+    for age in PENDING_AGES for kind in PENDING_KINDS
+) + "\nFROM pending"
 
 RESOURCE_QUERY = """
 SELECT timestamp,
@@ -354,8 +386,27 @@ def _read_resource_usage(db: sqlite3.Connection, hour_ms: int, now_ms: int, dead
     }
 
 
+def _read_pending_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -> dict:
+    _check_deadline(deadline)
+    total, *counts = db.execute(PENDING_PROFILE_QUERY, {
+        "minimum": MIN_UNIX_SECONDS * 1000,
+        "maximum": MAX_UNIX_SECONDS * 1000 + 999,
+        "now": now_ms,
+        "quarter": now_ms - WINDOWS["15m"] * 1000,
+        "day": now_ms - WINDOWS["24h"] * 1000,
+        "week": now_ms - 7 * WINDOWS["24h"] * 1000,
+    }).fetchone()
+    _check_deadline(deadline)
+    values = iter(counts)
+    return {
+        "status": "ok",
+        "pending_rows": total,
+        "age_buckets": {age: {kind: next(values) for kind in PENDING_KINDS} for age in PENDING_AGES},
+    }
+
+
 def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only: bool = False,
-                   prior_as_of_ms: int | None = None) -> dict:
+                   prior_as_of_ms: int | None = None, profile_pending: bool = False) -> dict:
     _check_deadline(deadline)
     uri = database.absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=SQL_LOCK_WAIT_SECONDS)) as db:
@@ -380,6 +431,8 @@ def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only
 
         if privacy_only:
             return {"status": "ok"}
+        if profile_pending:
+            return _read_pending_profile(db, now_ms, deadline)
         db.create_function("retrace_has_words", 1, _has_words, deterministic=True)
         sources = {
             source: {
@@ -652,8 +705,8 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
     return {"status": status, "gaps": sorted(gaps), **counts}
 
 
-def _collect(database: Path, log_directory: Path, *, now: float | None = None,
-             prior_as_of_ms: int | None = None) -> dict:
+def _collect(database: Path, log_directory: Path | None, *, now: float | None = None,
+             prior_as_of_ms: int | None = None, profile_pending: bool = False) -> dict:
     """Collect counters without exposing paths, transcripts or log payloads."""
     deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
     now = time.time() if now is None else now
@@ -664,9 +717,13 @@ def _collect(database: Path, log_directory: Path, *, now: float | None = None,
         if (type(prior_as_of_ms) is not int or prior_as_of_ms < MIN_UNIX_SECONDS * 1000
                 or not 0 < now_ms - prior_as_of_ms <= BACKLOG_COMPARISON_SECONDS * 1000):
             prior_as_of_ms = None
-        result = _read_database(database, now_ms, deadline - SQL_LOCK_WAIT_SECONDS, prior_as_of_ms=prior_as_of_ms)
+        result = _read_database(database, now_ms, deadline - SQL_LOCK_WAIT_SECONDS,
+                                prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending)
         if result["status"] == "ok":
-            result["logs"] = _read_logs(log_directory, now, deadline - SQL_LOCK_WAIT_SECONDS)
+            if not profile_pending:
+                if log_directory is None:
+                    raise ValueError
+                result["logs"] = _read_logs(log_directory, now, deadline - SQL_LOCK_WAIT_SECONDS)
             # The first read transaction deliberately pins its snapshot.
             # Catch a hold committed while aggregating or checking logs in a
             # fresh read transaction. This is an as-of check, not a lease.
@@ -685,20 +742,24 @@ def _collect(database: Path, log_directory: Path, *, now: float | None = None,
     return result
 
 
-def collect(database: Path, log_directory: Path, *, now: float | None = None,
-            prior_as_of_ms: int | None = None) -> dict:
+def collect(database: Path, log_directory: Path | None, *, now: float | None = None,
+            prior_as_of_ms: int | None = None, profile_pending: bool = False) -> dict:
     """Deny file writes at OS level. SQLite RO alone can recreate missing WAL sidecars."""
     child = """
 import json, runpy, sys
 from pathlib import Path
-database, logs, now, prior_as_of_ms = json.load(sys.stdin)
+database, logs, now, prior_as_of_ms, profile_pending = json.load(sys.stdin)
 probe = runpy.run_path(sys.argv[1])['_collect']
-print(json.dumps(probe(Path(database), Path(logs), now=now, prior_as_of_ms=prior_as_of_ms), allow_nan=False))
+result = probe(Path(database), Path(logs) if logs is not None else None,
+               now=now, prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending)
+print(json.dumps(result, allow_nan=False))
 """
     command = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)(deny network*)",
                sys.executable, "-I", "-B", "-c", child, str(Path(__file__).resolve())]
     try:
-        run = subprocess.run(command, input=json.dumps([str(database), str(log_directory), now, prior_as_of_ms]).encode(),
+        arguments = [str(database), str(log_directory) if log_directory is not None else None,
+                     now, prior_as_of_ms, profile_pending]
+        run = subprocess.run(command, input=json.dumps(arguments).encode(),
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              timeout=TOTAL_BUDGET_SECONDS + 1, check=True, env={"PATH": "/usr/bin:/bin"})
         return json.loads(run.stdout)
@@ -712,9 +773,12 @@ print(json.dumps(probe(Path(database), Path(logs), now=now, prior_as_of_ms=prior
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, required=True)
-    parser.add_argument("--log-directory", type=Path, required=True)
+    parser.add_argument("--log-directory", type=Path)
+    parser.add_argument("--profile-pending", action="store_true", help="report only pending queue counts by age")
     args = parser.parse_args()
-    result = collect(args.database, args.log_directory)
+    if args.log_directory is None and not args.profile_pending:
+        parser.error("--log-directory is required without --profile-pending")
+    result = collect(args.database, args.log_directory, profile_pending=args.profile_pending)
     print(json.dumps(result, sort_keys=True))
     return 0 if result["status"] == "ok" else 1
 

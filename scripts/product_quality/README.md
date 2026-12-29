@@ -47,6 +47,21 @@ reclassification, backdated rows and deletions. Completed transcriptions require
 separate evidence. Without a valid prior baseline, the next valid check supplies
 one for a later comparison.
 
+For a one-off breakdown of the pending queue, run:
+
+```sh
+python3 -B scripts/product_quality/health.py --profile-pending \
+  --database "$HOME/Library/Application Support/Retrace/retrace.db"
+```
+
+The protected snapshot counts pending rows in disjoint age buckets up to 15
+minutes, 24 hours and seven days, then older, undated or invalid, and future.
+Each boundary belongs to the younger bucket. Counts distinguish unclassified
+batch candidates, exact low-energy hints, saved excerpt markers awaiting review,
+and other pending rows. These markers describe queue state only. The command
+runs the same privacy checks without reading logs or reporting any recording
+content or identifiers. It leaves the regular cycle and its comparison alone.
+
 The last hour of `revision_checks` separates second-pass (`quality`) and
 third-pass (`context`) reasons for keeping the draft from eligible candidates.
 An eligible equivalent can still leave the words unchanged. A decision in
