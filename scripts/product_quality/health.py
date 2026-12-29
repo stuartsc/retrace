@@ -1,0 +1,382 @@
+"""One bounded, read-only snapshot of native transcription health.
+
+Counts recordings by native source and recording identity. Window membership
+uses the latest row start for each recording in the rolling day. Stage counts
+can overlap. Global backlog counts indexed queue rows across the whole library.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from typing import BinaryIO, Iterator
+
+
+SOURCES = ("microphone", "system")
+WINDOWS = {"15m": 900, "1h": 3600, "24h": 86400}
+METRICS = (
+    "recordings", "probable_quiet_pending", "other_pending", "needs_repair",
+    "words", "quality_checked", "context_requested", "context_checked",
+    "held_drafts", "words_awaiting_quality", "context_outstanding",
+    "quality_promoted", "context_promoted", "pending_without_words",
+)
+TOTAL_BUDGET_SECONDS = 3.0
+SQL_LOCK_WAIT_SECONDS = 0.20
+LOG_BYTES_PER_FILE = 1024 * 1024
+
+# Keep the identity and all text/flag operations inside SQLite. Unlinked rows
+# get their own identities so they cannot collapse into a single recording.
+WINDOW_QUERY = """
+WITH scoped AS (
+    SELECT id, source, start_time, end_time,
+           COALESCE(NULLIF(batch_audio_path, ''), audio_path) AS recording,
+           transcript_status AS status,
+           trim(text, char(9, 10, 11, 12, 13, 32)) NOT IN (
+               '', '[silence]', '[hallucination]', '[decode_error]',
+               '[blank_audio]', '[no audio]', '[_beg_]'
+           ) AS has_words,
+           transcription_pass AS pass,
+           ',' || COALESCE(quality_flags, '') || ',' AS flags
+    FROM main.audio_captures INDEXED BY idx_audio_captures_time
+    WHERE start_time >= :day AND start_time <= :now
+      AND source IN ('microphone', 'system')
+), recordings AS (
+    SELECT source, MAX(start_time) AS latest,
+           MAX(CASE WHEN recording IS NOT NULL AND recording != ''
+                    AND end_time > start_time AND end_time <= :now THEN end_time END) AS saved_end,
+           MAX(status = 'pending' AND instr(flags, ',pending_low_energy_v1,') > 0) AS probable_quiet_pending,
+           MAX(status = 'pending' AND instr(flags, ',pending_low_energy_v1,') = 0) AS other_pending,
+           MAX(status = 'needs_repair') AS needs_repair,
+           MAX(has_words AND recording IS NOT NULL AND recording != '') AS words,
+           MAX(pass = 2 AND has_words) AS quality_promoted,
+           MAX(pass = 3 AND has_words) AS context_promoted,
+           MAX(pass >= 2 OR instr(flags, ',word_review_v2,') > 0) AS quality_checked,
+           MAX(instr(flags, ',context_requested_v1,') > 0) AS context_requested,
+           MAX(pass >= 3 OR instr(flags, ',context_review_v1,') > 0 OR
+               (pass = 2 AND instr(flags, ',word_review_v2,') > 0)) AS context_checked,
+           MAX(has_words AND status = 'needs_repair' AND pass = 1 AND
+               instr(flags, ',native_first_pass_pending_v1,') > 0 AND
+               instr(flags, ',first_pass_repair_pending_v1,') > 0) AS held_drafts
+    FROM scoped
+    GROUP BY source, recording, CASE WHEN recording IS NULL OR recording = '' THEN id END
+), periods(label, since) AS (VALUES ('15m', :quarter), ('1h', :hour), ('24h', :day))
+SELECT source, label, MAX(latest), MAX(saved_end), count(*), SUM(probable_quiet_pending),
+       SUM(other_pending), SUM(needs_repair), SUM(words), SUM(quality_checked),
+       SUM(context_requested), SUM(context_checked), SUM(held_drafts),
+       SUM(words AND NOT quality_checked), SUM(context_requested AND NOT context_checked),
+       SUM(quality_promoted), SUM(context_promoted), SUM(other_pending AND NOT words)
+FROM periods JOIN recordings ON latest >= since
+GROUP BY source, label
+"""
+
+BACKLOG_QUERY = """
+SELECT transcript_status, count(*)
+FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
+WHERE transcript_status IN ('pending', 'needs_repair')
+GROUP BY transcript_status
+"""
+
+
+class _DeadlineExceeded(Exception):
+    pass
+
+
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise _DeadlineExceeded
+
+
+def _read_database(database: Path, now_ms: int, deadline: float) -> dict:
+    _check_deadline(deadline)
+    uri = database.absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=SQL_LOCK_WAIT_SECONDS)) as db:
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("BEGIN")
+
+        # This schema lookup pins the read transaction before any content probe.
+        _check_deadline(deadline)
+        privacy = db.execute(
+            "SELECT type FROM main.sqlite_master WHERE name = ? COLLATE NOCASE",
+            ("retrace_audio_privacy_interval",),
+        ).fetchone()
+        if privacy is not None:
+            if privacy != ("table",):
+                return {"status": "database_unavailable"}
+            if db.execute("SELECT 1 FROM main.retrace_audio_privacy_interval "
+                          "WHERE state IS NOT 'cancelled' LIMIT 1").fetchone():
+                return {"status": "privacy_blocked"}
+
+        sources = {
+            source: {
+                "latest_age_seconds": None,
+                "last_recording_end_age_seconds": None,
+                "windows": {label: dict.fromkeys(METRICS, 0) for label in WINDOWS},
+            }
+            for source in SOURCES
+        }
+        _check_deadline(deadline)
+        parameters = {
+            "now": now_ms,
+            "quarter": now_ms - WINDOWS["15m"] * 1000,
+            "hour": now_ms - WINDOWS["1h"] * 1000,
+            "day": now_ms - WINDOWS["24h"] * 1000,
+        }
+        for source, label, latest, saved_end, *counts in db.execute(WINDOW_QUERY, parameters):
+            sources[source]["windows"][label] = dict(zip(METRICS, (count or 0 for count in counts)))
+            if label == "24h":
+                sources[source]["latest_age_seconds"] = (now_ms - latest) / 1000
+                if saved_end is not None:
+                    sources[source]["last_recording_end_age_seconds"] = (now_ms - saved_end) / 1000
+
+        _check_deadline(deadline)
+        backlog = dict.fromkeys(("pending_rows", "needs_repair_rows"), 0)
+        for status, count in db.execute(BACKLOG_QUERY):
+            backlog[status + "_rows"] = count
+        _check_deadline(deadline)
+        ages = [item["latest_age_seconds"] for item in sources.values()
+                if item["latest_age_seconds"] is not None]
+        return {
+            "status": "ok",
+            "latest_age_seconds": min(ages, default=None),
+            "sources": sources,
+            "global_backlog": backlog,
+        }
+
+
+# Retrace's file logger uses an ISO timestamp, level, category and file:line.
+# Match the message from its beginning. Arbitrary text elsewhere in a log line
+# cannot contribute a count.
+LOG_LINE = re.compile(
+    rb"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?"
+    rb"(?:Z|[+-]\d\d:\d\d))\] \[[^\]\r\n]+\] \[[^\]\r\n]+\] "
+    rb"[A-Za-z0-9_.-]+:\d+ - "
+)
+AUDIO_COMPLETE = re.compile(
+    rb"\[AudioRefinement\] Complete: attempted=(\d{1,9}) deferred=(\d{1,9}) "
+    rb"kept=(\d{1,9}) skipped=(\d{1,9}) (\d{1,9}) refined, "
+    rb"(\d{1,9}) failed, \d{1,9} sentences"
+)
+CONTEXT_COMPLETE = re.compile(
+    rb"\[ContextualRefinement\] Complete: attempted=(\d{1,9}) deferred=(\d{1,9}) "
+    rb"(?:kept=(\d{1,9}) )?"
+    rb"(\d{1,9}) refined, (\d{1,9}) skipped, (\d{1,9}) failed, \d{1,9} sentences"
+)
+LIVE_STATE = re.compile(
+    rb"\[LiveDraft\] source=(?:microphone|system) state=(interrupted|resourcePressure)"
+    rb"(?: reason=[^\r\n]*)?"
+)
+LIVE_OVERFLOW = re.compile(rb"\[LiveDraft\] Preview overflow phase=recogniser packetFrames=\d{1,9}")
+GOVERNOR_DENIED = re.compile(
+    rb"\[Governor\] Work denied: reason=(audioPacing|measurementsUnavailable|cpuBudget|"
+    rb"systemBusy|resourcePressure|activeUse|systemDeferral|closed) waiting=\d{1,5} kinds=([a-zA-Z,]{1,1024})"
+)
+GOVERNOR_REVIEW = re.compile(
+    rb"\[Governor\] Automatic audio review (started|released|revoked)"
+    rb"(?: reason=[A-Za-z]+)?(?: elapsedMs=\d{1,12})?"
+)
+READ_BUDGET = re.compile(
+    rb"\[(?:AudioRefinement|ContextualRefinement)\] phase=(?:selection|recording) "
+    rb"reason=read_budget_exceeded outcome=deferred"
+)
+
+
+def _record_log_event(line: bytes, start: int, counts: dict) -> bool:
+    if line.startswith(b"[AudioRefinement] Complete:", start):
+        match = AUDIO_COMPLETE.fullmatch(line, start)
+        bucket = counts["audio_refinement"]
+        keys = ("attempted", "deferred", "kept", "skipped", "refined", "failed")
+    elif line.startswith(b"[ContextualRefinement] Complete:", start):
+        match = CONTEXT_COMPLETE.fullmatch(line, start)
+        bucket = counts["contextual_refinement"]
+        keys = ("attempted", "deferred", "kept", "refined", "skipped", "failed")
+    else:
+        state = LIVE_STATE.fullmatch(line, start)
+        if state:
+            key = "interruptions" if state[1] == b"interrupted" else "resource_pressure"
+            counts["live_draft"][key] += 1
+        elif LIVE_OVERFLOW.fullmatch(line, start):
+            counts["live_draft"]["overflows"] += 1
+        elif READ_BUDGET.fullmatch(line, start):
+            counts["read_budget_exceeded"] += 1
+        elif line.startswith(b"[Governor] ", start):
+            denial = GOVERNOR_DENIED.fullmatch(line, start)
+            review = GOVERNOR_REVIEW.fullmatch(line, start)
+            if denial and b"localAudioRefinement" in denial[2].split(b","):
+                # The governor logs the whole queue. This is not the duration
+                # of a hold or proof that a specific lane was denied for it.
+                reasons = counts["denials_with_review_waiting"]
+                key = denial[1].decode("ascii")
+                reasons[key] = reasons.get(key, 0) + 1
+            elif review:
+                counts["review_permits"][review[1].decode("ascii")] += 1
+        return True
+    if match is None:
+        return False
+    bucket["completions"] += 1
+    for key, value in zip(keys, match.groups()):
+        bucket[key] += int(value or 0)
+    return True
+
+
+def _open_log(path: Path) -> BinaryIO:
+    # Never follow a symlink or block on a FIFO supplied in place of a log.
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    return os.fdopen(descriptor, "rb")
+
+
+def _complete_lines(handle: BinaryIO, size: int, gaps: set[str]) -> Iterator[bytes]:
+    remaining = min(size, LOG_BYTES_PER_FILE)
+    offset = size - remaining
+    handle.seek(offset)
+    if offset:
+        remaining -= len(handle.readline(remaining))
+    while remaining:
+        line = handle.readline(remaining)
+        if not line.endswith(b"\n"):
+            gaps.add("incomplete_line")
+            break
+        remaining -= len(line)
+        yield line[:-1]
+
+
+def _read_logs(directory: Path, now: float, deadline: float) -> dict:
+    fields = ("completions", "attempted", "deferred", "refined", "skipped", "failed", "kept")
+    counts = {
+        "audio_refinement": dict.fromkeys(fields, 0),
+        "contextual_refinement": dict.fromkeys(fields, 0),
+        "live_draft": dict.fromkeys(("interruptions", "resource_pressure", "overflows"), 0),
+        "read_budget_exceeded": 0,
+        "denials_with_review_waiting": {},
+        "review_permits": dict.fromkeys(("started", "released", "revoked"), 0),
+    }
+    gaps: set[str] = set()
+    seen = set()
+    coverage = []
+    entries_in_hour = False
+    oldest_required = now - WINDOWS["1h"]
+    for name in ("retrace.log", "retrace.old.log"):
+        _check_deadline(deadline)
+        try:
+            with _open_log(directory / name) as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    gaps.add("log_unreadable")
+                    continue
+                identity = (info.st_dev, info.st_ino)
+                if identity in seen:
+                    gaps.add("rotation_during_read")
+                    continue
+                seen.add(identity)
+                oldest = None
+                for line in _complete_lines(handle, info.st_size, gaps):
+                    _check_deadline(deadline)
+                    prefix = LOG_LINE.match(line)
+                    if prefix is None:
+                        continue
+                    try:
+                        iso_timestamp = prefix[1].decode("ascii").replace("Z", "+00:00")
+                        timestamp = datetime.fromisoformat(iso_timestamp).timestamp()
+                    except (ValueError, OverflowError, OSError):
+                        gaps.add("invalid_timestamp")
+                        continue
+                    if timestamp <= now:
+                        oldest = timestamp if oldest is None else min(oldest, timestamp)
+                    if oldest_required <= timestamp <= now:
+                        entries_in_hour = True
+                        if not _record_log_event(line, prefix.end(), counts):
+                            gaps.add("malformed_event")
+        except FileNotFoundError:
+            if name == "retrace.log":
+                gaps.add("current_log_missing")
+            continue
+        except OSError:
+            gaps.add("log_unreadable")
+            continue
+
+        if oldest is not None:
+            coverage.append(oldest)
+        if info.st_size > LOG_BYTES_PER_FILE and (oldest is None or oldest > oldest_required):
+            gaps.add("byte_limit")
+    if not coverage:
+        gaps.add("no_timestamped_log")
+    elif min(coverage) > oldest_required:
+        gaps.add("hour_start_not_covered")
+    elif not entries_in_hour:
+        gaps.add("no_entries_in_hour")
+    status = "unavailable" if not coverage else ("partial" if gaps else "ok")
+    return {"status": status, "gaps": sorted(gaps), **counts}
+
+
+def _collect(database: Path, log_directory: Path, *, now: float | None = None) -> dict:
+    """Collect counters without exposing paths, transcripts or log payloads."""
+    deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
+    now = time.time() if now is None else now
+    if not math.isfinite(now) or not -62_135_596_800 <= now <= 253_402_300_799:
+        return {"status": "invalid_time"}
+    try:
+        result = _read_database(database, math.floor(now * 1000), deadline - SQL_LOCK_WAIT_SECONDS)
+    except _DeadlineExceeded:
+        return {"status": "deadline_exceeded"}
+    except (sqlite3.Error, OSError, ValueError) as error:
+        if getattr(error, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_INTERRUPT", 9) or (
+            time.monotonic() >= deadline - SQL_LOCK_WAIT_SECONDS
+        ):
+            return {"status": "deadline_exceeded"}
+        return {"status": "database_unavailable"}
+
+    if result["status"] == "ok":
+        try:
+            result["logs"] = _read_logs(log_directory, now, deadline)
+        except _DeadlineExceeded:
+            result["logs"] = {"status": "unavailable", "gaps": ["deadline_exceeded"]}
+    return result
+
+
+def collect(database: Path, log_directory: Path) -> dict:
+    """Deny file writes at OS level. SQLite RO alone can recreate missing WAL sidecars."""
+    child = """
+import json, runpy, sys
+from pathlib import Path
+database, logs = json.load(sys.stdin)
+probe = runpy.run_path(sys.argv[1])['_collect']
+print(json.dumps(probe(Path(database), Path(logs)), allow_nan=False))
+"""
+    command = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)(deny network*)",
+               sys.executable, "-I", "-B", "-c", child, str(Path(__file__).resolve())]
+    try:
+        run = subprocess.run(command, input=json.dumps([str(database), str(log_directory)]).encode(),
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=TOTAL_BUDGET_SECONDS + 1, check=True, env={"PATH": "/usr/bin:/bin"})
+        return json.loads(run.stdout)
+    except subprocess.TimeoutExpired:
+        return {"status": "deadline_exceeded"}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # There is deliberately no unsandboxed fallback for installed data.
+        return {"status": "protected_probe_unavailable"}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--log-directory", type=Path, required=True)
+    args = parser.parse_args()
+    result = collect(args.database, args.log_directory)
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["status"] == "ok" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

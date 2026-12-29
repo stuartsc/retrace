@@ -1,0 +1,159 @@
+import json
+import os
+from pathlib import Path
+import plistlib
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import cycle
+from advice import AdviceTrigger
+
+
+def sample(**hour):
+    rows = dict.fromkeys(cycle.health.METRICS, 0)
+    rows.update(hour)
+    return {
+        "status": "ok",
+        "sources": {"microphone": {"last_recording_end_age_seconds": 4, "windows": {"1h": rows}}},
+        "logs": {"status": "ok", "live_draft": {}},
+        "global_backlog": {"pending_rows": 0, "needs_repair_rows": 0},
+    }
+
+
+RUNNING = {"status": "running", "binary_sha256": "0" * 64, "bundle_version": "1.0"}
+
+
+class CycleTests(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.directory = self.root / "history"
+
+    def observe(self, snapshot, *, app=RUNNING, now=100):
+        with (patch.object(cycle, "source", return_value={"modified": True, "head": "a" * 40}),
+              patch.object(cycle, "installed", return_value=app),
+              patch.object(cycle.time, "time", return_value=now),
+              patch.object(cycle.health, "collect", return_value=snapshot),
+              patch.object(cycle.advice, "_check_auth", side_effect=AssertionError("unexpected check"))):
+            return cycle.observe(self.directory, AdviceTrigger.NONE)
+
+    def test_binds_install_to_process_independently_of_checkout(self):
+        folder = self.root / "MacOS"
+        folder.mkdir()
+        binary = folder / "Retrace"
+        binary.write_bytes(b"fixture only")
+        (self.root / "Info.plist").write_bytes(plistlib.dumps({"CFBundleVersion": "1.2.3"}))
+        processes = b" 222 " + os.fsencode(binary) + b"\n"
+        with (patch.object(cycle, "APP", self.root), patch.object(cycle, "_command") as run,
+              patch.object(cycle, "_bound_library", return_value="test-store")):
+            run.return_value = processes
+            receipt = cycle.installed()
+            self.assertEqual(receipt["status"], "running")
+            self.assertEqual(receipt["bundle_version"], "1.2.3")
+            self.assertNotIn("fixture", json.dumps(receipt))
+            run.return_value = processes * 2
+            self.assertEqual(cycle.installed()["status"], "ambiguous")
+            run.return_value = b"somewhere/else/Retrace\n"
+            self.assertEqual(cycle.installed()["status"], "not_running")
+            run.side_effect = lambda _: binary.write_bytes(b"replacement") and processes
+            self.assertEqual(cycle.installed()["status"], "bundle_changed")
+
+    def test_mapped_executable_and_open_library_must_both_match(self):
+        db = self.root / "db"
+        db.touch()
+        binary = self.root.stat()
+        fd = f"f4\nD{db.stat().st_dev:#x}\ni{db.stat().st_ino}\n".encode()
+        image = f"ftxt\nD{binary.st_dev:#x}\ni{binary.st_ino}\n".encode()
+        with patch.object(cycle, "DB", db), patch.object(cycle, "_command") as run:
+            for records in (fd, image, fd + image.replace(b"ftxt", b"f8")):
+                run.return_value = records
+                self.assertIsNone(cycle._bound_library(b"12", binary))
+            run.return_value = fd + image
+            self.assertIsNotNone(cycle._bound_library(b"12", binary))
+
+    def test_missing_process_or_replaced_store_cannot_supply_health(self):
+        with patch.object(cycle, "source", return_value={}), patch.object(cycle, "installed") as app, \
+                patch.object(cycle.health, "collect", return_value=sample()) as probe:
+            app.return_value = {"status": "not_running"}
+            result = cycle.observe(self.directory, AdviceTrigger.NONE)
+            self.assertEqual(result["investigate"], ["verify_running_build"])
+            probe.assert_not_called()
+            app.side_effect = [RUNNING, {**RUNNING, "library_identity": "different"}]
+            result = cycle.observe(self.directory, AdviceTrigger.NONE)
+            self.assertEqual(result["sample"], {"status": "discarded"})
+
+    def test_truncated_or_malformed_previous_result_loses_only_the_comparison(self):
+        self.observe(sample())
+        for payload in ('{"schema":', '[]', '{"sample": {}, "observed_at": 40}'):
+            (self.directory / "latest.json").write_text(payload)
+            result = self.observe(sample(), now=150)
+            self.assertEqual(result["comparison"]["status"], "no_comparable_sample")
+            self.assertEqual(result["sample"]["status"], "ok")
+
+    def test_review_gaps_and_backlog_comparison_are_distinct(self):
+        old = sample(words=3, words_awaiting_quality=2, quality_checked=1, context_outstanding=1, context_checked=1)
+        old["global_backlog"]["pending_rows"] = 95
+        first = self.observe(old)
+        self.assertEqual(first["investigate"], [
+            "trace_recent_quality_wait", "trace_recent_context_wait", "measure_backlog_progress"])
+        new = sample(words=3, quality_checked=3, context_checked=1)
+        new["global_backlog"]["pending_rows"] = 90
+        next_check = self.observe(new, now=120)
+        self.assertEqual(next_check["investigate"], ["measure_backlog_progress"])
+        self.assertEqual(next_check["comparison"]["net_row_change"]["pending_rows"], -5)
+        self.assertEqual(next_check["comparison"]["elapsed_seconds"], 20)
+        self.assertEqual(next_check["advice"]["decision"], "not_needed")
+        self.assertEqual(json.loads((self.directory / "latest.json").read_bytes()), next_check)
+        self.assertEqual(len(list(self.directory.glob("*.json"))), 3)
+        self.assertTrue(all((f.stat().st_mode & 0o077) == 0 for f in self.directory.iterdir()))
+
+    def test_only_comparable_samples_produce_changes(self):
+        for kind in ("changed", "unavailable", "old", "clock_reset"):
+            with self.subTest(kind=kind):
+                self.observe(sample())
+                app = dict(RUNNING, binary_sha256="1" * 64) if kind == "changed" else RUNNING
+                data = {"status": "privacy_blocked"} if kind == "unavailable" else sample()
+                now = {"old": 1000000, "clock_reset": 99}.get(kind, 101)
+                result = self.observe(data, app=app, now=now)
+                self.assertEqual(result["comparison"]["status"], "no_comparable_sample")
+                if kind == "unavailable":
+                    self.assertEqual(result["investigate"], ["respect_privacy_hold"])
+                    self.assertNotIn("pending_rows", json.dumps(result))
+
+    def test_interruption_resumes_without_reusing_incomplete_evidence(self):
+        self.observe(sample())
+        with patch.object(cycle, "installed", side_effect=RuntimeError), patch.object(cycle, "source"):
+            with self.assertRaises(RuntimeError):
+                cycle.observe(self.directory, AdviceTrigger.NONE)
+        self.assertTrue((self.directory / ".checking").exists())
+        result = self.observe(sample(), now=120)
+        self.assertTrue(result["interrupted_previous_check"])
+        self.assertEqual(result["comparison"]["status"], "no_comparable_sample")
+        self.assertFalse((self.directory / ".checking").exists())
+        self.assertEqual(result["acceptance"], "requires_matched_evidence")
+
+    def test_no_competing_check_or_external_state_overwrite(self):
+        with cycle.exclusive(self.directory):
+            with self.assertRaises(BlockingIOError):
+                self.observe(sample())
+        protected = self.root / "external"
+        protected.write_text("untouched")
+        (self.directory / ".lock").unlink()
+        (self.directory / ".lock").symlink_to(protected)
+        with self.assertRaises(OSError):
+            self.observe(sample())
+        self.assertEqual(protected.read_text(), "untouched")
+        self.directory.chmod(0o755)
+        with self.assertRaises(PermissionError):
+            self.observe(sample())
+
+    def test_recording_risk_and_preview_loss_come_before_review(self):
+        snapshot = sample(other_pending=5, words_awaiting_quality=2)
+        snapshot["sources"]["microphone"]["last_recording_end_age_seconds"] = 120
+        snapshot["logs"] = {"status": "partial", "live_draft": {"overflows": 1, "resource_pressure": 2}}
+        result = self.observe(snapshot)
+        self.assertEqual(result["investigate"][:3], [
+            "verify_recording_or_deliberate_pause", "trace_preview_loss", "trace_recent_quality_wait"])
+        self.assertNotEqual(result["acceptance"], "accepted")
