@@ -45,7 +45,11 @@ def main():
                         help="Compare AAC, Opus and HE-AAC on authored audio with this local Whisper model")
     parser.add_argument("--sustained-preview-model", type=Path,
                         help="Replay sustained authored speech on both Live tracks with the pinned local tiny model")
+    parser.add_argument("--sustained-preview-fixtures", type=Path,
+                        help="Use the pinned authored microphone.wav and system.wav when local synthesis is unavailable")
     args = parser.parse_args()
+    if args.sustained_preview_fixtures and not args.sustained_preview_model:
+        parser.error("--sustained-preview-fixtures requires --sustained-preview-model")
     if sum((args.native_draft or args.native_coverage, args.spelling_comparison,
             args.room_tone_model is not None, args.sustained_preview_model is not None)) > 1:
         parser.error("Run each native benchmark separately")
@@ -93,6 +97,8 @@ def main():
             parser.error("The pinned tiny model must already exist")
         command += ["--filter", "SustainedLivePreviewTests"]
         environment["RETRACE_SUSTAINED_PREVIEW_MODEL"] = str(args.sustained_preview_model.resolve())
+        if args.sustained_preview_fixtures:
+            environment["RETRACE_SUSTAINED_PREVIEW_FIXTURES"] = str(args.sustained_preview_fixtures.resolve())
     return subprocess.call(command, cwd=root, env=environment)
 
 

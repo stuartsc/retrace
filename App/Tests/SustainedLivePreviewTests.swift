@@ -76,7 +76,22 @@ final class SustainedLivePreviewTests: XCTestCase {
         ]
         var tracks = [AudioSource: [Int16]]()
         for (source, text) in references {
-            tracks[source] = try render(text, to: folder.appendingPathComponent("\(source.rawValue).wav"))
+            let name = "\(source.rawValue).wav"
+            if let fixtures = ProcessInfo.processInfo.environment["RETRACE_SUSTAINED_PREVIEW_FIXTURES"] {
+                let url = URL(fileURLWithPath: fixtures, isDirectory: true).appendingPathComponent(name)
+                let expected = source == .microphone
+                    ? "be77a37682c223cbb00023fc4795e1936a56e46eccdb590cfec401193960687c"
+                    : "9ecbe1542c305ed65439804e76921a50241596e691e555700fe04bae884f5351"
+                let properties = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
+                guard properties.isRegularFile == true, properties.isSymbolicLink != true,
+                      (1...640_000).contains(properties.fileSize ?? 0),
+                      SHA256.hash(data: try Data(contentsOf: url)).map({ String(format: "%02x", $0) }).joined() == expected else {
+                    throw VoiceRecognitionError.invalidInput
+                }
+                tracks[source] = try readSpeech(url)
+            } else {
+                tracks[source] = try render(text, to: folder.appendingPathComponent(name))
+            }
         }
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
@@ -125,6 +140,7 @@ final class SustainedLivePreviewTests: XCTestCase {
                 let expected = reference.lowercased().split { !$0.isLetter }.map(String.init)
                 let canonical = words.map { $0 == "12" ? "twelve" : $0 }
                 let recall = Self.inOrderMatches(canonical, expected) / Double(expected.count)
+                print("PREVIEW_REPLAY source=\(source.rawValue) expected=\(expected.count) recall=\(recall) ending=\(canonical.last == expected.last) first_controller=\(String(describing: firstWords[source]))")
                 XCTAssertGreaterThanOrEqual(recall, 0.75, "\(source.rawValue) sentence word recall: \(recall)")
                 XCTAssertEqual(canonical.last, expected.last, "The end of the authored sentence must survive")
                 XCTAssertLessThan(try XCTUnwrap(firstWords[source]), .seconds(2), "Warmed onset to Live controller, including leading fixture silence")
@@ -147,6 +163,10 @@ final class SustainedLivePreviewTests: XCTestCase {
         try synth.run()
         synth.waitUntilExit()
         guard synth.terminationStatus == 0 else { throw VoiceRecognitionError.unavailable }
+        return try readSpeech(url)
+    }
+
+    private func readSpeech(_ url: URL) throws -> [Int16] {
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: false)
         guard file.processingFormat.channelCount == 1, file.processingFormat.sampleRate == 16_000,
               file.length > 0, file.length < 320_000,
