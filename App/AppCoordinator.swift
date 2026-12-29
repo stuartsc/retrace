@@ -1620,7 +1620,7 @@ public actor AppCoordinator {
         pipelineStartTime = Date()
         statusHolder.update(isRunning: true, startTime: pipelineStartTime)
         captureTask = Task {
-            await runPipeline()
+            await runPipeline(frames: await services.capture.frameStream)
         }
 
         refinementLoopTask?.cancel()
@@ -2248,10 +2248,9 @@ public actor AppCoordinator {
 
     /// Main pipeline: Capture → Storage → Processing → Database → Search
     /// Uses Rewind-style multi-resolution video writing
-    private func runPipeline() async {
+    func runPipeline(frames frameStream: AsyncStream<CapturedFrame>) async {
         Log.info("Pipeline processing started", category: .app)
 
-        let frameStream = await services.capture.frameStream
         var writersByResolution: [String: VideoWriterState] = [:]
         var lastPipelineMemoryLogAt = Date.distantPast
         let videoUpdateInterval = 5
@@ -2315,18 +2314,26 @@ public actor AppCoordinator {
                         height: frame.height
                     )
                     if existingState.frameCount >= maxFramesPerSegment {
-                        try await finalizeWriter(&existingState, processingQueue: await services.processingQueue)
+                        // Whatever happens to the old video, this picture and the next go into a new one.
                         writersByResolution.removeValue(forKey: resolutionKey)
+                        do {
+                            try await finalizeWriter(&existingState, processingQueue: await services.processingQueue)
+                        } catch {
+                            totalErrors += 1
+                            statusHolder.incrementErrors()
+                            Log.error("[Pipeline] Failed to finish videoDBID=\(existingState.videoDBID); starting a new video", category: .app, error: error)
+                        }
                         writerState = try await createNewWriterState(width: frame.width, height: frame.height)
                         writersByResolution[resolutionKey] = writerState
                     } else {
                         writerState = existingState
                     }
                 } else {
+                    // A reserved path is a video set aside for the next launch: it must not be marked finished.
                     if let unfinalised = try await services.database.getUnfinalisedVideoByResolution(
                         width: frame.width,
                         height: frame.height
-                    ) {
+                    ), !liveVideoWriterPaths.contains(unfinalised.relativePath) {
                         Log.info("Resuming unfinalised video \(unfinalised.id) for resolution \(resolutionKey)", category: .app)
                         writerState = try await resumeWriterState(from: unfinalised)
                     } else {
@@ -2342,10 +2349,8 @@ public actor AppCoordinator {
                 let actualEncoderFrameCount = await writerState.writer.frameCount
                 if actualEncoderFrameCount != writerState.frameCount + 1 {
                     Log.error("[ENCODER-MISMATCH] Encoder frame count (\(actualEncoderFrameCount)) != expected (\(writerState.frameCount + 1)) - encoder may have failed/finalized. Removing broken writer for videoDBID=\(writerState.videoDBID), resolution=\(resolutionKey)", category: .app)
-                    try? await writerState.writer.cancel()
-                    let cancelledWriterPath = await writerState.writer.relativePath
-                    liveVideoWriterPaths.remove(cancelledWriterPath)
                     writersByResolution.removeValue(forKey: resolutionKey)
+                    await removeBrokenWriter(writerState)
                     continue
                 }
 
@@ -2355,12 +2360,13 @@ public actor AppCoordinator {
                     writerState.width = await writerState.writer.frameWidth
                     writerState.height = await writerState.writer.frameHeight
                 }
+                // The picture is in the video now, whatever fails below.
+                writersByResolution[resolutionKey] = writerState
 
                 try await trackSessionChange(frame: frame)
 
                 guard let appSegmentID = currentSegmentID else {
                     Log.warning("No current app segment ID for frame insertion", category: .app)
-                    writersByResolution[resolutionKey] = writerState
                     continue
                 }
 
@@ -2375,6 +2381,9 @@ public actor AppCoordinator {
                     source: .native
                 )
                 let frameID = try await services.database.insertFrame(frameRef)
+                // Pending until it is marked readable: a failure below must not leave the picture hidden for good.
+                writerState.pendingFrames.append(BufferedFrame(frameID: frameID, frameIndexInSegment: frameIndexInSegment))
+                writersByResolution[resolutionKey] = writerState
 
                 let storedFrame = FrameReference(id: FrameID(value: frameID), timestamp: frame.timestamp,
                     segmentID: frameRef.segmentID, videoID: frameRef.videoID,
@@ -2429,20 +2438,17 @@ public actor AppCoordinator {
 
                 guard let processingQueue = await services.processingQueue else {
                     Log.error("Processing queue not initialized", category: .app)
-                    writersByResolution[resolutionKey] = writerState
                     continue
                 }
-
-                // Track frame in pending buffer until it's confirmed flushed/readable.
-                let bufferedFrame = BufferedFrame(frameID: frameID, frameIndexInSegment: frameIndexInSegment)
 
                 if FrameReadinessPolicy.shouldMarkReadableAfterWALRegistration(didRegisterWALMapping) {
                     // The processing queue and live dashboard can read active frames from WAL.
                     // Waiting for encoded-video flush makes live capture appear stale.
                     try await services.database.markFrameReadable(frameID: frameID)
                     try await processingQueue.enqueue(frameID: frameID)
-                } else if FrameReadinessPolicy.shouldBufferUntilVideoFlush(didRegisterWALMapping: didRegisterWALMapping) {
-                    writerState.pendingFrames.append(bufferedFrame)
+                }
+                if !FrameReadinessPolicy.shouldBufferUntilVideoFlush(didRegisterWALMapping: didRegisterWALMapping) {
+                    writerState.pendingFrames.removeLast()
                 }
 
                 // Check if first fragment has been written (makes video readable at all)
@@ -2483,12 +2489,9 @@ public actor AppCoordinator {
                 // If it's a file write failure, the writer is broken - remove it so a fresh one is created
                 if case .fileWriteFailed = error {
                     let resolutionKey = "\(frame.width)x\(frame.height)"
-                    if let brokenWriter = writersByResolution[resolutionKey] {
+                    if let brokenWriter = writersByResolution.removeValue(forKey: resolutionKey) {
                         Log.warning("Removing broken writer for \(resolutionKey) due to write failure - will create fresh writer", category: .app)
-                        try? await brokenWriter.writer.cancel()
-                        let cancelledWriterPath = await brokenWriter.writer.relativePath
-                        liveVideoWriterPaths.remove(cancelledWriterPath)
-                        writersByResolution.removeValue(forKey: resolutionKey)
+                        await removeBrokenWriter(brokenWriter)
                     }
                 }
                 continue
@@ -2497,13 +2500,19 @@ public actor AppCoordinator {
                 statusHolder.incrementErrors()
                 Log.error("[Pipeline] Video encoder timed out; the next frame starts a new video", category: .app)
                 if let timedOut = writersByResolution.removeValue(forKey: "\(frame.width)x\(frame.height)") {
-                    await retireTimedOutWriter(timedOut, videoClosed: videoClosed)
+                    await setAsideWriter(timedOut, videoClosed: videoClosed)
                 }
                 continue
             } catch {
                 totalErrors += 1
                 statusHolder.incrementErrors()
                 Log.error("[Pipeline] Error processing frame", category: .app, error: error)
+
+                // The encoder refused a picture its recovery file already holds, so their places no longer match.
+                if error is StorageModuleError,
+                   let brokenWriter = writersByResolution.removeValue(forKey: "\(frame.width)x\(frame.height)") {
+                    await removeBrokenWriter(brokenWriter)
+                }
                 continue
             }
         }
@@ -2687,15 +2696,26 @@ public actor AppCoordinator {
         try await services.database.markVideoFinalized(id: videoDBID, frameCount: frameCount, fileSize: fileSize)
     }
 
-    /// A stopped encoder refuses every later frame, so this writer cannot be used again.
-    /// If its file could not be closed, its raw frames stay on disk for recovery at the next launch.
-    func retireTimedOutWriter(_ writerState: VideoWriterState, videoClosed: Bool) async {
+    /// A writer that failed. The pictures in its recovery folder are kept for the next launch, also
+    /// one the encoder refused; an empty folder is removed, so a full disk cannot leave one for every picture.
+    func removeBrokenWriter(_ writerState: VideoWriterState) async {
+        guard await writerState.writer.recoverableFrameCount == 0 else {
+            await setAsideWriter(writerState, videoClosed: false)
+            return
+        }
+        try? await writerState.writer.cancel()
+        liveVideoWriterPaths.remove(await writerState.writer.relativePath)
+    }
+
+    /// This writer cannot be used again. If its file could not be closed, its frames stay on
+    /// disk for recovery at the next launch, and its path stays reserved until then.
+    func setAsideWriter(_ writerState: VideoWriterState, videoClosed: Bool) async {
         guard videoClosed else { return }
         var finished = writerState
         do {
             try await finalizeWriter(&finished, processingQueue: await services.processingQueue)
         } catch {
-            Log.error("[Pipeline] Failed to record a video whose encoder timed out", category: .app, error: error)
+            Log.error("[Pipeline] Failed to record a video that was set aside", category: .app, error: error)
         }
     }
 
@@ -2708,9 +2728,16 @@ public actor AppCoordinator {
         let encoderFrameCount = await writerState.writer.frameCount
         Log.info("[FINALIZE-DEBUG] About to finalize videoDBID=\(writerState.videoDBID), writerState.frameCount=\(writerState.frameCount), encoderFrameCount=\(encoderFrameCount)", category: .app)
 
-        try await finalizeLiveVideoWriter(writerState.writer, videoDBID: writerState.videoDBID, frameCount: writerState.frameCount)
+        var updateFailure: Error?
+        do {
+            try await finalizeLiveVideoWriter(writerState.writer, videoDBID: writerState.videoDBID, frameCount: writerState.frameCount)
+        } catch {
+            // The path is released only once the file has closed. Until then its frames belong to recovery.
+            guard !liveVideoWriterPaths.contains(await writerState.writer.relativePath) else { throw error }
+            updateFailure = error
+        }
         let fileSize = await writerState.writer.currentFileSize
-        Log.info("[FINALIZE-DEBUG] Marked videoDBID=\(writerState.videoDBID) as finalized with frameCount=\(writerState.frameCount), fileSize=\(fileSize) bytes", category: .app)
+        Log.info("[FINALIZE-DEBUG] Closed videoDBID=\(writerState.videoDBID), marked finalized=\(updateFailure == nil), with frameCount=\(writerState.frameCount), fileSize=\(fileSize) bytes", category: .app)
 
         // After finalization, all frames are now readable from the video file
         // Mark them as readable and enqueue for OCR processing
@@ -2719,12 +2746,18 @@ public actor AppCoordinator {
             if !writerState.pendingFrames.isEmpty {
                 Log.debug("Enqueueing \(writerState.pendingFrames.count) pending frames after finalization", category: .app)
                 for bufferedFrame in writerState.pendingFrames {
-                    try await services.database.markFrameReadable(frameID: bufferedFrame.frameID)
-                    try await processingQueue.enqueue(frameID: bufferedFrame.frameID)
+                    // This writer is gone after this, so one failure must not leave the rest hidden.
+                    do {
+                        try await services.database.markFrameReadable(frameID: bufferedFrame.frameID)
+                        try await processingQueue.enqueue(frameID: bufferedFrame.frameID)
+                    } catch {
+                        Log.error("[Pipeline] Failed to make frame \(bufferedFrame.frameID) readable", category: .app, error: error)
+                    }
                 }
                 writerState.pendingFrames = []
             }
         }
+        if let updateFailure { throw updateFailure }
     }
 
     /// Track app/window changes and create/close segments accordingly

@@ -216,7 +216,7 @@ retrace/
 │   ├── SegmentWriterImpl.swift
 │   ├── FileManager/             # File system utilities
 │   ├── VideoEncoder/            # HEVC video encoding
-│   ├── WAL/                     # WALManager, RecoveryManager, WALRecoveryReader
+│   ├── WAL/                     # WALManager, WALFramePayload, RecoveryManager, WALRecoveryReader
 │   └── Tests/
 │
 ├── Capture/                     # CGWindowListCapture integration
@@ -297,7 +297,7 @@ retrace/
 - Storage: `WALRecoveryTests.swift` exercises large WAL, retries, damaged tails and live-session exclusion.
 - Processing: `VisionOCRIncrementalTests.swift`, `FrameProcessingWakeSignalTests.swift`, `NativeSpeechTranscriptionServiceTests.swift`.
 - Capture: `AudioFormatConverterTests.swift` exercises actual AVFoundation/CoreMedia conversion and stream draining; `CaptureStreamLifecycleTests.swift` covers stream ownership, cancellation, restart and display-switch ordering using real AsyncStreams.
-- App: `RetentionPathValidationTests.swift` exercises real filesystem path/symlink guards; `FrameDeletionRoutingTests.swift` verifies native timeline deletion and rollback through the database API; `StartupRecoverySequencingTests.swift` covers recovery-before-worker startup, shutdown, journal preservation, bounded orphan snapshots, live placeholder ownership and cancellable bounded OCR maintenance using real SQLite and filesystem journals.
+- App: `RetentionPathValidationTests.swift` exercises real filesystem path/symlink guards; `FrameDeletionRoutingTests.swift` verifies native timeline deletion and rollback through the database API; `StartupRecoverySequencingTests.swift` covers recovery-before-worker startup, shutdown, journal preservation, bounded orphan snapshots, live placeholder ownership and cancellable bounded OCR maintenance using real SQLite and filesystem journals. `LiveVideoWriterFailureTests.swift` runs the real capture pipeline through failed database writes, a full disk while closing a video, and an unwritable recovery file.
 
 ### Progressive recall implementation and validation
 

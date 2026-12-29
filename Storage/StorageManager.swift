@@ -12,6 +12,8 @@ public actor StorageManager: StorageProtocol {
     private let directoryManager: DirectoryManager
     private let encoderConfig: VideoEncoderConfig
     private let walManager: WALManager
+    /// Requests the Mac media engine, allowing software if it is busy. Replaceable only by tests.
+    var makeLiveEncoder: @Sendable () -> HEVCEncoder = { HEVCEncoder(selection: .preferHardware) }
 
     /// Counter to ensure unique segment IDs even if created within same millisecond
     private var segmentCounter: Int = 0
@@ -123,7 +125,8 @@ public actor StorageManager: StorageProtocol {
             fileURL: fileURL,
             relativePath: relative,
             walManager: walManager,
-            encoderConfig: encoderConfig
+            encoderConfig: encoderConfig,
+            encoder: makeLiveEncoder()
         )
     }
 

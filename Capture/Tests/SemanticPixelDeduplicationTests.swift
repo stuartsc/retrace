@@ -31,6 +31,27 @@ final class SemanticPixelDeduplicationTests: XCTestCase {
         }
     }
 
+    /// A screen drawn at 6400x3600 for a 3840x2160 panel is stored at 0.6 of its size.
+    func testOneDigitChangeIsRetainedInAShrunkPicture() throws {
+        for fontSize in [CGFloat(22), 13] {
+            let pictures = try ["$42,000", "$47,000", "$42,000"].map { amount in
+                let drawn = try renderInvoice(amount: amount, scale: 2, fontSize: fontSize)
+                let image = try XCTUnwrap(CGImage(width: drawn.width, height: drawn.height, bitsPerComponent: 8, bitsPerPixel: 32,
+                    bytesPerRow: drawn.bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                    provider: try XCTUnwrap(CGDataProvider(data: drawn.imageData as CFData)), decode: nil,
+                    shouldInterpolate: false, intent: .defaultIntent))
+                var converter = ScreenPixelConverter()
+                let pixels = converter.bgraData(from: image, size: Resolution(width: 1536, height: 960))
+                return CapturedFrame(timestamp: drawn.timestamp, imageData: try XCTUnwrap(pixels),
+                    width: 1536, height: 960, bytesPerRow: 1536 * 4, metadata: .empty)
+            }
+            assertAdmission(original: pictures[0], changed: pictures[1], label: "single digit, \(fontSize) pt, shrunk")
+            XCTAssertFalse(deduplicator.shouldKeepFrame(pictures[2], comparedTo: pictures[0],
+                threshold: CaptureConfig.defaultDeduplicationThreshold))
+        }
+    }
+
     func testLowContrastChangesAndIsolatedPixelNoiseRemainDeduplicated() throws {
         let original = try renderCanvas(width: 1280, height: 800, gray: 0.5)
         let lowContrast = try renderCanvas(width: 1280, height: 800, gray: 0.52)
@@ -239,14 +260,14 @@ final class SemanticPixelDeduplicationTests: XCTestCase {
         return try frame(context)
     }
 
-    private func renderInvoice(amount: String, scale: Int) throws -> CapturedFrame {
+    private func renderInvoice(amount: String, scale: Int, fontSize: CGFloat = 22) throws -> CapturedFrame {
         let context = try makeContext(width: 1280 * scale, height: 800 * scale)
         context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
         context.setFillColor(CGColor(gray: 0.94, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: 1280, height: 800))
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(x: 170, y: 80, width: 940, height: 630))
-        let font = CTFontCreateWithName("Helvetica" as CFString, 22, nil)
+        let font = CTFontCreateWithName("Helvetica" as CFString, fontSize, nil)
         for (text, y) in [("Invoice 0042", 650), ("Example Project", 590),
                           ("Amount due: \(amount)", 480), ("Status: DRAFT", 425)] {
             let attributes: [NSAttributedString.Key: Any] = [

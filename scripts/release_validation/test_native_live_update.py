@@ -26,6 +26,10 @@ from verify_signed_bundle import (
     check_saved_speech_contention_predecessor, saved_speech_contention_sources,
     check_saved_speech_follow_up_predecessor, check_saved_speech_predecessor,
     saved_speech_follow_up_sources, saved_speech_sources,
+    QUIET_BACKGROUND_BUILD, QUIET_BACKGROUND_COMMIT,
+    SMALLER_SCREENSHOTS_BASE, SMALLER_SCREENSHOTS_NEW_SOURCES, SMALLER_SCREENSHOTS_SOURCES,
+    SMALLER_SCREENSHOTS_SUPPORT, SMALLER_SCREENSHOTS_TESTS,
+    check_smaller_screenshots_predecessor, smaller_screenshots_sources,
     STORAGE_BUILD, STORAGE_COMMIT, STORAGE_RELEASE_RECORD, STORAGE_SOURCES, STORAGE_SUPPORT,
     check_storage_predecessor, storage_update_sources,
     TRANSCRIPT_QUALITY_BASE, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT,
@@ -69,6 +73,10 @@ class NativeLiveUpdateTests(unittest.TestCase):
     def testQuietBackgroundRequiresExactReviewedSourcesAndTests(self):
         self.assertExactReviewSources(quiet_background_sources, QUIET_BACKGROUND_SOURCES,
                                       QUIET_BACKGROUND_TESTS, QUIET_BACKGROUND_SUPPORT)
+
+    def testSmallerScreenshotsRequiresExactReviewedSourcesAndTests(self):
+        self.assertExactReviewSources(smaller_screenshots_sources, SMALLER_SCREENSHOTS_SOURCES,
+                                      SMALLER_SCREENSHOTS_TESTS, SMALLER_SCREENSHOTS_SUPPORT)
 
     def assertExactReviewSources(self, check_sources, sources, tests, support):
         required = sources | tests
@@ -159,6 +167,17 @@ class NativeLiveUpdateTests(unittest.TestCase):
         check(new_source=QUIET_BACKGROUND_NEW_SOURCES)
         with self.assertRaisesRegex(ValueError, "exactly the reviewed ones"):
             check(new_source={"App/ThermalPressure.swift"})
+
+    def testSmallerScreenshotsChecksPredecessorAndNewFiles(self):
+        check = lambda **changed: self.assertTranscriptQualityPredecessor(
+            check_smaller_screenshots_predecessor, "SMALLER_SCREENSHOTS_COMMIT", SMALLER_SCREENSHOTS_BASE,
+            SMALLER_SCREENSHOTS_SOURCES, QUIET_BACKGROUND_BUILD, QUIET_BACKGROUND_COMMIT,
+            "review-2612.28.3-signing.json", "smallerScreenshotsBaseSource",
+            freeze_error="frozen smaller screenshots update", required_tests=SMALLER_SCREENSHOTS_TESTS, **changed,
+        )
+        check(new_source=SMALLER_SCREENSHOTS_NEW_SOURCES)
+        with self.assertRaisesRegex(ValueError, "exactly the reviewed ones"):
+            check(new_source={"Storage/WAL/WALFramePayload.swift"})
 
     def assertTranscriptQualityPredecessor(self, check_predecessor, commit_pin, baseline, sources,
                                            predecessor_build, predecessor_commit, receipt_name, base_field,

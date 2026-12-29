@@ -482,6 +482,44 @@ QUIET_BACKGROUND_SUPPORT = {
     "docs/fixtures/release-validation/review-2612.23.3-tests.json",
     "docs/transcription-handoff-20261223.md",
 }
+SMALLER_SCREENSHOTS_BUILD = "2612.29.1"
+SMALLER_SCREENSHOTS_BASE = "c45ee47f217990b006ab0e6dca3c6de7c9f33410"
+SMALLER_SCREENSHOTS_COMMIT = "d91d676548d89e7114c6350e4a5f36c21c7f580a"
+# Pinned once the signed artifacts are retained. Until then receipt validation fails.
+SMALLER_SCREENSHOTS_SIGNING_RECEIPT_SHA256 = "30507bc834917e22541db47f044a290690b0ccfd3dd2cd18b4981a410b7646bc"
+SMALLER_SCREENSHOTS_SOURCES = {
+    "App/AppCoordinator.swift",
+    "Capture/ScreenCapture/CGWindowListCapture.swift",
+    "Capture/ScreenCapture/ScreenPixelConverter.swift",
+    "Capture/ScreenCapture/StoredPictureSize.swift",
+    "Shared/Protocols/StorageProtocol.swift",
+    "Storage/IncrementalSegmentWriter.swift",
+    "Storage/StorageManager.swift",
+    "Storage/VideoEncoder/HEVCEncoder.swift",
+    "Storage/WAL/WALFramePayload.swift",
+    "Storage/WAL/WALManager.swift",
+    "Storage/WAL/WALRecoveryReader.swift",
+}
+SMALLER_SCREENSHOTS_NEW_SOURCES = {
+    "Capture/ScreenCapture/StoredPictureSize.swift",
+    "Storage/WAL/WALFramePayload.swift",
+}
+SMALLER_SCREENSHOTS_TESTS = {
+    "App/Tests/LiveVideoWriterFailureTests.swift",
+    "App/Tests/StartupRecoverySequencingTests.swift",
+    "Capture/Tests/ScreenPixelConverterTests.swift",
+    "Capture/Tests/SemanticPixelDeduplicationTests.swift",
+    "Capture/Tests/StoredPictureSizeTests.swift",
+    "Storage/Tests/HEVCEncoderTests.swift",
+    "Storage/Tests/WALManagerCompressedPayloadTests.swift",
+}
+SMALLER_SCREENSHOTS_SUPPORT = {
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "Capture/AGENTS.md",
+    "Storage/AGENTS.md",
+    "docs/smaller-screenshots-20261229.md",
+}
 
 
 def transcript_quality_follow_up_sources(changes):
@@ -528,6 +566,14 @@ def quiet_background_sources(changes):
     require(required <= paths <= required | QUIET_BACKGROUND_SUPPORT,
             "The quiet background update must match the exact reviewed production and test files")
     return sorted(QUIET_BACKGROUND_SOURCES)
+
+
+def smaller_screenshots_sources(changes):
+    paths = set(changes)
+    required = SMALLER_SCREENSHOTS_SOURCES | SMALLER_SCREENSHOTS_TESTS
+    require(required <= paths <= required | SMALLER_SCREENSHOTS_SUPPORT,
+            "The smaller screenshots update must match the exact reviewed production and test files")
+    return sorted(SMALLER_SCREENSHOTS_SOURCES)
 
 
 def check_transcript_quality_follow_up_predecessor(repo, commit, installed, binary_and_plist):
@@ -594,6 +640,17 @@ def check_quiet_background_predecessor(repo, commit, installed, binary_and_plist
         receipt_name="review-2612.23.3-signing.json", receipt_sha=SAVED_SPEECH_CONTENTION_SIGNING_RECEIPT_SHA256,
         check_sources=quiet_background_sources, base_field="quietBackgroundBaseSource",
         update="quiet background update", new_sources=QUIET_BACKGROUND_NEW_SOURCES,
+    )
+
+
+def check_smaller_screenshots_predecessor(repo, commit, installed, binary_and_plist):
+    return check_pinned_review_predecessor(
+        repo, commit, installed, binary_and_plist,
+        expected_commit=SMALLER_SCREENSHOTS_COMMIT, baseline=SMALLER_SCREENSHOTS_BASE,
+        predecessor_build=QUIET_BACKGROUND_BUILD, predecessor_commit=QUIET_BACKGROUND_COMMIT,
+        receipt_name="review-2612.28.3-signing.json", receipt_sha=QUIET_BACKGROUND_SIGNING_RECEIPT_SHA256,
+        check_sources=smaller_screenshots_sources, base_field="smallerScreenshotsBaseSource",
+        update="smaller screenshots update", new_sources=SMALLER_SCREENSHOTS_NEW_SOURCES,
     )
 
 
@@ -1143,7 +1200,8 @@ def main():
                           SAVED_SPEECH_BUILD: check_saved_speech_predecessor,
                           SAVED_SPEECH_FOLLOW_UP_BUILD: check_saved_speech_follow_up_predecessor,
                           SAVED_SPEECH_CONTENTION_BUILD: check_saved_speech_contention_predecessor,
-                          QUIET_BACKGROUND_BUILD: check_quiet_background_predecessor}
+                          QUIET_BACKGROUND_BUILD: check_quiet_background_predecessor,
+                          SMALLER_SCREENSHOTS_BUILD: check_smaller_screenshots_predecessor}
     if a.local_build_version in predecessor_checks:
         require(a.preview_model, "This Live preview release requires its included model")
         check_prior = predecessor_checks[a.local_build_version]
@@ -1153,7 +1211,7 @@ def main():
                                  METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
                                  TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD,
                                  SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_CONTENTION_BUILD,
-                                 QUIET_BACKGROUND_BUILD):
+                                 QUIET_BACKGROUND_BUILD, SMALLER_SCREENSHOTS_BUILD):
         require(a.clean_build_receipt, "Provide the exact clean build receipt for this repair")
         build_receipt_bytes = a.clean_build_receipt.read_bytes()
         build = json.loads(build_receipt_bytes)
@@ -1165,7 +1223,7 @@ def main():
         if a.local_build_version in (*LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS, METADATA_BUILD, STORAGE_BUILD,
                                      AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD,
                                      AUDIO_REVIEW_SCHEDULING_BUILD, SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
-                                     SAVED_SPEECH_CONTENTION_BUILD, QUIET_BACKGROUND_BUILD):
+                                     SAVED_SPEECH_CONTENTION_BUILD, QUIET_BACKGROUND_BUILD, SMALLER_SCREENSHOTS_BUILD):
             check_live_recovery_build(build, native_updates["changedProductionSourceSHA256"],
                                       sha(tracked_bytes(repo, expected, "Package.resolved")))
     info = plistlib.loads(tracked_bytes(repo, expected, "UI/Info.plist"))

@@ -2,7 +2,7 @@
 
 Exact native audio playback decodes immutable bytes on a serial utility queue and preserves the signed Int16 converter and buffer size. The 24-bit conversion for staged Apple Lossless replacements is separate. `ExactAudioDecoderTests` compares competing task priorities with an independent AVAudioFile reader on a native queue.
 
-Storage owns local media I/O, HEVC segment writing, raw screenshot WAL recovery, audio segment files and storage health. Depend on `Shared` protocols and models; database publication remains behind `DatabaseProtocol`.
+Storage owns local media I/O, HEVC segment writing, screenshot WAL recovery, audio segment files and storage health. Depend on `Shared` protocols and models; database publication remains behind `DatabaseProtocol`.
 
 **Status:** HEVC encoding uses AVAssetWriter/VideoToolbox, interframe compression, default GOP 30, and a synthetic 30 fps encoded timebase. Audio is stored as AAC `.m4a` (16 kHz mono). Encryption is not currently implemented in this module. Performance and monthly storage targets are targets, not measured guarantees.
 
@@ -12,7 +12,7 @@ Storage owns local media I/O, HEVC segment writing, raw screenshot WAL recovery,
 Storage/
 ├── StorageManager.swift                 # StorageProtocol implementation, capture/recovery writer factories
 ├── StorageModuleError.swift             # Storage-specific errors
-├── IncrementalSegmentWriter.swift       # Normal capture writer; raw WAL before encoding
+├── IncrementalSegmentWriter.swift       # Normal capture writer; lossless WAL before encoding
 ├── SegmentWriterImpl.swift              # Video-only writer; recovery keeps the original WAL
 ├── ImageExtractor.swift                 # Frame/image extraction
 ├── ExactFrameReader.swift               # Exact evidence decoding and typed unavailable states
@@ -32,6 +32,7 @@ Storage/
 │   └── FrameConverter.swift
 ├── WAL/
 │   ├── WALManager.swift                 # Capture persistence, identity map, active/quarantine lifecycle
+│   ├── WALFramePayload.swift            # Pixels in one WAL record: LZ4 behind a signature, or raw
 │   ├── WALRecoveryReader.swift          # Validated metadata scan and one-frame pixel reads
 │   └── RecoveryManager.swift            # Journaled recovery and atomic database publication
 └── Tests/
@@ -42,11 +43,12 @@ Storage/
     ├── ExactWALFrameTests.swift
     ├── StorageManagerTests.swift
     ├── StorageUsageMonitorTests.swift   # Real file, hard-link, symlink, sparse-file and scan lifecycle checks
+    ├── WALManagerCompressedPayloadTests.swift # Compressed, raw, mixed, truncated and damaged records in every reader
     ├── WALRecoveryTests.swift
     └── TestLogger.swift
 ```
 
-The storage root is configurable through `AppPaths`. Screen video lives under `chunks/YYYYMM/DD/{timestampID}` (extensionless MP4); raw recovery files live under `wal/active_segment_{timestampID}/`. The timestamp-based path ID is distinct from the database `video.id`. Never substitute one for the other.
+The storage root is configurable through `AppPaths`. Screen video lives under `chunks/YYYYMM/DD/{timestampID}` (extensionless MP4); recovery files live under `wal/active_segment_{timestampID}/`. The timestamp-based path ID is distinct from the database `video.id`. Never substitute one for the other.
 
 Strict encoded-frame reads retry a stale image generator once, then reject a timestamp mismatch instead of returning a neighboring capture. Explicitly tolerant playback remains available. `StorageManagerTests` covers this with a real HEVC timestamp gap.
 
@@ -55,7 +57,11 @@ Exact screen evidence uses `ExactFrameReader` and `WALManager.readExactFrame`. E
 ## Recovery invariants
 
 - Normal capture writes `frames.bin` and `metadata.json`; `frame_id_map.bin` records exact database frame ID to byte offset mappings.
-- Recovery scans headers and metadata without loading pixel payloads. Encoding reads one validated frame at a time; each output chunk holds at most 150 metadata descriptors. Individual raw frames have a 256 MiB allocation limit (including supported 8K BGRA); unsupported or corrupt input is retained.
+- A record's 36-byte header is the same for raw and compressed pixels. `dataSize == bytesPerRow * height` means raw, as every earlier version wrote. Any other size must carry the `RWZ4` signature and unpack to exactly the raw size; otherwise it is an error, never a short raw frame. The writer falls back to raw when LZ4 fails or saves nothing. LZ4 has no checksum, so a changed byte inside a payload that still unpacks to the right size is not noticed, as with raw pixels.
+- A failed append is cut off `frames.bin` again, so the next frame does not follow a partial record. If the cut fails too, the append throws `StorageError.fileWriteFailed` and the pipeline takes that writer out of use.
+- `metadata.json` is replaced atomically and written before `frames.bin` exists. One unreadable file makes `listActiveSessions` throw, which stops recovery of every session.
+- `HEVCEncoder.finalize()` throws again after a failed close. Returning would make `IncrementalSegmentWriter` delete the recovery folder of a video that was never finished.
+- Recovery scans headers and metadata without loading raw pixels. It unpacks each compressed record, one at a time, and treats the first that fails as the damaged tail, so the good frames before it are still published. Encoding reads one validated frame at a time; each output chunk holds at most 150 metadata descriptors. Individual frames have a 256 MiB limit at their raw size, checked before anything is unpacked (including supported 8K BGRA); unsupported or corrupt input is retained.
 - Sessions created by the current WALManager belong to live capture and are excluded from `listRecoverableSessions`; `listActiveSessions` remains inclusive for orphan bookkeeping.
 - `isLiveSession` reports current-manager ownership, not filesystem presence. Retained incomplete journals must not be mistaken for writers that will append more pixels.
 - Recent or old WAL files above 512 MiB are recoverable; size and age alone must never trigger quarantine or deletion.

@@ -364,7 +364,7 @@ final class OrphanVideoFinalizationTests: XCTestCase {
                     width: 64, height: 64, bytesPerRow: 256))
             }
 
-            await coordinator.retireTimedOutWriter(.init(writer: writer, videoDBID: id, frameCount: 2, isReadable: true,
+            await coordinator.setAsideWriter(.init(writer: writer, videoDBID: id, frameCount: 2, isReadable: true,
                 pendingFrames: [], width: 64, height: 64), videoClosed: videoClosed)
 
             let unfinished = try await database.getAllUnfinalisedVideos().contains { $0.id == id }

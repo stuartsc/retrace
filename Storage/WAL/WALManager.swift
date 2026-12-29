@@ -3,9 +3,9 @@ import Shared
 
 /// Write-Ahead Log Manager for crash-safe frame persistence
 ///
-/// Writes raw captured frames to disk before video encoding, ensuring:
+/// Writes captured frames to disk, losslessly compressed, before video encoding, ensuring:
 /// - No data loss on crash/termination
-/// - Fast sequential writes (raw BGRA pixels)
+/// - Fast sequential writes (LZ4 of the BGRA pixels, or raw when that saves nothing)
 /// - Recovery on app restart
 ///
 /// Directory structure:
@@ -18,13 +18,20 @@ public actor WALManager {
     public static let defaultQuarantineMaxBytes: Int64 = 2 * 1024 * 1024 * 1024
 
     private let walRootURL: URL
+    private let cutBack: @Sendable (FileHandle, UInt64) throws -> Void
     /// Sessions opened by this process belong to active capture, never startup recovery.
     private var liveSessionIDs: Set<VideoSegmentID> = []
     private var frameOffsetIndexCache: [Int64: WALFrameOffsetIndex] = [:]
     private var frameIDOffsetIndexCache: [Int64: WALFrameIDOffsetIndex] = [:]
 
     public init(walRoot: URL) {
+        self.init(walRoot: walRoot, cutBack: { try $0.truncate(atOffset: $1) })
+    }
+
+    /// `cutBack` is replaceable only so tests can make removing a half-written record fail.
+    init(walRoot: URL, cutBack: @escaping @Sendable (FileHandle, UInt64) throws -> Void) {
         self.walRootURL = walRoot
+        self.cutBack = cutBack
     }
 
     /// File presence also includes retained recovery material. Only a session
@@ -57,13 +64,7 @@ public actor WALManager {
             withIntermediateDirectories: true
         )
 
-        // Create empty frames.bin file
-        let framesURL = sessionDir.appendingPathComponent("frames.bin")
-        FileManager.default.createFile(atPath: framesURL.path, contents: nil)
-        let frameMapURL = sessionDir.appendingPathComponent("frame_id_map.bin")
-        FileManager.default.createFile(atPath: frameMapURL.path, contents: nil)
-
-        // Create metadata file
+        // Create metadata file first: a folder with frames.bin but no metadata would stop every recovery
         let metadata = WALMetadata(
             videoID: videoID,
             startTime: Date(),
@@ -72,6 +73,12 @@ public actor WALManager {
             height: 0
         )
         try saveMetadata(metadata, to: sessionDir)
+
+        // Create empty frames.bin file
+        let framesURL = sessionDir.appendingPathComponent("frames.bin")
+        FileManager.default.createFile(atPath: framesURL.path, contents: nil)
+        let frameMapURL = sessionDir.appendingPathComponent("frame_id_map.bin")
+        FileManager.default.createFile(atPath: frameMapURL.path, contents: nil)
         liveSessionIDs.insert(videoID)
 
         return WALSession(
@@ -94,11 +101,34 @@ public actor WALManager {
         defer { try? fileHandle.close() }
 
         // Seek to end
+        let recordOffset: UInt64
         if #available(macOS 10.15.4, *) {
-            try fileHandle.seekToEnd()
+            recordOffset = try fileHandle.seekToEnd()
         } else {
-            fileHandle.seekToEndOfFile()
+            recordOffset = fileHandle.seekToEndOfFile()
         }
+
+        let metadataBefore = session.metadata
+        do {
+            try writeRecord(frame, with: fileHandle, to: &session)
+        } catch {
+            session.metadata = metadataBefore
+            // Cut a half-written record off again, so the next frame is not appended behind it.
+            do { try cutBack(fileHandle, recordOffset) } catch let cutError {
+                throw StorageError.fileWriteFailed(path: session.framesURL.path,
+                                                   underlying: "Cannot remove a half-written frame: \(cutError)")
+            }
+            throw error
+        }
+
+        // Invalidate frame offset index cache so the next random-access read
+        // can rebuild with the newly appended frame.
+        frameOffsetIndexCache.removeValue(forKey: session.videoID.value)
+    }
+
+    private func writeRecord(_ frame: CapturedFrame, with fileHandle: FileHandle, to session: inout WALSession) throws {
+        // The header is the same for raw and compressed pixels; only dataSize differs.
+        let payload = WALFramePayload.compress(frame) ?? frame.imageData
 
         // Write frame header + pixel data
         let header = WALFrameHeader(
@@ -106,7 +136,7 @@ public actor WALManager {
             width: UInt32(frame.width),
             height: UInt32(frame.height),
             bytesPerRow: UInt32(frame.bytesPerRow),
-            dataSize: UInt32(frame.imageData.count),
+            dataSize: UInt32(payload.count),
             displayID: frame.metadata.displayID,
             appBundleIDLength: UInt16(frame.metadata.appBundleID?.utf8.count ?? 0),
             appNameLength: UInt16(frame.metadata.appName?.utf8.count ?? 0),
@@ -165,9 +195,9 @@ public actor WALManager {
 
         // Write pixel data
         if #available(macOS 10.15.4, *) {
-            try fileHandle.write(contentsOf: frame.imageData)
+            try fileHandle.write(contentsOf: payload)
         } else {
-            fileHandle.write(frame.imageData)
+            fileHandle.write(payload)
         }
 
         // Update session metadata
@@ -178,10 +208,6 @@ public actor WALManager {
         }
 
         try saveMetadata(session.metadata, to: session.sessionDir)
-
-        // Invalidate frame offset index cache so the next random-access read
-        // can rebuild with the newly appended frame.
-        frameOffsetIndexCache.removeValue(forKey: session.videoID.value)
     }
 
     /// Persist a stable mapping from database frameID -> WAL frame offset.
@@ -447,6 +473,7 @@ public actor WALManager {
             }
 
             let header = try parseFrameHeader(from: headerData)
+            let rawSize = try checkedRawSize(of: header, path: session.framesURL.path)
 
             // Read metadata strings
             let appBundleID = try header.appBundleIDLength > 0
@@ -473,7 +500,7 @@ public actor WALManager {
 
             let frame = CapturedFrame(
                 timestamp: Date(timeIntervalSince1970: header.timestamp),
-                imageData: pixelData,
+                imageData: try WALFramePayload.pixels(from: pixelData, rawSize: rawSize, path: session.framesURL.path),
                 width: Int(header.width),
                 height: Int(header.height),
                 bytesPerRow: Int(header.bytesPerRow),
@@ -760,6 +787,7 @@ public actor WALManager {
             label: "frame header at offset \(frameOffset)"
         )
         let header = try parseFrameHeader(from: headerData)
+        let rawSize = try checkedRawSize(of: header, path: framesURL.path)
 
         let appBundleID = try readOptionalString(
             fileHandle: fileHandle,
@@ -795,7 +823,7 @@ public actor WALManager {
 
         return CapturedFrame(
             timestamp: Date(timeIntervalSince1970: header.timestamp),
-            imageData: pixelData,
+            imageData: try WALFramePayload.pixels(from: pixelData, rawSize: rawSize, path: framesURL.path),
             width: Int(header.width),
             height: Int(header.height),
             bytesPerRow: Int(header.bytesPerRow),
@@ -807,6 +835,14 @@ public actor WALManager {
                 displayID: header.displayID
             )
         )
+    }
+
+    private func checkedRawSize(of header: WALFrameHeader, path: String) throws -> UInt64 {
+        guard let size = WALFramePayload.rawSize(width: header.width, height: header.height,
+                                                 bytesPerRow: header.bytesPerRow, dataSize: header.dataSize) else {
+            throw StorageError.fileReadFailed(path: path, underlying: "Invalid WAL frame dimensions, stride or payload size")
+        }
+        return size
     }
 
     private func currentOffset(fileHandle: FileHandle) -> UInt64 {
@@ -921,7 +957,8 @@ public actor WALManager {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(metadata)
-        try data.write(to: metadataURL)
+        // On a full disk the earlier file stays: one unreadable file would stop every session's recovery.
+        try data.write(to: metadataURL, options: .atomic)
     }
 
     private func loadMetadata(from dir: URL) throws -> WALMetadata {
@@ -1026,7 +1063,7 @@ private struct WALFrameHeader {
     let width: UInt32              // 4 bytes
     let height: UInt32             // 4 bytes
     let bytesPerRow: UInt32        // 4 bytes
-    let dataSize: UInt32           // 4 bytes - pixel data size
+    let dataSize: UInt32           // 4 bytes - stored pixel data size (see WALFramePayload)
     let displayID: UInt32          // 4 bytes
     let appBundleIDLength: UInt16  // 2 bytes
     let appNameLength: UInt16      // 2 bytes

@@ -100,6 +100,9 @@ public protocol SegmentWriter: Actor {
     /// Frames with frameIndex < this value are guaranteed to be readable from the video file
     var framesFlushedToDisk: Int { get }
 
+    /// Complete frames in this segment's recovery folder. After a failure it can hold more than `frameCount`.
+    var recoverableFrameCount: Int { get }
+
     /// Append a frame to the segment
     func appendFrame(_ frame: CapturedFrame) async throws
 
@@ -109,6 +112,11 @@ public protocol SegmentWriter: Actor {
 
     /// Cancel writing and delete partial file
     func cancel() async throws
+}
+
+public extension SegmentWriter {
+    /// A writer without a recovery folder.
+    var recoverableFrameCount: Int { 0 }
 }
 
 // MARK: - Video Codec Configuration

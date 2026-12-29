@@ -79,8 +79,12 @@ class LiveReaderInstallTests(unittest.TestCase):
     def december_pair(self, native=False, coverage=False, live_repair=False, overlap=False, recovery=None, scroll=None,
                       metadata=False, storage=False, audio_refinement=False, transcript_quality=False,
                       transcript_quality_follow_up=False, audio_review_scheduling=False, saved_speech=False,
-                      saved_speech_follow_up=False, saved_speech_contention=False, quiet_background=False):
-        if quiet_background:
+                      saved_speech_follow_up=False, saved_speech_contention=False, quiet_background=False,
+                      smaller_screenshots=False):
+        if smaller_screenshots:
+            older, newer = installer.QUIET_BACKGROUND_BUILD, installer.SMALLER_SCREENSHOTS_BUILD
+            old_pins, new_pins = installer.QUIET_BACKGROUND_RELEASES, installer.SMALLER_SCREENSHOTS_RELEASES
+        elif quiet_background:
             older, newer = installer.SAVED_SPEECH_CONTENTION_BUILD, installer.QUIET_BACKGROUND_BUILD
             old_pins, new_pins = installer.SAVED_SPEECH_CONTENTION_RELEASES, installer.QUIET_BACKGROUND_RELEASES
         elif saved_speech_contention:
@@ -136,7 +140,8 @@ class LiveReaderInstallTests(unittest.TestCase):
             old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
         pins = {}
         quality_pair = (transcript_quality or transcript_quality_follow_up or audio_review_scheduling
-                        or saved_speech or saved_speech_follow_up or saved_speech_contention or quiet_background)
+                        or saved_speech or saved_speech_follow_up or saved_speech_contention or quiet_background
+                        or smaller_screenshots)
         old_source = old_pins[older][0] if storage or audio_refinement or quality_pair else "3" * 40
         new_source = new_pins[newer][0] if storage else "8" * 40
         for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
@@ -158,7 +163,10 @@ class LiveReaderInstallTests(unittest.TestCase):
                                 predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker},
                                 optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True})
             if recovery or scroll or metadata or storage or audio_refinement or quality_pair:
-                if quiet_background:
+                if smaller_screenshots:
+                    sources = installer.SMALLER_SCREENSHOTS_SOURCES
+                    self.receipt.update(smallerScreenshotsBaseSource=installer.QUIET_BACKGROUND_COMMIT)
+                elif quiet_background:
                     sources = installer.QUIET_BACKGROUND_SOURCES
                     self.receipt.update(quietBackgroundBaseSource=installer.SAVED_SPEECH_CONTENTION_COMMIT)
                 elif saved_speech_contention:
@@ -222,9 +230,13 @@ class LiveReaderInstallTests(unittest.TestCase):
                 self.skipTest("Use an APFS fixture volume to exercise real app exchange")
             raise
 
-    def prepare_saved_speech_pair(self, follow_up=False, contention=False, quiet=False):
+    def prepare_saved_speech_pair(self, follow_up=False, contention=False, quiet=False, smaller=False):
         self.requireExchange()
-        if quiet:
+        if smaller:
+            self.december_pair(smaller_screenshots=True)
+            version = installer.SMALLER_SCREENSHOTS_BUILD
+            signing_pins = installer.SMALLER_SCREENSHOTS_SIGNING_RECEIPTS
+        elif quiet:
             self.december_pair(quiet_background=True)
             version = installer.QUIET_BACKGROUND_BUILD
             signing_pins = installer.QUIET_BACKGROUND_SIGNING_RECEIPTS
@@ -258,6 +270,10 @@ class LiveReaderInstallTests(unittest.TestCase):
 
     def testFailedQuietBackgroundInstallRestoresUnchangedPairOnlyWhileStopped(self):
         self.prepare_saved_speech_pair(quiet=True)
+        self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
+
+    def testFailedSmallerScreenshotsInstallRestoresUnchangedPairOnlyWhileStopped(self):
+        self.prepare_saved_speech_pair(smaller=True)
         self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
 
     def assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped(self):
@@ -755,6 +771,21 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.assertRejectsChangedQualityEvidence(installer.QUIET_BACKGROUND_BUILD,
                                                  installer.QUIET_BACKGROUND_SIGNING_RECEIPTS,
                                                  "quietBackgroundBaseSource")
+
+    def testQuietBackgroundSigningReceiptRemainsAccepted(self):
+        path = Path(__file__).resolve().parents[2] / "docs/fixtures/release-validation/review-2612.28.3-signing.json"
+        self.assertEqual(installer.read_receipt(path)["localBuildVersion"], installer.QUIET_BACKGROUND_BUILD)
+
+    def testSmallerScreenshotsPinsSignedPairAndPreservesPrivacyDuringRollback(self):
+        self.december_pair(smaller_screenshots=True)
+        self.assertPinnedReceiptPreservesCompatiblePrivacy(installer.SMALLER_SCREENSHOTS_BUILD,
+                                                           installer.SMALLER_SCREENSHOTS_SIGNING_RECEIPTS)
+
+    def testSmallerScreenshotsRejectsChangedReleaseEvidence(self):
+        self.december_pair(smaller_screenshots=True)
+        self.assertRejectsChangedQualityEvidence(installer.SMALLER_SCREENSHOTS_BUILD,
+                                                 installer.SMALLER_SCREENSHOTS_SIGNING_RECEIPTS,
+                                                 "smallerScreenshotsBaseSource")
 
     def assertRejectsChangedQualityEvidence(self, version, receipt_pins, base_field):
         sources = self.receipt["changedProductionSources"]

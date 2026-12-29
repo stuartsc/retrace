@@ -1,0 +1,33 @@
+{
+  "buildHost": "M3 Max companion, macOS 15.8.5",
+  "fullSuite": {
+    "failedTests": 5,
+    "failures": {
+      "CaptureTests.BrowserURLAppleScriptCoordinatorTests/testCacheTTLOverrideKeepsCachedResultBeyondDefaultTTL": "a race against a 0.2 s limit: alone it passed 17 of 30 runs, and in the 10 that were timed the passes took 0.08 to 0.19 s and the failures 0.25 to 0.98 s; neither the test nor the code it covers differs from the installed build's source",
+      "ProcessingTests.NativeFirstPassPersistenceTests/testNativeCoveredAACIsSearchableWithoutCPUAndCorrectionRemainsDurableAcrossReopen": "also fails on 383c71e and 5b5e89f, the sources of the two builds before this one",
+      "RetraceTests.InFrameSearchTests/testToggleInFrameSearchClosesWhenAlreadyVisible": "waits 350 ms for a delayed highlight; as common on 383c71e",
+      "StorageTests.AudioMediaReplacementTests/testAuthoredCorrectionTwoSecondsBeforeCutAndPostCutSamplesSurviveUnderNewGeneration": "also fails on 383c71e and 5b5e89f, the sources of the two builds before this one",
+      "StorageTests.ExactAudioDecoderTests/testIndependentAACDecodesMatchNativeFilePlaybackAcrossConcurrentTasks": "also fails on 383c71e and 5b5e89f, the sources of the two builds before this one"
+    },
+    "passed": 2205,
+    "seconds": 470.441,
+    "skipped": 35,
+    "source": "d91d676, compared file by file",
+    "tests": 2245
+  },
+  "notRun": [
+    "Tests that need macOS 26",
+    "The staged app itself: not launched before its install",
+    "A real full disk or power cut: imitated with a file size limit and damaged files",
+    "A real encoder that refuses or times out inside the running app: imitated"
+  ],
+  "releasedSource": "d91d676548d89e7114c6350e4a5f36c21c7f580a",
+  "testFirst": {
+    "failedBeforeTheFix": "one or more tests for each of the seven faults in docs/smaller-screenshots-20261229.md, as reported by the author of the change",
+    "focusedAfterTheFix": {
+      "failures": 0,
+      "tests": 115
+    },
+    "reviewedBy": "a second agent, three times; its findings 1 to 5 and two later ones are fixed, the rest are listed as not fixed"
+  }
+}

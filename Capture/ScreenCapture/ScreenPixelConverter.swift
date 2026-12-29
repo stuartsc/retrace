@@ -1,5 +1,7 @@
+import Accelerate
 import CoreGraphics
 import Foundation
+import Shared
 
 /// Turns a picture of the screen into the BGRA bytes that are stored.
 ///
@@ -15,6 +17,7 @@ struct ScreenPixelConverter {
         let image: CGImage
         let source: CFData
         let converted: Data
+        var shrunk: (size: Resolution, pixels: Data)?
     }
 
     private var last: Last?
@@ -22,6 +25,16 @@ struct ScreenPixelConverter {
 
     /// Forget the last screen, so its pixels are not kept once recording stops.
     mutating func reset() { last = nil }
+
+    /// The picture at the size it is stored. An unchanged screen is not shrunk again.
+    mutating func bgraData(from image: CGImage, size: Resolution) -> Data? {
+        guard let converted = bgraData(from: image) else { return nil }
+        if size.width == image.width, size.height == image.height { return converted }
+        if let shrunk = last?.shrunk, shrunk.size == size { return shrunk.pixels }
+        guard let pixels = Self.shrink(converted, width: image.width, height: image.height, to: size) else { return nil }
+        last?.shrunk = (size, pixels)
+        return pixels
+    }
 
     mutating func bgraData(from image: CGImage) -> Data? {
         let width = image.width, height = image.height
@@ -76,6 +89,24 @@ struct ScreenPixelConverter {
         return CGImage(width: image.width, height: rows.count, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: image.bytesPerRow,
                        space: space, bitmapInfo: image.bitmapInfo, provider: provider, decode: nil,
                        shouldInterpolate: image.shouldInterpolate, intent: image.renderingIntent)
+    }
+
+    private static func shrink(_ pixels: Data, width: Int, height: Int, to size: Resolution) -> Data? {
+        let bytesPerRow = size.width * 4
+        let shrunk = UnsafeMutableRawPointer.allocate(byteCount: bytesPerRow * size.height, alignment: 64)
+        let error = pixels.withUnsafeBytes { bytes in
+            var source = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: bytes.baseAddress!), height: vImagePixelCount(height),
+                                       width: vImagePixelCount(width), rowBytes: width * 4)
+            var target = vImage_Buffer(data: shrunk, height: vImagePixelCount(size.height),
+                                       width: vImagePixelCount(size.width), rowBytes: bytesPerRow)
+            // The order of the four channels makes no difference to scaling.
+            return vImageScale_ARGB8888(&source, &target, nil, vImage_Flags(kvImageHighQualityResampling))
+        }
+        guard error == kvImageNoError else {
+            shrunk.deallocate()
+            return nil
+        }
+        return Data(bytesNoCopy: shrunk, count: bytesPerRow * size.height, deallocator: .free)
     }
 
     private static func convert(_ pieces: [(rows: Range<Int>, image: CGImage)], width: Int, height: Int, unchanged: Data?) -> Data? {

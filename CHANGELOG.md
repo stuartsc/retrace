@@ -1,8 +1,16 @@
 # Updates and changelog
 
-Last updated 28 December 2026.
+Last updated 29 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Unreleased · 29 December 2026
+
+- Keep a video when one write around it fails. A single failed database write, or a recovery file that could not be written, deleted the whole open video and its recovery folder. A video that failed to close lost its recovery folder on the second try. A video encoder that refused a picture was kept, so nothing more of that screen reached a video until recording was restarted. The video now stays in use, or is set aside with its folder and recovered at the next launch, and recording carries on in a new one. See [the notes](docs/smaller-screenshots-20261229.md).
+- Recover the good screenshots before a damaged one. A damaged compressed screenshot kept the rest of its folder from being recovered, at every launch. A full disk could also leave one folder's details empty, which stopped recovery of all of them.
+- Never keep a screenshot with more dots than the screen can show. macOS draws some scaled screens larger than their panel, and those screenshots were kept at the larger size: 92 MB each on a 3840 by 2160 screen drawn at 6400 by 3600, now 33 MB. A real 5K panel keeps all its detail. Hidden windows are still blacked out first, at full size. See [the notes](docs/smaller-screenshots-20261229.md).
+- Compress screenshots waiting for their video. Each one was written to the recovery file as raw pixels, about 40 MB a second during use, then deleted when the video closed. They are now stored with LZ4, which returns every pixel exactly, or raw when that saves nothing. Recovery files from earlier versions still read. Anything that can't be read is kept. A failed write no longer leaves part of a frame in the file. Ported from [the original project's change](https://github.com/haseab/retrace/pull/48). See [the notes](docs/smaller-screenshots-20261229.md), including what to do before going back to an earlier build.
+- Build 2612.29.1 of `d91d6765` is signed and staged. It is not installed. The full suite ran on that source on macOS 15.8.5: 2,245 tests, 2,205 passed, 35 skipped, five failed. Three audio tests and one search test also fail on earlier builds' source; the fifth races a 0.2 s limit in code this build doesn't change.
 
 ## Unreleased · 28 December 2026
 

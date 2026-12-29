@@ -1,11 +1,9 @@
 import Foundation
 import Shared
 
-/// Reads one validated WAL record at a time. Header scanning skips pixel payloads;
-/// encoding allocates only the current frame, regardless of the WAL file's size.
+/// Reads one validated WAL record at a time. Scanning skips raw pixels and unpacks compressed
+/// ones to prove them; only the current frame is allocated, regardless of the WAL file's size.
 actor WALRecoveryReader {
-    // Supports an 8K BGRA frame, with a hard bound against corrupt allocation sizes.
-    static let maximumFrameBytes: UInt64 = 256 * 1024 * 1024
     private let session: WALSession
     private let handle: FileHandle
     private let sourceSize: UInt64
@@ -30,7 +28,11 @@ actor WALRecoveryReader {
         var count = 0
         while offset < sourceSize {
             do {
-                guard let record = try readRecord(at: offset, index: count, loadPixels: false) else { break }
+                // A compressed record can have its full length and still be damaged. Finding that while
+                // encoding would keep every good frame before it from being published.
+                guard let record = try autoreleasepool(invoking: {
+                    try readRecord(at: offset, index: count, loadPixels: false, provingCompressed: true)
+                }) else { break }
                 offset = record.nextOffset
                 count += 1
             } catch {
@@ -41,7 +43,7 @@ actor WALRecoveryReader {
         return WALRecoveryScan(frameCount: count, completeBytes: offset, sourceSize: sourceSize, tailError: nil)
     }
 
-    func readRecord(at offset: UInt64, index: Int, loadPixels: Bool) throws -> WALRecoveryRecord? {
+    func readRecord(at offset: UInt64, index: Int, loadPixels: Bool, provingCompressed: Bool = false) throws -> WALRecoveryRecord? {
         guard offset < sourceSize else { return nil }
         guard sourceSize - offset >= 36 else { throw failure("Truncated frame header at \(offset)") }
         try handle.seek(toOffset: offset)
@@ -53,10 +55,9 @@ actor WALRecoveryReader {
         let dataSize: UInt32 = value(header, at: 20)
         let displayID: UInt32 = value(header, at: 24)
         let lengths: [UInt16] = [28, 30, 32, 34].map { value(header, at: $0) }
-        guard timestamp.isFinite, width > 0, height > 0,
-              UInt64(bytesPerRow) >= UInt64(width) * 4,
-              UInt64(dataSize) == UInt64(bytesPerRow) * UInt64(height),
-              UInt64(dataSize) <= Self.maximumFrameBytes else {
+        guard timestamp.isFinite,
+              let rawSize = WALFramePayload.rawSize(width: width, height: height, bytesPerRow: bytesPerRow, dataSize: dataSize),
+              rawSize <= WALFramePayload.maximumFrameBytes else {
             throw failure("Invalid BGRA frame dimensions/payload at \(offset)")
         }
         let metadataBytes = lengths.reduce(UInt64(0)) { $0 + UInt64($1) }
@@ -69,7 +70,13 @@ actor WALRecoveryReader {
             }
             return string
         }
-        let pixels = loadPixels ? try readExact(Int(dataSize)) : Data()
+        var pixels = Data()
+        if loadPixels || (provingCompressed && UInt64(dataSize) != rawSize) {
+            let unpacked = try WALFramePayload.pixels(from: readExact(Int(dataSize)), rawSize: rawSize, path: session.framesURL.path)
+            if loadPixels { pixels = unpacked }
+        } else if UInt64(dataSize) != rawSize, try readExact(WALFramePayload.signature.count) != WALFramePayload.signature {
+            throw failure("Unknown WAL pixel format at \(offset)")
+        }
         let frame = CapturedFrame(timestamp: Date(timeIntervalSince1970: timestamp), imageData: pixels,
                                   width: Int(width), height: Int(height), bytesPerRow: Int(bytesPerRow),
                                   metadata: FrameMetadata(appBundleID: strings[0], appName: strings[1],
