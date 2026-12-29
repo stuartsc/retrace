@@ -126,6 +126,7 @@ class PublicPassesTests(TestCase):
         self.assertNotIn("Bob", json.dumps(report))
         self.assertNotIn("He took", json.dumps(report))
         self.assertNotIn("context_replay", original)
+        self.assertNotIn("decision_effects", original)
 
     def test_accepts_replay_receipt_and_rows_flushed_after_the_xctest_summary(self):
         rows = [self.row(0), self.row(1)]
@@ -204,6 +205,86 @@ class PublicPassesTests(TestCase):
         self.assertIsNone(quiet["context_vs_selected"])
         self.assertIsNone(quiet["timing_ms"])
         for private_text in (correct, degraded, "Speaker A", "prior_index", "stage=context"):
+            self.assertNotIn(private_text, json.dumps(report))
+
+    def test_v2_reports_decision_effects_by_real_attempt_and_reason(self):
+        correct = "The spare key stayed under the small planter."
+        previous = "The spare key stayed under the large planter."
+        rows = self.contextual_rows()
+        rows[1] = self.contextual_row(1, text=correct)
+        rows[2] = self.contextual_row(2, text=correct)
+        rows[2]["context"].update(
+            text="The spare key stayed.", prompt_safe=False, selected=previous,
+            decision="stage=context reason=loss before=8 after=4 matched=4 "
+                     "coveragePct=50 modelConfidencePct=90 gate=keep",
+        )
+        rows[4] = self.contextual_row(4, text=correct, gate="keep")
+        rows[5] = self.contextual_row(5, text=correct)
+        rows[5].update(context=None, independent_prompt=False)
+        rows[6].update(
+            quality=rows[6]["draft"].rstrip("."), selected=rows[6]["draft"], changes_words=False,
+            decision="stage=quality reason=equivalent before=8 after=8 matched=8 "
+                     "coveragePct=100 modelConfidencePct=90 gate=eligible",
+        )
+        rows[7] = self.contextual_row(7, text=correct, prompt_safe=False)
+        rows[9] = self.contextual_row(9, text=correct, prompt_safe=False)
+        rows[9]["context"].update(
+            text=previous.rstrip("."), decision="stage=context reason=equivalent before=8 after=8 matched=8 "
+                                    "coveragePct=100 modelConfidencePct=90 gate=eligible",
+        )
+        rows[10].update(
+            quality="", selected=rows[10]["draft"],
+            decision="stage=quality reason=empty before=8 after=0 matched=0 "
+                     "coveragePct=0 modelConfidencePct=na gate=keep",
+        )
+        rows[13] = self.contextual_row(13, text=correct)
+        clips = [
+            [replay.COHORTS[0] if i < 23 else replay.COHORTS[1 + i % 2],
+             "Speaker A" if i < 11 else "Speaker B", row["quality"] or row["draft"], "unused", "unused"]
+            for i, row in enumerate(rows)
+        ]
+        for index in (3, 7, 13):
+            clips[index][2] = rows[index]["draft"]
+        receipt, parsed = replay.parse_log(self.contextual_log(rows), self.executable_sha256)
+        report = replay.report(clips, parsed, receipt)
+        quality = report["cohorts"]["vctk_sentences"]["decision_effects"]["quality"]
+        context = report["cohorts"]["vctk_sentences"]["decision_effects"]["context"]
+
+        self.assertEqual(quality["comparator"], "draft")
+        self.assertEqual(context["comparator"], "selected")
+        self.assertEqual(quality["totals"]["attempted_clips"], 23)
+        self.assertEqual(quality["totals"]["reference_words"], 184)
+        self.assertEqual(context["totals"], {
+            "attempted_clips": 6, "reference_words": 48,
+            "comparator_edit_errors": 4, "candidate_edit_errors": 7, "selected_edit_errors": 4,
+            "raw_candidate_better": 2, "raw_candidate_worse": 3, "raw_candidate_equal": 1,
+            "potential_errors_saved": 2, "potential_errors_introduced": 5,
+            "promoted_errors_saved": 1, "promoted_errors_introduced": 1,
+            "prevented_errors": 4, "missed_improvement_errors": 1, "prompt_safety_failed_clips": 3,
+        })
+        accepted_quality = quality["by_outcome"]["accepted"]["correction"]
+        self.assertGreater(accepted_quality["promoted_errors_saved"], 0)
+        self.assertEqual(accepted_quality["promoted_errors_introduced"], 1)
+        self.assertEqual(quality["by_outcome"]["gate_rejected"]["empty"]["prevented_errors"], 8)
+        self.assertEqual(quality["by_outcome"]["unchanged"]["equivalent"]["raw_candidate_equal"], 1)
+        self.assertEqual(context["by_outcome"]["accepted"]["correction"]["promoted_errors_saved"], 1)
+        self.assertEqual(context["by_outcome"]["accepted"]["correction"]["promoted_errors_introduced"], 1)
+        self.assertEqual(context["by_outcome"]["gate_rejected"]["loss"]["prevented_errors"], 3)
+        self.assertEqual(context["by_outcome"]["gate_rejected"]["loss"]["prompt_safety_failed_clips"], 1)
+        self.assertEqual(context["by_outcome"]["gate_rejected"]["confidence"]["missed_improvement_errors"], 1)
+        self.assertEqual(context["by_outcome"]["prompt_safety_rejected"]["correction"]["prevented_errors"], 1)
+        self.assertEqual(context["by_outcome"]["unchanged"]["equivalent"]["raw_candidate_equal"], 1)
+
+        for stage in (quality, context):
+            for key, total in stage["totals"].items():
+                with self.subTest(comparator=stage["comparator"], field=key):
+                    self.assertEqual(total, sum(
+                        counts[key] for reasons in stage["by_outcome"].values() for counts in reasons.values()
+                    ))
+        quiet_context = report["cohorts"]["attenuated_45dbfs"]["decision_effects"]["context"]
+        self.assertTrue(all(count == 0 for count in quiet_context["totals"].values()))
+        self.assertEqual(quiet_context["by_outcome"], {})
+        for private_text in (correct, previous, "Speaker A", "prior_index", "stage=context", "unused"):
             self.assertNotIn(private_text, json.dumps(report))
 
     def test_v2_rejects_missing_and_stealth_context_fields_and_failed_replay(self):

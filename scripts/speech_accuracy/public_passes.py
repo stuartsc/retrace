@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
@@ -350,27 +351,106 @@ def selection_outcome(row):
     return "draft_retained_by_gate"
 
 
+@dataclass
+class DecisionCounts:
+    attempted_clips: int = 0
+    reference_words: int = 0
+    comparator_edit_errors: int = 0
+    candidate_edit_errors: int = 0
+    selected_edit_errors: int = 0
+    raw_candidate_better: int = 0
+    raw_candidate_worse: int = 0
+    raw_candidate_equal: int = 0
+    potential_errors_saved: int = 0
+    potential_errors_introduced: int = 0
+    promoted_errors_saved: int = 0
+    promoted_errors_introduced: int = 0
+    prevented_errors: int = 0
+    missed_improvement_errors: int = 0
+    prompt_safety_failed_clips: int = 0
+
+    def add(self, reference_words, before, candidate, selected, prompt_safe):
+        raw_delta = candidate - before
+        selected_delta = selected - before
+        potential_saved = max(0, -raw_delta)
+        potential_introduced = max(0, raw_delta)
+        promoted_saved = max(0, -selected_delta)
+        promoted_introduced = max(0, selected_delta)
+
+        self.attempted_clips += 1
+        self.reference_words += reference_words
+        self.comparator_edit_errors += before
+        self.candidate_edit_errors += candidate
+        self.selected_edit_errors += selected
+        self.raw_candidate_better += raw_delta < 0
+        self.raw_candidate_worse += raw_delta > 0
+        self.raw_candidate_equal += raw_delta == 0
+        self.potential_errors_saved += potential_saved
+        self.potential_errors_introduced += potential_introduced
+        self.promoted_errors_saved += promoted_saved
+        self.promoted_errors_introduced += promoted_introduced
+        # A validated selection either kept the prior text or used the candidate.
+        self.prevented_errors += potential_introduced - promoted_introduced
+        self.missed_improvement_errors += potential_saved - promoted_saved
+        self.prompt_safety_failed_clips += prompt_safe is False
+
+
+def decision_effects(stage, replay, references, errors, indices):
+    comparator, selected = ("draft", "selected") if stage == "quality" else ("selected", "final")
+    totals = DecisionCounts()
+    by_outcome = defaultdict(lambda: defaultdict(DecisionCounts))
+    for i in indices:
+        row = replay[i]
+        if stage == "quality":
+            attempt = row
+            prompt_safe = None
+            changed = row["changes_words"]
+        else:
+            attempt = row["context"]
+            if attempt is None:
+                continue
+            prompt_safe = attempt["prompt_safe"]
+            changed = (
+                attempt["selected"] != row["selected"] or tokens(attempt["text"]) != tokens(row["selected"])
+            )
+
+        decision = V2_DECISION.fullmatch(attempt["decision"])
+        if decision["gate"] == "keep":
+            outcome = "gate_rejected"
+        elif not changed:
+            outcome = "unchanged"
+        elif prompt_safe is False:
+            outcome = "prompt_safety_rejected"
+        else:
+            outcome = "accepted"
+        for counts in (totals, by_outcome[outcome][decision["reason"]]):
+            counts.add(len(references[i]), errors[comparator][i], errors[stage][i], errors[selected][i], prompt_safe)
+
+    return {
+        "comparator": comparator,
+        "totals": asdict(totals),
+        "by_outcome": {
+            outcome: {reason: asdict(counts) for reason, counts in reasons.items()}
+            for outcome, reasons in by_outcome.items()
+        },
+    }
+
+
 def context_report(clips, replay, errors, indices):
     finals = {i: context_final(replay[i]) for i in indices}
     ran = [i for i in indices if replay[i]["context"] is not None]
     eligible = sum(context_eligible(replay[i]) for i in indices)
     changed = sum(finals[i] != replay[i]["selected"] for i in ran)
     elapsed = [replay[i]["context"]["context_ms"] for i in ran]
-    references = {i: tokens(clips[i][2]) for i in indices}
     context_text = {i: replay[i]["context"]["text"] for i in ran}
-    context_errors = {
-        **errors,
-        "final": {i: lexical_distance(references[i], tokens(finals[i])) for i in indices},
-        "context": {i: lexical_distance(references[i], tokens(context_text[i])) for i in ran},
-    }
     return {
         "final": public.scores([clips[i] for i in indices], [finals[i] for i in indices]),
-        "final_vs_draft": compare_errors(context_errors, "final", "draft", indices),
-        "final_vs_selected": compare_errors(context_errors, "final", "selected", indices),
+        "final_vs_draft": compare_errors(errors, "final", "draft", indices),
+        "final_vs_selected": compare_errors(errors, "final", "selected", indices),
         "context_vs_selected": {
             "context": public.scores([clips[i] for i in ran], [context_text[i] for i in ran]),
             "selected": public.scores([clips[i] for i in ran], [replay[i]["selected"] for i in ran]),
-            "comparison": compare_errors(context_errors, "context", "selected", ran),
+            "comparison": compare_errors(errors, "context", "selected", ran),
         } if ran else None,
         "counts": {
             "eligible": eligible, "ran": len(ran), "changed": changed, "retained": len(ran) - changed,
@@ -382,12 +462,19 @@ def context_report(clips, replay, errors, indices):
 
 def report(rows, replay, receipt):
     clips = [(cohort, speaker, reference, None) for cohort, speaker, reference, _, _ in rows]
+    references = [tokens(clip[2]) for clip in clips]
     errors = {
-        name: [
-            lexical_distance(tokens(clip[2]), tokens(row[name]))
-            for clip, row in zip(clips, replay)
-        ] for name in PASSES
+        name: [lexical_distance(reference, tokens(row[name])) for reference, row in zip(references, replay)]
+        for name in PASSES
     }
+    if receipt["version"] == 2:
+        errors["final"] = [
+            lexical_distance(reference, tokens(context_final(row))) for reference, row in zip(references, replay)
+        ]
+        errors["context"] = {
+            i: lexical_distance(references[i], tokens(row["context"]["text"]))
+            for i, row in enumerate(replay) if row["context"] is not None
+        }
     groups = {}
     for cohort in COHORTS:
         indices = [i for i, clip in enumerate(clips) if clip[0] == cohort]
@@ -411,6 +498,9 @@ def report(rows, replay, receipt):
         }
         if receipt["version"] == 2:
             groups[cohort]["context_replay"] = context_report(clips, replay, errors, indices)
+            groups[cohort]["decision_effects"] = {
+                stage: decision_effects(stage, replay, references, errors, indices) for stage in ("quality", "context")
+            }
     return {"corpus_sha256": PCM_SHA256, "inventory_sha256": INVENTORY_SHA256,
             "replay_receipt": receipt, "cohorts": groups}
 
