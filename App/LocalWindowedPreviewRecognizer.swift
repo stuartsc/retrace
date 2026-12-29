@@ -57,7 +57,7 @@ actor LocalWindowedPreviewModel {
     init(modelURL: URL? = nil, spellingHints: LiveSpellingHints? = nil, selection: @escaping @Sendable () -> LivePreviewDecoderSelection = { .current() },
          makeDecoder: @escaping MakeDecoder = { url, metal in
              WhisperCppTranscriptionService(modelPath: url.path, useGPU: metal,
-                 modelResidency: .onDemand(idleTimeout: .seconds(15)))
+                 modelResidency: .onDemand(idleTimeout: .seconds(15)), livePreview: true)
          }) {
         self.spellingHints = spellingHints
         initialChoice = {

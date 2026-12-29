@@ -7,6 +7,24 @@ import Shared
 @testable import Processing
 
 final class WhisperModelResidencyTests: XCTestCase {
+    func testShortCPUPreviewIncludesAllSamplesAndRetainsPaddingOnTheTestedModelOnly() {
+        func context(_ count: Int, width: Int32 = 384, layers: Int32 = 4, capacity: Int32 = 1_500) -> Int32 {
+            WhisperCppTranscriptionService.previewAudioContext(sampleCount: count, modelContext: capacity,
+                audioLayers: layers, audioWidth: width)
+        }
+        XCTAssertEqual(context(19_200), 192)
+        XCTAssertEqual(context(80_000), 384)
+        for count in [1, 319, 320, 321, 19_201, 63_877, 79_999, 80_000] {
+            XCTAssertGreaterThanOrEqual(Int(context(count)) * 320, count + 128 * 320)
+        }
+        for unsupported in [Int.min, 0, 80_001, 240_000, Int.max] {
+            XCTAssertEqual(context(unsupported), 0)
+        }
+        XCTAssertEqual(context(19_200, width: 768), 0)
+        XCTAssertEqual(context(19_200, layers: 12), 0)
+        XCTAssertEqual(context(19_200, capacity: 256), 0)
+    }
+
     #if DEBUG
     func testUnavailableMetalStopsBeforeLoadingTheModel() async throws {
         let modelPath = Self.missingModelPath()

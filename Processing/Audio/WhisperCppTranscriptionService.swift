@@ -45,6 +45,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     private let coreMLModelPath: String?
     private let samplingStrategy: SamplingStrategy
     private let modelResidency: ModelResidency
+    private let livePreview: Bool
     internal nonisolated let useGPU: Bool
     private var isInitialized = false
     private var idleUnloadTask: Task<Void, Never>?
@@ -66,13 +67,15 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         coreMLModelPath: String? = nil,
         samplingStrategy: SamplingStrategy = .greedy,
         useGPU: Bool = false,
-        modelResidency: ModelResidency = .resident
+        modelResidency: ModelResidency = .resident,
+        livePreview: Bool = false
     ) {
         self.modelPath = modelPath
         self.coreMLModelPath = coreMLModelPath
         self.samplingStrategy = samplingStrategy
         self.useGPU = useGPU
         self.modelResidency = modelResidency
+        self.livePreview = livePreview
     }
 
     // MARK: - Initialization
@@ -197,6 +200,18 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         )
     }
 
+    /// Whisper has one encoder position per 320 samples. A CPU preview
+    /// otherwise re-encodes thirty seconds for every short cumulative draft.
+    /// Include every sample plus at least 2.56 s of right context. Leave the
+    /// library default (zero) for other models, longer audio and timed work.
+    static func previewAudioContext(sampleCount: Int, modelContext: Int32,
+                                    audioLayers: Int32, audioWidth: Int32) -> Int32 {
+        guard (1...80_000).contains(sampleCount), modelContext == 1_500,
+              audioLayers == 4, audioWidth == 384 else { return 0 }
+        let frames = (sampleCount + 319) / 320
+        return Int32((frames + 128 + 31) / 32 * 32)
+    }
+
     /// Transcribe with word-level timestamps
     public func transcribeWithTimestamps(_ audioData: Data, wordLevel: Bool = false, initialPrompt: String? = nil) async throws -> DetailedTranscriptionResult {
         try await transcribeWithTimestamps(
@@ -225,6 +240,11 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         Self.configureRecallFirstDecoding(&params)
         params.print_timestamps = wordLevel
         params.token_timestamps = wordLevel
+        if livePreview, !useGPU, !wordLevel, case .greedy = samplingStrategy {
+            params.audio_ctx = Self.previewAudioContext(sampleCount: samples.count,
+                modelContext: whisper_model_n_audio_ctx(ctx), audioLayers: whisper_model_n_audio_layer(ctx),
+                audioWidth: whisper_model_n_audio_state(ctx))
+        }
         params.max_len = 0  // Don't limit segment length
         // Keep suppress_blank (prevents blank token spam) but disable suppress_nst
         // which was dropping valid short words in fast speech.
