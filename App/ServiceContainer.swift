@@ -1035,10 +1035,8 @@ public actor ServiceContainer {
             } else if audioRefinement == nil || audioContextualRefinement == nil {
                 notices.append("Local review unavailable. Check the Whisper Turbo model in Settings.")
                 attention = true
-            } else if await backgroundProcessing.snapshot().activeKind == .localAudioRefinement {
-                notices.append("Checking recent speech on this Mac.")
             } else {
-                notices.append("This Mac checks recent speech during pauses and revisits uncertain words with context.")
+                notices.append(Self.localAudioReviewNotice(await backgroundProcessing.automaticReviewStatus()))
             }
         }
         return .init(runtime: runtime, microphoneLastSavedAt: saves.dates[.microphone],
@@ -1047,6 +1045,33 @@ public actor ServiceContainer {
                      qualityWorkerNeedsAttention: attention,
                      pendingBySource: preparation?.pendingBySource ?? [:],
                      pendingCountsAreLowerBounds: preparation?.hasMorePending == true)
+    }
+
+    static func localAudioReviewNotice(_ status: BackgroundProcessingGovernor.AutomaticReviewStatus) -> String {
+        switch status {
+        case .idle:
+            return "This Mac checks recent speech during pauses and revisits uncertain words with context."
+        case .admitted:
+            return "Checking recent speech on this Mac."
+        case .waiting(let reason):
+            let condition: String
+            switch reason {
+            case .cpuLoad: condition = "the Mac’s CPU load to ease"
+            case .measurements: condition = "current CPU measurements"
+            case .temperature: condition = "the Mac to cool down"
+            case .memory: condition = "memory pressure to ease"
+            case .resourcePressure: condition = "memory or temperature to recover"
+            case .captureStorage: condition = "saved screen captures to be processed"
+            case .activityMeasurement: condition = "macOS to report activity"
+            case .activeInput: condition = "a pause in Mac activity"
+            case .liveSpeech: condition = "a pause in live speech"
+            case .cooldown: condition = "the pause between review turns to end"
+            case .lowPowerMode: condition = "a longer idle period in Low Power Mode"
+            case .macOS: condition = "macOS background time"
+            case .admission: condition = "its next turn"
+            }
+            return "Local transcript review is waiting for \(condition)."
+        }
     }
 
     public func setLiveTranscriptionEnabled(_ enabled: Bool) async {

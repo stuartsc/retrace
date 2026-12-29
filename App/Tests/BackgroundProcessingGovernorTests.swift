@@ -4,6 +4,125 @@ import Shared
 @testable import App
 
 final class BackgroundProcessingGovernorTests: XCTestCase {
+    func testAutomaticReviewStatusShowsTheGateForAWaitingRequest() async throws {
+        typealias Reason = BackgroundProcessingGovernor.AutomaticReviewWaitReason
+        let cases: [(BackgroundProcessingEnvironment, Reason, String)] = [
+            (.init(idleSeconds: 10, resourceUsage: cpuSample(cpu: 20, system: 96)),
+             .cpuLoad, "the Mac’s CPU load to ease"),
+            (.init(idleSeconds: 10, resourceUsage: .unavailable), .measurements, "current CPU measurements"),
+            (.init(idleSeconds: 10, heldBackByHeat: true), .temperature, "the Mac to cool down"),
+            (.init(idleSeconds: 10, pressureAllowsProcessing: false, seriousThermalPressure: true),
+             .temperature, "the Mac to cool down"),
+            (.init(idleSeconds: 10, pressureAllowsProcessing: false, memoryUnderPressure: true),
+             .memory, "memory pressure to ease"),
+            (.init(idleSeconds: 10, pressureAllowsProcessing: false),
+             .resourcePressure, "memory or temperature to recover"),
+            (.init(idleSeconds: 2), .activeInput, "a pause in Mac activity"),
+            (.init(idleSeconds: .infinity), .activityMeasurement, "macOS to report activity"),
+            (.init(idleSeconds: 10, lowPowerMode: true), .lowPowerMode, "a longer idle period in Low Power Mode"),
+            (.init(idleSeconds: 310, systemAllowsProcessing: false), .macOS, "macOS background time")
+        ]
+        for (environment, reason, condition) in cases {
+            let governor = BackgroundProcessingGovernor(observeSystem: false)
+            await governor.updateEnvironment(environment)
+            let idle = await governor.automaticReviewStatus()
+            XCTAssertEqual(idle, .idle)
+
+            let request = Task { try await governor.acquire(.localAudioRefinement) }
+            try await waitForQueue(governor, count: 1)
+            let waiting = await governor.automaticReviewStatus()
+            XCTAssertEqual(waiting, .waiting(reason))
+            XCTAssertEqual(ServiceContainer.localAudioReviewNotice(waiting),
+                           "Local transcript review is waiting for \(condition).")
+
+            request.cancel()
+            if let permit = try? await request.value { await governor.release(permit) }
+            let cancelled = await governor.automaticReviewStatus()
+            XCTAssertEqual(cancelled, .idle)
+            await governor.close()
+        }
+    }
+
+    func testAutomaticReviewStatusIgnoresManualAndUnrelatedWork() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 10, pressureAllowsProcessing: false,
+                                               memoryUnderPressure: true))
+        let historical = Task { try await governor.acquire(.historicalOCR) }
+        let manual = Task {
+            try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+                try await governor.acquire(.localAudioRefinement)
+            }
+        }
+        try await waitForQueue(governor, count: 2)
+        let waiting = await governor.automaticReviewStatus()
+        XCTAssertEqual(waiting, .idle)
+        await governor.updateEnvironment(.init(idleSeconds: 10))
+        let permit = try await manual.value
+        let running = await governor.automaticReviewStatus()
+        XCTAssertEqual(running, .idle)
+        historical.cancel()
+        if let historicalPermit = try? await historical.value { await governor.release(historicalPermit) }
+        await governor.release(permit)
+        await governor.close()
+    }
+
+    func testAutomaticReviewStatusFollowsAdmissionSpeechAndCooldown() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let pause = BackgroundProcessingEnvironment(idleSeconds: 10, resourceUsage: cpuSample(cpu: 75))
+        await governor.updateEnvironment(pause)
+        let saved = try await governor.acquire(.freshTranscription)
+        let first = Task { try await governor.acquire(.localAudioRefinement) }
+        try await waitForQueue(governor, count: 1)
+        let waiting = await governor.automaticReviewStatus()
+        XCTAssertEqual(waiting, .waiting(.admission))
+        await governor.release(saved)
+        let permit = try await first.value
+        let running = await governor.automaticReviewStatus()
+        XCTAssertEqual(running, .admitted)
+
+        await governor.livePreviewSpeechWindowArrived()
+        let revoked = await governor.automaticReviewStatus()
+        XCTAssertEqual(revoked, .idle)
+        await governor.release(permit)
+        let second = Task { try await governor.acquire(.localAudioRefinement) }
+        try await waitForQueue(governor, count: 1)
+        let speech = await governor.automaticReviewStatus()
+        XCTAssertEqual(speech, .waiting(.liveSpeech))
+        clock.advance(3)
+        await governor.updateEnvironment(pause)
+        let cooldown = await governor.automaticReviewStatus()
+        XCTAssertEqual(cooldown, .waiting(.cooldown))
+        clock.advance(57)
+        await governor.updateEnvironment(pause)
+        let resumed = await governor.automaticReviewStatus()
+        XCTAssertEqual(resumed, .admitted)
+        if resumed != .admitted { second.cancel() }
+        if let nextPermit = try? await second.value { await governor.release(nextPermit) }
+        await governor.close()
+    }
+
+    func testAutomaticReviewStatusDistinguishesCaptureStorageAndMissingMacOSGrant() async throws {
+        let scheduler = ConsumableBackgroundGrant()
+        scheduler.finish(deferred: true)
+        let governor = BackgroundProcessingGovernor(scheduler: scheduler)
+        await governor.updateEnvironment(.init(idleSeconds: 310))
+        let request = Task { try await governor.acquire(.localAudioRefinement) }
+        try await waitForQueue(governor, count: 1)
+        let deferred = await governor.automaticReviewStatus()
+        XCTAssertEqual(deferred, .waiting(.macOS))
+
+        await governor.setOriginalSpoolPressure(true)
+        scheduler.grant()
+        await governor.updateEnvironment(.init(idleSeconds: 310))
+        let storage = await governor.automaticReviewStatus()
+        XCTAssertEqual(storage, .waiting(.captureStorage))
+
+        request.cancel()
+        if let permit = try? await request.value { await governor.release(permit) }
+        await governor.close()
+    }
+
     func testOriginalSpoolPressureKeepsItsExtractionTurnWithLiveAndReviewQueued() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 310, pressureAllowsProcessing: false))

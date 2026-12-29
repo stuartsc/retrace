@@ -11,15 +11,21 @@ public struct BackgroundProcessingEnvironment: Sendable {
     public let resourceUsage: ResourceUsageSnapshot?
     /// macOS is limiting the processor because of heat, short of the serious state that stops all work.
     public let heldBackByHeat: Bool
+    let seriousThermalPressure: Bool
+    let memoryUnderPressure: Bool
+
     public init(idleSeconds: TimeInterval, lowPowerMode: Bool = false,
                 pressureAllowsProcessing: Bool = true, systemAllowsProcessing: Bool = true,
-                resourceUsage: ResourceUsageSnapshot? = nil, heldBackByHeat: Bool = false) {
+                resourceUsage: ResourceUsageSnapshot? = nil, heldBackByHeat: Bool = false,
+                seriousThermalPressure: Bool = false, memoryUnderPressure: Bool = false) {
         self.idleSeconds = idleSeconds
         self.lowPowerMode = lowPowerMode
         self.pressureAllowsProcessing = pressureAllowsProcessing
         self.systemAllowsProcessing = systemAllowsProcessing
         self.resourceUsage = resourceUsage
         self.heldBackByHeat = heldBackByHeat
+        self.seriousThermalPressure = seriousThermalPressure
+        self.memoryUnderPressure = memoryUnderPressure
     }
 }
 
@@ -65,6 +71,15 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         case started
         case revoked(reason: AutomaticReviewEndReason, elapsedMs: Int)
         case released(elapsedMs: Int)
+    }
+
+    enum AutomaticReviewStatus: Equatable, Sendable {
+        case idle, admitted, waiting(AutomaticReviewWaitReason)
+    }
+
+    enum AutomaticReviewWaitReason: Equatable, Sendable {
+        case cpuLoad, measurements, temperature, memory, resourcePressure, captureStorage
+        case activityMeasurement, activeInput, liveSpeech, cooldown, lowPowerMode, macOS, admission
     }
 
     private struct AutomaticReviewTurn {
@@ -357,6 +372,16 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
               waitReason: waitReason, resourceUsage: environment.resourceUsage ?? .unavailable)
     }
 
+    func automaticReviewStatus() -> AutomaticReviewStatus {
+        guard !closed else { return .idle }
+        if automaticReview != nil, active?.cancellation.isCancelled == false { return .admitted }
+        // A request waits for a turn before the caller looks for eligible recordings.
+        guard waiters.contains(where: {
+            $0.kind == .localAudioRefinement && !$0.explicitRequest && !$0.cancellation.isCancelled
+        }) else { return .idle }
+        return .waiting(automaticReviewWaitReason ?? .admission)
+    }
+
     public func setOriginalSpoolPressure(_ underPressure: Bool) {
         originalSpoolUnderPressure = underPressure
         if underPressure && activeKind == .localAudioRefinement && !activeExplicitRequest {
@@ -432,7 +457,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     }
 
     private func mayProcess(kind: BackgroundProcessingKind?, explicitRequest: Bool) -> Bool {
-        guard !closed, environment.pressureAllowsProcessing else { return false }
+        guard !closed else { return false }
+        if kind == .localAudioRefinement && !explicitRequest { return automaticReviewWaitReason == nil }
+        guard environment.pressureAllowsProcessing else { return false }
         if !explicitRequest, let kind, Self.sharesDictationModel(kind), monotonicNow() < dictationYieldUntil { return false }
         if environment.heldBackByHeat && !processNow && !explicitRequest && mustWaitForCooling(kind) { return false }
         if kind == .conversationOverlap {
@@ -442,17 +469,6 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
                 && (resourcePolicy.reason == nil || resourcePolicy.reason == .cpuBudget)
         }
         if processNow || explicitRequest { return true }
-        if kind == .localAudioRefinement {
-            // One queued recording may use a short pause even if the app is
-            // above its soft CPU budget. Host and pressure limits still apply.
-            guard !originalSpoolUnderPressure, environment.idleSeconds.isFinite,
-                  monotonicNow() >= max(savedAudioMayResumeAt, nextLocalRefinementAdmission),
-                  resourcePolicy.reason == nil || resourcePolicy.reason == .cpuBudget else { return false }
-            if environment.idleSeconds < 300 {
-                return !environment.lowPowerMode && environment.idleSeconds >= 5
-            }
-            return quietWindowAvailable
-        }
         if kind?.isFirstPass == true && monotonicNow() < savedAudioMayResumeAt { return false }
         // Recording itself can exceed the app-only soft target. First-pass text
         // must still progress; host load, unknown measurements and native pressure
@@ -477,6 +493,33 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         }
         return environment.idleSeconds.isFinite && environment.idleSeconds >= 300 &&
             environment.systemAllowsProcessing && (scheduler?.allowsProcessing ?? true)
+    }
+
+    private var automaticReviewWaitReason: AutomaticReviewWaitReason? {
+        if !environment.pressureAllowsProcessing {
+            if environment.seriousThermalPressure { return .temperature }
+            if environment.memoryUnderPressure { return .memory }
+            return .resourcePressure
+        }
+        guard !processNow else { return nil }
+        if environment.heldBackByHeat { return .temperature }
+        if originalSpoolUnderPressure { return .captureStorage }
+        // The app-only soft CPU budget changes the cooldown, not eligibility.
+        switch resourcePolicy.reason {
+        case .systemBusy: return .cpuLoad
+        case .measurementsUnavailable: return .measurements
+        case nil, .cpuBudget: break
+        default: return .admission
+        }
+        guard environment.idleSeconds.isFinite else { return .activityMeasurement }
+        let now = monotonicNow()
+        if now < savedAudioMayResumeAt { return .liveSpeech }
+        if now < nextLocalRefinementAdmission { return .cooldown }
+        if environment.idleSeconds < 300 {
+            if environment.lowPowerMode { return .lowPowerMode }
+            return environment.idleSeconds < 5 ? .activeInput : nil
+        }
+        return quietWindowAvailable ? nil : .macOS
     }
 
     /// Everything waiting here is durable. Live words and current capture keep their own pace,
@@ -773,15 +816,19 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         if let resourceUsage { sample = await resourceUsage.snapshot() }
         else { sample = fallbackResources.append(NativeResourceUsageProbe.read()) }
         guard !closed else { return }
-        let pressure = process.thermalState != .serious && process.thermalState != .critical
-            && (memoryPressure?.allowsProcessing ?? false)
+        let thermalState = process.thermalState
+        let seriousThermalPressure = thermalState == .serious || thermalState == .critical
+        let memoryAllowsProcessing = seriousThermalPressure ? nil : memoryPressure?.allowsProcessing
+        let pressure = !seriousThermalPressure && memoryAllowsProcessing == true
         updateEnvironment(.init(
             idleSeconds: CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: UInt32.max)!),
             lowPowerMode: process.isLowPowerModeEnabled,
             pressureAllowsProcessing: pressure,
             systemAllowsProcessing: scheduler?.allowsProcessing ?? false,
             resourceUsage: sample,
-            heldBackByHeat: ThermalPressure.shared.isHoldingBack))
+            heldBackByHeat: ThermalPressure.shared.isHoldingBack,
+            seriousThermalPressure: seriousThermalPressure,
+            memoryUnderPressure: memoryAllowsProcessing == false))
     }
 }
 
