@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 30 December 2026
 
+- Keep audio results and exact playback links available while a screen search is reading. Audio search opens its own read-only connection and checks the current privacy rules even if the screen results are older.
 - Let the contextual review run on mains in Low Power Mode after five idle minutes and a macOS grant. Keep the normal rest between checks. Unplugging or live speech stops that extra work.
 - Recheck the oldest recent speech after a successful review. When a delayed draft appears near the top of yesterday’s queue, give it a turn while continuing through older recordings.
 - Wait for another operation to finish before registering a new recording on the shared database. Only report a save when the recording has its own row. An unrelated rollback or an ignored insert could previously leave a file without the promised transcription job.

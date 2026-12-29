@@ -118,6 +118,19 @@ public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioRev
         try await automaticRead { try await $0.getPendingAudioSummary(limit: limit) }
     }
 
+    /// DataAdapter owns a dedicated instance for these synchronous FTS and
+    /// exact-hit reads. Neither a screen cursor nor a Live page uses its handle.
+    func withSearchConnection<Value: Sendable>(
+        _ read: @Sendable (SQLiteConnection) throws -> Value
+    ) async throws -> Value {
+        try beginRead()
+        defer { endRead() }
+        _ = try await acquireReader()
+        try Task.checkCancellation()
+        guard !closed, let connection else { throw AudioContextReadError.closed }
+        return try read(connection)
+    }
+
     private func automaticRead<Value: Sendable>(
         _ operation: (AudioTranscriptionQueries) async throws -> Value
     ) async throws -> Value {
