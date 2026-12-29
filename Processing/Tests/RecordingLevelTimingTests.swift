@@ -560,6 +560,39 @@ final class RecordingLevelTimingTests: XCTestCase {
             candidate: "Please set aside forty dollars for the updated proposal.", prompt: ""))
     }
 
+    func testAOneWordChangeCannotCompleteAQuotedPhraseFromThePriorRecording() {
+        let before = "Move the blue folder to the front desk before lunch."
+        let after = "Move the green folder to the front desk before lunch."
+        let evidence = after.split(separator: " ").map { (String($0), Optional(0.99)) }
+        let lexical = TranscriptRevisionQuality.evaluate(stage: .context, saved: before, candidate: after,
+            confidence: 0.99, candidateIsClean: true, wordEvidence: evidence)
+        XCTAssertTrue(lexical.accept, "Reproduce a substitution that reaches the prompt check")
+        for prior in ["The green folder belongs elsewhere.", "Move the green box.", "Green folder to archive."] {
+            let hint = AudioContextualRefinementManager.independentContext(prior, saved: before)
+            XCTAssertEqual(prior, hint)
+            XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+                saved: before, candidate: after, prompt: hint))
+        }
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: before, candidate: after, prompt: "At the FRONT desk, someone waited."))
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: before, candidate: after, prompt: "Green is our favourite colour."))
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: before, candidate: "Please " + before, prompt: "Please move the sample."))
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: before, candidate: before + " Tomorrow.", prompt: "Before lunch tomorrow."))
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: before, candidate: before.replacingOccurrences(of: "blue", with: "blue paper"),
+            prompt: "Blue paper folder."))
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: before, candidate: after, prompt: "The green"))
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: before, candidate: after, prompt: "It was green. Folder to archive."))
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "Move the blue folder. Then call the front desk.",
+            candidate: "Move the green folder. Then call the front desk.", prompt: "Green folder then goes to archive."))
+    }
+
     func testContextualRevisionDoesNotRemoveNegation() {
         XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
             saved: "We shouldn’t send the payment out on Monday.",

@@ -537,11 +537,15 @@ public actor AudioContextualRefinementManager {
                 .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" && !currencyAndPercent.contains($0) })
                 .map { $0.trimmingCharacters(in: apostrophes) }.filter { !$0.isEmpty }
         }
-        let sentences = saved.split(whereSeparator: { ".!?。！？\n".contains($0) }).map { words(String($0)) }
-            .filter { !$0.isEmpty }
+        func sentenceWords(_ text: String) -> [[String]] {
+            text.split(whereSeparator: { ".!?。！？\n".contains($0) }).map { words(String($0)) }
+                .filter { !$0.isEmpty }
+        }
+        let sentences = sentenceWords(saved)
         let before = sentences.flatMap { $0 }
-        let after = words(candidate)
-        let context = words(prompt)
+        let proposed = sentenceWords(candidate), prior = sentenceWords(prompt)
+        let after = proposed.flatMap { $0 }
+        let context = prior.flatMap { $0 }
         guard !before.isEmpty, after.count >= before.count, after.count <= 256,
               context.count <= 256 else { return false }
         if before == after { return allowsUnchanged }
@@ -554,9 +558,33 @@ public actor AudioContextualRefinementManager {
         }
         guard !isPromptExcerpt(after[...]) else { return false }
 
-        let promptTrigrams = Set(context.indices.dropLast(2).map { Array(context[$0..<($0 + 3)]) })
-        func echoesContext(_ span: ArraySlice<String>) -> Bool {
-            span.indices.dropLast(2).contains { promptTrigrams.contains(Array(span[$0..<($0 + 3)])) }
+        func triples(_ words: [String]) -> [[String]] {
+            words.indices.dropLast(2).map { Array(words[$0..<($0 + 3)]) }
+        }
+        let promptTrigrams = Set(triples(context))
+        let phrases = Set(prior.flatMap(triples))
+        var sentenceEnds = Set<Int>()
+        var total = 0
+        for sentence in proposed {
+            total += sentence.count
+            sentenceEnds.insert(total)
+        }
+        func echoesContext(_ changed: ArraySlice<String>, substituting: Bool = false) -> Bool {
+            guard !changed.isEmpty, !promptTrigrams.isEmpty else { return false }
+            // Check every triple touching a change. Preserve the stricter
+            // existing check for whole new phrases, even if repunctuated.
+            let start = max(after.startIndex, changed.startIndex - 2)
+            let end = min(after.endIndex, changed.endIndex + 2)
+            return after[start..<end].indices.dropLast(2).contains { i in
+                let triple = Array(after[i..<(i + 3)])
+                if i >= changed.startIndex, i + 3 <= changed.endIndex {
+                    return promptTrigrams.contains(triple)
+                }
+                // Don't manufacture a match by joining unrelated sentences.
+                // Pure additions can introduce their own punctuation.
+                if substituting, sentenceEnds.contains(i + 1) || sentenceEnds.contains(i + 2) { return false }
+                return phrases.contains(triple)
+            }
         }
 
         let criticalWords: Set<String> = [
@@ -573,7 +601,7 @@ public actor AudioContextualRefinementManager {
         }
         func preservesGap(_ old: ArraySlice<String>, _ new: ArraySlice<String>) -> Bool {
             old.count <= 2 && old.count <= new.count &&
-                old.filter(isCritical) == new.filter(isCritical) && !echoesContext(new)
+                old.filter(isCritical) == new.filter(isCritical) && !echoesContext(new, substituting: !old.isEmpty)
         }
 
         // A fragmentary second pass can be replaced by substantially fuller
