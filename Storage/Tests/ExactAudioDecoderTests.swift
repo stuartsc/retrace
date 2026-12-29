@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import Foundation
 import Shared
 import XCTest
@@ -40,14 +41,11 @@ final class ExactAudioDecoderTests: XCTestCase {
         let receipt = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(audioData: samples.withUnsafeBytes { Data($0) },
             timestamp: Date(timeIntervalSince1970: 1_800_000_000), source: .microphone)
         let url = root.appendingPathComponent(receipt.filePath), bytes = try Data(contentsOf: url)
-        // Obtain the reference on a separate native queue from the callback reader, using AVAudioFile and the file URL.
+        // Decode through an independent file URL with matching PCM layout and native read sizes.
         let reference: Data = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue(label: "retrace.test.independent-file-decode", qos: .utility).async {
                 continuation.resume(with: Result {
-                    let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: false)
-                    let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: UInt32(file.length)))
-                    try file.read(into: buffer)
-                    return Data(bytes: try XCTUnwrap(buffer.int16ChannelData)[0], count: Int(buffer.frameLength) * 2)
+                    try NativeURLPCMReference.read(url, format: .pcmFormatInt16, expectedFrames: Int64(count))
                 })
             }
         }
@@ -63,6 +61,51 @@ final class ExactAudioDecoderTests: XCTestCase {
         XCTAssertThrowsError(try ExactAudioDecoder.decode(aac: Data(), expectedFrames: 1))
         XCTAssertThrowsError(try ExactAudioDecoder.decode(aac: Data("not AAC".utf8), expectedFrames: 1))
         XCTAssertThrowsError(try ExactAudioDecoder.decode(aac: Data([0]), expectedFrames: 1_920_001))
+    }
+}
+
+/// A direct native file reader independent of the immutable-byte callback path. The same PCM layout
+/// and request size keep the codec conversion comparable across the two native entry points.
+enum NativeURLPCMReference {
+    static func read(_ url: URL, format: AVAudioCommonFormat, expectedFrames: Int64) throws -> Data {
+        var opened: ExtAudioFileRef?
+        try check(ExtAudioFileOpenURL(url as CFURL, &opened))
+        let file = try XCTUnwrap(opened)
+        defer { ExtAudioFileDispose(file) }
+
+        let client = try XCTUnwrap(AVAudioFormat(commonFormat: format, sampleRate: 16_000, channels: 1, interleaved: true))
+        let description = client.streamDescription
+        let bytesPerFrame = Int(description.pointee.mBytesPerFrame)
+        var length: Int64 = 0
+        var lengthSize = UInt32(MemoryLayout<Int64>.size)
+        try check(ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileLengthFrames, &lengthSize, &length))
+        guard length == expectedFrames else { throw ExactAudioDecodeError.frameCountMismatch }
+        try check(ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat,
+            UInt32(MemoryLayout<AudioStreamBasicDescription>.size), description))
+
+        let chunkFrames: UInt32 = 8_192
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: client, frameCapacity: chunkFrames))
+        let expectedBytes = Int(expectedFrames) * bytesPerFrame
+        var result = Data()
+        result.reserveCapacity(expectedBytes)
+        while true {
+            buffer.frameLength = chunkFrames
+            var frames = chunkFrames
+            let buffers = buffer.mutableAudioBufferList
+            try check(ExtAudioFileRead(file, &frames, buffers))
+            if frames == 0 { break }
+            let byteCount = Int(frames) * bytesPerFrame
+            guard frames <= chunkFrames, result.count + byteCount <= expectedBytes else {
+                throw ExactAudioDecodeError.frameCountMismatch
+            }
+            result.append(Data(bytes: try XCTUnwrap(buffers.pointee.mBuffers.mData), count: byteCount))
+        }
+        guard result.count == expectedBytes else { throw ExactAudioDecodeError.frameCountMismatch }
+        return result
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status == noErr else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
     }
 }
 

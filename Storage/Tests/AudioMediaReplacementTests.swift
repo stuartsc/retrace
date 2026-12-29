@@ -37,10 +37,12 @@ final class AudioMediaReplacementTests: XCTestCase {
         XCTAssertEqual(result.sourceRanges.map(\.source.startSample), [fixture.sourceStart, fixture.sourceStart + cut.upperBound])
         XCTAssertEqual(result.sourceRanges.map(\.batchStartSample), [0, cut.lowerBound])
 
-        // Use AVAudioFile independently of the callback-based replacement decoder.
-        // All signed 24-bit integers are representable exactly in a Float32 mantissa.
-        let old = try canonicalSamples(fixture.originalURL)
+        // Read the AAC directly from its URL at the same Float32 layout and buffer geometry as the callback decoder.
+        let originalPCM = try NativeURLPCMReference.read(fixture.originalURL, format: .pcmFormatFloat32,
+            expectedFrames: fixture.manifest.frameCount)
+        let old = originalPCM.withUnsafeBytes { $0.bindMemory(to: Float.self).map(canonical24) }
         let new = try canonicalSamples(result.fileURL)
+        XCTAssertEqual(old.count, Int(fixture.manifest.frameCount))
         XCTAssertEqual(new.count, Int(result.frameCount))
         XCTAssertTrue(new == Array(old[..<Int(cut.lowerBound)]) + old[Int(cut.upperBound)...])
         XCTAssertTrue(new[Int(correction.lowerBound)..<Int(correction.upperBound)] == old[Int(correction.lowerBound)..<Int(correction.upperBound)])
@@ -103,9 +105,12 @@ final class AudioMediaReplacementTests: XCTestCase {
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: UInt32(file.length)))
         try file.read(into: buffer)
         let channel = try XCTUnwrap(buffer.floatChannelData?[0])
-        return (0..<Int(buffer.frameLength)).map {
-            Int32(max(-8_388_608, min(8_388_607, (Double(channel[$0]) * 8_388_608).rounded(.toNearestOrEven))))
-        }
+        return UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)).map(canonical24)
+    }
+
+    // All signed 24-bit integers are representable exactly as scaled Float32 samples.
+    private func canonical24(_ sample: Float) -> Int32 {
+        Int32(max(-8_388_608, min(8_388_607, (Double(sample) * 8_388_608).rounded(.toNearestOrEven))))
     }
 
     private func makeFixture() async throws -> (root: URL, originalURL: URL, bytes: Data, manifest: AudioMediaManifest, sourceStart: Int64) {

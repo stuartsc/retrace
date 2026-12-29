@@ -32,7 +32,8 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
             await probe.receive(batch)
             return .init(batch: batch, text: "Stuart confirmed twelve dollars.")
         })
-        run.continuation.yield(sample())
+        // Age the fixture beyond the 24-hour recent-repair window before exercising a historical restart.
+        run.continuation.yield(sample(origin: Date().addingTimeInterval(-2 * 86_400)))
         try await wait { ((try? await self.queries.getOldestRepairBatch()) != nil) }
         let capturedProof = await probe.batch
         let proof = try XCTUnwrap(capturedProof)
@@ -50,7 +51,10 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         await stop(run)
         try await reopenDatabase()
         let pending = try await queries.getOldestRepairBatch()
+        let recent = try await queries.getNewestRepairBatch(recentAt: Date())
+        XCTAssertEqual(pending?.id, proof.rawBatchID)
         XCTAssertEqual(pending?.retainedFirstPass?.text, saved.text)
+        XCTAssertNil(recent)
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(proof.relativePath).path))
         // No in-memory proof survives restart. The retained text is corrected
         // by the existing historical lane, never reclassified as a fresh job.
@@ -444,8 +448,7 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
             frameCount: 16_000, sourceRanges: [.init(source: try XCTUnwrap(audio.sampleIdentity), batchStartSample: 0)])
         return (id, .init { _ in (manifest, bytes) })
     }
-    private func sample(source: AudioSource = .microphone, mappedSystem: Bool = false) -> CapturedAudio {
-        let origin = Date()
+    private func sample(source: AudioSource = .microphone, mappedSystem: Bool = false, origin: Date = Date()) -> CapturedAudio {
         let pcm = (0..<16_000).map { Int16(sin(Double($0) * 0.08) * 4_000) }
         let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
             startSample: 0, sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: origin)
