@@ -141,6 +141,17 @@ final class CompanionTranscriptSelectionTests: XCTestCase {
         XCTAssertFalse(CompanionTranscriptSelection.admits(repair, for: source))
     }
 
+    func testTailWireMatchesWorkerWhenCaseFoldingAddsCombiningMarks() throws {
+        // Folding U+0130 adds a combining dot. Python splits on that mark,
+        // even when the regex boundary falls inside one Swift Character.
+        let value = recoveredTail(prefix: "İpek was here today.")
+        let proof = try XCTUnwrap(value.tailRecovery)
+        XCTAssertEqual(try CompanionWire.tailRecoveryWords(proof, in: value).count, 7)
+        let repeated = recoveredTail(prefix: "They were here İstanbul.", suffix: ["İstanbul", "seems", "lovely."])
+        let repeatedProof = try XCTUnwrap(repeated.tailRecovery)
+        XCTAssertThrowsError(try CompanionWire.tailRecoveryWords(repeatedProof, in: repeated))
+    }
+
     func testTailWireChecksItsStageAndSecondTimedReading() throws {
         struct Envelope: Encodable {
             let version = 1
