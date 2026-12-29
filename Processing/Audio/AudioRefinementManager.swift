@@ -442,6 +442,7 @@ public struct AudioReviewPriority: Sendable {
 
     private var recentAttempts = 0
     private var offeredRecentContext = false
+    private var freshSinceMissedCheck = 0
     private var missedQualityAttempts = 0
     private var historicalContextFirst = false
 
@@ -471,15 +472,29 @@ public struct AudioReviewPriority: Sendable {
     }
 
     private mutating func tryRecent(_ attempt: @Sendable (Lane) async -> Bool) async -> Bool {
+        // While all six queues stay busy, reserve the second slot of every
+        // third group for missed reviews. The first and third remain fresh,
+        // and the oldest work still has the fourth. An empty scan costs no turn.
+        let missedDue = recentAttempts == 1 && freshSinceMissedCheck >= 7
+        if missedDue, await tryMissed(attempt) { return true }
         let contextDue = recentAttempts == 2 && !offeredRecentContext
         let recent: [Lane] = contextDue ? [.recentContext, .recentQuality] : [.recentQuality, .recentContext]
         for lane in recent {
             guard !BackgroundProcessingContext.isCancelled else { return false }
             if lane == .recentContext { offeredRecentContext = true }
-            if await attempt(lane) { return true }
+            if await attempt(lane) {
+                freshSinceMissedCheck = min(7, freshSinceMissedCheck + 1)
+                return true
+            }
         }
-        // Both fresh passes declined. Contextual reviews of missed words
-        // must also progress while missed second readings remain plentiful.
+        guard !missedDue else { return false }
+        return await tryMissed(attempt)
+    }
+
+    private mutating func tryMissed(_ attempt: @Sendable (Lane) async -> Bool) async -> Bool {
+        freshSinceMissedCheck = 0
+        // While missed second readings are plentiful, reserve every third
+        // attempt here for contextual review of the same day's words.
         let missed: [Lane] = missedQualityAttempts >= 2
             ? [.missedContext, .missedQuality] : [.missedQuality, .missedContext]
         for lane in missed {
