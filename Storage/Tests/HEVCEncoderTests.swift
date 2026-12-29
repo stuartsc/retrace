@@ -283,6 +283,55 @@ final class HEVCEncoderTests: XCTestCase {
         try await encoder.finalize()
     }
 
+    /// The caller deletes the recovery folder once this returns, so a failed close must never return.
+    func testAFailedCloseFailsAgainAndASuccessfulOneReturnsAgain() async throws {
+        for diskIsFull in [false, true] {
+            let encoder = HEVCEncoder(selection: .preferHardware)
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("close_\(UUID().uuidString).mp4")
+            defer { try? FileManager.default.removeItem(at: url) }
+            try await encoder.initialize(width: 64, height: 64, config: .default, outputURL: url, segmentStartTime: Date())
+            for index in 0..<8 {
+                let buffer = try FrameConverter.createPixelBuffer(from: createTestFrame(width: 64, height: 64, value: UInt8(index * 20)))
+                try await encoder.encode(pixelBuffer: buffer, timestamp: CMTime(value: Int64(index), timescale: 30))
+            }
+            if diskIsFull { try limitFileSize(to: 1) }
+            defer { try? limitFileSize(to: nil) }
+            for attempt in 1...2 {
+                var failed = false
+                do { try await encoder.finalize() } catch { failed = true }
+                XCTAssertEqual(failed, diskIsFull, "attempt \(attempt)")
+            }
+        }
+    }
+
+    func testAWriterWhoseVideoCannotCloseKeepsItsRecoveryFolder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = StorageManager(storageRoot: root)
+        try await storage.initialize(config: StorageConfig(storageRootPath: root.path))
+        let writer = try await storage.createSegmentWriter()
+        for index in 0..<8 { try await writer.appendFrame(createTestFrame(width: 64, height: 64, value: UInt8(index * 20))) }
+        try limitFileSize(to: 1)
+        defer { try? limitFileSize(to: nil) }
+        for attempt in 1...2 {
+            do {
+                _ = try await writer.finalize()
+                XCTFail("attempt \(attempt) must fail")
+            } catch {}
+            let kept = try await storage.getWALManager().listActiveSessions().map(\.metadata.frameCount)
+            XCTAssertEqual(kept, [8], "attempt \(attempt)")
+        }
+    }
+
+    /// As on a full disk: no file of this process may be written past `bytes`. nil lifts it.
+    private func limitFileSize(to bytes: UInt64?) throws {
+        signal(SIGXFSZ, SIG_IGN)
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_FSIZE, &limit) == 0 else { throw CocoaError(.featureUnsupported) }
+        limit.rlim_cur = bytes ?? limit.rlim_max
+        guard setrlimit(RLIMIT_FSIZE, &limit) == 0 else { throw CocoaError(.featureUnsupported) }
+    }
+
     private func createTestFrame(width: Int, height: Int, value: UInt8) -> CapturedFrame {
         let bytesPerRow = width * 4
         let imageData = Data(repeating: value, count: bytesPerRow * height)

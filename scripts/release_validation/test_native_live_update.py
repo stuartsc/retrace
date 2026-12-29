@@ -27,6 +27,10 @@ from verify_signed_bundle import (
     check_saved_speech_contention_predecessor, saved_speech_contention_sources,
     check_saved_speech_follow_up_predecessor, check_saved_speech_predecessor,
     saved_speech_follow_up_sources, saved_speech_sources,
+    QUIET_BACKGROUND_BUILD, QUIET_BACKGROUND_COMMIT,
+    SMALLER_SCREENSHOTS_BASE, SMALLER_SCREENSHOTS_NEW_SOURCES, SMALLER_SCREENSHOTS_SOURCES,
+    SMALLER_SCREENSHOTS_SUPPORT, SMALLER_SCREENSHOTS_TESTS,
+    check_smaller_screenshots_predecessor, smaller_screenshots_sources,
     STORAGE_BUILD, STORAGE_COMMIT, STORAGE_RELEASE_RECORD, STORAGE_SOURCES, STORAGE_SUPPORT,
     check_storage_predecessor, storage_update_sources,
     TRANSCRIPT_QUALITY_BASE, TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT,
@@ -87,8 +91,8 @@ class NativeLiveUpdateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "reviewed file additions"):
                     bundle.verified_transcription_sources({**changes, path: "D"})
 
-    def testVerifiedTranscriptionUsesTheExactSignedQuietBackgroundPredecessor(self):
-        record = "docs/fixtures/release-validation/review-2612.28.3-signing.json"
+    def testVerifiedTranscriptionUsesTheExactSignedScreenUpdatePredecessor(self):
+        record = "docs/fixtures/release-validation/review-2612.29.1-signing.json"
         pinned = (Path(__file__).resolve().parents[2] / record).read_bytes()
         receipt = json.loads(pinned)
         pair = receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]
@@ -97,21 +101,21 @@ class NativeLiveUpdateTests(unittest.TestCase):
             root = Path(temp)
             plist = root / "Contents/Info.plist"
             plist.parent.mkdir()
-            fields = dict(CFBundleVersion=bundle.QUIET_BACKGROUND_BUILD, RetraceSourceCommit=bundle.QUIET_BACKGROUND_COMMIT,
-                          RetraceBuildGitRevision=bundle.QUIET_BACKGROUND_COMMIT)
+            fields = dict(CFBundleVersion=bundle.SMALLER_SCREENSHOTS_BUILD, RetraceSourceCommit=bundle.SMALLER_SCREENSHOTS_COMMIT,
+                          RetraceBuildGitRevision=bundle.SMALLER_SCREENSHOTS_COMMIT)
             plist.write_bytes(plistlib.dumps(fields))
             with (patch.object(bundle, "tracked_bytes", return_value=pinned) as git,
                   patch.object(bundle, "verified_transcription_source", return_value={"example": True}) as check):
                 result = bundle.check_verified_transcription_predecessor(root, commit, root, pair)
-                self.assertEqual(result["signedPredecessorSourceCommit"], bundle.QUIET_BACKGROUND_COMMIT)
+                self.assertEqual(result["signedPredecessorSourceCommit"], bundle.SMALLER_SCREENSHOTS_COMMIT)
                 self.assertEqual(result["predecessorWorkerManifestSHA256"], receipt["worker"]["manifestSHA256"])
                 git.assert_called_once_with(root, bundle.VERIFIED_TRANSCRIPTION_BASE, record)
                 check.assert_called_once_with(root, commit)
                 for bad_pair in (("wrong", pair[1]), (pair[0], "wrong")):
-                    with self.assertRaisesRegex(ValueError, "exact signed 2612.28.3"):
+                    with self.assertRaisesRegex(ValueError, "exact signed 2612.29.1"):
                         bundle.check_verified_transcription_predecessor(root, commit, root, bad_pair)
                 plist.write_bytes(plistlib.dumps({**fields, "RetraceBuildGitRevision": bundle.VERIFIED_TRANSCRIPTION_BASE}))
-                with self.assertRaisesRegex(ValueError, "exact signed 2612.28.3"):
+                with self.assertRaisesRegex(ValueError, "exact signed 2612.29.1"):
                     bundle.check_verified_transcription_predecessor(root, commit, root, pair)
             with patch.object(bundle, "tracked_bytes", return_value=pinned + b"\n"):
                 with self.assertRaisesRegex(ValueError, "receipt differs from its pin"):
@@ -190,10 +194,11 @@ class NativeLiveUpdateTests(unittest.TestCase):
             stage.mkdir(mode=0o700)
             for prior, requested in (("2611.13.2", "2612.7.1"), ("2612.7.1", "2612.7.2"),
                                      ("2612.7.2", "2612.7.3"), ("2612.7.3", "2612.8.1"),
-                                     (bundle.QUIET_BACKGROUND_BUILD, bundle.VERIFIED_TRANSCRIPTION_BUILD)):
+                                     (bundle.QUIET_BACKGROUND_BUILD, bundle.SMALLER_SCREENSHOTS_BUILD),
+                                     (bundle.SMALLER_SCREENSHOTS_BUILD, bundle.VERIFIED_TRANSCRIPTION_BUILD)):
                 info.write_bytes(plistlib.dumps({"CFBundleVersion": prior}))
                 self.assertEqual(bundle.candidate_directory(stage, requested, installed, checkout), stage)
-            for version in ("2612.29.1", "2612.29.3", "2701.1.1"):
+            for version in ("2612.29.3", "2701.1.1"):
                 with self.subTest(version=version), self.assertRaisesRegex(ValueError, "No signing workflow"):
                     bundle.candidate_directory(stage, version, installed, checkout)
 
@@ -203,7 +208,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
             installed, checkout, stage = root / "Installed.app", root / "checkout", root / "stage"
             info = installed / "Contents/Info.plist"
             info.parent.mkdir(parents=True)
-            info.write_bytes(plistlib.dumps({"CFBundleVersion": bundle.QUIET_BACKGROUND_BUILD}))
+            info.write_bytes(plistlib.dumps({"CFBundleVersion": bundle.SMALLER_SCREENSHOTS_BUILD}))
             stage.mkdir(mode=0o700)
             checkout.mkdir()
             args = ["verify_signed_bundle.py", "--source", str(checkout), "--commit", "a" * 40,
@@ -216,6 +221,10 @@ class NativeLiveUpdateTests(unittest.TestCase):
                         bundle.main()
                     run.assert_not_called()
                     self.assertEqual(list(stage.iterdir()), [])
+
+    def testSmallerScreenshotsRequiresExactReviewedSourcesAndTests(self):
+        self.assertExactReviewSources(smaller_screenshots_sources, SMALLER_SCREENSHOTS_SOURCES,
+                                      SMALLER_SCREENSHOTS_TESTS, SMALLER_SCREENSHOTS_SUPPORT)
 
     def assertExactReviewSources(self, check_sources, sources, tests, support):
         required = sources | tests
@@ -306,6 +315,17 @@ class NativeLiveUpdateTests(unittest.TestCase):
         check(new_source=QUIET_BACKGROUND_NEW_SOURCES)
         with self.assertRaisesRegex(ValueError, "exactly the reviewed ones"):
             check(new_source={"App/ThermalPressure.swift"})
+
+    def testSmallerScreenshotsChecksPredecessorAndNewFiles(self):
+        check = lambda **changed: self.assertTranscriptQualityPredecessor(
+            check_smaller_screenshots_predecessor, "SMALLER_SCREENSHOTS_COMMIT", SMALLER_SCREENSHOTS_BASE,
+            SMALLER_SCREENSHOTS_SOURCES, QUIET_BACKGROUND_BUILD, QUIET_BACKGROUND_COMMIT,
+            "review-2612.28.3-signing.json", "smallerScreenshotsBaseSource",
+            freeze_error="frozen smaller screenshots update", required_tests=SMALLER_SCREENSHOTS_TESTS, **changed,
+        )
+        check(new_source=SMALLER_SCREENSHOTS_NEW_SOURCES)
+        with self.assertRaisesRegex(ValueError, "exactly the reviewed ones"):
+            check(new_source={"Storage/WAL/WALFramePayload.swift"})
 
     def assertTranscriptQualityPredecessor(self, check_predecessor, commit_pin, baseline, sources,
                                            predecessor_build, predecessor_commit, receipt_name, base_field,

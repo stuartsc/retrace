@@ -124,6 +124,52 @@ final class ScreenPixelConverterTests: XCTestCase {
         XCTAssertEqual(converter.lastConvertedRows, p3.height, "reset forgets the last screen")
     }
 
+    func testAnUnchangedScreenIsNotShrunkAgain() throws {
+        var converter = ScreenPixelConverter()
+        let small = Resolution(width: 192, height: 120), smaller = Resolution(width: 160, height: 100)
+        let picture = Picture(width: 320, height: 200, padding: 0, space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: Self.premultiplied)
+        func address(_ data: Data) -> UnsafeRawPointer? { data.withUnsafeBytes { $0.baseAddress } }
+        let first = try XCTUnwrap(converter.bgraData(from: picture.image, size: small))
+        XCTAssertEqual(first.count, 192 * 120 * 4)
+        let firstBytes = Data(Array(first))
+        var again = picture; again.bytes = Data(Array(picture.bytes))
+        let second = try XCTUnwrap(converter.bgraData(from: again.image, size: small))
+        XCTAssertEqual(address(first), address(second), "the same bytes, not a second scaling")
+
+        let changed = try XCTUnwrap(converter.bgraData(from: picture.changing(rows: 100..<140).image, size: small))
+        XCTAssertFalse(changed == first)
+        XCTAssertTrue(first == firstBytes, "a frame already handed on must never change")
+        var fresh = ScreenPixelConverter()
+        XCTAssertTrue(changed == fresh.bgraData(from: picture.changing(rows: 100..<140).image, size: small), "the whole picture is shrunk, not only the changed rows")
+
+        XCTAssertEqual(converter.bgraData(from: picture.changing(rows: 100..<140).image, size: smaller)?.count, 160 * 100 * 4)
+        converter.reset()
+        let afterReset = try XCTUnwrap(converter.bgraData(from: picture.image, size: small))
+        XCTAssertNotEqual(address(afterReset), address(first), "reset forgets the shrunk picture too")
+        XCTAssertTrue(afterReset == first)
+    }
+
+    func testAScreenWithinTheLimitKeepsItsExactBytes() throws {
+        var converter = ScreenPixelConverter()
+        let picture = Picture(width: 320, height: 200, padding: 28, space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: Self.premultiplied)
+        XCTAssertTrue(converter.bgraData(from: picture.image, size: Resolution(width: 320, height: 200)) == wholeDraw(picture.image))
+    }
+
+    func testShrinkingKeepsFlatColourAndPositionRightToTheEdges() throws {
+        // Left half one colour, right half another, in the display's own order of rows and channels.
+        var picture = Picture(width: 640, height: 360, padding: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: Self.premultiplied)
+        let left: [UInt8] = [200, 100, 50, 255], right: [UInt8] = [10, 20, 240, 255]
+        picture.bytes = Data((0..<360).flatMap { row in (0..<640).flatMap { $0 < 320 && row < 180 ? left : right } })
+        var converter = ScreenPixelConverter()
+        let pixels = [UInt8](try XCTUnwrap(converter.bgraData(from: picture.image, size: Resolution(width: 384, height: 216))))
+        for (x, y, expected) in [(0, 0, left), (180, 100, left), (0, 100, left), (383, 0, right), (383, 215, right), (0, 215, right), (200, 50, right), (50, 120, right)] {
+            let at = (y * 384 + x) * 4
+            for channel in 0..<4 {
+                XCTAssertEqual(Int(pixels[at + channel]), Int(expected[channel]), accuracy: 1, "\(x),\(y) channel \(channel)")
+            }
+        }
+    }
+
     /// Prints the processor time per main-screen frame, for the change log. No timing is asserted.
     func testProcessorTimePerFrame() throws {
         let (width, height) = (6_400, 3_600)
@@ -140,6 +186,13 @@ final class ScreenPixelConverterTests: XCTestCase {
         let same = milliseconds { _ = converter.bgraData(from: again.image) }
         let tenth = picture.changing(rows: 1_000..<1_360)
         let some = milliseconds { _ = converter.bgraData(from: tenth.image) }
+        func allThreads(_ work: () -> Void) -> Double {
+            let start = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID); work()
+            return Double(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - start) / 1e6
+        }
+        let shrinking = allThreads { _ = converter.bgraData(from: tenth.image, size: .uhd4K) }
+        let shrunk = allThreads { _ = converter.bgraData(from: tenth.image, size: .uhd4K) }
+        print(String(format: "ScreenPixelConverter to 3840x2160 ms: comparing and shrinking %.1f, unchanged %.1f", shrinking, shrunk))
         print(String(format: "ScreenPixelConverter ms: whole draw %.1f, first %.1f, unchanged %.1f, a tenth changed %.1f", old, first, same, some))
     }
 }

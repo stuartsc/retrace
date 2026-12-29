@@ -23,6 +23,7 @@ public actor IncrementalSegmentWriter: SegmentWriter {
 
     public private(set) var hasFragmentWritten: Bool = false
     public private(set) var framesFlushedToDisk: Int = 0
+    public var recoverableFrameCount: Int { walSession?.metadata.frameCount ?? 0 }
 
     private let encoder: HEVCEncoder
     private let encoderConfig: VideoEncoderConfig
@@ -39,7 +40,8 @@ public actor IncrementalSegmentWriter: SegmentWriter {
         fileURL: URL,
         relativePath: String,
         walManager: WALManager,
-        encoderConfig: VideoEncoderConfig = .default
+        encoderConfig: VideoEncoderConfig = .default,
+        encoder: HEVCEncoder
     ) throws {
         self.segmentID = segmentID
         self.startTime = Date()
@@ -47,8 +49,7 @@ public actor IncrementalSegmentWriter: SegmentWriter {
         self.relativePath = relativePath
         self.walManager = walManager
         self.encoderConfig = encoderConfig
-        // Request the Mac media engine, allowing software if it is busy.
-        self.encoder = HEVCEncoder(selection: .preferHardware)
+        self.encoder = encoder
 
         let parent = fileURL.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: parent.path) {

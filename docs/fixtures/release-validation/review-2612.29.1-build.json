@@ -1,0 +1,51 @@
+{
+  "automaticDependencyResolutionEnabled": false,
+  "buildHost": "M3 Max companion",
+  "changedProductionSourceSHA256": {
+    "App/AppCoordinator.swift": "6166d1abbf25a2980eb78999a0209a3c12af623a50a2cfd311deccb982c346cb",
+    "Capture/ScreenCapture/CGWindowListCapture.swift": "378437a91c699073d01ccecc14952ea4cd4a5fb8e8502ccef1cf2a4e35d9c669",
+    "Capture/ScreenCapture/ScreenPixelConverter.swift": "fd7c68f7918f3f073d52316991db679ab79eeabe2f20c89f32b74dd0f2e18c98",
+    "Capture/ScreenCapture/StoredPictureSize.swift": "7f362eefeb5cc5da0987b1bb6d158a9df2d3a5becf06fb9c8163d52de33d53f5",
+    "Shared/Protocols/StorageProtocol.swift": "f9025402952ab2ee4abcdb1fe4529b8d941828d00a67f33dcbbef73c130ec881",
+    "Storage/IncrementalSegmentWriter.swift": "7401b4bd3077abfbddcc72d94359198a4eaba43a0cd15f38f19134fdb096ddee",
+    "Storage/StorageManager.swift": "55551e55390e4c167a13f260cd2b2cb19576ebacd71b5944d33b157d56a732fd",
+    "Storage/VideoEncoder/HEVCEncoder.swift": "a73d3f5cc648a2f0e19e8755e278a740eec1b2413e745f88fb8e0096cd1d6d94",
+    "Storage/WAL/WALFramePayload.swift": "ce0de113ee204fddcdb217b90369cd8bbec08df61a266e90640a4d299bbda7c5",
+    "Storage/WAL/WALManager.swift": "d870457fa663bcb25e9b265e42d914e8bb06cb9ff59120a0ff5cab2e7dbdc657",
+    "Storage/WAL/WALRecoveryReader.swift": "b67896e0784fec920a34d8882bc97c2816c5d528888ca0819b31a3fa522cc7cf"
+  },
+  "changedProductionSources": [
+    "App/AppCoordinator.swift",
+    "Capture/ScreenCapture/CGWindowListCapture.swift",
+    "Capture/ScreenCapture/ScreenPixelConverter.swift",
+    "Capture/ScreenCapture/StoredPictureSize.swift",
+    "Shared/Protocols/StorageProtocol.swift",
+    "Storage/IncrementalSegmentWriter.swift",
+    "Storage/StorageManager.swift",
+    "Storage/VideoEncoder/HEVCEncoder.swift",
+    "Storage/WAL/WALFramePayload.swift",
+    "Storage/WAL/WALManager.swift",
+    "Storage/WAL/WALRecoveryReader.swift"
+  ],
+  "cleanNativeBuild": true,
+  "durationSeconds": 1051,
+  "exit": 0,
+  "firstPartyArtifactsReused": false,
+  "packageLockSHA256": "beb207d5d10b5334d35400ea7ad2274e57b582cba8a10b18ac1dbaacb48c13e1",
+  "rawReleaseBinarySHA256": "3d53907a10240fd1a671e9fa264b56aa8b9d29aa01444c4d848edc3073a7a657",
+  "releaseBuildLogSHA256": "ee2325c592ecda68778261d25dbca59a1f0d2356108e3006a658e24fb4ea3876",
+  "resolvedDependencyRevisions": {
+    "sparkle": "5581748cef2bae787496fe6d61139aebe0a451f6",
+    "swift-sqlcipher": "02649e1dc7e3d8905eac2aaf2773bd220cb5cff2",
+    "swiftychrono": "e1bf3bde0f09112909157360b6bf39302f10ae5f"
+  },
+  "sdk": "macOS 26.2",
+  "signingHost": "M1 Max recording laptop",
+  "sourceArchiveSHA256": "c4abedfcaf7b2019c1729fbf0e0b0bc17119d391ee104c7d98fa3a0f12de6c90",
+  "sourceCommit": "d91d676548d89e7114c6350e4a5f36c21c7f580a",
+  "sourceStillFrozen": true,
+  "swiftCompilerThreads": 3,
+  "swiftPMJobs": 3,
+  "taskPolicy": "background",
+  "xcode": "26.3 17C529"
+}

@@ -27,6 +27,7 @@ public actor CGWindowListCapture {
     private let contextSource = ActivityContextSource.live
     private let samplingDiagnostics = CaptureSamplingDiagnostics()
     private var pixelConverter = ScreenPixelConverter()
+    private var storedPictureSize = StoredPictureSize()
     private let processPath: @Sendable (pid_t) -> String?
 
     /// `processPath` is replaceable only so tests can name a window's owner executable.
@@ -107,6 +108,7 @@ public actor CGWindowListCapture {
 
         isActive = false
         pixelConverter.reset()
+        storedPictureSize.reset()
         refusalTracker.reset()
         recordingSession = UUID()
         timerAdmission.invalidate()
@@ -265,7 +267,8 @@ public actor CGWindowListCapture {
         guard let policy = await computeWindowPolicy(config: config, displayBounds: CGDisplayBounds(displayID),
                                                       windowList: windows), let windows else { return nil }
         let excludedIDs = policy.excludedWindowIDs
-        let captureResult: FilteredCaptureResult?
+        let captured: CGImage?
+        var hiddenIDs: Set<CGWindowID> = []
         let restrictWindows = protection.isProtecting || config.excludePrivateWindows ||
             !config.excludedAppBundleIDs.isEmpty || !config.redactWindowTitlePatterns.isEmpty ||
             !config.redactBrowserURLPatterns.isEmpty
@@ -273,43 +276,36 @@ public actor CGWindowListCapture {
             // A later WindowServer/SCK inventory can narrow this list, never expand it.
             // Even brief background windows opened after classification cannot enter.
             guard !policy.permitted.isEmpty else { return nil }
-            guard let background = await captions.imageOfPermittedWindows(protection, displayID: displayID,
-                                                                          permitted: policy.permitted) else {
+            captured = await captions.imageOfPermittedWindows(protection, displayID: displayID, permitted: policy.permitted)
+            guard captured != nil else {
                 if protection.isProtecting, !Task.isCancelled { captions.captureFailed(protection) }
                 return nil
             }
-            if policy.redactedWindowIDs.isEmpty {
-                captureResult = FilteredCaptureResult(image: background, visibleExcludedWindowIDs: [])
-            } else {
-                captureResult = captureWithMasking(displayID: displayID, excludedWindowIDs: excludedIDs,
-                                                   windowList: windows, filteredBackground: background)
-            }
+            if !policy.redactedWindowIDs.isEmpty { hiddenIDs = excludedIDs }
         } else {
-            captureResult = CGDisplayCreateImage(displayID).map { FilteredCaptureResult(image: $0, visibleExcludedWindowIDs: []) }
+            captured = CGDisplayCreateImage(displayID)
         }
-        guard captions.isCurrent(protection), let captureResult else {
+        guard captions.isCurrent(protection), let captured else {
             Log.warning("[CGWindowListCapture] Failed to capture CGImage for displayID=\(displayID), excludedCount=\(excludedIDs.count)", category: .capture)
             return nil
         }
         // Recording may have stopped while the picture was taken; keep none of it.
         guard isActive else { return nil }
-        let cgImage = captureResult.image
-
-        // Convert CGImage to BGRA data format (matching ScreenCaptureKit output)
-        guard let frameData = pixelConverter.bgraData(from: cgImage) else {
-            Log.warning("[CGWindowListCapture] Failed to convert CGImage to BGRA data for displayID=\(displayID)", category: .capture)
+        guard let picture = storedPicture(of: captured, displayID: displayID, displayBounds: CGDisplayBounds(displayID),
+                                          hiding: hiddenIDs, windowList: windows, maximum: config.maxResolution),
+              captions.isCurrent(protection) else {
+            Log.warning("[CGWindowListCapture] Failed to mask or convert the picture for displayID=\(displayID)", category: .capture)
             return nil
         }
 
-        // Get display info and captured image dimensions
-        let width = cgImage.width
-        let height = cgImage.height
+        // The frame describes the stored picture, not the screen it came from
+        let width = picture.size.width
+        let height = picture.size.height
         let bytesPerRow = width * 4
 
         Log.verbose("[CGWindowListCapture] Frame captured: \(width)x\(height), excluded \(excludedIDs.count) windows", category: .capture)
 
-        let visibleRedactedWindowIDs = captureResult
-            .visibleExcludedWindowIDs
+        let visibleRedactedWindowIDs = picture.visibleHiddenWindowIDs
             .intersection(policy.redactedWindowIDs)
         let redactionSummary = summarizeRedaction(
             for: visibleRedactedWindowIDs,
@@ -320,7 +316,7 @@ public actor CGWindowListCapture {
         // Create captured frame
         let frame = CapturedFrame(
             timestamp: Date(),
-            imageData: frameData,
+            imageData: picture.pixels,
             width: width,
             height: height,
             bytesPerRow: bytesPerRow,
@@ -331,6 +327,19 @@ public actor CGWindowListCapture {
         )
 
         return frame
+    }
+
+    /// The only way from a screen's picture to stored pixels. Hidden windows are blacked out first,
+    /// at the screen's full size; only then is an oversized picture shrunk.
+    func storedPicture(of image: CGImage, displayID: CGWindowID, displayBounds: CGRect, hiding hiddenIDs: Set<CGWindowID>,
+                       windowList: [[String: Any]], maximum: Resolution)
+        -> (pixels: Data, size: Resolution, visibleHiddenWindowIDs: Set<CGWindowID>)? {
+        guard let masked = captureWithMasking(displayBounds: displayBounds, excludedWindowIDs: hiddenIDs,
+                                              windowList: windowList, filteredBackground: image) else { return nil }
+        let size = storedPictureSize.size(for: Resolution(width: image.width, height: image.height),
+                                          displayID: displayID, maximum: maximum)
+        guard let pixels = pixelConverter.bgraData(from: masked.image, size: size) else { return nil }
+        return (pixels, size, masked.visibleExcludedWindowIDs)
     }
 
     /// Classify the inventory that existed before pixels. Missing or oversized
@@ -653,7 +662,7 @@ public actor CGWindowListCapture {
     /// Preserve masked history presentation on pixels composed exclusively
     /// from permitted windows. A failed mask never returns its unmasked input.
     private func captureWithMasking(
-        displayID: CGWindowID,
+        displayBounds: CGRect,
         excludedWindowIDs: Set<CGWindowID>,
         windowList: [[String: Any]],
         filteredBackground fullScreenImage: CGImage
@@ -664,7 +673,6 @@ public actor CGWindowListCapture {
             return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
         }
 
-        let displayBounds = CGDisplayBounds(displayID)
         let scale = CGFloat(fullScreenImage.width) / displayBounds.width
 
         // Build ordered list of window bounds (front to back, as returned by CGWindowListCopyWindowInfo)

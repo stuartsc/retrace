@@ -13,6 +13,7 @@ public actor HEVCEncoder {
     private var videoInput: AVAssetWriterInput?
     private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var isFinalized = false
+    private var closeFailure: StorageModuleError?
     private var outputURL: URL?
     private var segmentStartTime: Date?
     public enum HardwareSelection: String, Sendable {
@@ -127,7 +128,10 @@ public actor HEVCEncoder {
         Log.info("Video encoder hardware=\(availability), selection=\(hardwareSelection.rawValue), actualUse=unverified, softwareFallbackPermitted=\(fallback)", category: .storage)
 
         // Create AVAssetWriter with MP4 format
-        let writer = try AVAssetWriter(url: outputURL, fileType: .mp4)
+        let writer: AVAssetWriter
+        do { writer = try AVAssetWriter(url: outputURL, fileType: .mp4) } catch {
+            throw StorageModuleError.encodingFailed(underlying: "Cannot create writer: \(error.localizedDescription)")
+        }
 
         // Video output settings
         // Automatic selection preserves existing behavior. Explicit requests use the
@@ -215,6 +219,7 @@ public actor HEVCEncoder {
         self.videoInput = input
         self.adaptor = adaptor
         self.isFinalized = false
+        self.closeFailure = nil
         self.frameCount = 0
         self.fragmentCount = 0
         self.lastLoggedFileSize = 0
@@ -300,6 +305,8 @@ public actor HEVCEncoder {
     }
 
     public func finalize() async throws {
+        // Returning would tell the caller the video is safe, and its recovery folder would be deleted.
+        if let closeFailure { throw closeFailure }
         guard let writer = assetWriter, let input = videoInput, !isFinalized else { return }
 
         let preSize = (try? FileManager.default.attributesOfItem(atPath: outputURL?.path ?? "")[.size] as? Int64) ?? 0
@@ -311,7 +318,9 @@ public actor HEVCEncoder {
         await writer.finishWriting()
 
         if writer.status == .failed {
-            throw StorageModuleError.encodingFailed(underlying: "Writer failed: \(writer.error?.localizedDescription ?? "unknown")")
+            let failure = StorageModuleError.encodingFailed(underlying: "Writer failed: \(writer.error?.localizedDescription ?? "unknown")")
+            closeFailure = failure
+            throw failure
         }
 
         let postSize = (try? FileManager.default.attributesOfItem(atPath: outputURL?.path ?? "")[.size] as? Int64) ?? 0
@@ -364,6 +373,7 @@ public actor HEVCEncoder {
         videoInput = nil
         adaptor = nil
         isFinalized = false
+        closeFailure = nil
         hardwareAvailable = nil
         if let url = outputURL {
             try? FileManager.default.removeItem(at: url)
