@@ -2257,6 +2257,10 @@ public actor AudioTranscriptionQueries {
 
     private static let refinementScanLimit = 128
 
+    /// All pages of one automatic selection share a deadline across actor hops.
+    /// An outer limit may shorten, never extend, SQLite's per-read allowance.
+    @TaskLocal public static var reviewSelectionDeadline: ContinuousClock.Instant?
+
     public func automaticRefinementSelection(inputPass: Int, recentSince: Date,
         before cursor: AutomaticRefinementCandidate?, excluding paths: [String],
         requireNearbyContext: Bool = false, includeReviewedFirstPass: Bool = false) throws -> AutomaticRefinementSelection {
@@ -2269,7 +2273,10 @@ public actor AudioTranscriptionQueries {
         cursor: AutomaticRefinementCandidate?, excluding paths: [String],
         requireNearbyContext: Bool = false, includeReviewedFirstPass: Bool = false) throws -> AutomaticRefinementSelection {
         guard (1...2).contains(inputPass), paths.count <= 64 else { return .exhausted }
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
+        try BackgroundProcessingContext.checkCancellation()
+        let maximum = ContinuousClock.now.advanced(by: .milliseconds(250))
+        let deadline = min(Self.reviewSelectionDeadline ?? maximum, maximum)
+        guard ContinuousClock.now < deadline else { throw AudioContextReadError.budgetExceeded }
         let page = try withContextReadDeadline(automaticRefinement: true, until: deadline) { _ in
             try readRefinementSelection(inputPass: inputPass, scope: scope, cursor: cursor,
                 excluding: paths, requireNearbyContext: requireNearbyContext,

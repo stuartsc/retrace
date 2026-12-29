@@ -453,6 +453,26 @@ final class AudioRepairPolicyTests: XCTestCase {
         guard case .exhausted = excluded else { return XCTFail("The only sparse candidate is excluded") }
     }
 
+    func testExpiredAutomaticReviewBudgetCannotStartAnotherPageOrLeakIntoNextTurn() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_bounded.m4a"
+        try await seedAutomaticSpeech(queries, path: path, start: start, pass: 1)
+        try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(.now.advanced(by: .seconds(-1))) {
+            for pass in [1, 2] {
+                do {
+                    _ = try await queries.automaticRefinementSelection(inputPass: pass, recentSince: start,
+                        before: nil, excluding: [], requireNearbyContext: pass == 2, includeReviewedFirstPass: pass == 2)
+                    XCTFail("A retired turn cannot start a fresh 250 ms SQLite read")
+                } catch AudioContextReadError.budgetExceeded {}
+            }
+        }
+        let fresh = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: start,
+            before: nil, excluding: [])
+        guard case .candidate(let candidate) = fresh else { return XCTFail("The recording must still be eligible") }
+        XCTAssertEqual(candidate.path, path)
+    }
+
     func testAutomaticChronologicalScanResumesAcrossIneligiblePagesAndPreservesTimeScope() async throws {
         let queries = try await makeQueries()
         let start = Date(timeIntervalSince1970: 1_800_000_000)
