@@ -126,9 +126,6 @@ final class SearchQueryPreservationTests: XCTestCase {
             startTime: capturedAt, endTime: capturedAt.addingTimeInterval(1), source: .microphone,
             confidence: nil, words: [], audioPath: "audio/pinned.m4a")
         let query = SearchQuery(text: "snapshot")
-        let original = try await adapter.searchAudio(query: query)
-        let hit = try XCTUnwrap(original.hits.first)
-        XCTAssertEqual(hit.record.id, id)
 
         // Hold the actual screen search revision query between step and finalise.
         let db = try XCTUnwrap(screenReader.getConnection())
@@ -142,6 +139,7 @@ final class SearchQueryPreservationTests: XCTestCase {
         await visible.performSearch(query: "snapshot")
         XCTAssertNil(visible.audioResults?.notice)
         XCTAssertEqual(visible.audioResults?.hits.map(\.record.id), [id])
+        let hit = try XCTUnwrap(visible.audioResults?.hits.first)
         let resolved = try await adapter.resolveAudioSearchHit(hit)
         XCTAssertEqual(resolved.id, id)
 
@@ -152,6 +150,45 @@ final class SearchQueryPreservationTests: XCTestCase {
         do {
             _ = try await adapter.resolveAudioSearchHit(hit)
             XCTFail("An old screen snapshot must never expose held audio")
+        } catch AudioSearchError.changed {}
+    }
+
+    func testMovedAudioStoreAndReopenedAdapterRejectPreviouslyValidSelections() async throws {
+        let writer = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(writer))
+        _ = try await queries.insertTranscription(sessionID: nil, text: "authored handover",
+            startTime: capturedAt, endTime: capturedAt.addingTimeInterval(1), source: .microphone,
+            confidence: nil, words: [], audioPath: "audio/handover.m4a")
+        let query = SearchQuery(text: "handover")
+        let initial = try await adapter.searchAudio(query: query)
+        let hit = try XCTUnwrap(initial.hits.first)
+
+        // Move the entire isolated store, including any WAL sidecars. No writer
+        // runs while it is displaced. Restore it before teardown or reopening.
+        let moved = cacheDirectory.appendingPathExtension("displaced")
+        try FileManager.default.moveItem(at: cacheDirectory, to: moved)
+        do {
+            defer {
+                do { try FileManager.default.moveItem(at: moved, to: cacheDirectory) }
+                catch { XCTFail("Could not restore the private database fixture") }
+            }
+            do {
+                _ = try await adapter.searchAudio(query: query)
+                XCTFail("A displaced recording library must not supply search results")
+            } catch AudioSearchError.changed {}
+            do {
+                _ = try await adapter.resolveAudioSearchHit(hit)
+                XCTFail("An old hit must not resolve on a displaced library")
+            } catch AudioSearchError.changed {}
+        }
+
+        await adapter.shutdown()
+        try await adapter.initialize()
+        let current = try await adapter.searchAudio(query: query)
+        XCTAssertEqual(current.hits.map(\.record.id), [hit.record.id])
+        do {
+            _ = try await adapter.resolveAudioSearchHit(hit)
+            XCTFail("Reopening the adapter must invalidate old selections")
         } catch AudioSearchError.changed {}
     }
     #endif
