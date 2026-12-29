@@ -13,6 +13,45 @@ import XCTest
 @testable import App
 @testable import Database
 
+extension XCTestCase {
+    @MainActor func makePrivateDatabase(at url: URL) async throws -> DatabaseManager {
+        #if DEBUG
+        var opened: OpaquePointer?
+        let result = sqlite3_open_v2(url.path, &opened,
+            SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        guard result == SQLITE_OK, let handle = opened else {
+            let message = opened.map { String(cString: sqlite3_errmsg($0)) } ?? "Private fixture database unavailable"
+            if let opened { sqlite3_close_v2(opened) }
+            throw DatabaseError.connectionFailed(underlying: message)
+        }
+        var needsClose = true
+        defer { if needsClose { sqlite3_close_v2(handle) } }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try await MigrationRunner(db: handle).runMigrations()
+        // The real manager treats this canonical sequence row as initialized.
+        // Seed it before initialization so it never probes the installed Rewind
+        // library to offset identifiers in this entirely authored database.
+        let sequenceSQL = """
+            INSERT INTO sqlite_sequence(name, seq)
+            SELECT 'frame', 0 WHERE NOT EXISTS (
+                SELECT 1 FROM sqlite_sequence WHERE name = 'frame'
+            );
+            """
+        guard sqlite3_exec(handle, sequenceSQL, nil, nil, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sequenceSQL, underlying: String(cString: sqlite3_errmsg(handle)))
+        }
+        guard sqlite3_close(handle) == SQLITE_OK else {
+            throw DatabaseError.connectionFailed(underlying: "Private fixture bootstrap did not close")
+        }
+        needsClose = false
+        // This DEBUG-only owner skips live encryption preferences and Keychain.
+        return DatabaseManager(testingUnencryptedDatabasePath: url.path)
+        #else
+        throw XCTSkip("Private native database fixtures require the debug-only isolated database owner")
+        #endif
+    }
+}
+
 /// Opt-in native rendering of the production workspace with authored private
 /// SQLite/AAC evidence. No AppCoordinator, capture device or live store is used.
 @MainActor
@@ -542,43 +581,6 @@ final class LiveContextNativeViewTests: XCTestCase {
             try? await database.close()
             throw error
         }
-    }
-
-    private func makePrivateDatabase(at url: URL) async throws -> DatabaseManager {
-        #if DEBUG
-        var opened: OpaquePointer?
-        let result = sqlite3_open_v2(url.path, &opened,
-            SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
-        guard result == SQLITE_OK, let handle = opened else {
-            let message = opened.map { String(cString: sqlite3_errmsg($0)) } ?? "Private fixture database unavailable"
-            if let opened { sqlite3_close_v2(opened) }
-            throw DatabaseError.connectionFailed(underlying: message)
-        }
-        var needsClose = true
-        defer { if needsClose { sqlite3_close_v2(handle) } }
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        try await MigrationRunner(db: handle).runMigrations()
-        // The real manager treats this canonical sequence row as initialized.
-        // Seed it before initialization so it never probes the installed Rewind
-        // library to offset identifiers in this entirely authored database.
-        let sequenceSQL = """
-            INSERT INTO sqlite_sequence(name, seq)
-            SELECT 'frame', 0 WHERE NOT EXISTS (
-                SELECT 1 FROM sqlite_sequence WHERE name = 'frame'
-            );
-            """
-        guard sqlite3_exec(handle, sequenceSQL, nil, nil, nil) == SQLITE_OK else {
-            throw DatabaseError.queryFailed(query: sequenceSQL, underlying: String(cString: sqlite3_errmsg(handle)))
-        }
-        guard sqlite3_close(handle) == SQLITE_OK else {
-            throw DatabaseError.connectionFailed(underlying: "Private fixture bootstrap did not close")
-        }
-        needsClose = false
-        // This DEBUG-only owner skips live encryption preferences and Keychain.
-        return DatabaseManager(testingUnencryptedDatabasePath: url.path)
-        #else
-        throw XCTSkip("Private native database fixtures require the debug-only isolated database owner")
-        #endif
     }
 
     private struct Fixture {
