@@ -15,6 +15,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import unicodedata
 import uuid
 import wave
 from dataclasses import dataclass
@@ -355,6 +356,119 @@ def naming_fingerprint(result: dict) -> str:
 
 
 REVIEW_REASONS = frozenset(("blank", "faint", "unplaced", "overlap", "disagreement", "lowConfidence", "uncertainName"))
+TAIL_PREFIX_WORDS = range(4, 33)
+_TAIL_FIELDS = {"text", "start", "end", "asrProbability"}
+_CRITICAL = re.compile(
+    r"[$£€¥%]|\d+(?:[.,]\d+)*|\b(?:no|not|never|neither|nor|without|cannot|\w+n't|"
+    r"(?:dis)?approv(?:e[ds]?|ing|al)|zero|oh|nought|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
+    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion|"
+    r"half|quarter|minus|plus|point|per\s+cent|percent|dollars?|cents?|pounds?|euros?|AUD|USD|GBP|EUR)\b",
+    re.I,
+)
+
+
+def critical_tokens(text):
+    canonical = unicodedata.normalize("NFKC", text).casefold().replace("’", "'").replace("ʼ", "'")
+    return _CRITICAL.findall(canonical)
+
+
+def lexical_tokens(text):
+    return re.findall(r"\w+(?:['’]\w+)*", unicodedata.normalize("NFKC", text).replace("’", "'"))
+
+
+def repeats_tail_boundary(prefix, suffix):
+    return any(prefix[-count:] == suffix[:count] for count in range(2, min(len(prefix), len(suffix)) + 1))
+
+
+def tail_word_tokens(words, span, duration):
+    """A supported crop has one lexical token per confident, placed word."""
+    if not isinstance(words, list) or not 3 <= len(words) <= 32:
+        return None
+    start, end = span
+    last = max(0, start - 0.251)
+    total = 0
+    tokens = []
+    for word in words:
+        if not isinstance(word, dict):
+            return None
+        lo, hi, score = (word.get(key) for key in ("start", "end", "asrProbability"))
+        spelling = word.get("text")
+        if (type(lo) not in (int, float) or type(hi) not in (int, float)
+                or type(score) not in (int, float) or not 0.55 <= score <= 1
+                or not last <= lo < hi <= min(duration, end + 0.251)
+                or hi <= start or lo >= end or not isinstance(spelling, str)
+                or len(spelling) > 512 or critical_tokens(spelling)
+                or any(char in spelling for char in "[](){}*<>\n\r")):
+            return None
+        lexical = lexical_tokens(spelling)
+        if len(lexical) != 1:
+            return None
+        tokens.extend(lexical)
+        total += score
+        last = hi
+    if total < 0.75 * len(words) or len(set(token.casefold() for token in tokens)) < 3:
+        return None
+    return tokens
+
+
+def tail_words_agree(near, alternate):
+    return all(
+        max(a["asrProbability"], b["asrProbability"]) >= 0.65
+        and abs(a["start"] - b["start"]) <= 0.25
+        and abs(a["end"] - b["end"]) <= 0.25
+        and max(a["start"], b["start"]) < min(a["end"], b["end"])
+        for a, b in zip(near, alternate)
+    )
+
+
+def validate_tail_recovery(receipt, text, turns, duration):
+    """Bind the alternate reading to the exact timed suffix of the quality result."""
+    _object(receipt, {"version", "prefixWordCount", "start", "end", "alternate"})
+    integer(receipt["version"], 1, 1)
+    prefix_count = integer(receipt["prefixWordCount"], TAIL_PREFIX_WORDS.start, TAIL_PREFIX_WORDS.stop - 1)
+    start, end = receipt["start"], receipt["end"]
+    if (type(start) not in (int, float) or type(end) not in (int, float)
+            or not 0 <= start < end <= duration <= 60 or not 1.25 <= end - start <= 8):
+        raise JobError("invalid_tail_recovery")
+    words = []
+    previous_end = 0
+    for turn in turns:
+        if not previous_end <= turn["start"] < turn["end"] <= duration or not valid_turn_words(turn):
+            raise JobError("invalid_tail_recovery")
+        for word in turn["words"]:
+            _object(word, _TAIL_FIELDS)
+        words.extend(turn["words"])
+        previous_end = turn["end"]
+        if len(words) > prefix_count + 32:
+            raise JobError("invalid_tail_recovery")
+    prefix, near = words[:prefix_count], words[prefix_count:]
+    alternate = receipt["alternate"]
+    expected = tail_word_tokens(near, (start, end), duration)
+    if (not expected or expected != tail_word_tokens(alternate, (start, end), duration)
+            or not tail_words_agree(near, alternate)
+            or any(word["end"] > start - 0.25 for word in prefix)):
+        raise JobError("invalid_tail_recovery")
+    for crop in (near, alternate):
+        for word in crop:
+            _object(word, _TAIL_FIELDS)
+            spelling = word["text"]
+            if spelling.strip() != spelling or any(ord(char) < 32 for char in spelling):
+                raise JobError("invalid_tail_recovery")
+        try:
+            spelling = " ".join(word["text"] for word in crop)
+            if len(spelling.encode()) > 512 or critical_tokens(spelling):
+                raise JobError("invalid_tail_recovery")
+        except UnicodeEncodeError as error:
+            raise JobError("invalid_tail_recovery") from error
+    before = lexical_tokens(" ".join(word["text"] for word in prefix).casefold())
+    combined = lexical_tokens(text)
+    # Case-fold the original prefix before tokenisation, as tail restoration does.
+    if (not before or combined[-len(expected):] != expected
+            or lexical_tokens(" ".join(combined[:-len(expected)]).casefold()) != before
+            or repeats_tail_boundary(before, lexical_tokens(" ".join(expected).casefold()))):
+        raise JobError("invalid_tail_recovery")
+    return near
 
 
 def valid_review_reasons(reasons):
@@ -375,7 +489,11 @@ def quality_evidence_sha256(result: dict) -> str:
 def _validate_quality_evidence(value, job):
     from .speakers import align_words
 
-    evidence = _object(value["qualityEvidence"], {"averageLogprob", "turns", "continuity"})
+    evidence = value["qualityEvidence"]
+    keys = {"averageLogprob", "turns", "continuity"}
+    if isinstance(evidence, dict) and "tailRecovery" in evidence:
+        keys.add("tailRecovery")
+    _object(evidence, keys)
     score = evidence["averageLogprob"]
     if score is not None and (type(score) not in (float, int) or not math.isfinite(score)):
         raise JobError("invalid_quality_score")
@@ -400,6 +518,10 @@ def _validate_quality_evidence(value, job):
     words = [word for row in value["segments"] for word in row["words"]]
     if align_words(words, turns, job_id=job.identifier, continuity=continuity) != value["segments"]:
         raise JobError("quality_attribution_mismatch")
+    if "tailRecovery" in evidence:
+        if value["language"] != "en" or value["unplacedWords"] != 0:
+            raise JobError("invalid_tail_recovery")
+        validate_tail_recovery(evidence["tailRecovery"], value["text"], value["segments"], job.sample_count / RATE)
 
 
 def validate_result(value: Any, job: Job) -> None:

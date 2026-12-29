@@ -2,24 +2,16 @@
 
 import math
 import re
-import unicodedata
 
-from audio_worker.speaker_continuity import MIN_CLEAN, RATE
-
-
-_CRITICAL = re.compile(
-    r"[$£€¥%]|\d+(?:[.,]\d+)*|\b(?:no|not|never|neither|nor|without|cannot|\w+n't|"
-    r"(?:dis)?approv(?:e[ds]?|ing|al)|zero|oh|nought|one|two|three|four|five|six|seven|eight|nine|ten|"
-    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
-    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion|"
-    r"half|quarter|minus|plus|point|per\s+cent|percent|dollars?|cents?|pounds?|euros?|AUD|USD|GBP|EUR)\b",
-    re.I,
+from audio_worker.contract import (
+    TAIL_PREFIX_WORDS,
+    critical_tokens,
+    lexical_tokens,
+    repeats_tail_boundary,
+    tail_word_tokens,
+    tail_words_agree,
 )
-
-
-def critical_tokens(text):
-    canonical = unicodedata.normalize("NFKC", text).casefold().replace("’", "'").replace("ʼ", "'")
-    return _CRITICAL.findall(canonical)
+from audio_worker.speaker_continuity import MIN_CLEAN, RATE
 
 
 def overlaps(turns):
@@ -43,10 +35,6 @@ def preview_disagrees(preview, quality):
     # Compare words only when preview and quality cover exactly the same recording.
     pattern = r"[\w’']+"
     return re.findall(pattern, preview.casefold()) != re.findall(pattern, quality.casefold())
-
-
-def _lexical(text):
-    return re.findall(r"\w+(?:['’]\w+)*", unicodedata.normalize("NFKC", text).replace("’", "'"))
 
 
 def _finite(value):
@@ -83,30 +71,12 @@ def missing_tail(result, duration):
 
 
 def _supported_tail(reading, span, duration):
-    words = reading.get("words") or []
     text = reading.get("text") or ""
     if (reading.get("unplacedWords") != 0 or reading.get("language") != "en"
-            or not 3 <= len(words) <= 32 or len(text) > 512 or critical_tokens(text)):
-        return False
-    tokens = _lexical(text)
-    if (len(tokens) != len(words) or len(set(t.casefold() for t in tokens)) < 3
+            or len(text) > 512 or critical_tokens(text)
             or any(c in text for c in "[](){}*<>\n")):
         return False
-    start, end = span
-    last = max(0, start - 0.251)
-    total = 0
-    for token, word in zip(tokens, words):
-        lo, hi, score = (word.get(k) for k in ("start", "end", "asrProbability"))
-        spelling = word.get("text", "")
-        if (not all(map(_finite, (lo, hi, score))) or not 0.55 <= score <= 1
-                or not last <= lo < hi <= min(duration, end + 0.251)
-                or hi <= start or lo >= end or critical_tokens(spelling)
-                or any(c in spelling for c in "[](){}*<>\n\r")
-                or _lexical(spelling) != [token]):
-            return False
-        total += score
-        last = hi
-    return total >= 0.75 * len(words)
+    return lexical_tokens(text) == tail_word_tokens(reading.get("words"), span, duration)
 
 
 def restore_tail(original, duration, readings):
@@ -117,17 +87,12 @@ def restore_tail(original, duration, readings):
         return original
     near, wide = readings
     text = near["text"].strip()
-    if _lexical(text) != _lexical(wide["text"]):
+    if lexical_tokens(text) != lexical_tokens(wide["text"]):
         return original
-    before, after = _lexical(original["text"].casefold()), _lexical(text.casefold())
-    if (not before or before != _lexical(" ".join(w["text"] for w in original["words"]).casefold())
-            or any(before[-n:] == after[:n] for n in range(2, min(len(before), len(after)) + 1))):
+    before, after = lexical_tokens(original["text"].casefold()), lexical_tokens(text.casefold())
+    if (not before or before != lexical_tokens(" ".join(w["text"] for w in original["words"]).casefold())
+            or repeats_tail_boundary(before, after) or not tail_words_agree(near["words"], wide["words"])):
         return original
-    for a, b in zip(near["words"], wide["words"]):
-        if (max(a["asrProbability"], b["asrProbability"]) < 0.65
-                or abs(a["start"] - b["start"]) > 0.25 or abs(a["end"] - b["end"]) > 0.25
-                or max(a["start"], b["start"]) >= min(a["end"], b["end"])):
-            return original
     turns = original["turns"]
     if math.floor(span[1] * RATE) - math.ceil(span[0] * RATE) < MIN_CLEAN:
         # A clipped response was attributed to the preceding speaker. There
@@ -135,8 +100,15 @@ def restore_tail(original, duration, readings):
         # this previously wordless interval from the speaker map. align_words
         # then keeps the new words untitled, including on a later repair.
         turns = [t for t in turns if (t["start"], t["end"]) != span]
-    return dict(original, text=original["text"].rstrip() + " " + text,
-                words=original["words"] + near["words"], turns=turns)
+    result = dict(original, text=original["text"].rstrip() + " " + text,
+                  words=original["words"] + near["words"], turns=turns)
+    prefix_count = len(original["words"])
+    if prefix_count in TAIL_PREFIX_WORDS:
+        result["tailRecovery"] = {
+            "version": 1, "prefixWordCount": prefix_count, "start": span[0], "end": span[1],
+            "alternate": [dict(word, text=word["text"].strip()) for word in wide["words"]],
+        }
+    return result
 
 
 def review_reasons(result, average_logprob=None, *, preview=None, faint=False):
@@ -165,8 +137,8 @@ def needs_repair(result, average_logprob=None, **kwargs):
 
 
 def _preserves_coverage(original, candidate):
-    before = _lexical(original["text"].casefold())
-    after = _lexical(candidate["text"].casefold())
+    before = lexical_tokens(original["text"].casefold())
+    after = lexical_tokens(candidate["text"].casefold())
     if not before or len(after) < len(before):
         return False
     # Replacing the end of a conversation with extra words earlier in the

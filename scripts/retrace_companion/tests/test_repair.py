@@ -1,6 +1,19 @@
 from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
+import test_companion
+from audio_worker.contract import Job, JobError, load_result, quality_evidence_sha256
+from audio_worker.readiness import HERE
+from audio_worker.speakers import align_words
+from retrace_companion.contract import CompanionError, MAX_RESULT, decode, encode
+from retrace_companion.contract import validate_result as validate_companion_result
+from retrace_companion.queue import CompanionQueue, publish_file
 from retrace_companion.repair import (
     accept_repair,
     missing_tail,
@@ -8,6 +21,7 @@ from retrace_companion.repair import (
     restore_tail,
     review_reasons,
 )
+from retrace_companion.worker import Processor, audio_request
 
 
 class RepairTests(unittest.TestCase):
@@ -225,13 +239,7 @@ class TailRepairTests(unittest.TestCase):
         self.assertIsNone(missing_tail(self.original, self.duration))
 
     def test_missing_turn_is_recovered_before_quality_is_sealed_or_requests_review(self):
-        import json
-        from pathlib import Path
-        from types import SimpleNamespace
-        from unittest.mock import Mock
-        from audio_worker.contract import Job, MediaRange, validate_result
-        from audio_worker.readiness import HERE
-        from retrace_companion.worker import Processor
+        from audio_worker.contract import MediaRange, validate_result
 
         job = Job("b" * 64, "c" * 32, "microphone", 0, 1_700_000_000_000,
                   (MediaRange("c" * 64, 12, 0, 160000, 1_700_000_000_000, "d" * 64),),
@@ -248,6 +256,7 @@ class TailRepairTests(unittest.TestCase):
         reassess.assert_called_once_with("authored", 10.0, (6.11, 9.43))
         self.assertEqual(result["text"], self.original["text"] + " " + self.readings[0]["text"])
         self.assertEqual(result["reviewReasons"], [])
+        self.assertNotIn("tailRecovery", result["qualityEvidence"])
         self.assertEqual(len(result["segments"]), 2)
         self.assertEqual(result["segments"][-1]["speakerLabel"], "Speaker B")
         validate_result(result, job)
@@ -255,6 +264,7 @@ class TailRepairTests(unittest.TestCase):
         retained = processor.quality(job, "authored")
         self.assertEqual(retained["text"], self.original["text"])
         self.assertIn("disagreement", retained["reviewReasons"])
+        self.assertNotIn("tailRecovery", retained["qualityEvidence"])
         validate_result(retained, job)
         reassess.side_effect = RuntimeError("optional crop failed")
         failed = processor.quality(job, "authored")
@@ -269,6 +279,148 @@ class TailRepairTests(unittest.TestCase):
         self.original["turns"].pop()
         processor.quality(job, "authored")
         reassess.assert_not_called()
+
+    def test_tail_receipt_round_trips_and_never_leaves_repair(self):
+        self.original["text"] = "Good morning, and welcome."
+        self.original["words"][-1]["text"] = "and"
+        self.original["words"].append({"text": "welcome.", "start": 3.75, "end": 3.9, "asrProbability": 0.95})
+        self.original.update(processingSeconds=0.0, voiceReferenceCount=0)
+        self.readings[1]["words"][0].update(start=5.96, asrProbability=0.86)
+        near, wide = (deepcopy(reading["words"]) for reading in self.readings)
+        for reading in self.readings:
+            for word in reading["words"]:
+                word["text"] = " " + word["text"]
+
+        def mutating_retry(_wav, _duration, candidate):
+            self.assertNotIn("tailRecovery", candidate)
+            candidate["turns"][0]["cluster"] = "altered"
+            candidate["words"][0]["text"] = "altered"
+            return {"words": []}, None
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = CompanionQueue(root)
+            self.addCleanup(queue.close)
+            fixture = test_companion.CompanionTests()
+            fixture.store = "6a6b46ea-551c-42a5-b760-a8c20a47aa9a"
+            job = fixture.speaker_job()
+            job["speaker"]["sourceIdentity"]["sampleCount"] = 160000
+            job["speaker"]["media"][0]["countSamples"] = 160000
+            job["speaker"]["firstPassText"] = self.original["text"]
+            job_id = hashlib.sha256(encode(job)).hexdigest()
+            request = audio_request(job)
+            audio_id = hashlib.sha256(encode(request)).hexdigest()
+            parsed = Job.parse(request, audio_id)
+            processor = Processor(root, None)
+            processor.audio = SimpleNamespace(
+                transcribe=Mock(return_value=self.original), read_tail=Mock(return_value=self.readings),
+                last_average_logprob=-0.11, repair=mutating_retry,
+                pins=json.loads((HERE / "runtime-pins.json").read_bytes()),
+            )
+
+            with patch("retrace_companion.worker.decode_window"):
+                result = processor.process(job_id, job)
+                cache = processor.cache("quality") / (audio_id + ".json")
+                saved = cache.read_bytes()
+                cached = load_result(cache, parsed)
+                response = decode(encode(result), MAX_RESULT)
+                validate_companion_result(response, job, job_id)
+                enrichment = response["speakerEnrichment"]
+                proof = enrichment["qualityEvidenceSHA256"]
+                self.assertEqual(proof, quality_evidence_sha256(cached))
+                receipt = enrichment["tailRecovery"]
+                self.assertEqual(receipt, {
+                    "version": 1, "prefixWordCount": 4, "start": 6.11, "end": 9.43,
+                    "alternate": wide,
+                })
+                self.assertEqual(cached["qualityEvidence"]["tailRecovery"], receipt)
+                self.assertEqual(enrichment["turns"][-1]["words"], near)
+                without_receipt = deepcopy(cached)
+                del without_receipt["qualityEvidence"]["tailRecovery"]
+                self.assertNotEqual(quality_evidence_sha256(without_receipt), proof)
+                self.assertEqual(processor.process(job_id, job), result)
+                processor.audio.transcribe.assert_called_once()
+                processor.audio.read_tail.assert_called_once()
+
+                retry = dict(job, processingStage="repair",
+                             repairBaselineSHA256=hashlib.sha256(cached["text"].encode()).hexdigest(),
+                             repairQualityEvidenceSHA256=proof)
+                retry_id = hashlib.sha256(encode(retry)).hexdigest()
+                repaired = processor.process(retry_id, retry)["speakerEnrichment"]
+                self.assertEqual(repaired["repairDisposition"], "retained")
+                self.assertEqual(repaired["turns"], enrichment["turns"])
+                self.assertNotIn("tailRecovery", repaired)
+                self.assertEqual(repaired["qualityEvidenceSHA256"], proof)
+                self.assertEqual(cache.read_bytes(), saved)
+
+                self.assert_rejects_malformed_receipt(cache, parsed, cached, response, job, job_id, retry, retry_id)
+                publish_file(root / "results" / (job_id + ".json"), encode(result))
+                cache.unlink()
+                self.assertEqual(processor.process(job_id, job), result)
+
+            def altered_alignment(*args, **kwargs):
+                rows = align_words(*args, **kwargs)
+                rows[-1]["words"][0]["asrProbability"] = 0.9
+                return rows
+
+            with patch("retrace_companion.worker.align_words", side_effect=altered_alignment):
+                altered = processor.quality(parsed, root / "authored.wav")
+            self.assertEqual(altered["text"], cached["text"])
+            self.assertNotIn("tailRecovery", altered["qualityEvidence"])
+
+            del self.original["words"][0]["asrProbability"]
+            unproved_prefix = processor.quality(parsed, root / "authored.wav")
+            self.assertEqual(unproved_prefix["text"], cached["text"])
+            self.assertNotIn("tailRecovery", unproved_prefix["qualityEvidence"])
+
+    def assert_rejects_malformed_receipt(self, cache, parsed, cached, response, job, job_id, retry, retry_id):
+        from audio_worker.contract import validate_result as validate_audio_result
+
+        for bad_receipt in (
+            None,
+            {"version": True},
+            {"prefixWordCount": 3},
+            {"prefixWordCount": 5},
+            {"start": 2.0},
+            {"end": 9.95, "wordCount": 6},
+            {"alternate": [{"text": "Next"}] * 3},
+        ):
+            with self.subTest(receipt=bad_receipt):
+                bad_cache, bad_response = deepcopy(cached), deepcopy(response)
+                receipt = cached["qualityEvidence"]["tailRecovery"]
+                value = None if bad_receipt is None else receipt | bad_receipt
+                bad_cache["qualityEvidence"]["tailRecovery"] = value
+                bad_response["speakerEnrichment"]["tailRecovery"] = value
+                with self.assertRaises(JobError):
+                    validate_audio_result(bad_cache, parsed)
+                with self.assertRaises(CompanionError):
+                    validate_companion_result(bad_response, job, job_id)
+
+        for update in ({"text": "New"}, {"asrProbability": 0.5}, {"start": 5.86, "end": 6.10}):
+            with self.subTest(word=update):
+                bad_cache, bad_response = deepcopy(cached), deepcopy(response)
+                receipt = bad_cache["qualityEvidence"]["tailRecovery"]
+                receipt["alternate"][0].update(update)
+                bad_response["speakerEnrichment"]["tailRecovery"] = receipt
+                corrupt_cache = cache.with_name("malformed.json")
+                corrupt_cache.write_bytes(encode(bad_cache))
+                with self.assertRaises(JobError):
+                    load_result(corrupt_cache, parsed)
+                with self.assertRaises(CompanionError):
+                    validate_companion_result(bad_response, job, job_id)
+
+        invalid = deepcopy(response)
+        del invalid["speakerEnrichment"]["qualityEvidenceSHA256"]
+        with self.assertRaises(CompanionError):
+            validate_companion_result(invalid, job, job_id)
+        invalid = deepcopy(response)
+        invalid["jobID"] = retry_id
+        with self.assertRaises(CompanionError):
+            validate_companion_result(invalid, retry, retry_id)
+        invalid = deepcopy(response)
+        del invalid["speakerEnrichment"]["turns"][-1]["words"]
+        with self.assertRaises(CompanionError):
+            validate_companion_result(invalid, job, job_id)
 
     def test_rejects_new_protected_terms_even_when_the_reads_agree(self):
         for protected_term in ("12", "not"):

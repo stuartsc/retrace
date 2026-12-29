@@ -495,9 +495,9 @@ def validate_result(result, job, job_id):
                 "automaticNamesCalibrated",
                 "modelFingerprint",
             },
-            {"source", "reviewReasons", "repairDisposition", "qualityEvidenceSHA256"},
+            {"source", "reviewReasons", "repairDisposition", "qualityEvidenceSHA256", "tailRecovery"},
         )
-        from audio_worker.contract import valid_review_reasons
+        from audio_worker.contract import RATE, JobError, valid_review_reasons, validate_tail_recovery
         if "reviewReasons" in enrichment and not valid_review_reasons(enrichment["reviewReasons"]):
             raise CompanionError("invalid_review_reasons")
         if "qualityEvidenceSHA256" in enrichment:
@@ -614,6 +614,14 @@ def validate_result(result, job, job_id):
                 text(turn["personID"], 128)
             elif turn["candidateName"] is not None or turn["personID"] is not None:
                 raise CompanionError("uncalibrated_name")
+        if "tailRecovery" in enrichment:
+            if job.get("processingStage", "quality") != "quality" or "qualityEvidenceSHA256" not in enrichment:
+                raise CompanionError("invalid_tail_recovery")
+            try:
+                validate_tail_recovery(enrichment["tailRecovery"], enrichment["enhancedText"], turns,
+                                       job["speaker"]["sourceIdentity"]["sampleCount"] / RATE)
+            except JobError as error:
+                raise CompanionError("invalid_tail_recovery") from error
 
 def valid_turn_words(turn):
     words = turn.get("words")

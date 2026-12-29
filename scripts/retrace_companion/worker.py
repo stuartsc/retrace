@@ -8,6 +8,7 @@ import os
 import resource
 import tempfile
 import time
+from copy import deepcopy
 from pathlib import Path
 
 from audio_worker.contract import (
@@ -19,6 +20,7 @@ from audio_worker.contract import (
     publish_result,
     quality_evidence_sha256,
     validate_result as validate_audio_result,
+    validate_tail_recovery,
 )
 from audio_worker.outlook_backend import OutlookBackend
 from audio_worker.speakers import align_words
@@ -139,7 +141,8 @@ class Processor:
 
         started = time.monotonic()
         duration = parsed.sample_count / 16000
-        prepared = self.audio.transcribe(wav, duration)
+        prepared = dict(self.audio.transcribe(wav, duration))
+        prepared.pop("tailRecovery", None)
         score = getattr(self.audio, "last_average_logprob", None)
         # A confident first sentence can hide an entirely undecoded last turn.
         # Check it before sealing the quality result. The two bounded crops stay
@@ -172,15 +175,29 @@ class Processor:
         # Persist only the original intervals, suggestions and opaque continuity IDs.
         fields = ("start", "end", "cluster", "candidateName", "personID", "score")
         turns = [{k: turn.get(k) for k in fields} for turn in prepared.pop("turns")]
+        segments = align_words(words, turns, job_id=parsed.identifier, continuity=mappings)
+        evidence = {"averageLogprob": score, "turns": turns, "continuity": mappings}
+        tail = prepared.pop("tailRecovery", None)
+        if tail is not None:
+            # Attribution strips recogniser whitespace. No other change to
+            # the observed near words can enter the receipt.
+            observed_tail = [dict(word, text=word["text"].strip()) for word in words[tail["prefixWordCount"]:]]
+            try:
+                published_tail = validate_tail_recovery(tail, prepared["text"], segments, duration)
+            except JobError:
+                pass
+            else:
+                if published_tail == observed_tail:
+                    evidence["tailRecovery"] = tail
         return {
             "jobID": parsed.identifier, "storeID": parsed.store_id, "source": parsed.source, "status": "complete",
             "startMilliseconds": parsed.start_ms, "endMilliseconds": parsed.end_ms, "sampleCount": parsed.sample_count,
-            "segments": align_words(words, turns, job_id=parsed.identifier, continuity=mappings),
+            "segments": segments,
             "models": self.audio.pins, "automaticNamesCalibrated": False,
             "totalSeconds": time.monotonic() - started,
             "processPeakResidentBytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             **prepared, **parsed.result_identity, "reviewReasons": reasons,
-            "qualityEvidence": {"averageLogprob": score, "turns": turns, "continuity": mappings},
+            "qualityEvidence": evidence,
         }
 
     def repair(self, parsed, wav, baseline):
@@ -190,11 +207,11 @@ class Processor:
         evidence = baseline["qualityEvidence"]
         fields = ("text", "language", "unplacedWords", "processingSeconds")
         original = {key: baseline[key] for key in fields}
-        original["words"] = [word.copy() for row in baseline["segments"] for word in row["words"]]
+        original["words"] = [word for row in baseline["segments"] for word in row["words"]]
         original["turns"] = evidence["turns"]
         self.audio.permit_repair_gain = parsed.source == "system" and not overlaps(evidence["turns"])
-        candidate, score = self.audio.repair(wav, parsed.sample_count / 16000, original)
-        result = {key: value for key, value in baseline.items() if key != "qualityEvidence"}
+        candidate, score = self.audio.repair(wav, parsed.sample_count / 16000, deepcopy(original))
+        result = deepcopy({key: value for key, value in baseline.items() if key != "qualityEvidence"})
         accepted = bool(candidate.get("words")) and accept_repair(original, candidate, evidence["averageLogprob"], score)
         if accepted:
             result.update({key: candidate[key] for key in fields})
@@ -237,17 +254,20 @@ class Processor:
                 validate_audio_result(result, parsed)
                 publish_result(cache, audio_id, result)
         reasons = list(result["reviewReasons"])
+        tail = None
         if stage == "repair":
             proof = job["repairQualityEvidenceSHA256"]
             if result.get("repairQualityEvidenceSHA256") != proof or result.get("repairBaselineSHA256") != job["repairBaselineSHA256"]:
                 raise CompanionError("repair_baseline_mismatch")
         else:
             proof = quality_evidence_sha256(result)
+            tail = result["qualityEvidence"].get("tailRecovery")
             if "disagreement" not in reasons and preview_disagrees(preview, result["text"]):
                 reasons.append("disagreement")
         return {
             "reviewReasons": reasons,
             "qualityEvidenceSHA256": proof,
+            **({"tailRecovery": tail} if tail is not None else {}),
             **({"repairDisposition": result["repairDisposition"]} if baseline is not None else {}),
             **({"source": speaker["source"]} if "source" in speaker else {}),
             "sourceIdentity": speaker["sourceIdentity"],
