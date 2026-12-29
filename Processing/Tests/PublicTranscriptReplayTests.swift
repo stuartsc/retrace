@@ -60,12 +60,26 @@ final class PublicTranscriptReplayTests: XCTestCase {
 
     private enum ReplayError: Error { case wrongCorpus, wrongPreviewModel, wrongQualityModel, wrongBackend }
 
+    private static func reading(_ decision: AudioTranscriptionDecision, duration: Double, saved: String,
+                                stage: TranscriptRevisionQuality.Stage) -> (String, TranscriptRevisionQuality) {
+        let result = decision.transcription
+        let sentences = SentenceSegmenter.segment(
+            words: result.words, fullText: result.text, fallbackDuration: duration,
+            wordTimingCoverage: result.wordTimingCoverage)
+        let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
+        let gate = TranscriptRevisionQuality.evaluateRecording(
+            stage: stage, saved: saved, candidate: candidate, result: result,
+            candidateIsClean: decision.status == .transcribed, verifiedExcerptDuration: nil)
+        return (candidate, gate)
+    }
+
     func testShortAndFullReadingsOnPinnedPublicAudio() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["RETRACE_PUBLIC_REPLAY_PCM"] else {
             throw XCTSkip("Opt in with the verified public Australian speech fixture")
         }
         let clips = try Self.clips(at: URL(fileURLWithPath: path))
+        let measureContext = env["RETRACE_PUBLIC_REPLAY_CONTEXT"] == "1"
         let previewPath = try XCTUnwrap(env["RETRACE_PUBLIC_REPLAY_PREVIEW"]) as NSString
         let qualityPath = try XCTUnwrap(env["RETRACE_PUBLIC_REPLAY_QUALITY"]) as NSString
         let previewURL = URL(fileURLWithPath: previewPath.expandingTildeInPath).resolvingSymlinksInPath()
@@ -88,11 +102,12 @@ final class PublicTranscriptReplayTests: XCTestCase {
             try await original.initialize()
             try await reviewer.initialize()
             try Self.write("PUBLIC_REPLAY_RECEIPT ", [
-                "version": 1, "corpus_sha256": Self.corpusDigest,
+                "version": measureContext ? 2 : 1, "corpus_sha256": Self.corpusDigest,
                 "preview_model_sha256": previewDigest, "quality_model_sha256": qualityDigest,
                 "test_executable_sha256": executableDigest, "use_gpu": useGPU,
                 "threads": permit.threadCount
             ])
+            var confirmedPrior = ""
             for (index, pcm) in clips.enumerated() {
                 let start = ContinuousClock.now
                 let draft = try await preview.transcribeWithTimestamps(
@@ -105,27 +120,48 @@ final class PublicTranscriptReplayTests: XCTestCase {
                 let decision = try await LocalAudioRefinementDecode.run(
                     .init(data: pcm, sampleRate: 16_000, duration: duration), service: reviewer, prompt: nil)
                 let finish = ContinuousClock.now
-                let result = decision.transcription
-                let sentences = SentenceSegmenter.segment(
-                    words: result.words, fullText: result.text, fallbackDuration: duration,
-                    wordTimingCoverage: result.wordTimingCoverage)
-                let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
-                let gate = TranscriptRevisionQuality.evaluate(
-                    stage: .quality, saved: draft.text, candidate: candidate,
-                    confidence: LocalAudioRefinementDecode.revisionConfidence(result.words),
-                    candidateIsClean: decision.status == .transcribed,
-                    wordEvidence: result.words.map { ($0.word, $0.confidence) })
+                let (candidate, gate) = Self.reading(decision, duration: duration, saved: draft.text, stage: .quality)
                 let changesWords = LocalAudioRefinementDecode.comparableText(candidate)
                     != LocalAudioRefinementDecode.comparableText(draft.text)
-                let report: [String: Any] = [
+                let selected = gate.accept && changesWords ? candidate : draft.text
+                var report: [String: Any] = [
                     "corpus": Self.corpusDigest, "index": index, "samples": pcm.count / 2,
                     "baseline": baseline.text, "draft": draft.text, "quality": candidate,
-                    "selected": gate.accept && changesWords ? candidate : draft.text,
+                    "selected": selected,
                     "decision": gate.diagnostic, "changes_words": changesWords,
                     "baseline_ms": read.duration(to: review) / .milliseconds(1),
                     "draft_ms": start.duration(to: read) / .milliseconds(1),
                     "quality_ms": review.duration(to: finish) / .milliseconds(1)
                 ]
+                if measureContext {
+                    report["context"] = NSNull()
+                    // The pinned inventory groups two speakers at 0–10 and
+                    // 11–22. Use a single, clean synthetic neighbour bounded
+                    // like a nearby database row. No oracle or quiet copy.
+                    let hasNeighbour = (1...10).contains(index) || (12...22).contains(index)
+                    let prompt = hasNeighbour
+                        ? AudioContextualRefinementManager.independentContext(confirmedPrior, saved: selected) : ""
+                    let hasPrompt = !gate.accept && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    report["independent_prompt"] = hasPrompt
+                    var confirmed = gate.accept ? selected : ""
+                    if hasPrompt {
+                        let contextStart = ContinuousClock.now
+                        let context = try await LocalAudioRefinementDecode.run(
+                            .init(data: pcm, sampleRate: 16_000, duration: duration), service: reviewer, prompt: prompt)
+                        let contextMS = contextStart.duration(to: .now) / .milliseconds(1)
+                        let (revised, verdict) = Self.reading(context, duration: duration, saved: selected, stage: .context)
+                        let safe = AudioContextualRefinementManager.acceptsContextualRevision(
+                            saved: selected, candidate: revised, prompt: prompt)
+                        if verdict.accept && safe { confirmed = revised }
+                        report["context"] = [
+                            "prior_index": index - 1, "text": revised, "decision": verdict.diagnostic,
+                            "prompt_safe": safe, "context_ms": contextMS,
+                            "selected": verdict.accept && safe ? revised : selected
+                        ] as [String: Any]
+                    }
+                    confirmedPrior = ["[silence]", "[hallucination]", "[decode_error]"].contains(confirmed)
+                        ? "" : String(confirmed.suffix(240))
+                }
                 try Self.write("PUBLIC_REPLAY ", report)
             }
         }

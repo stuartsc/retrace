@@ -108,6 +108,7 @@ env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
   RETRACE_PUBLIC_REPLAY_PCM="$replay_dir/replay.pcm" \
   RETRACE_PUBLIC_REPLAY_PREVIEW="$preview_model" \
   RETRACE_PUBLIC_REPLAY_QUALITY="$quality_model" \
+  RETRACE_PUBLIC_REPLAY_CONTEXT=1 \
   nice -n 15 xcrun xctest -XCTest ProcessingTests.PublicTranscriptReplayTests "$test_bundle" \
   > "$replay_dir/replay.log" 2>&1 &&
 PYTHONPATH=scripts python3 -m speech_accuracy.public_passes score \
@@ -121,5 +122,9 @@ Use the prepared ordered `inventory.json` beside its little-endian `.f32` clips.
 The replay checks both model files against the pinned SHA-256 values before opening the decoder. All three passes use CPU with a one-thread permit. The replay emits one receipt with those settings and hashes for the corpus, models and loaded XCTest bundle executable. Keep that bundle available until scoring finishes. The offline scorer verifies the receipt against the supplied executable, requires the full ordered direct XCTest success markers for the single case, and validates the selected text using the revision decision and Swift’s word-change flag. It accepts replay output flushed after the final XCTest summary. Keep the raw log private because it contains the decoded public phrases. The aggregate JSON includes the verified receipt without paths or transcript text.
 
 The report gives word error rate, exact first words, and matched counts over reference counts for recognised names, numbers and negations. It reports clip-level improvement, regression and ties by edit count, and whether the revision gate selected the reviewed text or kept the draft. Originals and the two attenuation levels appear separately. Timings show the first inference after model initialisation and the median and maximum subsequent inference in each cohort. The reviewed stage includes any retry taken in the production decoder. This small two-speaker comparison measures replay accuracy and local decode time with the chosen models. Live microphone capture, installed scheduling, saved transcript updates, speaker identification and whole-device resource use need separate measurements.
+
+The context switch requests a version 2 receipt. On a declined quality revision, the replay can use the previous clip's confirmed result from the same speaker as a simulated neighbour. It applies production context filtering and checks for prompt copying. No reference transcript is supplied to recognition. The first clip from each speaker, quieter copies, missing or unconfirmed predecessors and prompts rejected by filtering cannot supply this evidence. These are isolated readings, so a preceding clip is only a test of contextual bias. A recorded continuous conversation needs its own evaluation.
+
+Read `context_replay` by cohort. Compare raw contextual changes on attempted clips with the final selected text over the entire cohort, including untouched clips. Reports count eligible, attempted and missing prompts separately. A skipped, declined or equivalent reading is never evidence of a corrected word. Omit the context switch to reproduce the earlier version 1 comparison.
 
 Run the companion's offline tests with `PYTHONPATH=scripts python3 -m unittest speech_accuracy.test_public_passes`.

@@ -55,6 +55,38 @@ class PublicPassesTests(TestCase):
         with mock.patch.object(replay, "SAMPLE_COUNTS", (100, 100)):
             return replay.parse_log(log, self.executable_sha256 if executable_sha256 is None else executable_sha256)
 
+    def contextual_row(self, index, *, text=None, gate="eligible", prompt_safe=True):
+        row = self.row(index)
+        row.update(
+            samples=replay.SAMPLE_COUNTS[index], context=None, independent_prompt=False,
+            baseline="They left the red bag under the stairs.", draft="They left the red bag under the stairs.",
+            quality="They left the blue bag under the stairs.", selected="They left the blue bag under the stairs.",
+            decision="stage=quality reason=correction before=8 after=8 matched=7 "
+                     "coveragePct=87 modelConfidencePct=90 gate=eligible",
+        )
+        if text is not None:
+            row.update(
+                decision="stage=quality reason=confidence before=8 after=8 matched=7 "
+                         "coveragePct=87 modelConfidencePct=60 gate=keep",
+                selected="The spare key stayed under the large planter.",
+                draft="The spare key stayed under the large planter.", quality=text, independent_prompt=True,
+            )
+            reason = "correction" if gate == "eligible" else "confidence"
+            confidence = 90 if gate == "eligible" else 60
+            row["context"] = {
+                "prior_index": index - 1, "text": text, "prompt_safe": prompt_safe, "context_ms": index + 0.25,
+                "decision": f"stage=context reason={reason} before=8 after=8 matched=7 "
+                            f"coveragePct=87 modelConfidencePct={confidence} gate={gate}",
+                "selected": text if gate == "eligible" and prompt_safe else row["selected"],
+            }
+        return row
+
+    def contextual_rows(self):
+        return [self.contextual_row(index) for index in range(len(replay.SAMPLE_COUNTS))]
+
+    def contextual_log(self, rows, **kwargs):
+        return self.log(rows, receipt=dict(self.receipt, version=2), **kwargs)
+
     def test_pcm_conversion_encodes_clamped_int16_and_length_prefix(self):
         samples = [-2, -1, -0.5, 0, 0.5, 1, 2]
         raw = struct.pack("<7f", *samples)
@@ -93,6 +125,7 @@ class PublicPassesTests(TestCase):
         self.assertEqual(quiet["timing"]["subsequent_clips_ms"]["draft"]["median"], 21)
         self.assertNotIn("Bob", json.dumps(report))
         self.assertNotIn("He took", json.dumps(report))
+        self.assertNotIn("context_replay", original)
 
     def test_accepts_replay_receipt_and_rows_flushed_after_the_xctest_summary(self):
         rows = [self.row(0), self.row(1)]
@@ -114,7 +147,8 @@ class PublicPassesTests(TestCase):
             log.replace(receipt_line + "\n", "") + "\n" + receipt_line,
             self.log(rows, receipt={key: value for key, value in self.receipt.items() if key != "version"}),
             *[self.log(rows, receipt=dict(self.receipt, **change)) for change in (
-                {"version": True}, {"preview_model_sha256": "a" * 64}, {"quality_model_sha256": "b" * 64},
+                {"version": True}, {"version": 2.0}, {"version": 3},
+                {"preview_model_sha256": "a" * 64}, {"quality_model_sha256": "b" * 64},
                 {"corpus_sha256": "c" * 64}, {"test_executable_sha256": "d" * 64}, {"threads": 2},
                 {"threads": 1.0}, {"use_gpu": True}, {"use_gpu": 0}, {"path": "unexpected"},
             )],
@@ -124,6 +158,157 @@ class PublicPassesTests(TestCase):
                 self.parse(log)
         with self.assertRaisesRegex(ValueError, "XCTest executable"):
             self.parse(self.log(rows), executable_sha256="f" * 64)
+
+    def test_v2_reports_final_and_raw_context_with_their_own_denominators(self):
+        correct = "The spare key stayed under the small planter."
+        other_correct = "We spent the morning at the crowded park."
+        degraded = "We spent the morning."
+        rows = self.contextual_rows()
+        rows[1] = self.contextual_row(1, text=correct)
+        rows[2] = self.contextual_row(2, text=other_correct, gate="keep", prompt_safe=False)
+        rows[2]["draft"] = rows[2]["selected"] = "We spent the morning at the quiet park."
+        rows[2]["context"].update(
+            text=degraded, selected=rows[2]["selected"],
+            decision="stage=context reason=loss before=8 after=4 matched=4 "
+                     "coveragePct=50 modelConfidencePct=90 gate=keep",
+        )
+        rows[4] = self.contextual_row(4, text=correct, gate="keep")
+        rows[5] = self.contextual_row(5, text=correct)
+        rows[5].update(context=None, independent_prompt=False)  # Previous reading was unconfirmed.
+        receipt, parsed = replay.parse_log(self.contextual_log(rows), self.executable_sha256)
+        self.assertEqual(parsed, rows)
+        clips = [
+            ["vctk_sentences" if index < 23 else replay.COHORTS[index % 2 + 1],
+             "Speaker A" if index < 11 else "Speaker B", row["quality"], "unused", "unused"]
+            for index, row in enumerate(rows)
+        ]
+        report = replay.report(clips, parsed, receipt)
+        self.assertEqual(receipt, dict(self.receipt, version=2))
+        original = report["cohorts"]["vctk_sentences"]["context_replay"]
+        quiet = report["cohorts"]["attenuated_45dbfs"]["context_replay"]
+        self.assertEqual(original["counts"], {
+            "eligible": 4, "ran": 3, "changed": 1, "retained": 2, "missing_independent_prompt": 1,
+        })
+        self.assertEqual(original["final"]["clips"], 23)
+        self.assertEqual(original["final"]["edit_errors"], 3)
+        self.assertEqual(original["final_vs_draft"]["improved"], 20)
+        self.assertEqual(original["final_vs_selected"], {"improved": 1, "regressed": 0, "tied": 22, "edit_error_delta": -1})
+        self.assertEqual(original["context_vs_selected"]["context"]["clips"], 3)
+        self.assertEqual(original["context_vs_selected"]["selected"]["edit_errors"], 3)
+        self.assertEqual(original["context_vs_selected"]["comparison"], {
+            "improved": 2, "regressed": 1, "tied": 0, "edit_error_delta": 1,
+        })
+        self.assertEqual(original["timing_ms"], {"median": 2.25, "max": 4.25})
+        self.assertEqual(quiet["final"]["clips"], 4)
+        self.assertTrue(all(count == 0 for count in quiet["counts"].values()))
+        self.assertIsNone(quiet["context_vs_selected"])
+        self.assertIsNone(quiet["timing_ms"])
+        for private_text in (correct, degraded, "Speaker A", "prior_index", "stage=context"):
+            self.assertNotIn(private_text, json.dumps(report))
+
+    def test_v2_rejects_missing_and_stealth_context_fields_and_failed_replay(self):
+        rows = self.contextual_rows()
+        missing = [self.contextual_log([{key: value for key, value in rows[0].items() if key != field}, *rows[1:]])
+                   for field in ("context", "independent_prompt")]
+        for log in (self.log(rows), *missing, self.contextual_log(rows, case_result="failed")):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                replay.parse_log(log, self.executable_sha256)
+        for bad_marker in (True, 0, "false"):
+            invalid = [dict(rows[0], independent_prompt=bad_marker), *rows[1:]]
+            with self.subTest(independent_prompt=bad_marker), self.assertRaisesRegex(ValueError, "prompt marker"):
+                replay.parse_log(self.contextual_log(invalid), self.executable_sha256)
+
+    def test_v2_accepts_context_only_after_a_rejected_quality_reading_and_usable_predecessor(self):
+        rows = self.contextual_rows()
+        correct = "The spare key stayed under the small planter."
+        for index in (1, 10, 12, 22):
+            rows[index] = self.contextual_row(index, text=correct)
+        replay.parse_log(self.contextual_log(rows), self.executable_sha256)
+        for index in (0, 11, 23, 30):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "context pass"):
+                invalid = rows[:]
+                invalid[index] = self.contextual_row(index, text=correct)
+                replay.parse_log(self.contextual_log(invalid), self.executable_sha256)
+        first = self.contextual_row(0)
+        second = self.contextual_row(1, text=correct)
+        rows[1] = second
+        for prior in (" ", " [silence] ", "[hallucination]", "[decode_error]", "Unconfirmed prior reading"):
+            before = len(prior.split())
+            coverage = "0" if before else "na"
+            rows[0] = dict(first, draft=prior, quality="", selected=prior,
+                           decision=f"stage=quality reason=empty before={before} after=0 matched=0 "
+                                    f"coveragePct={coverage} modelConfidencePct=na gate=keep")
+            with self.subTest(prior=prior), self.assertRaisesRegex(ValueError, "context pass"):
+                replay.parse_log(self.contextual_log(rows), self.executable_sha256)
+        rows[0] = dict(first, draft="", quality="[silence]", selected="[silence]",
+                       decision="stage=quality reason=initial before=0 after=1 matched=0 "
+                                "coveragePct=na modelConfidencePct=90 gate=eligible")
+        with self.assertRaisesRegex(ValueError, "context pass"):
+            replay.parse_log(self.contextual_log(rows), self.executable_sha256)
+        rows[0] = first
+        rows[1] = dict(second, decision=first["decision"], selected=second["quality"], independent_prompt=False)
+        with self.assertRaisesRegex(ValueError, "prompt marker"):
+            replay.parse_log(self.contextual_log(rows), self.executable_sha256)
+        rows[1]["independent_prompt"] = True
+        with self.assertRaisesRegex(ValueError, "context pass"):
+            replay.parse_log(self.contextual_log(rows), self.executable_sha256)
+
+    def test_v2_rejects_forged_context_fields_and_selections(self):
+        rows = self.contextual_rows()
+        row = self.contextual_row(1, text="The spare key stayed under the small planter.")
+        context = row["context"]
+        decision = context["decision"]
+        invalid = (
+            [], "not an object", {key: value for key, value in context.items() if key != "text"},
+            *[dict(context, **update) for update in (
+                {"text": 3}, {"prior_index": 1}, {"prior_index": False}, {"prior_index": 0.0},
+                {"context_ms": True}, {"context_ms": -1}, {"context_ms": float("inf")},
+                {"context_ms": float("nan")}, {"context_ms": 3_600_001},
+                {"prompt_safe": 1}, {"prompt_safe": False}, {"unexpected": []},
+                {"decision": False}, {"decision": decision.replace("stage=context", "stage=quality")},
+                {"decision": decision.replace("reason=correction", "reason=madeUp")},
+                {"decision": decision.replace("gate=eligible", "gate=keep")},
+                {"decision": decision.replace("coveragePct=87", "coveragePct=90")},
+                {"decision": decision.replace("modelConfidencePct=90", "modelConfidencePct=101")},
+                {"decision": decision.replace("modelConfidencePct=90", "modelConfidencePct=70")},
+                {"decision": decision.replace("after=8", "after=9")},
+                {"decision": decision.replace("reason=correction", "reason=equivalent")},
+                {"decision": decision.replace("before=8 after=8 matched=7 coveragePct=87",
+                                              "before=7 after=7 matched=6 coveragePct=85")},
+                {"text": " "},
+                {"selected": row["selected"]}, {"selected": "unrelated"},
+            )],
+        )
+        for forged in invalid:
+            with self.subTest(context=forged), self.assertRaisesRegex(ValueError, "context"):
+                rows[1] = dict(row, context=forged)
+                replay.parse_log(self.contextual_log(rows), self.executable_sha256)
+        rows[1] = row
+        duplicated = self.contextual_log(rows).replace('"prior_index": 0', '"prior_index": 0, "prior_index": 0')
+        with self.assertRaisesRegex(ValueError, "Duplicate field"):
+            replay.parse_log(duplicated, self.executable_sha256)
+
+    def test_v2_rejects_prompt_safe_claims_for_zero_word_sides(self):
+        rows = self.contextual_rows()
+        row = self.contextual_row(1, text="The spare key stayed under the small planter.")
+        context = row["context"]
+        for zero_before in (True, False):
+            invalid = dict(row)
+            if zero_before:
+                invalid.update(draft="", selected="", quality="", changes_words=False,
+                               decision="stage=quality reason=empty before=0 after=0 matched=0 "
+                                        "coveragePct=na modelConfidencePct=na gate=keep")
+                invalid["context"] = dict(context, decision="stage=context reason=initial before=0 after=8 matched=0 "
+                                                            "coveragePct=na modelConfidencePct=90 gate=eligible")
+            else:
+                invalid["context"] = dict(context, text="", selected=row["selected"],
+                                          decision="stage=context reason=empty before=8 after=0 matched=0 "
+                                                   "coveragePct=0 modelConfidencePct=na gate=keep")
+            rows[1] = invalid
+            with self.subTest(zero_before=zero_before), self.assertRaisesRegex(ValueError, "prompt safety"):
+                replay.parse_log(self.contextual_log(rows), self.executable_sha256)
+        rows[1]["context"]["prompt_safe"] = False
+        replay.parse_log(self.contextual_log(rows), self.executable_sha256)
 
     def test_enforces_both_gate_and_swift_word_change_decisions(self):
         first = self.row(0)

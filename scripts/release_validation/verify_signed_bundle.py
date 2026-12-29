@@ -528,7 +528,7 @@ VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "aa8171c8e807f2a634b3df7d6294724caf16e517a863debf4f18a8a5b593c00a"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "60e93671c9e9879e3ebadca00a0f5f3de409b4c64a4e4f03c915db2c6179a4af"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",

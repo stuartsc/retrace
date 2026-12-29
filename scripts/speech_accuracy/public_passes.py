@@ -55,6 +55,21 @@ DECISION = re.compile(r"stage=quality reason=[A-Za-z]+ before=[0-9]+ after=[0-9]
                       r"coveragePct=(?:[0-9]+|na) modelConfidencePct=(?:[0-9]+|na) gate=(eligible|keep)")
 ROW_KEYS = {*PASSES, *(name + "_ms" for name in TIMED_PASSES),
             "corpus", "index", "samples", "decision", "changes_words"}
+# Each speaker contributes a contiguous block of original clips. A quiet copy
+# or the first original clip from either speaker has no independent prior clip.
+CONTEXT_INDICES = {*range(1, 11), *range(12, 23)}
+CONTEXT_KEYS = {"prior_index", "text", "decision", "prompt_safe", "context_ms", "selected"}
+V2_DECISION = re.compile(
+    r"stage=(?P<stage>quality|context) reason=(?P<reason>[A-Za-z]+) "
+    r"before=(?P<before>0|[1-9][0-9]{0,3}) after=(?P<after>0|[1-9][0-9]{0,3}) "
+    r"matched=(?P<matched>0|[1-9][0-9]{0,3}) coveragePct=(?P<coverage>[0-9]{1,3}|na) "
+    r"modelConfidencePct=(?P<confidence>na|0|[1-9][0-9]{0,2}) gate=(?P<gate>eligible|keep)"
+)
+V2_REASONS = {
+    "eligible": {"initial", "equivalent", "extensionAccepted", "correction"},
+    "keep": {"bounds", "empty", "flagged", "confidence", "repetition", "protectedTerm", "loss", "unsupported", "masking"},
+}
+INVALID_PRIOR_READINGS = {"", "[silence]", "[hallucination]", "[decode_error]"}
 
 
 def canonical_json(value):
@@ -141,8 +156,9 @@ def unique_fields(pairs):
 
 
 def validate_receipt(receipt, test_executable_sha256):
+    version = receipt.get("version") if isinstance(receipt, dict) else None
     expected = {
-        "version": 1,
+        "version": version,
         "corpus_sha256": PCM_SHA256,
         "preview_model_sha256": PREVIEW_MODEL_SHA256,
         "quality_model_sha256": QUALITY_MODEL_SHA256,
@@ -151,11 +167,103 @@ def validate_receipt(receipt, test_executable_sha256):
         "threads": 1,
     }
     public.fail_unless(
-        isinstance(receipt, dict) and receipt.keys() == expected.keys()
+        type(version) is int and version in (1, 2) and receipt.keys() == expected.keys()
         and all(type(receipt[key]) is type(value) and receipt[key] == value for key, value in expected.items())
         and re.fullmatch(r"[0-9a-f]{64}", test_executable_sha256),
         "Replay receipt differs from the pinned models, CPU settings or XCTest executable",
     )
+
+
+def context_eligible(row):
+    return row["index"] in CONTEXT_INDICES and row["decision"].endswith(" gate=keep")
+
+
+def valid_elapsed(elapsed):
+    return type(elapsed) in (int, float) and 0 <= elapsed <= 3_600_000
+
+
+def context_final(row):
+    context = row["context"]
+    return row["selected"] if context is None else context["selected"]
+
+
+def context_qualified(context):
+    return context["decision"].endswith(" gate=eligible") and context["prompt_safe"]
+
+
+def confirmed_predecessor(row):
+    final = context_final(row).strip().lower()
+    context = row["context"]
+    return final not in INVALID_PRIOR_READINGS and (
+        row["decision"].endswith(" gate=eligible") or context is not None and context_qualified(context)
+    )
+
+
+def diagnostic_counts_valid(reason, before, after, matched, confidence):
+    if reason == "bounds":
+        return matched == 0 and (before == after == 0 or 256 < max(before, after) <= 4096)
+    if max(before, after) > 256:
+        return False
+    if reason == "empty":
+        return after == 0
+    if after == 0:
+        return False
+    if reason == "flagged":
+        return True
+    if reason == "initial":
+        return before == 0
+    if before == 0:
+        return False
+    if reason == "equivalent":
+        return before == after == matched
+    if reason == "correction":
+        return before >= 8 and before == after and matched == before - 1 and confidence >= 80
+    if reason == "extensionAccepted":
+        added = after - before
+        return matched == before and (
+            before >= 3 and added == 1 and confidence >= 80
+            or 4 <= before <= 8 and 2 <= added <= min(12, before * 2) and confidence >= 85
+        )
+    return True
+
+
+def validate_gate(text, saved, candidate, stage):
+    decision = V2_DECISION.fullmatch(text)
+    message = f"Invalid {stage} gate diagnostic"
+    public.fail_unless(decision is not None and decision["stage"] == stage, message)
+    before, after, matched = (int(decision[key]) for key in ("before", "after", "matched"))
+    coverage = str(matched * 100 // before) if before else "na"
+    confidence = -1 if decision["confidence"] == "na" else int(decision["confidence"])
+    reason = decision["reason"]
+    public.fail_unless(
+        reason in V2_REASONS[decision["gate"]] and matched <= min(before, after)
+        and decision["coverage"] == coverage and confidence <= 100
+        and (not before or bool(saved.strip())) and (not after or bool(candidate.strip()))
+        and diagnostic_counts_valid(reason, before, after, matched, confidence),
+        message,
+    )
+    return before, after
+
+
+def validate_context(row, rows):
+    context = row["context"]
+    independent_prompt = row["independent_prompt"]
+    public.fail_unless(type(independent_prompt) is bool and independent_prompt == (context is not None),
+                       "Invalid context independent prompt marker")
+    if context is None:
+        return
+    public.fail_unless(
+        context_eligible(row) and isinstance(context, dict) and context.keys() == CONTEXT_KEYS
+        and type(context["prior_index"]) is int and context["prior_index"] == row["index"] - 1
+        and confirmed_predecessor(rows[context["prior_index"]])
+        and all(isinstance(context[key], str) for key in ("text", "decision", "selected"))
+        and type(context["prompt_safe"]) is bool and valid_elapsed(context["context_ms"]),
+        "Invalid context pass, prior clip or elapsed time",
+    )
+    before, after = validate_gate(context["decision"], row["selected"], context["text"], "context")
+    public.fail_unless(not context["prompt_safe"] or before > 0 and after > 0, "Invalid context prompt safety")
+    selected = context["text"] if context_qualified(context) else row["selected"]
+    public.fail_unless(context["selected"] == selected, "Invalid context selection result")
 
 
 def parse_log(text, test_executable_sha256):
@@ -184,9 +292,11 @@ def parse_log(text, test_executable_sha256):
     )
     public.fail_unless(receipt is not None, "Missing replay receipt")
     public.fail_unless(len(rows) == len(SAMPLE_COUNTS), "Missing replay rows")
+    version = receipt["version"]
+    row_keys = ROW_KEYS | {"context", "independent_prompt"} if version == 2 else ROW_KEYS
     for index, (row, count) in enumerate(zip(rows, SAMPLE_COUNTS)):
         public.fail_unless(
-            isinstance(row, dict) and row.keys() == ROW_KEYS and row["corpus"] == PCM_SHA256
+            isinstance(row, dict) and row.keys() == row_keys and row["corpus"] == PCM_SHA256
             and type(row["index"]) is int and row["index"] == index
             and type(row["samples"]) is int and row["samples"] == count,
             "Unexpected replay identity, order or sample count",
@@ -200,9 +310,10 @@ def parse_log(text, test_executable_sha256):
             "Invalid transcript pass or selection result",
         )
         for name in TIMED_PASSES:
-            elapsed = row.get(name + "_ms")
-            public.fail_unless(type(elapsed) in (int, float) and 0 <= elapsed <= 3_600_000,
-                               "Invalid inference elapsed time")
+            public.fail_unless(valid_elapsed(row[name + "_ms"]), "Invalid inference elapsed time")
+        if version == 2:
+            validate_gate(row["decision"], row["draft"], row["quality"], "quality")
+            validate_context(row, rows)
     return receipt, rows
 
 
@@ -239,6 +350,36 @@ def selection_outcome(row):
     return "draft_retained_by_gate"
 
 
+def context_report(clips, replay, errors, indices):
+    finals = {i: context_final(replay[i]) for i in indices}
+    ran = [i for i in indices if replay[i]["context"] is not None]
+    eligible = sum(context_eligible(replay[i]) for i in indices)
+    changed = sum(finals[i] != replay[i]["selected"] for i in ran)
+    elapsed = [replay[i]["context"]["context_ms"] for i in ran]
+    references = {i: tokens(clips[i][2]) for i in indices}
+    context_text = {i: replay[i]["context"]["text"] for i in ran}
+    context_errors = {
+        **errors,
+        "final": {i: lexical_distance(references[i], tokens(finals[i])) for i in indices},
+        "context": {i: lexical_distance(references[i], tokens(context_text[i])) for i in ran},
+    }
+    return {
+        "final": public.scores([clips[i] for i in indices], [finals[i] for i in indices]),
+        "final_vs_draft": compare_errors(context_errors, "final", "draft", indices),
+        "final_vs_selected": compare_errors(context_errors, "final", "selected", indices),
+        "context_vs_selected": {
+            "context": public.scores([clips[i] for i in ran], [context_text[i] for i in ran]),
+            "selected": public.scores([clips[i] for i in ran], [replay[i]["selected"] for i in ran]),
+            "comparison": compare_errors(context_errors, "context", "selected", ran),
+        } if ran else None,
+        "counts": {
+            "eligible": eligible, "ran": len(ran), "changed": changed, "retained": len(ran) - changed,
+            "missing_independent_prompt": eligible - len(ran),
+        },
+        "timing_ms": {"median": round(median(elapsed), 2), "max": round(max(elapsed), 2)} if elapsed else None,
+    }
+
+
 def report(rows, replay, receipt):
     clips = [(cohort, speaker, reference, None) for cohort, speaker, reference, _, _ in rows]
     errors = {
@@ -268,6 +409,8 @@ def report(rows, replay, receipt):
             "selection": dict(Counter(map(selection_outcome, selected))),
             "timing": timing(replay, indices),
         }
+        if receipt["version"] == 2:
+            groups[cohort]["context_replay"] = context_report(clips, replay, errors, indices)
     return {"corpus_sha256": PCM_SHA256, "inventory_sha256": INVENTORY_SHA256,
             "replay_receipt": receipt, "cohorts": groups}
 
