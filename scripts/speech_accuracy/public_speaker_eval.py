@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -26,6 +27,16 @@ SPLIT = HERE / "public_speaker_sources.json"
 EXISTING = HERE / "public_audio_sources.json"
 PINS = ROOT / "scripts/audio_worker/runtime-pins.json"
 ROUTES = ("studio", "simulated_8khz_mulaw", "simulated_16kbps_opus")
+ENROLMENT_ROUTES = {"studio": ("studio",), "studio-plus-phone": ("studio", "simulated_8khz_mulaw")}
+# Pin the original independent utterances so a changed split cannot silently alter the comparison.
+FIXED_ENROLMENT_SHA256 = {
+    "p326_002_mic1.flac": "c3d1c80d505d6df80653c50c9f51e25c66e29998d18dd2f5d14dc5b447191256",
+    "p326_004_mic1.flac": "93d15e04a8ee6a085a3b92043b3d2ec5847718db7ab48dbdbc6a4c465c351875",
+    "p326_006_mic1.flac": "5924d6b828109cfed217f1c5fc6da4c0db34008ccfcd15364c19f7648503b4be",
+    "p374_002_mic1.flac": "65e9639be76a87285b2e0404470040464f2ea16c84eb8d5c85f6ed2cab155ae9",
+    "p374_004_mic1.flac": "f581ec7f23a243e8e1e5f3b16cbf08a936a122f60b63b517c5ecc3a3648efbd9",
+    "p374_006_mic1.flac": "d1d28813fc57775dd6c8e8b391142877698c50b26f15b694b3d81b1fc42e75ad",
+}
 
 
 def source_rows():
@@ -106,6 +117,46 @@ def frame_count(path):
         return count
 
 
+def enrolment_vectors(backend, scratch, files, mode):
+    routes = ENROLMENT_ROUTES[mode]
+    experiment = mode == "studio-plus-phone"
+    enrolled = {name: (row, person) for name, (row, person, enrol) in files.items() if enrol}
+    if experiment:
+        fail_unless({name: row["sha256"] for name, (row, _) in enrolled.items()} == FIXED_ENROLMENT_SHA256
+                    and all(name.startswith(person + "_") for name, (_, person) in enrolled.items()),
+                    "The experiment requires the six fixed enrolment recordings")
+
+    vectors = defaultdict(list)
+    independent = Counter()
+    for name, (_, person) in enrolled.items():
+        values = []
+        for route in routes:
+            failure = f"Public enrolment requires one clean vector for {name} on {route}"
+            try:
+                with TemporaryDirectory(dir=scratch, prefix="enrol-") as directory:
+                    wav = Path(directory) / "turn.wav"
+                    recording(scratch / "media" / name, wav, route)
+                    count = frame_count(wav)
+                    backend.transcribe(wav, count / RATE)
+            except JobError as error:
+                if experiment:
+                    raise ValueError(failure) from error
+                raise
+            if len(backend.clean_embeddings) != 1:
+                fail_unless(not experiment, failure)
+                continue
+            vector = next(iter(backend.clean_embeddings.values()))[2]
+            if experiment:
+                fail_unless(len(vector) == 256 and all(math.isfinite(value) for value in vector) and any(vector),
+                            failure)
+            values.append(vector)
+        if values:
+            # The library averages one vector per route, with each complete pair counting as one utterance.
+            vectors[person].extend(values)
+            independent[person] += 1
+    return vectors, independent
+
+
 def enrol_library(backend, vectors, private):
     # Exercise Outlook's normal model-ID validation, dimension check, normalisation and name lookup.
     import numpy as np
@@ -170,7 +221,7 @@ class ObserveSpeakerOutput:
         return result
 
 
-def evaluate(scratch):
+def evaluate(scratch, enrolment_mode="studio"):
     import numpy as np
     from audio_worker.outlook_backend import speaker_suggestion
     from audio_worker.readiness import load_backend
@@ -184,19 +235,9 @@ def evaluate(scratch):
     fail_unless(backend.voices.MATCH_THRESHOLD == 0.65 and backend.voices.LIKELY_THRESHOLD == 0.55,
                 "The prespecified outlook thresholds changed")
     threshold = backend.voices.MATCH_THRESHOLD
-    vectors = defaultdict(list)
     min_free = available(scratch)
     source_lengths = {}
-    for name, (_, person, enrol) in files.items():
-        if not enrol:
-            continue
-        wav = scratch / "turn.wav"
-        recording(scratch / "media" / name, wav, "studio")
-        count = frame_count(wav)
-        backend.transcribe(wav, count / RATE)
-        if len(backend.clean_embeddings) == 1:
-            vectors[person].append(next(iter(backend.clean_embeddings.values()))[2])
-        wav.unlink()
+    vectors, independent = enrolment_vectors(backend, scratch, files, enrolment_mode)
     fail_unless(set(vectors) == set(spec["known_speakers"]), "An enrolled studio reader had no clean sample")
     library = enrol_library(backend, vectors, scratch)
     backend.library = library
@@ -255,8 +296,11 @@ def evaluate(scratch):
             "runtime_lock_sha256": file_sha(ROOT / "scripts/audio_worker/runtime-lock.json"),
             "split_sha256": file_sha(SPLIT), "base_manifest_sha256": file_sha(EXISTING),
             "primary_library_size": len(library), "held_out_unknown_voices": len(spec["unknown_speakers"]),
+            "enrolment_mode": enrolment_mode, "enrolment_routes": list(ENROLMENT_ROUTES[enrolment_mode]),
             "enrolment_utterances_offered": sum(enrol for _, _, enrol in files.values()),
+            "enrolment_independent_utterances_used_by_speaker": dict(sorted(independent.items())),
             "enrolment_clean_vectors_used": sorted(len(rows) for rows in vectors.values()),
+            "enrolment_clean_vectors_used_by_speaker": {person: len(rows) for person, rows in sorted(vectors.items())},
             "minimum_observed_free_bytes": min_free, "profiles_enabled": 0, "cohorts": cohorts}
 
 
@@ -264,10 +308,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--outlook-code", type=Path, help="Local Outlook source tree containing the two pinned Python adapters")
     parser.add_argument("--media-cache", type=Path, help="Optional directory of checksum-matching public FLACs")
+    parser.add_argument("--enrolment-mode", choices=ENROLMENT_ROUTES, default="studio",
+                        help="Use studio only by default, or pair studio with simulated phone audio for enrolment")
     parser.add_argument("--evaluate", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.evaluate:
-        print(json.dumps(evaluate(args.evaluate), indent=2))
+        print(json.dumps(evaluate(args.evaluate, args.enrolment_mode), indent=2))
         return
     if not args.outlook_code:
         parser.error("--outlook-code is required")
@@ -285,7 +331,8 @@ def main():
         profile = "(version 1)(allow default)(deny network*)(deny file-read* file-write* " + " ".join(
             "(subpath " + json.dumps(str(d)) + ")" for d in denied) + ")"
         subprocess.run(["/usr/bin/nice", "-n", "15", "/usr/bin/sandbox-exec", "-p", profile, sys.executable, "-Bs",
-                        str(Path(__file__).resolve()), "--evaluate", str(scratch)], check=True, cwd=scratch, env=env)
+                        str(Path(__file__).resolve()), "--evaluate", str(scratch), "--enrolment-mode", args.enrolment_mode],
+                       check=True, cwd=scratch, env=env)
 
 
 if __name__ == "__main__":

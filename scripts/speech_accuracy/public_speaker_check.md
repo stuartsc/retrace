@@ -26,6 +26,12 @@ worker_python=$(PYTHONPATH=scripts python3 -c "from audio_worker.readiness impor
 "$worker_python" -B scripts/speech_accuracy/public_speaker_eval.py --outlook-code ~/outlook
 ```
 
+### Compare enrolment audio at a fixed threshold
+
+Run the same command with `--enrolment-mode studio-plus-phone` to test whether a phone-quality copy of each training utterance improves matches on narrowband calls. Both runs use the original 0.65 match and 0.55 suggestion thresholds. The test recordings and their three transport conditions stay the same. Use the same pinned worker, model, matcher, runtime and corpus manifests for both runs.
+
+The paired test uses only the six designated enrolment recordings. It derives a clean studio vector and a simulated 8 kHz telephone vector for each one. The experiment stops if either is unusable. Each speaker still contributes just three independent utterances, with six equally weighted vectors in the temporary reference library. A phone-quality copy cannot enlarge the independent test set. This switch cannot change a live voice library, enable profiles or authorise automatic names.
+
 Inference runs at lowered priority with one Torch thread, offline through the production quality worker. During inference macOS denies network access and access to Outlook's real data directory and the default Retrace recording store. The program checks 20 GiB of free space, removes its private audio and enrolments on exit and emits an aggregate JSON report. Only the temporary two-person library receives enrolments.
 
 For the matched comparison, use the [original worker and evaluator](https://github.com/stuartsc/retrace/tree/2186abf3051e660de420d2afed4c66fd1bfe74d4) and then the [corrected worker with the same evaluator](https://github.com/stuartsc/retrace/tree/dcf51c81ab0909f9a4324fd7b08d2f5bc26f0a43). A focused checkout also needs `scripts/retrace_companion/runtime-pins.json`. The worker verifies the digest of that file at startup.
