@@ -573,10 +573,12 @@ public actor AudioRefinementManager {
                             Log.error("[AudioRevision] outcome=review_receipt_failed", category: .processing)
                             continue
                         }
-                        Log.debug("[AudioRevision] outcome=review_receipt_deferred", category: .processing)
                     }
                     if committed { totalKept += 1 }
-                    else { totalDeferred += 1 }
+                    else {
+                        totalDeferred += 1
+                        Log.info("[AudioRevision] outcome=review_receipt_deferred", category: .processing)
+                    }
                 case .skipped(let reason):
                     totalSkipped += 1
                     if automaticCandidate == nil {
@@ -672,9 +674,9 @@ public actor AudioRefinementManager {
 
         let saved = recording.inputText
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
-        let quality = TranscriptRevisionQuality.evaluate(stage: .quality, saved: saved, candidate: candidate,
-            confidence: LocalAudioRefinementDecode.revisionConfidence(transcription.words),
-            candidateIsClean: decision.status == .transcribed, wordEvidence: transcription.words.map { ($0.word, $0.confidence) })
+        let quality = TranscriptRevisionQuality.evaluateRecording(stage: .quality, saved: saved, candidate: candidate,
+            result: transcription, candidateIsClean: decision.status == .transcribed,
+            verifiedExcerptDuration: automatic && recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
         Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
         guard quality.accept else { return .keptExisting(reason: "revision_quality") }
         if automatic, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {

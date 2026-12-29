@@ -1,5 +1,6 @@
 import Foundation
 import NaturalLanguage
+import Shared
 
 /// A comparison of two readings of the same recording, never an accuracy estimate.
 /// Retains counts only. The words, prompt, media identifiers and hashes never enter diagnostics.
@@ -180,6 +181,38 @@ public struct TranscriptRevisionQuality: Sendable {
     public static func evaluate(stage: Stage, saved: String, candidate: String,
                                 confidence: Double?, candidateIsClean: Bool,
                                 wordEvidence: [(String, Double?)] = []) -> Self {
+        evaluate(stage: stage, saved: saved, candidate: candidate, confidence: confidence,
+                 candidateIsClean: candidateIsClean, wordEvidence: wordEvidence, completeExcerptRead: false)
+    }
+
+    /// The caller supplies the decoded duration only for a verified original
+    /// whose current text is an explicitly incomplete windowed excerpt.
+    static func evaluateRecording(stage: Stage, saved: String, candidate: String,
+                                  result: DetailedTranscriptionResult, candidateIsClean: Bool,
+                                  verifiedExcerptDuration: Double?) -> Self {
+        func hasCompleteTiming() -> Bool {
+            guard let duration = verifiedExcerptDuration, duration.isFinite, duration > 0,
+                  result.wordTimingCoverage == .complete, (1...256).contains(result.words.count),
+                  candidate.utf8.count <= 4096,
+                  result.words.allSatisfy({ $0.word.utf8.count <= 256 }),
+                  TranscriptionWordTimingCoverage.comparing(candidate, with: result.words) == .complete else { return false }
+            var previous = 0.0
+            for word in result.words {
+                guard previous <= word.start, word.start < word.end, word.end <= duration else { return false }
+                previous = word.end
+            }
+            return true
+        }
+        return evaluate(stage: stage, saved: saved, candidate: candidate,
+                        confidence: LocalAudioRefinementDecode.revisionConfidence(result.words),
+                        candidateIsClean: candidateIsClean,
+                        wordEvidence: result.words.map { ($0.word, $0.confidence) },
+                        completeExcerptRead: hasCompleteTiming())
+    }
+
+    private static func evaluate(stage: Stage, saved: String, candidate: String, confidence: Double?,
+                                 candidateIsClean: Bool, wordEvidence: [(String, Double?)],
+                                 completeExcerptRead: Bool) -> Self {
         var oldCount = 0, newCount = 0, matched = 0
         let score = confidence.flatMap { (0...1).contains($0) ? Int(($0 * 100).rounded()) : nil }
         func verdict(_ accept: Bool, _ reason: Reason) -> Self {
@@ -281,6 +314,16 @@ public struct TranscriptRevisionQuality: Sendable {
         if !excerpt {
             let added = newCount - oldCount
             if oldCount >= 3, added == 1, supportedChange() {
+                return verdict(true, .extensionAccepted)
+            }
+            // A saved window can be in the middle of a recording. Recover
+            // its surrounding speech only if the entire fragment occurs
+            // exactly once, unbroken and strongly timed on the same audio.
+            if completeExcerptRead, (4...32).contains(oldCount), added >= 2,
+               added <= min(oldCount * 2, 12), last.1 - first.1 + 1 == oldCount,
+               !(0...added).contains(where: { start in
+                   start != first.1 && old.indices.allSatisfy { old[$0].value == new[start + $0].value }
+               }), supportedChange(minimum: 0.90, requireEachWord: true) {
                 return verdict(true, .extensionAccepted)
             }
             // A later full reading can recover a modest continuation of a clear

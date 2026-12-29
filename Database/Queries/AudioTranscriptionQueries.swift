@@ -530,6 +530,12 @@ public actor AudioTranscriptionQueries {
             return rows[0].id
         }
 
+        /// Only a recorded window explicitly marked as incomplete can be
+        /// expanded on both sides. A short sentence is not proof of a gap.
+        public var isRetainedWindowedExcerpt: Bool {
+            retainedDraftID != nil && AudioPreparationMetadata.isReviewedWindowedExcerpt(rows.first?.qualityFlags)
+        }
+
         private var inputRows: [AudioTranscription] {
             if retainedDraftID != nil { return rows }
             return rows.filter { $0.batchAudioPath != nil && $0.transcriptionPass == inputPass }

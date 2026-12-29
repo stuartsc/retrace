@@ -7,6 +7,54 @@ import Shared
 import Storage
 
 final class RetainedDraftReviewIntegrationTests: XCTestCase {
+    func testRecoverAPreciselyTimedInteriorExcerptFromOriginalRecordingWithoutErasingDraft() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("interior-excerpt-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let database = DatabaseManager(databasePath: root.appendingPathComponent("private.sqlite").path)
+        do {
+            try await database.initialize()
+            let connection = await database.getConnection()
+            let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+            let writer = AudioSegmentWriter(storageRoot: root)
+            let time = Date(timeIntervalSince1970: 1_800_000_000)
+            let samples = Self.signal(frames: 64_000, frequency: 0.17)
+            let saved = try await writer.writeFullBatch(audioData: samples, timestamp: time, source: .microphone)
+            let file = root.appendingPathComponent(saved.filePath)
+            let bytes = try Data(contentsOf: file)
+            let manifest = AudioMediaManifest(nativeStoreID: try await database.activityStoreID(), source: .microphone,
+                relativePath: saved.filePath, sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+                frameCount: 64_000, sourceRanges: [])
+            let reader = AudioRefinementMediaReader { path, source in
+                guard path == manifest.relativePath, source == .microphone else { throw CocoaError(.fileReadNoSuchFile) }
+                return (manifest, try Data(contentsOf: file))
+            }
+            let raw = try await queries.insertRawBatch(startTime: time, endTime: time.addingTimeInterval(4),
+                source: .microphone, audioPath: saved.filePath, audioSize: saved.fileSize)
+            let fragment = "the folder with the review team"
+            try await queries.updateBatchOutcome(id: raw, text: fragment, transcriptStatus: "needs_review",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+            let whole = "please share the folder with the review team during lunch."
+            let model = RetainedDraftReviewModel(text: whole, timed: true)
+            let manager = AudioRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                audioWriter: writer, storageRoot: root, mediaReader: reader)
+            let stats = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: time.addingTimeInterval(-1))
+            XCTAssertEqual(stats.refinedCount, 1)
+            let visible = try await queries.searchTranscriptions(query: "lunch")
+            XCTAssertEqual(visible.map(\.transcriptionPass), [2])
+            XCTAssertEqual(visible.map(\.text), [whole])
+            XCTAssertEqual(visible.first?.batchAudioPath, saved.filePath)
+            let prior = try await queries.getRetainedFirstPassEntry(id: raw)
+            XCTAssertEqual(prior?.text, fragment)
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+            try await database.close()
+            try FileManager.default.removeItem(at: root)
+        } catch {
+            try? await database.close()
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
     func testTerminalNativeDraftKeepsNegationUntilIndependentContextCanImproveIt() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("retained-draft-review-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -163,9 +211,10 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
 
 private actor RetainedDraftReviewModel: TranscriptionProtocol {
     let text: String
+    let timed: Bool
     private(set) var calls: [(pcm: Data, prompt: String?)] = []
 
-    init(text: String) { self.text = text }
+    init(text: String, timed: Bool = false) { self.text = text; self.timed = timed }
     func initialize() async throws {}
     func cleanup() async {}
     func transcribe(_ audioData: Data) async throws -> TranscriptionResult { .init(text: text) }
@@ -173,6 +222,14 @@ private actor RetainedDraftReviewModel: TranscriptionProtocol {
     func transcribeWithTimestamps(_ audioData: Data, wordLevel: Bool,
                                   initialPrompt: String?) async throws -> DetailedTranscriptionResult {
         calls.append((audioData, initialPrompt))
+        if timed {
+            let words = text.split(separator: " ").enumerated().map { index, word in
+                TranscriptionWord(word: String(word), start: Double(index) * 0.3,
+                                  end: Double(index) * 0.3 + 0.24, confidence: 0.97)
+            }
+            return .init(text: text, words: words, language: "en", duration: Double(audioData.count) / 32_000,
+                         wordTimingCoverage: .complete)
+        }
         let words = text.split(separator: " ").map { TranscriptionWord(word: String($0), start: 0.1, end: 0.35, confidence: 0.95) }
         // Lexical confidence supports the correction, while partial timing keeps one recording-level row.
         return .init(text: text, words: words, language: "en", duration: Double(audioData.count) / 32_000,

@@ -1,7 +1,38 @@
 import XCTest
+import Shared
 @testable import Processing
 
 final class TranscriptRevisionProtectionTests: XCTestCase {
+    func testInteriorWordsNeedPriorExcerptProofAndPreciseOrderedTimingsAcrossTheWholeFile() {
+        let saved = "the folder with the review team"
+        let whole = "please share \(saved) during lunch."
+        for stage in [TranscriptRevisionQuality.Stage.quality, .context] {
+            func accepts(_ text: String, duration: Double? = 4, coverage: TranscriptionWordTimingCoverage = .complete,
+                         weakIndex: Int? = nil, repeatTime: Bool = false) -> Bool {
+                let words = text.split(separator: " ").enumerated().map { index, word in
+                    let start = repeatTime ? 0 : Double(index) * 0.18
+                    return TranscriptionWord(word: String(word), start: start, end: start + 0.16,
+                                             confidence: index == weakIndex ? 0.63 : 0.96)
+                }
+                let result = DetailedTranscriptionResult(text: text, words: words, wordTimingCoverage: coverage)
+                return TranscriptRevisionQuality.evaluateRecording(stage: stage, saved: saved, candidate: text,
+                    result: result, candidateIsClean: true, verifiedExcerptDuration: duration).accept
+            }
+            XCTAssertTrue(accepts(whole))
+            XCTAssertFalse(accepts(whole, duration: nil))
+            XCTAssertFalse(accepts(whole, duration: 1.20))
+            XCTAssertFalse(accepts(whole, coverage: .partial))
+            XCTAssertFalse(accepts(whole, weakIndex: 0))
+            XCTAssertFalse(accepts(whole, weakIndex: 4))
+            XCTAssertFalse(accepts(whole, repeatTime: true))
+            XCTAssertFalse(accepts("please share the folder with the marketing team during lunch"))
+            XCTAssertFalse(accepts("please share \(saved) including \(saved)"))
+            XCTAssertFalse(accepts("do not share \(saved) during lunch"))
+            XCTAssertFalse(accepts("please share \(saved) at 9:00"))
+            XCTAssertFalse(accepts("please share \(saved) with Elizabeth"))
+        }
+    }
+
     func testLaterPassesKeepNegationAndQuantifierScopeDespiteHighConfidence() {
         assertKept(
             "We didnʼt receive the signed copy during the review",
