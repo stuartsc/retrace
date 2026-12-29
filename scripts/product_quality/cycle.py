@@ -258,7 +258,9 @@ def _valid_review_window(counts: object) -> bool:
             and type(counts["recordings"]) is int
             and all(type(n) is int and 0 <= n <= counts["recordings"] for n in counts.values())
             and counts["words_awaiting_quality"] <= counts["words"]
-            and counts["context_outstanding"] <= counts["context_requested"])
+            and counts["context_outstanding"] <= counts["context_requested"]
+            and all(n <= counts["recordings"] - counts["recorder_marked_blank"]
+                    for key, n in counts.items() if key not in {"recordings", "recorder_marked_blank"}))
 
 
 def _compare_review_windows(previous: dict, sample: dict, boundary: int) -> dict | None:

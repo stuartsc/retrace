@@ -17,7 +17,7 @@ SCHEMA = """
 CREATE TABLE audio_captures (
     id INTEGER PRIMARY KEY, start_time INTEGER, end_time INTEGER, source TEXT,
     transcript_status TEXT, transcription_pass INTEGER, quality_flags TEXT,
-    text TEXT, batch_audio_path TEXT, audio_path TEXT
+    text TEXT, batch_audio_path TEXT, audio_path TEXT, audio_variant TEXT
 );
 CREATE INDEX idx_audio_captures_time ON audio_captures(start_time, end_time);
 CREATE INDEX idx_audio_captures_transcript_status ON audio_captures(transcript_status, start_time);
@@ -47,12 +47,12 @@ class HealthTests(unittest.TestCase):
             db.executescript(SCHEMA)
 
     def add(self, age, *, source="microphone", status="transcribed", stage=1,
-            flags=None, text="sensitive words", batch="private input batch", raw=None):
+            flags=None, text="sensitive words", batch="private input batch", raw=None, variant="raw"):
         start = (NOW - age) * 1000
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute(
-                "INSERT INTO audio_captures VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (start, start + 100, source, status, stage, flags, text, batch, raw),
+                "INSERT INTO audio_captures VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (start, start + 100, source, status, stage, flags, text, batch, raw, variant),
             )
 
     def collect(self, **kwargs):
@@ -826,8 +826,58 @@ class HealthTests(unittest.TestCase):
             "context_requested": 1, "context_checked": 3, "held_drafts": 1,
             "words_awaiting_quality": 2, "context_outstanding": 1,
             "quality_promoted": 1, "context_promoted": 1,
-            "pending_without_words": 1,
+            "pending_without_words": 1, "recorder_marked_blank": 0,
         })
+
+    def test_recorder_marked_blank_counts_only_single_matching_native_rows(self):
+        blank = {"batch": None, "flags": "verified_original_blank_v1", "text": ""}
+        for age in (900, 3600, 86400, 86401):
+            self.add(age, raw=f"fixture/blank-{age}", **blank)
+        self.add(1, raw="fixture/blank-900", source="system", **blank)
+        self.add(1, raw="fixture/non-native", source="word", **blank)
+        for age, changes in enumerate((
+            {"flags": None}, {"flags": "verified_original_blank_v1,extra"},
+            {"flags": "VERIFIED_ORIGINAL_BLANK_V1"}, {"text": None}, {"text": " "},
+            {"text": "\0"}, {"text": "[background noise]"}, {"text": "[decode_error]"},
+            {"text": "words"}, {"text": "w" * 32_769}, {"text": b""},
+            {"stage": 2}, {"stage": None}, {"status": "pending"}, {"status": "failed"},
+            {"status": "needs_repair"}, {"batch": ""}, {"batch": "fixture/batch"},
+            {"variant": "normalised"}, {"variant": "RAW"}, {"variant": None},
+        ), start=20):
+            self.add(age, raw=f"fixture/lookalike-{age}", **(blank | changes))
+        self.add(60, raw=None, **blank)
+        self.add(61, raw="", **blank)
+        self.add(62, raw="fixture/zero-duration", **blank)
+        self.add(63, raw="fixture/invalid-duration", **blank)
+        self.add(64, raw="fixture/quiet-pending", **(blank | {
+            "status": "pending", "flags": "pending_low_energy_v1",
+        }))
+        for age in (75, 76):
+            self.add(age, raw="fixture/duplicate", **blank)
+        self.add(77, raw="fixture/mixed-group", **blank)
+        self.add(78, batch="fixture/mixed-group", status="pending")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE audio_captures SET end_time=start_time WHERE audio_path=?",
+                       ("fixture/zero-duration",))
+            db.execute("UPDATE audio_captures SET end_time='invalid' WHERE audio_path=?",
+                       ("fixture/invalid-duration",))
+
+        result = self.collect(prior_as_of_ms=(NOW - 1) * 1000)
+        mic = result["sources"]["microphone"]["windows"]
+        self.assertEqual([w["recordings"] for w in mic.values()], [29, 30, 31])
+        self.assertEqual([w["recorder_marked_blank"] for w in mic.values()], [1, 2, 3])
+        self.assertTrue(all(type(w["recorder_marked_blank"]) is int for w in mic.values()))
+        quarter = mic["15m"]
+        self.assertEqual([quarter[key] for key in (
+            "words", "probable_quiet_pending", "other_pending", "needs_repair", "pending_without_words",
+        )], [2, 1, 2, 1, 1])
+        system = result["sources"]["system"]["windows"]["15m"]
+        self.assertEqual(system, dict.fromkeys(health.METRICS, 0) | {
+            "recordings": 1, "recorder_marked_blank": 1,
+        })
+        fixed_mic = result["previous_review_windows"]["sources"]["microphone"]
+        self.assertEqual([w["recorder_marked_blank"] for w in fixed_mic.values()], [1, 2, 4])
+        self.assertNotIn("fixture/", json.dumps(result))
 
     def test_recent_recording_end_and_checks_are_by_source_and_retained_identity(self):
         self.add(13, batch="retained", flags="context_requested_v1,word_review_v2")

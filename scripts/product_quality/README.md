@@ -24,6 +24,16 @@ counts indicate possible spoken text in the database. They exclude decoder
 placeholders and stand-alone sound labels recognised by the Conversation
 filter, and keep speech mixed with labels. The counts cannot verify what was
 shown on screen. The report shows missing CPU sample coverage separately.
+
+Each source and time window shows `recorder_marked_blank` separately. This
+counts a recording only if the scoped group has a single raw, transcribed
+pass-one row with an audio path, a positive duration, empty text and the exact
+recorder blank marker. These entries still count towards recording coverage.
+They are separate from low-energy recordings awaiting recognition, and a lack
+of words alone never qualifies. The count cannot establish that a file is
+safe to delete. After upgrading from a report without this field, the first
+comparison skips the changed window format and retains the backlog comparison.
+
 Never bypass the privacy fence.
 Aggregate evidence stays in the owner's private
 `~/Library/Caches/RetraceProductChecks` directory. Keep those receipts and

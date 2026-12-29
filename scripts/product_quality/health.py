@@ -30,7 +30,7 @@ METRICS = (
     "recordings", "probable_quiet_pending", "other_pending", "needs_repair",
     "words", "quality_checked", "context_requested", "context_checked",
     "held_drafts", "words_awaiting_quality", "context_outstanding",
-    "quality_promoted", "context_promoted", "pending_without_words",
+    "quality_promoted", "context_promoted", "pending_without_words", "recorder_marked_blank",
 )
 TOTAL_BUDGET_SECONDS = 3.0
 SQL_LOCK_WAIT_SECONDS = 0.20
@@ -138,6 +138,7 @@ MAX(has_words AND status = 'needs_repair' AND pass = 1 AND
     instr(flags, ',first_pass_repair_pending_v1,') > 0)
 """
 
+# Count only groups matching the recorder's blank row shape within this scope.
 WINDOW_QUERY = f"""
 WITH scoped AS MATERIALIZED (
     SELECT id, source, start_time, end_time,
@@ -145,7 +146,16 @@ WITH scoped AS MATERIALIZED (
            transcript_status AS status,
            ({HAS_WORDS_SQL}) AS has_words,
            transcription_pass AS pass,
-           ',' || COALESCE(quality_flags, '') || ',' AS flags
+           ',' || COALESCE(quality_flags, '') || ',' AS flags,
+           CASE WHEN transcript_status COLLATE BINARY = 'transcribed'
+                     AND transcription_pass = 1 AND batch_audio_path IS NULL
+                     AND audio_variant COLLATE BINARY = 'raw'
+                     AND typeof(audio_path) = 'text' AND audio_path COLLATE BINARY != ''
+                     AND quality_flags COLLATE BINARY = 'verified_original_blank_v1'
+                     AND text COLLATE BINARY = ''
+                     AND typeof(start_time) = 'integer' AND typeof(end_time) = 'integer'
+                     AND end_time > start_time
+                THEN 1 ELSE 0 END AS blank_marker
     {WINDOW_SCOPE_SQL}
 ), recordings AS (
     SELECT source, MAX(start_time) AS latest,
@@ -160,7 +170,8 @@ WITH scoped AS MATERIALIZED (
            {QUALITY_CHECKED_SQL} AS quality_checked,
            {CONTEXT_REQUESTED_SQL} AS context_requested,
            {CONTEXT_CHECKED_SQL} AS context_checked,
-           {HELD_DRAFT_SQL} AS held_drafts
+           {HELD_DRAFT_SQL} AS held_drafts,
+           COUNT(*) = 1 AND MAX(blank_marker) AS recorder_marked_blank
     FROM scoped
     GROUP BY {RECORDING_GROUP_SQL}
 ), periods(label, since) AS (VALUES ('15m', :quarter), ('1h', :hour), ('24h', :day))
@@ -168,7 +179,8 @@ SELECT source, label, MAX(latest), MAX(saved_end), count(*), SUM(probable_quiet_
        SUM(other_pending), SUM(needs_repair), SUM(words), SUM(quality_checked),
        SUM(context_requested), SUM(context_checked), SUM(held_drafts),
        SUM(words AND NOT quality_checked), SUM(context_requested AND NOT context_checked),
-       SUM(quality_promoted), SUM(context_promoted), SUM(other_pending AND NOT words)
+       SUM(quality_promoted), SUM(context_promoted), SUM(other_pending AND NOT words),
+       SUM(recorder_marked_blank)
 FROM periods JOIN recordings ON latest >= since
 GROUP BY source, label
 """

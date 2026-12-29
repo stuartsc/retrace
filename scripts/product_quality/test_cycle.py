@@ -255,9 +255,11 @@ class CycleTests(unittest.TestCase):
 
     def test_fixed_windows_distinguish_checks_from_promotion_and_arrivals(self):
         first, second = review_samples()
+        for counts in first["sources"]["microphone"]["windows"].values():
+            counts["recorder_marked_blank"] = 3
         for counts in second["previous_review_windows"]["sources"]["microphone"].values():
             counts.update(quality_checked=4, words_awaiting_quality=1, context_checked=1,
-                          context_outstanding=0, quality_promoted=1)
+                          context_outstanding=0, quality_promoted=1, recorder_marked_blank=2)
         # The new rolling hour is empty. That alone cannot show completed reviews.
         self.observe(first, now=100.250)
         result = self.observe(second, now=120.750)
@@ -274,10 +276,35 @@ class CycleTests(unittest.TestCase):
             self.assertEqual(mic["context_checked"], 1)
             self.assertEqual(mic["quality_promoted"], 1)
             self.assertEqual(mic["context_promoted"], 0)
+            self.assertEqual(mic["recorder_marked_blank"], -1)
             self.assertFalse(any(change["net_change"]["system"][label].values()))
 
+    def test_previous_window_metric_shape_withholds_only_fixed_window_comparison(self):
+        first, second = review_samples()
+        for source in first["sources"].values():
+            for counts in source["windows"].values():
+                counts.pop("recorder_marked_blank")
+        second["sources"]["microphone"]["windows"]["1h"].update(
+            recordings=2, recorder_marked_blank=1, other_pending=1, pending_without_words=1,
+        )
+        self.observe(first, now=100.250)
+        result = self.observe(second, now=120.750)
+        self.assertIn("dated_backlog", result["comparison"])
+        self.assertNotIn("review_windows", result["comparison"])
+        self.assertIn("check_saved_draft_coverage", result["investigate"])
+        self.assertEqual(result["sample"]["sources"]["microphone"]["windows"]["1h"]["recorder_marked_blank"], 1)
+
+    def test_a_blank_group_cannot_supply_any_transcription_metric(self):
+        counts = dict.fromkeys(cycle.health.METRICS, 0)
+        counts.update(recordings=1, recorder_marked_blank=1)
+        self.assertTrue(cycle._valid_review_window(counts))
+        for metric in counts.keys() - {"recordings", "recorder_marked_blank"}:
+            with self.subTest(metric=metric):
+                self.assertFalse(cycle._valid_review_window({**counts, metric: 1}))
+
     def test_invalid_review_counts_do_not_invalidate_backlog_or_publish_a_delta(self):
-        for kind in ("stamp", "missing", "negative", "boolean", "excess", "request", "words", "nested", "unexpected"):
+        for kind in ("stamp", "missing", "negative", "boolean", "excess", "request", "words", "nested",
+                     "unexpected", "blank_and_words", "blank_and_waiting"):
             with self.subTest(kind=kind):
                 first, second = review_samples()
                 prior = first["sources"]["system"]["windows"]["15m"]
@@ -299,6 +326,10 @@ class CycleTests(unittest.TestCase):
                     day["words_awaiting_quality"] = 6
                 elif kind == "nested":
                     prior["recordings"] = 9
+                elif kind == "blank_and_words":
+                    day["recorder_marked_blank"] = 4
+                elif kind == "blank_and_waiting":
+                    day.update(recorder_marked_blank=3, probable_quiet_pending=6)
                 else:
                     prior["unexpected"] = "do not echo"
                 self.observe(first, now=100.250)
