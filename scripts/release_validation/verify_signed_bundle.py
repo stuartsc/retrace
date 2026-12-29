@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.30.2"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.30.3"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "8d76175a63267f25811692f617e6aaf3b8015c008b9fcf29e54d79e68b00228c"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "071c461e7ed76fd5bc253838859053c16e4ff4cd29148a6a81a65ba767fa0f73"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",
@@ -566,7 +566,9 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Storage/Audio/ExactAudioDecoder.swift",
     "UI/ViewModels/AppCoordinatorWrapper.swift",
     "UI/ViewModels/CompanionWorkspaceModel.swift",
+    "UI/ViewModels/ConversationReading.swift",
     "UI/ViewModels/LiveContextWorkspaceModel.swift",
+    "UI/ViewModels/LiveTranscriptProjection.swift",
     "UI/Views/Audio/TranscriptContentView.swift",
     "UI/Views/Dashboard/CompanionSpeakerView.swift",
     "UI/Views/Dashboard/ConversationReadingView.swift",
