@@ -6,6 +6,7 @@ import importlib.util
 import os
 import plistlib
 import py_compile
+import sqlite3
 import subprocess
 
 import stage_companion as release
@@ -78,6 +79,23 @@ class CompanionReleaseTests(TestCase):
             release.MANAGED_WORKER_PLIST_SHA256,
             "5cac7b295fc4cf0c5a2b280c8f3bfd960aafa9973a25fdac1df3adfa8a7bfd86",
         )
+        self.assertEqual(
+            release.MANAGED_TAIL_RECOVERY_PREDECESSOR,
+            "c7414786fe0ab65ed48e49540970bd559e9da14e66d9d5a4dd04cfde0c63ea95",
+        )
+        self.assertEqual(
+            release.MANAGED_TAIL_RECOVERY_AGENTS,
+            {
+                "receiver": (
+                    "serve",
+                    "5e5d54018d90bfdeb2d9e2577bbab20d8289c1e2539954bdb9305d7cc6edc388",
+                ),
+                "worker": (
+                    "worker",
+                    "063fdc8169a5f64c6ff7f6c2322759c06d9340d375c3a18e3099dafa2eb0e10e",
+                ),
+            },
+        )
 
     def test_pinned_predecessor_manifest_matches_retained_source(self):
         commit = "0e3f67699b14a1057de0a61bd4ff389f111fcd78"
@@ -95,6 +113,7 @@ class CompanionReleaseTests(TestCase):
         worker = release.stage(self.repo, self.output, worker_commit)
         tail_recovery = release.stage(self.repo, self.output, tail_recovery_commit)
         self.assertEqual(worker.name, release.MANAGED_WORKER_PREDECESSOR)
+        self.assertEqual(tail_recovery.name, release.MANAGED_TAIL_RECOVERY_PREDECESSOR)
         older = release.validate(worker)["files"]
         newer = release.validate(tail_recovery)["files"]
         self.assertEqual(older.keys(), newer.keys())
@@ -260,6 +279,63 @@ class CompanionReleaseTests(TestCase):
                 )
 
 
+class CompanionHandoffTests(TestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.service = Path(workspace.name).resolve()
+        data = self.service / "data"
+        data.mkdir(mode=0o700)
+        self.lock = data / ".inference.lock"
+        self.lock.touch(mode=0o600)
+        self.db = sqlite3.connect(data / "delivery.sqlite", isolation_level=None)
+        self.addCleanup(self.db.close)
+        (data / "delivery.sqlite").chmod(0o600)
+        self.db.executescript("""
+            PRAGMA application_id=1381253968;
+            PRAGMA user_version=2;
+            CREATE TABLE jobs(state TEXT);
+            CREATE TABLE execution_grants(job_id TEXT);
+            INSERT INTO jobs VALUES ('acknowledged');
+        """)
+
+    def test_forward_handoff_refuses_running_legacy_work_and_locks_out_another_handoff(self):
+        for state in ("running", "pending", "complete"):
+            self.db.execute("UPDATE jobs SET state=?", (state,))
+            with self.assertRaisesRegex(ValueError, "drained"), release.drained_service(self.service):
+                self.fail("A launch agent would be switched while a job remained")
+        self.db.execute("UPDATE jobs SET state='acknowledged'")
+        self.db.execute("INSERT INTO execution_grants VALUES ('abc')")
+        with self.assertRaisesRegex(ValueError, "drained"), release.drained_service(self.service):
+            self.fail("Lease survived the handoff")
+        self.db.execute("DELETE FROM execution_grants")
+        with release.drained_service(self.service):
+            with self.assertRaises(BlockingIOError), release.drained_service(self.service):
+                self.fail("Two switches acquired the sole worker lock")
+
+    def test_rollback_requires_new_owner_table_and_no_unjoined_group(self):
+        with self.assertRaisesRegex(ValueError, "owner"), release.drained_service(self.service, rollback=True):
+            self.fail("Missing proof was accepted")
+        self.db.execute("CREATE TABLE execution_owner(pgid INTEGER)")
+        self.db.execute("INSERT INTO execution_owner VALUES(123)")
+        for rollback in (False, True):
+            with self.assertRaisesRegex(ValueError, "owner"), release.drained_service(self.service, rollback=rollback):
+                self.fail("Would have launched a predecessor that ignores the owner record")
+        self.db.execute("DELETE FROM execution_owner")
+        with release.drained_service(self.service, rollback=True):
+            pass
+
+    def test_foreign_database_or_replaced_lock_is_never_a_drain_receipt(self):
+        self.db.execute("PRAGMA application_id=1")
+        with self.assertRaisesRegex(ValueError, "ledger"), release.drained_service(self.service):
+            self.fail("Foreign queue")
+        self.db.execute("PRAGMA application_id=1381253968")
+        self.lock.unlink()
+        self.lock.symlink_to(self.lock.with_name("delivery.sqlite"))
+        with self.assertRaises((ValueError, OSError)), release.drained_service(self.service):
+            self.fail("Replaced lock")
+
+
 class ManagedCompanionReleaseTests(TestCase):
     def setUp(self):
         scratch = TemporaryDirectory()
@@ -278,6 +354,11 @@ class ManagedCompanionReleaseTests(TestCase):
         self.companion_contract = "scripts/retrace_companion/contract.py"
         self.repair = "scripts/retrace_companion/repair.py"
         self.orchestration = "scripts/retrace_companion/worker.py"
+        self.queue = "scripts/retrace_companion/queue.py"
+        self.readiness = "scripts/audio_worker/readiness.py"
+        self.local_job = "scripts/retrace_companion/local_job.py"
+        self.execution = "scripts/retrace_companion/execution.py"
+        self.watchdog = "scripts/retrace_companion/lease_watchdog.py"
         self.files = {
             self.worker: b"# predecessor worker\n",
             self.lock: b"{}\n",
@@ -287,6 +368,11 @@ class ManagedCompanionReleaseTests(TestCase):
             "scripts/audio_worker/readiness.wav": b"synthetic audio",
             self.orchestration: b"# predecessor orchestration\n",
             self.repair: b"# predecessor repair\n",
+            self.queue: b"# predecessor queue\n",
+            self.readiness: b"# predecessor readiness\n",
+            self.local_job: b"# predecessor local job\n",
+            self.execution: b"# predecessor execution\n",
+            self.watchdog: b"# predecessor watchdog\n",
             "scripts/retrace_companion/worker_health.py": b"# predecessor health\n",
         }
         self.old = self.capsule(self.releases, self.files, installed=True)
@@ -336,6 +422,15 @@ class ManagedCompanionReleaseTests(TestCase):
             self.orchestration: b"# tail recovery orchestration\n",
             self.repair: b"# tail recovery repair\n",
         }
+        self.remote_speech_retry_changes = {
+            self.worker: b"# remote speech worker\n",
+            self.readiness: b"# remote speech readiness\n",
+            self.local_job: b"# remote speech local job\n",
+            self.execution: b"# remote speech execution\n",
+            self.watchdog: b"# remote speech watchdog\n",
+            self.orchestration: b"# unresolved exit cleanup\n",
+            self.queue: b"# cleanup queue guard\n",
+        }
 
     def directory(self, path):
         path.mkdir(parents=True, mode=0o700)
@@ -373,22 +468,41 @@ class ManagedCompanionReleaseTests(TestCase):
             installed=True,
         )
         worker_launchd = self.directory(self.launchd.parent / worker.name)
-        active = self.agents / "com.retrace.companion-worker.plist"
-        data = plistlib.loads(active.read_bytes())
-        data["ProgramArguments"][2] = str(worker / "launcher.py")
-        updated = plistlib.dumps(data)
-        proposed = worker_launchd / active.name
-        proposed.write_bytes(updated)
-        active.unlink()
-        active.symlink_to(proposed)
         for name, value in {
             "MANAGED_WORKER_PREDECESSOR": worker.name,
-            "MANAGED_WORKER_PLIST_SHA256": release.sha(updated),
+            "MANAGED_WORKER_PLIST_SHA256": self.point_agent_at_release("worker", worker_launchd),
         }.items():
             override = patch.object(release, name, value)
             override.start()
             self.addCleanup(override.stop)
         return worker
+
+    def configure_tail_recovery_predecessor(self):
+        predecessor = self.capsule(self.releases, self.tail_recovery_files, installed=True)
+        launchd = self.directory(self.launchd.parent / predecessor.name)
+        pins = {
+            suffix: (mode, self.point_agent_at_release(suffix, launchd))
+            for suffix, mode in (("receiver", "serve"), ("worker", "worker"))
+        }
+        for name, value in {
+            "MANAGED_TAIL_RECOVERY_PREDECESSOR": predecessor.name,
+            "MANAGED_TAIL_RECOVERY_AGENTS": pins,
+        }.items():
+            override = patch.object(release, name, value)
+            override.start()
+            self.addCleanup(override.stop)
+        return predecessor
+
+    def point_agent_at_release(self, suffix, launchd):
+        active = self.agents / f"com.retrace.companion-{suffix}.plist"
+        configuration = plistlib.loads(active.read_bytes())
+        configuration["ProgramArguments"][2] = str(self.releases / launchd.name / "launcher.py")
+        data = plistlib.dumps(configuration)
+        managed = launchd / active.name
+        managed.write_bytes(data)
+        active.unlink()
+        active.symlink_to(managed)
+        return release.sha(data)
 
     def cache(self, capsule, name):
         source = capsule / name
@@ -601,6 +715,79 @@ class ManagedCompanionReleaseTests(TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     self.prepare(candidate, worker.name)
                 self.assert_unpublished(worker)
+
+    def test_tail_recovery_predecessor_prepares_both_agents_without_changing_installed_pair(self):
+        predecessor = self.configure_tail_recovery_predecessor()
+        cache = self.cache(predecessor, self.execution)
+        cache_bytes = cache.read_bytes()
+        originals = {
+            agent: (agent.readlink(), agent.read_bytes()) for agent in self.agents.iterdir()
+        }
+        files = self.tail_recovery_files | self.remote_speech_retry_changes
+        candidate = self.capsule(self.output, files)
+        receipt = self.prepare(candidate, predecessor.name)
+        self.assertEqual(self.prepare(candidate, predecessor.name), receipt)
+        ready = self.releases / candidate.name
+        self.assertEqual(release.read_release(ready, installed=True)[1], files | {
+            "launcher.py": self.launcher,
+            "manifest.json": (candidate / "manifest.json").read_bytes(),
+        })
+        self.assertEqual(cache.read_bytes(), cache_bytes)
+        for agent, (link, original) in originals.items():
+            self.assertEqual(agent.readlink(), link)
+            self.assertEqual(agent.read_bytes(), original)
+            self.assertEqual((receipt / "original" / agent.name).read_bytes(), original)
+            expected = plistlib.loads(original)
+            expected["ProgramArguments"][2] = str(ready / "launcher.py")
+            self.assertEqual(
+                plistlib.loads((receipt / "proposed" / agent.name).read_bytes()), expected
+            )
+
+    def test_tail_recovery_predecessor_requires_exact_remote_retry_changes(self):
+        predecessor = self.configure_tail_recovery_predecessor()
+        complete = self.tail_recovery_files | self.remote_speech_retry_changes
+        for name in self.remote_speech_retry_changes:
+            with self.subTest(unchanged=name):
+                candidate = self.capsule(self.output, complete | {name: self.tail_recovery_files[name]})
+                with self.assertRaisesRegex(ValueError, "remote-speech retry changes"):
+                    self.prepare(candidate, predecessor.name)
+        for changes in ({self.lock: b"changed runtime"}, {self.server: b"changed server"},
+                        {"scripts/audio_worker/extra.py": b"unexpected module"}):
+            with self.subTest(extra=changes.keys()):
+                candidate = self.capsule(self.output, complete | changes)
+                with self.assertRaisesRegex(ValueError, "remote-speech retry changes"):
+                    self.prepare(candidate, predecessor.name)
+        candidate = self.capsule(
+            self.output, {name: data for name, data in complete.items() if name != self.lock}
+        )
+        with self.assertRaisesRegex(ValueError, "remote-speech retry changes"):
+            self.prepare(candidate, predecessor.name)
+        self.assert_unpublished(predecessor)
+
+    def test_tail_recovery_predecessor_rejects_agent_and_launcher_drift(self):
+        predecessor = self.configure_tail_recovery_predecessor()
+        candidate = self.capsule(
+            self.output, self.tail_recovery_files | self.remote_speech_retry_changes
+        )
+        for agent in self.agents.iterdir():
+            with self.subTest(agent=agent.name):
+                target = agent.readlink()
+                original = target.read_bytes()
+                target.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, "since the read-only inventory"):
+                    self.prepare(candidate, predecessor.name)
+                target.write_bytes(original)
+                agent.unlink()
+                agent.symlink_to(self.launchd / agent.name)
+                with self.assertRaisesRegex(ValueError, "Unexpected launch agent link"):
+                    self.prepare(candidate, predecessor.name)
+                agent.unlink()
+                agent.symlink_to(target)
+        launcher = predecessor / "launcher.py"
+        launcher.write_bytes(b"# changed launcher\n")
+        with self.assertRaisesRegex(ValueError, "differ"):
+            self.prepare(candidate, predecessor.name)
+        self.assert_unpublished(predecessor)
 
     def test_unknown_predecessor_and_provisional_candidate_are_refused(self):
         candidate = self.capsule(self.output, self.new_files)

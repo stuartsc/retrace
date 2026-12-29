@@ -1,6 +1,8 @@
 """Build a content-addressed companion release or prepare its two launch agents without starting them."""
 
 import argparse
+from contextlib import closing, contextmanager
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -10,6 +12,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -23,6 +26,7 @@ OLD_LAUNCHER = "ef91abf691dd34d008bc75f69da33344e9207ab1091dd30e12e80606b5a8e703
 MANAGED_PREDECESSOR = "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a"
 MANAGED_WORKER_PREDECESSOR = "889337dfe8aef8e6f5837b5016f132818254b4b45046389d6e291d3327160b63"
 MANAGED_WORKER_PLIST_SHA256 = "5cac7b295fc4cf0c5a2b280c8f3bfd960aafa9973a25fdac1df3adfa8a7bfd86"
+MANAGED_TAIL_RECOVERY_PREDECESSOR = "c7414786fe0ab65ed48e49540970bd559e9da14e66d9d5a4dd04cfde0c63ea95"
 AGENTS = {
     "receiver": (
         "serve",
@@ -43,6 +47,16 @@ MANAGED_AGENTS = {
         "b0deed36f63aa934c8224225e3250d5c8356c61a6711bd77c8e22c7d832a9dcf",
     ),
 }
+MANAGED_TAIL_RECOVERY_AGENTS = {
+    "receiver": (
+        "serve",
+        "5e5d54018d90bfdeb2d9e2577bbab20d8289c1e2539954bdb9305d7cc6edc388",
+    ),
+    "worker": (
+        "worker",
+        "063fdc8169a5f64c6ff7f6c2322759c06d9340d375c3a18e3099dafa2eb0e10e",
+    ),
+}
 WORKER_UPGRADE_FILES = {
     "scripts/audio_worker/outlook_backend.py",
     "scripts/retrace_companion/worker.py",
@@ -55,6 +69,15 @@ TAIL_RECOVERY_CONTRACTS = {
 TAIL_RECOVERY_FILES = TAIL_RECOVERY_CONTRACTS | {
     "scripts/retrace_companion/repair.py",
     "scripts/retrace_companion/worker.py",
+}
+REMOTE_SPEECH_RETRY_FILES = {
+    "scripts/audio_worker/outlook_backend.py",
+    "scripts/audio_worker/readiness.py",
+    "scripts/retrace_companion/local_job.py",
+    "scripts/retrace_companion/execution.py",
+    "scripts/retrace_companion/lease_watchdog.py",
+    "scripts/retrace_companion/worker.py",
+    "scripts/retrace_companion/queue.py",
 }
 WORKERS = ("audio_worker", "retrace_companion")
 RUNTIME_LOCK = "scripts/audio_worker/runtime-lock.json"
@@ -84,6 +107,43 @@ def private(directory):
         "Expected a user-owned private directory",
     )
     return directory
+
+
+@contextmanager
+def drained_service(service, *, rollback=False):
+    """After closing admission and stopping both agents, hold this through link changes."""
+    data = private(private(service) / "data")
+    lock, ledger = data / ".inference.lock", data / "delivery.sqlite"
+    for path in (lock, ledger):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+                "Unexpected companion ledger or lock")
+    fd = os.open(lock, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(os.path.samestat(os.fstat(fd), lock.lstat()), "Worker lock replaced")
+        identity = ledger.lstat()
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            require(db.execute("PRAGMA application_id").fetchone() == (1381253968,)
+                    and db.execute("PRAGMA user_version").fetchone() == (2,),
+                    "Unexpected companion ledger")
+            present = db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='execution_owner'"
+            ).fetchone()
+            require(present or not rollback, "Missing execution owner ledger")
+            require(not present or not db.execute("SELECT 1 FROM execution_owner LIMIT 1").fetchone(),
+                    "Outstanding execution owner")
+            require(not db.execute("SELECT 1 FROM jobs WHERE state IS NOT 'acknowledged' LIMIT 1").fetchone()
+                    and not db.execute("SELECT 1 FROM execution_grants LIMIT 1").fetchone(),
+                    "Companion work has not drained")
+        require(os.path.samestat(identity, ledger.lstat()) and os.path.samestat(os.fstat(fd), lock.lstat()),
+                "Companion ledger or lock replaced")
+        yield
+    finally:
+        os.close(fd)
 
 
 def package_file(path):
@@ -249,7 +309,11 @@ def read_release(capsule, *, allow_working=False, installed=False, verify_caches
     private(capsule)
     require(
         not verify_caches or (
-            installed and capsule.name in (MANAGED_PREDECESSOR, MANAGED_WORKER_PREDECESSOR)
+            installed and capsule.name in (
+                MANAGED_PREDECESSOR,
+                MANAGED_WORKER_PREDECESSOR,
+                MANAGED_TAIL_RECOVERY_PREDECESSOR,
+            )
         ),
         "Python caches require the pinned installed predecessor",
     )
@@ -393,7 +457,12 @@ def prepare_on_host(
 ):
     """Create a new release and save original/proposed service settings. Never touch the running service."""
     require(
-        predecessor in (OLD_RELEASE, MANAGED_PREDECESSOR, MANAGED_WORKER_PREDECESSOR),
+        predecessor in (
+            OLD_RELEASE,
+            MANAGED_PREDECESSOR,
+            MANAGED_WORKER_PREDECESSOR,
+            MANAGED_TAIL_RECOVERY_PREDECESSOR,
+        ),
         "Unknown companion release predecessor",
     )
     require(
@@ -410,6 +479,7 @@ def prepare_on_host(
     old = releases / predecessor
     managed = predecessor != OLD_RELEASE
     mixed = predecessor == MANAGED_WORKER_PREDECESSOR
+    tail_recovery = predecessor == MANAGED_TAIL_RECOVERY_PREDECESSOR
     agents = MANAGED_AGENTS if managed else AGENTS
     installed_releases = dict.fromkeys(agents, predecessor)
     scripts = manifest["files"]
@@ -442,6 +512,15 @@ def prepare_on_host(
             )
             installed_releases["receiver"] = MANAGED_PREDECESSOR
             agents = MANAGED_AGENTS | {"worker": ("worker", MANAGED_WORKER_PLIST_SHA256)}
+        elif tail_recovery:
+            # Ship the speech retry changes together with worker and queue
+            # handling for privacy cleanup when process exit is unresolved.
+            verify_package_changes(
+                old_scripts, scripts, REMOTE_SPEECH_RETRY_FILES,
+                required=REMOTE_SPEECH_RETRY_FILES,
+                detail="Unexpected companion remote-speech retry changes or incomplete upgrade",
+            )
+            agents = MANAGED_TAIL_RECOVERY_AGENTS
         else:
             verify_package_changes(
                 old_scripts, scripts, WORKER_UPGRADE_FILES,
@@ -486,7 +565,7 @@ def prepare_on_host(
             == [str(original_python), "-I", str(installed_launcher), mode],
             "Unexpected managed service configuration",
         )
-        if managed and not mixed and suffix == "receiver":
+        if predecessor == MANAGED_PREDECESSOR and suffix == "receiver":
             # Worker-only rollout. Preserve the receiver link, arguments and
             # exact bytes so a manual rollback doesn't restart ingestion.
             identities[target.name] = (original, original)
@@ -549,7 +628,12 @@ def main():
     prepare.add_argument("--expect", required=True)
     prepare.add_argument(
         "--predecessor",
-        choices=(OLD_RELEASE, MANAGED_PREDECESSOR, MANAGED_WORKER_PREDECESSOR),
+        choices=(
+            OLD_RELEASE,
+            MANAGED_PREDECESSOR,
+            MANAGED_WORKER_PREDECESSOR,
+            MANAGED_TAIL_RECOVERY_PREDECESSOR,
+        ),
         default=OLD_RELEASE,
         help="Release whose worker launch agent is currently installed",
     )
