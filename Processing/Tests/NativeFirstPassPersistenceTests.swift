@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 import XCTest
-import Database
+@testable import Database
 import Shared
 @testable import Storage
 @testable import Processing
@@ -352,18 +352,55 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
 
     func testNativeDraftPublishesWithoutWhisperModelOrGovernorGrant() async throws {
         let governor = NativeReuseGovernor()
+        let fence = NativeMutationFence()
         let run = await start(cpu: MockTranscriptionService(), governor: governor, provider: { batch in
-            .init(batch: batch, text: "Draft words remain available without a CPU model.")
+            NativeFirstPassText(batch: batch, text: "Draft words remain available without a CPU model.")
+                .admitted(by: fence)
         })
         run.continuation.yield(sample())
         try await wait { ((try? await self.queries.getOldestRepairBatch()) != nil) }
         let matches = try await queries.searchTranscriptions(query: "available")
         XCTAssertEqual(matches.count, 1)
         XCTAssertEqual(matches.first?.transcriptStatus, "needs_repair")
+        fence.invalidate()
         let releases = await governor.releases
         XCTAssertEqual(releases, 0, "Native publication is not an expensive inference job")
         await stop(run)
     }
+
+    #if DEBUG
+    func testMicrophoneGrantRevokedAfterNativeUpdateRollsBackWordsAndPreservesRecording() async throws {
+        let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativeReuseProbe()
+        let fence = NativeMutationFence()
+        let reachedCommit = expectation(description: "SQLite has staged the draft")
+        await queries.setPendingTransactionWillCommitForTesting {
+            fence.invalidate()
+            reachedCommit.fulfill()
+        }
+        let run = await start(cpu: cpu, governor: governor, provider: { batch in
+            await probe.receive(batch)
+            return NativeFirstPassText(batch: batch, text: "Revokednative fixture.")
+                .admitted(by: fence)
+        })
+        run.continuation.yield(sample())
+        await fulfillment(of: [reachedCommit], timeout: 6)
+        await queries.setPendingTransactionWillCommitForTesting(nil)
+        await stop(run)
+        let savedProof = await probe.batch
+        let proof = try XCTUnwrap(savedProof)
+        try await reopenDatabase()
+        let pending = try await queries.getUntranscribedBatchCount()
+        let repair = try await queries.getOldestRepairBatch()
+        let hits = try await queries.searchTranscriptions(query: "Revokednative")
+        XCTAssertEqual(pending, 1)
+        XCTAssertNil(repair)
+        XCTAssertTrue(hits.isEmpty)
+        let decoded = try AudioFileDecoder.decodeToPCM(fileURL: root.appendingPathComponent(proof.relativePath))
+        XCTAssertEqual(decoded.data.count, Int(proof.frameCount) * 2)
+        let calls = await cpu.calls
+        XCTAssertEqual(calls, 0)
+    }
+    #endif
 
     func testHeldNativePublicationCannotBlockLaterCaptureWrites() async throws {
         let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativeReuseProbe()

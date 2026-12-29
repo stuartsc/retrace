@@ -110,12 +110,14 @@ public actor AudioTranscriptionQueries {
         detectedLanguage: String?, audioVariant: String, qualityFlags: String?,
         cancellation: BackgroundProcessingCancellation? = nil,
         verifiedExcerptMedia: UntranscribedBatch.VerifiedMedia? = nil,
-        nativeSpeechRanges: [Range<Int64>] = []
+        nativeSpeechRanges: [Range<Int64>] = [],
+        nativePublicationGrant: NativeFirstPassGrant? = nil
     ) throws -> Bool {
         // A failed decode did not examine the full recording. The manager's
         // ordinary failure backoff retains the exact row and audio for retry.
         if batch.windowedExcerpt != nil, transcriptStatus == "decode_failed" { return false }
-        let committed = try mutatePendingRawBatch(batch, cancellation: cancellation, verifiedExcerptMedia: verifiedExcerptMedia) {
+        let committed = try mutatePendingRawBatch(batch, cancellation: cancellation,
+                verifiedExcerptMedia: verifiedExcerptMedia, nativePublicationGrant: nativePublicationGrant) {
             if let excerpt = batch.windowedExcerpt, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // A blank raw attempt can still require normal enhanced repair.
                 // Once quality finishes without words, retain the partial text
@@ -198,6 +200,7 @@ public actor AudioTranscriptionQueries {
     private func mutatePendingRawBatch(_ batch: UntranscribedBatch,
         cancellation: BackgroundProcessingCancellation?, excerpt: WindowedRecordingExcerpt? = nil,
         verifiedExcerptMedia: UntranscribedBatch.VerifiedMedia? = nil,
+        nativePublicationGrant: NativeFirstPassGrant? = nil,
         mediaIsCurrent: () -> Bool = { true }, operation: () throws -> Void) throws -> Bool {
         func checkCancellation() throws {
             try Task.checkCancellation()
@@ -233,8 +236,13 @@ public actor AudioTranscriptionQueries {
         if let excerpt {
             guard mediaIsCurrent() else { return false }
             try excerpt.withPublicationAdmission { try executeStatement("COMMIT;") }
+        } else if let nativePublicationGrant {
+            // A finished recogniser result can outlive its source. Join the
+            // commit only, never the AAC decode or any SQLite writer wait.
+            try nativePublicationGrant.withPublicationAdmission { try executeStatement("COMMIT;") }
+        } else {
+            try executeStatement("COMMIT;")
         }
-        else { try executeStatement("COMMIT;") }
         committed = true
         return true
     }

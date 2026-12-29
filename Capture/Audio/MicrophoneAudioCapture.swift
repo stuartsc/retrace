@@ -208,12 +208,14 @@ public actor MicrophoneAudioCapture {
     }
 
     private func detachCurrentInput() async {
+        let previous = delegate
+        previous?.closeRouteAdmission()
         selectedInput = nil
         observation?.events.setInputUID(nil)
-        let previous = delegate
         // Keep the delegate reachable so stop can revoke it while the queue drains.
         await hardware.detach()
         previous?.finish()
+        await previous?.joinRoutePublications()
         delegate = nil
     }
 
@@ -249,6 +251,7 @@ public actor MicrophoneAudioCapture {
     private func finishStoppingCapture(stopID: UUID) async {
         await hardware.stopRunning()
         delegate?.finish()
+        await delegate?.joinRoutePublications()
         audioContinuation?.finish()
         audioContinuation = nil
         _audioStream = nil
@@ -297,6 +300,7 @@ public actor MicrophoneAudioCapture {
 // MARK: - AVCaptureAudioDataOutput Delegate
 
 final class MicAudioDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let routeAdmission: NativeMutationFence
     private let packets: ClockedAudioPacketConverter
     private let stateLock = NSLock()
     private var isFinished = false
@@ -307,8 +311,11 @@ final class MicAudioDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDele
     init(continuation: AsyncStream<CapturedAudio>.Continuation, formatConverter: AudioFormatConverter,
          recordingGeneration: UUID = UUID(), losses: AudioCaptureLossLog? = nil,
          initialBoundary: AudioCaptureBoundary = .started) {
+        let routeAdmission = NativeMutationFence()
+        self.routeAdmission = routeAdmission
         packets = ClockedAudioPacketConverter(source: .microphone, generation: recordingGeneration,
-            converter: formatConverter, continuation: continuation, losses: losses)
+            converter: formatConverter, continuation: continuation, losses: losses,
+            microphoneRouteAdmission: routeAdmission)
         packets.discard(after: initialBoundary)
         super.init()
     }
@@ -327,13 +334,29 @@ final class MicAudioDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         packets.receive(sampleBuffer, receivedAt: receivedAt, host: host)
     }
 
+    func closeRouteAdmission() { routeAdmission.closeAdmission() }
+
+    /// The owner closes admission before native teardown and joins outside the sample lock.
+    func joinRoutePublications() async {
+        let fence = routeAdmission
+        guard fence.hasJoinedOperations else { return }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                fence.invalidate()
+                continuation.resume()
+            }
+        }
+    }
+
     func stopAcceptingSamples() {
+        closeRouteAdmission()
         stateLock.lock()
         acceptsSamples = false
         stateLock.unlock()
     }
 
     func finish() {
+        closeRouteAdmission()
         stateLock.lock()
         defer { stateLock.unlock() }
         guard !isFinished else { return }

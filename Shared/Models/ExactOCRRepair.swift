@@ -8,9 +8,33 @@ public final class NativeMutationFence: @unchecked Sendable {
     private var joinedOperations = 0
     private let expiresAt: Date?
     private let clock: @Sendable () -> Date
+    private let requiredAdmission: NativeMutationFence?
     public init(expiresAt: Date? = nil, clock: @escaping @Sendable () -> Date = { Date() }) {
         self.expiresAt = expiresAt; self.clock = clock
+        requiredAdmission = nil
     }
+
+    /// A preview interval may end before its hardware route does. Closing
+    /// this interval never closes the route. A detached route, however, must
+    /// reject the interval's future reservations and join its active commits.
+    public init(requiring route: NativeMutationFence?) {
+        expiresAt = nil
+        clock = { Date() }
+        requiredAdmission = route
+    }
+
+    /// Close new reservations while replacing the authority under its owner's
+    /// lock. The owner must then call invalidate() outside that lock to join
+    /// previously admitted commits. Closing alone does not prove quiescence.
+    public func closeAdmission() {
+        lock.withLock { valid = false }
+    }
+
+    /// Once admission is closed the count can only decrease.
+    public var hasJoinedOperations: Bool {
+        lock.withLock { joinedOperations > 0 }
+    }
+
     public func invalidate() {
         lock.lock()
         valid = false
@@ -33,6 +57,7 @@ public final class NativeMutationFence: @unchecked Sendable {
                 if joinedOperations == 0 { lock.broadcast() }
             }
         }
+        if let requiredAdmission { return try requiredAdmission.withJoinedAdmission(operation) }
         return try operation()
     }
     /// Checks only the immutable deadline, not mutation authority. Safe to repeat while
@@ -45,6 +70,7 @@ public final class NativeMutationFence: @unchecked Sendable {
         guard valid else { throw CancellationError() }
         try checkDeadline()
         try Task.checkCancellation()
+        if let requiredAdmission { return try requiredAdmission.withJoinedAdmission(operation) }
         return try operation()
     }
 }

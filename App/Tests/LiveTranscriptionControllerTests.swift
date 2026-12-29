@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 import Shared
 @testable import App
+@testable import Database
 
 final class LiveTranscriptionControllerTests: XCTestCase {
     func testDisabledCandidateStartsNoRecognizerAndSystemPacketsAreIgnored() async throws {
@@ -204,6 +205,306 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         await owner.close()
     }
 
+    func testAcknowledgedMicrophoneWindowSurvivesThermalAndSustainedHostPressure() async throws {
+        for hot in [true, false] {
+            let pressure = DraftPressureFixture(), recognizer = DraftFixtureRecognizer(finalizesFirstPacket: true)
+            let owner = LiveTranscriptionController(underPressure: { await pressure.hot },
+                cpuUsage: { await pressure.usage }, sourceIdleTimeout: .seconds(30), changed: {}, makeRecognizer: { recognizer })
+            await owner.setNativeFirstPassEnabled(true)
+            await owner.setEnabled(true)
+            await owner.setRecording(true)
+            let (identity, batch, unacknowledged) = try await offerFirstPassPackets(to: owner)
+            let before = try await owner.firstPass(for: batch)
+            XCTAssertEqual(before?.text, "corrected draft")
+
+            for time in 1...11 {
+                await pressure.update(time: Double(time), busy: !hot, hot: hot)
+                await owner.checkConditions()
+            }
+            let suspended = await owner.snapshot()
+            let running = await recognizer.running
+            XCTAssertEqual(suspended.state, .resourcePressure)
+            XCTAssertTrue(suspended.spans.isEmpty)
+            XCTAssertFalse(running)
+            XCTAssertTrue(owner.input.needsPackets)
+            owner.input.offer(packet(start: 320, continuing: identity))
+            let retained = try await owner.firstPass(for: batch)
+            XCTAssertEqual(retained?.text, "corrected draft")
+            XCTAssertEqual(retained?.recognisedRanges, [0..<160])
+            XCTAssertTrue(retained?.publicationFence === before?.publicationFence)
+            let partial = try await owner.firstPass(for: unacknowledged)
+            let requests = await recognizer.finalizationRequests
+            XCTAssertNil(partial)
+            XCTAssertEqual(requests, 0)
+
+            await pressure.update(time: 12, busy: false)
+            await owner.checkConditions()
+            try await wait { await owner.snapshot().state == .listening }
+            XCTAssertTrue(owner.input.needsPackets)
+            let restored = try await owner.firstPass(for: batch)
+            XCTAssertEqual(restored?.text, "corrected draft")
+            await owner.setRecording(false)
+            let paused = try await owner.firstPass(for: batch)
+            XCTAssertNil(paused)
+            let fence = try XCTUnwrap(restored?.publicationFence)
+            XCTAssertThrowsError(try fence.withAdmission { true })
+            await owner.close()
+        }
+    }
+
+    func testPlaybackPermissionAndOptOutRevokeDraftEvenAfterLookup() async throws {
+        for revokeOutput in [true, false] {
+            let permission = NativeMutationFence()
+            let recognizer = DraftFixtureRecognizer(finalizesFirstPacket: true)
+            let live = LiveTranscriptionController(sourceIdleTimeout: .seconds(30), changed: {},
+                makeSystemRecognizer: { recognizer }, makeRecognizer: { DraftFixtureRecognizer() })
+            await live.setNativeFirstPassEnabled(true)
+            await live.setSystemAudioEnabled(true)
+            await live.setEnabled(true)
+            await live.setRecording(true)
+            try await wait { await live.snapshot().sources[.system]?.state == .listening }
+            let first = packet(source: .system, route: permission)
+            let identity = try XCTUnwrap(first.sampleIdentity)
+            live.input.offer(first)
+            live.input.offer(packet(source: .system, start: 160, continuing: identity, route: permission))
+            try await wait { await live.snapshot().sources[.system]?.spans.contains { $0.startSample == 160 } == true }
+            let batch = try firstPassBatch(first, rowID: 2)
+            let result = try await live.firstPass(for: batch)
+            let grant = try XCTUnwrap(result?.publicationGrant)
+            XCTAssertEqual(result?.text, "corrected draft")
+            XCTAssertTrue(try grant.withPublicationAdmission { true })
+            if revokeOutput { permission.invalidate() }
+            else { await live.setNativeFirstPassEnabled(false) }
+            XCTAssertThrowsError(try grant.withPublicationAdmission { true })
+            let after = try await live.firstPass(for: batch)
+            XCTAssertNil(after)
+            let mic = await live.snapshot().sources[.microphone]?.state
+            XCTAssertEqual(mic, .listening)
+            await live.close()
+        }
+    }
+
+    func testResumingBeforeNextIdleCheckCannotReviveOldInputOrLookback() async throws {
+        for subscribed in [false, true] {
+            let input = LiveDraftPacketQueue(source: .microphone, sourceIdleTimeout: .milliseconds(30))
+            input.watch()
+            let subscription = subscribed ? input.install() : nil
+            let first = packet(), identity = try XCTUnwrap(first.sampleIdentity)
+            input.offer(first)
+            let previous = try XCTUnwrap(input.firstPassAdmission(for: identity))
+            try await Task.sleep(for: .milliseconds(60))
+            let resumed = packet(start: 160, continuing: identity)
+            let resumedRange = try XCTUnwrap(resumed.sampleIdentity)
+            input.offer(resumed)
+            XCTAssertThrowsError(try previous.withAdmission { true })
+            XCTAssertNil(input.firstPassAdmission(for: identity))
+            XCTAssertEqual(input.didDrop, subscribed)
+            withExtendedLifetime(subscription) {}
+            var successor = input.install().makeAsyncIterator()
+            input.stop(watch: true, preservingFirstPass: true)
+            let prefix = await successor.next()
+            XCTAssertEqual(prefix?.sampleIdentity, resumedRange)
+            XCTAssertNil(input.firstPassAdmission(for: identity))
+            XCTAssertNotNil(input.firstPassAdmission(for: resumedRange))
+            input.stop()
+        }
+    }
+
+    func testIdleSubscriberDoesNotReplayExpiredLookbackOrDropFreshInput() async throws {
+        let input = LiveDraftPacketQueue(source: .system, sourceIdleTimeout: .milliseconds(30))
+        input.watch()
+        let permission = NativeMutationFence()
+        let first = packet(source: .system, route: permission)
+        let old = try XCTUnwrap(first.sampleIdentity)
+        input.offer(first)
+        let grant = try XCTUnwrap(input.firstPassAdmission(for: old))
+        try await Task.sleep(for: .milliseconds(60))
+        let stream = input.install()
+        XCTAssertThrowsError(try grant.withAdmission { true })
+        let fresh = packet(source: .system, start: 160, continuing: old, route: permission)
+        input.offer(fresh)
+        XCTAssertFalse(input.didDrop)
+        input.stop()
+        var received: [LiveAudioSampleIdentity] = []
+        for await value in stream {
+            received.append(try XCTUnwrap(value.sampleIdentity))
+        }
+        XCTAssertEqual(received, [try XCTUnwrap(fresh.sampleIdentity)])
+    }
+
+    func testOnePacketAfterIdleRestartsAnalyserWithoutWaitingForAnotherPacket() async throws {
+        let recognizer = DraftFixtureRecognizer()
+        let owner = LiveTranscriptionController(sourceIdleTimeout: .milliseconds(160), changed: {},
+            makeRecognizer: { recognizer })
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        try await wait { await owner.snapshot().state == .listening }
+        let first = packet(), identity = try XCTUnwrap(first.sampleIdentity)
+        owner.input.offer(first)
+        try await wait { await owner.snapshot().spans.first?.startSample == 0 }
+        try await Task.sleep(for: .milliseconds(200))
+        owner.input.offer(packet(start: 160, continuing: identity))
+        try await wait { await owner.snapshot().spans.map(\.startSample) == [160] }
+        let starts = await recognizer.starts
+        XCTAssertEqual(starts, 2)
+        await owner.close()
+    }
+
+    func testPhysicalDetachWithoutAnotherPacketClosesTheIssuedMicrophoneGrant() async throws {
+        let route = NativeMutationFence()
+        let recognizer = DraftFixtureRecognizer(finalizesFirstPacket: true)
+        let live = LiveTranscriptionController(changed: {}, makeRecognizer: { recognizer })
+        await live.setNativeFirstPassEnabled(true)
+        await live.setEnabled(true)
+        await live.setRecording(true)
+        let (_, proof, _) = try await offerFirstPassPackets(to: live, route: route)
+        let candidate = try await live.firstPass(for: proof)
+        let grant = try XCTUnwrap(candidate?.publicationGrant)
+        XCTAssertTrue(try grant.withPublicationAdmission { true })
+        route.invalidate()
+        XCTAssertThrowsError(try grant.withPublicationAdmission { true })
+        let later = try await live.firstPass(for: proof)
+        XCTAssertNil(later)
+        await live.close()
+    }
+
+    #if DEBUG
+    func testSessionPauseRevokesHeldDraftBeforeDrainingOriginalAudio() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let settings = ContextDatabase(databasePath: directory.appendingPathComponent("context.db").path, nativeStoreID: UUID())
+        try await settings.initialize()
+        let database = DatabaseManager(databasePath: directory.appendingPathComponent("native.db").path)
+        try await database.initialize()
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let recognizer = DraftFixtureRecognizer(finalizesFirstPacket: true)
+        let live = LiveTranscriptionController(sourceIdleTimeout: .seconds(30), changed: {}, makeRecognizer: { recognizer })
+        await live.setNativeFirstPassEnabled(true)
+        await live.setEnabled(true)
+        let drain = DispatchSemaphore(value: 0)
+        let session = AudioSessionOwner(store: settings, baseConfig: .init(microphoneEnabled: true, systemAudioEnabled: false),
+            pipeline: .init(start: { _ in await live.setRecording(true) },
+                stopAndDrain: { drain.signal() },
+                runtime: { .init(microphone: .init(.paused), systemAudio: .init(.disabled)) },
+                revokeMarkers: { await ServiceContainer.pauseAudioRecognition(live: live, markers: nil) },
+                setMicrophoneAllowed: { _ in }))
+        try await session.setRecordingRequested(true)
+        XCTAssertEqual(drain.wait(timeout: .now()), .success, "Initial session setup drains any previous input")
+        let (_, batch, _) = try await offerFirstPassPackets(to: live)
+        let captured = try await live.firstPass(for: batch)
+        let grant = try XCTUnwrap(captured?.publicationGrant)
+        let start = batch.range.source.approximateOrigin
+        let id = try await queries.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(0.01),
+            source: .microphone, audioPath: batch.relativePath, audioSize: 320)
+        XCTAssertEqual(id, batch.rawBatchID)
+        let value = try await queries.getOldestUntranscribedBatch()
+        let row = try XCTUnwrap(value)
+        let staged = expectation(description: "The pending draft has reached SQLite before commit")
+        await queries.setPendingTransactionWillCommitForTesting {
+            staged.fulfill()
+            XCTAssertEqual(drain.wait(timeout: .now() + 5), .success)
+        }
+        let update = Task {
+            try await queries.updatePendingRawBatchOutcome(row, text: "Heldnative draft", transcriptStatus: "needs_repair",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.nativeFirstPassPending,
+                nativePublicationGrant: grant)
+        }
+        await fulfillment(of: [staged], timeout: 5)
+        try await session.setRecordingRequested(false)
+        do {
+            _ = try await update.value
+            XCTFail("An already paused recording must not publish the draft")
+        } catch is CancellationError {}
+        let pending = try await queries.getOldestUntranscribedBatch()
+        XCTAssertEqual(pending?.id, id)
+        let matches = try await queries.searchTranscriptions(query: "Heldnative")
+        XCTAssertTrue(matches.isEmpty)
+        try await session.close()
+        await live.close()
+        try await database.close()
+        try await settings.close()
+    }
+    #endif
+
+    func testThermalPauseRevokesAcknowledgedMicrophoneCoverageOnGapOrRouteChange() async throws {
+        for changesRoute in [false, true] {
+            let pressure = DraftPressureFixture(), recognizer = DraftFixtureRecognizer(finalizesFirstPacket: true)
+            let owner = LiveTranscriptionController(underPressure: { await pressure.hot },
+                sourceIdleTimeout: .seconds(30), changed: {}, makeRecognizer: { recognizer })
+            await owner.setNativeFirstPassEnabled(true)
+            await owner.setEnabled(true)
+            await owner.setRecording(true)
+            let (identity, batch, _) = try await offerFirstPassPackets(to: owner)
+            await pressure.update(time: 1, busy: false, hot: true)
+            await owner.checkConditions()
+            let retained = try await owner.firstPass(for: batch)
+            let fence = try XCTUnwrap(retained?.publicationFence)
+            owner.input.offer(changesRoute ? packet() : packet(start: 480, continuing: identity))
+            let revoked = try await owner.firstPass(for: batch)
+            XCTAssertNil(revoked)
+            XCTAssertThrowsError(try fence.withAdmission { true })
+            await owner.checkConditions()
+            XCTAssertFalse(owner.input.needsPackets)
+            await owner.close()
+        }
+    }
+
+    func testThermalPauseExpiresAcknowledgedMicrophoneCoverageWhenInputStops() async throws {
+        let pressure = DraftPressureFixture(), recognizer = DraftFixtureRecognizer(finalizesFirstPacket: true)
+        let owner = LiveTranscriptionController(underPressure: { await pressure.hot }, sourceIdleTimeout: .seconds(1),
+            changed: {}, makeRecognizer: { recognizer })
+        await owner.setNativeFirstPassEnabled(true)
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        let (_, batch, _) = try await offerFirstPassPackets(to: owner)
+        await pressure.update(time: 1, busy: false, hot: true)
+        await owner.checkConditions()
+        let retained = try await owner.firstPass(for: batch)
+        let fence = try XCTUnwrap(retained?.publicationFence)
+        let grant = try XCTUnwrap(retained?.publicationGrant)
+        XCTAssertTrue(try grant.withPublicationAdmission { true })
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertThrowsError(try grant.withPublicationAdmission { true })
+        let expired = try await owner.firstPass(for: batch)
+        XCTAssertNil(expired)
+        XCTAssertThrowsError(try fence.withAdmission { true })
+        XCTAssertFalse(owner.input.needsPackets)
+        await owner.close()
+    }
+
+    func testFirstPassOptOutAndMicrophonePrivacyRevokeAlreadyReturnedCoverage() async throws {
+        for changesPrivacy in [false, true] {
+            let pressure = DraftPressureFixture(), recognizer = DraftFixtureRecognizer(finalizesFirstPacket: true)
+            let owner = LiveTranscriptionController(underPressure: { await pressure.hot },
+                sourceIdleTimeout: .seconds(30), changed: {}, makeRecognizer: { recognizer })
+            await owner.setNativeFirstPassEnabled(true)
+            await owner.setEnabled(true)
+            await owner.setRecording(true)
+            let (_, batch, _) = try await offerFirstPassPackets(to: owner)
+            await pressure.update(time: 1, busy: false, hot: true)
+            await owner.checkConditions()
+            let retained = try await owner.firstPass(for: batch)
+            let fence = try XCTUnwrap(retained?.publicationFence)
+            if changesPrivacy { await owner.setMicrophoneEnabled(false) }
+            else { await owner.setNativeFirstPassEnabled(false) }
+            let revoked = try await owner.firstPass(for: batch)
+            XCTAssertNil(revoked)
+            XCTAssertThrowsError(try fence.withAdmission { true })
+            XCTAssertFalse(owner.input.needsPackets)
+            await pressure.update(time: 2, busy: false)
+            if changesPrivacy { await owner.setMicrophoneEnabled(true) }
+            else { await owner.setNativeFirstPassEnabled(true) }
+            let (_, fresh, _) = try await offerFirstPassPackets(to: owner)
+            let restored = try await owner.firstPass(for: fresh)
+            XCTAssertEqual(restored?.text, "corrected draft")
+            let old = try await owner.firstPass(for: batch)
+            XCTAssertNil(old)
+            await owner.close()
+        }
+    }
+
     func testBoundedInputOverflowTerminatesCoverageInsteadOfJoiningDistantSamples() async {
         let input = LiveDraftPacketQueue(source: .microphone)
         let stream = input.install()
@@ -212,6 +513,98 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         var count = 0
         for await _ in stream { count += 1 }
         XCTAssertEqual(count, LiveDraftPacketQueue.packetLimit)
+    }
+
+    func testBoundedInputOverflowRevokesAlreadyReturnedMicrophoneGrant() async throws {
+        let input = LiveDraftPacketQueue(source: .microphone)
+        let stream = input.install()
+        let first = packet(), identity = try XCTUnwrap(first.sampleIdentity)
+        input.offer(first)
+        let fence = try XCTUnwrap(input.firstPassAdmission(for: identity))
+        for i in 1...LiveDraftPacketQueue.packetLimit {
+            input.offer(packet(start: Int64(i) * 160, continuing: identity))
+        }
+        XCTAssertTrue(input.didDrop)
+        XCTAssertNil(input.firstPassAdmission(for: identity))
+        XCTAssertThrowsError(try fence.withAdmission { true })
+        for await _ in stream {}
+    }
+
+    func testRouteChangeDoesNotWaitForCommitButConcurrentLifecycleStopsJoinIt() async throws {
+        try await assertConcurrentStop(windowed: false)
+    }
+
+    func testWindowedRouteChangeDoesNotBlockPacketsOnAnAdmittedCommit() async throws {
+        try await assertConcurrentStop(windowed: true)
+    }
+
+    func testLateWindowAndMicrophonePreviewCannotSurvivePhysicalDetachment() throws {
+        let input = LiveDraftPacketQueue(source: .microphone)
+        let route = NativeMutationFence()
+        let stream = input.install(savesWindows: true)
+        defer { input.stop(); withExtendedLifetime(stream) {} }
+        let first = packet(route: route), id = try XCTUnwrap(first.sampleIdentity)
+        input.offer(first)
+        let lane = try XCTUnwrap(input.windowAdmission(id, samples: 0..<160, output: nil))
+        XCTAssertTrue(input.mayPublish(generation: id.recordingGeneration, continuity: id.continuityID))
+        XCTAssertTrue(try lane.withJoinedAdmission { true })
+        route.invalidate()
+        XCTAssertFalse(input.mayPublish(generation: id.recordingGeneration, continuity: id.continuityID))
+        XCTAssertThrowsError(try lane.withJoinedAdmission { true })
+        XCTAssertNil(input.windowAdmission(id, samples: 0..<160, output: nil))
+    }
+
+    private func assertConcurrentStop(windowed: Bool) async throws {
+        let input = LiveDraftPacketQueue(source: .microphone)
+        let stream = input.install(savesWindows: windowed)
+        defer { withExtendedLifetime(stream) {} }
+        let first = packet(), identity = try XCTUnwrap(first.sampleIdentity)
+        input.offer(first)
+        let fence = try XCTUnwrap(windowed
+            ? input.windowAdmission(identity, samples: 0..<160, output: nil)
+            : input.firstPassAdmission(for: identity))
+        let entered = expectation(description: "Publication reserved before input changes")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let publishing = Task.detached {
+            try fence.withJoinedAdmission {
+                entered.fulfill()
+                return release.wait(timeout: .now() + 3) == .success
+            }
+        }
+        await fulfillment(of: [entered], timeout: 1)
+
+        let next = packet(), nextIdentity = try XCTUnwrap(next.sampleIdentity), finished = DraftAttemptCounter()
+        let replaceRoute = Task.detached {
+            input.offer(next)
+            _ = finished.next()
+        }
+        try await wait { finished.count == 1 }
+        XCTAssertThrowsError(try fence.withJoinedAdmission { true })
+        XCTAssertNil(input.firstPassAdmission(for: identity))
+        XCTAssertNotNil(input.firstPassAdmission(for: nextIdentity))
+
+        let stopped = DraftAttemptCounter(), stopping = DraftAttemptCounter()
+        let stop = Task.detached {
+            _ = stopping.next()
+            input.stop()
+            _ = stopped.next()
+        }
+        let alsoStop = Task.detached {
+            _ = stopping.next()
+            input.stop()
+            _ = stopped.next()
+        }
+        try await wait { stopping.count == 2 && !input.needsPackets }
+        XCTAssertEqual(stopped.count, 0, "The lifecycle stops must join the already admitted commit")
+        XCTAssertNil(input.firstPassAdmission(for: nextIdentity))
+        release.signal()
+        let joined = try await publishing.value
+        XCTAssertTrue(joined)
+        await replaceRoute.value
+        await stop.value
+        await alsoStop.value
+        XCTAssertEqual(stopped.count, 2)
     }
 
     func testPreviewSubscriptionPreservesOneSecondBurstInOrder() async {
@@ -242,13 +635,36 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         XCTFail("Draft state did not settle")
     }
 
-    private func packet(source: AudioSource = .microphone) -> CapturedAudio {
-        let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
-            startSample: 0, sampleCount: 160, sampleRate: 16_000, approximateOrigin: Date())
+    private func offerFirstPassPackets(to owner: LiveTranscriptionController, route: NativeMutationFence? = nil) async throws
+        -> (LiveAudioSampleIdentity, NativeFirstPassBatch, NativeFirstPassBatch) {
+        try await wait { await owner.snapshot().state == .listening }
+        let first = packet(route: route), identity = try XCTUnwrap(first.sampleIdentity)
+        let second = packet(start: 160, continuing: identity, route: route)
+        owner.input.offer(first)
+        owner.input.offer(second)
+        // The second update is observed after the ordered acknowledgement of the first.
+        try await wait { await owner.snapshot().spans.contains { $0.startSample == 160 } }
+        return (identity, try firstPassBatch(first, rowID: 1), try firstPassBatch(second, rowID: 2))
+    }
+
+    private func firstPassBatch(_ audio: CapturedAudio, rowID: Int64) throws -> NativeFirstPassBatch {
+        let identity = try XCTUnwrap(audio.sampleIdentity)
+        return try XCTUnwrap(.init(rawBatchID: rowID, relativePath: "audio/batch_fixture.m4a",
+            encodedSHA256: String(repeating: "a", count: 64), frameCount: identity.sampleCount, source: audio.source,
+            sampleRate: 16_000, channels: 1, ranges: [.init(source: identity, batchStartSample: 0)], mappingIncomplete: false))
+    }
+
+    private func packet(source: AudioSource = .microphone, start: Int64 = 0,
+                        continuing previous: LiveAudioSampleIdentity? = nil, route: NativeMutationFence? = nil) -> CapturedAudio {
+        let identity = LiveAudioSampleIdentity(recordingGeneration: previous?.recordingGeneration ?? UUID(),
+            continuityID: previous?.continuityID ?? UUID(), startSample: start, sampleCount: 160,
+            sampleRate: 16_000, approximateOrigin: previous?.approximateOrigin ?? Date())
         // Authored Int16 PCM; the lifecycle fixture never invokes a microphone/model.
-        return CapturedAudio(timestamp: identity.approximateOrigin, audioData: Data(repeating: 1, count: 320),
+        return CapturedAudio(timestamp: identity.approximateOrigin.addingTimeInterval(Double(start) / 16_000),
+            audioData: Data(repeating: 1, count: 320),
             duration: 0.01, source: source, sampleIdentity: identity,
-            systemAudioAdmission: source == .system ? NativeMutationFence() : nil)
+            systemAudioAdmission: source == .system ? (route ?? NativeMutationFence()) : nil,
+            microphoneRouteAdmission: source == .microphone ? route : nil)
     }
 }
 
@@ -263,19 +679,32 @@ private actor DraftPressureFixture {
 }
 
 private actor DraftFixtureRecognizer: VoiceRecognitionProtocol {
+    private let finalizesFirstPacket: Bool
     var starts = 0
     var running = false
+    var finalizationRequests = 0
+    init(finalizesFirstPacket: Bool = false) { self.finalizesFirstPacket = finalizesFirstPacket }
+    func requestFinalization(source: LiveAudioSampleIdentity, throughSample: Int64) { finalizationRequests += 1 }
     func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
         starts += 1; running = true
         defer { running = false }
         try await receive(.ready)
+        var origin: LiveAudioSampleIdentity?
         for await audio in input {
             try Task.checkCancellation()
             guard let source = audio.sampleIdentity else { throw VoiceRecognitionError.invalidInput }
-            try await receive(.update(.init(source: source, startSample: 0, endSample: 160,
+            // Apple's native analyser keeps the first identity for the whole subscription.
+            let anchor = origin ?? source
+            origin = anchor
+            let end = source.startSample + source.sampleCount
+            try await receive(.update(.init(source: anchor, startSample: source.startSample, endSample: end,
                 text: "earlier guess", tokens: [], isFinal: false)))
-            try await receive(.update(.init(source: source, startSample: 0, endSample: 160,
+            try await receive(.update(.init(source: anchor, startSample: source.startSample, endSample: end,
                 text: "corrected draft", tokens: [], isFinal: true)))
+            if finalizesFirstPacket && source.startSample == 0 {
+                try await receive(.finalized(recordingGeneration: source.recordingGeneration,
+                    continuityID: source.continuityID, throughSample: end))
+            }
         }
     }
 }
