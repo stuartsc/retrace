@@ -60,13 +60,12 @@ actor ManualTranscriptReviews {
 
     private func attempt(_ lane: AudioReviewPriority.Lane) async -> Bool {
         guard !pausedLanes.contains(lane) else { return false }
-        let recent = lane == .recentQuality || lane == .recentContext
-        let since = recent ? recentSince : nil
-        let before = recent ? nil : recentSince
+        let (since, before) = lane.bounds(recentSince: recentSince)
+        let recent = before == nil
         let attempted: Int
         let deferred: Int
         switch lane {
-        case .recentQuality, .historicalQuality:
+        case .recentQuality, .missedQuality, .historicalQuality:
             guard let quality, qualityPass.canSelect else { return false }
             let result = await quality.processAllPendingRefinements(maxBatches: 1, recentSince: since,
                 freshOnly: recent, historicalBefore: before)
@@ -75,7 +74,7 @@ actor ManualTranscriptReviews {
                 failed: result.failedCount, sentences: result.totalSentences)
             attempted = result.attemptedCount
             deferred = result.deferredCount
-        case .recentContext, .historicalContext:
+        case .recentContext, .missedContext, .historicalContext:
             guard let context, contextPass.canSelect else { return false }
             let result = await context.processAllPendingRefinements(runMode: .manual, maxBatches: 1,
                 recentSince: since, freshOnly: recent, historicalBefore: before)

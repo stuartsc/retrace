@@ -2231,6 +2231,8 @@ public actor AudioTranscriptionQueries {
 
     public enum AutomaticRefinementScope: Sendable {
         case newestSince(Date)
+        /// Newest first, including the lower bound and excluding the upper bound.
+        case missed(since: Date, before: Date)
         case oldestSince(Date)
         case oldestBefore(Date)
     }
@@ -2302,10 +2304,14 @@ public actor AudioTranscriptionQueries {
         let oldestFirst: Bool
         let cutoff: Date
         let cutoffComparison: String
+        let upperBound: Date?
         switch scope {
-        case .newestSince(let date): (oldestFirst, cutoff, cutoffComparison) = (false, date, ">=")
-        case .oldestSince(let date): (oldestFirst, cutoff, cutoffComparison) = (true, date, ">=")
-        case .oldestBefore(let date): (oldestFirst, cutoff, cutoffComparison) = (true, date, "<")
+        case .newestSince(let date): (oldestFirst, cutoff, cutoffComparison, upperBound) = (false, date, ">=", nil)
+        case .missed(let since, let before):
+            guard since < before else { return .exhausted }
+            (oldestFirst, cutoff, cutoffComparison, upperBound) = (false, since, ">=", before)
+        case .oldestSince(let date): (oldestFirst, cutoff, cutoffComparison, upperBound) = (true, date, ">=", nil)
+        case .oldestBefore(let date): (oldestFirst, cutoff, cutoffComparison, upperBound) = (true, date, "<", nil)
         }
         // Historical and recent eligibility share a cutoff with no overlap.
         // Time bounds and cursor values are bound parameters in both directions.
@@ -2323,7 +2329,8 @@ public actor AudioTranscriptionQueries {
             """
         let seek = cursor == nil ? "" : "AND (start_time, end_time, id) \(cursorComparison) (?2, ?3, ?4)"
         let seekTime = cursor == nil ? "" : "AND start_time \(cursorTimeComparison) ?2"
-        let placeholders = paths.indices.map { "?\($0 + 7)" }.joined(separator: ",")
+        let timeBounds = "start_time \(cutoffComparison) ?1" + (upperBound == nil ? "" : " AND start_time < ?7")
+        let placeholders = paths.indices.map { "?\($0 + 8)" }.joined(separator: ",")
         let recordingPath = "COALESCE(c.batch_audio_path,c.audio_path)"
         let exclusions = paths.isEmpty ? "" : "AND \(recordingPath) NOT IN (\(placeholders))"
         // The pass index can prove a sparse pass-2 queue without walking recent pass-1 rows.
@@ -2333,9 +2340,9 @@ public actor AudioTranscriptionQueries {
         // index-only IDs, then page real sentences in time order. Old and
         // legacy word rows must not displace the current window's sentences.
         // Newest-first lookups can sample recent writes as a shortcut. An
-        // oldest-first page only uses the chronological index.
+        // bounded interval or oldest-first page only uses the chronological index.
         let probeWindow = recentInsertionsOnly ? "ORDER BY id DESC LIMIT \(limit)" : "LIMIT 8193"
-        let usePassProbe = !oldestFirst && inputPass == 2 && !contextual
+        let usePassProbe = !oldestFirst && upperBound == nil && inputPass == 2 && !contextual
         let passProbe = usePassProbe ? """
             SELECT id FROM main.audio_captures INDEXED BY idx_audio_captures_pass
             WHERE transcription_pass = 2 \(probeWindow)
@@ -2344,7 +2351,7 @@ public actor AudioTranscriptionQueries {
         let statusBounds = ["transcribed", "needs_review", "language_uncertain"].map { status in
             """
             SELECT \(nearestStatusTime)(start_time) AS t FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
-            WHERE transcript_status = '\(status)' AND start_time \(cutoffComparison) ?1 \(seekTime)
+            WHERE transcript_status = '\(status)' AND \(timeBounds) \(seekTime)
             """
         }.joined(separator: " UNION ALL ")
         let origin: String
@@ -2378,7 +2385,7 @@ public actor AudioTranscriptionQueries {
                 scan AS MATERIALIZED (
                     SELECT * FROM (
                         SELECT id, start_time, end_time FROM main.audio_captures NOT INDEXED
-                        WHERE id IN (SELECT id FROM pass_probe) AND start_time \(cutoffComparison) ?1 \(seek)
+                        WHERE id IN (SELECT id FROM pass_probe) AND \(timeBounds) \(seek)
                           AND source IN ('microphone','system')
                         ORDER BY start_time \(order), end_time \(order), id \(order)
                         LIMIT CASE WHEN (SELECT fits FROM pass_fits) THEN \(limit) ELSE 0 END
@@ -2386,7 +2393,7 @@ public actor AudioTranscriptionQueries {
                     UNION ALL
                     SELECT * FROM (
                         SELECT id, start_time, end_time FROM main.audio_captures INDEXED BY idx_audio_captures_time
-                        WHERE start_time \(cutoffComparison) ?1 \(seekTime) \(seek)
+                        WHERE \(timeBounds) \(seekTime) \(seek)
                           AND start_time \(nearestStatusComparison) (SELECT \(nearestStatusTime)(t) FROM (\(statusBounds)))
                         ORDER BY start_time \(order), end_time \(order), id \(order)
                         LIMIT CASE WHEN (SELECT fits FROM pass_fits) THEN 0 ELSE \(limit) END
@@ -2440,8 +2447,11 @@ public actor AudioTranscriptionQueries {
         }
         sqlite3_bind_int(statement, 5, Int32(inputPass))
         sqlite3_bind_text(statement, 6, cursor?.path ?? "", -1, SQLITE_TRANSIENT)
+        if let upperBound {
+            sqlite3_bind_int64(statement, 7, Schema.dateToTimestamp(upperBound))
+        }
         for (offset, path) in paths.enumerated() {
-            sqlite3_bind_text(statement, Int32(offset + 7), path, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(statement, Int32(offset + 8), path, -1, SQLITE_TRANSIENT)
         }
         let step = sqlite3_step(statement)
         if step == SQLITE_DONE { return .exhausted }

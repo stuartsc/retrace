@@ -88,8 +88,7 @@ public actor AudioContextualRefinementManager {
                 keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
         }
 
-        let scope = historicalBefore.map(AudioTranscriptionQueries.AutomaticRefinementScope.oldestBefore)
-            ?? recentSince.map(AudioTranscriptionQueries.AutomaticRefinementScope.newestSince)
+        let scope = AutomaticRefinementProgression.scope(since: recentSince, before: historicalBefore)
         let batchLimit = scope == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
         if batchLimit == 0 {
             return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)

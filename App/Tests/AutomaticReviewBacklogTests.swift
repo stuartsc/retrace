@@ -11,6 +11,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     private static let original = "Please do not approve the twelve invoices for the Brisbane project."
     private static let regression = "Please do approve the twelve revised invoices for the Brisbane project."
     private static let neighbour = "The shipping committee has finished its quarterly agenda."
+    private static let missedDraft = "Please do not release the catalogue for the spring exhibition."
+    private static let olderDraft = "Please do not open the archive for public inspection."
     private static let quietCount = 207_307
     private static let unclassifiedCount = 1_031
 
@@ -35,12 +37,21 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let writer = AudioSegmentWriter(storageRoot: root)
         let recording = try await saveFinishedDraft(start: start, writer: writer, queries: queries, root: root)
         try await saveContext(start: start.addingTimeInterval(-10), writer: writer, queries: queries)
+        let missedStart = now.addingTimeInterval(-2 * 3_600)
+        let missed = try await saveFinishedDraft(start: missedStart, writer: writer, queries: queries,
+            root: root, text: Self.missedDraft, frames: 64_000)
+        try await saveContext(start: missedStart.addingTimeInterval(-10), writer: writer, queries: queries)
+        // Put a reviewable recording before the blank rows so the old history-first fallback can reach it.
+        let older = try await saveFinishedDraft(start: now.addingTimeInterval(-7 * 86_400), writer: writer,
+            queries: queries, root: root, text: Self.olderDraft, frames: 32_000)
 
         let storeID = try await database.activityStoreID()
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
         addTeardownBlock { try await markers.close() }
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID })
         let manifest = try await media.register(recording)
+        let missedManifest = try await media.register(missed)
+        _ = try await media.register(older)
         let originalAAC = try Data(contentsOf: recording.fileURL)
         let decoded = try AudioFileDecoder.decodeVerified(originalAAC, expectedFrames: manifest.frameCount)
         let mediaReader = AudioRefinementMediaReader { path, source in
@@ -113,6 +124,52 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         XCTAssertTrue(try Data(contentsOf: recording.fileURL) == originalAAC)
         let finalPending = try await queries.getUntranscribedBatchCount()
         XCTAssertEqual(finalPending, initialPending)
+
+        // The two recent turns above leave both passes empty in the newest 15 minutes.
+        // Start a new rotation so the reserved history turn does not interrupt this pair.
+        let historical = try await reader.selectAutomaticRefinement(inputPass: 1, scope: .oldestBefore(since),
+            cursor: nil, excluding: [], requireNearbyContext: false)
+        guard case .candidate(let historicalCandidate) = historical else {
+            return XCTFail("The older recording must be a real quality candidate")
+        }
+        XCTAssertEqual(historicalCandidate.path, older.relativePath)
+
+        clock.advance(60)
+        await governor.updateEnvironment(environment)
+        let missedPriority = try await runTurn(priority: AudioReviewPriority(), governor: governor, quality: quality,
+            context: context, now: now)
+        let missedAfterQuality = try await reader.getRetainedFirstPassEntry(id: missed.rawBatchID)
+        guard reviewFlags(missedAfterQuality).contains(AudioPreparationMetadata.wordReview) else {
+            return XCTFail("Pass 2 should review the two-hour-old draft before the historical quality candidate")
+        }
+        XCTAssertEqual(missedAfterQuality?.text, Self.missedDraft)
+        XCTAssertEqual(reviewFlags(missedAfterQuality), reviewFlags(first))
+
+        let missedContext = try await reader.selectAutomaticRefinement(inputPass: 2,
+            recentSince: missedStart, before: nil, excluding: [], requireNearbyContext: true)
+        guard case .candidate(let eligible) = missedContext else {
+            return XCTFail("The reviewed two-hour-old draft should be eligible for Pass 3")
+        }
+        XCTAssertEqual(eligible.path, missed.relativePath)
+
+        clock.advance(60)
+        await governor.updateEnvironment(environment)
+        _ = try await runTurn(priority: missedPriority, governor: governor, quality: quality, context: context, now: now)
+        let missedSearchResults = try await queries.searchTranscriptions(query: "catalogue")
+        XCTAssertEqual(missedSearchResults.map(\.id), [missed.rawBatchID])
+        XCTAssertEqual(missedSearchResults.map(\.text), [Self.missedDraft])
+        XCTAssertEqual(reviewFlags(missedSearchResults.first),
+            reviewFlags(missedAfterQuality).union([AudioPreparationMetadata.contextReview]))
+        let olderSearchResults = try await queries.searchTranscriptions(query: "archive")
+        XCTAssertEqual(olderSearchResults.map(\.id), [older.rawBatchID])
+        XCTAssertEqual(reviewFlags(olderSearchResults.first), [AudioPreparationMetadata.nativeFirstPassPending])
+        let missedAAC = try Data(contentsOf: missed.fileURL)
+        let missedPCM = try AudioFileDecoder.decodeVerified(missedAAC, expectedFrames: missedManifest.frameCount).data
+        let missedCalls = await model.calls.dropFirst(calls.count)
+        XCTAssertEqual(missedCalls.map(\.prompt), [nil, Self.neighbour])
+        XCTAssertTrue(missedCalls.allSatisfy { $0.pcm == missedPCM && $0.automaticallyAdmitted })
+        let pendingAfterMissedReview = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(pendingAfterMissedReview, initialPending)
     }
 
     private func seedBacklog(_ db: SQLiteConnection, now: Date) throws {
@@ -133,13 +190,13 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     }
 
     private func saveFinishedDraft(start: Date, writer: AudioSegmentWriter, queries: AudioTranscriptionQueries,
-                                   root: URL) async throws -> PersistedAudioBatchReceipt {
-        let frames: Int64 = 48_000
-        let end = start.addingTimeInterval(3)
+                                   root: URL, text: String = AutomaticReviewBacklogTests.original,
+                                   frames: Int64 = 48_000) async throws -> PersistedAudioBatchReceipt {
+        let end = start.addingTimeInterval(Double(frames) / 16_000)
         let encoded = try await writer.writeFullBatch(audioData: signal(frames: Int(frames)), timestamp: start, source: .microphone)
         let id = try await queries.insertRawBatch(startTime: start, endTime: end, source: .microphone,
             audioPath: encoded.filePath, audioSize: encoded.fileSize)
-        try await queries.updateBatchOutcome(id: id, text: Self.original, transcriptStatus: "needs_repair",
+        try await queries.updateBatchOutcome(id: id, text: text, transcriptStatus: "needs_repair",
             detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.nativeFirstPassPending
                 + "," + AudioPreparationMetadata.firstPassRepairPending)
         let pending = try await queries.getOldestRepairBatch()
