@@ -2,8 +2,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
-import plistlib
+import importlib.util
 import os
+import plistlib
+import py_compile
+import subprocess
 
 import stage_companion as release
 import stage_worker_wheels as wheels
@@ -20,6 +23,61 @@ class CompanionReleaseTests(TestCase):
     def private(self, path):
         path.mkdir(parents=True, mode=0o700)
         return path
+
+    def has_commit(self, commit):
+        return subprocess.run(
+            ["git", "-C", self.repo, "cat-file", "-e", commit + "^{commit}"],
+            capture_output=True,
+            env=os.environ | {"GIT_NO_LAZY_FETCH": "1"},
+        ).returncode == 0
+
+    def test_recorded_release_pins_are_preserved(self):
+        self.assertEqual(
+            release.OLD_RELEASE,
+            "5ce1cec12d98f8a96c4bd375cd46618fc6406983d9a6dd295446c0c937eb0688",
+        )
+        self.assertEqual(
+            release.OLD_LAUNCHER,
+            "ef91abf691dd34d008bc75f69da33344e9207ab1091dd30e12e80606b5a8e703",
+        )
+        self.assertEqual(
+            release.AGENTS,
+            {
+                "receiver": (
+                    "serve",
+                    "06293cce599cb2e25e0c5827658b9cf0704dbccc5a0efa677ac70d7823393ecf",
+                ),
+                "worker": (
+                    "worker",
+                    "2cb7f21de8593dd8e1d310e02c8fbb11c858fd771a799b424f17d59149761a00",
+                ),
+            },
+        )
+        self.assertEqual(
+            release.MANAGED_PREDECESSOR,
+            "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a",
+        )
+        self.assertEqual(
+            release.MANAGED_AGENTS,
+            {
+                "receiver": (
+                    "serve",
+                    "ed3a8409b0ece98843f2813047c2d2e5744f292ea8ac81cb566b2789a8a5e45d",
+                ),
+                "worker": (
+                    "worker",
+                    "b0deed36f63aa934c8224225e3250d5c8356c61a6711bd77c8e22c7d832a9dcf",
+                ),
+            },
+        )
+
+    def test_pinned_predecessor_manifest_matches_retained_source(self):
+        commit = "0e3f67699b14a1057de0a61bd4ff389f111fcd78"
+        if not self.has_commit(commit):
+            self.skipTest("The shallow checkout omits the recorded predecessor commit")
+        capsule = release.stage(self.repo, self.output, commit)
+        self.assertEqual(capsule.name, release.MANAGED_PREDECESSOR)
+        self.assertEqual(len(release.validate(capsule)["files"]), 26)
 
     def test_working_capsule_detects_changed_payload_and_fences_production(self):
         capsule = release.stage(self.repo, self.output, None, working=True)
@@ -139,9 +197,12 @@ class CompanionReleaseTests(TestCase):
             patch.object(release, "OLD_LAUNCHER", release.sha(launcher.read_bytes())),
             patch.object(release, "AGENTS", controls),
         ):
-            capsule = release.stage(
-                self.repo, self.output, "5b2083c1000ffd249ed9f9a6076fab45a105b96f"
-            )
+            commit = "5b2083c1000ffd249ed9f9a6076fab45a105b96f"
+            if not self.has_commit(commit):
+                commit = subprocess.check_output(
+                    ["git", "-C", self.repo, "rev-parse", "HEAD"], text=True
+                ).strip()
+            capsule = release.stage(self.repo, self.output, commit)
             lock = release.validate(capsule)["files"][
                 "scripts/audio_worker/runtime-lock.json"
             ]
@@ -174,6 +235,304 @@ class CompanionReleaseTests(TestCase):
                 release.prepare_on_host(
                     capsule, capsule.name, account, minimum_free=2**63
                 )
+
+
+class ManagedCompanionReleaseTests(TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.account = self.directory(self.root / "account")
+        self.service = self.directory(self.account / "retrace-services/companion")
+        self.releases = self.directory(self.service / "releases")
+        self.receipts = self.directory(self.service / "receipts")
+        self.output = self.directory(self.root / "output")
+        self.launcher = b"# retained launcher\n"
+        self.worker = "scripts/audio_worker/outlook_backend.py"
+        self.lock = "scripts/audio_worker/runtime-lock.json"
+        self.server = "scripts/retrace_companion/server.py"
+        self.files = {
+            self.worker: b"# predecessor worker\n",
+            self.lock: b"{}\n",
+            self.server: b"# receiver\n",
+            "scripts/audio_worker/readiness.wav": b"synthetic audio",
+            "scripts/retrace_companion/worker.py": b"# predecessor orchestration\n",
+            "scripts/retrace_companion/repair.py": b"# predecessor repair\n",
+            "scripts/retrace_companion/worker_health.py": b"# predecessor health\n",
+        }
+        self.old = self.capsule(self.releases, self.files, installed=True)
+        self.runtime = self.directory(
+            self.account
+            / "Library/Application Support/Retrace Workers/runtimes"
+            / release.sha(self.files[self.lock])
+        )
+        (self.runtime / ".retrace-ready").write_text(self.runtime.name + "\n")
+        self.python = self.directory(self.runtime / "bin") / "python"
+        self.python.write_bytes(b"synthetic interpreter")
+        self.python.chmod(0o700)
+        self.launchd = self.directory(self.directory(self.service / "launchd") / self.old.name)
+        self.agents = self.directory(self.account / "Library/LaunchAgents")
+        pins = {}
+        for suffix, mode in (("receiver", "serve"), ("worker", "worker")):
+            label = "com.retrace.companion-" + suffix
+            data = plistlib.dumps(
+                {
+                    "Label": label,
+                    "KeepAlive": True,
+                    "ProgramArguments": [
+                        str(self.python), "-I", str(self.old / "launcher.py"), mode
+                    ],
+                }
+            )
+            managed = self.launchd / (label + ".plist")
+            managed.write_bytes(data)
+            (self.agents / managed.name).symlink_to(managed)
+            pins[suffix] = (mode, release.sha(data))
+        for name, value in {
+            "MANAGED_PREDECESSOR": self.old.name,
+            "MANAGED_AGENTS": pins,
+            "OLD_LAUNCHER": release.sha(self.launcher),
+        }.items():
+            override = patch.object(release, name, value)
+            override.start()
+            self.addCleanup(override.stop)
+        self.new_files = self.files | {
+            self.worker: b"# updated worker\n",
+            "scripts/retrace_companion/worker.py": b"# updated orchestration\n",
+            "scripts/retrace_companion/repair.py": b"# updated repair\n",
+        }
+
+    def directory(self, path):
+        path.mkdir(parents=True, mode=0o700)
+        return path
+
+    def capsule(self, parent, files, *, installed=False, provisional=False):
+        data = release.encoded(
+            {
+                "version": 1,
+                "commit": ("1" if installed else "2") * 40,
+                "provisional": provisional,
+                "originalLauncherSHA256": release.sha(self.launcher),
+                "files": {name: release.sha(content) for name, content in files.items()},
+            }
+        )
+        target = self.directory(parent / release.sha(data))
+        (target / "manifest.json").write_bytes(data)
+        if installed:
+            (target / "launcher.py").write_bytes(self.launcher)
+        for name, content in files.items():
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path.write_bytes(content)
+        return target
+
+    def prepare(self, new, predecessor=None):
+        return release.prepare_on_host(
+            new, new.name, self.account, minimum_free=0,
+            predecessor=self.old.name if predecessor is None else predecessor,
+        )
+
+    def cache(self, capsule, name):
+        source = capsule / name
+        target = Path(importlib.util.cache_from_source(str(source), optimization=""))
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        py_compile.compile(
+            str(source), cfile=str(target), doraise=True, optimize=0,
+            invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        )
+        target.chmod(0o600)
+        return target
+
+    def assert_unpublished(self):
+        self.assertEqual(list(self.releases.iterdir()), [self.old])
+        self.assertEqual(list(self.receipts.iterdir()), [])
+
+    def test_verified_predecessor_caches_are_preserved_and_omitted_from_stage(self):
+        caches = [self.cache(self.old, name) for name in (self.worker, self.server)]
+        before = {cache: cache.read_bytes() for cache in caches}
+        candidate = self.capsule(self.output, self.new_files)
+        receipt = self.prepare(candidate)
+        self.assertEqual(self.prepare(candidate), receipt)
+        ready = self.releases / candidate.name
+        self.assertEqual(list(ready.rglob("__pycache__")), [])
+        self.assertEqual({cache: cache.read_bytes() for cache in caches}, before)
+
+    def test_managed_predecessor_rejects_unreproducible_cache_bytes(self):
+        candidate = self.capsule(self.output, self.new_files)
+        cache = self.cache(self.old, self.worker)
+        data = cache.read_bytes()
+        for offset in (0, 4, 8, 12, 16):
+            with self.subTest(offset=offset):
+                damaged = bytearray(data)
+                damaged[offset] ^= 1
+                cache.write_bytes(damaged)
+                with self.assertRaisesRegex(ValueError, "cache"):
+                    self.prepare(candidate)
+                self.assert_unpublished()
+
+    def test_managed_predecessor_rejects_unexpected_cache_entries_and_permissions(self):
+        candidate = self.capsule(self.output, self.new_files)
+        cache = self.cache(self.old, self.worker)
+        unknown = cache.with_name("unknown." + cache.name)
+        unknown.write_bytes(cache.read_bytes())
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            self.prepare(candidate)
+        unknown.unlink()
+        for path, normal_mode, bad_mode in (
+            (cache, 0o600, 0o640),
+            (cache.parent, 0o700, 0o750),
+        ):
+            with self.subTest(path=path):
+                path.chmod(bad_mode)
+                with self.assertRaisesRegex(ValueError, "private"):
+                    self.prepare(candidate)
+                path.chmod(normal_mode)
+        data = cache.read_bytes()
+        outside = self.root / "outside.pyc"
+        outside.write_bytes(data)
+        outside.chmod(0o600)
+        cache.unlink()
+        cache.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "entry"):
+            self.prepare(candidate)
+        cache.unlink()
+        os.link(outside, cache)
+        with self.assertRaisesRegex(ValueError, "entry"):
+            self.prepare(candidate)
+        self.assert_unpublished()
+
+    def test_candidate_and_new_prepared_release_reject_even_valid_caches(self):
+        candidate = self.capsule(self.output, self.new_files)
+        cache = self.cache(candidate, self.worker)
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            self.prepare(candidate)
+        self.assert_unpublished()
+        cache.unlink()
+        cache.parent.rmdir()
+        self.prepare(candidate)
+        self.cache(self.releases / candidate.name, self.worker)
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            self.prepare(candidate)
+
+    def test_managed_worker_changes_prepare_and_retry_without_touching_predecessor(self):
+        candidate = self.capsule(self.output, self.new_files)
+        receipt = self.prepare(candidate)
+        self.assertEqual(self.prepare(candidate), receipt)
+        ready = self.releases / candidate.name
+        self.assertEqual((ready / self.worker).read_bytes(), self.new_files[self.worker])
+        self.assertEqual((self.old / self.worker).read_bytes(), self.files[self.worker])
+        self.assertEqual((ready / "launcher.py").read_bytes(), self.launcher)
+        for active in self.agents.iterdir():
+            self.assertEqual(active.readlink(), self.launchd / active.name)
+            original = (receipt / "original" / active.name).read_bytes()
+            self.assertEqual(original, active.read_bytes())
+            expected = plistlib.loads(original)
+            if active.name.endswith("-worker.plist"):
+                expected["ProgramArguments"][2] = str(ready / "launcher.py")
+            else:
+                self.assertEqual((receipt / "proposed" / active.name).read_bytes(), original)
+            proposed = plistlib.loads((receipt / "proposed" / active.name).read_bytes())
+            self.assertEqual(proposed, expected)
+
+        (ready / self.worker).write_bytes(b"# tampered prepared code\n")
+        with self.assertRaisesRegex(ValueError, "differ"):
+            self.prepare(candidate)
+        self.assertEqual((ready / self.worker).read_bytes(), b"# tampered prepared code\n")
+        (ready / self.worker).write_bytes(self.new_files[self.worker])
+        saved = receipt / "original/com.retrace.companion-worker.plist"
+        saved.write_bytes(b"damaged rollback plist")
+        with self.assertRaisesRegex(ValueError, "Unexpected saved launch configuration"):
+            self.prepare(candidate)
+        self.assertEqual(saved.read_bytes(), b"damaged rollback plist")
+
+    def test_unknown_predecessor_and_provisional_candidate_are_refused(self):
+        candidate = self.capsule(self.output, self.new_files)
+        with self.assertRaisesRegex(ValueError, "predecessor"):
+            self.prepare(candidate, "3" * 64)
+        working = self.capsule(self.output, self.new_files, provisional=True)
+        with self.assertRaisesRegex(ValueError, "frozen"):
+            self.prepare(working)
+        self.assert_unpublished()
+
+    def test_managed_predecessor_must_also_be_frozen(self):
+        candidate = self.capsule(self.output, self.new_files)
+        provisional = self.capsule(self.releases, self.files, installed=True, provisional=True)
+        with (
+            patch.object(release, "MANAGED_PREDECESSOR", provisional.name),
+            self.assertRaisesRegex(ValueError, "frozen"),
+        ):
+            self.prepare(candidate, provisional.name)
+        self.assertFalse((self.releases / candidate.name).exists())
+        self.assertEqual(list(self.receipts.iterdir()), [])
+
+    def test_unrelated_changes_and_inventory_changes_are_refused(self):
+        variations = (
+            self.new_files | {self.server: b"changed server"},
+            self.new_files | {self.lock: b"changed lock"},
+            self.new_files | {"scripts/audio_worker/extra.py": b"extra file"},
+            {name: value for name, value in self.new_files.items() if name != self.server},
+        )
+        for files in variations:
+            with self.subTest(files=files), self.assertRaisesRegex(ValueError, "worker-only"):
+                self.prepare(self.capsule(self.output, files))
+        self.assert_unpublished()
+
+    def test_predecessor_manifest_and_shipped_files_are_verified(self):
+        candidate = self.capsule(self.output, self.new_files)
+        manifest = self.old / "manifest.json"
+        raw = manifest.read_bytes()
+        manifest.write_bytes(raw + b"\n")
+        with self.assertRaisesRegex(ValueError, "manifest hash"):
+            self.prepare(candidate)
+        manifest.write_bytes(raw)
+        (self.old / self.worker).write_bytes(b"# tampered original worker")
+        self.cache(self.old, self.worker)
+        with self.assertRaisesRegex(ValueError, "differ"):
+            self.prepare(candidate)
+        self.assert_unpublished()
+
+    def test_predecessor_rejects_unlisted_entries_and_symlinked_package_directory(self):
+        candidate = self.capsule(self.output, self.new_files)
+        unknown = self.directory(self.old / "unlisted")
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            self.prepare(candidate)
+        unknown.rmdir()
+        packages = self.old / "scripts/audio_worker"
+        outside = self.root / "outside"
+        packages.rename(outside)
+        packages.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "entry"):
+            self.prepare(candidate)
+        self.assert_unpublished()
+
+    def test_managed_predecessor_requires_locked_marker_and_executable_file(self):
+        candidate = self.capsule(self.output, self.new_files)
+        marker = self.runtime / ".retrace-ready"
+        marker.write_text("wrong\n")
+        with self.assertRaisesRegex(ValueError, "runtime"):
+            self.prepare(candidate)
+        marker.write_text(self.runtime.name + "\n")
+        self.python.unlink()
+        self.python.mkdir()
+        with self.assertRaisesRegex(ValueError, "runtime"):
+            self.prepare(candidate)
+        self.assertFalse((self.releases / candidate.name).exists())
+
+    def test_managed_predecessor_requires_the_exact_installed_links_and_plists(self):
+        candidate = self.capsule(self.output, self.new_files)
+        agent = self.agents / "com.retrace.companion-worker.plist"
+        managed = agent.readlink()
+        original = managed.read_bytes()
+        agent.unlink()
+        agent.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "managed launch agent link"):
+            self.prepare(candidate)
+        agent.unlink()
+        agent.symlink_to(managed)
+        managed.write_bytes(original + b"\n")
+        with self.assertRaisesRegex(ValueError, "since the read-only inventory"):
+            self.prepare(candidate)
+        self.assert_unpublished()
 
 
 class WheelhouseTests(TestCase):

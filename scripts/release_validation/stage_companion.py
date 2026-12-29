@@ -2,13 +2,16 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
+import marshal
 import os
 from pathlib import Path
 import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 
@@ -17,6 +20,7 @@ from verify_signed_bundle import rename_exclusive
 
 OLD_RELEASE = "5ce1cec12d98f8a96c4bd375cd46618fc6406983d9a6dd295446c0c937eb0688"
 OLD_LAUNCHER = "ef91abf691dd34d008bc75f69da33344e9207ab1091dd30e12e80606b5a8e703"
+MANAGED_PREDECESSOR = "d2880287102262eb796b3d01fba9d9b87cd5895ef8a0ae78622731fa7984c09a"
 AGENTS = {
     "receiver": (
         "serve",
@@ -27,7 +31,23 @@ AGENTS = {
         "2cb7f21de8593dd8e1d310e02c8fbb11c858fd771a799b424f17d59149761a00",
     ),
 }
+MANAGED_AGENTS = {
+    "receiver": (
+        "serve",
+        "ed3a8409b0ece98843f2813047c2d2e5744f292ea8ac81cb566b2789a8a5e45d",
+    ),
+    "worker": (
+        "worker",
+        "b0deed36f63aa934c8224225e3250d5c8356c61a6711bd77c8e22c7d832a9dcf",
+    ),
+}
+WORKER_UPGRADE_FILES = {
+    "scripts/audio_worker/outlook_backend.py",
+    "scripts/retrace_companion/worker.py",
+    "scripts/retrace_companion/repair.py",
+}
 WORKERS = ("audio_worker", "retrace_companion")
+RUNTIME_LOCK = "scripts/audio_worker/runtime-lock.json"
 RESERVE = 20 * 1024**3
 
 
@@ -148,57 +168,170 @@ def stage(repo, output, commit, working=False):
 
 
 def validate(capsule, *, allow_working=False):
-    private(capsule)
-    manifest_file = capsule / "manifest.json"
-    require(
-        manifest_file.is_file() and not manifest_file.is_symlink(),
-        "Missing release manifest",
+    manifest, _ = read_release(capsule, allow_working=allow_working)
+    return manifest
+
+
+def file_identity(info):
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+        info.st_size, info.st_mtime_ns, info.st_ctime_ns,
     )
-    raw = manifest_file.read_bytes()
+
+
+def read_release_file(path, *, info=None):
+    limit = 2 * 1024**2
+    if info is None:
+        info = path.lstat()
+    require(
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= limit
+        and path.resolve(strict=True) == path,
+        "Invalid staged release entry",
+    )
+    identity = file_identity(info)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as reader:
+        require(
+            file_identity(os.fstat(reader.fileno())) == identity,
+            "Release entry changed before reading",
+        )
+        data = reader.read(limit + 1)
+        require(
+            len(data) == info.st_size
+            and file_identity(os.fstat(reader.fileno())) == identity
+            and file_identity(path.lstat()) == identity
+            and path.resolve(strict=True) == path,
+            "Release entry changed while reading",
+        )
+    return data
+
+
+def check_cache_directory(path):
+    info = path.lstat()
+    require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.getuid()
+        and stat.S_IMODE(info.st_mode) == 0o700
+        and path.resolve(strict=True) == path,
+        "Expected a user-owned private Python cache directory",
+    )
+
+
+def check_cache_file(cache, source, raw, mtime):
+    check_cache_directory(cache.parent)
+    info = cache.lstat()
+    require(stat.S_ISREG(info.st_mode), "Invalid Python cache entry")
+    require(
+        info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+        "Expected a user-owned private Python cache file",
+    )
+    data = read_release_file(cache, info=info)
+    # Reproduce CPython's normal timestamp cache without loading or executing cache bytes.
+    code = compile(raw, str(source), "exec", dont_inherit=True, optimize=0)
+    header = importlib.util.MAGIC_NUMBER + struct.pack("<III", 0, mtime & 0xffffffff, len(raw))
+    require(data == header + marshal.dumps(code), "Python cache differs from its verified source")
+
+
+def read_release(capsule, *, allow_working=False, installed=False, verify_caches=False):
+    private(capsule)
+    require(
+        not verify_caches or (installed and capsule.name == MANAGED_PREDECESSOR),
+        "Python caches require the pinned installed predecessor",
+    )
+    raw = read_release_file(capsule / "manifest.json")
     require(
         sha(raw) == capsule.name, "Staged directory does not match its manifest hash"
     )
     manifest = json.loads(raw)
     require(
-        manifest["version"] == 1
+        isinstance(manifest, dict)
+        and set(manifest) == {
+            "version", "provisional", "commit", "originalLauncherSHA256", "files"
+        }
+        and type(manifest["version"]) is int
+        and manifest["version"] == 1
         and type(manifest["provisional"]) is bool
         and (allow_working or not manifest["provisional"])
+        and isinstance(manifest["commit"], str)
         and re.fullmatch(r"[0-9a-f]{40}", manifest["commit"])
         and manifest["originalLauncherSHA256"] == OLD_LAUNCHER,
         "Only a frozen, recorded release can be prepared on the companion",
     )
     declared = manifest["files"]
     require(
-        1 <= len(declared) <= 100
+        isinstance(declared, dict) and 1 <= len(declared) <= 100
         and all(
-            package_file(Path(n)) and re.fullmatch(r"[a-f0-9]{64}", h)
+            Path(n).as_posix() == n and package_file(Path(n))
+            and isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h)
             for n, h in declared.items()
         ),
         "Invalid release file list",
     )
-    actual = {}
+    directories = {
+        parent.as_posix()
+        for name in declared
+        for parent in Path(name).parents
+        if parent != Path(".")
+    }
+    expected = dict(declared)
+    expected["manifest.json"] = capsule.name
+    if installed:
+        expected["launcher.py"] = OLD_LAUNCHER
+    cache_sources = {}
+    if verify_caches:
+        for name in declared:
+            source = capsule / name
+            if source.suffix != ".py":
+                continue
+            cache = Path(importlib.util.cache_from_source(str(source), optimization=""))
+            require(
+                cache.parent == source.parent / "__pycache__",
+                "Use the locked Python runtime with its standard cache location",
+            )
+            cache_sources[cache] = name
+    cache_directories = {cache.parent for cache in cache_sources}
+    found_caches = set()
+    found_cache_directories = set()
+    payload = {}
+    mtimes = {}
     for path in capsule.rglob("*"):
-        st = path.lstat()
-        if stat.S_ISDIR(st.st_mode) or path == manifest_file:
+        if path in cache_directories:
+            check_cache_directory(path)
+            found_cache_directories.add(path)
             continue
-        require(
-            stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= 2 * 1024**2,
-            "Invalid staged release entry",
-        )
-        actual[path.relative_to(capsule).as_posix()] = sha(path.read_bytes())
-    require(actual == declared, "Staged scripts differ from their manifest")
-    return manifest
+        if path in cache_sources:
+            found_caches.add(path)
+            continue
+        name = path.relative_to(capsule).as_posix()
+        if name in directories:
+            require(stat.S_ISDIR(path.lstat().st_mode), "Invalid staged release entry")
+            continue
+        require(name in expected, "Unexpected entry in staged release")
+        info = path.lstat()
+        payload[name] = read_release_file(path, info=info)
+        mtimes[name] = int(info.st_mtime)
+    require(
+        {name: sha(data) for name, data in payload.items()} == expected,
+        "Staged scripts or controls differ from their manifest",
+    )
+    require(
+        found_cache_directories == {cache.parent for cache in found_caches},
+        "Unexpected empty Python cache directory",
+    )
+    for cache in found_caches:
+        source = cache_sources[cache]
+        check_cache_file(cache, capsule / source, payload[source], mtimes[source])
+    return manifest, payload
 
 
-def configuration_identity(info):
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
-            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-
-def installed_configuration(target, service, *, managed_release=OLD_RELEASE):
+def installed_configuration(
+    target, service, *, managed_release=OLD_RELEASE, require_managed=False
+):
     original = target.lstat()
+    linked = stat.S_ISLNK(original.st_mode)
+    require(not require_managed or linked, "Expected an installed managed launch agent link")
     source = target
-    if stat.S_ISLNK(original.st_mode):
+    if linked:
         require(re.fullmatch(r"[a-f0-9]{64}", managed_release), "Invalid managed release")
         managed = private(private(service / "launchd") / managed_release) / target.name
         require(
@@ -216,56 +349,81 @@ def installed_configuration(target, service, *, managed_release=OLD_RELEASE):
         and 0 < info.st_size <= limit,
         "Unexpected launch agent file",
     )
-    identity = configuration_identity(info)
+    identity = file_identity(info)
     descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as reader:
-        require(configuration_identity(os.fstat(reader.fileno())) == identity,
+        require(file_identity(os.fstat(reader.fileno())) == identity,
                 "Launch agent changed before reading")
         data = reader.read(limit + 1)
         require(len(data) == info.st_size
-                and configuration_identity(os.fstat(reader.fileno())) == identity
-                and configuration_identity(source.lstat()) == identity
+                and file_identity(os.fstat(reader.fileno())) == identity
+                and file_identity(source.lstat()) == identity
                 and source.resolve(strict=True) == source
-                and configuration_identity(target.lstat()) == configuration_identity(original)
+                and file_identity(target.lstat()) == file_identity(original)
                 and (source == target or target.readlink() == source),
                 "Launch agent changed while reading")
     return data
 
 
-def prepare_on_host(capsule, expected, user, minimum_free=RESERVE):
+def prepare_on_host(
+    capsule, expected, user, minimum_free=RESERVE, *, predecessor=OLD_RELEASE
+):
     """Create a new release and save original/proposed service settings. Never touch the running service."""
+    require(
+        predecessor in (OLD_RELEASE, MANAGED_PREDECESSOR),
+        "Unknown companion release predecessor",
+    )
     require(
         capsule.name == expected and re.fullmatch(r"[a-f0-9]{64}", expected),
         "Expected capsule digest required",
     )
-    manifest = validate(capsule)
+    manifest, payload = read_release(capsule)
     service = private(user / "retrace-services/companion")
     releases, receipts = private(service / "releases"), private(service / "receipts")
     require(
         shutil.disk_usage(service).free >= minimum_free + 2 * 1024**2,
         "Companion recording reserve is low",
     )
-    old = private(releases / OLD_RELEASE)
+    old = releases / predecessor
     launcher = old / "launcher.py"
-    require(
-        launcher.parent == launcher.resolve(strict=True).parent
-        and not launcher.is_symlink()
-        and sha(launcher.read_bytes()) == OLD_LAUNCHER,
-        "The deployed service launcher changed",
-    )
-    wheel_lock = manifest["files"]["scripts/audio_worker/runtime-lock.json"]
+    managed = predecessor == MANAGED_PREDECESSOR
+    scripts = manifest["files"]
+    if managed:
+        # The fixed directory digest attests the exact earlier manifest and shipped code.
+        old_manifest, old_payload = read_release(old, installed=True, verify_caches=True)
+        old_scripts = old_manifest["files"]
+        changed = {name for name in scripts if scripts[name] != old_scripts.get(name)}
+        require(
+            scripts.keys() == old_scripts.keys() and changed
+            and changed <= WORKER_UPGRADE_FILES,
+            "Unexpected code changes in the companion worker-only upgrade",
+        )
+        launcher_code = old_payload["launcher.py"]
+    else:
+        private(old)
+        launcher_code = read_release_file(launcher)
+        require(
+            sha(launcher_code) == OLD_LAUNCHER,
+            "The deployed service launcher changed",
+        )
+    wheel_lock = scripts[RUNTIME_LOCK]
     runtime = user / "Library/Application Support/Retrace Workers/runtimes" / wheel_lock
+    marker = runtime / ".retrace-ready"
     require(
-        (runtime / ".retrace-ready").is_file()
-        and not (runtime / ".retrace-ready").is_symlink()
+        marker.is_file() and not marker.is_symlink()
+        and read_release_file(marker) == (wheel_lock + "\n").encode("ascii")
+        and (runtime / "bin/python").is_file()
         and os.access(runtime / "bin/python", os.X_OK),
         "Prepare the isolated, locked runtime first",
     )
     identities = {}
-    for suffix, (mode, checksum) in AGENTS.items():
+    original_python = runtime / "bin/python" if managed else user / "outlook/.venv/bin/python"
+    for suffix, (mode, checksum) in (MANAGED_AGENTS if managed else AGENTS).items():
         label = "com.retrace.companion-" + suffix
         target = user / "Library/LaunchAgents" / (label + ".plist")
-        original = installed_configuration(target, service)
+        original = installed_configuration(
+            target, service, managed_release=predecessor, require_managed=managed
+        )
         require(
             sha(original) == checksum,
             "Launch agent changed since the read-only inventory",
@@ -275,9 +433,14 @@ def prepare_on_host(capsule, expected, user, minimum_free=RESERVE):
             configuration.get("Label") == label
             and not configuration.get("EnvironmentVariables")
             and configuration.get("ProgramArguments")
-            == [str(user / "outlook/.venv/bin/python"), "-I", str(launcher), mode],
+            == [str(original_python), "-I", str(launcher), mode],
             "Unexpected managed service configuration",
         )
+        if managed and suffix == "receiver":
+            # Worker-only rollout. Preserve the receiver link, arguments and
+            # exact bytes so a manual rollback doesn't restart ingestion.
+            identities[target.name] = (original, original)
+            continue
         configuration["ProgramArguments"] = [
             str(runtime / "bin/python"),
             "-I",
@@ -287,44 +450,21 @@ def prepare_on_host(capsule, expected, user, minimum_free=RESERVE):
         identities[target.name] = (original, plistlib.dumps(configuration))
     release = releases / expected
     # A retry verifies previous bytes. Existing directories are never overwritten.
-    if not release.exists():
+    if not os.path.lexists(release):
         with tempfile.TemporaryDirectory(
             prefix=".companion-code-", dir=releases
         ) as directory:
             tmp = Path(directory)
-            shutil.copytree(capsule / "scripts", tmp / "scripts")
-            for subdir in (tmp / "scripts", *(tmp / "scripts" / w for w in WORKERS)):
-                subdir.chmod(0o700)
-            shutil.copyfile(launcher, tmp / "launcher.py")
-            (tmp / "launcher.py").chmod(0o600)
-            shutil.copyfile(capsule / "manifest.json", tmp / "manifest.json")
+            (tmp / "scripts").mkdir(mode=0o700)
+            for name, data in (payload | {"launcher.py": launcher_code}).items():
+                destination = tmp / name
+                destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                destination.write_bytes(data)
+                destination.chmod(0o600)
             rename_exclusive(tmp, release)
-    private(release)
-    require(
-        sha((release / "manifest.json").read_bytes()) == expected
-        and not (release / "launcher.py").is_symlink()
-        and sha((release / "launcher.py").read_bytes()) == OLD_LAUNCHER,
-        "Existing release controls differ",
-    )
-    for relative, checksum in manifest["files"].items():
-        path = release / relative
-        require(
-            path.is_file()
-            and path.resolve() == path
-            and sha(path.read_bytes()) == checksum,
-            "Prepared code differs",
-        )
-    require(
-        {
-            p.relative_to(release).as_posix()
-            for p in release.rglob("*")
-            if not p.is_dir()
-        }
-        == set(manifest["files"]) | {"manifest.json", "launcher.py"},
-        "Unexpected files in prepared release",
-    )
+    read_release(release, installed=True)
     recovery = receipts / ("upgrade-" + expected)
-    if not recovery.exists():
+    if not os.path.lexists(recovery):
         with tempfile.TemporaryDirectory(
             prefix=".companion-config-", dir=receipts
         ) as directory:
@@ -340,7 +480,7 @@ def prepare_on_host(capsule, expected, user, minimum_free=RESERVE):
         for group, data in zip(("original", "proposed"), pair):
             path = recovery / group / name
             require(
-                path.resolve() == path and path.read_bytes() == data,
+                read_release_file(path) == data,
                 "Unexpected saved launch configuration",
             )
     return recovery
@@ -357,6 +497,12 @@ def main():
     prepare = commands.add_parser("prepare")
     prepare.add_argument("--capsule", type=Path, required=True)
     prepare.add_argument("--expect", required=True)
+    prepare.add_argument(
+        "--predecessor",
+        choices=(OLD_RELEASE, MANAGED_PREDECESSOR),
+        default=OLD_RELEASE,
+        help="Release whose launch agents are currently installed",
+    )
     options = parser.parse_args()
     if options.action == "build":
         print(
@@ -368,7 +514,12 @@ def main():
             )
         )
     else:
-        print(prepare_on_host(options.capsule.absolute(), options.expect, Path.home()))
+        print(
+            prepare_on_host(
+                options.capsule.absolute(), options.expect, Path.home(),
+                predecessor=options.predecessor,
+            )
+        )
 
 
 if __name__ == "__main__":
