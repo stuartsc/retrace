@@ -1,5 +1,8 @@
 import io
 import json
+import shutil
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +13,22 @@ from validate_noninteractive import main, run_clean_transcription_validation, va
 
 
 class NoninteractiveValidationTests(unittest.TestCase):
+    def test_cli_does_not_write_import_caches_into_the_frozen_source(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            scripts = folder / "source" / "scripts"
+            validation = scripts / "release_validation"
+            validation.mkdir(parents=True)
+            runner = scripts / "validate_noninteractive.py"
+            shutil.copyfile(Path(__file__).with_name(runner.name), runner)
+            shutil.copyfile(evidence.__file__, validation / "verify_signed_bundle.py")
+            (scripts.parent / ".build-validation" / "debug").mkdir(parents=True)
+            result = subprocess.run([sys.executable, "-E", str(runner), "debug", "--clean-receipt",
+                                     str(folder / "result.json")], cwd=folder, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"scratch directory must be fresh", result.stderr)
+            self.assertFalse(list(scripts.rglob("*.pyc")))
+
     def test_clean_receipt_disallows_filters_and_build_reuse(self):
         for extra in (["--filter", "OneSuite"], ["--skip-build"], ["--native-draft"], ["--native-coverage"]):
             argv = ["validate_noninteractive.py", "debug", "--clean-receipt", "/authored/receipt.json", *extra]

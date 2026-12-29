@@ -26,7 +26,13 @@ def validation_environment(source):
 
 
 def run_clean_transcription_validation(root, mode, output):
-    from release_validation import verify_signed_bundle as evidence
+    # An ordinary CLI invocation must leave even ignored inputs pristine.
+    previous = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        from release_validation import verify_signed_bundle as evidence
+    finally:
+        sys.dont_write_bytecode = previous
 
     output = output.resolve()
     scratch = evidence.clean_transcription_scratch(root, mode)
