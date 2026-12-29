@@ -78,6 +78,7 @@ struct ResourceUsageSeries {
     private var previous: ResourceUsageReading?
     private var started: Double?
     private var intervals: [Interval] = []
+    private var hostLoad = ResourceProcessingPolicy.LoadLimit()
     private(set) var snapshot = ResourceUsageSnapshot.unavailable
     var retainedSampleCount: Int { intervals.count }
     var systemMinuteAverage: Double? {
@@ -90,6 +91,9 @@ struct ResourceUsageSeries {
         var system: Double?
         if let previous {
             let duration = reading.uptime - previous.uptime
+            if !duration.isFinite || duration <= 0 || duration > ResourceProcessingPolicy.maximumSampleGap {
+                hostLoad.recoveryStarted = nil
+            }
             if duration > 0, duration <= 5 {
                 if let current = reading.cpuSeconds, let old = previous.cpuSeconds,
                    current.isFinite, old.isFinite, current >= old {
@@ -111,12 +115,21 @@ struct ResourceUsageSeries {
         intervals.removeAll { $0.end <= reading.uptime - 900 }
         if intervals.count > 4096 { intervals.removeFirst(intervals.count - 4096) }
         let systemWindow = systemAverage(seconds: 5, now: reading.uptime)
+        let isCurrent = reading.uptime.isFinite && cpu?.isFinite == true && system != nil
+        if let systemWindow, system != nil, systemWindow.isFinite, (0...100).contains(systemWindow) {
+            hostLoad.update(aboveLimit: systemWindow > ResourceProcessingPolicy.hostOverloadCPUPercent,
+                            belowRecovery: isCurrent && systemWindow < ResourceProcessingPolicy.hostRecoveryCPUPercent,
+                            at: reading.uptime)
+        } else {
+            hostLoad.recoveryStarted = nil
+        }
         snapshot = .init(observedAt: reading.date, sampleUptime: reading.uptime, cpuPercent: cpu,
                          systemCPUPercent: system, systemFiveSecondCPUPercent: systemWindow,
                          physicalFootprintBytes: reading.physicalFootprintBytes, logicalCoreCount: reading.logicalCoreCount,
                          oneMinute: window(seconds: 60, now: reading.uptime),
                          fifteenMinutes: window(seconds: 900, now: reading.uptime),
-                         isCurrent: cpu != nil && system != nil)
+                         isCurrent: isCurrent,
+                         hostCPULoad: .init(sampleUptime: reading.uptime, isOverloaded: hostLoad.exceeded))
         return snapshot
     }
 
@@ -189,7 +202,7 @@ public actor ResourceUsageMonitor: ResourceUsageProviding {
 
     public func snapshot() -> ResourceUsageSnapshot {
         var result = series.snapshot
-        if sampler == nil || NativeResourceUsageProbe.uptime - (result.sampleUptime ?? -.infinity) > 3 {
+        if sampler == nil || NativeResourceUsageProbe.uptime - (result.sampleUptime ?? -.infinity) > ResourceProcessingPolicy.maximumSampleGap {
             result.isCurrent = false
             result.cpuPercent = nil
             result.systemCPUPercent = nil

@@ -19,6 +19,18 @@ public struct ResourceUsageWindow: Sendable, Codable, Equatable {
     }
 }
 
+/// The host overload hold after processing this measurement and all prior
+/// measurements from the same sampler.
+public struct HostCPULoadObservation: Sendable, Codable, Equatable {
+    public let sampleUptime: Double
+    public let isOverloaded: Bool
+
+    public init(sampleUptime: Double, isOverloaded: Bool) {
+        self.sampleUptime = sampleUptime
+        self.isOverloaded = isOverloaded
+    }
+}
+
 public struct ResourceUsageSnapshot: Sendable, Codable, Equatable {
     public var observedAt: Date?
     public var sampleUptime: Double?
@@ -30,11 +42,14 @@ public struct ResourceUsageSnapshot: Sendable, Codable, Equatable {
     public var oneMinute: ResourceUsageWindow
     public var fifteenMinutes: ResourceUsageWindow
     public var isCurrent: Bool
+    /// Present for samplers that track recovery. Still requires current CPU measurements.
+    public let hostCPULoad: HostCPULoadObservation?
     public init(observedAt: Date? = nil, sampleUptime: Double? = nil,
                 cpuPercent: Double? = nil, systemCPUPercent: Double? = nil,
                 systemFiveSecondCPUPercent: Double? = nil, physicalFootprintBytes: UInt64? = nil,
                 logicalCoreCount: Int = 1, oneMinute: ResourceUsageWindow = .init(),
-                fifteenMinutes: ResourceUsageWindow = .init(), isCurrent: Bool = false) {
+                fifteenMinutes: ResourceUsageWindow = .init(), isCurrent: Bool = false,
+                hostCPULoad: HostCPULoadObservation? = nil) {
         self.observedAt = observedAt
         self.sampleUptime = sampleUptime
         self.cpuPercent = cpuPercent
@@ -45,6 +60,7 @@ public struct ResourceUsageSnapshot: Sendable, Codable, Equatable {
         self.oneMinute = oneMinute
         self.fifteenMinutes = fifteenMinutes
         self.isCurrent = isCurrent
+        self.hostCPULoad = hostCPULoad
     }
     public static let unavailable = ResourceUsageSnapshot()
 }

@@ -54,6 +54,159 @@ final class ResourceProcessingPolicyTests: XCTestCase {
         XCTAssertEqual(policy.reason, .cpuBudget)
     }
 
+    func testProducerRecoveryContinuesBetweenPollsWhileActiveAppBudgetStillApplies() {
+        var samples = HostCPUFixture(appPercent: 25)
+        var policy = ResourceProcessingPolicy()
+        for time in 0...5 { samples.append(time, hostPercent: 90) }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .systemBusy)
+
+        for time in 6...22 { samples.append(time) }
+        let cachedSample = samples.snapshot
+        for _ in 0..<20 { policy.update(cachedSample, idleSeconds: 0) }
+        XCTAssertEqual(policy.reason, .systemBusy, "Repeated polls cannot advance the recovery clock")
+
+        samples.append(23)
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .cpuBudget, "Only the host hold cleared after 15 measured seconds")
+    }
+
+    func testProducerLatchesOverloadThatOccursBetweenConsumerPolls() {
+        var samples = HostCPUFixture()
+        var policy = ResourceProcessingPolicy()
+        for time in 0...5 { samples.append(time) }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertNil(policy.reason)
+
+        for time in 6...10 { samples.append(time, hostPercent: 100) }
+        for time in 11...15 { samples.append(time) }
+        XCTAssertEqual(samples.snapshot.systemFiveSecondCPUPercent, 50)
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .systemBusy)
+
+        for time in 16...29 { samples.append(time) }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertNil(policy.reason)
+    }
+
+    func testProducerGapRestartsRecoveryEvenWithCurrentFiveSecondAverage() {
+        var samples = HostCPUFixture()
+        var policy = ResourceProcessingPolicy()
+        for time in 0...5 { samples.append(time, hostPercent: 90) }
+        for time in 6...16 { samples.append(time) }
+        samples.append(20)
+        XCTAssertEqual(samples.snapshot.systemFiveSecondCPUPercent, 50)
+
+        for time in 21...34 { samples.append(time) }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .systemBusy)
+        samples.append(35)
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertNil(policy.reason)
+    }
+
+    func testProducerMissingHostCountersBreakRecoveryAndRequireCompleteCoverage() {
+        var samples = HostCPUFixture()
+        var policy = ResourceProcessingPolicy()
+        for time in 0...5 { samples.append(time, hostPercent: 90) }
+        for time in 6...15 { samples.append(time) }
+        samples.append(16, hasHostCounter: false)
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .measurementsUnavailable)
+
+        for time in 17...21 { samples.append(time) }
+        XCTAssertTrue(samples.snapshot.isCurrent)
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .measurementsUnavailable, "The latest interval alone is insufficient")
+
+        for time in 22...36 { samples.append(time) }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .systemBusy)
+        samples.append(37)
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertNil(policy.reason)
+    }
+
+    func testProducerInvalidAppCounterBreaksHostRecovery() {
+        var samples = HostCPUFixture()
+        var policy = ResourceProcessingPolicy()
+        for time in 0...5 { samples.append(time, hostPercent: 90) }
+        for time in 6...15 { samples.append(time) }
+        samples.append(16, hasAppCounter: false)
+        XCTAssertEqual(samples.snapshot.systemFiveSecondCPUPercent, 50)
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .measurementsUnavailable)
+
+        for time in 17...32 { samples.append(time) }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .systemBusy)
+        samples.append(33)
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertNil(policy.reason)
+    }
+
+    func testProducerRecoveryAtSixtyEightRestartsAfterSeventyOne() {
+        var samples = HostCPUFixture()
+        var policy = ResourceProcessingPolicy()
+        for time in 0...5 { samples.append(time, hostPercent: 90) }
+        for time in 6...19 { samples.append(time, hostPercent: 68) }
+        for time in 20...24 { samples.append(time, hostPercent: 71) }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .systemBusy)
+
+        for time in 25...40 { samples.append(time, hostPercent: 68) }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .systemBusy)
+        samples.append(41, hostPercent: 68)
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertNil(policy.reason)
+    }
+
+    func testProducerStateRequiresCurrentMatchingMeasurement() throws {
+        var samples = HostCPUFixture()
+        var policy = ResourceProcessingPolicy()
+        for time in 0...5 { samples.append(time) }
+        let current = samples.snapshot
+        let observed = try XCTUnwrap(current.hostCPULoad)
+        XCTAssertFalse(observed.isOverloaded)
+
+        var stale = current
+        stale.isCurrent = false
+        XCTAssertEqual(stale.hostCPULoad, observed)
+        policy.update(stale, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .measurementsUnavailable)
+
+        var replacedMeasurement = current
+        replacedMeasurement.sampleUptime = 6
+        policy.update(replacedMeasurement, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .measurementsUnavailable)
+
+        var invalid = current
+        invalid.systemFiveSecondCPUPercent = .nan
+        policy.update(invalid, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .measurementsUnavailable)
+
+        policy.update(current, idleSeconds: 0)
+        XCTAssertNil(policy.reason)
+    }
+
+    func testDelayedOlderProducerSnapshotCannotClearObservedOverload() {
+        var samples = HostCPUFixture()
+        var policy = ResourceProcessingPolicy()
+        for time in 0...5 { samples.append(time) }
+        let delayed = samples.snapshot
+        for time in 6...10 { samples.append(time, hostPercent: 90) }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .systemBusy)
+
+        for _ in 0..<2 {
+            policy.update(delayed, idleSeconds: 0)
+            XCTAssertEqual(policy.reason, .measurementsUnavailable)
+        }
+        policy.update(samples.snapshot, idleSeconds: 0)
+        XCTAssertEqual(policy.reason, .systemBusy)
+    }
+
     func testFreshOCRCanPassQueuedHistoricalWorkDuringInteraction() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(1, cpu: 10)))
@@ -207,6 +360,31 @@ final class ResourceProcessingPolicyTests: XCTestCase {
               systemCPUPercent: system, systemFiveSecondCPUPercent: system,
               logicalCoreCount: 10, oneMinute: .init(cpuPercent: cpu, sampledSeconds: 60, elapsedSeconds: 60),
               isCurrent: true)
+    }
+}
+
+private struct HostCPUFixture {
+    private let appPercent: Double
+    private var series = ResourceUsageSeries()
+    private var lastSecond = 0
+    private var busyTicks: UInt32 = 0
+    private var idleTicks: UInt32 = 0
+
+    init(appPercent: Double = 10) { self.appPercent = appPercent }
+
+    var snapshot: ResourceUsageSnapshot { series.snapshot }
+
+    mutating func append(_ second: Int, hostPercent: UInt32 = 50, hasHostCounter: Bool = true,
+                         hasAppCounter: Bool = true) {
+        let elapsed = UInt32(second - lastSecond)
+        lastSecond = second
+        busyTicks += hostPercent * elapsed
+        idleTicks += (100 - hostPercent) * elapsed
+        series.append(.init(uptime: Double(second), date: Date(timeIntervalSince1970: Double(second)),
+                            cpuSeconds: hasAppCounter ? Double(second) * appPercent / 100 : nil,
+                            systemTicks: hasHostCounter
+                                ? .init(user: busyTicks, system: 0, idle: idleTicks, nice: 0) : nil,
+                            physicalFootprintBytes: nil, logicalCoreCount: 10))
     }
 }
 

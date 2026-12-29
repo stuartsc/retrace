@@ -71,6 +71,19 @@ final class ResourceUsageMonitorTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(first.physicalFootprintBytes), 0)
     }
 
+    func testSnapshotRoundTripsProducerStateAndDecodesLegacySamples() throws {
+        var series = ResourceUsageSeries()
+        let produced = series.append(reading(uptime: 10, cpu: 2))
+        let legacy = ResourceUsageSnapshot(sampleUptime: 10, isCurrent: true)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        XCTAssertEqual(try decoder.decode(ResourceUsageSnapshot.self, from: encoder.encode(produced)), produced)
+        let legacyData = try encoder.encode(legacy)
+        XCTAssertFalse(String(decoding: legacyData, as: UTF8.self).contains("hostCPULoad"))
+        XCTAssertEqual(try decoder.decode(ResourceUsageSnapshot.self, from: legacyData), legacy)
+    }
+
     func testMonitorStartsExplicitlyAndCloseJoinsSampling() async throws {
         let monitor = ResourceUsageMonitor(interval: .milliseconds(20))
         let unused = await monitor.snapshot()
@@ -79,12 +92,15 @@ final class ResourceUsageMonitorTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         let running = await monitor.snapshot()
         XCTAssertNotNil(running.observedAt)
+        XCTAssertEqual(try XCTUnwrap(running.hostCPULoad).sampleUptime, try XCTUnwrap(running.sampleUptime))
         await monitor.close()
         let stopped = await monitor.snapshot()
         XCTAssertFalse(stopped.isCurrent)
         try await Task.sleep(for: .milliseconds(40))
         let later = await monitor.snapshot()
         XCTAssertEqual(stopped.observedAt, later.observedAt)
+        XCTAssertEqual(stopped.hostCPULoad, later.hostCPULoad)
+        XCTAssertEqual(later.hostCPULoad?.sampleUptime, later.sampleUptime)
     }
 
     private func reading(uptime: Double, cpu: Double?, wall: Double = 100) -> ResourceUsageReading {
