@@ -327,6 +327,8 @@ def read_release(capsule, *, allow_working=False, installed=False, verify_caches
                 MANAGED_WORKER_PREDECESSOR,
                 MANAGED_TAIL_RECOVERY_PREDECESSOR,
                 MANAGED_WORKER_PRIORITY_PREDECESSOR,
+                # Installed inspection only. Do not admit this as a new upgrade route.
+                WORKER_PRIORITY_RELEASE,
             )
         ),
         "Python caches require the pinned installed predecessor",

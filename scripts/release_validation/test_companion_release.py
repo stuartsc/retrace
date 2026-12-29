@@ -841,6 +841,24 @@ class ManagedCompanionReleaseTests(TestCase):
             self.prepare(candidate, predecessor.name)
         self.assert_unpublished(predecessor)
 
+    def test_running_priority_release_only_accepts_reproducible_installed_caches(self):
+        predecessor, files = self.configure_worker_priority_predecessor()
+        candidate = self.capsule(self.output, files, commit=release.WORKER_PRIORITY_COMMIT)
+        with patch.object(release, "WORKER_PRIORITY_RELEASE", candidate.name):
+            self.prepare(candidate, predecessor=predecessor.name)
+            installed = self.releases / candidate.name
+            cache = self.cache(installed, self.worker)
+            raw = cache.read_bytes()
+            with self.assertRaises(ValueError):
+                release.read_release(installed, installed=True)
+            with self.assertRaises(ValueError):
+                release.read_release(candidate, verify_caches=True)
+            release.read_release(installed, installed=True, verify_caches=True)
+            self.assertEqual(cache.read_bytes(), raw)
+            cache.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+            with self.assertRaisesRegex(ValueError, "cache"):
+                release.read_release(installed, installed=True, verify_caches=True)
+
     def test_worker_priority_changes_only_worker_arguments_and_process_type(self):
         predecessor, files = self.configure_worker_priority_predecessor()
         cache = self.cache(predecessor, self.execution)
