@@ -85,6 +85,16 @@ struct ResourceUsageSeries {
         previous.map { systemAverage(seconds: 60, now: $0.uptime) } ?? nil
     }
 
+    /// Standalone governors have no shared sampler. Avoid reading the same
+    /// integer Mach ticks twice when several tasks request a turn together.
+    /// Return the original timestamp so polling cannot fabricate coverage.
+    mutating func poll(at uptime: Double, read: () -> ResourceUsageReading) -> ResourceUsageSnapshot {
+        if let previous, uptime >= previous.uptime, uptime - previous.uptime < 0.5 {
+            return snapshot
+        }
+        return append(read())
+    }
+
     @discardableResult mutating func append(_ reading: ResourceUsageReading) -> ResourceUsageSnapshot {
         if started == nil { started = reading.uptime }
         var cpu: Double?

@@ -93,6 +93,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private let resourceUsage: (any ResourceUsageProviding)?
     private var resourcePolicy = ResourceProcessingPolicy()
     private var fallbackResources = ResourceUsageSeries()
+    private var issuedRefresh: UInt64 = 0
+    private var appliedRefresh: UInt64 = 0
     private var environment = BackgroundProcessingEnvironment(idleSeconds: 0)
     private var waiters: [Waiter] = []
     private var active: BackgroundProcessingPermit?
@@ -431,6 +433,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         environment = .init(idleSeconds: 0)
         resourcePolicy = ResourceProcessingPolicy()
         fallbackResources = ResourceUsageSeries()
+        appliedRefresh = issuedRefresh
         consecutiveSpeech = 0
         consecutiveFreshOCR = 0
         consecutivePreferred = 0
@@ -811,11 +814,17 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     private func refreshEnvironment() async {
         guard !closed else { return }
+        issuedRefresh += 1
+        let refresh = issuedRefresh
         let process = ProcessInfo.processInfo
         let sample: ResourceUsageSnapshot
         if let resourceUsage { sample = await resourceUsage.snapshot() }
-        else { sample = fallbackResources.append(NativeResourceUsageProbe.read()) }
-        guard !closed else { return }
+        else { sample = fallbackResources.poll(at: NativeResourceUsageProbe.uptime, read: NativeResourceUsageProbe.read) }
+        // An admission or release may already have applied a later observation
+        // during the await. Never revoke active work on a superseded result.
+        // A fresh read that actually fails must still reach the pressure check.
+        guard !closed, refresh > appliedRefresh else { return }
+        appliedRefresh = refresh
         let thermalState = process.thermalState
         let seriousThermalPressure = thermalState == .serious || thermalState == .critical
         let memoryAllowsProcessing = seriousThermalPressure ? nil : memoryPressure?.allowsProcessing

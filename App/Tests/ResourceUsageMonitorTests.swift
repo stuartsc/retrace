@@ -4,6 +4,25 @@ import Shared
 @testable import App
 
 final class ResourceUsageMonitorTests: XCTestCase {
+    func testRapidStandaloneRequestsReuseTheLastReadingWithoutExtendingItsAge() throws {
+        var series = ResourceUsageSeries()
+        var probes = 0
+        for tick in 0...6_000 {
+            let now = Double(tick) / 1000
+            _ = series.poll(at: now) {
+                probes += 1
+                return reading(uptime: now, cpu: now / 10)
+            }
+        }
+        XCTAssertEqual(probes, 13)
+        XCTAssertEqual(try XCTUnwrap(series.snapshot.systemFiveSecondCPUPercent), 50, accuracy: 0.001)
+        let prior = series.poll(at: 6.001) { XCTFail("Duplicate tick"); return reading(uptime: 6.001, cpu: 1) }
+        XCTAssertEqual(prior.sampleUptime, 6)
+        let woke = series.poll(at: 15) { reading(uptime: 15, cpu: 1) }
+        XCTAssertFalse(woke.isCurrent)
+        XCTAssertNil(woke.systemFiveSecondCPUPercent)
+    }
+
     func testCPUUsesMonotonicTimeAndOneCoreUnitsDespiteWallClockChange() {
         var series = ResourceUsageSeries()
         _ = series.append(reading(uptime: 10, cpu: 2, wall: 100))

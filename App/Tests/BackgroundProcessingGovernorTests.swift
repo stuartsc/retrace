@@ -1254,6 +1254,31 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         }
     }
 
+    func testLateAdmissionReadCannotReplaceANewerObservation() async throws {
+        let resources = HeldMonitorGovernorResources()
+        let governor = BackgroundProcessingGovernor(resourceUsage: resources, monitorDelayInterval: .seconds(60))
+        if let permit = try await governor.tryAcquire(.indexing) { await governor.release(permit) }
+        let held = resources.holdNextRead()
+        defer { held.release() }
+        let older = Task { try await governor.tryAcquire(.indexing) }
+        await fulfillment(of: [held.entered], timeout: 3)
+        guard held.wasEntered else {
+            held.release()
+            _ = try await older.value
+            await governor.close()
+            return
+        }
+        if let permit = try await governor.tryAcquire(.indexing) { await governor.release(permit) }
+        let latest = await governor.snapshot().resourceUsage.sampleUptime
+        held.release()
+        let oldPermit = try await older.value
+        let after = await governor.snapshot().resourceUsage.sampleUptime
+        XCTAssertNotNil(latest)
+        XCTAssertEqual(after, latest, "An older read could spuriously revoke a newer review permit")
+        if let oldPermit { await governor.release(oldPermit) }
+        await governor.close()
+    }
+
     func testMonitorWaitsForHeldResourceRefreshBeforeRearmingNativeDelay() async throws {
         let resources = HeldMonitorGovernorResources()
         let checkpoints = MonitorDelayCheckpoints()
