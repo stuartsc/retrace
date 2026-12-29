@@ -195,6 +195,73 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertEqual(afterExpiry?.id, future, "The recovery window ages forward and admits newly current rows")
     }
 
+    func testReservedHistoricalSpeechWrapsDespiteContinuousFreshArrivals() async throws {
+        let quietStart = Schema.dateToTimestamp(now.addingTimeInterval(-3 * 86_400))
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM quiet WHERE i<1535)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(quietStart)+i,\(quietStart)+i+10,'microphone','audio/batch_quiet_'||i,'pending',
+                   'pending_low_energy_v1' FROM quiet
+            """)
+        let deferred = try await seed(at: Schema.timestampToDate(quietStart + 15))
+        let first = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now,
+            excluding: [deferred], preferSpeech: true)
+        XCTAssertEqual(first?.startTimeMilliseconds, quietStart)
+        let late = try await seed(at: Schema.timestampToDate(quietStart + 5))
+        let restored = Int64(try scalar("SELECT id FROM audio_captures WHERE audio_path='audio/batch_quiet_25'"))
+        try exec("UPDATE audio_captures SET quality_flags = NULL WHERE id = \(restored)")
+
+        var resumedSpeech: [Int64] = []
+        for turn in 1...7 {
+            let clock = now.addingTimeInterval(Double(turn * 15))
+            let fresh = try await seed(at: clock.addingTimeInterval(-10))
+            let normalTurn = try await queries.getFirstPassPendingBatch(now: clock, preferSpeech: true)
+            XCTAssertEqual(normalTurn?.id, fresh, "Fresh speech must keep its normal turn")
+
+            let reservedTurn = try await queries.getFirstPassPendingBatch(preferRecent: false, now: clock,
+                preferSpeech: true)
+            XCTAssertNotEqual(reservedTurn?.id, fresh, "Fresh speech cannot keep the historical sweep from wrapping")
+            if let selected = reservedTurn, selected.hasSpeechPriority, selected.id != fresh {
+                resumedSpeech.append(selected.id)
+                try await queries.deleteTranscription(id: selected.id)
+            }
+            try await queries.deleteTranscription(id: fresh)
+        }
+
+        XCTAssertEqual(resumedSpeech, [late, deferred, restored], "The next sweep revisits skipped keys in chronological order")
+        XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures WHERE transcript_status='pending'"), 1535)
+    }
+
+    func testReservedRecentSpeechWrapsDespiteContinuousFreshArrivals() async throws {
+        let quietStart = Schema.dateToTimestamp(now.addingTimeInterval(-23 * 3_600))
+        let historicalStart = quietStart - 2 * 86_400_000
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM quiet WHERE i<4095)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(historicalStart)+i,\(historicalStart)+i+10,'microphone','audio/batch_historical_'||i,'pending',
+                   'pending_low_energy_v1' FROM quiet
+            UNION ALL
+            SELECT '',\(quietStart)+i,\(quietStart)+i+10,'microphone','audio/batch_recent_'||i,'pending',
+                   'pending_low_energy_v1' FROM quiet WHERE i<1024
+            """)
+        let first = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        XCTAssertEqual(first?.startTimeMilliseconds, historicalStart)
+        let missed = try await seed(at: Schema.timestampToDate(quietStart + 10))
+
+        var recovered: Int64?
+        for turn in 1...5 {
+            let clock = now.addingTimeInterval(Double(turn * 15))
+            let fresh = try await seed(at: clock.addingTimeInterval(-10))
+            let reserved = try await queries.getFirstPassPendingBatch(preferRecent: false, now: clock, preferSpeech: true)
+            if reserved?.id == missed { recovered = reserved?.id }
+            let normal = try await queries.getFirstPassPendingBatch(now: clock, preferSpeech: true)
+            XCTAssertEqual(normal?.id, fresh, "Recovering speech before the cursor must preserve live priority")
+            try await queries.deleteTranscription(id: fresh)
+        }
+
+        XCTAssertEqual(recovered, missed, "The recent sweep wraps while the historical sweep is still paging through quiet rows")
+    }
+
     func testRecentRepairCursorDoesNotPromoteAncientOrFutureWorkToRecent() async throws {
         let old = try await seed(at: now.addingTimeInterval(-90_000), status: "needs_repair")
         let current = try await seed(at: now.addingTimeInterval(-100), status: "needs_repair")

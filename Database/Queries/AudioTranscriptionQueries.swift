@@ -1709,11 +1709,13 @@ public actor AudioTranscriptionQueries {
 
     // MARK: - Backfill Queries
 
+    private static let freshFirstPassInterval: TimeInterval = 120
+
     /// A bounded chronological lane for newly captured speech-like or unclassified
     /// audio. This narrow ordering window is not a first-pass eligibility expiry;
     /// getFirstPassPendingBatch also supplies older and quiet retained recordings.
     public func getFreshPendingBatch(now: Date = Date(), excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
-        let lower = now.addingTimeInterval(-120).timeIntervalSince1970 * 1_000
+        let lower = now.addingTimeInterval(-Self.freshFirstPassInterval).timeIntervalSince1970 * 1_000
         let upper = now.timeIntervalSince1970 * 1_000
         guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
             throw DatabaseError.queryExecutionFailed("Fresh audio selection requires a representable clock")
@@ -1815,20 +1817,31 @@ public actor AudioTranscriptionQueries {
             }
         }
         if preferSpeech {
-            if preferRecent {
-                if let speech = try oldestSpeechPage(excluding: ids) { return speech }
-            } else if let speech = try reservedSpeechPage(in: firstPassDay(at: now), excluding: ids) {
-                return speech
+            let day = try firstPassDay(at: now)
+            // Before the inclusive live window. Fresh arrivals get their own turns
+            // and cannot take the recovery turn while either sweep needs to wrap.
+            let freshStart = Int64(now.addingTimeInterval(-Self.freshFirstPassInterval).timeIntervalSince1970 * 1_000)
+            let upper = freshStart - 1
+            let (historical, nextHistoricalSweep) = try speechSweepPage(from: historicalSpeechSweep,
+                in: (lower: Int64.min, upper: upper), excluding: ids)
+            historicalSpeechSweep = nextHistoricalSweep
+            if let historical { return historical }
+
+            if !preferRecent {
+                let (missedRecent, nextRecoverySweep) = try speechSweepPage(from: recoverySpeechSweep,
+                    in: (lower: day.lower, upper: upper), excluding: ids)
+                recoverySpeechSweep = nextRecoverySweep
+                if let missedRecent { return missedRecent }
             }
         }
         return try selectAutomaticBatch(status: "pending", newestFirst: false, excluding: ids)
     }
 
     private typealias PendingAudioKey = (start: Int64, id: Int64)
+    private typealias PendingSpeechSweep = (after: PendingAudioKey, upper: Int64)
 
-    private var speechCursor: PendingAudioKey?
-    private var recoverySpeechCursor: PendingAudioKey?
-    private var recoverySpeechUpper: Int64?
+    private var historicalSpeechSweep: PendingSpeechSweep?
+    private var recoverySpeechSweep: PendingSpeechSweep?
 
     private func firstPassDay(at now: Date) throws -> (lower: Int64, upper: Int64) {
         let lower = now.addingTimeInterval(-86_400).timeIntervalSince1970 * 1_000
@@ -1839,32 +1852,25 @@ public actor AudioTranscriptionQueries {
         return (Int64(lower), Int64(upper))
     }
 
-    /// Keep the page position when a match still needs admission.
-    private func oldestSpeechPage(excluding ids: [Int64]) throws -> UntranscribedBatch? {
-        let (row, next) = try speechPage(after: speechCursor, excluding: ids)
-        if row == nil { speechCursor = next }
-        return row
-    }
-
-    private func reservedSpeechPage(in range: (lower: Int64, upper: Int64),
-                                    excluding ids: [Int64]) throws -> UntranscribedBatch? {
-        try BackgroundProcessingContext.checkCancellation()
-        if let previousUpper = recoverySpeechUpper, range.upper < previousUpper {
-            recoverySpeechCursor = nil
-        }
-        recoverySpeechUpper = range.upper
-        if let historical = try oldestSpeechPage(excluding: ids) { return historical }
-        let after = recoverySpeechCursor.flatMap { $0.start >= range.lower ? $0 : nil }
-        let (row, next) = try speechPage(after: after, in: range, excluding: ids)
-        recoverySpeechCursor = row == nil ? next : after
-        return row
+    /// Freeze the upper bound once a sweep advances over a full page. Reaching
+    /// that bound drops the cursor so the next sweep checks earlier keys again.
+    /// A returned match still needs admission, so keep its preceding page position.
+    private func speechSweepPage(from sweep: PendingSpeechSweep?, in range: (lower: Int64, upper: Int64),
+                                 excluding ids: [Int64]) throws -> (UntranscribedBatch?, PendingSpeechSweep?) {
+        let upper = min(sweep?.upper ?? range.upper, range.upper)
+        guard range.lower <= upper else { return (nil, nil) }
+        let previous = sweep?.after
+        let after = previous.flatMap { (range.lower...upper).contains($0.start) ? $0 : nil }
+        let (row, next) = try speechPage(after: after, in: (lower: range.lower, upper: upper), excluding: ids)
+        let position = row == nil ? next : after
+        return (row, position.map { (after: $0, upper: upper) })
     }
 
     private static let speechPageLimit = 512
 
     /// Page by indexed raw keys first, then look up visible batch rows. Separate
     /// same-time and later-time seeks keep even a long run of tied timestamps bounded.
-    private func speechPage(after: PendingAudioKey?, in range: (lower: Int64, upper: Int64)? = nil,
+    private func speechPage(after: PendingAudioKey?, in range: (lower: Int64, upper: Int64),
                             excluding ids: [Int64]) throws -> (UntranscribedBatch?, PendingAudioKey?) {
         try BackgroundProcessingContext.checkCancellation()
         guard ids.count <= 256 else { throw DatabaseError.queryExecutionFailed("Too many deferred audio rows") }
@@ -1872,14 +1878,14 @@ public actor AudioTranscriptionQueries {
             SELECT id AS page_id, start_time AS page_start
             FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
             WHERE transcript_status = 'pending'
+            AND start_time BETWEEN :lower AND :upper
             """
-        let window = range == nil ? "" : "AND start_time BETWEEN :lower AND :upper"
         let page = after == nil
-            ? "\(rawKeys) \(window)"
+            ? rawKeys
             : """
-                \(rawKeys) AND start_time = :afterStart AND id > :afterID \(window)
+                \(rawKeys) AND start_time = :afterStart AND id > :afterID
                 UNION ALL
-                \(rawKeys) AND start_time > :afterStart \(window)
+                \(rawKeys) AND start_time > :afterStart
                 """
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         let sql = """
@@ -1897,10 +1903,8 @@ public actor AudioTranscriptionQueries {
             sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":afterStart"), after.start)
             sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":afterID"), after.id)
         }
-        if let range {
-            sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":lower"), range.lower)
-            sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":upper"), range.upper)
-        }
+        sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":lower"), range.lower)
+        sqlite3_bind_int64(statement, sqlite3_bind_parameter_index(statement, ":upper"), range.upper)
         sqlite3_bind_text(statement, sqlite3_bind_parameter_index(statement, ":lowEnergy"),
             AudioPreparationMetadata.lowEnergyPending, -1, SQLITE_TRANSIENT)
         let firstExcluded = sqlite3_bind_parameter_count(statement) - Int32(ids.count) + 1
