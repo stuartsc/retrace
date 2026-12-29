@@ -115,6 +115,34 @@ public struct TranscriptRevisionQuality: Sendable {
         }
     }
 
+    /// Only the companion's validated dual-crop path may use this append rule.
+    /// A published prefix must retain the exact saved spelling and punctuation.
+    public static func admitsCompanionTail(saved: String, candidate: String,
+                                           words: [CompanionTimedWord], prefixWordCount: Int) -> Bool {
+        guard (4...32).contains(prefixWordCount), (7...64).contains(words.count) else { return false }
+        let added = words.count - prefixWordCount
+        guard (3...32).contains(added),
+              saved.utf8.count <= 4096, candidate.utf8.count <= 4096,
+              !candidate.contains("*"),
+              candidate.utf8.elementsEqual(words.map(\.text).joined(separator: " ").utf8),
+              saved.utf8.elementsEqual(words.prefix(prefixWordCount).map(\.text).joined(separator: " ").utf8) else {
+            return false
+        }
+        let old = tokens(saved), new = tokens(candidate)
+        guard old.count == prefixWordCount, new.count == words.count,
+              words.indices.allSatisfy({ index in
+                  let recognised = tokens(words[index].text)
+                  return recognised.count == 1 &&
+                      recognised[0].value == new[index].value &&
+                      recognised[0].caseSensitiveSpelling == new[index].caseSensitiveSpelling
+              }),
+              !(1...added).contains(where: { start in
+                  old.indices.allSatisfy { old[$0].value == new[start + $0].value }
+              }),
+              repetitions(new).allSatisfy({ $0.upperBound <= prefixWordCount }) else { return false }
+        return unmatchedProtectedTerms(new, in: candidate, matched: Set(0..<prefixWordCount)).isEmpty
+    }
+
     /// Only an unmatched title-cased opener needs lexical classification. Keep
     /// ambiguous nouns and unclassified words protected along with recognised names.
     private static func unmatchedProtectedTerms(_ words: [Token], in text: String,

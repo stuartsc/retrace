@@ -22,6 +22,111 @@ enum CompanionWire {
         return a == b
     }
     static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+
+    // These crop checks match restore_tail in scripts/retrace_companion/repair.py.
+    // Agreement on overlapping crops does not establish independent recognition.
+    private static let tailWordPattern = try? NSRegularExpression(pattern: #"[\p{L}\p{N}_]+(?:'[\p{L}\p{N}_]+)*"#)
+    private static let tailCriticalPattern = try? NSRegularExpression(pattern: #"""
+        [$£€¥%]|\d+(?:[.,]\d+)*|\b(?:no|not|never|neither|nor|without|cannot|\w+n't|
+        (?:dis)?approv(?:e[ds]?|ing|al)|zero|oh|nought|one|two|three|four|five|six|seven|eight|nine|ten|
+        eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|
+        forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion|
+        half|quarter|minus|plus|point|per\s+cent|percent|dollars?|cents?|pounds?|euros?|AUD|USD|GBP|EUR)\b
+        """#, options: [.caseInsensitive, .allowCommentsAndWhitespace])
+
+    /// Check the bounded proof at import and when considering automatic use.
+    /// The recorder's saved wording is checked only when selecting a reading.
+    static func tailRecoveryWords(_ proof: CompanionTailRecovery,
+                                  in enrichment: CompanionSpeakerEnrichment) throws -> [CompanionTimedWord] {
+        let duration = Double(enrichment.sourceIdentity.sampleCount) / 16_000
+        guard proof.version == 1, (4...32).contains(proof.prefixWordCount),
+              (3...32).contains(proof.alternate.count), enrichment.sourceIdentity.isValid,
+              enrichment.enhancedText.utf8.count <= 128 * 1024,
+              let tailWordPattern, let tailCriticalPattern,
+              proof.start.isFinite, proof.end.isFinite, proof.start >= 0, proof.end <= duration,
+              (1.25...8).contains(proof.end - proof.start) else { throw CompanionError.invalidPayload }
+        let count = proof.prefixWordCount + proof.alternate.count
+        guard !enrichment.turns.isEmpty, enrichment.turns.count <= count else { throw CompanionError.invalidPayload }
+        var words: [CompanionTimedWord] = []
+        var previous = 0.0
+        for turn in enrichment.turns {
+            guard let timed = turn.words, !timed.isEmpty, timed.count <= count - words.count,
+                  previous <= turn.start, turn.end <= duration else { throw CompanionError.invalidPayload }
+            try turn.validateWords()
+            guard timed.allSatisfy({ word in
+                word.asrProbability.map { (0...1).contains($0) } == true
+            }) else { throw CompanionError.invalidPayload }
+            words.append(contentsOf: timed)
+            previous = turn.end
+        }
+        guard words.count == count, words[proof.prefixWordCount - 1].end <= proof.start - 0.25 else {
+            throw CompanionError.invalidPayload
+        }
+
+        func lexicalTokens(_ text: String) -> [String] {
+            let normal = text.precomposedStringWithCompatibilityMapping
+                .replacingOccurrences(of: "’", with: "'")
+            return tailWordPattern.matches(in: normal, range: NSRange(normal.startIndex..., in: normal))
+                .compactMap { Range($0.range, in: normal).map { String(normal[$0]) } }
+        }
+        func caseFold(_ text: String) -> String {
+            text.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        }
+        func reading(_ words: [CompanionTimedWord]) throws -> [(token: String, probability: Double)] {
+            let text = words.map(\.text).joined(separator: " ")
+            guard text.utf8.count <= 512 else { throw CompanionError.invalidPayload }
+            let canonical = caseFold(text.precomposedStringWithCompatibilityMapping)
+                .replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "ʼ", with: "'")
+            guard !text.unicodeScalars.contains(where: { $0.value < 32 || "[](){}*<>".unicodeScalars.contains($0) }),
+                  tailCriticalPattern.firstMatch(in: canonical, range: NSRange(canonical.startIndex..., in: canonical)) == nil else {
+                throw CompanionError.invalidPayload
+            }
+            var end = max(0, proof.start - 0.251)
+            var total = 0.0
+            let tokens = try words.map { word -> (String, Double) in
+                guard word.text == word.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let score = word.asrProbability, (0.55...1).contains(score),
+                      end <= word.start, word.start < word.end, word.end <= min(duration, proof.end + 0.251),
+                      word.end > proof.start, word.start < proof.end else { throw CompanionError.invalidPayload }
+                // A recognizer word can carry adjacent punctuation. It still
+                // has to describe exactly one lexical word in either crop.
+                let recognised = lexicalTokens(word.text)
+                guard recognised.count == 1 else { throw CompanionError.invalidPayload }
+                end = word.end
+                total += score
+                return (recognised[0], score)
+            }
+            guard total >= 0.75 * Double(words.count), Set(tokens.map { caseFold($0.0) }).count >= 3 else {
+                throw CompanionError.invalidPayload
+            }
+            return tokens
+        }
+
+        let near = Array(words.dropFirst(proof.prefixWordCount))
+        let nearReading = try reading(near), wideReading = try reading(proof.alternate)
+        let prefix = lexicalTokens(caseFold(words.prefix(proof.prefixWordCount).map(\.text).joined(separator: " ")))
+        let suffix = nearReading.map(\.token)
+        let combined = lexicalTokens(enrichment.enhancedText)
+        guard !prefix.isEmpty, combined.suffix(suffix.count).elementsEqual(suffix),
+              combined.dropLast(suffix.count).map(caseFold).elementsEqual(prefix) else {
+            throw CompanionError.invalidPayload
+        }
+        if prefix.count >= 2 {
+            let foldedSuffix = suffix.map(caseFold)
+            guard !(2...min(prefix.count, suffix.count)).contains(where: {
+                prefix.suffix($0).elementsEqual(foldedSuffix.prefix($0))
+            }) else { throw CompanionError.invalidPayload }
+        }
+        for i in near.indices {
+            let a = near[i], b = proof.alternate[i]
+            guard nearReading[i].token == wideReading[i].token,
+                  max(nearReading[i].probability, wideReading[i].probability) >= 0.65,
+                  abs(a.start - b.start) <= 0.25, abs(a.end - b.end) <= 0.25,
+                  max(a.start, b.start) < min(a.end, b.end) else { throw CompanionError.invalidPayload }
+        }
+        return words
+    }
+
     static func validate(_ result: CompanionResult, request: CompanionJobRequest, id: String) throws {
         guard result.version == 1, result.jobID == id, result.sourceStoreID == request.sourceStoreID,
               result.kind == request.kind else { throw CompanionError.invalidPayload }
@@ -53,6 +158,12 @@ enum CompanionWire {
             guard reasons.count <= CompanionReviewReason.allCases.count, Set(reasons).count == reasons.count,
                   enhanced.repairDisposition == nil || request.processingStage == .repair,
                   enhanced.repairDisposition != .accepted || enhanced.publishedStage(for: request) == .repair else { throw CompanionError.invalidPayload }
+            if let recovery = enhanced.tailRecovery {
+                guard request.processingStage != .repair, enhanced.qualityEvidenceSHA256 != nil else {
+                    throw CompanionError.invalidPayload
+                }
+                _ = try tailRecoveryWords(recovery, in: enhanced)
+            }
             try CompanionBounds.text(enhanced.enhancedText, max: 128 * 1024, empty: true)
             try CompanionBounds.digest(enhanced.modelFingerprint)
             var previous = -1.0, textBytes = 0
