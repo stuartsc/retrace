@@ -79,7 +79,8 @@ public actor AudioContextualRefinementManager {
         maxBatches: Int? = nil,
         recentSince: Date? = nil,
         freshOnly: Bool = false,
-        historicalBefore: Date? = nil
+        historicalBefore: Date? = nil,
+        idleLowPowerPermitID: UUID? = nil
     ) async -> RefinementResult {
         guard !isRunning else {
             Log.warning("[ContextualRefinement] Already running, skipping", category: .processing)
@@ -121,7 +122,7 @@ public actor AudioContextualRefinementManager {
             if let batchLimit, attemptedBatches >= batchLimit { break }
             if sharedOnly > 0 && (selectedBatches >= 3 || ContinuousClock.now >= screeningDeadline) { break }
             // A deferred third pass gives the next scheduling turn back to pass 2.
-            if runMode == .automatic && !allowsAutomaticTurn(scheduled: scope != nil) {
+            if runMode == .automatic && !allowsAutomaticTurn(scheduled: scope != nil, idleLowPowerPermitID: idleLowPowerPermitID) {
                 let reason = BackgroundProcessingContext.isCancelled ? "cancelled" : "idle_or_power_gate"
                 Log.debug("[ContextualRefinement] phase=admission reason=\(reason)", category: .processing)
                 break
@@ -191,7 +192,7 @@ public actor AudioContextualRefinementManager {
                 }
 
                 // Re-check idle and power before each batch.
-                if runMode == .automatic && !allowsAutomaticTurn(scheduled: scope != nil) {
+                if runMode == .automatic && !allowsAutomaticTurn(scheduled: scope != nil, idleLowPowerPermitID: idleLowPowerPermitID) {
                     totalDeferred += 1
                     let reason = BackgroundProcessingContext.isCancelled ? "cancelled" : "idle_or_power_gate"
                     Log.info("[ContextualRefinement] phase=admission reason=\(reason)", category: .processing)
@@ -237,7 +238,7 @@ public actor AudioContextualRefinementManager {
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
                     fileVersion: version, scoped: scope != nil, manual: runMode == .manual && BackgroundProcessingContext.explicitRequest,
-                    lookupDeadline: lookupDeadline)
+                    lookupDeadline: lookupDeadline, needsMains: runMode == .automatic && idleLowPowerPermitID != nil)
                 if case .failed = result {
                     Log.error("[ContextualRefinement] \(result.diagnostic)", category: .processing)
                 } else {
@@ -318,10 +319,17 @@ public actor AudioContextualRefinementManager {
 
     // MARK: - Idle Detection
 
-    private nonisolated func allowsAutomaticTurn(scheduled: Bool) -> Bool {
+    private nonisolated func allowsAutomaticTurn(scheduled: Bool, idleLowPowerPermitID: UUID?) -> Bool {
         guard (try? BackgroundProcessingContext.checkCancellation()) != nil else { return false }
-        let hasPermit = scheduled && BackgroundProcessingContext.permit != nil
+        let permit = scheduled ? BackgroundProcessingContext.permit : nil
+        let hasPermit = permit != nil
         let reading = power()
+        if reading.lowPower {
+            // The scoped caller can read at most one recording. An unrelated
+            // permit or a change to battery power must not enable this path.
+            guard let permit, permit.id == idleLowPowerPermitID, permit.threadCount == 1 else { return false }
+            return reading.onAC
+        }
         return Self.allowsAutomaticTurn(onAC: reading.onAC,
             lowPower: reading.lowPower, hasPermit: hasPermit,
             idleSeconds: hasPermit ? 0 : min(
@@ -337,7 +345,7 @@ public actor AudioContextualRefinementManager {
 
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
                                     fileURL: URL, fileVersion: SavedAACVersion?, scoped: Bool,
-                                    manual: Bool, lookupDeadline: ContinuousClock.Instant?) async -> AudioRefinementBatchResult {
+                                    manual: Bool, lookupDeadline: ContinuousClock.Instant?, needsMains: Bool) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
         let prompt: String
@@ -397,6 +405,9 @@ public actor AudioContextualRefinementManager {
         }
 
         // 4. Re-read the original recording with a text hint.
+        // Media and model work can each outlast a power-source change. Check
+        // here as well as on the governor's next environment observation.
+        if needsMains && !power().onAC { return .deferred(phase: .inference, reason: "power_changed") }
         let decision: AudioTranscriptionDecision
         do {
             try legacyFence?.withAdmission {}
@@ -408,6 +419,7 @@ public actor AudioContextualRefinementManager {
                     transcriptionService: transcriptionService, wordLevel: true, initialPrompt: prompt)
             }
             try BackgroundProcessingContext.checkCancellation()
+            if needsMains && !power().onAC { return .deferred(phase: .commit, reason: "power_changed") }
             try legacyFence?.withAdmission {}
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .inference) }

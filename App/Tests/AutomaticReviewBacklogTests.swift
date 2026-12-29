@@ -17,6 +17,14 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     private static let unclassifiedCount = 1_031
 
     func testAutomaticQualityAndContextKeepFinishedDraftDespitePendingBacklog() async throws {
+        try await checkBacklog(lowPowerDuringCatchUp: false)
+    }
+
+    func testQuietLowPowerGrantReviewsMissedContextAtOrdinaryPace() async throws {
+        try await checkBacklog(lowPowerDuringCatchUp: true)
+    }
+
+    private func checkBacklog(lowPowerDuringCatchUp: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("automatic-review-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                attributes: [.posixPermissions: 0o700])
@@ -135,17 +143,20 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         }
         XCTAssertEqual(historicalCandidate.path, older.relativePath)
 
-        // Both missed reviews can finish in a single quiet macOS grant. The first
-        // comparison has to commit before a new reading can use the shorter rest.
+        // The short follow-up is only available at normal power. Low Power Mode
+        // needs a new grant at the ordinary pace, even after a fast comparison.
+        let missedContextManager = AudioContextualRefinementManager(transcriptionService: inference,
+            transcriptionQueries: queries, audioWriter: writer, storageRoot: root,
+            mediaReader: mediaReader, automaticReader: automaticReader, power: { (true, lowPowerDuringCatchUp) })
         func quiet(_ uptime: Double) -> BackgroundProcessingEnvironment {
-            .init(idleSeconds: 600, resourceUsage: .init(observedAt: now, sampleUptime: uptime,
+            .init(idleSeconds: 600, lowPowerMode: lowPowerDuringCatchUp, resourceUsage: .init(observedAt: now, sampleUptime: uptime,
                 cpuPercent: 12, systemFiveSecondCPUPercent: 25, oneMinute: sample.oneMinute, isCurrent: true))
         }
         clock.advance(60)
         grant.grant()
         await governor.updateEnvironment(quiet(clock.now))
         let missedPriority = try await runTurn(priority: AudioReviewPriority(), governor: governor, quality: quality,
-            context: context, now: now, expectedRest: .seconds(3))
+            context: missedContextManager, now: now, expectedRest: .seconds(lowPowerDuringCatchUp ? 15 : 3))
         let missedAfterQuality = try await reader.getRetainedFirstPassEntry(id: missed.rawBatchID)
         guard reviewFlags(missedAfterQuality).contains(AudioPreparationMetadata.wordReview) else {
             return XCTFail("Pass 2 should review the two-hour-old draft before the historical quality candidate")
@@ -162,7 +173,14 @@ final class AutomaticReviewBacklogTests: XCTestCase {
 
         clock.advance(3)
         await governor.updateEnvironment(quiet(clock.now))
-        _ = try await runTurn(priority: missedPriority, governor: governor, quality: quality, context: context, now: now)
+        if lowPowerDuringCatchUp {
+            let early = try await governor.tryAcquire(.localAudioRefinement)
+            XCTAssertNil(early)
+            clock.advance(12)
+            grant.grant()
+            await governor.updateEnvironment(quiet(clock.now))
+        }
+        _ = try await runTurn(priority: missedPriority, governor: governor, quality: quality, context: missedContextManager, now: now)
         XCTAssertTrue(grant.allowsProcessing)
         let missedSearchResults = try await queries.searchTranscriptions(query: "catalogue")
         XCTAssertEqual(missedSearchResults.map(\.id), [missed.rawBatchID])

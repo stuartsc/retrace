@@ -1695,8 +1695,10 @@ public actor AppCoordinator {
                         attempted = result.attemptedCount > 0
                         committed = result.refinedCount > 0 || result.keptCount > 0
                     case .recentContext, .missedContext, .historicalContext:
+                        let lowPowerGrant = await governor.idleLowPowerContextPermitID(permit)
                         let result = await context.processAllPendingRefinements(maxBatches: 1,
-                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
+                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
+                            idleLowPowerPermitID: lowPowerGrant)
                         attempted = result.attemptedCount > 0
                         committed = result.refinedCount > 0 || result.keptCount > 0
                     }
