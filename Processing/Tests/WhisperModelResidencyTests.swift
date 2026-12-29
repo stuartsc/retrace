@@ -242,6 +242,21 @@ final class WhisperModelResidencyTests: XCTestCase {
         XCTAssertEqual(words.map(\.word), ["Yes", "yes,", "agreed."])
         XCTAssertEqual(words.map(\.start), [4.04, 4.50, 5.04])
         XCTAssertEqual(words.map(\.end), [4.30, 4.72, 5.61])
+        XCTAssertEqual(words.map(\.confidence), [0.9, 0.8, 0.6])
+    }
+
+    func testWordTrustCannotComeFromAPeriodOrTheLastPieceOfAWrongWord() throws {
+        typealias Token = WhisperCppTranscriptionService.WordToken
+        for leading in [0.18, Double.nan, -1, 1.5] {
+            let words = try XCTUnwrap(WhisperCppTranscriptionService.timedWords(
+                text: "refraction. next", tokens: [
+                    Token(text: " ref", start: 0, end: 6, confidence: leading),
+                    Token(text: "raction", start: 6, end: 36, confidence: 0.98),
+                    Token(text: ".", start: 36, end: 36, confidence: 0.99),
+                    Token(text: " next", start: 37, end: 60, confidence: 0.91)
+                ], start: 0, end: 60, after: 0, limit: 60))
+            XCTAssertEqual(words.map(\.confidence), [(0...1).contains(leading) ? leading : nil, 0.91])
+        }
     }
 
     func testUnsupportedSegmentOrLexicalTokenWithholdsTheWholeAlignment() {

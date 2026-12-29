@@ -403,16 +403,19 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         var lastStart = start, lastEnd = start
         var previousWordEnd = start
         var confidence: Double?
+        var missingScore = false
         func finishWord() -> Bool {
             guard !word.isEmpty else { return true }
             nativeWords.append(word)
             if lastEnd > wordStart, !word.contains(where: \.isWhitespace) {
                 guard wordStart >= previousWordEnd else { return false }
                 result.append(TranscriptionWord(word: word, start: Double(wordStart) / 100,
-                                                end: Double(lastEnd) / 100, confidence: confidence))
+                                                end: Double(lastEnd) / 100, confidence: missingScore ? nil : confidence))
                 previousWordEnd = lastEnd
             }
             word = ""
+            confidence = nil
+            missingScore = false
             return true
         }
         for token in tokens {
@@ -425,7 +428,15 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             word += piece
             lastStart = token.start
             lastEnd = token.end
-            confidence = (0...1).contains(token.confidence) ? token.confidence : nil
+            // Whisper emits subwords and punctuation as separate tokens.
+            // A confident suffix or full stop cannot vouch for the word.
+            if piece.contains(where: { $0.isLetter || $0.isNumber }) {
+                if (0...1).contains(token.confidence) {
+                    confidence = min(confidence ?? 1, token.confidence)
+                } else {
+                    missingScore = true
+                }
+            }
         }
         guard finishWord(), !nativeWords.isEmpty, nativeWords.joined(separator: " ") == text else { return nil }
         return result
