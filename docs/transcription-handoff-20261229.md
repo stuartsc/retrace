@@ -168,3 +168,26 @@ The proposed label was still “Draft” on a normal transcribed row even when a
 The first unprimed two-track diagnostic started a new process per trial and exercised the 500-row metadata queue and missing local quality model. Controller p95 was 1.090 s and 1.030 s over 20 runs per source. The worst readings retained 12/14 microphone and 14/14 Mac-audio words. Each opening pair and ending survived. Replaced the private harness with independent cold and warm suites. The first parser rejected real service statistics. Reproduced it, then added exact per-track service validation. Hashing the pinned model before the clock starts means the filesystem cache may be warm. Neither mode measures physical microphone onset or pixels.
 
 Source `cb63507` is a separate 2612.29.4 candidate. It includes the shared status labels, the cold replay and an automatic two-pass fixture with 208,338 pending rows. Its real recording, governor, receipt and search paths use synthetic test inputs. The prior release checks cannot qualify it. Signing, live swap and installed acceptance remain open.
+
+## 2612.29.4 verification · source cb63507
+
+On the companion, 2,291 of 2,331 tests passed and 40 skipped. The fresh optimised build completed in 320.88 seconds. The release verifier paired its logs and clean receipts with this source and raw executable SHA-256 `898ccbd06b146bca0b68393bddbaf8465b5bd7010fe395bd27d0013b64a88ca6`. The automatic backlog test passed five more isolated runs. It uses controlled recognition outputs with actual media, scheduling, database and search paths. Under a separate 500-row backlog the slowest of five searches per track, including the write, took 7.941 ms for microphone and 7.906 ms for Mac audio.
+
+On the M1 Max, the fresh optimised build completed in 477.67 seconds. The focused suite passed 238 with one skip. The first unfiltered run finished with 2,017 passes, 38 skips and 276 failing test cases (409 assertions or unexpected errors). A comparison by test-name digest found that 275 of those cases passed on the companion. The remaining locale lookup failed here and was skipped there. No assertion was waived. The separate Python suites passed 173 checks, with Ruff clean.
+
+| Authored source | Cold p95 | Warm p95 | Openings present | Worst ordered word recall |
+| --- | ---: | ---: | ---: | ---: |
+| Microphone | 1.081 s | 0.880 s | 40/40 | 12/14 |
+| Mac audio | 1.081 s | 0.879 s | 40/40 | 14/14 |
+
+The 20 fresh and 20 primed processes used test executable SHA-256 `07b67a9b8939af747e7c69379496acb280f963479a496aac5cda80e2eddc2b8c`. No track or first delivery was missing. The interval starts at the authored feed and ends at the controller. The file cache may be warm. Physical onset, screen paint, rollover, native service refusal and the running app remain separate checks.
+
+## Following a word error across the passes
+
+An isolated probe, restricted to the pinned synthetic WAVs, found the particular substitutions hidden by the aggregate recall. Tiny heard “Cure accounted” for “courier counted”. A longer unprompted Tiny reading restored the ending but kept both substitutions. Small and two Tiny beam settings also missed the phrase. Turbo recovered the phrase both unprompted and with a neutral synthetic neighbouring sentence. The publication guard kept the original wording because of a potential proper name. Repeating the same model with a prompt cannot establish independent acoustic corroboration. The offline large MLX model on the companion recovered the synthetic phrase both with and without two seconds of trailing silence. No personal audio was transferred.
+
+This is a demonstrated missed improvement. Keep the name protection while testing how to distinguish it from a harmful change. The diagnostic used the actual decoder and comparison code outside the 15-second automatic permit, with the observed synthetic wording as its input. It does not assert that the installed app completed these passes.
+
+On eight additional reads of already scored public clips, both automatic language detection and English-only decoding made zero edits in 89 reference words. The one-thread CPU medians were 61.83 and 33.03 seconds elapsed. Both exceeded the automatic budget. This comparison does not establish installed Metal speed or a safe language change. Only 57 timed words were returned per mode.
+
+At 23:12 Brisbane the running 2612.29.1 still had 208,738 pending windows. Of these, 207,699 carried low-energy hints and 1,039 were unclassified windows aged 15 minutes to 24 hours. Low energy does not establish silence. No recording was deleted. The replacement preparation command targets only 2612.29.4. Its preflight stopped at the current app trust check in this session. The recording app has not been replaced.
