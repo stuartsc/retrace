@@ -213,7 +213,8 @@ class NativeLiveUpdateTests(unittest.TestCase):
                 info.write_bytes(plistlib.dumps({"CFBundleVersion": prior}))
                 self.assertEqual(bundle.candidate_directory(stage, requested, installed, checkout), stage)
             for version in ("2612.29.2", "2612.29.3", "2612.29.4", "2612.29.5", "2612.29.6",
-                            "2612.30.1", "2612.30.2", "2612.30.3", "2612.30.4", "2612.30.6", "2701.1.1"):
+                            "2612.30.1", "2612.30.2", "2612.30.3", "2612.30.4", "2612.30.5", "2612.30.6",
+                            "2701.1.1"):
                 with self.subTest(version=version), self.assertRaisesRegex(ValueError, "No signing workflow"):
                     bundle.candidate_directory(stage, version, installed, checkout)
 

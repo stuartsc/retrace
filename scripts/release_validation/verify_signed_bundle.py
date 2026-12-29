@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.30.6"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.30.7"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "137a9bcdd4eef287948b6c8e823371fa66d1e71e8ecd9e73a0ea05f497c6325d"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "21093d3500083396ab212b8a90f324433cd49535ae45e5bbaebf8d329024d3db"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",
@@ -545,12 +545,15 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/ManualAudioWorkOwner.swift",
     "App/ManualTranscriptReviews.swift",
     "App/PreparedAudioSearch.swift",
+    "App/RecognitionEchoFilter.swift",
     "App/ResourceProcessingPolicy.swift",
     "App/ResourceUsageMonitor.swift",
     "App/RetraceCommands/RetraceSpeakerCommands.swift",
     "App/RollingLiveSpeechRecognizer.swift",
     "App/ServiceContainer.swift",
     "App/TranscriptPreparation.swift",
+    "Capture/Audio/AudioCaptureSampleClock.swift",
+    "Capture/Audio/MicrophoneAudioCapture.swift",
     "Database/Companion/CompanionDeliveryDatabase.swift",
     "Database/Queries/AudioTranscriptionQueries.swift",
     "Processing/Audio/AudioBackfillManager.swift",
@@ -562,6 +565,8 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Processing/Audio/WhisperCppTranscriptionService.swift",
     "Shared/Models/Audio.swift",
     "Shared/Models/CompanionContext.swift",
+    "Shared/Models/ExactOCRRepair.swift",
+    "Shared/Models/NativeFirstPass.swift",
     "Shared/Models/ResourceUsage.swift",
     "Shared/Protocols/BackgroundProcessingProtocol.swift",
     "Storage/Audio/AudioFileDecoder.swift",
@@ -585,15 +590,17 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "App/Tests/InstalledManualRefinementTests.swift",
     "App/Tests/LiveAudioContextReaderTests.swift",
     "App/Tests/LivePreviewDecoderSelectionTests.swift",
-    "App/Tests/LiveVideoWriterFailureTests.swift",
     "App/Tests/LiveTranscriptionControllerTests.swift",
+    "App/Tests/LiveVideoWriterFailureTests.swift",
     "App/Tests/LocalWindowedPreviewAdmissionTests.swift",
     "App/Tests/ProgressiveRecallSearchTests.swift",
+    "App/Tests/RecognitionEchoFilterTests.swift",
     "App/Tests/ResourceProcessingPolicyTests.swift",
     "App/Tests/ResourceUsageMonitorTests.swift",
     "App/Tests/RollingLiveSpeechRecognizerTests.swift",
     "App/Tests/SustainedLivePreviewTests.swift",
     "App/Tests/WindowedRecordingExcerptTests.swift",
+    "Capture/Tests/MicrophoneInputRoutingTests.swift",
     "Database/Tests/AudioRepairPolicyTests.swift",
     "Database/Tests/AutomaticAudioSelectionTests.swift",
     "Processing/Tests/AudioProcessingFreshnessTests.swift",
