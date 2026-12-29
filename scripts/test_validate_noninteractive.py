@@ -1,11 +1,63 @@
+import io
+import json
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from types import SimpleNamespace
-from validate_noninteractive import main, validation_environment
+from release_validation import verify_signed_bundle as evidence
+from validate_noninteractive import main, run_clean_transcription_validation, validation_environment
 
 
 class NoninteractiveValidationTests(unittest.TestCase):
+    def test_clean_receipt_disallows_filters_and_build_reuse(self):
+        for extra in (["--filter", "OneSuite"], ["--skip-build"], ["--native-draft"], ["--native-coverage"]):
+            argv = ["validate_noninteractive.py", "debug", "--clean-receipt", "/authored/receipt.json", *extra]
+            with (self.subTest(extra=extra), patch("sys.argv", argv), patch("sys.stderr"),
+                  patch("subprocess.Popen") as run):
+                with self.assertRaises(SystemExit):
+                    main()
+                run.assert_not_called()
+
+    def test_clean_receipt_requires_a_fresh_scratch_directory(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            source = root / "source"
+            evidence.clean_transcription_scratch(source, "debug").mkdir(parents=True)
+            with patch("subprocess.Popen") as run:
+                with self.assertRaisesRegex(ValueError, "must be fresh"):
+                    run_clean_transcription_validation(source, "debug", root / "debug.json")
+                run.assert_not_called()
+
+    def test_clean_receipt_records_the_actual_unfiltered_subprocess_transcript(self):
+        transcript = (b"Build complete! (2s)\nTest Suite 'All tests' passed at 2026-12-29 19:00:00.123.\n"
+                      b"\t Executed 2233 tests, with 36 tests skipped and 0 failures (0 unexpected) in 12.1 (12.2) seconds\n")
+        frozen = {"sourceCommit": "a" * 40, "sourceTree": "b" * 40}
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            source, receipt = root / "source", root / "debug.json"
+            source.mkdir()
+            stdout = io.BytesIO()
+            with (patch.object(evidence, "run", return_value=frozen["sourceCommit"]),
+                  patch.object(evidence, "verified_transcription_source", return_value={}),
+                  patch.object(evidence, "clean_transcription_snapshot", return_value=frozen) as snapshot,
+                  patch.object(evidence, "clean_transcription_host", return_value="c" * 64),
+                  patch.object(evidence, "clean_transcription_dependencies", return_value={"sparkle": "d" * 40}),
+                  patch("sys.stdout", SimpleNamespace(buffer=stdout)), patch("subprocess.Popen") as launch,
+                  patch.dict("os.environ", {"CC": "/unreviewed/compiler", "RETRACE_TEST_NATIVE_SETTINGS": "1"})):
+                process = launch.return_value.__enter__.return_value
+                process.stdout = io.BytesIO(transcript)
+                process.wait.return_value = 0
+                self.assertEqual(run_clean_transcription_validation(source, "debug", receipt), 0)
+            self.assertEqual(snapshot.call_count, 2)
+            self.assertEqual(stdout.getvalue(), transcript)
+            reported = json.loads(receipt.read_bytes())
+            self.assertEqual(reported["fullTestLogSHA256"], evidence.sha(transcript))
+            self.assertEqual(reported["command"], launch.call_args.args[0])
+            self.assertEqual(reported["command"], evidence.clean_transcription_command(source, "debug"))
+            self.assertNotIn("CC", launch.call_args.kwargs["env"])
+            self.assertNotIn("RETRACE_TEST_NATIVE_SETTINGS", launch.call_args.kwargs["env"])
+
     def test_inherited_interactive_and_live_export_settings_are_removed(self):
         env = validation_environment(
             {

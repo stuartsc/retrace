@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import verify_signed_bundle as bundle
 from verify_signed_bundle import (
     AUDIO_REFINEMENT_BUILD, AUDIO_REFINEMENT_COMMIT, AUDIO_REFINEMENT_SOURCES, AUDIO_REFINEMENT_SUPPORT, audio_refinement_update_sources, check_audio_refinement_predecessor,
     AUDIO_REVIEW_SCHEDULING_BASE, AUDIO_REVIEW_SCHEDULING_SOURCES, AUDIO_REVIEW_SCHEDULING_SUPPORT,
@@ -69,6 +70,152 @@ class NativeLiveUpdateTests(unittest.TestCase):
     def testQuietBackgroundRequiresExactReviewedSourcesAndTests(self):
         self.assertExactReviewSources(quiet_background_sources, QUIET_BACKGROUND_SOURCES,
                                       QUIET_BACKGROUND_TESTS, QUIET_BACKGROUND_SUPPORT)
+
+    def testVerifiedTranscriptionAllowsOnlyReviewedSourceAndTestChanges(self):
+        required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
+        changes = {path: "A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else "M" for path in required}
+        self.assertEqual(bundle.verified_transcription_sources(changes), sorted(bundle.VERIFIED_TRANSCRIPTION_SOURCES))
+        for extra in ("Package.resolved", "UI/Retrace.entitlements", "Database/Schema.swift",
+                      "scripts/audio_worker/worker.py", "App/Other.swift", "App/Tests/Other.swift",
+                      "docs/fixtures/release-validation/review-2612.28.3-signing.json"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "exact reviewed"):
+                bundle.verified_transcription_sources({**changes, extra: "A"})
+        for path in required:
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, "exact reviewed"):
+                    bundle.verified_transcription_sources({key: status for key, status in changes.items() if key != path})
+                with self.assertRaisesRegex(ValueError, "reviewed file additions"):
+                    bundle.verified_transcription_sources({**changes, path: "D"})
+
+    def testVerifiedTranscriptionUsesTheExactSignedQuietBackgroundPredecessor(self):
+        record = "docs/fixtures/release-validation/review-2612.28.3-signing.json"
+        pinned = (Path(__file__).resolve().parents[2] / record).read_bytes()
+        receipt = json.loads(pinned)
+        pair = receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]
+        commit = "a" * 40
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            plist = root / "Contents/Info.plist"
+            plist.parent.mkdir()
+            fields = dict(CFBundleVersion=bundle.QUIET_BACKGROUND_BUILD, RetraceSourceCommit=bundle.QUIET_BACKGROUND_COMMIT,
+                          RetraceBuildGitRevision=bundle.QUIET_BACKGROUND_COMMIT)
+            plist.write_bytes(plistlib.dumps(fields))
+            with (patch.object(bundle, "tracked_bytes", return_value=pinned) as git,
+                  patch.object(bundle, "verified_transcription_source", return_value={"example": True}) as check):
+                result = bundle.check_verified_transcription_predecessor(root, commit, root, pair)
+                self.assertEqual(result["signedPredecessorSourceCommit"], bundle.QUIET_BACKGROUND_COMMIT)
+                self.assertEqual(result["predecessorWorkerManifestSHA256"], receipt["worker"]["manifestSHA256"])
+                git.assert_called_once_with(root, bundle.VERIFIED_TRANSCRIPTION_BASE, record)
+                check.assert_called_once_with(root, commit)
+                for bad_pair in (("wrong", pair[1]), (pair[0], "wrong")):
+                    with self.assertRaisesRegex(ValueError, "exact signed 2612.28.3"):
+                        bundle.check_verified_transcription_predecessor(root, commit, root, bad_pair)
+                plist.write_bytes(plistlib.dumps({**fields, "RetraceBuildGitRevision": bundle.VERIFIED_TRANSCRIPTION_BASE}))
+                with self.assertRaisesRegex(ValueError, "exact signed 2612.28.3"):
+                    bundle.check_verified_transcription_predecessor(root, commit, root, pair)
+            with patch.object(bundle, "tracked_bytes", return_value=pinned + b"\n"):
+                with self.assertRaisesRegex(ValueError, "receipt differs from its pin"):
+                    bundle.check_verified_transcription_predecessor(root, commit, root, pair)
+
+    def testVerifiedTranscriptionNeedsTheReviewedAncestorAndRegularSourceFiles(self):
+        repo, commit = Path("/authored/root"), "a" * 40
+        required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
+        raw_diff = b"".join((b"A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else b"M")
+                            + b"\0" + path.encode() + b"\0" for path in sorted(required))
+        raw_tree = b"".join(b"100644 blob " + b"e" * 40 + b"\t" + path.encode() + b"\0" for path in sorted(required))
+        response = [bundle.VERIFIED_TRANSCRIPTION_BASE_TREE, "", raw_diff, raw_tree]
+        with (patch.object(bundle, "run", side_effect=response) as git,
+              patch.object(bundle, "tracked", side_effect=lambda _, __, path: path),
+              patch.object(bundle, "digest", side_effect=lambda path: sha(path.encode()))):
+            result = bundle.verified_transcription_source(repo, commit)
+            git.assert_any_call("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", bundle.VERIFIED_TRANSCRIPTION_BASE, commit)
+            self.assertEqual(result["verifiedTranscriptionBaseTree"], bundle.VERIFIED_TRANSCRIPTION_BASE_TREE)
+            self.assertEqual(result["changedProductionSourceSHA256"], {
+                path: sha(path.encode()) for path in bundle.VERIFIED_TRANSCRIPTION_SOURCES})
+        with patch.object(bundle, "run", side_effect=["unreviewed tree"]):
+            with self.assertRaisesRegex(ValueError, "baseline differs"):
+                bundle.verified_transcription_source(repo, commit)
+        with patch.object(bundle, "run", side_effect=[*response[:-1], raw_tree.replace(b"100644", b"120000", 1)]):
+            with self.assertRaisesRegex(ValueError, "regular tracked files"):
+                bundle.verified_transcription_source(repo, commit)
+
+    def testTranscriptionEvidenceBindsNativeBuildAndFullSuiteToTheSameWorktree(self):
+        root = Path("/authored/root")
+        scratch = bundle.clean_transcription_scratch(root, "release")
+        commit, binary, host = "a" * 40, "b" * 64, "c" * 64
+        frozen = {"sourceCommit": commit, "sourceTree": "d" * 40, "sourceStillFrozen": True}
+        dependencies = {"sparkle": "e" * 40}
+        test_log = (b"Build complete! (10s)\nTest Suite 'All tests' passed at 2026-12-29 19:00:00.123.\n"
+                    b"\t Executed 2233 tests, with 36 tests skipped and 0 failures (0 unexpected) in 12.1 (12.2) seconds\n")
+        build_log = (b"/Applications/Xcode.app/usr/bin/swiftc -module-name Retrace -O -target arm64-apple-macosx13.0\n"
+                     b"Build of product 'Retrace' complete! (15.00s)\n")
+        build = bundle.clean_transcription_receipt(root, "release", frozen, build_log, host, dependencies, binary)
+        tests = bundle.clean_transcription_receipt(root, "debug", frozen, test_log, host, dependencies)
+        self.assertEqual(tests["fullSuite"], dict(tests=2233, passed=2197, skipped=36, failedTests=0))
+        self.assertIn("--disable-automatic-resolution", build["command"])
+        self.assertNotIn("--filter", tests["command"])
+        with (patch.object(bundle, "clean_transcription_snapshot", return_value=frozen),
+              patch.object(bundle, "clean_transcription_host", return_value=host),
+              patch.object(bundle, "clean_transcription_dependencies", return_value=dependencies)):
+            check = bundle.check_verified_transcription_evidence
+            self.assertEqual(check(root, scratch, commit, {}, binary, build_log, build, test_log, tests)["fullTestLogSHA256"],
+                             sha(test_log))
+            for invalid in ({**tests, "mode": "release"}, {**tests, "exit": False},
+                            {**tests, "firstPartyArtifactsReused": True}, {**tests, "sourceCommit": "f" * 40},
+                            {**tests, "buildHostFingerprintSHA256": "f" * 64},
+                            {**tests, "command": tests["command"] + ["--filter", "OneTest"]}):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "debug receipt differs"):
+                    check(root, scratch, commit, {}, binary, build_log, build, test_log, invalid)
+            with self.assertRaisesRegex(ValueError, "release receipt differs"):
+                check(root, scratch, commit, {}, "3" * 64, build_log, build, test_log, tests)
+            with self.assertRaisesRegex(ValueError, "debug receipt differs"):
+                check(root, scratch, commit, {}, binary, build_log, build, test_log + b"\n", tests)
+            with self.assertRaisesRegex(ValueError, "isolated release scratch"):
+                check(root, root / "other", commit, {}, binary, build_log, build, test_log, tests)
+        for invalid in (test_log.replace(b"All tests", b"Selected tests"), test_log.replace(b"2233", b"2"),
+                        test_log.replace(b"0 failures", b"1 failure"), test_log + b"Test Case 'bad' failed (0.1 seconds).\n"):
+            with self.assertRaises(ValueError):
+                bundle.transcription_full_suite(invalid)
+        for invalid in (build_log.replace(b" -O ", b" -Onone "), build_log.replace(b"arm64", b"x86_64"),
+                        build_log.splitlines(keepends=True)[-1]):
+            with self.assertRaisesRegex(ValueError, "optimised arm64"):
+                bundle.transcription_release_log(invalid)
+
+    def testLegacyAndNewStagingVersionsHaveAnExplicitWorkflow(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            installed, checkout, stage = root / "Installed.app", root / "checkout", root / "stage"
+            info = installed / "Contents/Info.plist"
+            info.parent.mkdir(parents=True)
+            stage.mkdir(mode=0o700)
+            for prior, requested in (("2611.13.2", "2612.7.1"), ("2612.7.1", "2612.7.2"),
+                                     ("2612.7.2", "2612.7.3"), ("2612.7.3", "2612.8.1"),
+                                     (bundle.QUIET_BACKGROUND_BUILD, bundle.VERIFIED_TRANSCRIPTION_BUILD)):
+                info.write_bytes(plistlib.dumps({"CFBundleVersion": prior}))
+                self.assertEqual(bundle.candidate_directory(stage, requested, installed, checkout), stage)
+            for version in ("2612.29.1", "2612.29.3", "2701.1.1"):
+                with self.subTest(version=version), self.assertRaisesRegex(ValueError, "No signing workflow"):
+                    bundle.candidate_directory(stage, version, installed, checkout)
+
+    def testVerifiedTranscriptionRefusesToSignWithoutBothTestEvidenceFiles(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            installed, checkout, stage = root / "Installed.app", root / "checkout", root / "stage"
+            info = installed / "Contents/Info.plist"
+            info.parent.mkdir(parents=True)
+            info.write_bytes(plistlib.dumps({"CFBundleVersion": bundle.QUIET_BACKGROUND_BUILD}))
+            stage.mkdir(mode=0o700)
+            checkout.mkdir()
+            args = ["verify_signed_bundle.py", "--source", str(checkout), "--commit", "a" * 40,
+                    "--binary-sha256", "b" * 64, "--installed", str(installed), "--output", str(root / "out.json"),
+                    "--release-log", str(root / "build.log"), "--stage-directory", str(stage),
+                    "--local-build-version", bundle.VERIFIED_TRANSCRIPTION_BUILD]
+            for extra in ([], ["--full-test-log", str(root / "test.log")], ["--full-test-receipt", str(root / "test.json")]):
+                with self.subTest(extra=extra), patch("sys.argv", args + extra), patch.object(bundle, "run") as run:
+                    with self.assertRaisesRegex(ValueError, "requires both the full test receipt"):
+                        bundle.main()
+                    run.assert_not_called()
+                    self.assertEqual(list(stage.iterdir()), [])
 
     def assertExactReviewSources(self, check_sources, sources, tests, support):
         required = sources | tests

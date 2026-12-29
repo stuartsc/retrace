@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import plistlib
 import re
 import shutil
@@ -483,6 +484,106 @@ QUIET_BACKGROUND_SUPPORT = {
     "docs/transcription-handoff-20261223.md",
 }
 
+VERIFIED_TRANSCRIPTION_BUILD = "2612.29.2"
+# This published commit has the same tree as c45ee47, without claiming its history.
+VERIFIED_TRANSCRIPTION_BASE = "16a698c9c19b020319690ca7ca15cac24590e813"
+VERIFIED_TRANSCRIPTION_BASE_TREE = "52117dbf7c68685852681b08accc7a9753648019"
+VERIFIED_TRANSCRIPTION_SOURCES = {
+    "App/AppCoordinator.swift",
+    "App/AudioSearch.swift",
+    "App/BackgroundProcessingGovernor.swift",
+    "App/Companion/CompanionController.swift",
+    "App/Companion/CompanionSpeakerCatalog.swift",
+    "App/Companion/CompanionTranscriptSelection.swift",
+    "App/LiveAudioContextReader.swift",
+    "App/LiveTranscriptionController.swift",
+    "App/LiveTranscriptionInput.swift",
+    "App/LocalWindowedPreviewRecognizer.swift",
+    "App/ManualAudioWorkOwner.swift",
+    "App/ManualTranscriptReviews.swift",
+    "App/PreparedAudioSearch.swift",
+    "App/ResourceProcessingPolicy.swift",
+    "App/ResourceUsageMonitor.swift",
+    "App/RetraceCommands/RetraceSpeakerCommands.swift",
+    "App/RollingLiveSpeechRecognizer.swift",
+    "App/ServiceContainer.swift",
+    "App/TranscriptPreparation.swift",
+    "Database/Companion/CompanionDeliveryDatabase.swift",
+    "Database/Queries/AudioTranscriptionQueries.swift",
+    "Processing/Audio/AudioBackfillManager.swift",
+    "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioRefinementManager.swift",
+    "Processing/Audio/TranscriptRevisionQuality.swift",
+    "Processing/Audio/WhisperCppTranscriptionService.swift",
+    "Shared/Models/Audio.swift",
+    "Shared/Models/ResourceUsage.swift",
+    "UI/ViewModels/AppCoordinatorWrapper.swift",
+    "UI/ViewModels/CompanionWorkspaceModel.swift",
+    "UI/ViewModels/LiveContextWorkspaceModel.swift",
+    "UI/Views/Dashboard/CompanionSpeakerView.swift",
+}
+VERIFIED_TRANSCRIPTION_TESTS = {
+    "App/Tests/BackgroundProcessingGovernorTests.swift",
+    "App/Tests/CompanionOfflineSpeakerPagingTests.swift",
+    "App/Tests/CompanionTranscriptSelectionTests.swift",
+    "App/Tests/InstalledManualRefinementTests.swift",
+    "App/Tests/LiveAudioContextReaderTests.swift",
+    "App/Tests/LivePreviewDecoderSelectionTests.swift",
+    "App/Tests/LiveTranscriptionControllerTests.swift",
+    "App/Tests/LocalWindowedPreviewAdmissionTests.swift",
+    "App/Tests/ProgressiveRecallSearchTests.swift",
+    "App/Tests/ResourceProcessingPolicyTests.swift",
+    "App/Tests/ResourceUsageMonitorTests.swift",
+    "App/Tests/RollingLiveSpeechRecognizerTests.swift",
+    "App/Tests/SustainedLivePreviewTests.swift",
+    "App/Tests/WindowedRecordingExcerptTests.swift",
+    "Database/Tests/AudioRepairPolicyTests.swift",
+    "Database/Tests/AutomaticAudioSelectionTests.swift",
+    "Processing/Tests/AudioProcessingGovernorTests.swift",
+    "Processing/Tests/AudioRefinementSchedulingPolicyTests.swift",
+    "Processing/Tests/NativeFirstPassPersistenceTests.swift",
+    "Processing/Tests/PublicTranscriptReplayTests.swift",
+    "Processing/Tests/RecordingLevelTimingTests.swift",
+    "Processing/Tests/RetainedDraftReviewIntegrationTests.swift",
+    "Processing/Tests/TranscriptRevisionQualityTests.swift",
+    "Processing/Tests/WhisperModelResidencyTests.swift",
+    "Storage/Tests/AudioMediaReplacementTests.swift",
+    "Storage/Tests/ExactAudioDecoderTests.swift",
+    "UI/Tests/ManualRefinementPresentationTests.swift",
+}
+VERIFIED_TRANSCRIPTION_NEW_FILES = {
+    "App/Companion/CompanionTranscriptSelection.swift",
+    "App/ManualTranscriptReviews.swift",
+    "App/Tests/CompanionTranscriptSelectionTests.swift",
+    "Processing/Tests/PublicTranscriptReplayTests.swift",
+    "Processing/Tests/RetainedDraftReviewIntegrationTests.swift",
+    "Processing/Tests/TranscriptRevisionQualityTests.swift",
+    "UI/Tests/ManualRefinementPresentationTests.swift",
+}
+VERIFIED_TRANSCRIPTION_SUPPORT = {
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "docs/transcription-handoff-20261229.md",
+    "scripts/product_quality/README.md",
+    "scripts/product_quality/advice.py",
+    "scripts/product_quality/cycle.py",
+    "scripts/product_quality/health.py",
+    "scripts/product_quality/replay_report.py",
+    "scripts/product_quality/test_advice.py",
+    "scripts/product_quality/test_cycle.py",
+    "scripts/product_quality/test_health.py",
+    "scripts/product_quality/test_replay_report.py",
+    "scripts/release_validation/install_live_reader.py",
+    "scripts/release_validation/test_install_live_reader.py",
+    "scripts/release_validation/test_native_live_update.py",
+    "scripts/release_validation/verify_signed_bundle.py",
+    "scripts/speech_accuracy/README.md",
+    "scripts/speech_accuracy/public_passes.py",
+    "scripts/speech_accuracy/test_public_passes.py",
+    "scripts/test_validate_noninteractive.py",
+    "scripts/validate_noninteractive.py",
+}
+
 
 def transcript_quality_follow_up_sources(changes):
     native = set(changes) - TRANSCRIPT_QUALITY_FOLLOW_UP_SUPPORT
@@ -595,6 +696,61 @@ def check_quiet_background_predecessor(repo, commit, installed, binary_and_plist
         check_sources=quiet_background_sources, base_field="quietBackgroundBaseSource",
         update="quiet background update", new_sources=QUIET_BACKGROUND_NEW_SOURCES,
     )
+
+
+def verified_transcription_sources(changes):
+    required = VERIFIED_TRANSCRIPTION_SOURCES | VERIFIED_TRANSCRIPTION_TESTS
+    names = set(changes)
+    require(required <= names <= required | VERIFIED_TRANSCRIPTION_SUPPORT,
+            "The transcription update must match the exact reviewed production, test and support scope")
+    require(all(status == ("A" if path in VERIFIED_TRANSCRIPTION_NEW_FILES else "M")
+                for path, status in changes.items() if path in required)
+            and all(changes[path] in {"A", "M"} for path in names - required),
+            "The transcription update must preserve the reviewed file additions and modifications")
+    return sorted(VERIFIED_TRANSCRIPTION_SOURCES)
+
+
+def verified_transcription_source(repo, commit):
+    require(re.fullmatch(r"[a-f0-9]{40}", commit), "Expected the frozen transcription commit")
+    require(run("/usr/bin/git", "-C", repo, "rev-parse", VERIFIED_TRANSCRIPTION_BASE + "^{tree}")
+            == VERIFIED_TRANSCRIPTION_BASE_TREE, "The transcription baseline differs from the reviewed tree")
+    run("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", VERIFIED_TRANSCRIPTION_BASE, commit)
+    raw = run("/usr/bin/git", "-C", repo, "diff", "--no-renames", "--name-status", "-z",
+              VERIFIED_TRANSCRIPTION_BASE, commit, raw=True)
+    fields = [os.fsdecode(field) for field in raw.split(b"\0")[:-1]]
+    changes = dict(zip(fields[1::2], fields[::2], strict=True))
+    native = verified_transcription_sources(changes)
+    raw_tree = run("/usr/bin/git", "-C", repo, "ls-tree", "-r", "-z", commit, "--",
+                   *sorted(changes), raw=True)
+    entries = [entry.split(b"\t", 1) for entry in raw_tree.split(b"\0") if entry]
+    modes = {os.fsdecode(path): metadata.split()[0] for metadata, path in entries}
+    require(modes.keys() == changes.keys() and all(
+        mode == b"100644" or (path in VERIFIED_TRANSCRIPTION_SUPPORT and mode == b"100755")
+        for path, mode in modes.items()), "Reviewed transcription files must be regular tracked files")
+    return {
+        "verifiedTranscriptionBaseSource": VERIFIED_TRANSCRIPTION_BASE,
+        "verifiedTranscriptionBaseTree": VERIFIED_TRANSCRIPTION_BASE_TREE,
+        "changedProductionSources": native,
+        "changedProductionSourceSHA256": {path: digest(tracked(repo, commit, path)) for path in native},
+    }
+
+
+def check_verified_transcription_predecessor(repo, commit, installed, binary_and_plist):
+    prior_bytes = tracked_bytes(repo, VERIFIED_TRANSCRIPTION_BASE,
+                                "docs/fixtures/release-validation/review-2612.28.3-signing.json")
+    require(sha(prior_bytes) == QUIET_BACKGROUND_SIGNING_RECEIPT_SHA256,
+            "The 2612.28.3 signing receipt differs from its pin")
+    receipt = json.loads(prior_bytes)
+    info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
+    require(receipt["localBuildVersion"] == info["CFBundleVersion"] == QUIET_BACKGROUND_BUILD
+            and receipt["sourceCommit"] == info["RetraceSourceCommit"]
+            == info["RetraceBuildGitRevision"] == QUIET_BACKGROUND_COMMIT
+            and binary_and_plist == (receipt["packagedBinarySHA256"], receipt["candidateInfoPlistSHA256"]),
+            "The transcription update requires the exact signed 2612.28.3 app")
+    return {**verified_transcription_source(repo, commit),
+            "compatiblePredecessorBuild": QUIET_BACKGROUND_BUILD,
+            "signedPredecessorSourceCommit": QUIET_BACKGROUND_COMMIT,
+            "predecessorWorkerManifestSHA256": receipt["worker"]["manifestSHA256"]}
 
 
 def check_pinned_review_predecessor(repo, commit, installed, binary_and_plist, *, expected_commit, baseline,
@@ -860,6 +1016,117 @@ def check_live_repair_build(build, commit, binary, log, sources):
             "The Live repair requires the verified clean build of the selected source and exact product")
 
 
+def clean_transcription_scratch(repo, mode):
+    return repo / ".build-validation" / mode
+
+
+def clean_transcription_command(repo, mode):
+    command = ["/usr/bin/nice", "-n", "15", "/usr/bin/swift"]
+    command += ["test"] if mode == "debug" else [
+        "build", "-c", "release", "--product", "Retrace", "--verbose",
+        "-Xswiftc", "-num-threads", "-Xswiftc", "2",
+    ]
+    return command + ["--jobs", "2", "--arch", "arm64", "--disable-automatic-resolution",
+                      "--scratch-path", str(clean_transcription_scratch(repo, mode))]
+
+
+def clean_transcription_snapshot(repo, commit, changed):
+    require(run("/usr/bin/git", "-C", repo, "rev-parse", "HEAD") == commit,
+            "The transcription worktree is no longer at the frozen commit")
+    status = run("/usr/bin/git", "-C", repo, "-c", "core.fsmonitor=false", "status", "--porcelain=v1",
+                 "--untracked-files=normal", "--ignored=matching", "-z", raw=True)
+    require(status in {b"", b"!! .build-validation/\0"}
+            and not (repo / ".build-validation").is_symlink(),
+            "The transcription worktree has local changes or unexpected ignored inputs")
+    flags = run("/usr/bin/git", "-C", repo, "ls-files", "-v", "-z", raw=True)
+    require(all(item.startswith(b"H ") for item in flags.split(b"\0") if item),
+            "The transcription worktree contains hidden or skipped tracked inputs")
+    return {"sourceCommit": commit,
+            "sourceTree": run("/usr/bin/git", "-C", repo, "rev-parse", commit + "^{tree}"),
+            "sourceStillFrozen": True,
+            "packageLockSHA256": digest(tracked(repo, commit, "Package.resolved")),
+            "changedProductionSources": changed["changedProductionSources"],
+            "changedProductionSourceSHA256": changed["changedProductionSourceSHA256"]}
+
+
+def clean_transcription_host():
+    require(platform.system() == "Darwin" and platform.machine() == "arm64",
+            "Transcription evidence requires a native arm64 macOS process")
+    inventory = run("/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice")
+    matches = re.findall(r'"IOPlatformUUID"\s*=\s*"([0-9a-fA-F-]{36})"', inventory)
+    require(len(matches) == 1, "Cannot verify the native transcription build host")
+    return sha(matches[0].lower().encode())
+
+
+def clean_transcription_dependencies(repo, scratch):
+    checkout_root = scratch / "checkouts"
+    pins = json.loads((repo / "Package.resolved").read_bytes())["pins"]
+    expected = {pin["identity"]: pin["state"]["revision"] for pin in pins}
+    require(checkout_root.resolve(strict=True) == checkout_root,
+            "Expected dependency checkouts in the isolated SwiftPM scratch directory")
+    resolved = {}
+    for checkout in checkout_root.iterdir():
+        name = checkout.name.lower()
+        require(name in expected and name not in resolved and checkout.is_dir() and not checkout.is_symlink(),
+                "Unexpected SwiftPM dependency checkout")
+        require(not run("/usr/bin/git", "-C", checkout, "status", "--porcelain", "--untracked-files=all",
+                        "--ignored=matching"), "SwiftPM dependency checkout contains local changes")
+        resolved[name] = run("/usr/bin/git", "-C", checkout, "rev-parse", "HEAD")
+    require(resolved == expected, "SwiftPM dependency checkouts differ from the frozen package lock")
+    return resolved
+
+
+def transcription_full_suite(logs):
+    results = re.findall(
+        rb"^Test Suite 'All tests' passed [^\r\n]+\r?\n[ \t]*Executed (\d+) tests?, with "
+        rb"(?:(\d+) tests? skipped and )?(\d+) failures? \((\d+) unexpected\) in [^\r\n]+ seconds[ \t]*\r?$",
+        logs, re.M,
+    )
+    require(len(results) == 1 and not re.search(rb"^Test (?:Suite|Case) .* failed(?: |\.)", logs, re.M)
+            and not re.search(rb"^Test Suite 'Selected tests'", logs, re.M),
+            "Expected a complete, passing unfiltered XCTest suite in the SwiftPM transcript")
+    tests, skipped, failed, unexpected = (int(count or b"0") for count in results[0])
+    require(tests >= 2202 and tests - skipped >= 2160 and failed == unexpected == 0,
+            "The full SwiftPM test suite must run with zero failures and cover at least the predecessor suite")
+    return {"tests": tests, "passed": tests - skipped, "skipped": skipped, "failedTests": failed}
+
+
+def transcription_release_log(logs):
+    module_commands = [line.split() for line in logs.splitlines() if b"-module-name Retrace " in line]
+    require(re.search(rb"Build of product 'Retrace' complete! \([\d.]+s\)\s*$", logs)
+            and any(b"-O" in args and any(arg.startswith(b"arm64-apple-macos") for arg in args)
+                    and any(arg.endswith((b"/swiftc", b"/swift-frontend")) for arg in args)
+                    for args in module_commands),
+            "Expected a completed optimised arm64 SwiftPM Retrace compiler transcript")
+
+
+def clean_transcription_receipt(repo, mode, frozen, logs, host, dependencies, binary=None):
+    details = {"schemaVersion": 1, "mode": mode, "exit": 0, "architecture": "arm64",
+               "buildHostFingerprintSHA256": host, "firstPartyArtifactsReused": False,
+               "automaticDependencyResolutionEnabled": False, "resolvedDependencyRevisions": dependencies,
+               "command": clean_transcription_command(repo, mode),
+               **frozen}
+    if mode == "release":
+        transcription_release_log(logs)
+        details.update(cleanNativeBuild=True, rawReleaseBinarySHA256=binary, releaseBuildLogSHA256=sha(logs))
+    else:
+        details.update(fullSuite=transcription_full_suite(logs), fullTestLogSHA256=sha(logs))
+    return details
+
+
+def check_verified_transcription_evidence(repo, scratch, commit, changed, binary, logs, build, test_logs, tests):
+    require(scratch == clean_transcription_scratch(repo, "release"),
+            "Provide the isolated release scratch directory from the frozen transcription worktree")
+    frozen = clean_transcription_snapshot(repo, commit, changed)
+    host = clean_transcription_host()
+    for mode, receipt, transcript in (("release", build, logs), ("debug", tests, test_logs)):
+        dependencies = clean_transcription_dependencies(repo, clean_transcription_scratch(repo, mode))
+        expected = clean_transcription_receipt(repo, mode, frozen, transcript, host, dependencies, binary)
+        require(json.dumps(receipt, sort_keys=True) == json.dumps(expected, sort_keys=True),
+                f"The {mode} receipt differs from the frozen source, local host, command or transcript")
+    return {"fullTestLogSHA256": sha(test_logs), "fullTestSummary": tests["fullSuite"]}
+
+
 def coverage_update_sources(changes):
     validation = ("docs/", "App/Tests/", "UI/Tests/", "Database/Tests/", "Processing/Tests/",
                   "scripts/release_validation/", "scripts/live_preview_benchmark/")
@@ -1065,6 +1332,30 @@ def rename_exclusive(source, destination):
         raise OSError(error, os.strerror(error), destination)
 
 
+LOCAL_BUILD_PREDECESSOR_CHECKS = {
+    "2612.8.2": check_latency_predecessor,
+    "2612.9.1": check_coverage_predecessor,
+    LIVE_REPAIR_BUILD: check_live_repair_predecessor,
+    CONVERSATION_OVERLAP_BUILD: check_conversation_overlap_predecessor,
+    LIVE_RECOVERY_BUILD: check_live_recovery_predecessor,
+    LIVE_RECOVERY_FOLLOW_UP_BUILD: check_live_recovery_follow_up_predecessor,
+    READER_SCROLL_BUILD: check_reader_scroll_predecessor,
+    READER_SCROLL_FOLLOW_UP_BUILD: check_reader_scroll_follow_up_predecessor,
+    METADATA_BUILD: check_metadata_predecessor,
+    STORAGE_BUILD: check_storage_predecessor,
+    AUDIO_REFINEMENT_BUILD: check_audio_refinement_predecessor,
+    TRANSCRIPT_QUALITY_BUILD: check_transcript_quality_predecessor,
+    TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD: check_transcript_quality_follow_up_predecessor,
+    AUDIO_REVIEW_SCHEDULING_BUILD: check_audio_review_scheduling_predecessor,
+    SAVED_SPEECH_BUILD: check_saved_speech_predecessor,
+    SAVED_SPEECH_FOLLOW_UP_BUILD: check_saved_speech_follow_up_predecessor,
+    SAVED_SPEECH_CONTENTION_BUILD: check_saved_speech_contention_predecessor,
+    QUIET_BACKGROUND_BUILD: check_quiet_background_predecessor,
+    VERIFIED_TRANSCRIPTION_BUILD: check_verified_transcription_predecessor,
+}
+LEGACY_STAGING_BUILDS = frozenset({"2612.7.1", "2612.7.2", "2612.7.3", "2612.8.1"})
+
+
 def candidate_directory(requested, build, installed, repo):
     require(bool(requested) == bool(build), "--stage-directory and --local-build-version must be supplied together")
     if requested is None:
@@ -1074,6 +1365,8 @@ def candidate_directory(requested, build, installed, repo):
     prior = plistlib.loads((installed / "Contents/Info.plist").read_bytes())["CFBundleVersion"]
     require(re.fullmatch(version, prior) and tuple(map(int, build.split("."))) > tuple(map(int, prior.split("."))),
             "Local build version must advance the installed local build")
+    require(build in LOCAL_BUILD_PREDECESSOR_CHECKS or build in LEGACY_STAGING_BUILDS,
+            "No signing workflow is defined for this local build version")
     directory = requested.resolve(strict=True)
     require(directory.is_dir() and directory.stat().st_uid == os.geteuid() and directory.stat().st_mode & 0o077 == 0,
             "Provide a private staging directory owned by the current user")
@@ -1092,6 +1385,8 @@ def main():
     p.add_argument("--binary-sha256", required=True, help="Independently recorded raw clean-build product hash")
     p.add_argument("--release-log", required=True, type=Path)
     p.add_argument("--clean-build-receipt", type=Path, help="Verified clean SwiftPM build for the selected repair")
+    p.add_argument("--full-test-receipt", type=Path, help="Clean, unfiltered SwiftPM test receipt for 2612.29.2")
+    p.add_argument("--full-test-log", type=Path, help="Raw SwiftPM test transcript for 2612.29.2")
     p.add_argument("--installed", type=Path, default=Path("/Applications/Retrace.app"))
     p.add_argument("--sparkle-archive", type=Path)
     p.add_argument("--preview-model", type=Path, help="Existing, checksum-pinned tiny model for the optional local preview")
@@ -1107,6 +1402,10 @@ def main():
             "Expected the full commit and input SHA256")
     stage = candidate_directory(a.stage_directory, a.local_build_version, a.installed, repo)
     require(not stage or not output.is_relative_to(stage / "Retrace.app"), "Keep the receipt outside the signed candidate")
+    transcription = a.local_build_version == VERIFIED_TRANSCRIPTION_BUILD
+    require((bool(a.full_test_receipt) and bool(a.full_test_log)) if transcription
+            else not (a.full_test_receipt or a.full_test_log),
+            "The 2612.29.2 signing workflow requires both the full test receipt and the raw transcript")
     def check_freeze():
         require(run("/usr/bin/git", "-C", repo, "rev-parse", "HEAD") == expected and not
                 run("/usr/bin/git", "-C", repo, "status", "--porcelain", "--untracked-files=normal"),
@@ -1127,29 +1426,20 @@ def main():
     installed_proof = designated_requirement(a.installed)
     installed_before = (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist"))
     native_updates = None
-    predecessor_checks = {"2612.8.2": check_latency_predecessor, "2612.9.1": check_coverage_predecessor,
-                          LIVE_REPAIR_BUILD: check_live_repair_predecessor,
-                          CONVERSATION_OVERLAP_BUILD: check_conversation_overlap_predecessor,
-                          LIVE_RECOVERY_BUILD: check_live_recovery_predecessor,
-                          LIVE_RECOVERY_FOLLOW_UP_BUILD: check_live_recovery_follow_up_predecessor,
-                          READER_SCROLL_BUILD: check_reader_scroll_predecessor,
-                          READER_SCROLL_FOLLOW_UP_BUILD: check_reader_scroll_follow_up_predecessor,
-                          METADATA_BUILD: check_metadata_predecessor,
-                          STORAGE_BUILD: check_storage_predecessor,
-                          AUDIO_REFINEMENT_BUILD: check_audio_refinement_predecessor,
-                          TRANSCRIPT_QUALITY_BUILD: check_transcript_quality_predecessor,
-                          TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD: check_transcript_quality_follow_up_predecessor,
-                          AUDIO_REVIEW_SCHEDULING_BUILD: check_audio_review_scheduling_predecessor,
-                          SAVED_SPEECH_BUILD: check_saved_speech_predecessor,
-                          SAVED_SPEECH_FOLLOW_UP_BUILD: check_saved_speech_follow_up_predecessor,
-                          SAVED_SPEECH_CONTENTION_BUILD: check_saved_speech_contention_predecessor,
-                          QUIET_BACKGROUND_BUILD: check_quiet_background_predecessor}
-    if a.local_build_version in predecessor_checks:
+    if a.local_build_version in LOCAL_BUILD_PREDECESSOR_CHECKS:
         require(a.preview_model, "This Live preview release requires its included model")
-        check_prior = predecessor_checks[a.local_build_version]
+        check_prior = LOCAL_BUILD_PREDECESSOR_CHECKS[a.local_build_version]
         native_updates = check_prior(repo, expected, a.installed, installed_before)
     build_receipt_bytes = None
-    if a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
+    if transcription:
+        require(a.clean_build_receipt, "Provide the exact clean build receipt for this transcription update")
+        build_receipt_bytes = a.clean_build_receipt.read_bytes()
+        test_receipt_bytes = a.full_test_receipt.read_bytes()
+        native_updates.update(check_verified_transcription_evidence(
+            repo, scratch, expected, native_updates, a.binary_sha256, logs, json.loads(build_receipt_bytes),
+            a.full_test_log.read_bytes(), json.loads(test_receipt_bytes),
+        ), fullTestReceiptSHA256=sha(test_receipt_bytes))
+    elif a.local_build_version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                                  METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
                                  TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD,
                                  SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_CONTENTION_BUILD,
@@ -1297,6 +1587,8 @@ def main():
             if build_receipt_bytes is not None:
                 receipt["cleanBuildReceiptSHA256"] = sha(build_receipt_bytes)
         check_freeze()
+        if transcription:
+            clean_transcription_snapshot(repo, expected, native_updates)
         require(installed_before == (digest(a.installed / "Contents/MacOS/Retrace"), digest(a.installed / "Contents/Info.plist")),
                 "Installed executable or plist changed concurrently")
         receipt["installedExecutableAndPlistUnchanged"] = True
