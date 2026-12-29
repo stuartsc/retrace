@@ -7,7 +7,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 ## Unreleased · 30 December 2026
 
 - Reject audio searches and previously selected playback links when the open library has moved, even if the cached reader can still fetch the old words.
-- When the two closest sentences only repeat the current recording, check up to four more from the same track in the previous 30 seconds. Use one independent hint for the third pass and discard the result if that hint changed during recognition.
+- Keep the nearest useful sentence even if the one before it repeats the current recording. When both repeat, check up to four more from the same track in the previous 30 seconds. Use one independent hint for the third pass and discard the result if that hint changed during recognition.
 - Keep audio results and exact playback links available while a screen search is reading. Audio search opens its own read-only connection and checks the current privacy rules even if the screen results are older.
 - Let the contextual review run on mains in Low Power Mode after five idle minutes and a macOS grant. Keep the normal rest between checks. Unplugging or live speech stops that extra work.
 - Recheck the oldest recent speech after a successful review. When a delayed draft appears near the top of yesterday’s queue, give it a turn while continuing through older recordings.

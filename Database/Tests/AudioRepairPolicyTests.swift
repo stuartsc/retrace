@@ -544,6 +544,44 @@ final class AudioRepairPolicyTests: XCTestCase {
         XCTAssertEqual(context, nearest)
     }
 
+    func testThirdPassDoesNotSplitARepeatedPhraseAcrossTheTwoClosestRows() async throws {
+        try await assertRepeatedContextIsNotSplit(older: "The invented recording", newest: "includes readable speech.")
+    }
+
+    func testThirdPassDoesNotUseTailOfAnAlreadyMatchingRowAsIndependentText() async throws {
+        try await assertRepeatedContextIsNotSplit(older: "The invented recording includes", newest: "readable speech.")
+    }
+
+    func testRepeatedJoinDoesNotBecomeAnIndependentHintWhenMoreWordsFollow() {
+        let saved = "The invented recording includes readable speech."
+        let older = "The invented recording includes"
+        XCTAssertFalse(AudioRefinementHint.canUseNewerRow(older: older, newer: "ReadAble speech. Then we moved on.",
+                                                         saved: saved))
+        XCTAssertFalse(AudioRefinementHint.canUseNewerRow(older: older, newer: "invented recording", saved: saved))
+        XCTAssertTrue(AudioRefinementHint.canUseNewerRow(older: older, newer: "Check tomorrow.", saved: saved))
+    }
+
+    private func assertRepeatedContextIsNotSplit(older: String, newest: String) async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_target.m4a"
+        for pass in 1...2 {
+            try await seedAutomaticSpeech(queries, path: path, start: start, pass: pass)
+        }
+        let raw = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 2)
+        let recording = try XCTUnwrap(raw)
+        for (offset, text) in [(15, older), (5, newest)] {
+            _ = try await queries.insertTranscription(sessionID: nil, text: text,
+                startTime: start.addingTimeInterval(-Double(offset)),
+                endTime: start.addingTimeInterval(1 - Double(offset)), source: .microphone,
+                confidence: 0.7, words: [], transcriptionPass: 1,
+                batchAudioPath: "audio/batch_\(1_800_000_000_000 - offset * 1000)_microphone_split.m4a")
+        }
+        let context = try await queries.getNearbyRefinementText(forBatchPath: path, recording: recording)
+        XCTAssertTrue(AudioRefinementHint.independentContext(try XCTUnwrap(context),
+                                                             saved: recording.inputText).isEmpty)
+    }
+
     func testThirdPassLooksThroughAtMostSixOverlappingContextRows() async throws {
         let queries = try await makeQueries()
         let start = Date(timeIntervalSince1970: 1_800_000_000)
