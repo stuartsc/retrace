@@ -2951,20 +2951,33 @@ public actor AudioTranscriptionQueries {
     /// Recent, confirmed text on the same original track for automatic pass 3.
     public func getNearbyRefinementText(forBatchPath path: String, recording: RefinementRecording) throws -> String? {
         let sql = "SELECT nearby.text " + Self.nearbyRefinementSQL(start: "?1", source: "?2", excluding: "?3")
-            + " ORDER BY nearby.start_time DESC, nearby.id DESC LIMIT 2;"
+            + " ORDER BY nearby.start_time DESC, nearby.id DESC LIMIT 6;"
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, recording.startMilliseconds)
         sqlite3_bind_text(statement, 2, recording.source.rawValue, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(statement, 3, path, -1, SQLITE_TRANSIENT)
-        var parts: [String] = []
+        let saved = recording.inputText
+        var nearest: String?
+        var pair: String?
         while true {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { break }
             guard step == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Unable to read refinement context") }
-            parts.append(String(String(cString: sqlite3_column_text(statement, 0)).suffix(240)))
+            let part = String(String(cString: sqlite3_column_text(statement, 0)).suffix(240))
+            guard let newest = nearest else { nearest = part; continue }
+            if pair == nil {
+                let combined = part + " " + newest
+                if !AudioRefinementHint.independentContext(combined, saved: saved).isEmpty { return combined }
+                pair = combined
+            } else if !AudioRefinementHint.independentContext(part, saved: saved).isEmpty {
+                // Two overlap-only rows can mask real earlier speech. Use a
+                // single earlier hint, never splice over the repeated words.
+                return part
+            }
         }
-        return parts.isEmpty ? nil : parts.reversed().joined(separator: " ")
+        // Preserve the overlap-only result when the bounded lookback runs out.
+        return pair ?? nearest
     }
 
     public func automaticNearbyRefinementText(forBatchPath path: String, recording: RefinementRecording) throws -> String? {
