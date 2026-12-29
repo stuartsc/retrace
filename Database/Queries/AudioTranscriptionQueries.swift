@@ -881,8 +881,7 @@ public actor AudioTranscriptionQueries {
         }
     }
 
-    /// Insert a raw audio batch record (before transcription)
-    /// Saves the audio file path so raw audio is never lost even if transcription fails.
+    /// Return a pending row ID only after the recording has its own committed insert.
     /// Low energy is a versioned scheduling hint, never a completed transcript outcome.
     @discardableResult
     public func insertRawBatch(
@@ -892,12 +891,44 @@ public actor AudioTranscriptionQueries {
         audioPath: String,
         audioSize: Int64,
         deferForLowEnergy: Bool = false
-    ) throws -> Int64 {
+    ) async throws -> Int64 {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        repeat {
+            try Task.checkCancellation()
+            if let id = try insertRawBatchIfAvailable(startTime: startTime, endTime: endTime,
+                source: source, audioPath: audioPath, audioSize: audioSize, deferForLowEnergy: deferForLowEnergy) {
+                return id
+            }
+            // Yield the actor and the connection to the owner. Never retry an
+            // attempted INSERT, even when the outcome of that attempt is unclear.
+            try await Task.sleep(for: .milliseconds(10), clock: .continuous)
+        } while ContinuousClock.now < deadline
+        throw DatabaseError.queryExecutionFailed("Raw recording registration is busy")
+    }
+
+    private func insertRawBatchIfAvailable(startTime: Date, endTime: Date, source: AudioSource,
+                                           audioPath: String, audioSize: Int64, deferForLowEnergy: Bool) throws -> Int64? {
         guard let mutex = sqlite3_db_mutex(db) else {
             throw DatabaseError.queryExecutionFailed("Raw audio requires a serialized SQLite connection")
         }
-        sqlite3_mutex_enter(mutex)
+        guard sqlite3_mutex_try(mutex) == SQLITE_OK else { return nil }
         defer { sqlite3_mutex_leave(mutex) }
+        // Other actors share the writer. Even a serialised connection can be
+        // between statements of another owner's transaction when we acquire it.
+        guard sqlite3_get_autocommit(db) != 0, sqlite3_txn_state(db, nil) != SQLITE_TXN_WRITE else {
+            return nil
+        }
+        // An unfinished implicit SELECT is allowed. A stale read snapshot may
+        // refuse the upgrade. Only a refused BEGIN is safe to try again.
+        let begin = sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
+        guard begin == SQLITE_OK else {
+            if begin & 0xff == SQLITE_BUSY, sqlite3_get_autocommit(db) != 0 { return nil }
+            throw DatabaseError.queryExecutionFailed("Cannot begin raw recording registration")
+        }
+        var committed = false
+        defer {
+            if !committed, sqlite3_get_autocommit(db) == 0 { try? executeStatement("ROLLBACK") }
+        }
         let sql = """
             INSERT INTO audio_captures (
                 session_id, text, start_time, end_time, source, confidence, audio_path,
@@ -927,7 +958,12 @@ public actor AudioTranscriptionQueries {
             throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
         }
 
+        guard sqlite3_changes(db) == 1 else {
+            throw DatabaseError.queryExecutionFailed("Raw recording was not inserted")
+        }
         let rawID = sqlite3_last_insert_rowid(db)
+        try executeStatement("COMMIT")
+        committed = true
         recordPreparationMetric(outcome: deferForLowEnergy ? "saved_low_energy" : "saved_unclassified", source: source)
         return rawID
     }

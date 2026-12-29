@@ -161,6 +161,161 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertEqual(try preparationMetrics().count, 3)
     }
 
+    func testRawInsertIsVisibleToAnotherConnectionBeforeHistoryCursorCloses() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("fixture.db").path
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil), SQLITE_OK)
+        let writer = try XCTUnwrap(handle)
+        defer { XCTAssertEqual(sqlite3_close(writer), SQLITE_OK) }
+        let backup = try XCTUnwrap(sqlite3_backup_init(writer, "main", connection, "main"))
+        XCTAssertEqual(sqlite3_backup_step(backup, -1), SQLITE_DONE)
+        XCTAssertEqual(sqlite3_backup_finish(backup), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(writer, "PRAGMA journal_mode=WAL", nil, nil, nil), SQLITE_OK)
+        var second: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(path, &second, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        let independent = try XCTUnwrap(second)
+        defer { XCTAssertEqual(sqlite3_close(independent), SQLITE_OK) }
+        let add = AudioTranscriptionQueries(db: writer)
+        let start = Date(timeIntervalSince1970: 1_000)
+        try await add.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(15),
+                                     source: .microphone, audioPath: "audio/first.m4a", audioSize: 200)
+        var cursor: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(writer, "SELECT id FROM audio_captures", -1, &cursor, nil), SQLITE_OK)
+        defer { sqlite3_finalize(cursor) }
+        XCTAssertEqual(sqlite3_step(cursor), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_get_autocommit(writer), 1)
+        XCTAssertEqual(sqlite3_txn_state(writer, "main"), SQLITE_TXN_READ)
+        let id = try await add.insertRawBatch(startTime: start.addingTimeInterval(10), endTime: start.addingTimeInterval(25),
+                                              source: .microphone, audioPath: "audio/second.m4a", audioSize: 200)
+        XCTAssertEqual(sqlite3_stmt_busy(cursor), 1)
+        XCTAssertEqual(try PipelineSQL.integers(independent,
+            "SELECT id FROM audio_captures WHERE audio_path='audio/second.m4a' AND transcript_status='pending'"), [id])
+    }
+
+    func testPrecancelledRawWriteDoesNotInsertOrRecordASave() async throws {
+        let add = try XCTUnwrap(queries)
+        let writer = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await add.insertRawBatch(startTime: Date(timeIntervalSince1970: 1_000),
+                endTime: Date(timeIntervalSince1970: 1_001), source: .microphone,
+                audioPath: "audio/batch_cancelled.m4a", audioSize: 200)
+        }
+        do {
+            _ = try await writer.value
+            XCTFail("A cancelled caller should withdraw before starting a write")
+        } catch is CancellationError {}
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT COUNT(*) FROM audio_captures"), [0])
+        XCTAssertEqual(try preparationMetrics(), [])
+    }
+
+    func testRawInsertRetriesAfterForeignTransactionRollsBack() async throws {
+        try PipelineSQL.execute(connection, "BEGIN IMMEDIATE")
+        defer { if sqlite3_get_autocommit(connection) == 0 { try? PipelineSQL.execute(connection, "ROLLBACK") } }
+
+        let queries = try XCTUnwrap(self.queries)
+        let started = expectation(description: "Raw audio writer starts")
+        let returnedWhileHeld = expectation(description: "Raw audio writer returns while the foreign transaction is open")
+        returnedWhileHeld.isInverted = true
+        let releasing = PendingAudioCompletionFlag()
+        let start = ContinuousClock.now
+        let writer = Task {
+            started.fulfill()
+            defer { if !releasing.value { returnedWhileHeld.fulfill() } }
+            return try await queries.insertRawBatch(startTime: Date(timeIntervalSince1970: 2_000),
+                endTime: Date(timeIntervalSince1970: 2_001), source: .microphone,
+                audioPath: "audio/batch_retry.m4a", audioSize: 200)
+        }
+        await fulfillment(of: [started], timeout: 1)
+        await fulfillment(of: [returnedWhileHeld], timeout: 0.1)
+        XCTAssertEqual(sqlite3_get_autocommit(connection), 0)
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT COUNT(*) FROM audio_captures"), [0])
+        XCTAssertEqual(try preparationMetrics(), [])
+        releasing.set()
+        XCTAssertEqual(sqlite3_exec(connection, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+
+        let id = try await writer.value
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(1_500))
+        let saved = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(saved.map(\.id), [id])
+        XCTAssertEqual(saved.first?.audioPath, "audio/batch_retry.m4a")
+        XCTAssertEqual(try preparationMetrics(),
+            ["{\"outcome\":\"saved_unclassified\",\"source\":\"microphone\"}"])
+    }
+
+    func testRawInsertCannotTakeOverForeignTransactionThatStaysOpen() async throws {
+        try PipelineSQL.execute(connection, "CREATE TEMP TABLE transaction_owner (marker INTEGER)")
+        try PipelineSQL.execute(connection, "BEGIN IMMEDIATE")
+        defer { if sqlite3_get_autocommit(connection) == 0 { try? PipelineSQL.execute(connection, "ROLLBACK") } }
+        try PipelineSQL.execute(connection, "INSERT INTO transaction_owner VALUES (42)")
+
+        let start = ContinuousClock.now
+        do {
+            _ = try await queries.insertRawBatch(startTime: Date(timeIntervalSince1970: 3_000),
+                endTime: Date(timeIntervalSince1970: 3_001), source: .microphone,
+                audioPath: "audio/batch_busy.m4a", audioSize: 200)
+            XCTFail("A raw insert cannot return a receipt while another writer owns the transaction")
+        } catch {}
+        XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+        XCTAssertEqual(sqlite3_get_autocommit(connection), 0)
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT marker FROM transaction_owner"), [42])
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT COUNT(*) FROM audio_captures"), [0])
+        XCTAssertEqual(try preparationMetrics(), [])
+
+        try PipelineSQL.execute(connection, "ROLLBACK")
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT marker FROM transaction_owner"), [])
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT COUNT(*) FROM audio_captures"), [0])
+        XCTAssertEqual(try preparationMetrics(), [])
+    }
+
+    func testFailedRawCommitDoesNotClaimASaveAndReleasesTheConnection() async throws {
+        try PipelineSQL.execute(connection, "PRAGMA foreign_keys=ON")
+        try PipelineSQL.execute(connection, "CREATE TABLE required_parent (id INTEGER PRIMARY KEY)")
+        try PipelineSQL.execute(connection, """
+            CREATE TABLE deferred_child (parent_id INTEGER REFERENCES required_parent(id) DEFERRABLE INITIALLY DEFERRED)
+            """)
+        try PipelineSQL.execute(connection, """
+            CREATE TEMP TRIGGER fail_raw_commit AFTER INSERT ON audio_captures
+            BEGIN INSERT INTO deferred_child(parent_id) VALUES (1); END
+            """)
+        do {
+            _ = try await makePending()
+            XCTFail("A deferred constraint should reject this recording at commit")
+        } catch DatabaseError.queryExecutionFailed {}
+        XCTAssertEqual(sqlite3_get_autocommit(connection), 1)
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT COUNT(*) FROM audio_captures"), [0])
+        XCTAssertEqual(try preparationMetrics(), [])
+        try PipelineSQL.execute(connection, "DROP TRIGGER fail_raw_commit")
+        _ = try await makePending()
+        XCTAssertEqual(try preparationMetrics().count, 1)
+    }
+
+    func testIgnoredRawInsertCannotReportAnOlderRowOrAddASavedMetric() async throws {
+        let pending = try await makePending()
+        try PipelineSQL.execute(connection, """
+            CREATE TEMP TRIGGER ignore_raw_insert BEFORE INSERT ON audio_captures
+            WHEN NEW.audio_path = 'audio/batch_ignored.m4a'
+            BEGIN
+                SELECT RAISE(IGNORE);
+            END
+            """)
+        let before = try preparationMetrics()
+        XCTAssertEqual(before, ["{\"outcome\":\"saved_unclassified\",\"source\":\"microphone\"}"])
+        sqlite3_set_last_insert_rowid(connection, pending.id)
+
+        do {
+            let id = try await queries.insertRawBatch(startTime: Date(timeIntervalSince1970: 4_000),
+                endTime: Date(timeIntervalSince1970: 4_001), source: .microphone,
+                audioPath: "audio/batch_ignored.m4a", audioSize: 200)
+            XCTFail("An ignored insert returned row \(id) without saving a recording")
+        } catch {}
+        let remaining = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(remaining.map(\.id), [pending.id])
+        XCTAssertEqual(try preparationMetrics(), before)
+    }
+
     private func preparationMetrics() throws -> [String] {
         var statement: OpaquePointer?
         XCTAssertEqual(sqlite3_prepare_v2(connection,
