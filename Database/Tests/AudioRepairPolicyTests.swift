@@ -554,11 +554,23 @@ final class AudioRepairPolicyTests: XCTestCase {
 
     func testRepeatedJoinDoesNotBecomeAnIndependentHintWhenMoreWordsFollow() {
         let saved = "The invented recording includes readable speech."
-        let older = "The invented recording includes"
+        let older = "The invented recording includes."
         XCTAssertFalse(AudioRefinementHint.canUseNewerRow(older: older, newer: "ReadAble speech. Then we moved on.",
                                                          saved: saved))
         XCTAssertFalse(AudioRefinementHint.canUseNewerRow(older: older, newer: "invented recording", saved: saved))
         XCTAssertTrue(AudioRefinementHint.canUseNewerRow(older: older, newer: "Check tomorrow.", saved: saved))
+    }
+
+    func testThirdPassCannotDropTheBeginningOfAnInstructionAfterARepeatedSentence() {
+        let saved = "The invented recording includes readable speech."
+        for tail in [" but do not", " but do not.", " I only approved $25", " without", " unless."] {
+            XCTAssertFalse(AudioRefinementHint.canUseNewerRow(older: saved + tail,
+                                                             newer: "Send the replacement shipment.", saved: saved))
+        }
+        XCTAssertFalse(AudioRefinementHint.canUseNewerRow(older: String(saved.dropLast()),
+                                                         newer: "Check tomorrow.", saved: saved))
+        XCTAssertTrue(AudioRefinementHint.canUseNewerRow(older: saved + "  \n",
+                                                        newer: "Check tomorrow.", saved: saved))
     }
 
     private func assertRepeatedContextIsNotSplit(older: String, newest: String) async throws {
