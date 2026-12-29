@@ -81,7 +81,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertIn("App/DataAdapter.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("UI/Tests/LiveContextNativeViewTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
         self.assertIn("UI/Tests/SearchQueryPreservationTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
-        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.30.12")
+        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.30.13")
         required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
         changes = {path: "A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else "M" for path in required}
         self.assertEqual(bundle.verified_transcription_sources(changes), sorted(bundle.VERIFIED_TRANSCRIPTION_SOURCES))
@@ -220,7 +220,8 @@ class NativeLiveUpdateTests(unittest.TestCase):
                 self.assertEqual(bundle.candidate_directory(stage, requested, installed, checkout), stage)
             for version in ("2612.29.2", "2612.29.3", "2612.29.4", "2612.29.5", "2612.29.6",
                             "2612.30.1", "2612.30.2", "2612.30.3", "2612.30.4", "2612.30.5", "2612.30.6",
-                            "2612.30.7", "2612.30.8", "2612.30.9", "2612.30.10", "2612.30.11", "2701.1.1"):
+                            "2612.30.7", "2612.30.8", "2612.30.9", "2612.30.10", "2612.30.11", "2612.30.12",
+                            "2701.1.1"):
                 with self.subTest(version=version), self.assertRaisesRegex(ValueError, "No signing workflow"):
                     bundle.candidate_directory(stage, version, installed, checkout)
 
