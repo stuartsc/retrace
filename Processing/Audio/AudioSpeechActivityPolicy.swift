@@ -77,3 +77,98 @@ public struct AudioSpeechActivityPolicy: Sendable {
                 (sumSquares / Double(int16Count)).squareRoot())
     }
 }
+
+extension AudioSpeechActivityPolicy {
+    /// Positive scheduling hint for a new saved batch. Keep the RMS assessment
+    /// used for blank results, live preview and retry completely independent.
+    static func shouldPrioritiseSavedSpeech(_ data: Data, sampleRate: Int, channels: Int) -> Bool {
+        let activity = evaluate(data, sampleRate: sampleRate, channels: channels)
+        guard activity.isProbablySilence else { return true }
+        // The buffer keeps the packet that crosses 15 seconds. Allow up to
+        // one extra second, keeping the pitch analysis bounded for long imports.
+        guard sampleRate == 16_000, channels == 1, data.count.isMultiple(of: 2),
+              (12_800...512_000).contains(data.count), activity.activeWindowRMS >= 0.0004 else { return false }
+        return data.withUnsafeBytes { hasVoicedBursts($0.bindMemory(to: Int16.self)) }
+    }
+
+    /// Look for two short, internally stable voiced sounds with a dip between
+    /// them and a modest change in pitch. An isolated click, periodic hum or
+    /// repeated steady note should not interrupt another transcription.
+    private static func hasVoicedBursts(_ samples: UnsafeBufferPointer<Int16>) -> Bool {
+        // Non-overlapping 40 ms frames. Average each group of four for the
+        // pitch check only, giving 160 samples per frame at 4 kHz.
+        var signal = [Double](repeating: 0, count: 160)
+        var power = [Double](repeating: 0, count: samples.count / 640)
+        var earlier: [(frame: Int, power: Double, lag: Int)] = []
+        var previousLag = 0
+        for frame in power.indices {
+            var mean = 0.0
+            for j in signal.indices {
+                let k = frame * 640 + j * 4
+                let sum = Int(samples[k]) + Int(samples[k + 1]) + Int(samples[k + 2]) + Int(samples[k + 3])
+                signal[j] = Double(sum) / 4
+                mean += signal[j]
+            }
+            mean /= Double(signal.count)
+            var energy = 0.0
+            for j in signal.indices {
+                signal[j] -= mean
+                energy += signal[j] * signal[j]
+            }
+            power[frame] = energy
+            let lag = pitchLag(signal, energy: energy)
+            defer { previousLag = lag }
+            guard lag > 0, previousLag > 0, abs(lag - previousLag) * 4 <= lag else { continue }
+            let pitch = min(lag, previousLag)
+            let level = min(energy, power[frame - 1])
+            for old in earlier.reversed() {
+                // Compare pairs 200 ms to 1.2 seconds apart.
+                if frame - old.frame > 30 { break }
+                let change = abs(old.lag - pitch)
+                guard frame - old.frame >= 5, change >= 2, change * 2 <= min(old.lag, pitch) else { continue }
+                let gap = power[(old.frame + 1)..<(frame - 1)]
+                if gap.contains(where: { $0 * 3 < min(level, old.power) }) { return true }
+            }
+            earlier.append((frame, level, pitch))
+        }
+        return false
+    }
+
+    /// A local peak of the normalised autocorrelation at about 80–333 Hz.
+    /// Require a preceding trough so a slowly varying sound cannot match
+    /// merely by being correlated at the edge of the pitch range.
+    private static func pitchLag(_ signal: [Double], energy: Double) -> Int {
+        // Minimum RMS of 40 signed 16-bit units, about -58 dBFS.
+        guard energy > Double(signal.count) * 40 * 40 else { return 0 }
+        var left = energy, right = energy
+        var previous = 1.0
+        var preceding = 1.0
+        var peak = 0.0
+        var sawTrough = false
+        var rising = false
+        var threshold = 0.62
+        var best = 0
+        for lag in 1...51 {
+            left -= signal[signal.count - lag] * signal[signal.count - lag]
+            right -= signal[lag - 1] * signal[lag - 1]
+            var correlation = 0.0
+            for j in lag..<signal.count { correlation += signal[j] * signal[j - lag] }
+            let score = 2 * correlation / (left + right)
+            if score < 0.1 { sawTrough = true }
+            if sawTrough, lag > 12, rising, score < previous, previous > threshold {
+                best = lag - 1
+                // Interpolate between lags so pure tones can be recognised
+                // even when their period is not an integer sample count.
+                let difference = preceding - score
+                peak = previous + difference * difference / (8 * (2 * previous - preceding - score))
+                // Prefer the first strong peak over a near-identical harmonic.
+                threshold = previous + 0.05
+            }
+            rising = score > previous
+            preceding = previous
+            previous = score
+        }
+        // A near-perfect repeated waveform is consistent with a chime.
+        return peak > 0.995 ? 0 : best
+    }
+}

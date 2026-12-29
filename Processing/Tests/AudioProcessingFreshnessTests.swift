@@ -52,13 +52,22 @@ final class AudioProcessingFreshnessTests: XCTestCase {
     }
 
     func testIngestionPersistsQuietHintAndRestartProcessesSpeechBeforeRetainedQuietAAC() async throws {
+        try await assertSpeechPrecedesRetainedQuietAAC(speech: paddedSpeechPCM())
+    }
+
+    func testIngestionPersistsFaintVoicePriorityAndRestartProcessesItBeforeRetainedQuietAAC() async throws {
+        let speech = try faintVoicedPCM()
+        let activity = AudioSpeechActivityPolicy.evaluate(speech, sampleRate: 16_000, channels: 1)
+        XCTAssertTrue(activity.isProbablySilence, "Ordinary low-energy classification still applies to the faint signal")
+        try await assertSpeechPrecedesRetainedQuietAAC(speech: speech)
+    }
+
+    private func assertSpeechPrecedesRetainedQuietAAC(speech: Data) async throws {
         let service = FreshnessTestTranscriber()
         let governor = FreshnessTestGovernor()
         let run = start(service: service, governor: governor)
         let now = Date()
         let quiet = Data(count: 15 * 16_000 * 2)
-        var speech = try XCTUnwrap(fixturePCM)
-        if speech.count < quiet.count { speech.append(Data(count: quiet.count - speech.count)) }
         run.continuation.yield(.init(timestamp: now.addingTimeInterval(-40), audioData: quiet,
             duration: 15, source: .microphone))
         run.continuation.yield(.init(timestamp: now.addingTimeInterval(-20), audioData: speech,
@@ -69,7 +78,9 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertTrue(persisted)
         await stop(run)
         let callsBeforeAdmission = await service.callCount
+        let initializationsBeforeAdmission = await service.initializationCount
         XCTAssertEqual(callsBeforeAdmission, 0, "Classification must not start inference")
+        XCTAssertEqual(initializationsBeforeAdmission, 0, "Classification must not load the model")
         let originals = try await queries.getUntranscribedBatches(limit: 10)
         XCTAssertEqual(originals.count, 2)
         let quietRow = try XCTUnwrap(originals.first { $0.source == .microphone })
@@ -77,6 +88,7 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         var hashes: [String: SHA256.Digest] = [:]
         for row in originals {
             let url = root.appendingPathComponent(row.audioPath)
+            XCTAssertEqual(url.pathExtension, "m4a")
             let decoded = try AudioFileDecoder.decodeToPCM(fileURL: url)
             XCTAssertEqual(decoded.duration, row.endTime.timeIntervalSince(row.startTime), accuracy: 0.1)
             hashes[row.audioPath] = SHA256.hash(data: try Data(contentsOf: url))
@@ -87,6 +99,12 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         let restartedService = FreshnessTestTranscriber()
         let restartedGovernor = FreshnessTestGovernor()
         let restarted = start(service: restartedService, governor: restartedGovernor)
+        let requestedFresh = await eventually { await restartedGovernor.requestedKinds.last == .freshTranscription }
+        XCTAssertTrue(requestedFresh, "Restart must request a fresh-speech permit for the saved row")
+        let callsWhileWaiting = await restartedService.callCount
+        let initializationsWhileWaiting = await restartedService.initializationCount
+        XCTAssertEqual(callsWhileWaiting, 0, "The fresh request must wait for admission before inference")
+        XCTAssertEqual(initializationsWhileWaiting, 0, "The fresh request must wait for admission before loading the model")
         await restartedGovernor.grantOne()
         let speechCompleted = await eventually { await restartedGovernor.releaseCount == 1 }
         XCTAssertTrue(speechCompleted)
@@ -94,6 +112,8 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.id), [quietRow.id])
         let freshAfterSpeech = try await queries.getFreshPendingBatch(now: now)
         XCTAssertNil(freshAfterSpeech)
+        let requestedQuiet = await eventually { await restartedGovernor.requestedKinds.last == .overdueTranscription }
+        XCTAssertTrue(requestedQuiet, "The zero-PCM recording remains eligible for catch-up")
         await restartedGovernor.grantOne()
         let quietCompleted = await eventually { await restartedGovernor.releaseCount == 2 }
         XCTAssertTrue(quietCompleted, "Quiet audio still receives its admitted catch-up turn")
@@ -107,6 +127,14 @@ final class AudioProcessingFreshnessTests: XCTestCase {
     }
 
     func testNewSpeechInterruptsOverdueAdmissionWaitWithoutResettingOldestDebt() async throws {
+        try await assertSpeechInterruptsOverdueAdmissionWaitWithoutResettingOldestDebt(speech: paddedSpeechPCM())
+    }
+
+    func testFaintVoiceInterruptsOverdueAdmissionWaitWithoutResettingOldestDebt() async throws {
+        try await assertSpeechInterruptsOverdueAdmissionWaitWithoutResettingOldestDebt(speech: faintVoicedPCM())
+    }
+
+    private func assertSpeechInterruptsOverdueAdmissionWaitWithoutResettingOldestDebt(speech: Data) async throws {
         let now = Date()
         let old = try await seed(at: now.addingTimeInterval(-48 * 3_600))
         for seconds in [90.0, 60.0, 30.0] { _ = try await seed(at: now.addingTimeInterval(-seconds)) }
@@ -120,8 +148,6 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         }
         let waiting = await eventually { await governor.requestedKinds.last == .overdueTranscription }
         XCTAssertTrue(waiting)
-        var speech = try XCTUnwrap(fixturePCM)
-        if speech.count < 15 * 32_000 { speech.append(Data(count: 15 * 32_000 - speech.count)) }
         run.continuation.yield(.init(timestamp: Date().addingTimeInterval(-15), audioData: speech,
             duration: Double(speech.count) / 32_000, source: .microphone))
         let requestedFresh = await eventually {
@@ -145,6 +171,14 @@ final class AudioProcessingFreshnessTests: XCTestCase {
     }
 
     func testNewSpeechCancelsRunningOverdueInferenceAndJoinsNativeExitBeforeFreshWork() async throws {
+        try await assertSpeechCancelsRunningOverdueInferenceAndJoinsNativeExitBeforeFreshWork(speech: paddedSpeechPCM())
+    }
+
+    func testFaintVoiceCancelsRunningOverdueInferenceAndJoinsNativeExitBeforeFreshWork() async throws {
+        try await assertSpeechCancelsRunningOverdueInferenceAndJoinsNativeExitBeforeFreshWork(speech: faintVoicedPCM())
+    }
+
+    private func assertSpeechCancelsRunningOverdueInferenceAndJoinsNativeExitBeforeFreshWork(speech: Data) async throws {
         let old = try await seed(at: Date().addingTimeInterval(-48 * 3_600))
         let service = FreshnessTestTranscriber(hold: true, holdCancellationCleanup: true)
         let governor = FreshnessTestGovernor()
@@ -152,8 +186,6 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         await governor.grantOne()
         let entered = await eventually { await service.callCount == 1 }
         XCTAssertTrue(entered)
-        var speech = try XCTUnwrap(fixturePCM)
-        if speech.count < 15 * 32_000 { speech.append(Data(count: 15 * 32_000 - speech.count)) }
         run.continuation.yield(.init(timestamp: Date().addingTimeInterval(-15), audioData: speech,
             duration: Double(speech.count) / 32_000, source: .microphone))
         let cancellationEntered = await eventually { await service.cancellationCleanupEntered }
@@ -926,6 +958,21 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertTrue(visible.isEmpty)
         run.continuation.finish()
         await run.task.value
+    }
+
+    private func paddedSpeechPCM() throws -> Data {
+        let minimumBytes = 15 * 16_000 * MemoryLayout<Int16>.size
+        var speech = try XCTUnwrap(fixturePCM)
+        if speech.count < minimumBytes { speech.append(Data(count: minimumBytes - speech.count)) }
+        return speech
+    }
+
+    private func faintVoicedPCM() throws -> Data {
+        // Reduce the pinned spoken fixture by 40 dB before the native AAC save.
+        let samples = try paddedSpeechPCM().withUnsafeBytes { bytes in
+            bytes.bindMemory(to: Int16.self).map { (Int16(littleEndian: $0) / 100).littleEndian }
+        }
+        return samples.withUnsafeBytes { Data($0) }
     }
 
     private func seed(at date: Date, status: String = "pending") async throws -> Int64 {

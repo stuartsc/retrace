@@ -764,16 +764,16 @@ public actor AudioProcessingManager {
                     do {
                         // Prioritization only. Quiet speech can be misclassified, so
                         // every original remains pending and eligible for catch-up.
-                        let activity = AudioSpeechActivityPolicy.evaluate(batch.audioData,
-                            sampleRate: batch.sampleRate, channels: batch.channels)
-                        hasSpeechPriority = !activity.isProbablySilence
+                        hasSpeechPriority = AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
+                            batch.audioData, sampleRate: batch.sampleRate, channels: batch.channels
+                        )
                         rawBatchID = try await queries.insertRawBatch(
                             startTime: batch.startTimestamp,
                             endTime: batch.endTimestamp,
                             source: batch.source,
                             audioPath: batchPath,
                             audioSize: batchSize,
-                            deferForLowEnergy: activity.isProbablySilence
+                            deferForLowEnergy: !hasSpeechPriority
                         )
                         if let rawBatchID {
                             recordingSaves.dates[batch.source] = Date()

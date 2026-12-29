@@ -1,7 +1,11 @@
 import XCTest
+import Shared
 @testable import Processing
 
 final class AudioSpeechActivityPolicyTests: XCTestCase {
+    private static let savedSampleRate = 16_000
+    private static let savedSampleCount = 15 * savedSampleRate
+
     func testAllowsQuietBatchWhenItContainsSpeechLikeActiveWindow() {
         let audio = Self.pcmWithBurst(
             duration: 30,
@@ -73,6 +77,123 @@ final class AudioSpeechActivityPolicyTests: XCTestCase {
         XCTAssertTrue(result.shouldTranscribe)
         XCTAssertFalse(result.isProbablySilence)
         XCTAssertLessThan(result.fullBatchRMS, 0.003)
+        XCTAssertTrue(AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
+            audio, sampleRate: Self.savedSampleRate, channels: 1
+        ))
+    }
+
+    func testSavedSpeechHintPrioritisesFaintBurstsWithoutChangingSilenceClassification() {
+        for firstBurstStart in [400, 16_000, 112_208, 232_000] {
+            let audio = Self.savedBurstPair(start: firstBurstStart, secondFrequency: 185)
+            let activity = AudioSpeechActivityPolicy.evaluate(
+                audio, sampleRate: Self.savedSampleRate, channels: 1
+            )
+            let position = "First burst starts at sample \(firstBurstStart)"
+            XCTAssertTrue(activity.shouldTranscribe, position)
+            XCTAssertTrue(activity.isProbablySilence, position)
+            XCTAssertTrue(AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
+                audio, sampleRate: Self.savedSampleRate, channels: 1
+            ), position)
+        }
+    }
+
+    func testFaintVoiceSurvivesThePacketThatCrossesTheWindowEnd() async throws {
+        let buffer = AudioBufferManager(maxBufferDuration: 15)
+        let packetSamples = 1_024
+        let packetDuration = Double(packetSamples) / Double(Self.savedSampleRate)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var audio = Self.savedBurstPair(start: 224_000, secondFrequency: 185)
+        audio.append(Data(count: (235 * packetSamples - Self.savedSampleCount) * 2))
+        var batch: AudioBatch?
+        for packet in 0..<235 {
+            let offset = packet * packetSamples * 2
+            batch = await buffer.addSample(.init(
+                timestamp: start.addingTimeInterval(Double(packet) * packetDuration),
+                audioData: audio.subdata(in: offset..<(offset + packetSamples * 2)),
+                duration: packetDuration, source: .microphone
+            ))
+        }
+        let saved = try XCTUnwrap(batch)
+        XCTAssertEqual(saved.audioData.count, 481_280)
+        XCTAssertTrue(AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
+            saved.audioData, sampleRate: saved.sampleRate, channels: saved.channels
+        ))
+        audio.append(Data(count: 512_002 - audio.count))
+        XCTAssertFalse(AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
+            audio, sampleRate: Self.savedSampleRate, channels: 1
+        ))
+    }
+
+    func testSavedSpeechHintDoesNotPrioritiseFaintNonSpeech() {
+        let hum = Self.pcmNoise(duration: 15, sampleRate: Self.savedSampleRate, amplitude: 0.003)
+        let varyingVolumeTone = Self.savedPCM { index in
+            let amplitude = 55 + 50 * Self.wave(3, at: index)
+            return Int16(amplitude * Self.wave(145, at: index))
+        }
+        let beeps = Self.savedBurstPair(start: 16_000, secondFrequency: 145, pureTone: true)
+        let chime = Self.savedBurstPair(start: 16_000, secondFrequency: 185, pureTone: true)
+        let clicks = Self.savedPCM { $0.isMultiple(of: 3_200) ? 1_500 : 0 }
+        let silence = Self.savedPCM { _ in 0 }
+
+        for (name, audio) in [
+            ("steady fan hum", hum),
+            ("amplitude-modulated steady tone", varyingVolumeTone),
+            ("repeated fixed-frequency beeps", beeps),
+            ("two-note chime", chime),
+            ("impulses", clicks),
+            ("digital silence", silence)
+        ] {
+            let activity = AudioSpeechActivityPolicy.evaluate(
+                audio, sampleRate: Self.savedSampleRate, channels: 1
+            )
+            XCTAssertTrue(activity.isProbablySilence, name)
+            XCTAssertFalse(AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
+                audio, sampleRate: Self.savedSampleRate, channels: 1
+            ), name)
+        }
+    }
+
+    func testSavedSpeechHintRejectsUnsupportedPCM() {
+        let audio = Self.savedBurstPair(start: 0, secondFrequency: 185)
+        var partialSample = audio
+        partialSample.append(0)
+        let shortFaintAudio = Data(audio.prefix(6_240 * MemoryLayout<Int16>.size))
+
+        for (name, data, sampleRate, channels) in [
+            ("empty", Data(), Self.savedSampleRate, 1),
+            ("partial sample", partialSample, Self.savedSampleRate, 1),
+            ("0.39 seconds of faint audio", shortFaintAudio, Self.savedSampleRate, 1),
+            ("other sample rate", audio, 48_000, 1),
+            ("stereo", audio, Self.savedSampleRate, 2)
+        ] {
+            XCTAssertFalse(AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
+                data, sampleRate: sampleRate, channels: channels
+            ), name)
+        }
+    }
+
+    private static func savedBurstPair(start: Int, secondFrequency: Double, pureTone: Bool = false) -> Data {
+        savedPCM { sample in
+            let offset = sample - start
+            let texture = pureTone ? 0 : 25 * wave(510, at: offset)
+            switch offset {
+            case 0..<2_400:
+                return Int16(95 * wave(145, at: offset) + texture)
+            case 4_800..<8_000:
+                return Int16(102 * wave(secondFrequency, at: offset - 4_800) + texture)
+            default:
+                return 0
+            }
+        }
+    }
+
+    private static func savedPCM(_ sample: (Int) -> Int16) -> Data {
+        let samples = (0..<savedSampleCount).map { sample($0).littleEndian }
+        return samples.withUnsafeBytes { Data($0) }
+    }
+
+    private static func wave(_ frequency: Double, at sample: Int) -> Double {
+        sin(2 * .pi * frequency * Double(sample) / Double(savedSampleRate))
     }
 
     private static func pcmWithBurst(

@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 30 December 2026
 
+- Give very quiet speech an earlier transcription turn when a saved recording contains changing voice pitches. Keep quiet recordings available for catch-up, including after a restart.
 - Give the Mac a break between costly transcription jobs for recently saved audio when the app is above its CPU budget during use. Keep recording and live words independent of the pause.
 
 ## Unreleased · 29 December 2026
