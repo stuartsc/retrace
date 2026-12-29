@@ -18,6 +18,7 @@ final class SearchQueryPreservationTests: XCTestCase {
     private let capturedAt = Date(timeIntervalSince1970: 1_700_000_000)
     private var database: DatabaseManager!
     private var adapter: DataAdapter!
+    private var screenReader: SQLiteConnection!
     private var probe: QueryDispatchProbe!
     private var coordinator: AppCoordinator!
     private var defaults: UserDefaults!
@@ -32,11 +33,16 @@ final class SearchQueryPreservationTests: XCTestCase {
         defaultsName = "SearchQueryPreservationTests.\(UUID().uuidString)"
         defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
         cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(defaultsName, isDirectory: true)
-        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        #if DEBUG
+        database = try await makePrivateDatabase(at: cacheDirectory.appendingPathComponent("test.db"))
+        #else
         database = DatabaseManager(databasePath: ":memory:")
+        #endif
         try await database.initialize()
-        let pointer = await database.getConnection()
-        adapter = DataAdapter(retraceConnection: SQLiteConnection(db: try XCTUnwrap(pointer)),
+        screenReader = try await database.makeRecallReadConnection()
+        adapter = DataAdapter(retraceConnection: screenReader,
             retraceConfig: DatabaseConfig(dateFormatter: nil, storageRoot: cacheDirectory.path, source: .native, cutoffDate: nil),
             retraceImageExtractor: HEVCStorageExtractor(storageRoot: cacheDirectory.path), database: database)
         try await adapter.initialize()
@@ -51,6 +57,9 @@ final class SearchQueryPreservationTests: XCTestCase {
         models.removeAll()
         await finishMetrics()
         await adapter.shutdown()
+        probe = nil
+        adapter = nil
+        screenReader = nil
         try await database.close()
         defaults.removePersistentDomain(forName: defaultsName)
         try FileManager.default.removeItem(at: cacheDirectory)
@@ -87,10 +96,16 @@ final class SearchQueryPreservationTests: XCTestCase {
             confidence: nil, words: [], audioPath: "audio/test.m4a")
         let visible = makeModel()
         await visible.performSearch(query: "confidential")
+        XCTAssertNil(visible.audioResults?.notice)
         XCTAssertEqual(visible.audioResults?.hits.map(\.record.id), [id])
         let started = expectation(description: "The audio read already has a result")
         let gate = SearchPrivacyReadGate()
-        let waiting = makeModel(afterAudioRead: { started.fulfill(); await gate.wait() })
+        let waiting = makeModel(afterAudioRead: { page in
+            XCTAssertNil(page.notice)
+            XCTAssertEqual(page.hits.map(\.record.id), [id])
+            started.fulfill()
+            await gate.wait()
+        })
         let work = Task { await waiting.performSearch(query: "confidential") }
         await fulfillment(of: [started], timeout: 5)
         let generation = waiting.searchGeneration
@@ -102,6 +117,44 @@ final class SearchQueryPreservationTests: XCTestCase {
         XCTAssertNil(waiting.audioResults)
         XCTAssertFalse(waiting.isSearching)
     }
+
+    #if DEBUG
+    func testScreenSearchSnapshotCannotHideAudioOrOutliveAnAudioHold() async throws {
+        let writer = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(writer))
+        let id = try await queries.insertTranscription(sessionID: nil, text: "authored shared snapshot",
+            startTime: capturedAt, endTime: capturedAt.addingTimeInterval(1), source: .microphone,
+            confidence: nil, words: [], audioPath: "audio/pinned.m4a")
+        let query = SearchQuery(text: "snapshot")
+        let original = try await adapter.searchAudio(query: query)
+        let hit = try XCTUnwrap(original.hits.first)
+        XCTAssertEqual(hit.record.id, id)
+
+        // Hold the actual screen search revision query between step and finalise.
+        let db = try XCTUnwrap(screenReader.getConnection())
+        let statement = try XCTUnwrap(screenReader.prepare(sql: "SELECT revision FROM recall_search_revision WHERE id=1"))
+        defer { screenReader.finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_get_autocommit(db), 1)
+        XCTAssertEqual(sqlite3_txn_state(db, "main"), SQLITE_TXN_READ)
+
+        let visible = makeModel()
+        await visible.performSearch(query: "snapshot")
+        XCTAssertNil(visible.audioResults?.notice)
+        XCTAssertEqual(visible.audioResults?.hits.map(\.record.id), [id])
+        let resolved = try await adapter.resolveAudioSearchHit(hit)
+        XCTAssertEqual(resolved.id, id)
+
+        _ = try await database.holdFiveMinutesOfAudio(id: UUID(), clickedAt: capturedAt.addingTimeInterval(60))
+        XCTAssertEqual(sqlite3_txn_state(db, "main"), SQLITE_TXN_READ)
+        let hidden = try await adapter.searchAudio(query: query)
+        XCTAssertTrue(hidden.hits.isEmpty)
+        do {
+            _ = try await adapter.resolveAudioSearchHit(hit)
+            XCTFail("An old screen snapshot must never expose held audio")
+        } catch AudioSearchError.changed {}
+    }
+    #endif
 
     func testTypedQuestionKeepsMeaningfulQuotedConditionAfterWordFifteen() async throws {
         XCTAssertEqual(fifteenWords.split(separator: " ").count, 15)
@@ -370,14 +423,14 @@ final class SearchQueryPreservationTests: XCTestCase {
         }
     }
 
-    private func makeModel(afterAudioRead: (@Sendable () async -> Void)? = nil) -> SearchViewModel {
+    private func makeModel(afterAudioRead: (@Sendable (AudioSearchPage) async -> Void)? = nil) -> SearchViewModel {
         let probe = probe!, database = database!
         let adapter = adapter!
         let model = SearchViewModel(coordinator: coordinator, defaults: defaults, cacheDirectory: cacheDirectory,
             startBackgroundWork: false, searchDispatch: { query in try await probe.search(query) },
             audioSearchDispatch: { query in
                 let page = try await adapter.searchAudio(query: query)
-                await afterAudioRead?()
+                await afterAudioRead?(page)
                 return page
             },
             submissionMetrics: { [weak self] query, filters in
