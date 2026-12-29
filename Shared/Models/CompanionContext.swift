@@ -317,10 +317,29 @@ public enum CompanionReviewReason: String, Codable, Sendable, CaseIterable {
 public enum CompanionRepairDisposition: String, Codable, Sendable {
     case accepted, retained
 }
+/// Two cropped readings of one missing final interval. The near reading is
+/// the suffix of the enrichment's timed words; the wide reading is here.
+public struct CompanionTailRecovery: Codable, Equatable, Sendable {
+    public let version: Int
+    public let prefixWordCount: Int
+    public let start: Double
+    public let end: Double
+    public let alternate: [CompanionTimedWord]
+
+    public init(version: Int = 1, prefixWordCount: Int, start: Double, end: Double,
+                alternate: [CompanionTimedWord]) {
+        self.version = version
+        self.prefixWordCount = prefixWordCount
+        self.start = start
+        self.end = end
+        self.alternate = alternate
+    }
+}
 public struct CompanionSpeakerEnrichment: Codable, Equatable, Sendable {
     public var qualityEvidenceSHA256: String? = nil
     public var reviewReasons: [CompanionReviewReason]? = nil
     public var repairDisposition: CompanionRepairDisposition? = nil
+    public var tailRecovery: CompanionTailRecovery? = nil
     public func publishedStage(for request: CompanionJobRequest) -> CompanionJobRequest.ProcessingStage {
         request.processingStage == .repair && request.repairBaselineSHA256 != nil && qualityEvidenceSHA256 != nil &&
             qualityEvidenceSHA256 == request.repairQualityEvidenceSHA256 && repairDisposition == .accepted ? .repair : .quality

@@ -67,6 +67,7 @@ enum CompanionTranscriptSelection {
         let previous = prior?.enhancedText ?? saved
         if TranscriptRevisionQuality.sameWords(saved, text) &&
             (previous == saved || TranscriptRevisionQuality.sameWords(previous, text)) { return true }
+        if admitsRecoveredTail(candidate, for: request, after: prior) { return true }
         let doubts: Set<CompanionReviewReason> = [.lowConfidence, .overlap, .unplaced, .blank]
         guard doubts.isDisjoint(with: candidate.reviewReasons ?? []),
               !turns.contains(where: { $0.speakerStatus == .overlap }) else { return false }
@@ -90,4 +91,22 @@ enum CompanionTranscriptSelection {
         return improves(saved) && (previous == saved || improves(previous))
     }
 
+    private static func admitsRecoveredTail(_ candidate: CompanionSpeakerEnrichment,
+                                            for request: CompanionSpeakerRequest,
+                                            after prior: CompanionSpeakerEnrichment?) -> Bool {
+        guard let proof = candidate.tailRecovery, let quality = candidate.qualityEvidenceSHA256,
+              (try? CompanionBounds.digest(quality)) != nil, candidate.repairDisposition == nil,
+              candidate.firstPassSHA256 == CompanionWire.digest(Data(request.firstPassText.utf8)),
+              (candidate.reviewReasons ?? []).allSatisfy({ $0 == .disagreement }),
+              candidate.turns.allSatisfy({
+                  $0.speakerStatus == .unknown && $0.candidateName == nil && $0.personID == nil
+              }),
+              prior.map({
+                  $0.captureTrack == request.captureTrack && $0.sourceIdentity == request.sourceIdentity &&
+                      $0.enhancedText.utf8.elementsEqual(request.firstPassText.utf8)
+              }) ?? true,
+              let words = try? CompanionWire.tailRecoveryWords(proof, in: candidate) else { return false }
+        return TranscriptRevisionQuality.admitsCompanionTail(saved: request.firstPassText,
+            candidate: candidate.enhancedText, words: words, prefixWordCount: proof.prefixWordCount)
+    }
 }
