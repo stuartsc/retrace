@@ -63,7 +63,9 @@ public actor AudioContextualRefinementManager {
     ) async -> RefinementResult {
         guard !isRunning else {
             Log.warning("[ContextualRefinement] Already running, skipping", category: .processing)
-            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
+            return RefinementResult(attemptedCount: 0, refinedCount: 0,
+                deferredCount: BackgroundProcessingContext.explicitRequest ? 1 : 0,
+                keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
         }
 
         let scope = historicalBefore.map(AudioTranscriptionQueries.AutomaticRefinementScope.oldestBefore)
@@ -106,8 +108,8 @@ public actor AudioContextualRefinementManager {
                 if let scope {
                     var progress = automaticProgress
                     defer { automaticProgress = progress }
-                    guard let candidate = try await progress.select(inputPass: 2, scope: scope,
-                        freshOnly: freshOnly, requireNearbyContext: runMode == .automatic,
+                    guard let candidate = try await progress.selectForReview(inputPass: 2, scope: scope,
+                        freshOnly: freshOnly, requireNearbyContext: runMode == .automatic || BackgroundProcessingContext.explicitRequest,
                         component: "ContextualRefinement", reader: automaticReader) else { break }
                     automaticCandidate = candidate
                     batchPaths = [candidate.path]
@@ -119,11 +121,13 @@ public actor AudioContextualRefinementManager {
                 }
             } catch {
                 if error is CancellationError || BackgroundProcessingContext.isCancelled {
+                    totalDeferred += 1
                     Log.info("[ContextualRefinement] phase=selection reason=cancelled", category: .processing)
                 } else if let reason = AutomaticRefinementProgression.deferralReason(error) {
                     totalDeferred += 1
                     Log.info("[ContextualRefinement] phase=selection reason=\(reason) outcome=deferred", category: .processing)
                 } else {
+                    totalFailed += 1
                     Log.error("[ContextualRefinement] phase=selection reason=candidate_query_failed", category: .processing)
                 }
                 break
@@ -172,7 +176,8 @@ public actor AudioContextualRefinementManager {
                         original = try await transcriptionQueries.recordingForRefinement(batchAudioPath: batchPath, inputPass: 2)
                     }
                     guard let original else {
-                        totalFailed += 1
+                        if BackgroundProcessingContext.explicitRequest { totalDeferred += 1 }
+                        else { totalFailed += 1 }
                         Log.info("[ContextualRefinement] phase=recording reason=recording_unavailable", category: .processing)
                         continue
                     }
@@ -201,8 +206,9 @@ public actor AudioContextualRefinementManager {
                     Log.info("[ContextualRefinement] \(result.diagnostic)", category: .processing)
                 }
                 switch result {
-                case .unavailableSource:
-                    totalFailed += 1
+                case .unavailableSource(let phase):
+                    if phase == .commit, BackgroundProcessingContext.explicitRequest { totalDeferred += 1 }
+                    else { totalFailed += 1 }
                 case .deferred:
                     totalDeferred += 1
                     break processingLoop
@@ -216,6 +222,12 @@ public actor AudioContextualRefinementManager {
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
                             expected: recording, expectedContext: snapshot, mediaIsCurrent: mediaIsCurrent)
                     } catch {
+                        if !BackgroundProcessingContext.isCancelled, !(error is CancellationError),
+                           AutomaticRefinementProgression.deferralReason(error) == nil {
+                            totalFailed += 1
+                            Log.error("[AudioRevision] outcome=review_receipt_failed", category: .processing)
+                            continue
+                        }
                         Log.debug("[AudioRevision] outcome=review_receipt_deferred", category: .processing)
                     }
                     if committed { totalKept += 1 }

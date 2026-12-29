@@ -15,7 +15,8 @@ actor ManualAudioWorkOwner {
     private var closed = false
     private var closingCount = 0
 
-    func run<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+    func run<T: Sendable>(preserveCompletedResultOnCancellation: Bool = false,
+                          _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
         guard current == nil else { throw ManualAudioWorkError.busy }
@@ -24,7 +25,9 @@ actor ManualAudioWorkOwner {
             try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
                 try Task.checkCancellation()
                 let result = try await operation()
-                try Task.checkCancellation()
+                // A status report can include commits from before cancellation.
+                // Keep the normal cancellation fence for all other return values.
+                if !preserveCompletedResultOnCancellation { try Task.checkCancellation() }
                 return result
             }
         }

@@ -1,7 +1,9 @@
+import CryptoKit
 import Database
 import Foundation
 import Processing
 import Shared
+import SQLCipher
 import Storage
 import XCTest
 @testable import App
@@ -19,10 +21,18 @@ final class InstalledManualRefinementTests: XCTestCase {
         await fixture.gate.release()
         let result = await task.value
         XCTAssertEqual(result.backfillProcessed, 1)
+        XCTAssertEqual(result.reviewAttempted, 1)
+        XCTAssertEqual(result.totalSentencesAffected, 1)
         let pending = try await fixture.queries.getUntranscribedBatchCount()
         XCTAssertEqual(pending, 0)
         let decoded = try AudioFileDecoder.decodeToPCM(fileURL: fixture.audioURL)
         XCTAssertFalse(decoded.data.isEmpty)
+
+        let empty = await fixture.coordinator.triggerRefinementNow()
+        XCTAssertEqual(empty.reviewAttempted, 0)
+        XCTAssertEqual(empty.failed, 0)
+        XCTAssertEqual(empty.deferred, 0)
+        XCTAssertEqual(empty.retained, 0)
     }
 
     func testCallerCancellationJoinsNativeWorkAndPreservesPendingRecording() async throws {
@@ -41,26 +51,94 @@ final class InstalledManualRefinementTests: XCTestCase {
         await fixture.gate.release()
         let result = await task.value
         XCTAssertEqual(result.backfillProcessed, 0)
+        XCTAssertEqual(result.reviewAttempted, 1)
+        XCTAssertEqual(result.deferred, 1)
+        XCTAssertTrue(result.interrupted)
         try await assertPending(fixture)
     }
+
+    func testRecentQualityAndContextReviewsRetainSavedWordsBeforeHistoricalBackfill() async throws {
+        let fixture = try await makeFixture(installReviews: true)
+        let originalID = try XCTUnwrap(fixture.reviewedRecordingID)
+        let task = Task { await fixture.coordinator.triggerRefinementNow() }
+        await fulfillment(of: [fixture.entered], timeout: 5)
+
+        let reviewed = try await fixture.queries.searchTranscriptions(query: "invoices")
+        let calls = await fixture.reviewModel.calls
+        XCTAssertEqual(reviewed.map(\.id), [originalID])
+        XCTAssertEqual(reviewed.map(\.text), [Self.original])
+        XCTAssertEqual(reviewed.map(\.transcriptionPass), [1])
+        XCTAssertTrue(reviewed.first?.qualityFlags?.contains(AudioPreparationMetadata.wordReview) == true)
+        XCTAssertTrue(reviewed.first?.qualityFlags?.contains(AudioPreparationMetadata.contextReview) == true)
+        XCTAssertEqual(calls, [nil, Self.neighbour])
+
+        let concurrent = await fixture.coordinator.triggerRefinementNow()
+        XCTAssertEqual(concurrent.reviewAttempted, 0)
+        XCTAssertEqual(concurrent.deferred, 1)
+
+        await fixture.gate.release()
+        let result = await task.value
+        XCTAssertEqual(result.backfillProcessed, 1)
+        XCTAssertEqual(result.pass2Refined, 0)
+        XCTAssertEqual(result.pass3Refined, 0)
+        XCTAssertEqual(result.reviewAttempted, 4)
+        XCTAssertEqual(result.retained, 3)
+        XCTAssertEqual(result.totalSentencesAffected, 1)
+        XCTAssertEqual(result.failed, 0)
+        XCTAssertEqual(result.deferred, 0)
+    }
+
+    func testSelectionFailureIsReportedOnceWithoutUsingAReviewSlot() async throws {
+        let failedReader: AutomaticAudioReviewReader = { throw CocoaError(.fileReadCorruptFile) }
+        let fixture = try await makeFixture(installReviews: true, qualityReader: failedReader)
+        let task = Task { await fixture.coordinator.triggerRefinementNow() }
+        await fulfillment(of: [fixture.entered], timeout: 5)
+        await fixture.gate.release()
+
+        let result = await task.value
+        XCTAssertEqual(result.backfillProcessed, 1)
+        XCTAssertEqual(result.reviewAttempted, 1)
+        XCTAssertEqual(result.failed, 1)
+        XCTAssertEqual(result.retained, 0)
+        XCTAssertEqual(result.deferred, 0)
+    }
+
+    func testBackfillQueryStepFailureIsReportedWithoutTryingInference() async throws {
+        let fixture = try await makeFixture(failBackfillRead: true)
+
+        let result = await fixture.coordinator.triggerRefinementNow()
+        let calls = await fixture.service.calls
+        XCTAssertEqual(result.backfillProcessed, 0)
+        XCTAssertEqual(result.reviewAttempted, 0)
+        XCTAssertEqual(result.failed, 1)
+        XCTAssertEqual(result.deferred, 0)
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    private static let original = "Please do not approve the twelve invoices for the Brisbane project."
+    private static let neighbour = "The shipping committee has finished its quarterly agenda."
 
     private struct Fixture {
         let coordinator: AppCoordinator
         let governor: BackgroundProcessingGovernor
         let queries: AudioTranscriptionQueries
         let service: ManualRefinementTranscriber
+        let reviewModel: ManualRefinementTranscriber
+        let reviewedRecordingID: Int64?
         let gate: ManualRefinementGate
         let entered: XCTestExpectation
         let cancelled: XCTestExpectation
         let audioURL: URL
     }
 
-    private func makeFixture() async throws -> Fixture {
+    private func makeFixture(installReviews: Bool = false, qualityReader: AutomaticAudioReviewReader? = nil,
+                             failBackfillRead: Bool = false) async throws -> Fixture {
         let services = ServiceContainer(inMemory: true)
         let database = await services.database
         try await database.initialize()
         let pointer = await database.getConnection()
-        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(pointer))
+        let connection = try XCTUnwrap(pointer)
+        let queries = AudioTranscriptionQueries(db: connection)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("manual-refinement-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let writer = AudioSegmentWriter(storageRoot: root)
@@ -73,7 +151,7 @@ final class InstalledManualRefinementTests: XCTestCase {
             channels: 1, timestamp: start, source: .system)
         _ = try await queries.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(1),
             source: .system, audioPath: path, audioSize: size)
-        let entered = expectation(description: "native inference entered")
+        let entered = XCTestExpectation(description: "native inference entered")
         // Only cancellation tests wait for this independently owned expectation.
         let cancelled = XCTestExpectation(description: "native inference cancellation requested")
         let gate = ManualRefinementGate(entered: { entered.fulfill() }, cancelled: { cancelled.fulfill() })
@@ -84,7 +162,52 @@ final class InstalledManualRefinementTests: XCTestCase {
             transcriptionService: BackgroundTranscriptionService(service: service, governor: governor),
             transcriptionQueries: queries, audioWriter: writer, storageRoot: root)
         await services.installManualRefinementFixture(backfill)
+        let reviewModel = ManualRefinementTranscriber()
+        var reviewedRecordingID: Int64?
+        if installReviews {
+            let recent = Date().addingTimeInterval(-30)
+            let saved = try await writer.writeFullBatch(audioData: pcm, sampleRate: 16_000,
+                channels: 1, timestamp: recent, source: .system)
+            let nearbyStart = recent.addingTimeInterval(-10)
+            let nearby = try await writer.writeFullBatch(audioData: pcm, sampleRate: 16_000,
+                channels: 1, timestamp: nearbyStart, source: .system)
+            reviewedRecordingID = try await queries.insertTranscription(sessionID: nil, text: Self.original,
+                startTime: recent, endTime: recent.addingTimeInterval(1), source: .system,
+                confidence: 0.98, words: [], audioPath: saved.filePath, batchAudioPath: saved.filePath)
+            for pass in [1, 3] {
+                _ = try await queries.insertTranscription(sessionID: nil, text: Self.neighbour,
+                    startTime: nearbyStart, endTime: nearbyStart.addingTimeInterval(1), source: .system,
+                    confidence: nil, words: [], audioPath: nearby.filePath, transcriptionPass: pass,
+                    batchAudioPath: nearby.filePath)
+            }
+            let storeID = try await database.activityStoreID()
+            let frameCount = Int64(samples.count)
+            let reader = AudioRefinementMediaReader { requestedPath, source in
+                guard [path, saved.filePath].contains(requestedPath), source == .system else {
+                    throw CocoaError(.fileReadNoSuchFile)
+                }
+                let bytes = try Data(contentsOf: root.appendingPathComponent(requestedPath))
+                let manifest = AudioMediaManifest(nativeStoreID: storeID, source: source,
+                    relativePath: requestedPath, sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+                    frameCount: frameCount, sourceRanges: [])
+                return (manifest, bytes)
+            }
+            let inference = BackgroundTranscriptionService(service: reviewModel, governor: governor)
+            let quality = AudioRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
+                audioWriter: writer, storageRoot: root, mediaReader: reader, automaticReader: qualityReader)
+            let context = AudioContextualRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
+                audioWriter: writer, storageRoot: root, mediaReader: reader)
+            await services.installManualReviewFixtures(quality: quality, context: context)
+        }
         let coordinator = AppCoordinator(services: services)
+        if failBackfillRead {
+            // Override LIKE only on this private connection so the query
+            // prepares normally and fails when SQLite visits the pending row.
+            let status = sqlite3_create_function_v2(connection, "like", 2, SQLITE_UTF8, nil,
+                { context, _, _ in sqlite3_result_error(context, "Authored query step failure", -1) },
+                nil, nil, nil)
+            XCTAssertEqual(status, SQLITE_OK)
+        }
         addTeardownBlock {
             await gate.release()
             try? await coordinator.stopPipeline(persistState: false)
@@ -93,6 +216,7 @@ final class InstalledManualRefinementTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
         return Fixture(coordinator: coordinator, governor: governor, queries: queries, service: service,
+            reviewModel: reviewModel, reviewedRecordingID: reviewedRecordingID,
             gate: gate, entered: entered, cancelled: cancelled, audioURL: root.appendingPathComponent(path))
     }
 
@@ -112,6 +236,10 @@ final class InstalledManualRefinementTests: XCTestCase {
 
 private extension ServiceContainer {
     func installManualRefinementFixture(_ backfill: AudioBackfillManager) { audioBackfill = backfill }
+    func installManualReviewFixtures(quality: AudioRefinementManager, context: AudioContextualRefinementManager) {
+        audioRefinement = quality
+        audioContextualRefinement = context
+    }
 }
 
 private actor ManualRefinementFlag {
@@ -139,9 +267,9 @@ private actor ManualRefinementGate {
 }
 
 private actor ManualRefinementTranscriber: TranscriptionProtocol {
-    let gate: ManualRefinementGate
-    private(set) var callCount = 0
-    init(gate: ManualRefinementGate) { self.gate = gate }
+    let gate: ManualRefinementGate?
+    private(set) var calls: [String?] = []
+    init(gate: ManualRefinementGate? = nil) { self.gate = gate }
     func initialize() {}
     func cleanup() {}
     func transcribe(_ data: Data) async throws -> TranscriptionResult {
@@ -149,8 +277,8 @@ private actor ManualRefinementTranscriber: TranscriptionProtocol {
         return TranscriptionResult(text: result.text, language: result.language, duration: result.duration)
     }
     func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?) async throws -> DetailedTranscriptionResult {
-        callCount += 1
-        await gate.hold()
+        calls.append(initialPrompt)
+        await gate?.hold()
         let duration = Double(data.count) / 32_000
         let words = ["Cedar", "meeting", "requires", "approval", "tomorrow."]
         return DetailedTranscriptionResult(text: words.joined(separator: " "), words: words.enumerated().map { index, word in

@@ -2050,7 +2050,12 @@ public actor AudioTranscriptionQueries {
 
         var results: [UntranscribedBatch] = []
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { return results }
+            guard step == SQLITE_ROW else {
+                throw DatabaseError.queryExecutionFailed("Unable to read pending audio batches")
+            }
             let id = sqlite3_column_int64(stmt, 0)
             let startTime = Schema.timestampToDate(sqlite3_column_int64(stmt, 1))
             let endTime = Schema.timestampToDate(sqlite3_column_int64(stmt, 2))
@@ -2071,8 +2076,6 @@ public actor AudioTranscriptionQueries {
                 windowedExcerpt: Self.windowedExcerpt(from: stmt)
             ))
         }
-
-        return results
     }
 
     /// Get count of untranscribed batch records

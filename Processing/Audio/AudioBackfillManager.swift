@@ -17,9 +17,12 @@ public actor AudioBackfillManager {
     private var resumeAfterUnreadable: (milliseconds: Int64, id: Int64)?
 
     public struct BackfillResult: Sendable {
+        public let attemptedCount: Int
         public let processedCount: Int
         public let silenceCount: Int
+        public let keptCount: Int
         public let failedCount: Int
+        public let deferredCount: Int
         public let totalSentences: Int
     }
 
@@ -42,12 +45,14 @@ public actor AudioBackfillManager {
     public func processAllPendingBatches(maxBatches: Int? = nil) async -> BackfillResult {
         guard !isRunning else {
             Log.warning("[AudioBackfill] Already running, skipping", category: .processing)
-            return BackfillResult(processedCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
+            return BackfillResult(attemptedCount: 0, processedCount: 0, silenceCount: 0,
+                                  keptCount: 0, failedCount: 0, deferredCount: 1, totalSentences: 0)
         }
 
         let batchLimit = maxBatches.map { max($0, 0) }
         if batchLimit == 0 {
-            return BackfillResult(processedCount: 0, silenceCount: 0, failedCount: 0, totalSentences: 0)
+            return BackfillResult(attemptedCount: 0, processedCount: 0, silenceCount: 0,
+                                  keptCount: 0, failedCount: 0, deferredCount: 0, totalSentences: 0)
         }
 
         isRunning = true
@@ -55,7 +60,9 @@ public actor AudioBackfillManager {
 
         var totalProcessed = 0
         var totalSilence = 0
+        var totalKept = 0
         var totalFailed = 0
+        var totalDeferred = 0
         var totalSentences = 0
         var attemptedBatches = 0
         var cursor = resumeAfterUnreadable
@@ -70,9 +77,14 @@ public actor AudioBackfillManager {
 
             let batches: [UntranscribedBatch]
             do {
+                try BackgroundProcessingContext.checkCancellation()
                 batches = try await transcriptionQueries.getUntranscribedBatches(limit: fetchLimit, after: cursor)
+            } catch is CancellationError {
+                totalDeferred += 1
+                break
             } catch {
-                Log.error("[AudioBackfill] Failed to query untranscribed batches: \(error)", category: .processing)
+                totalFailed += 1
+                Log.error("[AudioBackfill] Failed to query untranscribed batches", category: .processing)
                 break
             }
 
@@ -97,6 +109,7 @@ public actor AudioBackfillManager {
                 let result = await processSingleBatch(batch)
                 switch result {
                 case .deferred:
+                    totalDeferred += 1
                     break processingLoop
                 case .unreadableExcerpt:
                     totalFailed += 1
@@ -107,7 +120,7 @@ public actor AudioBackfillManager {
                 case .silence:
                     totalSilence += 1
                 case .retainedDraft:
-                    break
+                    totalKept += 1
                 case .failed:
                     totalFailed += 1
                 }
@@ -119,9 +132,12 @@ public actor AudioBackfillManager {
         Log.info("[AudioBackfill] Complete: \(totalProcessed) transcribed, \(totalSilence) silence, \(totalFailed) failed, \(totalSentences) total sentences", category: .processing)
 
         return BackfillResult(
+            attemptedCount: attemptedBatches,
             processedCount: totalProcessed,
             silenceCount: totalSilence,
+            keptCount: totalKept,
             failedCount: totalFailed,
+            deferredCount: totalDeferred,
             totalSentences: totalSentences
         )
     }

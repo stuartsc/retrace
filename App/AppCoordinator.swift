@@ -489,6 +489,27 @@ public actor AppCoordinator {
         public let pass2Refined: Int
         public let pass3Refined: Int
         public let totalSentencesAffected: Int
+        public let reviewAttempted: Int
+        public let retained: Int
+        public let failed: Int
+        public let deferred: Int
+        public let skipped: Int
+        public let interrupted: Bool
+
+        public init(backfillProcessed: Int, pass2Refined: Int, pass3Refined: Int, totalSentencesAffected: Int,
+                    reviewAttempted: Int = 0, retained: Int = 0, failed: Int = 0,
+                    deferred: Int = 0, skipped: Int = 0, interrupted: Bool = false) {
+            self.backfillProcessed = backfillProcessed
+            self.pass2Refined = pass2Refined
+            self.pass3Refined = pass3Refined
+            self.totalSentencesAffected = totalSentencesAffected
+            self.reviewAttempted = reviewAttempted
+            self.retained = retained
+            self.failed = failed
+            self.deferred = deferred
+            self.skipped = skipped
+            self.interrupted = interrupted
+        }
     }
 
     public struct AudioHistoryRepairStatus: Sendable {
@@ -499,58 +520,42 @@ public actor AppCoordinator {
         public let totalSentencesAffected: Int
     }
 
-    /// Manually trigger a full refinement cycle now (ignores schedule).
-    /// Safe to call multiple times — individual managers have isRunning guards.
+    /// A bounded explicit request still shares native admission with live work.
     public func triggerRefinementNow() async -> RefinementRunStatus {
-        (try? await services.manualAudioWork.run { [self] in
-            await performRefinementNow()
-        }) ?? RefinementRunStatus(backfillProcessed: 0, pass2Refined: 0, pass3Refined: 0,
-                                  totalSentencesAffected: 0)
+        do {
+            return try await services.manualAudioWork.run(preserveCompletedResultOnCancellation: true) { [self] in
+                await performRefinementNow()
+            }
+        } catch ManualAudioWorkError.busy {
+            return .init(backfillProcessed: 0, pass2Refined: 0, pass3Refined: 0,
+                         totalSentencesAffected: 0, deferred: 1)
+        } catch {
+            return .init(backfillProcessed: 0, pass2Refined: 0, pass3Refined: 0,
+                         totalSentencesAffected: 0, interrupted: true)
+        }
     }
 
     private func performRefinementNow() async -> RefinementRunStatus {
         Log.info("[AppCoordinator] Manual refinement triggered", category: .app)
 
-        var backfillProcessed = 0
-        var pass2Refined = 0
-        var pass3Refined = 0
-        var totalSentences = 0
+        let reviews = await ManualTranscriptReviews(quality: services.audioRefinement,
+            context: services.audioContextualRefinement,
+            recentSince: Date().addingTimeInterval(-Self.recentSpeechWindow),
+            qualityLimit: Self.manualPass2BatchLimit, contextLimit: Self.manualPass3BatchLimit)
+        // Give recent saved words a review before the older raw queue.
+        await reviews.runTurns(upTo: 3)
+        guard !Task.isCancelled else { return await reviews.result(backfill: nil) }
 
-        if let backfill = await services.audioBackfill {
-            let result = await backfill.processAllPendingBatches(maxBatches: Self.manualBackfillBatchLimit)
-            backfillProcessed = result.processedCount
-            totalSentences += result.totalSentences
-            Log.info("[AppCoordinator] Manual backfill: \(result.processedCount) transcribed, \(result.totalSentences) sentences", category: .app)
-        }
-
-        if let refinement = await services.audioRefinement {
-            let result = await refinement.processAllPendingRefinements(maxBatches: Self.manualPass2BatchLimit)
-            pass2Refined = result.refinedCount
-            totalSentences += result.totalSentences
-            Log.info("[AppCoordinator] Manual pass-2: \(result.refinedCount) refined", category: .app)
-        }
-
-        if let contextual = await services.audioContextualRefinement {
-            // Give a newly compared, retained draft a verified contextual turn
-            // before the manual queue continues through older pass-2 rows.
-            let latest = await contextual.processAllPendingRefinements(
-                runMode: .manual, maxBatches: 1, recentSince: Date().addingTimeInterval(-Self.recentSpeechWindow)
-            )
-            let result = await contextual.processAllPendingRefinements(
-                runMode: .manual,
-                maxBatches: Self.manualPass3BatchLimit - latest.attemptedCount
-            )
-            pass3Refined = result.refinedCount + latest.refinedCount
-            totalSentences += result.totalSentences + latest.totalSentences
-            Log.info("[AppCoordinator] Manual pass-3: \(pass3Refined) refined", category: .app)
-        }
-
-        return RefinementRunStatus(
-            backfillProcessed: backfillProcessed,
-            pass2Refined: pass2Refined,
-            pass3Refined: pass3Refined,
-            totalSentencesAffected: totalSentences
+        let backfill = await services.audioBackfill?.processAllPendingBatches(maxBatches: Self.manualBackfillBatchLimit)
+        // The first-pass queue may have published new candidates. Unused
+        // review slots remain available, including for these new drafts.
+        await reviews.runTurns(upTo: Self.manualPass2BatchLimit + Self.manualPass3BatchLimit)
+        let result = await reviews.result(backfill: backfill)
+        Log.info(
+            "[AppCoordinator] Manual review: \(result.reviewAttempted) attempted, \(result.retained) retained, " +
+            "\(result.failed) failed, \(result.deferred) deferred, \(result.skipped) skipped", category: .app
         )
+        return result
     }
 
     /// Mark historical placeholder batches in a bounded range as pending, then run the full

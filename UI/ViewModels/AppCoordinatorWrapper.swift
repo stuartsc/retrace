@@ -82,37 +82,46 @@ public class AppCoordinatorWrapper: ObservableObject {
 
     // MARK: - Manual Refinement Trigger
 
-    @Published public var isRefining = false
-    @Published public var lastRefinementMessage: String?
+    @Published public private(set) var isRefining = false
+    @Published public private(set) var lastRefinementMessage: String?
+    private var refinementMessageDismissal: Task<Void, Never>?
 
     /// Manually trigger the refinement pipeline (backfill → pass-2 → pass-3)
     public func refineNow() async {
         guard !isRefining else { return }
+        refinementMessageDismissal?.cancel()
         isRefining = true
-        lastRefinementMessage = "Refining..."
+        lastRefinementMessage = "Checking transcripts…"
 
         let status = await coordinator.triggerRefinementNow()
-
-        let parts = [
-            status.backfillProcessed > 0 ? "\(status.backfillProcessed) backfilled" : nil,
-            status.pass2Refined > 0 ? "\(status.pass2Refined) pass-2" : nil,
-            status.pass3Refined > 0 ? "\(status.pass3Refined) pass-3" : nil
-        ].compactMap { $0 }
-
-        if parts.isEmpty {
-            lastRefinementMessage = "Up to date"
-        } else {
-            lastRefinementMessage = parts.joined(separator: ", ")
-        }
+        lastRefinementMessage = Self.refinementMessage(for: status)
         isRefining = false
 
-        // Clear message after 5 seconds
-        Task { @MainActor in
+        refinementMessageDismissal = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5), clock: .continuous)
-            if lastRefinementMessage != "Refining..." {
-                lastRefinementMessage = nil
-            }
+            guard !Task.isCancelled else { return }
+            self?.lastRefinementMessage = nil
+            self?.refinementMessageDismissal = nil
         }
+    }
+
+    static func refinementMessage(for status: AppCoordinator.RefinementRunStatus) -> String {
+        let updates = status.pass2Refined + status.pass3Refined
+        let parts: [String?] = [
+            status.interrupted ? "Refresh interrupted" : nil,
+            status.failed > 0 ? "\(status.failed.formatted()) failed" : nil,
+            status.backfillProcessed > 0 ? "\(status.backfillProcessed.formatted()) transcribed" : nil,
+            updates > 0 ? (updates == 1 ? "1 update" : "\(updates.formatted()) updates") : nil,
+            status.retained > 0 ? "Original wording kept" : nil,
+            status.deferred > 0 ? "\(status.deferred.formatted()) deferred" : nil,
+            status.skipped > 0 ? "\(status.skipped.formatted()) skipped" : nil
+        ]
+        let message = parts.compactMap { $0 }.joined(separator: ", ")
+        return message.isEmpty ? "No transcript changes" : message
+    }
+
+    deinit {
+        refinementMessageDismissal?.cancel()
     }
 
     public func dismissAccessibilityWarning() {
