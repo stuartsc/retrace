@@ -202,14 +202,14 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
 
     /// Whisper has one encoder position per 320 samples. A CPU preview
     /// otherwise re-encodes thirty seconds for every short cumulative draft.
-    /// Include every sample plus at least 2.56 s of right context. Leave the
-    /// library default (zero) for other models, longer audio and timed work.
+    /// Keep the same 7.04 s context as an utterance grows. Shortening it on
+    /// the first callback changed opening words. The full 30 s encoder fell
+    /// behind the two paced feeds. Other models and timed reads stay full.
     static func previewAudioContext(sampleCount: Int, modelContext: Int32,
                                     audioLayers: Int32, audioWidth: Int32) -> Int32 {
         guard (1...80_000).contains(sampleCount), modelContext == 1_500,
               audioLayers == 4, audioWidth == 384 else { return 0 }
-        let frames = (sampleCount + 319) / 320
-        return Int32((frames + 128 + 31) / 32 * 32)
+        return 352
     }
 
     /// Transcribe with word-level timestamps

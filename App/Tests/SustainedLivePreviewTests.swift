@@ -77,9 +77,13 @@ final class SustainedLivePreviewTests: XCTestCase {
             .system: "Please move the copper lantern to the northern balcony before the evening concert begins."
         ]
         var tracks = [AudioSource: [Int16]]()
+        let fixtures = ProcessInfo.processInfo.environment["RETRACE_SUSTAINED_PREVIEW_FIXTURES"]
+        let binary = try XCTUnwrap(Bundle(for: Self.self).executableURL)
+        let binaryDigest = SHA256.hash(data: try Data(contentsOf: binary, options: .mappedIfSafe))
+            .map { String(format: "%02x", $0) }.joined()
         for (source, text) in references {
             let name = "\(source.rawValue).wav"
-            if let fixtures = ProcessInfo.processInfo.environment["RETRACE_SUSTAINED_PREVIEW_FIXTURES"] {
+            if let fixtures {
                 let url = URL(fileURLWithPath: fixtures, isDirectory: true).appendingPathComponent(name)
                 let expected = source == .microphone
                     ? "be77a37682c223cbb00023fc4795e1936a56e46eccdb590cfec401193960687c"
@@ -141,10 +145,13 @@ final class SustainedLivePreviewTests: XCTestCase {
             let authoredStart = AudioCaptureClock.nowNanos()
             let length = try XCTUnwrap(tracks.values.map(\.count).max())
             let oldestID = try XCTUnwrap(seededIDs.first)
-            async let selectorReads = Self.exercisePendingSelector(queue, governor: governor, oldestID: oldestID, from: clock)
+            let feedStart = AsyncStream<ContinuousClock.Instant>.makeStream(bufferingPolicy: .bufferingOldest(1))
+            defer { feedStart.continuation.finish() }
+            async let selectorReads = Self.exercisePendingSelector(queue, governor: governor, oldestID: oldestID, startSignal: feedStart.stream)
             var feedBegan: ContinuousClock.Instant?
             var firstWords = [AudioSource: Duration]()
-            var latestFeedDelay: UInt64 = 0
+            var openings = [AudioSource: [String]]()
+            var latestFeedDelay = [AudioSource: UInt64]()
             for offset in stride(from: 0, to: length, by: 480) {
                 try await Task.sleep(until: clock.advanced(by: .nanoseconds(min(offset + 480, length) * 62_500)), clock: .continuous)
                 for (source, samples) in tracks where offset < samples.count {
@@ -152,8 +159,8 @@ final class SustainedLivePreviewTests: XCTestCase {
                     let data = samples[offset..<end].withUnsafeBytes { Data($0) }
                     let callback = AudioCaptureClock.nowNanos()
                     let due = authoredStart + UInt64(end) * 62_500
-                    if firstWords[source] == nil, callback > due {
-                        latestFeedDelay = max(latestFeedDelay, callback - due)
+                    if callback > due {
+                        latestFeedDelay[source] = max(latestFeedDelay[source] ?? 0, callback - due)
                     }
                     controller.input.offer(.init(timestamp: origin.addingTimeInterval(Double(offset) / 16_000),
                         audioData: data, duration: Double(count) / 16_000, source: source,
@@ -165,16 +172,31 @@ final class SustainedLivePreviewTests: XCTestCase {
                             nativeSampleRate: 16_000, nativeFrameCount: count),
                         systemAudioAdmission: source == .system ? output : nil))
                 }
-                if feedBegan == nil { feedBegan = .now }
+                if feedBegan == nil {
+                    let began = ContinuousClock.now
+                    feedBegan = began
+                    feedStart.continuation.yield(began)
+                    feedStart.continuation.finish()
+                }
                 let snapshot = await controller.snapshot()
                 for (source, lane) in snapshot.sources where firstWords[source] == nil && !lane.spans.isEmpty {
                     firstWords[source] = clock.duration(to: .now)
+                    // Record the very first delivery, including malformed starts.
+                    // A fast hallucination followed by a correction is a miss.
+                    openings[source] = lane.spans.map(\.text).joined(separator: " ").lowercased()
+                        .split { !$0.isLetter && !$0.isNumber }.prefix(2).map(String.init)
                 }
             }
             let feedEnded = ContinuousClock.now
             let snapshot = await controller.snapshot()
             let traces = await controller.measuredTraces()
+            let awaitedStatus = await model.status
+            let decoder = try XCTUnwrap(awaitedStatus)
+            XCTAssertEqual(decoder.state, .decoded)
+            print("PREVIEW_INPUT binary=\(binaryDigest) fixtures=\(fixtures == nil ? "rendered" : "pinned") model=tiny_c26419bb requests_metal=\(decoder.requestsMetal)")
             for (source, reference) in references {
+                let statistics = await (source == .microphone ? microphone : mac).metrics
+                print("PREVIEW_SERVICE source=\(source.rawValue) starts=\(statistics.inferenceStarted) completed=\(statistics.inferenceCompleted) results=\(statistics.submittedResults) displaced=\(statistics.supersededPendingWindows) deferred=\(statistics.admissionDeferred) max_inference_ms=\(Int(statistics.maximumInferenceMilliseconds ?? 0))")
                 let trace = try XCTUnwrap(traces.first { $0.source == source })
                 let timing = try XCTUnwrap(trace.timing)
                 let append = try XCTUnwrap(timing.appendContinuousNanos)
@@ -182,13 +204,15 @@ final class SustainedLivePreviewTests: XCTestCase {
                 XCTAssertEqual(timing.tapContinuousNanos, authoredStart)
                 XCTAssertGreaterThanOrEqual(append, authoredStart)
                 XCTAssertGreaterThanOrEqual(timing.partialContinuousNanos, append)
-                print("AUTHORED_TIMING source=\(source.rawValue) append_ms=\((append &- authoredStart) / 1_000_000) inference_ms=\((timing.partialContinuousNanos &- append) / 1_000_000) max_feed_late_ms=\(latestFeedDelay / 1_000_000)")
+                print("AUTHORED_TIMING source=\(source.rawValue) append_ms=\((append &- authoredStart) / 1_000_000) inference_ms=\((timing.partialContinuousNanos &- append) / 1_000_000) max_feed_late_ms=\((latestFeedDelay[source] ?? 0) / 1_000_000)")
                 let spans = try XCTUnwrap(snapshot.sources[source]?.spans)
                 let words = spans.map(\.text).joined(separator: " ").lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
                 let expected = reference.lowercased().split { !$0.isLetter }.map(String.init)
                 let canonical = words.map { $0 == "12" ? "twelve" : $0 }
                 let recall = Self.inOrderMatches(canonical, expected) / Double(expected.count)
-                print("PREVIEW_REPLAY source=\(source.rawValue) expected=\(expected.count) recall=\(recall) ending=\(canonical.last == expected.last) first_controller=\(String(describing: firstWords[source]))")
+                let opening = openings[source] == Array(expected.prefix(2))
+                print("PREVIEW_REPLAY source=\(source.rawValue) expected=\(expected.count) recall=\(recall) ending=\(canonical.last == expected.last) opening=\(opening) first_controller=\(String(describing: firstWords[source]))")
+                XCTAssertTrue(opening, "\(source.rawValue) first preview must contain the actual opening pair")
                 XCTAssertGreaterThanOrEqual(recall, 0.75, "\(source.rawValue) sentence word recall: \(recall)")
                 XCTAssertEqual(canonical.last, expected.last, "The end of the authored sentence must survive")
                 XCTAssertLessThan(try XCTUnwrap(firstWords[source]), .seconds(2), "Warmed onset to Live controller, including leading fixture silence")
@@ -259,7 +283,9 @@ final class SustainedLivePreviewTests: XCTestCase {
 
     private static func exercisePendingSelector(_ queue: AudioTranscriptionQueries,
                                                 governor: BackgroundProcessingGovernor, oldestID: Int64,
-                                                from start: ContinuousClock.Instant) async throws -> SelectorReads {
+                                                startSignal: AsyncStream<ContinuousClock.Instant>) async throws -> SelectorReads {
+        var iterator = startSignal.makeAsyncIterator()
+        guard let start = await iterator.next() else { throw CancellationError() }
         var reads = SelectorReads()
         let selection = AudioTranscriptionQueries.PendingAudioSelection.firstPass(
             preferRecent: true, excluding: [], preferSpeech: true)

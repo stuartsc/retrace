@@ -49,7 +49,10 @@ STARTUP = re.compile(
 )
 REPLAY = re.compile(
     rf"PREVIEW_REPLAY source=(microphone|system) expected=14 recall=({DECIMAL}) "
-    rf"ending=(true|false) first_controller=(?:Optional\(({DECIMAL}) seconds\)|nil)"
+    rf"ending=(true|false) opening=(true|false) first_controller=(?:Optional\(({DECIMAL}) seconds\)|nil)"
+)
+INPUT = re.compile(
+    r"PREVIEW_INPUT binary=([0-9a-f]{64}) fixtures=(pinned|rendered) model=tiny_c26419bb requests_metal=(true|false)"
 )
 
 AUTHORED_TIMING = re.compile(
@@ -67,6 +70,7 @@ class Stages(NamedTuple):
 class Track(NamedTuple):
     recall: float
     tail_retained: bool
+    opening_correct: bool
     controller_seconds: float | None
 
 
@@ -79,6 +83,7 @@ class Trial:
     tracks: dict[str, Track]
     stages: dict[str, Stages]
     backlog_exercised: bool
+    identity: tuple[str, str, bool] | None
 
     @property
     def measured(self) -> bool:
@@ -90,7 +95,7 @@ class Trial:
     @property
     def quality_passed(self) -> bool:
         return self.measured and all(hits == 3 for _, hits in self.startup) and all(
-            track.recall >= MINIMUM_RECALL and track.tail_retained
+            track.recall >= MINIMUM_RECALL and track.tail_retained and track.opening_correct
             for track in self.tracks.values()
         )
 
@@ -156,11 +161,17 @@ def parse_trial(log: str) -> Trial:
     tracks = {}
     stages = {}
     backlog = False
+    identity = None
     for line in log.splitlines():
         # XCTest can flush the Swift stdout receipts after all suite closures.
         event = line.lstrip()
         if event.startswith(("Test Suite ", "Test Case ", "Executed ")):
             xctest_events.append(event)
+        elif line.startswith("PREVIEW_INPUT"):
+            match = INPUT.fullmatch(line)
+            if identity is not None or not match:
+                raise ValueError
+            identity = match[1], match[2], match[3] == "true"
         elif line.startswith("PREVIEW_BACKLOG"):
             if backlog or line != BACKLOG_RECEIPT:
                 raise ValueError
@@ -185,10 +196,10 @@ def parse_trial(log: str) -> Trial:
             recall = float(match[2])
             if not 0 <= recall <= 1 or not math.isclose(recall * 14, round(recall * 14), abs_tol=1e-12):
                 raise ValueError
-            tracks[match[1]] = Track(recall, match[3] == "true", float(match[4]) if match[4] else None)
+            tracks[match[1]] = Track(recall, match[3] == "true", match[4] == "true", float(match[5]) if match[5] else None)
 
     started_at, passed, skipped = parse_xctest_events(xctest_events)
-    return Trial(started_at, passed, skipped, startup, tracks, stages, backlog)
+    return Trial(started_at, passed, skipped, startup, tracks, stages, backlog, identity)
 
 
 def nearest_rank_p95(values: list[int] | list[float]) -> int | float | None:
@@ -216,6 +227,7 @@ def track_summary(trials: list[tuple[Trial, int | None]], source: str, expected:
         },
         "minimum_word_recall": min(recalls) if recalls else None,
         "median_word_recall": median(recalls) if recalls else None,
+        "correct_opening_trials": sum(track.opening_correct for track, _ in observations),
         "tail_retained_trials": sum(track.tail_retained for track, _ in observations),
         "tail_coverage": sum(track.tail_retained for track, _ in observations) / expected,
     }
@@ -297,6 +309,12 @@ def make_report(directory: Path, expected: int) -> dict:
     profiles = {tuple(metal for metal, _ in trial.startup) for trial, _ in trials if len(trial.startup) == 2}
     if len(profiles) > 1:
         gate_failures.add("mixed_startup_backend_profiles")
+    identities = {trial.identity for trial, _ in trials}
+    identity = next(iter(identities)) if len(identities) == 1 else None
+    if identity is None or identity[1] != "pinned":
+        gate_failures.add("missing_mixed_or_unpinned_inputs")
+    elif any(profile[-1] != identity[2] for profile in profiles):
+        gate_failures.add("decoder_changed_during_replay")
     for source, summary in tracks.items():
         if summary["missing_authored_stage_timing_trials"]:
             gate_failures.add(f"{source}_missing_authored_stage_timing")
@@ -308,12 +326,16 @@ def make_report(directory: Path, expected: int) -> dict:
         "evidence_scope": "authored_synthetic_sustained_live_preview",
         "controller_time_origin": "start_of_fixture_stream_including_leading_silence",
         "installed_ui_measured": False,
+        "test_executable_sha256": identity[0] if identity else None,
+        "fixture_mode": identity[1] if identity else None,
+        "requests_metal_during_replay": identity[2] if identity else None,
+        "diagnostic_only": expected < EXPECTED_TRIALS,
         "private_queue_and_absent_quality_model": {
             "trials_with_500_pending_and_no_changes": backlog_trials,
             "pending_fixtures_are_metadata_only": True,
             "live_worker_process_measured": False,
         },
-        "passed": not gate_failures,
+        "passed": expected >= EXPECTED_TRIALS and not gate_failures,
         "gate_failures": sorted(gate_failures),
         "input_problems": dict(problems),
         "trials": {

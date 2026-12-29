@@ -74,9 +74,14 @@ keep a fresh private directory with one unmodified direct XCTest log per run
 named `trial-1.log` through `trial-20.log` and a `completed` file with one
 space-separated trial number and exit status per line. Run the entire
 `AppTests.SustainedLivePreviewTests` class each time against the same build,
-backend and workload. Keep failed runs. Each source needs its own timing
-receipt and a passing enclosing suite. The report measures time to append,
-inference, late input delivery and words reaching the controller. Only an
+backend and workload. Keep failed runs. The report checks the loaded test
+binary digest, the pinned WAV pair, the selected model and backend requests.
+The request alone cannot prove which hardware executed inference. Locally
+rendered speech and samples of fewer than 20 runs are diagnostic only.
+Each source needs its own timing receipt, the correct opening pair on the
+first delivery, the final word, at least 75% of the ordered sentence words and
+a passing enclosing suite. The report measures time to append, inference,
+worst feed delay across the sentence and words reaching the controller. Only an
 actual draw can establish visible latency. The warmed fallback run must also
 observe a missing quality model, 500 pending metadata rows, 20 selector reads
 and one governed recheck during the paced feed. It verifies that no rows

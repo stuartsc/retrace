@@ -27,8 +27,9 @@ def replay_log(index, *, outcome="passed", mic="1.25", system="1.5", startup_met
         f"AUTHORED_TIMING source=microphone append_ms={append} inference_ms=800 max_feed_late_ms=15",
         "AUTHORED_TIMING source=system append_ms=100 inference_ms=1000 max_feed_late_ms=15",
         BACKLOG_RECEIPT,
-        f"PREVIEW_REPLAY source=microphone expected=14 recall=0.7857142857142857 ending=true first_controller={mic if mic == 'nil' else f'Optional({mic} seconds)'}",
-        f"PREVIEW_REPLAY source=system expected=14 recall=1.0 ending=true first_controller=Optional({system} seconds)",
+        f"PREVIEW_INPUT binary={'a' * 64} fixtures=pinned model=tiny_c26419bb requests_metal={startup_metal}",
+        f"PREVIEW_REPLAY source=microphone expected=14 recall=0.7857142857142857 ending=true opening=true first_controller={mic if mic == 'nil' else f'Optional({mic} seconds)'}",
+        f"PREVIEW_REPLAY source=system expected=14 recall=1.0 ending=true opening=true first_controller=Optional({system} seconds)",
         "",
     ))
 
@@ -66,17 +67,32 @@ class ReplayReportTests(unittest.TestCase):
         })
         self.assertEqual(report["tracks"]["microphone"]["failed_trials_with_controller_timing"], 2)
 
-    def test_passes_only_complete_matching_fixture_evidence(self):
+    def test_short_run_is_diagnostic_even_for_matching_fixture_evidence(self):
         self.completed.write_text("1 0\n2 0\n")
         self.write_trial(1)
         self.write_trial(2)
 
         report = make_report(self.directory, 2)
 
-        self.assertTrue(report["passed"])
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["diagnostic_only"])
+        self.assertFalse(report["gate_failures"])
         self.assertFalse(report["installed_ui_measured"])
         self.assertEqual(report["startup_model_word_coverage"]["required_word_hits"], 12)
         self.assertEqual(report["tracks"]["system"]["tail_coverage"], 1)
+
+    def test_full_cohort_requires_consistent_inputs_and_correct_opening(self):
+        self.completed.write_text("".join(f"{i} 0\n" for i in range(1, 21)))
+        for i in range(1, 21):
+            path = self.write_trial(i)
+        raw = path.read_text()
+        self.assertTrue(make_report(self.directory, 20)["passed"])
+        for old, changed in (("a" * 64, "b" * 64), ("fixtures=pinned", "fixtures=rendered"),
+                             ("model=tiny_c26419bb", "model=other"), ("opening=true", "opening=false"),
+                             ("PREVIEW_INPUT", "OMITTED"), ("opening=true ", "")):
+            with self.subTest(case=old):
+                path.write_text(raw.replace(old, changed))
+                self.assertFalse(make_report(self.directory, 20)["passed"])
 
     def test_missing_log_duration_and_exit_are_distinct(self):
         self.completed.write_text("1 0\n2 1\n")

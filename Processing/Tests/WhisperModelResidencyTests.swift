@@ -12,10 +12,9 @@ final class WhisperModelResidencyTests: XCTestCase {
             WhisperCppTranscriptionService.previewAudioContext(sampleCount: count, modelContext: capacity,
                 audioLayers: layers, audioWidth: width)
         }
-        XCTAssertEqual(context(19_200), 192)
-        XCTAssertEqual(context(80_000), 384)
-        for count in [1, 319, 320, 321, 19_201, 63_877, 79_999, 80_000] {
-            XCTAssertGreaterThanOrEqual(Int(context(count)) * 320, count + 128 * 320)
+        for count in [1, 319, 320, 321, 9_600, 19_201, 25_600, 63_877, 79_999, 80_000] {
+            XCTAssertEqual(context(count), 352)
+            XCTAssertGreaterThanOrEqual(Int(context(count)) * 320, count + 32_000)
         }
         for unsupported in [Int.min, 0, 80_001, 240_000, Int.max] {
             XCTAssertEqual(context(unsupported), 0)
