@@ -30,6 +30,21 @@ final class ColdLivePreviewTests: XCTestCase {
     }
 }
 
+final class AuthoredPreviewInputTests: XCTestCase {
+    func testWholeReadinessWavePrecedesTheTailSilence() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts/audio_worker/readiness.wav")
+        // This fixture is a 44-byte PCM WAV header and 48,000 little-endian mono samples.
+        let file = try Data(contentsOf: url)
+        XCTAssertEqual(file.count, 44 + 48_000 * 2)
+        let speech = try AuthoredPreviewReplay().readSpeech(url)
+        XCTAssertEqual(speech.count, 48_000 + 32_000)
+        let audio = speech.prefix(48_000).withUnsafeBytes { Data($0) }
+        XCTAssertEqual(audio, file.dropFirst(44))
+        XCTAssertTrue(speech.suffix(32_000).allSatisfy { $0 == 0 })
+    }
+}
+
 private final class AuthoredPreviewReplay {
     /// Uses only authored, file-rendered Australian speech. The model is supplied
     /// explicitly so ordinary tests never read recordings, request an asset or open a device.
@@ -54,14 +69,9 @@ private final class AuthoredPreviewReplay {
     private func warm(_ model: LocalWindowedPreviewModel, governor: BackgroundProcessingGovernor) async throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("scripts/audio_worker/readiness.wav")
-        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: false)
-        guard file.processingFormat.channelCount == 1, file.processingFormat.sampleRate == 16_000,
-              file.length == 48_000,
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 48_000) else {
-            throw VoiceRecognitionError.invalidInput
-        }
-        try file.read(into: buffer)
-        let pcm = Data(bytes: try XCTUnwrap(buffer.int16ChannelData?[0]), count: Int(buffer.frameLength) * 2)
+        let samples = try readSamples(url)
+        guard samples.count == 48_000 else { throw VoiceRecognitionError.invalidInput }
+        let pcm = samples.withUnsafeBytes { Data($0) }
         let started = ContinuousClock.now
         _ = try await model.withTurn(for: .microphone) {
             try await BackgroundProcessingContext.run(governor: governor, kind: .livePreview) {
@@ -358,20 +368,36 @@ private final class AuthoredPreviewReplay {
         return try readSpeech(url)
     }
 
-    private func readSpeech(_ url: URL) throws -> [Int16] {
+    fileprivate func readSpeech(_ url: URL) throws -> [Int16] {
+        try readSamples(url) + Array(repeating: 0, count: 32_000)
+    }
+
+    private func readSamples(_ url: URL) throws -> [Int16] {
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: false)
+        let length = file.length
         guard file.processingFormat.channelCount == 1, file.processingFormat.sampleRate == 16_000,
-              file.length > 0, file.length < 320_000,
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)) else {
+              length > 0, length < 320_000,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 8_192) else {
             throw VoiceRecognitionError.invalidInput
         }
-        try file.read(into: buffer)
-        let channel = try XCTUnwrap(buffer.int16ChannelData?[0])
-        guard UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)).contains(where: { $0 != 0 }) else {
+        // AVAudioFile can return a partial buffer before EOF, even for a PCM WAV.
+        var samples: [Int16] = []
+        samples.reserveCapacity(Int(length))
+        while samples.count < Int(length) {
+            let request = min(buffer.frameCapacity, AVAudioFrameCount(Int(length) - samples.count))
+            buffer.frameLength = 0
+            try file.read(into: buffer, frameCount: request)
+            guard buffer.frameLength > 0, buffer.frameLength <= request,
+                  let channel = buffer.int16ChannelData?[0] else {
+                throw VoiceRecognitionError.invalidInput
+            }
+            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        }
+        guard samples.contains(where: { $0 != 0 }) else {
             XCTFail("macOS rendered digital silence. The sustained preview test did not run.")
             throw VoiceRecognitionError.invalidInput
         }
-        return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))) + Array(repeating: 0, count: 32_000)
+        return samples
     }
 
     private static func inOrderMatches(_ words: [String], _ reference: [String]) -> Double {
