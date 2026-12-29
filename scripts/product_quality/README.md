@@ -77,7 +77,11 @@ space-separated trial number and exit status per line. Run the entire
 backend and workload. Keep failed runs. Each source needs its own timing
 receipt and a passing enclosing suite. The report measures time to append,
 inference, late input delivery and words reaching the controller. Only an
-actual draw can establish visible latency.
+actual draw can establish visible latency. The warmed fallback run must also
+observe a missing quality model, 500 pending metadata rows, 20 selector reads
+and one governed recheck during the paced feed. It verifies that no rows
+changed. This exercises the actual queue and a local model failure. A remote
+worker outage and native speech session rollover need separate checks.
 
 ## 4. Release and recheck
 

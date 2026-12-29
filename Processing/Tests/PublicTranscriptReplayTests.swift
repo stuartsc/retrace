@@ -87,7 +87,13 @@ final class PublicTranscriptReplayTests: XCTestCase {
                     "quality_ms": review.duration(to: finish) / .milliseconds(1)
                 ]
                 let json = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
-                print("PUBLIC_REPLAY " + String(decoding: json, as: UTF8.self))
+                // XCTest and the C decoder both log to stderr. Buffered print
+                // can split one receipt at 4 KiB and splice native diagnostics
+                // inside JSON when both streams are redirected to one file.
+                var line = Data("PUBLIC_REPLAY ".utf8)
+                line.append(json)
+                line.append(0x0A)
+                try FileHandle.standardOutput.write(contentsOf: line)
             }
         }
         await preview.cleanup()

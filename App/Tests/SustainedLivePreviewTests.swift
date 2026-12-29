@@ -3,8 +3,10 @@ import CryptoKit
 import Foundation
 import Processing
 import Shared
+import SQLCipher
 import XCTest
 @testable import App
+@testable import Database
 
 final class SustainedLivePreviewTests: XCTestCase {
     /// Uses only authored, file-rendered Australian speech. The model is supplied
@@ -93,16 +95,37 @@ final class SustainedLivePreviewTests: XCTestCase {
                 tracks[source] = try render(text, to: folder.appendingPathComponent(name))
             }
         }
+        // Use the real schema without opening a database owner that can inspect
+        // an installed library. The connection outlives the joined selector.
+        var opened: OpaquePointer?
+        let result = sqlite3_open_v2(":memory:", &opened,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+        defer {
+            if let opened { XCTAssertEqual(sqlite3_close_v2(opened), SQLITE_OK) }
+        }
+        guard result == SQLITE_OK else { throw VoiceRecognitionError.invalidInput }
+        let db = try XCTUnwrap(opened)
+        try await MigrationRunner(db: db).runMigrations()
+        let queue = AudioTranscriptionQueries(db: db)
+        let seededIDs = try await Self.seedPendingQueue(queue)
+        let initial = try await queue.getPendingAudioSummary()
+        XCTAssertEqual(initial.pendingCountLowerBound, 500)
+        XCTAssertFalse(initial.hasMorePending)
+        XCTAssertEqual(initial.pendingBySource, [.microphone: 250, .system: 250])
+        let changesBeforeReplay = sqlite3_total_changes(db)
+        try await Self.requireQualityModelFailure(in: folder)
+
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
-        try await model.acquire()
+        do { try await model.acquire() }
+        catch { await governor.close(); throw error }
         do { try await warm(model, governor: governor) }
         catch { await model.release(); await governor.close(); throw error }
         let microphone = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .microphone)
         let mac = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .system)
-        let controller = LiveTranscriptionController(changed: {}, makeSystemRecognizer: { UnavailableSentenceStream() },
+        let controller = LiveTranscriptionController(changed: {}, makeSystemRecognizer: { throw VoiceRecognitionError.missingAssets },
             makeWindowedRecognizer: { mac }, makeMicrophoneWindowedRecognizer: { microphone },
-            nativeSpeechAssetsInstalled: { false }, makeRecognizer: { UnavailableSentenceStream() })
+            nativeSpeechAssetsInstalled: { false }, makeRecognizer: { throw VoiceRecognitionError.missingAssets })
         await controller.setSystemAudioEnabled(true)
         await controller.setEnabled(true)
         await controller.setRecording(true)
@@ -117,6 +140,9 @@ final class SustainedLivePreviewTests: XCTestCase {
             let clock = ContinuousClock.now
             let authoredStart = AudioCaptureClock.nowNanos()
             let length = try XCTUnwrap(tracks.values.map(\.count).max())
+            let oldestID = try XCTUnwrap(seededIDs.first)
+            async let selectorReads = Self.exercisePendingSelector(queue, governor: governor, oldestID: oldestID, from: clock)
+            var feedBegan: ContinuousClock.Instant?
             var firstWords = [AudioSource: Duration]()
             var latestFeedDelay: UInt64 = 0
             for offset in stride(from: 0, to: length, by: 480) {
@@ -139,11 +165,13 @@ final class SustainedLivePreviewTests: XCTestCase {
                             nativeSampleRate: 16_000, nativeFrameCount: count),
                         systemAudioAdmission: source == .system ? output : nil))
                 }
+                if feedBegan == nil { feedBegan = .now }
                 let snapshot = await controller.snapshot()
                 for (source, lane) in snapshot.sources where firstWords[source] == nil && !lane.spans.isEmpty {
                     firstWords[source] = clock.duration(to: .now)
                 }
             }
+            let feedEnded = ContinuousClock.now
             let snapshot = await controller.snapshot()
             let traces = await controller.measuredTraces()
             for (source, reference) in references {
@@ -165,6 +193,25 @@ final class SustainedLivePreviewTests: XCTestCase {
                 XCTAssertEqual(canonical.last, expected.last, "The end of the authored sentence must survive")
                 XCTAssertLessThan(try XCTUnwrap(firstWords[source]), .seconds(2), "Warmed onset to Live controller, including leading fixture silence")
             }
+
+            let reads = try await selectorReads
+            let began = try XCTUnwrap(feedBegan)
+            let duringFeed = reads.selections.filter { $0 >= began && $0 <= feedEnded }.count
+            let governed = reads.governed.filter { $0 >= began && $0 <= feedEnded }.count
+            XCTAssertEqual(duringFeed, 20)
+            XCTAssertEqual(governed, 1)
+            let remaining = try await queue.getPendingAudioSummary()
+            let remainingIDs = try await queue.getUntranscribedBatches(limit: 501).map(\.id)
+            XCTAssertEqual(remainingIDs, seededIDs)
+            XCTAssertEqual(remaining.pendingCountLowerBound, 500)
+            XCTAssertFalse(remaining.hasMorePending)
+            XCTAssertEqual(remaining.pendingBySource, initial.pendingBySource)
+            XCTAssertEqual(remaining.repairCountLowerBound, 0)
+            let changes = sqlite3_total_changes(db) - changesBeforeReplay
+            XCTAssertEqual(changes, 0)
+            // Metadata and a read-only selector exercise scheduling without
+            // invoking the saved-audio claim, AAC decode or quality inference.
+            print("PREVIEW_BACKLOG metadata_only=true quality_model=modelLoadFailed pending_before=\(initial.pendingCountLowerBound) pending_after=\(remaining.pendingCountLowerBound) selector_during_feed=\(duringFeed) governed_during_feed=\(governed) sqlite_changes=\(changes)")
         } catch {
             await controller.close()
             await model.release()
@@ -174,6 +221,75 @@ final class SustainedLivePreviewTests: XCTestCase {
         await controller.close()
         await model.release()
         await governor.close()
+    }
+
+    private static func seedPendingQueue(_ queue: AudioTranscriptionQueries) async throws -> [Int64] {
+        let start = Date().addingTimeInterval(-172_800)
+        var ids: [Int64] = []
+        for i in 0..<500 {
+            let time = start.addingTimeInterval(Double(i) * 15)
+            ids.append(try await queue.insertRawBatch(startTime: time, endTime: time.addingTimeInterval(15),
+                source: i.isMultiple(of: 2) ? .microphone : .system,
+                audioPath: "audio/batch_authored_backlog_\(i).m4a", audioSize: 1))
+        }
+        return ids
+    }
+
+    private static func requireQualityModelFailure(in folder: URL) async throws {
+        let missing = folder.appendingPathComponent("absent-quality-model.bin")
+        let quality = WhisperCppTranscriptionService(modelPath: missing.path)
+        do {
+            try await quality.initialize()
+        } catch TranscriptionError.modelLoadFailed {
+            await quality.cleanup()
+            return
+        } catch {
+            await quality.cleanup()
+            throw error
+        }
+        await quality.cleanup()
+        XCTFail("The deliberately absent quality model unexpectedly loaded")
+        throw VoiceRecognitionError.invalidInput
+    }
+
+    private struct SelectorReads: Sendable {
+        var selections: [ContinuousClock.Instant] = []
+        var governed: [ContinuousClock.Instant] = []
+    }
+
+    private static func exercisePendingSelector(_ queue: AudioTranscriptionQueries,
+                                                governor: BackgroundProcessingGovernor, oldestID: Int64,
+                                                from start: ContinuousClock.Instant) async throws -> SelectorReads {
+        var reads = SelectorReads()
+        let selection = AudioTranscriptionQueries.PendingAudioSelection.firstPass(
+            preferRecent: true, excluding: [], preferSpeech: true)
+        for poll in 1...20 {
+            try await Task.sleep(until: start.advanced(by: .milliseconds(100 * poll)), clock: .continuous)
+            let fresh = try await queue.selectPendingAudio(.fresh(excluding: []))
+            let candidate = try await queue.selectPendingAudio(selection)
+            guard fresh == nil, candidate?.id == oldestID else { throw VoiceRecognitionError.invalidInput }
+            reads.selections.append(.now)
+
+            // The production worker inspects the queue before admission, then
+            // reselects and validates the row under a first-pass permit.
+            guard reads.governed.isEmpty, let permit = try await governor.tryAcquire(.overdueTranscription) else { continue }
+            let exact: Bool
+            do {
+                exact = try await BackgroundProcessingContext.$permit.withValue(permit) {
+                    let admitted = try await queue.selectPendingAudio(selection)
+                    guard let admitted, admitted.id == oldestID else { return false }
+                    return try await queue.automaticPendingRawBatchMatches(admitted, isRepair: false)
+                }
+            } catch {
+                await governor.release(permit)
+                if error is CancellationError, !Task.isCancelled { continue }
+                throw error
+            }
+            await governor.release(permit)
+            guard exact else { throw VoiceRecognitionError.invalidInput }
+            reads.governed.append(.now)
+        }
+        return reads
     }
 
     private func render(_ text: String, to url: URL) throws -> [Int16] {
@@ -212,11 +328,5 @@ final class SustainedLivePreviewTests: XCTestCase {
             prior = row
         }
         return Double(prior[reference.count])
-    }
-}
-
-private actor UnavailableSentenceStream: VoiceRecognitionProtocol {
-    func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
-        throw VoiceRecognitionError.missingAssets
     }
 }

@@ -18,6 +18,10 @@ SOURCES = ("microphone", "system")
 EXPECTED_TRIALS = 20
 CONTROLLER_LIMIT_SECONDS = 2.0
 MINIMUM_RECALL = 0.75
+BACKLOG_RECEIPT = (
+    "PREVIEW_BACKLOG metadata_only=true quality_model=modelLoadFailed "
+    "pending_before=500 pending_after=500 selector_during_feed=20 governed_during_feed=1 sqlite_changes=0"
+)
 SUITE = "SustainedLivePreviewTests"
 WRAPPERS = ("Selected tests", "RetracePackageTests.xctest", SUITE)
 MAX_STAGE_MS = 60_000
@@ -74,6 +78,7 @@ class Trial:
     startup: list[tuple[bool, int]]
     tracks: dict[str, Track]
     stages: dict[str, Stages]
+    backlog_exercised: bool
 
     @property
     def measured(self) -> bool:
@@ -150,11 +155,16 @@ def parse_trial(log: str) -> Trial:
     startup = []
     tracks = {}
     stages = {}
+    backlog = False
     for line in log.splitlines():
         # XCTest can flush the Swift stdout receipts after all suite closures.
         event = line.lstrip()
         if event.startswith(("Test Suite ", "Test Case ", "Executed ")):
             xctest_events.append(event)
+        elif line.startswith("PREVIEW_BACKLOG"):
+            if backlog or line != BACKLOG_RECEIPT:
+                raise ValueError
+            backlog = True
         elif line.startswith("AUTHORED_TIMING"):
             match = AUTHORED_TIMING.fullmatch(line)
             if not match or match[1] in stages:
@@ -178,7 +188,7 @@ def parse_trial(log: str) -> Trial:
             tracks[match[1]] = Track(recall, match[3] == "true", float(match[4]) if match[4] else None)
 
     started_at, passed, skipped = parse_xctest_events(xctest_events)
-    return Trial(started_at, passed, skipped, startup, tracks, stages)
+    return Trial(started_at, passed, skipped, startup, tracks, stages, backlog)
 
 
 def nearest_rank_p95(values: list[int] | list[float]) -> int | float | None:
@@ -271,6 +281,9 @@ def make_report(directory: Path, expected: int) -> dict:
     tracks = {source: track_summary(trials, source, expected) for source in SOURCES}
 
     gate_failures = set(problems)
+    backlog_trials = sum(trial.backlog_exercised for trial, _ in trials)
+    if backlog_trials != expected:
+        gate_failures.add("missing_backlog_and_worker_fault_evidence")
     if missing_statuses or measured_runs != expected:
         gate_failures.add("incomplete_trial_evidence")
     if failed_runs:
@@ -295,6 +308,11 @@ def make_report(directory: Path, expected: int) -> dict:
         "evidence_scope": "authored_synthetic_sustained_live_preview",
         "controller_time_origin": "start_of_fixture_stream_including_leading_silence",
         "installed_ui_measured": False,
+        "private_queue_and_absent_quality_model": {
+            "trials_with_500_pending_and_no_changes": backlog_trials,
+            "pending_fixtures_are_metadata_only": True,
+            "live_worker_process_measured": False,
+        },
         "passed": not gate_failures,
         "gate_failures": sorted(gate_failures),
         "input_problems": dict(problems),

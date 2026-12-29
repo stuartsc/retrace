@@ -5,7 +5,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from replay_report import CASES, SUITE, WRAPPERS, make_report
+from replay_report import BACKLOG_RECEIPT, CASES, SUITE, WRAPPERS, make_report
 
 
 def replay_log(index, *, outcome="passed", mic="1.25", system="1.5", startup_metal="false", append=200):
@@ -26,6 +26,7 @@ def replay_log(index, *, outcome="passed", mic="1.25", system="1.5", startup_met
         f"PREVIEW_STARTUP requests_metal={startup_metal} required_words=3/3 elapsed=0.55 seconds",
         f"AUTHORED_TIMING source=microphone append_ms={append} inference_ms=800 max_feed_late_ms=15",
         "AUTHORED_TIMING source=system append_ms=100 inference_ms=1000 max_feed_late_ms=15",
+        BACKLOG_RECEIPT,
         f"PREVIEW_REPLAY source=microphone expected=14 recall=0.7857142857142857 ending=true first_controller={mic if mic == 'nil' else f'Optional({mic} seconds)'}",
         f"PREVIEW_REPLAY source=system expected=14 recall=1.0 ending=true first_controller=Optional({system} seconds)",
         "",
@@ -91,6 +92,20 @@ class ReplayReportTests(unittest.TestCase):
         self.assertEqual(report["trials"]["missing_measurement"], 2)
         self.assertEqual(report["tracks"]["microphone"]["missing_track_trials"], 1)
         self.assertEqual(report["tracks"]["microphone"]["missing_controller_trials"], 2)
+
+    def test_requires_one_concurrent_queue_and_failure_receipt_per_replay(self):
+        self.completed.write_text("1 0\n")
+        path = self.write_trial(1)
+        raw = path.read_text()
+        path.write_text(raw.replace(BACKLOG_RECEIPT, ""))
+        result = make_report(self.directory, 1)
+        self.assertEqual(result["gate_failures"], ["missing_backlog_and_worker_fault_evidence"])
+        self.assertEqual(result["trials"]["measured"], 1)
+        for altered in (raw + BACKLOG_RECEIPT, raw.replace("pending_after=500", "pending_after=499"),
+                        raw.replace("modelLoadFailed", "success"), raw.replace("governed_during_feed=1", "governed_during_feed=0")):
+            with self.subTest(altered=altered):
+                path.write_text(altered)
+                self.assertEqual(make_report(self.directory, 1)["input_problems"], {"invalid_trial_logs": 1})
 
     def test_duplicate_rows_logs_and_receipts_are_inadmissible(self):
         self.completed.write_text("1 0\n1 0\n2 0\n3 0\n")
