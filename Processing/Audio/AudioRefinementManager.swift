@@ -182,6 +182,7 @@ struct AutomaticRefinementProgression {
     private var cursor: Candidate?
     private var recentCursor: Candidate?
     private var oldestRecentCursor: Candidate?
+    private var missedCursor: Candidate?
     private var historicalCursor: Candidate?
     private var newestRecentPicks = 0
     private var scanTurns = 0
@@ -189,6 +190,17 @@ struct AutomaticRefinementProgression {
     private var selectionIncomplete = false
 
     var before: Candidate? { scanTurns >= 3 ? nil : cursor }
+
+    /// Two bounds select one rolling interval. A single bound retains the
+    /// existing fresh or oldest-backlog selection and its own cursor.
+    static func scope(since: Date?, before: Date?) -> AudioTranscriptionQueries.AutomaticRefinementScope? {
+        switch (since, before) {
+        case let (lower?, upper?): return .missed(since: lower, before: upper)
+        case let (lower?, nil): return .newestSince(lower)
+        case let (nil, upper?): return .oldestBefore(upper)
+        case (nil, nil): return nil
+        }
+    }
 
     mutating func exclusions(at now: ContinuousClock.Instant) -> [String] {
         cooldown = cooldown.filter { $0.value > now }
@@ -202,17 +214,19 @@ struct AutomaticRefinementProgression {
         // Leave the cursor for the next request when its bounded scan ends.
         let explicit = BackgroundProcessingContext.explicitRequest
         let searchTurns = explicit ? 3 : 1
-        var wrapHistoricalScan = false
-        if case .oldestBefore = scope {
-            wrapHistoricalScan = explicit && historicalCursor != nil
+        var wrapScan: Bool
+        switch scope {
+        case .oldestBefore: wrapScan = explicit && historicalCursor != nil
+        case .missed: wrapScan = explicit && missedCursor != nil
+        default: wrapScan = false
         }
         for _ in 0..<searchTurns {
             let candidate = try await select(inputPass: inputPass, scope: scope, freshOnly: freshOnly,
                 requireNearbyContext: requireNearbyContext, component: component, reader: reader)
             if let candidate { return candidate }
             if !selectionIncomplete {
-                guard wrapHistoricalScan else { return nil }
-                wrapHistoricalScan = false
+                guard wrapScan else { return nil }
+                wrapScan = false
             }
         }
         if explicit { throw AudioContextReadError.budgetExceeded }
@@ -234,21 +248,29 @@ struct AutomaticRefinementProgression {
             return selection
         }
 
-        if case .oldestBefore = scope {
-            // Finish the forward scan before wrapping to check older work
-            // that became eligible behind the cursor.
-            switch try await read(scope, before: historicalCursor) {
+        // Keep the chronological catch-up cursor separate from the reverse
+        // scan for yesterday's missed speech. A screened page advances only
+        // its own scan. At the end we wrap for newly eligible recordings.
+        switch scope {
+        case .oldestBefore, .missed:
+            let missed: Bool
+            if case .missed = scope { missed = true } else { missed = false }
+            let next: Candidate?
+            switch try await read(scope, before: missed ? missedCursor : historicalCursor) {
             case .candidate(let candidate):
-                historicalCursor = candidate
+                if missed { missedCursor = candidate } else { historicalCursor = candidate }
                 return candidate
             case .scanIncomplete(let boundary):
-                historicalCursor = boundary
+                next = boundary
                 selectionIncomplete = true
-                Log.debug("[\(component)] phase=selection outcome=historical_page_scanned", category: .processing)
+                let page = missed ? "missed_page_scanned" : "historical_page_scanned"
+                Log.debug("[\(component)] phase=selection outcome=\(page)", category: .processing)
             case .exhausted:
-                historicalCursor = nil
+                next = nil
             }
+            if missed { missedCursor = next } else { historicalCursor = next }
             return nil
+        default: break
         }
 
         guard freshOnly, case .newestSince(let recentSince) = scope else {
@@ -401,15 +423,26 @@ enum AudioRefinementBatchResult {
     }
 }
 
-/// Give recent quality and context up to three attempts before rotating through
-/// history. An empty lane gives up its opportunity within the same permit.
+/// Look first for current speech, then for missed speech from the past day.
+/// Together they may use three attempts before the oldest backlog gets a turn.
 public struct AudioReviewPriority: Sendable {
+    public static let recentWindow: TimeInterval = 15 * 60
     public enum Lane: Hashable, Sendable {
-        case recentQuality, recentContext, historicalQuality, historicalContext
+        case recentQuality, recentContext, missedQuality, missedContext, historicalQuality, historicalContext
+
+        public func bounds(recentSince cutoff: Date) -> (since: Date?, before: Date?) {
+            switch self {
+            case .recentQuality, .recentContext: return (cutoff, nil)
+            case .missedQuality, .missedContext:
+                return (cutoff.addingTimeInterval(AudioReviewPriority.recentWindow - 86_400), cutoff)
+            case .historicalQuality, .historicalContext: return (nil, cutoff)
+            }
+        }
     }
 
     private var recentAttempts = 0
     private var offeredRecentContext = false
+    private var missedQualityAttempts = 0
     private var historicalContextFirst = false
 
     public init() {}
@@ -434,7 +467,7 @@ public struct AudioReviewPriority: Sendable {
             }
         }
 
-        if historyDue { _ = await tryRecent(attempt) }
+        if historyDue, await tryRecent(attempt) { recentAttempts = 1 }
     }
 
     private mutating func tryRecent(_ attempt: @Sendable (Lane) async -> Bool) async -> Bool {
@@ -444,6 +477,17 @@ public struct AudioReviewPriority: Sendable {
             guard !BackgroundProcessingContext.isCancelled else { return false }
             if lane == .recentContext { offeredRecentContext = true }
             if await attempt(lane) { return true }
+        }
+        // Both fresh passes declined. Contextual reviews of missed words
+        // must also progress while missed second readings remain plentiful.
+        let missed: [Lane] = missedQualityAttempts >= 2
+            ? [.missedContext, .missedQuality] : [.missedQuality, .missedContext]
+        for lane in missed {
+            guard !BackgroundProcessingContext.isCancelled else { return false }
+            if await attempt(lane) {
+                missedQualityAttempts = lane == .missedQuality ? min(2, missedQualityAttempts + 1) : 0
+                return true
+            }
         }
         return false
     }
@@ -542,8 +586,7 @@ public actor AudioRefinementManager {
                 keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
         }
 
-        let scope = historicalBefore.map(AudioTranscriptionQueries.AutomaticRefinementScope.oldestBefore)
-            ?? recentSince.map(AudioTranscriptionQueries.AutomaticRefinementScope.newestSince)
+        let scope = AutomaticRefinementProgression.scope(since: recentSince, before: historicalBefore)
         let batchLimit = scope == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
         if batchLimit == 0 {
             return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)

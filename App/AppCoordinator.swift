@@ -246,7 +246,7 @@ public actor AppCoordinator {
     private static let manualPass2BatchLimit = 25
     private static let manualPass3BatchLimit = 10
     private static let localRefinementInterval: Duration = .seconds(15)
-    private static let recentSpeechWindow: TimeInterval = 15 * 60
+    private static let recentSpeechWindow = AudioReviewPriority.recentWindow
 
     static func shouldStartAutomaticRefinementLoop(
         defaultsValue: Bool?,
@@ -1682,20 +1682,16 @@ public actor AppCoordinator {
                       !Task.isCancelled, !permit.cancellation.isCancelled else { return }
                 let recentSince = now().addingTimeInterval(-recentSpeechWindow)
                 await priority.runTurn { lane in
+                    let bounds = lane.bounds(recentSince: recentSince)
+                    let fresh = bounds.before == nil
                     switch lane {
-                    case .recentQuality:
+                    case .recentQuality, .missedQuality, .historicalQuality:
                         let result = await quality.processAllPendingRefinements(maxBatches: 1,
-                            recentSince: recentSince, freshOnly: true)
+                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
                         return result.attemptedCount > 0
-                    case .recentContext:
+                    case .recentContext, .missedContext, .historicalContext:
                         let result = await context.processAllPendingRefinements(maxBatches: 1,
-                            recentSince: recentSince, freshOnly: true)
-                        return result.attemptedCount > 0
-                    case .historicalQuality:
-                        let result = await quality.processAllPendingRefinements(maxBatches: 1, historicalBefore: recentSince)
-                        return result.attemptedCount > 0
-                    case .historicalContext:
-                        let result = await context.processAllPendingRefinements(maxBatches: 1, historicalBefore: recentSince)
+                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
                         return result.attemptedCount > 0
                     }
                 }

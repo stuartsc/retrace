@@ -806,6 +806,91 @@ final class AudioRepairPolicyTests: XCTestCase {
 }
 
 extension AudioRepairPolicyTests {
+    func testMissedPassTwoPagesNewestFirstInsideTheTimeWindowAndHonoursCooldown() async throws {
+        let queries = try await makeQueries()
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        let before = since.addingTimeInterval(100)
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(since: since, before: before)
+        let lower = "audio/batch_1800000000000_microphone_lower.m4a"
+        let newest = "audio/batch_1800000080000_microphone_newest.m4a"
+        for (offset, path) in [(-1.0, "audio/batch_1799999999000_microphone_older.m4a"),
+                               (0, lower), (80, newest),
+                               (100, "audio/batch_1800000100000_microphone_upper.m4a")] {
+            try await seedAutomaticSpeech(queries, path: path, start: since.addingTimeInterval(offset), pass: 1)
+        }
+        try await executeAudioFixture("""
+            WITH RECURSIVE screened(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM screened WHERE n < 260),
+                 starts(t) AS (VALUES(1799999998000),(1800000090000),(1800000102000))
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,
+                                       transcript_status,quality_flags)
+            SELECT 'Already reviewed wording', t, t + 1000, 'microphone', 1,
+                   'audio/batch_' || t || '_microphone_screened_' || n || '.m4a',
+                   'transcribed', '\(AudioPreparationMetadata.wordReview)'
+            FROM screened CROSS JOIN starts;
+            """)
+
+        var cursor: AudioTranscriptionQueries.AutomaticRefinementCandidate?
+        for _ in 0..<2 {
+            let page = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: cursor, excluding: [])
+            guard case .scanIncomplete(let boundary) = page else { return XCTFail("Expected a bounded screened page") }
+            XCTAssertTrue(boundary.path.isEmpty)
+            XCTAssertNotEqual(boundary, cursor, "The row ID advances the page through equal timestamps")
+            cursor = boundary
+        }
+        let next = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: cursor, excluding: [])
+        guard case .candidate(let selected) = next else { return XCTFail("Expected the newest recording inside the window") }
+        XCTAssertEqual(selected.path, newest)
+        let cooled = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: cursor, excluding: [newest])
+        guard case .candidate(let boundary) = cooled else { return XCTFail("Expected the eligible recording at the lower bound") }
+        XCTAssertEqual(boundary.path, lower)
+        let done = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: boundary, excluding: [])
+        guard case .exhausted = done else { return XCTFail("The cursor must stop at the lower bound") }
+    }
+
+    func testMissedPassThreeIncludesSavedPassTwoAndRetainedDisagreementInsideTheWindow() async throws {
+        let queries = try await makeQueries()
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        let before = since.addingTimeInterval(100)
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(since: since, before: before)
+        let lower = "audio/batch_1800000000000_microphone_lower.m4a"
+        let retained = "audio/batch_1800000015000_microphone_retained.m4a"
+        let upper = "audio/batch_1800000100000_microphone_upper.m4a"
+        for (offset, path) in [(-10.0, "audio/batch_1799999990000_microphone_hint.m4a"),
+                               (0, lower), (90, "audio/batch_1800000090000_microphone_hint.m4a"), (100, upper)] {
+            try await seedAutomaticSpeech(queries, path: path, start: since.addingTimeInterval(offset), pass: 1)
+        }
+        try await seedAutomaticSpeech(queries, path: lower, start: since, pass: 2)
+        try await seedAutomaticSpeech(queries, path: upper, start: before, pass: 2)
+        _ = try await seedRetainedDraft(queries, path: retained, start: since.addingTimeInterval(15),
+                                        flag: AudioPreparationMetadata.reviewedWindowedExcerpt)
+        let input = try await queries.automaticRecordingForRefinement(batchAudioPath: retained, inputPass: 1)
+        let marked = try await queries.markWordingReviewed(batchAudioPath: retained, expected: try XCTUnwrap(input),
+            mediaIsCurrent: { true })
+        XCTAssertTrue(marked)
+        let saved = try await queries.automaticRefinementSelection(inputPass: 2, scope: scope, cursor: nil,
+            excluding: [], requireNearbyContext: true)
+        guard case .candidate(let passTwo) = saved else { return XCTFail("Expected the saved pass-two recording") }
+        XCTAssertEqual(passTwo.path, lower)
+        XCTAssertEqual(passTwo.inputPass, 2)
+
+        let combined = try await queries.automaticRefinementSelection(inputPass: 2, scope: scope, cursor: nil,
+            excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+        guard case .candidate(let disagreement) = combined else { return XCTFail("Expected the newer retained disagreement") }
+        XCTAssertEqual(disagreement.path, retained)
+        XCTAssertEqual(disagreement.inputPass, 1)
+        let next = try await queries.automaticRefinementSelection(inputPass: 2, scope: scope, cursor: disagreement,
+            excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+        guard case .candidate(let older) = next else { return XCTFail("Expected the next saved pass-two recording") }
+        XCTAssertEqual(older, passTwo)
+
+        let hold = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: hold, clickedAt: since.addingTimeInterval(1))
+        _ = try await database.prepareAudioPrivacyMedia(id: hold)
+        let hidden = try await queries.automaticRefinementSelection(inputPass: 2, scope: scope, cursor: nil,
+            excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+        guard case .exhausted = hidden else { return XCTFail("Held recordings and context cannot qualify") }
+    }
+
     func testHistoricalQualityPagesOldestFirstAndStopsAtTheRecentCutoff() async throws {
         let queries = try await makeQueries()
         let start = Date(timeIntervalSince1970: 1_800_000_000)
