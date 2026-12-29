@@ -28,7 +28,8 @@ final class RecognitionEchoFilterTests: XCTestCase {
 
     private func packet(_ source: AudioSource, start: Int, pcm: [Int16], track: Track,
                         fence: NativeMutationFence? = nil, clockShift: Int64 = 0,
-                        uncertainty: UInt64? = 30_000, boundary: AudioCaptureBoundary? = nil) -> CapturedAudio {
+                        uncertainty: UInt64? = 30_000, boundary: AudioCaptureBoundary? = nil,
+                        microphoneRouteAdmission: NativeMutationFence? = nil) -> CapturedAudio {
         let time = UInt64(Int64(zero) + Int64(start) * 62_500 + clockShift)
         let anchor = AudioCaptureClockAnchor(sampleContinuousNanos: time, callbackContinuousNanos: time + 2_000_000,
             uncertaintyNanos: uncertainty, nativePresentationValue: Int64(start), nativePresentationTimescale: 16_000,
@@ -39,7 +40,7 @@ final class RecognitionEchoFilterTests: XCTestCase {
         return CapturedAudio(timestamp: identity.approximateOrigin.addingTimeInterval(Double(start) / 16_000),
             audioData: pcm.withUnsafeBytes { Data($0) }, duration: Double(pcm.count) / 16_000, source: source,
             sampleIdentity: identity, voiceMarkerPlaybackAdmission: source == .microphone ? .init(revision: 7, suppressed: false) : nil,
-            clockAnchor: anchor, systemAudioAdmission: fence)
+            clockAnchor: anchor, systemAudioAdmission: fence, microphoneRouteAdmission: microphoneRouteAdmission)
     }
 
     private func echoed(_ signal: [Int16], start: Int, delay: Int) -> [Int16] {
@@ -48,12 +49,14 @@ final class RecognitionEchoFilterTests: XCTestCase {
 
     func testDelayedPermittedOutputSuppressesOnlyConfirmedRecognitionCopyAndVetoesMarker() {
         let signal = makeSignal(20_000), fence = NativeMutationFence()
+        let microphoneRouteAdmission = NativeMutationFence()
         let mic = Track(), mac = Track(), delay = 4_707   // 294.2 ms, between coarse bins
         var filter = RecognitionEchoFilter(), suppressed = 0
         for start in stride(from: 0, to: 19_840, by: frames) {
             let output = packet(.system, start: start, pcm: Array(signal[start..<start + frames]), track: mac, fence: fence)
             XCTAssertEqual(filter.recognitionPacket(output).audioData, output.audioData)
-            let input = packet(.microphone, start: start, pcm: echoed(signal, start: start, delay: delay), track: mic)
+            let input = packet(.microphone, start: start, pcm: echoed(signal, start: start, delay: delay), track: mic,
+                microphoneRouteAdmission: microphoneRouteAdmission)
             let original = input.audioData
             let result = filter.recognitionPacket(input)
             if result.confirmedPlaybackEcho {
@@ -63,6 +66,7 @@ final class RecognitionEchoFilterTests: XCTestCase {
                 XCTAssertEqual(result.voiceMarkerPlaybackAdmission?.revision, 7)
                 XCTAssertEqual(result.sampleIdentity, input.sampleIdentity)
                 XCTAssertEqual(result.clockAnchor, input.clockAnchor)
+                XCTAssertTrue(result.microphoneRouteAdmission === microphoneRouteAdmission)
                 XCTAssertEqual(result.id, input.id)
                 XCTAssertNotEqual(result.audioData, original)
             }

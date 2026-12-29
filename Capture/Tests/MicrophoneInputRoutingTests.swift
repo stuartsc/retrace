@@ -55,36 +55,89 @@ final class MicrophoneInputRoutingTests: XCTestCase {
         XCTAssertEqual(facts.starts, 2, "Selecting an input in the open session does not restart it")
     }
 
-    func testDefaultChangeKeepsStreamAndDrainsEachNativeFormatExactlyOnce() async throws {
+    @MainActor
+    func testDefaultChangeRevokesRouteBeforeNativeDetachAndDrainsBothNativeFormats() async throws {
         let hardware = RoutingHardware()
         let capture = MicrophoneAudioCapture(config: .default, hardware: hardware)
         let stream = await capture.audioStream
-        let collected = Task { var values: [CapturedAudio] = []; for await value in stream { values.append(value) }; return values }
+        let replacementStart = Date(timeIntervalSince1970: 200)
+        let firstPacket = expectation(description: "The original route emits PCM")
+        let replacementPacket = expectation(description: "The replacement route emits PCM")
+        let streamFinished = expectation(description: "Stopping the capture finishes the stream")
+        var originalPacket: CapturedAudio?
+        var switchedPacket: CapturedAudio?
+        let consumer = Task {
+            var values: [CapturedAudio] = []
+            for await packet in stream {
+                values.append(packet)
+                if originalPacket == nil {
+                    originalPacket = packet
+                    firstPacket.fulfill()
+                }
+                if switchedPacket == nil, packet.timestamp >= replacementStart {
+                    switchedPacket = packet
+                    replacementPacket.fulfill()
+                }
+            }
+            streamFinished.fulfill()
+            return values
+        }
+        defer { consumer.cancel() }
         try await capture.startCapture()
         let oldValue = await hardware.currentDelegate
         let oldDelegate = try XCTUnwrap(oldValue)
         let oldPCM = try tone(rate: 44_100, frames: 44_100, frequency: 440)
         oldDelegate.receive(try sampleBuffer(oldPCM), receivedAt: Date(timeIntervalSince1970: 100))
+        await fulfillment(of: [firstPacket], timeout: 1)
+        let original = try XCTUnwrap(originalPacket)
+        let oldAdmission = try XCTUnwrap(original.microphoneRouteAdmission)
+        XCTAssertNoThrow(try oldAdmission.withJoinedAdmission {})
+        XCTAssertNil(original.systemAudioAdmission)
 
+        let detached = expectation(description: "Old route is revoked at native detach with no successor packet")
         let switched = expectation(description: "Studio Display selected after macOS default changes")
-        await hardware.setDefault(.studio, onAttach: { switched.fulfill() })
+        await hardware.setDefault(.studio, onAttach: { switched.fulfill() }, onDetach: {
+            XCTAssertNil(try? oldAdmission.withJoinedAdmission { true })
+            detached.fulfill()
+        })
         await hardware.signalChange()
-        await fulfillment(of: [switched], timeout: 1)
+        await fulfillment(of: [detached, switched], timeout: 1, enforceOrder: true)
         let newValue = await hardware.currentDelegate
         let newDelegate = try XCTUnwrap(newValue)
         XCTAssertFalse(oldDelegate === newDelegate)
         let newPCM = try tone(rate: 48_000, frames: 48_000, frequency: 880)
-        newDelegate.receive(try sampleBuffer(newPCM), receivedAt: Date(timeIntervalSince1970: 200))
+        newDelegate.receive(try sampleBuffer(newPCM), receivedAt: replacementStart)
         // A native callback retained before detachment must not enter the new route.
         oldDelegate.receive(try sampleBuffer(oldPCM), receivedAt: Date(timeIntervalSince1970: 300))
-        await capture.stopCapture()
-        let values = await collected.value
+
+        await fulfillment(of: [replacementPacket], timeout: 1)
+        let replacement = try XCTUnwrap(switchedPacket)
+        XCTAssertEqual(replacement.timestamp, replacementStart)
+        let newAdmission = try XCTUnwrap(replacement.microphoneRouteAdmission)
+        XCTAssertFalse(oldAdmission === newAdmission)
+        XCTAssertNoThrow(try newAdmission.withJoinedAdmission {})
+
+        let stopGate = RoutingGate()
+        let stopped = expectation(description: "Replacement route is revoked before native stop")
+        await hardware.holdNextStop(stopGate, entered: {
+            XCTAssertNil(try? newAdmission.withJoinedAdmission { true })
+            stopped.fulfill()
+        })
+        let stop = Task { await capture.stopCapture() }
+        await fulfillment(of: [stopped], timeout: 1)
+        await stopGate.release()
+        await stop.value
+        await fulfillment(of: [streamFinished], timeout: 1)
+        consumer.cancel()
+        let values = await consumer.value
+
         let expectedOld = try converted(oldPCM)
         let expectedNew = try converted(newPCM)
         XCTAssertEqual(values.reduce(into: Data()) { $0.append($1.audioData) }, expectedOld + expectedNew)
         XCTAssertEqual(values.first?.timestamp, Date(timeIntervalSince1970: 100))
-        XCTAssertEqual(values.first(where: { $0.timestamp.timeIntervalSince1970 >= 200 })?.timestamp,
-                       Date(timeIntervalSince1970: 200))
+        XCTAssertTrue(values.allSatisfy {
+            $0.microphoneRouteAdmission === ($0.timestamp < replacementStart ? oldAdmission : newAdmission)
+        })
         XCTAssertEqual(values.reduce(0) { $0 + $1.duration }, 2, accuracy: 0.000001)
         let facts = await hardware.facts
         XCTAssertEqual(facts.attached, ["built-in", "studio"])

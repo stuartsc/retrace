@@ -186,6 +186,7 @@ final class ClockedAudioPacketConverter {
     private var clock = AudioCaptureSampleClock()
     private let losses: AudioCaptureLossLog?
     var publicationFence: NativeMutationFence?
+    private let microphoneRouteAdmission: NativeMutationFence?
     private var reportedFailure = false
     private var nativeFrames: Int64 = 0
     private var zeroRunStart: Int64?
@@ -208,8 +209,10 @@ final class ClockedAudioPacketConverter {
     }
 
     init(source: AudioSource, generation: UUID = UUID(), converter: AudioFormatConverter,
-         continuation: AsyncStream<CapturedAudio>.Continuation, losses: AudioCaptureLossLog? = nil) {
+         continuation: AsyncStream<CapturedAudio>.Continuation, losses: AudioCaptureLossLog? = nil,
+         microphoneRouteAdmission: NativeMutationFence? = nil) {
         self.losses = losses
+        self.microphoneRouteAdmission = microphoneRouteAdmission
         self.source = source
         self.generation = generation
         self.converter = converter
@@ -272,6 +275,7 @@ final class ClockedAudioPacketConverter {
             duration: Double(frames) / 16_000, source: source, sampleIdentity: identity,
             voiceMarkerPlaybackAdmission: source == .microphone ? RetracePlaybackGate.shared.admission : nil,
             clockAnchor: anchor, systemAudioAdmission: source == .system ? publicationFence : nil,
+            microphoneRouteAdmission: microphoneRouteAdmission,
             originalZeroFormat: zeroCoverage(identity, anchor: anchor))
         let result: AsyncStream<CapturedAudio>.Continuation.YieldResult?
         if let publicationFence {

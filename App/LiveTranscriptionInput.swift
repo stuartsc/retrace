@@ -4,8 +4,12 @@ import Shared
 /// The live reader never waits for native inference. Each permitted source has
 /// its own bounded queue; a stalled playback preview cannot drop microphone PCM.
 public final class LiveTranscriptionInput: Sendable {
-    let microphone = LiveDraftPacketQueue(source: .microphone)
-    let system = LiveDraftPacketQueue(source: .system)
+    let microphone: LiveDraftPacketQueue
+    let system: LiveDraftPacketQueue
+    init(sourceIdleTimeout: Duration = .seconds(5)) {
+        microphone = LiveDraftPacketQueue(source: .microphone, sourceIdleTimeout: sourceIdleTimeout)
+        system = LiveDraftPacketQueue(source: .system, sourceIdleTimeout: sourceIdleTimeout)
+    }
     var needsPackets: Bool { microphone.needsPackets || system.needsPackets }
     public func offer(_ audio: CapturedAudio) {
         switch audio.source {
@@ -95,6 +99,7 @@ struct LiveDraftLookback {
     mutating func append(_ packet: CapturedAudio) {
         guard let incoming = packet.sampleIdentity else { return }
         if packet.source == .system, packets.last?.systemAudioAdmission !== packet.systemAudioAdmission { self = Self() }
+        if packet.source == .microphone, packets.last?.microphoneRouteAdmission !== packet.microphoneRouteAdmission { self = Self() }
         if let last = packets.last?.sampleIdentity,
            last.recordingGeneration != incoming.recordingGeneration || last.continuityID != incoming.continuityID ||
            last.approximateOrigin != incoming.approximateOrigin || last.startSample + last.sampleCount != incoming.startSample {
@@ -115,6 +120,7 @@ struct LiveDraftLookback {
     func packet() -> CapturedAudio? {
         guard let base = packets.indices.contains(first) ? packets[first] : nil, let identity = base.sampleIdentity else { return nil }
         if base.source == .system, (try? base.systemAudioAdmission?.withAdmission { true }) != true { return nil }
+        if let route = base.microphoneRouteAdmission, (try? route.withAdmission { true }) != true { return nil }
         let kept = min(frames, Self.frameLimit), trimmed = frames - kept
         var pcm = Data(capacity: Int(kept) * 2)
         pcm.append(base.audioData.dropFirst(Int(trimmed) * 2))
@@ -125,7 +131,7 @@ struct LiveDraftLookback {
         return CapturedAudio(timestamp: base.timestamp.addingTimeInterval(Double(trimmed) / 16_000),
             audioData: pcm, duration: Double(kept) / 16_000, source: base.source, sampleIdentity: clipped,
             clockAnchor: base.clockAnchor?.advanced(byFrames: trimmed, sampleRate: identity.sampleRate),
-            systemAudioAdmission: base.systemAudioAdmission)
+            systemAudioAdmission: base.systemAudioAdmission, microphoneRouteAdmission: base.microphoneRouteAdmission)
     }
 }
 
@@ -137,86 +143,188 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
     static let packetLimit = 128
     private let lock = NSLock()
     private let source: AudioSource
+    private let sourceIdleTimeout: Duration
     private var continuation: AsyncStream<CapturedAudio>.Continuation?
     private var watching = false
     private var lookback = LiveDraftLookback()
     private var dropped = false
     private var packetSerial: UInt64 = 0
+    private var idleRestartAfter: UInt64?
     private var packetTime: ContinuousClock.Instant?
-    private var outputAdmission: (UUID, UUID, NativeMutationFence)?
+    private var routeAdmission: (UUID, UUID, NativeMutationFence)?
+    private var firstPassInput: (first: LiveAudioSampleIdentity, end: Int64, fence: NativeMutationFence, route: NativeMutationFence?)?
+    private var retiredFences: [NativeMutationFence] = []
     private var wake: (@Sendable () -> Void)?
     private var savesWindows = false
-    private var windowStream: (first: LiveAudioSampleIdentity, end: Int64, fence: NativeMutationFence, output: NativeMutationFence?)?
+    private var windowStream: (first: LiveAudioSampleIdentity, end: Int64, fence: NativeMutationFence, route: NativeMutationFence?)?
 
     /// Changing routes, dropping a packet, stopping or replacing the subscription
     /// synchronously revokes every excerpt borrowed from that contiguous input.
     private func observeWindowPacket(_ packet: CapturedAudio) {
         guard savesWindows, let identity = packet.sampleIdentity else { return }
+        let route = source == .system ? packet.systemAudioAdmission : packet.microphoneRouteAdmission
         if let prior = windowStream, WindowedRecordingExcerpts.sameStream(prior.first, identity),
-           prior.end == identity.startSample, prior.output === packet.systemAudioAdmission {
+           prior.end == identity.startSample, prior.route === route {
             windowStream?.end = identity.startSample + identity.sampleCount
         } else {
-            windowStream?.fence.invalidate()
+            retireWindowFence()
             windowStream = (identity, identity.startSample + identity.sampleCount,
-                            NativeMutationFence(), packet.systemAudioAdmission)
+                            NativeMutationFence(requiring: packet.microphoneRouteAdmission), route)
         }
     }
 
     /// Enabling starts proof at the next packet. An in-flight hypothesis from
     /// before the user's choice has no authority in the new interval.
     func setSavesWindows(_ enabled: Bool) {
-        lock.withLock {
-            guard savesWindows != enabled else { return }
-            windowStream?.fence.invalidate()
-            windowStream = nil
-            savesWindows = enabled
+        let retired = lock.withLock { () -> [NativeMutationFence] in
+            if savesWindows != enabled {
+                retireWindowFence()
+                savesWindows = enabled
+            }
+            return retiredFences
         }
+        joinRetired(retired)
     }
 
     func windowAdmission(_ identity: LiveAudioSampleIdentity, samples: Range<Int64>, output: NativeMutationFence?) -> NativeMutationFence? {
         lock.withLock {
-            guard !dropped, let current = windowStream, current.output === output,
+            guard !dropped, let current = windowStream,
+                  (source == .system ? current.route === output : output == nil),
+                  (try? current.fence.withAdmission { true }) == true,
                   WindowedRecordingExcerpts.sameStream(current.first, identity),
                   samples.lowerBound >= current.first.startSample, samples.upperBound <= current.end else { return nil }
             return current.fence
         }
     }
 
-    init(source: AudioSource) { self.source = source }
+    init(source: AudioSource, sourceIdleTimeout: Duration = .seconds(5)) {
+        self.source = source
+        self.sourceIdleTimeout = sourceIdleTimeout
+    }
     var packetActivity: (serial: UInt64, time: ContinuousClock.Instant?) {
         lock.withLock { (packetSerial, packetTime) }
     }
     var didDrop: Bool { lock.withLock { dropped } }
     var needsPackets: Bool { lock.withLock { watching || continuation != nil } }
 
+    func firstPassAdmission(for range: LiveAudioSampleIdentity) -> NativeMutationFence? {
+        lock.withLock {
+            guard !dropped, range.isValid, let input = firstPassInput,
+                  WindowedRecordingExcerpts.sameStream(input.first, range),
+                  range.startSample >= input.first.startSample,
+                  range.startSample + range.sampleCount <= input.end else { return nil }
+            if let route = input.route, (try? route.withAdmission { true }) != true { return nil }
+            return input.fence
+        }
+    }
+
+    /// A microphone or permitted playback route can disappear before its successor arrives.
+    /// Keep both the packet range and the producing native route on the grant.
+    func authorisedFirstPassText(_ text: NativeFirstPassText, using fence: NativeMutationFence,
+                                  until deadline: ContinuousClock.Instant) -> NativeFirstPassText? {
+        lock.withLock {
+            guard !dropped, let input = firstPassInput, input.fence === fence else { return nil }
+            if let route = input.route, (try? route.withAdmission { true }) != true { return nil }
+            return text.admitted(by: fence, until: deadline)
+        }
+    }
+
+    func revokeFirstPassAdmission(_ expected: NativeMutationFence? = nil, discardLookback: Bool = false) {
+        let retired = lock.withLock {
+            if expected == nil || firstPassInput?.fence === expected {
+                if discardLookback { lookback = .init() }
+                retireFirstPassFence()
+            }
+            return retiredFences.filter { expected == nil || $0 === expected }
+        }
+        joinRetired(retired)
+    }
+
+    /// The caller holds the packet lock. Packet delivery only closes admissions.
+    /// An explicit stop joins any commits that reserved admission before it closed.
+    private func retire(_ fence: NativeMutationFence?) {
+        retiredFences.removeAll { !$0.hasJoinedOperations }
+        guard let fence else { return }
+        fence.closeAdmission()
+        if fence.hasJoinedOperations { retiredFences.append(fence) }
+    }
+
+    private func retireFirstPassFence() {
+        retire(firstPassInput?.fence)
+        firstPassInput = nil
+    }
+
+    private func retireWindowFence() {
+        retire(windowStream?.fence)
+        windowStream = nil
+    }
+
+    private func joinRetired(_ retired: [NativeMutationFence]) {
+        guard !retired.isEmpty else { return }
+        for fence in retired { fence.invalidate() }
+        // Keep outstanding fences visible to other concurrent lifecycle stops.
+        lock.withLock { retiredFences.removeAll { !$0.hasJoinedOperations } }
+    }
+
     func mayPublish(generation: UUID, continuity: UUID) -> Bool {
-        guard source == .system else { return true }
-        let proof = lock.withLock { outputAdmission }
-        guard let proof, proof.0 == generation, proof.1 == continuity else { return false }
+        guard let proof = lock.withLock({ routeAdmission }) else { return source == .microphone }
+        guard proof.0 == generation, proof.1 == continuity else { return false }
         return (try? proof.2.withAdmission { true }) == true
+    }
+
+    /// Called under the queue lock, before either a subscriber or the next
+    /// packet can reuse the old sample origin. Neither waits for a timer tick.
+    private func expireIdleInput(at now: ContinuousClock.Instant) {
+        guard let last = packetTime, now - last >= sourceIdleTimeout else { return }
+        retireFirstPassFence()
+        lookback = .init()
+        packetTime = nil
+        routeAdmission = nil
+        retireWindowFence()
+        if let current = continuation {
+            // Native results carry the first packet's sample origin.
+            // The successor must start from the new bounded lookback.
+            idleRestartAfter = packetSerial
+            dropped = true
+            continuation = nil
+            current.finish()
+        }
     }
 
     func offer(_ audio: CapturedAudio) {
         guard audio.source == source else { return }
         if source == .system, (try? audio.systemAudioAdmission?.withAdmission { true }) != true { return }
+        if let route = audio.microphoneRouteAdmission, (try? route.withAdmission { true }) != true { return }
         let notify: (@Sendable () -> Void)? = lock.withLock {
             guard watching || continuation != nil else { return nil }
             guard let identity = audio.sampleIdentity, identity.isValid, audio.sampleRate == 16_000, audio.channels == 1,
                   audio.audioData.count <= 32_000, audio.audioData.count == identity.sampleCount * 2 else {
                 dropped = true
-                windowStream?.fence.invalidate()
-                windowStream = nil
+                retireFirstPassFence()
+                retireWindowFence()
                 lookback = .init()
                 continuation?.finish()
                 continuation = nil
                 return nil
             }
+            let now = ContinuousClock.now
+            expireIdleInput(at: now)
+            let route = source == .system ? audio.systemAudioAdmission : audio.microphoneRouteAdmission
+            if !dropped {
+                let end = identity.startSample + identity.sampleCount
+                if let input = firstPassInput, input.route === route,
+                   WindowedRecordingExcerpts.sameStream(input.first, identity),
+                   input.end == identity.startSample {
+                    firstPassInput?.end = end
+                } else {
+                    retireFirstPassFence()
+                    firstPassInput = (identity, end, NativeMutationFence(requiring: route), route)
+                }
+            }
             observeWindowPacket(audio)
             packetSerial &+= 1
-            packetTime = .now
-            if let fence = audio.systemAudioAdmission {
-                outputAdmission = (identity.recordingGeneration, identity.continuityID, fence)
-            }
+            packetTime = now
+            routeAdmission = route.map { (identity.recordingGeneration, identity.continuityID, $0) }
             lookback.append(audio)
             guard let continuation else {
                 let callback = wake
@@ -225,8 +333,8 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             }
             if case .dropped = continuation.yield(audio) {
                 dropped = true
-                windowStream?.fence.invalidate()
-                windowStream = nil
+                retireFirstPassFence()
+                retireWindowFence()
                 self.continuation = nil
                 continuation.finish()
             }
@@ -248,17 +356,30 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
     }
     func install(savesWindows: Bool = false) -> AsyncStream<CapturedAudio> {
         lock.withLock {
-            windowStream?.fence.invalidate()
-            windowStream = nil
+            expireIdleInput(at: .now)
+            retireWindowFence()
             self.savesWindows = savesWindows
             watching = true
             wake = nil
             continuation?.finish()
             dropped = false
+            idleRestartAfter = nil
             let pair = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(Self.packetLimit))
             // Keep the bounded tail available for a successor if this recogniser
             // refuses before its first callback. Each subscription gets it only once.
             if let prefix = lookback.packet() {
+                if let identity = prefix.sampleIdentity {
+                    let route = source == .system ? prefix.systemAudioAdmission : prefix.microphoneRouteAdmission
+                    let end = identity.startSample + identity.sampleCount
+                    if let input = firstPassInput {
+                        if input.route === route, input.end == end, identity.startSample < input.first.startSample,
+                           WindowedRecordingExcerpts.sameStream(input.first, identity) {
+                            firstPassInput?.first = identity
+                        }
+                    } else {
+                        firstPassInput = (identity, end, NativeMutationFence(requiring: route), route)
+                    }
+                }
                 observeWindowPacket(prefix)
                 pair.continuation.yield(prefix)
             }
@@ -269,10 +390,13 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
     /// Capture the handoff position while detaching. A packet offered before
     /// wakeAfter is armed must count as new input for the next subscription.
     @discardableResult
-    func stop(watch: Bool = false) -> UInt64 {
-        lock.withLock {
-            windowStream?.fence.invalidate()
-            windowStream = nil
+    func stop(watch: Bool = false, preservingFirstPass: Bool = false) -> UInt64 {
+        let (serial, retired) = lock.withLock { () -> (UInt64, [NativeMutationFence]) in
+            // The resumed packet may be the entire utterance. Wake the
+            // successor even if the old analyser took time to acknowledge EOF.
+            let restartAfter = idleRestartAfter ?? packetSerial
+            idleRestartAfter = nil
+            retireWindowFence()
             savesWindows = false
             continuation?.finish()
             continuation = nil
@@ -281,9 +405,12 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             if !watch {
                 lookback = .init()
                 packetTime = nil
-                outputAdmission = nil
+                routeAdmission = nil
             }
-            return packetSerial
+            if !preservingFirstPass { retireFirstPassFence() }
+            return (restartAfter, retiredFences)
         }
+        joinRetired(retired)
+        return serial
     }
 }

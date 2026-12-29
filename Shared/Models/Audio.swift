@@ -96,6 +96,8 @@ public struct CapturedAudio: Sendable {
     public let clockAnchor: AudioCaptureClockAnchor?
     /// Ephemeral native Mac-audio admission; never persisted or minted for imported PCM.
     public let systemAudioAdmission: NativeMutationFence?
+    /// Ephemeral native live-draft admission for the exact microphone route that captured this PCM.
+    public let microphoneRouteAdmission: NativeMutationFence?
     /// Captured before queue delivery; playback transitions invalidate already queued PCM for triggers.
     public let voiceMarkerPlaybackAdmission: VoiceMarkerPlaybackAdmission?
     /// Set only on recognition PCM when it was attributed to permitted Mac playback.
@@ -115,6 +117,7 @@ public struct CapturedAudio: Sendable {
         voiceMarkerPlaybackAdmission: VoiceMarkerPlaybackAdmission? = nil,
         clockAnchor: AudioCaptureClockAnchor? = nil,
         systemAudioAdmission: NativeMutationFence? = nil,
+        microphoneRouteAdmission: NativeMutationFence? = nil,
         confirmedPlaybackEcho: Bool = false, originalZeroFormat: OriginalZeroPCMFormat? = nil
     ) {
         self.id = id
@@ -125,6 +128,7 @@ public struct CapturedAudio: Sendable {
         self.sampleRate = sampleRate
         self.channels = channels
         self.systemAudioAdmission = systemAudioAdmission
+        self.microphoneRouteAdmission = microphoneRouteAdmission
         self.clockAnchor = clockAnchor
         self.sampleIdentity = sampleIdentity
         self.voiceMarkerPlaybackAdmission = voiceMarkerPlaybackAdmission

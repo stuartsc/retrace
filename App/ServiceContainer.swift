@@ -1117,6 +1117,18 @@ public actor ServiceContainer {
 
     public func pauseVoiceMarkers() async { await voiceMarkerOwner?.setRecording(false) }
 
+    /// Stop both publications before the audio owner drains already accepted
+    /// PCM. Neither recogniser is created just to stop a recording.
+    func pauseAudioRecognition() async {
+        await Self.pauseAudioRecognition(live: liveTranscriptionOwner, markers: voiceMarkerOwner)
+    }
+
+    nonisolated static func pauseAudioRecognition(live: LiveTranscriptionController?, markers: VoiceMarkerController?) async {
+        async let liveStop: Void? = live?.setRecording(false)
+        await markers?.setRecording(false)
+        _ = await liveStop
+    }
+
     func audioSession(pipeline: AudioSessionOwner.Pipeline) async throws -> AudioSessionOwner {
         guard !markerAccessClosed else { throw AudioSessionError.closed }
         if let audioSessionOwner { return audioSessionOwner }

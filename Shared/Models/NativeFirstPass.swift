@@ -32,7 +32,31 @@ public struct NativeFirstPassText: Sendable {
     public let batch: NativeFirstPassBatch
     public let text: String
     public let recognisedRanges: [Range<Int64>]
+    /// Ephemeral permission for this exact draft, checked again at the SQLite
+    /// commit boundary. Never persist this grant or infer it from media on disk.
+    public private(set) var publicationGrant: NativeFirstPassGrant?
+    public var publicationFence: NativeMutationFence? { publicationGrant?.fence }
     public init(batch: NativeFirstPassBatch, text: String, recognisedRanges: [Range<Int64>] = []) {
         self.batch = batch; self.text = text; self.recognisedRanges = recognisedRanges
+    }
+
+    public func admitted(by fence: NativeMutationFence, until deadline: ContinuousClock.Instant? = nil) -> Self {
+        var copy = self
+        copy.publicationGrant = NativeFirstPassGrant(fence: fence, deadline: deadline)
+        return copy
+    }
+}
+
+/// A grant can expire while SQLite waits for a writer, even if no new
+/// packets arrive and the preview controller is suspended.
+public struct NativeFirstPassGrant: Sendable {
+    fileprivate let fence: NativeMutationFence
+    fileprivate let deadline: ContinuousClock.Instant?
+
+    public func withPublicationAdmission<T>(_ commit: () throws -> T) throws -> T {
+        try fence.withJoinedAdmission {
+            if let deadline, ContinuousClock.now >= deadline { throw CancellationError() }
+            return try commit()
+        }
     }
 }

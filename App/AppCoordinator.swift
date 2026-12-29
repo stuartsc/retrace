@@ -1146,7 +1146,7 @@ public actor AppCoordinator {
                 try await self.stopOwnedAudioPipeline()
             },
             runtime: { await services.audioCapture.runtimeSnapshot() },
-            revokeMarkers: { await services.pauseVoiceMarkers() },
+            revokeMarkers: { await services.pauseAudioRecognition() },
             setMicrophoneAllowed: { await services.dictation.setMicrophoneAllowed($0) },
             systemAudioPermitted: { services.audioCapture.supportsPrivateSystemAudio }))
         guard !commandAccessClosed else { throw AudioSessionError.closed }
@@ -1762,6 +1762,7 @@ public actor AppCoordinator {
     }
 
     private func stopPipelineNow(persistState: Bool, reason: PipelineStopReason) async throws {
+        await services.pauseAudioRecognition()
         guard isRunning else {
             if reason == .normal && persistState { saveRecordingState(false) }
             // A failed startup may still own native resources. Explicit stop is
@@ -1774,8 +1775,6 @@ public actor AppCoordinator {
 
         let stopPlan = PipelineStopTeardownPolicy.plan(for: reason, persistState: persistState)
         Log.info("Stopping capture pipeline...", category: .app)
-
-        await services.pauseVoiceMarkers()
 
         // Stop permission monitoring
         await stopPermissionMonitoring()
