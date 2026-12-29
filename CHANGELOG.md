@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 30 December 2026
 
+- Give missed recordings from the past day a second listening and a contextual check when needed. Preserve regular turns for the oldest recordings, even while newer speech keeps arriving.
+- Keep a good draft when a later reading disagrees. An omitted short reply can now appear in Conversation and search when two timed readings support it and the earlier words still match. Keep manual corrections in front.
 - Check for a final voice the companion worker heard but left out of its transcript. Two short reads must agree on the wording and location before it proposes the missing reply. Retain the full-window result if an optional read fails. A later retry cannot trade the end of a conversation for extra words earlier in the file.
 - Check each separated reply before carrying a suggested name or linked speaker across a pause. Short responses without enough clean audio stay unlinked. Existing saved results and the recorder’s separate choice of displayed text remain unchanged.
 

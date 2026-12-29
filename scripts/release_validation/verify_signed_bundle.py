@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.30.4"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.30.5"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "4dc66efafea82d9cace8582dd5d944ec9b0e49c2d5be35f2c553bf1603943a35"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "f232fd751bf05ce2f35efd04c5e467d6a92835df70c2d095e76ab06062dce79f"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",
@@ -537,6 +537,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/Companion/CompanionLocalExecutor.swift",
     "App/Companion/CompanionSpeakerCatalog.swift",
     "App/Companion/CompanionTranscriptSelection.swift",
+    "App/Companion/CompanionWire.swift",
     "App/LiveAudioContextReader.swift",
     "App/LiveTranscriptionController.swift",
     "App/LiveTranscriptionInput.swift",
@@ -560,6 +561,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Processing/Audio/TranscriptRevisionQuality.swift",
     "Processing/Audio/WhisperCppTranscriptionService.swift",
     "Shared/Models/Audio.swift",
+    "Shared/Models/CompanionContext.swift",
     "Shared/Models/ResourceUsage.swift",
     "Shared/Protocols/BackgroundProcessingProtocol.swift",
     "Storage/Audio/AudioFileDecoder.swift",
