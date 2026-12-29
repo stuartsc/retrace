@@ -988,6 +988,75 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertFalse(rows.first?.qualityFlags?.contains(AudioPreparationMetadata.wordReview) == true)
     }
 
+    func testScheduledPassThreeUsesEarlierSpeechBehindTwoOverlappingNeighbours() async throws {
+        let model = RecordingLevelFixtureModel()
+        let fixture = try await makePassThreeFixtureWithOverlappingNeighbours(model: model)
+        let since = start.addingTimeInterval(-30)
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        let (result, repeated) = await BackgroundProcessingContext.$permit.withValue(permit) {
+            let result = await fixture.manager.processAllPendingRefinements(maxBatches: 1, recentSince: since)
+            let repeated = await fixture.manager.processAllPendingRefinements(maxBatches: 1, recentSince: since)
+            return (result, repeated)
+        }
+
+        XCTAssertEqual(result.attemptedCount, 1)
+        XCTAssertEqual(result.refinedCount, 1)
+        XCTAssertEqual(repeated.attemptedCount, 0)
+        let calls = await model.calls
+        XCTAssertEqual(calls.map(\.prompt), ["Previous system conversation."])
+        let rows = try await queries.searchTranscriptions(query: "fourteen").filter { $0.batchAudioPath == fixture.path }
+        XCTAssertEqual(rows.count, 1)
+        try assertRow(try XCTUnwrap(rows.first), pass: 3, path: fixture.path, duration: fixture.duration)
+    }
+
+    func testScheduledPassThreeRejectsResultWhenEarlierIndependentSpeechChangesDuringInference() async throws {
+        let model = RecordingLevelFixtureModel()
+        let fixture = try await makePassThreeFixtureWithOverlappingNeighbours(model: model)
+        let query = try XCTUnwrap(queries)
+        let original = try await query.searchTranscriptions(query: "fourteen").filter { $0.batchAudioPath == fixture.path }
+        XCTAssertEqual(original.map(\.transcriptionPass), [2])
+        let contextID = fixture.contextID
+        let changedText = "Updated system conversation."
+        await model.beforeReturn {
+            try await query.updateTranscriptionText(id: contextID, text: changedText)
+        }
+
+        let since = start.addingTimeInterval(-30)
+        let result = await BackgroundProcessingContext.$permit.withValue(BackgroundProcessingPermit(threadCount: 1)) {
+            await fixture.manager.processAllPendingRefinements(maxBatches: 1, recentSince: since)
+        }
+
+        XCTAssertEqual(result.attemptedCount, 1)
+        XCTAssertEqual(result.refinedCount, 0)
+        XCTAssertEqual(result.keptCount, 0)
+        let calls = await model.calls
+        XCTAssertEqual(calls.map(\.prompt), ["Previous system conversation."])
+        let updatedContext = try await query.getContextEntry(id: contextID)
+        XCTAssertEqual(updatedContext?.text, changedText)
+        let unchanged = try await query.searchTranscriptions(query: "fourteen").filter { $0.batchAudioPath == fixture.path }
+        XCTAssertEqual(unchanged, original)
+    }
+
+    private func makePassThreeFixtureWithOverlappingNeighbours(model: RecordingLevelFixtureModel) async throws
+        -> (manager: AudioContextualRefinementManager, path: String, duration: Double, contextID: Int64) {
+        let signal = Self.signal()
+        let file = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
+        let earlierText = RecordingLevelFixtureModel.earlierText
+        let contextID = try await seed(path: "audio/batch_1799999975000_system_earlier.m4a",
+            source: .system, pass: 1, date: start.addingTimeInterval(-25), text: "Previous system conversation.")
+        for offset in [-10.0, -5.0] {
+            let date = start.addingTimeInterval(offset)
+            let path = "audio/batch_\(Int64(date.timeIntervalSince1970 * 1000))_system_overlap.m4a"
+            _ = try await seed(path: path, source: .system, pass: 1, date: date, text: earlierText)
+        }
+        _ = try await seed(path: file.filePath, source: .system, pass: 1, date: start)
+        _ = try await seed(path: file.filePath, source: .system, pass: 2, date: start, text: earlierText, confidence: 0.5)
+        let media = try refinementMedia(path: file.filePath, frames: signal.count / 2)
+        let manager = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: media, power: { (onAC: true, lowPower: false) })
+        return (manager, file.filePath, Double(signal.count) / 32_000, contextID)
+    }
+
     func testScheduledPassThreeChecksIndependentContextBehindTwoOverlapOnlyRecordings() async throws {
         try await assertScopedPassThreeScreensOverlap(runMode: .automatic, overlapCount: 2)
     }
