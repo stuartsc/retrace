@@ -30,10 +30,24 @@ On the M1 Max the CPU preview ran 20 times from a cold start and 20 times after 
 
 | Input | Cold p95 | Warm p95 | Opening and ending retained | Median words in order |
 | --- | ---: | ---: | ---: | ---: |
-| Microphone | 940 ms | 878 ms | 40 of 40 | 12 of 14 |
-| Mac audio | 910 ms | 850 ms | 40 of 40 | 14 of 14 |
+| Microphone | 994 ms | 940 ms | 40 of 40 | 12 of 14 |
+| Mac audio | 992 ms | 940 ms | 40 of 40 | 14 of 14 |
+
+These supplemental measurements replace the first timing table. A single WAV read sometimes ended early. The [corrected reader](https://github.com/stuartsc/retrace/commit/849da2f) consumed every frame in the test source and checked the warm-up length. The test linked the frozen production objects with this corrected test code. It did not change either recorder build. Comparing these numbers with the incomplete reads would give a misleading speed result.
 
 No preview was missing. The microphone sentence still lost two words in the median run. The [scoring check](../../../../scripts/product_quality/replay_report.py) counts missing output separately from speed and uses the nearest rank for p95. Screen drawing, real calls, battery impact and automatic speaker identification remain unverified.
+
+### When does the second reading help?
+
+The [public Australian English replay](../public-au-passes-20261230.json) compared the same 283 words in 23 studio clips from two speakers. It used the CPU on one thread. These small samples help identify failures. They cannot establish accuracy on a meeting or a different route.
+
+| Reading | Word edits | Word error rate | Correct opening word |
+| --- | ---: | ---: | ---: |
+| Tiny draft | 30 | 10.60% | 20 of 23 |
+| Unfiltered Turbo proposal | 3 | 1.06% | 23 of 23 |
+| Wording selected after comparison | 26 | 9.19% | 20 of 23 |
+
+The comparison prevented one error but missed 24 potential corrections. Four clips improved, 19 tied and none worsened. Both draft and selected text retained all nine tested entities, eleven numbers and four negations. The public replay compares the two readings as ordinary saved text. It omits the intermediate Small request, recording validity checks and the stricter rules for partial excerpts. The quieter copies are attenuated studio speech. The [speaker comparison](../../../../scripts/speech_accuracy/public_speaker_check.md) separately tests names against unknown voices.
 
 ### What happens after a draft
 
