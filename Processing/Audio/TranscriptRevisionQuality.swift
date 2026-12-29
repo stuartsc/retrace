@@ -18,6 +18,8 @@ public struct TranscriptRevisionQuality: Sendable {
         "dont", "doesnt", "didnt", "cant", "couldnt", "wont", "wouldnt", "shouldnt", "isnt", "arent",
         "wasnt", "werent", "hasnt", "havent", "hadnt", "mustnt", "unless", "except", "only",
         "aint", "neednt", "mightnt", "shant", "hardly", "barely", "scarcely", "rarely", "seldom", "nope",
+        "all", "any", "both", "each", "either", "every", "or",
+        "half", "halves", "quarter", "quarters", "dozen", "dozens", "once", "twice",
         "approve", "approved", "disapprove", "disapproved", "decline", "declined", "accept", "reject",
         "send", "cancel", "delete", "allow", "deny", "refuse", "refused", "avoid", "prevent", "stop", "increase", "decrease", "before", "after",
         "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
@@ -31,6 +33,7 @@ public struct TranscriptRevisionQuality: Sendable {
 
     private struct Token {
         let value: String
+        let caseSensitiveSpelling: String?
         let protected: Bool
         let sentenceInitialCapital: Int?
     }
@@ -42,16 +45,23 @@ public struct TranscriptRevisionQuality: Sendable {
         var result = [Token]()
         var i = 0
         var sentenceStart = true
-        let marks = "$£€¥%+"
+        let marks = "$£€¥%+±"
+        let numericDashes = "-−–"
         let titles: Set<String> = ["mr", "mrs", "ms", "miss", "dr", "prof", "st"]
+        func startsWithDecimalPoint(at index: Int) -> Bool {
+            index + 1 < chars.count && chars[index] == "." && chars[index + 1].isNumber
+        }
         while i < chars.count {
             let c = chars[i]
-            if marks.contains(c) || (c == "-" && i + 1 < chars.count && chars[i + 1].isNumber) {
-                result.append(Token(value: String(c), protected: true, sentenceInitialCapital: nil))
+            let numericDash = numericDashes.contains(c) && i + 1 < chars.count &&
+                (chars[i + 1].isNumber || startsWithDecimalPoint(at: i + 1))
+            if marks.contains(c) || numericDash {
+                result.append(Token(value: String(c), caseSensitiveSpelling: nil, protected: true,
+                                    sentenceInitialCapital: nil))
                 i += 1
                 continue
             }
-            guard c.isLetter || c.isNumber else {
+            guard c.isLetter || c.isNumber || startsWithDecimalPoint(at: i) else {
                 if ".!?。！？".contains(c), c != "." || result.last.map({ !titles.contains($0.value) }) == true {
                     sentenceStart = true
                 }
@@ -68,20 +78,26 @@ public struct TranscriptRevisionQuality: Sendable {
                 if ("'’".contains(char) && next.isLetter) ||
                     (".:_@/".contains(char) && (next.isLetter || next.isNumber)) ||
                     (char == "," && chars[i - 1].isNumber && next.isNumber) ||
-                    (char == "-" && (next.isNumber || (chars[i - 1].isNumber && next.isLetter))) {
+                    (char == "-" && (next.isNumber || (chars[i - 1].isNumber && next.isLetter))) ||
+                    ("−–".contains(char) && chars[i - 1].isNumber && next.isNumber) {
                     i += 1
                 } else { break }
             }
-            let word = String(chars[start..<i]).replacingOccurrences(of: "’", with: "'").lowercased()
+            let spelling = String(chars[start..<i]).replacingOccurrences(of: "’", with: "'")
+            let word = spelling.lowercased()
             let possibleName = c.isUppercase && i - start > 1 && !sentenceStart
             let internalCapital = chars[(start + 1)..<i].contains(where: { $0.isUppercase })
             let protected = possibleName || internalCapital || critical.contains(word) ||
-                word.hasSuffix("n't") || word.contains { $0.isNumber || "._@/:".contains($0) }
-            result.append(Token(value: word, protected: protected,
+                isNegativeContraction(word) || word.contains { $0.isNumber || "._@/:".contains($0) }
+            result.append(Token(value: word, caseSensitiveSpelling: internalCapital ? spelling : nil, protected: protected,
                 sentenceInitialCapital: sentenceStart && c.isUppercase && i - start > 1 ? start : nil))
             sentenceStart = false
         }
         return result
+    }
+
+    private static func isNegativeContraction(_ word: String) -> Bool {
+        word.hasSuffix("n't") || word.hasSuffix("nʼt")
     }
 
     /// Only an unmatched title-cased opener needs lexical classification. Keep
@@ -131,10 +147,16 @@ public struct TranscriptRevisionQuality: Sendable {
     private static func repetitions(_ words: [Token]) -> [Range<Int>] {
         guard words.count >= 2 else { return [] }
         var runs = [Range<Int>]()
-        for size in 1...min(10, words.count / 2) {
-            for start in 0...(words.count - size * 2) {
-                if (0..<size).allSatisfy({ words[start + $0].value == words[start + size + $0].value }) {
-                    runs.append(start..<(start + size * 2))
+        // Walk backwards for each possible phrase length. A streak lets us
+        // detect lengthy repeats without comparing each overlapping span again.
+        for size in 1...(words.count / 2) {
+            var matchingWords = 0
+            for start in (0..<(words.count - size)).reversed() {
+                if words[start].value == words[start + size].value {
+                    matchingWords += 1
+                    if matchingWords >= size { runs.append(start..<(start + size * 2)) }
+                } else {
+                    matchingWords = 0
                 }
             }
         }
@@ -164,6 +186,11 @@ public struct TranscriptRevisionQuality: Sendable {
         guard candidateIsClean else { return verdict(false, .flagged) }
         guard !old.isEmpty else { return verdict(true, .initial) }
         if candidate.contains("*") && !saved.contains("*") { return verdict(false, .masking) }
+        // Case-folding helps locate words, but an acronym such as US must
+        // not silently change to a different word alongside a correction.
+        guard pairs.allSatisfy({ old[$0.0].caseSensitiveSpelling == new[$0.1].caseSensitiveSpelling }) else {
+            return verdict(false, .protectedTerm)
+        }
         if matched == oldCount && matched == newCount { return verdict(true, .equivalent) }
         if let confidence, !confidence.isFinite || confidence > 1 || confidence < 0.65 {
             return verdict(false, .confidence)
@@ -193,7 +220,7 @@ public struct TranscriptRevisionQuality: Sendable {
         for index in unmatchedProtectedTerms(new, in: candidate, matched: unchanged) {
             guard excerpt, index > last.1 || index < first.1 else { return verdict(false, .protectedTerm) }
             if index < first.1, first.1 - index <= 2,
-               critical.contains(new[index].value) || new[index].value.hasSuffix("n't") {
+               critical.contains(new[index].value) || isNegativeContraction(new[index].value) {
                 return verdict(false, .protectedTerm)
             }
         }
