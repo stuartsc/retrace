@@ -712,6 +712,26 @@ final class AudioRepairPolicyTests: XCTestCase {
         XCTAssertNil(selected)
     }
 
+    func testRetainedLocalProofRejectsPendingOwnershipAndConflictingOrigins() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let local = AudioPreparationMetadata.retainedLocalDraft
+        for (i, flag) in [AudioPreparationMetadata.firstPassRepairPending, AudioPreparationMetadata.windowedExcerpt,
+                          AudioPreparationMetadata.reviewedWindowedExcerpt, AudioPreparationMetadata.nativeFirstPassPending,
+                          "unrelated"].enumerated() {
+            let path = "audio/batch_1800000000000_microphone_conflict_\(i).m4a"
+            let id = try await seedRetainedDraft(queries, path: path, start: start,
+                                               flag: i == 4 ? local + "_unknown" : local + "," + flag)
+            if i != 3 {
+                try await executeAudioFixture("UPDATE audio_captures SET detected_language='nn' WHERE id=\(id)")
+            }
+            let input = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+            XCTAssertNil(input)
+        }
+        let selected = try await queries.automaticRefinementCandidate(inputPass: 1, recentSince: start, before: nil, excluding: [])
+        XCTAssertNil(selected)
+    }
+
     private func seedRetainedDraft(_ queries: AudioTranscriptionQueries, path: String, start: Date, flag: String,
                                    status: String = "needs_review") async throws -> Int64 {
         let id = try await queries.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(15),

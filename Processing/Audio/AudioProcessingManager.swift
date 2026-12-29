@@ -112,12 +112,22 @@ func preserveFirstPassDraft(_ batch: UntranscribedBatch, queries: AudioTranscrip
     }
     // The excerpt's empty outcome advances to its one verified repair or keeps
     // it as reviewed. Native and ordinary raw drafts keep their original row.
-    let flags = retained?.qualityFlags?.split(separator: ",")
-        .filter { $0 != AudioPreparationMetadata.firstPassRepairPending }.joined(separator: ",")
+    var flags = retained?.qualityFlags?.split(separator: ",").map(String.init) ?? []
+    // Only the owner finishing a verified recogniser repair can attest to a
+    // retained local draft. Do not infer this from arbitrary stored text.
+    if let retained, retained.transcriptStatus == "needs_repair", retained.audioVariant == "raw",
+       flags.contains(AudioPreparationMetadata.firstPassRepairPending),
+       !flags.contains(AudioPreparationMetadata.nativeFirstPassPending),
+       !flags.contains(AudioPreparationMetadata.retainedLocalDraft),
+       let words = TranscriptDisplayText.spokenWords(retained.text),
+       AudioTranscriptQualityPolicy.canReviewRetainedWords(words, flags: flags) {
+        flags.append(AudioPreparationMetadata.retainedLocalDraft)
+    }
+    flags.removeAll { $0 == AudioPreparationMetadata.firstPassRepairPending }
     let committed = try await queries.updatePendingRawBatchOutcome(batch, text: retained?.text ?? "",
         transcriptStatus: AudioTranscriptStatus.needsReview.rawValue,
         detectedLanguage: retained?.detectedLanguage, audioVariant: retained?.audioVariant ?? "raw",
-        qualityFlags: flags?.isEmpty == false ? flags : nil,
+        qualityFlags: flags.isEmpty ? nil : flags.joined(separator: ","),
         cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: media)
     if committed { NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil) }
     return committed

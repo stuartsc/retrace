@@ -60,6 +60,9 @@ public enum AudioPreparationMetadata {
     public static let verifiedBlank = "verified_original_blank_v1"
     public static let lowEnergyPending = "pending_low_energy_v1"
     public static let firstPassRepairPending = "first_pass_repair_pending_v1"
+    /// The decoder produced words and a completed repair kept that recording's
+    /// original wording. This does not say a quality comparison has occurred.
+    public static let retainedLocalDraft = "retained_local_draft_v1"
     public static let wordReview = "word_review_v2"
     public static let contextReview = "context_review_v1"
     public static let contextRequested = "context_requested_v1"

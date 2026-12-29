@@ -481,11 +481,17 @@ public actor AudioTranscriptionQueries {
         (\(alias).batch_audio_path IS NULL AND \(alias).transcription_pass=1
           AND \(alias).source IN ('microphone','system') AND \(alias).transcript_status='needs_review'
           AND \(alias).audio_path!='' AND \(alias).audio_size>0 AND \(alias).end_time>\(alias).start_time
-          AND \(alias).session_id IS NULL AND \(alias).confidence IS NULL AND \(alias).detected_language IS NULL
+          AND \(alias).session_id IS NULL AND \(alias).confidence IS NULL
           AND \(alias).audio_variant='raw' AND length(trim(\(alias).text))>0
           AND instr(\(flags), ',\(AudioPreparationMetadata.firstPassRepairPending),')=0
-          AND (instr(\(flags), ',\(AudioPreparationMetadata.nativeFirstPassPending),')>0
-               OR instr(\(flags), ',\(AudioPreparationMetadata.reviewedWindowedExcerpt),')>0))
+          AND ((\(alias).detected_language IS NULL
+                AND instr(\(flags), ',\(AudioPreparationMetadata.retainedLocalDraft),')=0
+                AND (instr(\(flags), ',\(AudioPreparationMetadata.nativeFirstPassPending),')>0
+                     OR instr(\(flags), ',\(AudioPreparationMetadata.reviewedWindowedExcerpt),')>0))
+               OR (instr(\(flags), ',\(AudioPreparationMetadata.retainedLocalDraft),')>0
+                   AND instr(\(flags), ',\(AudioPreparationMetadata.nativeFirstPassPending),')=0
+                   AND instr(\(flags), ',\(AudioPreparationMetadata.reviewedWindowedExcerpt),')=0
+                   AND instr(\(flags), ',\(AudioPreparationMetadata.windowedExcerpt),')=0)))
         """
     }
 
