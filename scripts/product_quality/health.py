@@ -3,6 +3,7 @@
 Counts recordings by native source and recording identity. Window membership
 uses the latest row start for each recording in the rolling day. Stage counts
 can overlap. Global backlog counts indexed queue rows across the whole library.
+Resource observations use bounded native minute aggregates from the rolling hour.
 """
 from __future__ import annotations
 
@@ -33,6 +34,13 @@ METRICS = (
 TOTAL_BUDGET_SECONDS = 3.0
 SQL_LOCK_WAIT_SECONDS = 0.20
 LOG_BYTES_PER_FILE = 1024 * 1024
+RESOURCE_ROW_LIMIT = 120
+RESOURCE_METADATA_BYTES_PER_ROW = 4096  # Native persistence limit.
+SWIFT_DATE_EPOCH_OFFSET = 978307200
+RESOURCE_MINUTE_SECONDS = 60
+# Wall times come from integer milliseconds. This tolerance only corrects
+# floating-point subtraction; it does not admit a millisecond of overlap.
+RESOURCE_ROUNDING_SECONDS = 1e-9
 
 # Keep the identity and all text/flag operations inside SQLite. Unlinked rows
 # get their own identities so they cannot collapse into a single recording.
@@ -86,6 +94,17 @@ WHERE transcript_status IN ('pending', 'needs_repair')
 GROUP BY transcript_status
 """
 
+RESOURCE_QUERY = """
+SELECT timestamp,
+       CASE WHEN typeof(metadata) != 'text' THEN NULL
+            WHEN octet_length(metadata) > :bytes THEN 0
+            ELSE CAST(metadata AS BLOB) END
+FROM main.daily_metrics INDEXED BY index_daily_metrics_on_type_timestamp
+WHERE metricType = 'resource_usage' AND timestamp BETWEEN :hour AND :now
+ORDER BY timestamp DESC, rowid DESC
+LIMIT :limit
+"""
+
 
 class _DeadlineExceeded(Exception):
     pass
@@ -94,6 +113,224 @@ class _DeadlineExceeded(Exception):
 def _check_deadline(deadline: float) -> None:
     if time.monotonic() >= deadline:
         raise _DeadlineExceeded
+
+
+def _resource_number(value: object) -> float:
+    if type(value) not in (int, float):
+        raise ValueError
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError
+    return value
+
+
+def _resource_optional_number(value: object) -> float | None:
+    return None if value is None else _resource_number(value)
+
+
+def _parse_resource_minute(timestamp: int, metadata: bytes) -> tuple:
+    # Swift's Date encoding uses seconds since 2001. SQLite stores Unix
+    # milliseconds truncated towards zero.
+    minute = json.loads(metadata.decode("utf-8"))
+    if abs((_resource_number(minute["timestamp"]) + SWIFT_DATE_EPOCH_OFFSET) * 1000
+           - timestamp) > 1.001:
+        raise ValueError
+    cpu = minute["cpu"]
+    elapsed = _resource_number(cpu["elapsedSeconds"])
+    sampled = _resource_number(cpu["sampledSeconds"])
+    average = _resource_optional_number(cpu.get("cpuPercent"))
+    peak = _resource_optional_number(cpu.get("peakCPUPercent"))
+    host = _resource_optional_number(minute.get("systemCPUPercent"))
+    memory = minute.get("physicalFootprintBytes")
+    drops = minute["droppedMinutes"]
+    if not 0 <= sampled <= elapsed <= RESOURCE_MINUTE_SECONDS:
+        raise ValueError
+    if sampled:
+        if average is None or peak is None or min(average, peak) < 0:
+            raise ValueError
+        if average > peak and not math.isclose(average, peak, rel_tol=1e-12):
+            raise ValueError
+    elif average is not None or peak is not None:
+        raise ValueError
+    if host is not None and not 0 <= host <= 100:
+        raise ValueError
+    if memory is not None and (type(memory) is not int or not 0 <= memory < 2**64):
+        raise ValueError
+    if type(drops) is not int or not 0 <= drops < 2**63:
+        raise ValueError
+    return elapsed, sampled, average, peak, host, memory, drops
+
+
+def _resource_cadence(ends: list[float], window: float) -> tuple[float, int]:
+    # Receipt cadence is separate from CPU sampling inside a minute.
+    cursor = 0.0
+    gaps = []
+    for end in reversed(ends):
+        start = max(0.0, end - RESOURCE_MINUTE_SECONDS)
+        if start > cursor:
+            gaps.append(start - cursor)
+        cursor = max(cursor, end)
+    if cursor < window:
+        gaps.append(window - cursor)
+    return math.fsum(gaps), len(gaps)
+
+
+def _read_resource_usage(db: sqlite3.Connection, hour_ms: int, now_ms: int, deadline: float) -> dict:
+    _check_deadline(deadline)
+    table = db.execute("SELECT type FROM main.sqlite_master WHERE name = 'daily_metrics'").fetchone()
+    if table != ("table",):
+        return {"status": "unavailable", "gaps": ["telemetry_table_missing"]}
+    index = db.execute("PRAGMA main.index_xinfo(index_daily_metrics_on_type_timestamp)").fetchmany(4)
+    if [column[2:] for column in index] != [
+        ("metricType", 0, "BINARY", 1), ("timestamp", 0, "BINARY", 1), (None, 0, "BINARY", 0),
+    ]:
+        return {"status": "unavailable", "gaps": ["telemetry_index_unavailable"]}
+    # octet_length reads the byte size of a column without materialising its
+    # payload. Leave telemetry unavailable on SQLite versions without it.
+    if sqlite3.sqlite_version_info < (3, 43, 0):
+        return {"status": "unavailable", "gaps": ["telemetry_byte_limit_unavailable"]}
+    try:
+        rows = db.execute(RESOURCE_QUERY, {
+            "hour": hour_ms, "now": now_ms, "bytes": RESOURCE_METADATA_BYTES_PER_ROW,
+            "limit": RESOURCE_ROW_LIMIT + 1,
+        })
+    except sqlite3.OperationalError as error:
+        _check_deadline(deadline)
+        sqlite_error = getattr(sqlite3, "SQLITE_ERROR", 1)
+        if getattr(error, "sqlite_errorcode", sqlite_error) != sqlite_error:
+            raise
+        return {"status": "unavailable", "gaps": ["telemetry_schema_unavailable"]}
+
+    gaps: set[str] = set()
+    window = (now_ms - hour_ms) / 1000
+    ends: list[float] = []
+    app_cpu: list[tuple[float, float, float]] = []
+    host_cpu: list[float] = []
+    memory: list[tuple[float, int]] = []
+    drop_reports: list[int] = []
+    rows_read = invalid_rows = oversized_rows = 0
+    app_elapsed = 0.0
+    next_app_start = next_host_start = window
+    app_boundary = app_overlap = host_boundary = host_overlap = 0
+    # Keep the newest non-overlapping windows. These aggregates cannot be
+    # prorated because they do not record individual sample times.
+    for timestamp, metadata in rows:
+        _check_deadline(deadline)
+        if rows_read == RESOURCE_ROW_LIMIT:
+            gaps.add("row_limit")
+            break
+        rows_read += 1
+        if metadata == 0:
+            oversized_rows += 1
+            continue
+        try:
+            if type(timestamp) is not int or not isinstance(metadata, bytes):
+                raise ValueError
+            elapsed, sampled, average, peak, host, footprint, drops = _parse_resource_minute(timestamp, metadata)
+        except (ValueError, OverflowError, KeyError, TypeError, AttributeError, RecursionError):
+            invalid_rows += 1
+            continue
+
+        end = (timestamp - hour_ms) / 1000
+        ends.append(end)
+        if drops:
+            drop_reports.append(drops)
+        if footprint is not None:
+            memory.append((end, footprint))
+
+        # A startup app window may be shorter than a minute. The host
+        # sampler emits only when it measures a full minute to within 1ms.
+        if elapsed:
+            start = end - elapsed
+            if start < -RESOURCE_ROUNDING_SECONDS:
+                app_boundary += 1
+            elif end > next_app_start + RESOURCE_ROUNDING_SECONDS:
+                app_overlap += 1
+            else:
+                next_app_start = start
+                app_elapsed += elapsed
+                if sampled:
+                    app_cpu.append((sampled, average, peak))
+
+        if host is not None:
+            start = end - RESOURCE_MINUTE_SECONDS
+            if start < -RESOURCE_ROUNDING_SECONDS:
+                host_boundary += 1
+            elif end > next_host_start + RESOURCE_ROUNDING_SECONDS:
+                host_overlap += 1
+            else:
+                next_host_start = start
+                host_cpu.append(host)
+
+    _check_deadline(deadline)
+    cadence_gap, cadence_gap_count = _resource_cadence(ends, window)
+    sampled = math.fsum(duration for duration, _, _ in app_cpu)
+    for has_gap, label in (
+        (not ends, "no_usable_minute_aggregates"),
+        (invalid_rows, "malformed_metadata"),
+        (oversized_rows, "oversized_metadata"),
+        (cadence_gap > 0.001, "cadence_gaps"),
+        (app_boundary or host_boundary, "window_edge_aggregates"),
+        (app_overlap or host_overlap, "overlapping_aggregates"),
+        (sampled < window - 0.001, "app_cpu_sampling_gaps"),
+        (len(host_cpu) * RESOURCE_MINUTE_SECONDS < window, "system_cpu_minute_gaps"),
+        (len(memory) < len(ends), "app_memory_reading_gaps"),
+        (drop_reports, "reported_delivery_drops"),
+    ):
+        if has_gap:
+            gaps.add(label)
+
+    # Scale before summing so even a finite outlier cannot produce infinity.
+    max_app_average = max((value for _, value, _ in app_cpu), default=0)
+    app_average = None
+    if sampled:
+        app_average = 0.0
+        if max_app_average:
+            weight = math.fsum((value / max_app_average) * (duration / sampled)
+                               for duration, value, _ in app_cpu)
+            app_average = max_app_average * min(1.0, weight)
+    return {
+        "status": ("partial" if gaps else "ok") if app_cpu or host_cpu or memory else "unavailable",
+        "gaps": sorted(gaps),
+        "coverage": {
+            "window_seconds": window,
+            "rows_read": rows_read,
+            "valid_minute_aggregates": len(ends),
+            "malformed_metadata_rows": invalid_rows,
+            "oversized_metadata_rows": oversized_rows,
+            "cadence_gap_seconds": cadence_gap,
+            "cadence_gap_count": cadence_gap_count,
+            "latest_minute_age_seconds": window - ends[0] if ends else None,
+            "app_cpu_sampled_seconds": min(window, sampled),
+            "app_cpu_unmeasured_seconds": max(0.0, window - sampled),
+            "app_cpu_unsampled_seconds_in_accepted_windows": max(0.0, app_elapsed - sampled),
+            "app_cpu_window_edge_rows": app_boundary,
+            "app_cpu_overlap_rows": app_overlap,
+            "system_cpu_window_edge_rows": host_boundary,
+            "system_cpu_overlap_rows": host_overlap,
+            # Successive values can describe the same drop run. Its start
+            # may precede the report window.
+            "rows_reporting_delivery_drops": len(drop_reports),
+            "largest_reported_delivery_drop_run": max(drop_reports, default=None),
+        },
+        "app_cpu_one_core_percent": {
+            "sample_time_weighted_mean": app_average,
+            "peak_sample": max((peak for _, _, peak in app_cpu), default=None),
+            "minute_readings": len(app_cpu),
+        },
+        "system_cpu_whole_machine_percent": {
+            "mean_of_measured_minutes": math.fsum(host_cpu) / len(host_cpu) if host_cpu else None,
+            "peak_minute_mean": max(host_cpu, default=None),
+            "minute_readings": len(host_cpu),
+        },
+        "app_memory_physical_footprint_bytes": {
+            "latest": memory[0][1] if memory else None,
+            "latest_age_seconds": window - memory[0][0] if memory else None,
+            "peak_sample": max((value for _, value in memory), default=None),
+            "point_readings": len(memory),
+            "missing_readings_in_valid_aggregates": len(ends) - len(memory),
+        },
+    }
 
 
 def _read_database(database: Path, now_ms: int, deadline: float) -> dict:
@@ -153,6 +390,7 @@ def _read_database(database: Path, now_ms: int, deadline: float) -> dict:
             "latest_age_seconds": min(ages, default=None),
             "sources": sources,
             "global_backlog": backlog,
+            "resource_usage": _read_resource_usage(db, parameters["hour"], now_ms, deadline),
         }
 
 

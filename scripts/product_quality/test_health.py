@@ -20,6 +20,12 @@ CREATE TABLE audio_captures (
 CREATE INDEX idx_audio_captures_time ON audio_captures(start_time, end_time);
 CREATE INDEX idx_audio_captures_transcript_status ON audio_captures(transcript_status, start_time);
 """
+RESOURCE_SCHEMA = """
+CREATE TABLE daily_metrics (
+    id INTEGER PRIMARY KEY, metricType TEXT NOT NULL, timestamp INTEGER NOT NULL, metadata TEXT
+);
+CREATE INDEX index_daily_metrics_on_type_timestamp ON daily_metrics(metricType, timestamp);
+"""
 
 
 class HealthTests(unittest.TestCase):
@@ -45,6 +51,29 @@ class HealthTests(unittest.TestCase):
     def collect(self):
         return health._collect(self.database, self.logs, now=NOW)
 
+    def create_resource_table(self):
+        with closing(sqlite3.connect(self.database)) as db:
+            db.executescript(RESOURCE_SCHEMA)
+
+    def add_resource(self, age, *, elapsed=60, sampled=60, average=100, peak=110,
+                     host=60, memory=200, drops=0, metadata=None, metric_type="resource_usage"):
+        timestamp = NOW - age
+        if metadata is None:
+            metadata = json.dumps({
+                "timestamp": timestamp - health.SWIFT_DATE_EPOCH_OFFSET,
+                "cpu": {
+                    "elapsedSeconds": elapsed, "sampledSeconds": sampled,
+                    "cpuPercent": average, "peakCPUPercent": peak,
+                },
+                "systemCPUPercent": host,
+                "physicalFootprintBytes": memory,
+                "droppedMinutes": drops,
+                "private field": "outside the output contract",
+            })
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO daily_metrics(metricType,timestamp,metadata) VALUES(?,?,?)",
+                       (metric_type, int(timestamp * 1000), metadata))
+
     def write_logs(self, name, *events):
         with (self.logs / name).open("wb") as handle:
             for age, message in events:
@@ -60,7 +89,8 @@ class HealthTests(unittest.TestCase):
                 "INSERT INTO retrace_audio_privacy_interval VALUES ('deleted_interval');"
                 "DROP INDEX idx_audio_captures_time;"
             )
-        with patch("health._read_logs", side_effect=AssertionError("logs accessed")):
+        with patch("health._read_logs", side_effect=AssertionError("logs accessed")), \
+             patch("health._read_resource_usage", side_effect=AssertionError("telemetry accessed")):
             self.assertEqual(self.collect(), {"status": "privacy_blocked"})
 
     def test_empty_privacy_table_admits_but_view_fails_closed(self):
@@ -170,6 +200,130 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(logs["denials_with_review_waiting"], {"systemBusy": 1})
         self.assertEqual(logs["review_permits"], {"started": 1, "revoked": 1, "released": 1})
         self.assertNotIn("private", json.dumps(logs))
+
+    def test_resource_usage_weights_app_cpu_and_reports_independent_measurements(self):
+        self.create_resource_table()
+        self.add_resource(5, sampled=15, average=20, peak=40, host=80, memory=None, drops=2)
+        self.add_resource(65, sampled=45, average=180, peak=270, host=20, memory=500, drops=1)
+        self.add_resource(125, sampled=0, average=None, peak=None, host=None, memory=700)
+        self.add_resource(3601, peak=500, memory=900)
+        self.add_resource(-1, peak=600, memory=1000)
+        self.add_resource(5, peak=700, memory=1100, metric_type="searches")
+        result = self.collect()["resource_usage"]
+        self.assertEqual(result["status"], "partial")
+        self.assertAlmostEqual(result["app_cpu_one_core_percent"]["sample_time_weighted_mean"], 140)
+        self.assertEqual(result["app_cpu_one_core_percent"]["peak_sample"], 270)
+        self.assertEqual(result["app_cpu_one_core_percent"]["minute_readings"], 2)
+        self.assertEqual(result["system_cpu_whole_machine_percent"], {
+            "mean_of_measured_minutes": 50, "peak_minute_mean": 80, "minute_readings": 2,
+        })
+        self.assertEqual(result["app_memory_physical_footprint_bytes"], {
+            "latest": 500, "latest_age_seconds": 65, "peak_sample": 700,
+            "point_readings": 2, "missing_readings_in_valid_aggregates": 1,
+        })
+        coverage = result["coverage"]
+        self.assertEqual(coverage["rows_read"], 3)
+        self.assertEqual(coverage["valid_minute_aggregates"], 3)
+        self.assertEqual(coverage["app_cpu_sampled_seconds"], 60)
+        self.assertEqual(coverage["app_cpu_unmeasured_seconds"], 3540)
+        self.assertEqual(coverage["app_cpu_unsampled_seconds_in_accepted_windows"], 120)
+        self.assertEqual(coverage["cadence_gap_seconds"], 3420)
+        self.assertEqual(coverage["cadence_gap_count"], 2)
+        self.assertEqual(coverage["latest_minute_age_seconds"], 5)
+        self.assertEqual(coverage["rows_reporting_delivery_drops"], 2)
+        self.assertEqual(coverage["largest_reported_delivery_drop_run"], 2)
+        self.assertNotIn("outside the output contract", json.dumps(result, allow_nan=False))
+
+    def test_resource_usage_can_report_complete_coverage_and_measured_zero(self):
+        self.create_resource_table()
+        for age in range(0, 3600, 60):
+            self.add_resource(age, average=0, peak=0, host=0, memory=0)
+        result = self.collect()["resource_usage"]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["gaps"], [])
+        self.assertEqual(result["coverage"]["app_cpu_sampled_seconds"], 3600)
+        self.assertEqual(result["coverage"]["app_cpu_unmeasured_seconds"], 0)
+        self.assertEqual(result["coverage"]["cadence_gap_count"], 0)
+        self.assertEqual(result["app_cpu_one_core_percent"]["sample_time_weighted_mean"], 0)
+        self.assertEqual(result["system_cpu_whole_machine_percent"]["mean_of_measured_minutes"], 0)
+        self.assertEqual(result["app_memory_physical_footprint_bytes"]["peak_sample"], 0)
+
+    def test_resource_usage_excludes_overlapping_and_boundary_cpu_but_keeps_memory_points(self):
+        self.create_resource_table()
+        self.add_resource(10, average=100, peak=120, host=50, memory=800)
+        self.add_resource(40, average=400, peak=800, host=90, memory=900)
+        self.add_resource(3590, average=300, peak=600, host=95, memory=1000)
+        result = self.collect()["resource_usage"]
+        self.assertEqual(result["coverage"]["app_cpu_sampled_seconds"], 60)
+        self.assertEqual(result["coverage"]["app_cpu_window_edge_rows"], 1)
+        self.assertEqual(result["coverage"]["app_cpu_overlap_rows"], 1)
+        self.assertEqual(result["coverage"]["system_cpu_window_edge_rows"], 1)
+        self.assertEqual(result["coverage"]["system_cpu_overlap_rows"], 1)
+        self.assertEqual(result["app_cpu_one_core_percent"]["peak_sample"], 120)
+        self.assertEqual(result["system_cpu_whole_machine_percent"]["peak_minute_mean"], 50)
+        self.assertEqual(result["app_memory_physical_footprint_bytes"]["point_readings"], 3)
+        self.assertEqual(result["app_memory_physical_footprint_bytes"]["peak_sample"], 1000)
+        self.assertIn("window_edge_aggregates", result["gaps"])
+        self.assertIn("overlapping_aggregates", result["gaps"])
+
+    def test_resource_usage_rejects_malformed_values_and_limits_bytes_and_rows(self):
+        self.create_resource_table()
+        self.add_resource(20, metadata="a sensitive syntax error")
+        self.add_resource(21, metadata="a sensitive oversized value" + "界" * 1400)
+        self.add_resource(22, metadata=sqlite3.Binary(b"private blob"))
+        self.add_resource(23, sampled=61)
+        self.add_resource(24, average=float("nan"))
+        self.add_resource(25, peak=1)
+        self.add_resource(26, host=101)
+        self.add_resource(27, memory=True)
+        self.add_resource(28, drops=-1)
+        self.add_resource(29, metadata=json.dumps({"timestamp": 0}))
+        self.add_resource(99)
+        result = self.collect()["resource_usage"]
+        self.assertEqual(result["coverage"]["malformed_metadata_rows"], 9)
+        self.assertEqual(result["coverage"]["oversized_metadata_rows"], 1)
+        self.assertEqual(result["coverage"]["valid_minute_aggregates"], 1)
+        self.assertEqual(result["coverage"]["latest_minute_age_seconds"], 99)
+        encoded = json.dumps(result, allow_nan=False)
+        for private in ("sensitive syntax", "sensitive oversized", "private blob", "private field"):
+            self.assertNotIn(private, encoded)
+
+        for age in (10, 11, 12):
+            self.add_resource(age)
+        with patch.object(health, "RESOURCE_ROW_LIMIT", 2):
+            result = self.collect()["resource_usage"]
+        self.assertEqual(result["coverage"]["rows_read"], 2)
+        self.assertEqual(result["coverage"]["valid_minute_aggregates"], 2)
+        self.assertEqual(result["coverage"]["latest_minute_age_seconds"], 10)
+        self.assertIn("row_limit", result["gaps"])
+
+    def test_resource_usage_is_optional_and_uses_the_required_index(self):
+        self.assertEqual(self.collect()["resource_usage"], {
+            "status": "unavailable", "gaps": ["telemetry_table_missing"],
+        })
+        self.create_resource_table()
+        result = self.collect()["resource_usage"]
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["coverage"]["app_cpu_unmeasured_seconds"], 3600)
+        self.assertIsNone(result["app_cpu_one_core_percent"]["sample_time_weighted_mean"])
+        with patch.object(health.sqlite3, "sqlite_version_info", (3, 42, 0)):
+            self.assertEqual(self.collect()["resource_usage"], {
+                "status": "unavailable", "gaps": ["telemetry_byte_limit_unavailable"],
+            })
+        with closing(sqlite3.connect(self.database)) as db, db:
+            detail = " ".join(row[3] for row in db.execute(
+                "EXPLAIN QUERY PLAN " + health.RESOURCE_QUERY,
+                dict.fromkeys(("hour", "now", "bytes", "limit"), 0),
+            ))
+            self.assertIn("SEARCH main.daily_metrics USING INDEX index_daily_metrics_on_type_timestamp", detail)
+            self.assertNotIn("TEMP B-TREE", detail)
+            db.execute("DROP INDEX index_daily_metrics_on_type_timestamp")
+            db.execute("CREATE INDEX index_daily_metrics_on_type_timestamp ON daily_metrics(timestamp, metricType)")
+        result = self.collect()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["resource_usage"], {
+            "status": "unavailable", "gaps": ["telemetry_index_unavailable"],
+        })
 
     def test_queries_require_intended_indexes_and_database_open_is_read_only(self):
         with closing(sqlite3.connect(self.database)) as db:
