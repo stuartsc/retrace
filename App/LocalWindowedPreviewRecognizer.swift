@@ -6,6 +6,7 @@ import Shared
 public struct LocalWindowedPreviewMetrics: Encodable, Sendable {
     public fileprivate(set) var quietWindows = 0
     public fileprivate(set) var speechLikeWindows = 0
+    public fileprivate(set) var onsetPreviews = 0
     public fileprivate(set) var supersededPendingWindows = 0
     public fileprivate(set) var admissionDeferred = 0
     public fileprivate(set) var inferenceStarted = 0
@@ -462,6 +463,26 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             await scheduler.livePreviewSpeechWindowArrived()
         }
 
+        // At most one speculative read on a new passage. Keep the untouched
+        // activity block for the normal cumulative revision and its saving
+        // grant. A speculative read never evicts work or supplies saved text.
+        func offerOnset(previousFrames: Int) {
+            let onsetFrames = 9_600 // 600 ms on the converted clock
+            guard passage == nil, previousFrames < onsetFrames, block.frames >= onsetFrames,
+                  windowFrames - block.frames >= 6_400, block.detectedSpeech,
+                  assemblyRevision == pressureRevision, !pausedForPressure, !Task.isCancelled,
+                  work.windows.isEmpty, !work.failed,
+                  !AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1).isProbablySilence
+            else { return }
+            var onset = block.slice(0..<block.frames)
+            if var prefix = quietTail {
+                prefix.pcm.append(onset.pcm)
+                onset = prefix
+            }
+            metrics.onsetPreviews += 1
+            _ = work.put(onset)
+        }
+
         func consume(_ block: Block) async {
             let activity = AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1)
             if activity.isProbablySilence {
@@ -539,6 +560,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 if scheduler != nil, block.detectSpeech(probeFrames: probeFrames) {
                     await notifyScheduler(block)
                 }
+                offerOnset(previousFrames: block.frames - take)
                 if block.frames == windowFrames {
                     await consume(block)
                     block = Block()

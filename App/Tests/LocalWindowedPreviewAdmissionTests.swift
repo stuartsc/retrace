@@ -5,6 +5,37 @@ import XCTest
 
 final class LocalWindowedPreviewAdmissionTests: XCTestCase {
     private let fixtureAdmission = NativeMutationFence()
+    func testOnsetIsLiveOnlyAndFullCadenceStillOwnsEveryOriginalSample() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let onset = expectation(description: "Words arrive before the rest of the first window")
+        let model = RecordingWindowModel { onset.fulfill() }
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let observed = expectation(description: "Only the complete passage is eligible for saving")
+        await recognizer.observeWindows { _, range, _, _ in
+            XCTAssertEqual(range, 12_800..<38_400)
+            observed.fulfill()
+            return nil
+        }
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let run = Task { try await recognizer.run(input: input.stream) { _ in } }
+        let identity = (UUID(), UUID(), Date())
+        let silence = packet(0, value: 0, ids: identity, frames: 19_200)
+        let leading = packet(19_200, value: 6_000, ids: identity, frames: 9_600)
+        let rest = packet(28_800, value: 4_500, ids: identity, frames: 9_600)
+        input.continuation.yield(silence)
+        input.continuation.yield(leading)
+        await fulfillment(of: [onset], timeout: 2)
+        input.continuation.yield(rest)
+        input.continuation.finish()
+        try await run.value
+        await fulfillment(of: [observed], timeout: 2)
+        let pcm = await model.windows.map(\.pcm)
+        let prefix = silence.audioData.suffix(6_400 * 2) + leading.audioData
+        XCTAssertEqual(pcm, [Data(prefix), Data(prefix) + rest.audioData])
+        await governor.close()
+    }
+
     func testRoomToneSkipsInferenceAndFourHundredMillisecondsReturnAtSpeechOnset() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0, lowPowerMode: true, systemAllowsProcessing: false))

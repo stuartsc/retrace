@@ -115,17 +115,28 @@ final class SustainedLivePreviewTests: XCTestCase {
             let generation = UUID(), micContinuity = UUID(), macContinuity = UUID(), origin = Date()
             let output = NativeMutationFence()
             let clock = ContinuousClock.now
+            let authoredStart = AudioCaptureClock.nowNanos()
             let length = try XCTUnwrap(tracks.values.map(\.count).max())
             var firstWords = [AudioSource: Duration]()
+            var latestFeedDelay: UInt64 = 0
             for offset in stride(from: 0, to: length, by: 480) {
                 try await Task.sleep(until: clock.advanced(by: .nanoseconds(min(offset + 480, length) * 62_500)), clock: .continuous)
                 for (source, samples) in tracks where offset < samples.count {
                     let end = min(offset + 480, samples.count), count = end - offset
                     let data = samples[offset..<end].withUnsafeBytes { Data($0) }
+                    let callback = AudioCaptureClock.nowNanos()
+                    let due = authoredStart + UInt64(end) * 62_500
+                    if firstWords[source] == nil, callback > due {
+                        latestFeedDelay = max(latestFeedDelay, callback - due)
+                    }
                     controller.input.offer(.init(timestamp: origin.addingTimeInterval(Double(offset) / 16_000),
                         audioData: data, duration: Double(count) / 16_000, source: source,
                         sampleIdentity: .init(recordingGeneration: generation, continuityID: source == .microphone ? micContinuity : macContinuity,
                             startSample: Int64(offset), sampleCount: Int64(count), sampleRate: 16_000, approximateOrigin: origin),
+                        clockAnchor: .init(sampleContinuousNanos: authoredStart + UInt64(offset) * 62_500,
+                            callbackContinuousNanos: callback, uncertaintyNanos: nil,
+                            nativePresentationValue: Int64(offset), nativePresentationTimescale: 16_000,
+                            nativeSampleRate: 16_000, nativeFrameCount: count),
                         systemAudioAdmission: source == .system ? output : nil))
                 }
                 let snapshot = await controller.snapshot()
@@ -134,7 +145,16 @@ final class SustainedLivePreviewTests: XCTestCase {
                 }
             }
             let snapshot = await controller.snapshot()
+            let traces = await controller.measuredTraces()
             for (source, reference) in references {
+                let trace = try XCTUnwrap(traces.first { $0.source == source })
+                let timing = try XCTUnwrap(trace.timing)
+                let append = try XCTUnwrap(timing.appendContinuousNanos)
+                XCTAssertNil(trace.drawContinuousNanos, "A headless test cannot claim visible UI timing")
+                XCTAssertEqual(timing.tapContinuousNanos, authoredStart)
+                XCTAssertGreaterThanOrEqual(append, authoredStart)
+                XCTAssertGreaterThanOrEqual(timing.partialContinuousNanos, append)
+                print("AUTHORED_TIMING source=\(source.rawValue) append_ms=\((append &- authoredStart) / 1_000_000) inference_ms=\((timing.partialContinuousNanos &- append) / 1_000_000) max_feed_late_ms=\(latestFeedDelay / 1_000_000)")
                 let spans = try XCTUnwrap(snapshot.sources[source]?.spans)
                 let words = spans.map(\.text).joined(separator: " ").lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
                 let expected = reference.lowercased().split { !$0.isLetter }.map(String.init)
