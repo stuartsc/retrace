@@ -520,14 +520,22 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         if kind == .freshOCR && (cpuOnly || environment.heldBackByHeat) && monotonicNow() < nextFreshOCRAdmission { return false }
         if kind?.isFresh == true { return true }
         if let kind, kind.isPacedTranscription {
-            return !enforceTranscriptionRest || quietWindowAvailable ||
-                monotonicNow() >= nextTranscriptionAdmission(for: kind)
+            return !enforceTranscriptionRest || !pacedRestActive(for: kind)
         }
         return environment.idleSeconds.isFinite && environment.idleSeconds >= 300 &&
             environment.systemAllowsProcessing && (scheduler?.allowsProcessing ?? true)
     }
 
     private var isInteracting: Bool { environment.idleSeconds.isFinite && environment.idleSeconds < 300 }
+
+    public func isRestingPacedTranscription(_ kind: BackgroundProcessingKind) async -> Bool {
+        kind.isPacedTranscription && !processNow && !BackgroundProcessingContext.explicitRequest &&
+            pacedRestActive(for: kind)
+    }
+
+    private func pacedRestActive(for kind: BackgroundProcessingKind) -> Bool {
+        !quietWindowAvailable && monotonicNow() < nextTranscriptionAdmission(for: kind)
+    }
 
     private var isRestingAfterFreshTranscription: Bool {
         guard isInteracting, resourcePolicy.reason == .cpuBudget,
