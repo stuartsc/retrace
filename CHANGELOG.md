@@ -6,6 +6,9 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 30 December 2026
 
+- Check for a final voice the companion worker heard but left out of its transcript. Two short reads must agree on the wording and location before it proposes the missing reply. Retain the full-window result if an optional read fails. A later retry cannot trade the end of a conversation for extra words earlier in the file.
+- Check each separated reply before carrying a suggested name or linked speaker across a pause. Short responses without enough clean audio stay unlinked. Existing saved results and the recorder’s separate choice of displayed text remain unchanged.
+
 - Keep the current live sentence when a longer reading returns only a sound label, punctuation or a decoder error. Exclude those results from saved preview excerpts while allowing spoken corrections.
 - Give very quiet speech an earlier transcription turn when a saved recording contains changing voice pitches. Keep quiet recordings available for catch-up, including after a restart.
 - Give the Mac a break between costly transcription jobs for recently saved audio when the app is above its CPU budget during use. Keep recording and live words independent of the pause.

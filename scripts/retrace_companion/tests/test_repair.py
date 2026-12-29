@@ -1,5 +1,13 @@
+from copy import deepcopy
 import unittest
-from retrace_companion.repair import needs_repair, accept_repair, review_reasons
+
+from retrace_companion.repair import (
+    accept_repair,
+    missing_tail,
+    needs_repair,
+    restore_tail,
+    review_reasons,
+)
 
 
 class RepairTests(unittest.TestCase):
@@ -26,6 +34,25 @@ class RepairTests(unittest.TestCase):
                 -0.1,
             )
         )
+
+    def test_higher_average_confidence_cannot_erase_a_recovered_reply(self):
+        prefix = "Please update the files before the afternoon distribution and send us confirmation"
+        settled = {"text": prefix + ". That sounds fine.", "unplacedWords": 0}
+        for shortened in (prefix, prefix + ". ... ... ...", prefix + ". That sounds."):
+            self.assertFalse(accept_repair(settled, {"text": shortened}, -1.4, -0.1))
+
+    def test_earlier_insertions_do_not_compensate_for_losing_a_reply(self):
+        before = "Please update the files before afternoon distribution. That sounds fine."
+        after = "Please update the archived project files before final afternoon distribution."
+        self.assertFalse(accept_repair({"text": before}, {"text": after}, -1.4, -0.2))
+        # Even identical words earlier in the recording cannot replace a later turn.
+        a = {"text": "Good morning. Good morning.", "words": [
+            {"text": w, "start": float(i), "end": i + .5}
+            for i, w in zip((0, 1, 7, 8), ("Good", "morning.", "Good", "morning."))]}
+        b = {"text": "Good morning. Lovely morning.", "words": [
+            {"text": w, "start": float(i), "end": i + .5}
+            for i, w in enumerate(("Good", "morning.", "Lovely", "morning."))]}
+        self.assertFalse(accept_repair(a, b, -1.4, -0.2))
 
     def test_targeted_disagreement_and_overlap_preserve_critical_words(self):
         quality = {
@@ -74,3 +101,228 @@ class RepairTests(unittest.TestCase):
             self.assertFalse(accept_repair({"text": old, "unplacedWords": 1}, {"text": changed, "unplacedWords": 0}, -.6, -.1))
         self.assertFalse(accept_repair({"text":"release the parcel", "unplacedWords": 1},
                                        {"text":"release the marble", "unplacedWords": 0}, -.2, -2))
+
+
+class TailRepairTests(unittest.TestCase):
+    duration = 10.0
+
+    def setUp(self):
+        self.original = self.reading(
+            ("Good", 1.15, 1.47, 0.98),
+            ("morning,", 1.48, 2.16, 0.98),
+            ("everyone.", 2.75, 3.74, 0.99),
+        )
+        self.original["turns"] = [
+            {"cluster": "A", "start": 1.14, "end": 3.95},
+            {"cluster": "B", "start": 6.11, "end": 9.43},
+        ]
+        tail = self.reading(
+            ("Next", 6.01, 6.37, 0.78),
+            ("league", 6.37, 6.61, 0.98),
+            ("matches,", 6.61, 6.99, 0.99),
+            ("Motherwell,", 7.23, 7.87, 0.94),
+            ("Dundee", 8.01, 8.61, 0.998),
+            ("United.", 8.61, 8.93, 0.97),
+        )
+        self.readings = [tail, deepcopy(tail)]
+
+    @staticmethod
+    def reading(*words):
+        return {
+            "text": " ".join(word[0] for word in words),
+            "language": "en",
+            "words": [
+                {"text": text, "start": start, "end": end, "asrProbability": probability}
+                for text, start, end, probability in words
+            ],
+            "unplacedWords": 0,
+        }
+
+    def assert_rejected(self, readings):
+        self.assertIs(restore_tail(self.original, self.duration, readings), self.original)
+
+    def test_recovers_an_isolated_trailing_turn_and_preserves_original_words(self):
+        self.assertEqual(missing_tail(self.original, self.duration), (6.11, 9.43))
+        original_snapshot = deepcopy(self.original)
+
+        restored = restore_tail(self.original, self.duration, self.readings)
+
+        self.assertIsNot(restored, self.original)
+        self.assertEqual(
+            restored["text"], original_snapshot["text"] + " " + self.readings[0]["text"]
+        )
+        self.assertEqual(restored["words"], original_snapshot["words"] + self.readings[0]["words"])
+        self.assertIs(restored["turns"], self.original["turns"])
+        self.assertEqual(restored["unplacedWords"], 0)
+        self.assertEqual(self.original, original_snapshot)
+
+    def test_requires_two_agreeing_reads(self):
+        conflicting = deepcopy(self.readings[1])
+        conflicting["text"] = conflicting["text"].replace("Motherwell", "Aberdeen")
+        conflicting["words"][3]["text"] = "Aberdeen,"
+        self.assert_rejected(self.readings[:1])
+        self.assert_rejected([self.readings[0], conflicting])
+
+    def test_uncorroborated_text_repetition_and_missing_timings_stay_out(self):
+        for extra in ["", "Thank you for watching.", "Next league matches."]:
+            reading = deepcopy(self.readings[0])
+            reading["text"] += extra
+            if not extra:
+                reading["unplacedWords"] = 1
+            self.assert_rejected([reading, deepcopy(reading)])
+        self.original["text"] = self.readings[0]["text"]
+        self.original["words"] = [
+            dict(w, start=w["start"] - 5, end=w["end"] - 5) for w in self.readings[0]["words"]
+        ]
+        self.assert_rejected(self.readings)
+
+    def test_consensus_needs_word_evidence_from_both_reads(self):
+        second = self.readings[1]
+        second["words"][1]["asrProbability"] = 0.48
+        self.assert_rejected(self.readings)
+        for reading in self.readings:
+            reading["words"][1]["asrProbability"] = 0.59
+        self.assert_rejected(self.readings)
+
+    def test_word_evidence_cannot_insert_protected_text_hidden_from_the_summary(self):
+        for spelling in ("$Next", "[Next]", "Next*", "Next\n"):
+            with self.subTest(spelling=spelling):
+                for reading in self.readings:
+                    reading["words"][0]["text"] = spelling
+                self.assert_rejected(self.readings)
+
+    def test_short_recovered_turn_cannot_borrow_an_earlier_voice_or_name(self):
+        from audio_worker.speakers import align_words
+
+        for turn in self.original["turns"]:
+            turn.update(cluster="A", personID="p", candidateName="Authored example", score=0.9)
+        self.original["turns"][1].update(start=8.62, end=9.97)
+        partial = self.reading(
+            ("Next", 8.50, 8.90, .78),
+            ("league", 8.90, 9.12, .58),
+            ("matches.", 9.12, 9.46, .98),
+        )
+        wider = deepcopy(partial)
+        wider["words"][0]["start"] = 8.37
+        wider["words"][1]["asrProbability"] = .69
+        recovered = restore_tail(self.original, self.duration, [partial, wider])
+        self.assertEqual(recovered["words"], self.original["words"] + partial["words"])
+        rows = align_words(recovered["words"], recovered["turns"], job_id="a" * 64,
+                           continuity={"A": {"continuitySpeakerID": "c" * 64, "continuitySpeakerLabel": "Speaker A"}})
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["personID"], "p")
+        self.assertEqual(rows[0]["continuitySpeakerID"], "c" * 64)
+        self.assertEqual(rows[1]["speakerLabel"], "Unknown speaker")
+        self.assertIsNone(rows[1]["personID"])
+        self.assertNotIn("continuitySpeakerID", rows[1])
+        self.assertEqual(len(self.original["turns"]), 2)
+
+    def test_an_earlier_missed_turn_or_unrelated_language_is_not_a_tail(self):
+        self.original["turns"].insert(1, {"cluster": "A", "start": 4.2, "end": 5.8})
+        self.assertIsNone(missing_tail(self.original, self.duration))
+        self.original["turns"].pop(1)
+        self.original["language"] = "de"
+        self.assertIsNone(missing_tail(self.original, self.duration))
+
+    def test_missing_turn_is_recovered_before_quality_is_sealed_or_requests_review(self):
+        import json
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from audio_worker.contract import Job, MediaRange, validate_result
+        from audio_worker.readiness import HERE
+        from retrace_companion.worker import Processor
+
+        job = Job("b" * 64, "c" * 32, "microphone", 0, 1_700_000_000_000,
+                  (MediaRange("c" * 64, 12, 0, 160000, 1_700_000_000_000, "d" * 64),),
+                  recording_generation="d" * 32, continuity_id="e" * 32, start_sample=0)
+        self.original.update(processingSeconds=0.01, voiceReferenceCount=0)
+        processor = Processor(Path("."), None)
+        reassess = Mock(return_value=self.readings)
+        processor.audio = SimpleNamespace(
+            transcribe=lambda *_: deepcopy(self.original),
+            last_average_logprob=-0.11, read_tail=reassess,
+            pins=json.loads((HERE / "runtime-pins.json").read_bytes()),
+        )
+        result = processor.quality(job, "authored")
+        reassess.assert_called_once_with("authored", 10.0, (6.11, 9.43))
+        self.assertEqual(result["text"], self.original["text"] + " " + self.readings[0]["text"])
+        self.assertEqual(result["reviewReasons"], [])
+        self.assertEqual(len(result["segments"]), 2)
+        self.assertEqual(result["segments"][-1]["speakerLabel"], "Speaker B")
+        validate_result(result, job)
+        reassess.return_value = []
+        retained = processor.quality(job, "authored")
+        self.assertEqual(retained["text"], self.original["text"])
+        self.assertIn("disagreement", retained["reviewReasons"])
+        validate_result(retained, job)
+        reassess.side_effect = RuntimeError("optional crop failed")
+        failed = processor.quality(job, "authored")
+        self.assertEqual(failed["text"], self.original["text"])
+        self.assertIn("disagreement", failed["reviewReasons"])
+        validate_result(failed, job)
+        for exception in (TimeoutError, InterruptedError):
+            reassess.side_effect = exception()
+            with self.assertRaises(exception):
+                processor.quality(job, "authored")
+        reassess.reset_mock(side_effect=True)
+        self.original["turns"].pop()
+        processor.quality(job, "authored")
+        reassess.assert_not_called()
+
+    def test_rejects_new_protected_terms_even_when_the_reads_agree(self):
+        for protected_term in ("12", "not"):
+            with self.subTest(protected_term=protected_term):
+                reading = deepcopy(self.readings[0])
+                reading["text"] = reading["text"].replace("league", protected_term)
+                reading["words"][1]["text"] = protected_term
+                self.assert_rejected([reading, deepcopy(reading)])
+
+    def test_rejects_weak_invalid_untimed_or_out_of_range_words(self):
+        for field, value in (
+            ("asrProbability", 0.22),
+            ("asrProbability", float("nan")),
+            ("asrProbability", 1.1),
+            ("end", 10.01),
+            ("end", 5.99),
+            ("start", None),
+        ):
+            with self.subTest(field=field, value=value):
+                reading = deepcopy(self.readings[1])
+                reading["words"][0][field] = value
+                self.assert_rejected([self.readings[0], reading])
+
+    def test_rejects_agreement_when_read_timestamps_drift(self):
+        shifted = deepcopy(self.readings[1])
+        for word in shifted["words"]:
+            word["start"] += 0.4
+            word["end"] += 0.4
+        self.assert_rejected([self.readings[0], shifted])
+
+    def test_rejects_results_with_preexisting_unplaced_words(self):
+        self.original["unplacedWords"] = 1
+        self.assertIsNone(missing_tail(self.original, self.duration))
+        self.assert_rejected(self.readings)
+
+    def test_rejects_overlapping_voices(self):
+        self.original["turns"].append({"cluster": "A", "start": 7.6, "end": 8.15})
+        self.assertIsNone(missing_tail(self.original, self.duration))
+        self.assert_rejected(self.readings)
+
+    def test_does_not_duplicate_final_speech_already_covered(self):
+        self.original["text"] += " " + self.readings[0]["text"]
+        self.original["words"].extend(self.readings[0]["words"])
+        self.assertIsNone(missing_tail(self.original, self.duration))
+        self.assert_rejected(self.readings)
+
+    def test_ignores_a_short_isolated_event(self):
+        self.original["turns"][1]["end"] = 7.31
+        self.assertIsNone(missing_tail(self.original, self.duration))
+        self.assert_rejected(self.readings)
+
+    def test_requires_useful_words_in_original_and_repeat_reads(self):
+        empty_reading = self.reading()
+        self.assert_rejected([empty_reading, deepcopy(empty_reading)])
+        self.original.update(empty_reading)
+        self.assertIsNone(missing_tail(self.original, self.duration))
+        self.assert_rejected(self.readings)

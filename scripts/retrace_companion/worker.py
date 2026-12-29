@@ -110,6 +110,9 @@ class Processor:
         return result
 
     def cache(self, stage):
+        # The key identifies the immutable job/baseline contract. Keep the
+        # v5 namespace so an outstanding repair still resolves the exact
+        # quality evidence it was issued against. Only uncached jobs change.
         recipe = hashlib.sha256(encode({
             "stage": stage,
             "recipe": "mlx-large-v3-pyannote-exclusive-voices-v5-exact-quality",
@@ -132,12 +135,32 @@ class Processor:
         return baseline
 
     def quality(self, parsed, wav):
-        from .repair import review_reasons
+        from .repair import missing_tail, restore_tail, review_reasons
 
         started = time.monotonic()
-        prepared = self.audio.transcribe(wav, parsed.sample_count / 16000)
+        duration = parsed.sample_count / 16000
+        prepared = self.audio.transcribe(wav, duration)
         score = getattr(self.audio, "last_average_logprob", None)
+        # A confident first sentence can hide an entirely undecoded last turn.
+        # Check it before sealing the quality result. The two bounded crops stay
+        # inside this job's lease, with the original audio and speaker map.
+        gap = missing_tail(prepared, duration)
+        unresolved = False
+        if gap:
+            try:
+                readings = self.audio.read_tail(wav, duration, gap)
+            except (TimeoutError, InterruptedError, JobError):
+                raise
+            except (OSError, RuntimeError, ValueError):
+                # The optional crops failed. Keep the valid full-window
+                # reading and ask for a separate, leased review instead.
+                readings = []
+            recovered = restore_tail(prepared, duration, readings)
+            unresolved = recovered is prepared
+            prepared = dict(recovered, processingSeconds=time.monotonic() - started)
         reasons = review_reasons(prepared, score, faint=getattr(self.audio, "last_faint", False))
+        if unresolved:
+            reasons.append("disagreement")
         observations = {
             label: (lo + parsed.start_sample, hi + parsed.start_sample, vector)
             for label, (lo, hi, vector) in getattr(self.audio, "clean_embeddings", {}).items()
@@ -220,7 +243,7 @@ class Processor:
                 raise CompanionError("repair_baseline_mismatch")
         else:
             proof = quality_evidence_sha256(result)
-            if preview_disagrees(preview, result["text"]):
+            if "disagreement" not in reasons and preview_disagrees(preview, result["text"]):
                 reasons.append("disagreement")
         return {
             "reviewReasons": reasons,

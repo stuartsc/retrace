@@ -15,12 +15,13 @@ import math
 import os
 import sys
 import time
+import wave
 from functools import cached_property
 from numbers import Real
 from pathlib import Path
 from typing import Any
 
-from .contract import JobError
+from .contract import RATE, JobError
 from .runtime import configure_torch_runtime
 from .speaker_continuity import clean_clips, display_letters, unit
 
@@ -128,6 +129,57 @@ def speaker_suggestion(match: Any) -> dict[str, Any]:
     }
 
 
+def _separate_replies(activity):
+    """Don't let a short reply inherit a distant speaker's voice sample."""
+    # A reading break can be short enough for a single onscreen sentence yet
+    # still separate two voices. Join only physically contiguous intervals here.
+    reserved = {label for _, _, label in activity}
+    available = (s for s in map(display_letters, range(32)) if s not in reserved)
+    last = {}
+    origins = {}
+    separated = []
+    for start, end, label in sorted(activity):
+        previous = last.get(label)
+        if previous is None:
+            part = label
+        elif start <= previous[0]:
+            part = previous[1]
+        else:
+            part = next(available, None)
+            if part is None:
+                # Retain overlap evidence within the wire limit. There isn't
+                # room to identify each reply separately, so make no links.
+                return activity, {}
+        last[label] = (max(end, previous[0]) if previous else end, part)
+        origins[part] = label
+        separated.append((start, end, part))
+    return separated, origins
+
+
+def _corroborated_replies(origins, embeddings):
+    """Rejoin portions of one diariser label only with independent voice evidence."""
+    primary = {}
+    for part, (lo, hi, _) in embeddings.items():
+        label = origins[part]
+        if label not in primary or hi - lo > primary[label][0]:
+            primary[label] = (hi - lo, part)
+    links = {}
+    for part, (_, _, vector) in embeddings.items():
+        label = origins[part]
+        main = primary[label][1]
+        if part == main:
+            continue
+        # Match the cross-window confidence floor and separation margin.
+        def similarity(other):
+            return sum(a * b for a, b in zip(vector, embeddings[other][2]))
+
+        score = similarity(main)
+        other = max((similarity(key) for key in embeddings if origins[key] != label), default=-1)
+        if score >= 0.85 and score - other >= 0.12:
+            links[part] = main
+    return links
+
+
 def timed_words(result: Any, duration: float) -> tuple[list[dict[str, Any]], int]:
     """Preserve the full transcript separately when ASR omits exact word timing."""
     if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
@@ -161,6 +213,21 @@ def timed_words(result: Any, duration: float) -> tuple[list[dict[str, Any]], int
             if len(words) > 4096:
                 raise JobError("alignment_limit")
     return words, unplaced
+
+
+def _read_repair_pcm(wav: Path, duration: float) -> bytes:
+    with wave.open(str(wav), "rb") as reader:
+        count = reader.getnframes()
+        if (
+            reader.getparams()[:3] != (1, 2, RATE)
+            or count != round(duration * RATE)
+            or not 0 < count <= 60 * RATE
+        ):
+            raise JobError("invalid_repair_pcm")
+        pcm = reader.readframes(count)
+    if len(pcm) != count * 2:
+        raise JobError("invalid_repair_pcm")
+    return pcm
 
 
 class OutlookBackend:
@@ -221,18 +288,10 @@ class OutlookBackend:
         """One ASR-only retry on conservatively normalised PCM; reuse existing speaker turns."""
         import mlx_whisper
         import numpy as np
-        import wave
 
         # The worker's own decoder creates signed, 16-bit mono PCM. Repair does
         # not need a diarizer, a torch waveform, or access to a voice library.
-        with wave.open(str(wav), "rb") as reader:
-            count = reader.getnframes()
-            if (reader.getparams()[:3] != (1, 2, 16000) or count != round(duration * 16000)
-                    or not 0 < count <= 960000):
-                raise JobError("invalid_repair_pcm")
-            pcm = reader.readframes(count)
-        if len(pcm) != count * 2:
-            raise JobError("invalid_repair_pcm")
+        pcm = _read_repair_pcm(wav, duration)
         samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         rms = float(np.sqrt(np.mean(samples**2)))
         # With no isolated playback reference in the job, amplification is only
@@ -273,6 +332,78 @@ class OutlookBackend:
             - started,
         )
         return candidate, self.average_logprob(value)
+
+    def read_tail(
+        self, wav: Path, duration: float, span: tuple[float, float]
+    ) -> list[dict[str, Any]]:
+        """Read confirmed trailing speech twice using real context and in-memory padding."""
+        speech_start, speech_end = span
+        bounds = (duration, speech_start, speech_end)
+        if (
+            not all(isinstance(value, Real) and not isinstance(value, bool) for value in bounds)
+            or not 0 <= speech_start < speech_end <= duration <= 60
+            or not 1.25 <= speech_end - speech_start <= 8.0
+        ):
+            return []
+        try:
+            pcm = _read_repair_pcm(wav, duration)
+        except (EOFError, wave.Error, JobError):
+            return []
+
+        import mlx_whisper
+        import numpy as np
+
+        original = np.frombuffer(pcm, dtype="<i2")
+        if speech_end > len(original) / RATE:
+            return []
+        speech_first = math.floor(speech_start * RATE)
+        speech_last = math.ceil(speech_end * RATE)
+        # Only the detected interval can justify a second reading. A word in
+        # the preceding context must not turn digital silence into a reply.
+        if not np.any(original[speech_first:speech_last]):
+            return []
+        model = model_snapshot(self.pins, self.cache, "mlx-community/whisper-large-v3-mlx")
+        readings = []
+        for context_ms, padding_ms in ((120, 400), (250, 1000)):
+            context = context_ms * RATE // 1000
+            padding = padding_ms * RATE // 1000
+            first = max(0, speech_first - context)
+            last = min(len(original), speech_last + context)
+            samples = original[first:last].astype(np.float32) / 32768.0
+            analysis = np.pad(samples, (0, padding))
+            value = mlx_whisper.transcribe(
+                analysis,
+                path_or_hf_repo=str(model),
+                language="en",
+                task="transcribe",
+                verbose=None,
+                word_timestamps=True,
+                condition_on_previous_text=False,
+                temperature=0.0,
+                hallucination_silence_threshold=2.0,
+            )
+            text = value.get("text") if isinstance(value, dict) else None
+            if not isinstance(text, str) or len(text.encode("utf-8")) > 128 * 1024:
+                return []
+            try:
+                words, unplaced = timed_words(value, len(analysis) / RATE)
+            except JobError:
+                return []
+            placed = []
+            # Trailing zeroes help recognition but cannot support published word times.
+            real_duration = (last - first) / RATE
+            for word in words:
+                if word["end"] > real_duration:
+                    unplaced += 1
+                    continue
+                word["start"] = (first + word["start"] * RATE) / RATE
+                word["end"] = (first + word["end"] * RATE) / RATE
+                placed.append(word)
+            readings.append({
+                "text": text.strip(), "language": value.get("language"),
+                "words": placed, "unplacedWords": unplaced,
+            })
+        return readings
 
     @staticmethod
     def average_logprob(value):
@@ -360,7 +491,8 @@ class OutlookBackend:
                 activity.append((start, end, letters[label]))
         rms = float(waveform.square().mean().sqrt())
         self.last_faint = 0 < rms < 0.006
-        clips = clean_clips(activity, waveform.shape[-1])
+        activity, origins = _separate_replies(activity)
+        clips = clean_clips(activity, waveform.shape[-1]) if origins else {}
         self.clean_embeddings = {}
         matches = {}
         for cluster, (lo, hi) in clips.items():
@@ -375,6 +507,10 @@ class OutlookBackend:
                 continue
             normalized = unit(vector[0].tolist())
             self.clean_embeddings[cluster] = (lo, hi, normalized)
+        links = _corroborated_replies(origins, self.clean_embeddings)
+        for duplicate in links:
+            del self.clean_embeddings[duplicate]
+        for cluster, (_, _, normalized) in self.clean_embeddings.items():
             matches[cluster] = speaker_suggestion(
                 self.voices.match_embedding(
                     np.asarray(normalized, dtype="float32"), library=self.library
@@ -382,6 +518,7 @@ class OutlookBackend:
             )
         turns = []
         for start, end, cluster in activity:
+            cluster = links.get(cluster, cluster)
             turns.append(
                 {
                     "start": start,

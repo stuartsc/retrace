@@ -4,6 +4,7 @@ import unittest
 import json
 import tempfile
 import sys
+import wave
 from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
@@ -20,6 +21,107 @@ from audio_worker.outlook_backend import (
 
 
 class BackendContractTests(unittest.TestCase):
+    @contextmanager
+    def tail_recording(self, results, *, channels=1, width=2, rate=16000):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("requires NumPy from the audio worker runtime")
+        recordings = np.arange(4 * 16000, dtype="<i2")
+        with tempfile.TemporaryDirectory() as temporary:
+            wav = Path(temporary) / "fixture.wav"
+            with wave.open(str(wav), "wb") as writer:
+                writer.setparams((channels, width, rate, 0, "NONE", "not compressed"))
+                writer.writeframes(recordings.tobytes())
+            backend = object.__new__(OutlookBackend)
+            backend.pins, backend.cache = {}, Path(".")
+            mock_asr = Mock(side_effect=results)
+            with (
+                patch.dict(sys.modules, {"mlx_whisper": SimpleNamespace(transcribe=mock_asr)}),
+                patch("audio_worker.outlook_backend.model_snapshot", return_value=Path("pinned-model")),
+            ):
+                yield backend, wav, mock_asr, recordings
+
+    def test_tail_reads_two_unamplified_crops_on_the_original_clock(self):
+        results = [
+            {"text": " Approved.", "language": "en", "segments": [{"words": [
+                {"word": " Approved.", "start": start, "end": end, "probability": 0.93}
+            ]}]}
+            for start, end in ((0.0, 1.37), (0.13, 1.50))
+        ]
+        with self.tail_recording(results) as (backend, wav, mock_asr, pcm):
+            import numpy as np
+
+            backend.permit_repair_gain = True
+            readings = backend.read_tail(wav, 4.0, (2.0, 3.5))
+            self.assertEqual(len(readings), 2)
+            for reading in readings:
+                self.assertEqual(reading["text"], "Approved.")
+                self.assertEqual(reading["language"], "en")
+                self.assertEqual(reading["unplacedWords"], 0)
+                self.assertEqual(len(reading["words"]), 1)
+                word = reading["words"][0]
+                self.assertEqual(word["text"], " Approved.")
+                self.assertAlmostEqual(word["start"], 1.88)
+                self.assertAlmostEqual(word["end"], 3.25)
+                self.assertEqual(word["asrProbability"], 0.93)
+
+            expected_crops = ((30080, 57920, 6400), (28000, 60000, 16000))
+            for call, (first, last, pad) in zip(mock_asr.call_args_list, expected_crops, strict=True):
+                samples, = call.args
+                np.testing.assert_array_equal(samples[:last - first], pcm[first:last].astype(np.float32) / 32768)
+                np.testing.assert_array_equal(samples[last - first:], np.zeros(pad, dtype=np.float32))
+                self.assertEqual(call.kwargs, {
+                    "path_or_hf_repo": "pinned-model", "task": "transcribe", "language": "en",
+                    "verbose": None, "word_timestamps": True, "condition_on_previous_text": False,
+                    "temperature": 0.0, "hallucination_silence_threshold": 2.0,
+                })
+
+    def test_tail_discards_words_crossing_or_wholly_in_padding_without_clamping(self):
+        results = [
+            {"text": "Real crossing padded", "language": "en", "segments": [{"words": [
+                {"word": "Real", "start": 0.3, "end": 0.5},
+                {"word": " crossing", "start": real_end - 0.05, "end": real_end + 0.05},
+                {"word": " padded", "start": real_end + 0.05, "end": real_end + 0.25},
+            ]}]}
+            for real_end in (1.62, 1.75)
+        ]
+        with self.tail_recording(results) as (backend, wav, mock_asr, _):
+            readings = backend.read_tail(wav, 4.0, (2.5, 4.0))
+            for reading in readings:
+                self.assertEqual([word["text"] for word in reading["words"]], ["Real"])
+                self.assertEqual(reading["unplacedWords"], 2)
+            self.assertEqual([len(call.args[0]) for call in mock_asr.call_args_list], [32320, 44000])
+
+    def test_tail_skips_invalid_spans_and_rejects_incompatible_pcm(self):
+        with self.tail_recording([]) as (backend, wav, mock_asr, _):
+            for duration, span in ((4.0, (2.8, 4.0)), (4.0, (2.0, 4.1)), (4.0, (float("nan"), 4.0)),
+                                   (4.1, (2.0, 4.0)), (61.0, (2.0, 4.0)), (60.0, (2.0, 10.1))):
+                with self.subTest(duration=duration, span=span):
+                    self.assertEqual(backend.read_tail(wav, duration, span), [])
+            mock_asr.assert_not_called()
+        for pcm in ({"channels": 2}, {"width": 1}, {"rate": 8000}):
+            with self.subTest(pcm=pcm), self.tail_recording([], **pcm) as (backend, wav, mock_asr, _):
+                self.assertEqual(backend.read_tail(wav, 4.0, (2.0, 4.0)), [])
+                mock_asr.assert_not_called()
+
+    def test_misclassified_silent_tail_cannot_borrow_the_sound_in_its_lookback(self):
+        with self.tail_recording([]) as (backend, wav, mock_asr, pcm):
+            pcm[32000:] = 0
+            with wave.open(str(wav), "wb") as writer:
+                writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                writer.writeframes(pcm.tobytes())
+            self.assertEqual(backend.read_tail(wav, 4.0, (2.0, 4.0)), [])
+            mock_asr.assert_not_called()
+
+    def test_tail_rejects_malformed_model_output_and_propagates_inference_failures(self):
+        malformed = {"text": "Unusable", "language": "en", "segments": [{}]}
+        failure = RuntimeError("authored inference failure")
+        with self.tail_recording([malformed, failure]) as (backend, wav, _, _):
+            self.assertEqual(backend.read_tail(wav, 4.0, (2.0, 4.0)), [])
+            with self.assertRaisesRegex(RuntimeError, "authored inference failure"):
+                backend.read_tail(wav, 4.0, (2.0, 4.0))
+
     @contextmanager
     def decoded_recording(self, turns, frames=171707):
         try:
@@ -47,6 +149,49 @@ class BackendContractTests(unittest.TestCase):
             patch("audio_worker.outlook_backend.model_snapshot", return_value=Path(".")),
         ):
             yield backend
+
+    def test_clipped_responses_cannot_take_the_middle_speakers_suggestion_or_link(self):
+        spans = [(0.031, 0.925, "a"), (3.811, 6.882, "a"), (8.907, 9.97, "a")]
+        with self.decoded_recording(spans, 160000) as backend:
+            result = backend.transcribe(Path("fixture.wav"), 10.0)
+            turns = result["turns"]
+            self.assertEqual([(t["start"], t["end"]) for t in turns], [s[:2] for s in spans])
+            self.assertEqual([t["candidateName"] for t in turns], [None, "Fixture voice", None])
+            self.assertEqual(len({t["cluster"] for t in turns}), 3)
+            self.assertEqual(set(backend.clean_embeddings), {turns[1]["cluster"]})
+            self.assertEqual(backend.pipeline._embedding.call_count, 1)
+
+    def test_natural_pause_is_not_acoustic_evidence_for_a_short_reply(self):
+        for gap in (0.05, 0.5, 0.8):
+            with self.subTest(gap=gap), self.decoded_recording(
+                    [(0.1, 2.8, "a"), (2.8 + gap, 3.8 + gap, "a")]) as backend:
+                a, b = backend.transcribe(Path("fixture.wav"), 10.0)["turns"]
+                self.assertNotEqual(a["cluster"], b["cluster"])
+                self.assertIsNone(b["candidateName"])
+                self.assertNotIn(b["cluster"], backend.clean_embeddings)
+
+    def test_separated_long_responses_must_support_the_same_voice_independently(self):
+        spans = [(0.031, 1.82, "a"), (3.592, 7.169, "a")]
+        for same in (True, False):
+            with self.subTest(same=same), self.decoded_recording(spans, 160000) as backend:
+                import numpy as np
+
+                x, y = np.eye(2, 256, dtype="float32")
+                backend.pipeline._embedding.side_effect = [x[None], (x if same else y)[None]]
+                turns = backend.transcribe(Path("fixture.wav"), 10.0)["turns"]
+                self.assertEqual(len(turns), 2)
+                self.assertEqual(turns[0]["cluster"] == turns[1]["cluster"], same)
+                self.assertEqual(len(backend.clean_embeddings), 1 if same else 2)
+                self.assertEqual(backend.pipeline._embedding.call_count, 2)
+
+    def test_pathological_fragmentation_cannot_exceed_the_wire_limit_or_authorise_a_name(self):
+        spans = [(0.1, 1.8, "a")] + [(2.8+i, 2.9+i, "a") for i in range(32)]
+        with self.decoded_recording(spans, 560000) as backend:
+            turns = backend.transcribe(Path("fixture.wav"), 35.0)["turns"]
+            self.assertEqual(len(turns), 33)
+            self.assertLessEqual(len({t["cluster"] for t in turns}), 32)
+            self.assertTrue(all(t["candidateName"] is None for t in turns))
+            self.assertFalse(backend.clean_embeddings)
 
     def test_wholly_padded_turns_leave_real_turn_timing_and_recognised_words_intact(self):
         real = (0.03096875, 10.72971875)
