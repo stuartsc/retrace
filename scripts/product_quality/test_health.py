@@ -381,11 +381,26 @@ class HealthTests(unittest.TestCase):
     def test_saved_word_counts_match_conversation_placeholders_and_non_latin_speech(self):
         for index, text in enumerate([" [Hallucination] ", "[_TT_500]", "…?!", "\u2003\u3000",
                                       "[SiLence]", "[NO AUDIO]", "[_tt_12.3]", "你好", "7",
-                                      "[not blank]", "a" * 33_000]):
+                                      "[not blank]", "a" * 33_000, " [ MuSiC\u200b ] ", "(water running)",
+                                      "[Music].", "[Music] 你好", "(sighs) I agree.",
+                                      "[music] [applause]"]):
             self.add(30, text=text, batch=f"batch-{index}")
         snapshot = self.collect()
-        self.assertEqual(snapshot["sources"]["microphone"]["windows"]["1h"]["words"], 4)
+        self.assertEqual(snapshot["sources"]["microphone"]["windows"]["1h"]["words"], 8)
         self.assertNotIn("not blank", json.dumps(snapshot))
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 43, 0), "Repair profile requires SQLite octet_length")
+    def test_repair_profile_uses_standalone_sound_filter(self):
+        first_pass = "first_pass_repair_pending_v1"
+        for index, (flags, text) in enumerate((
+            (first_pass, "( \u2003Applause\u3000 )"), (first_pass, "(Applause) Salut !"),
+            (None, "[Background noise]"), (None, "你好 [music]"),
+        )):
+            self.add(30, status="needs_repair", flags=flags, text=text, raw=f"batch_{index}")
+        counts = self.collect(profile_repairs=True)["age_buckets"]["up_to_15m"]
+        for kind in ("first_pass_repair", "other_repair"):
+            self.assertEqual(counts[f"{kind}_with_words"], 1)
+            self.assertEqual(counts[f"{kind}_without_words"], 1)
 
     def test_privacy_table_with_even_one_row_blocks_all_content_and_logs(self):
         self.add(100)

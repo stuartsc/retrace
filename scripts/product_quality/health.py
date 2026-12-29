@@ -53,17 +53,32 @@ RESOURCE_MINUTE_SECONDS = 60
 # floating-point subtraction; it does not admit a millisecond of overlap.
 RESOURCE_ROUNDING_SECONDS = 1e-9
 
-# Mirror AudioTranscriptionQueries.hasConversationWords in the protected
+# Foundation's whitespacesAndNewlines also includes U+200B, while Python's
+# default strip includes the C0 separators U+001C to U+001F.
+TRANSCRIPT_WHITESPACE = (
+    "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u200b\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+# Mirror TranscriptDisplayText.spokenWords' cue rules in the protected
 # query process. Only a Boolean returns from this bounded SQLite callback.
 def _has_words(text: str | None) -> bool:
     if not text:
         return False
-    value = text.strip().lower()
+    value = text.strip(TRANSCRIPT_WHITESPACE).lower()
     if value in {"[silence]", "[hallucination]", "[decode_error]", "[blank_audio]",
                  "[no audio]", "[_beg_]"}:
         return False
     if value.startswith("[_tt_") and value.endswith("]") and value[5:-1].isnumeric():
         return False
+    if (value.startswith("(") and value.endswith(")")) or (
+        value.startswith("[") and value.endswith("]")
+    ):
+        cue = value[1:-1].strip(TRANSCRIPT_WHITESPACE)
+        if cue in {"silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
+                   "background noise", "water running", "clicking", "door closes", "sighs", "music", "applause"}:
+            return False
     return any(char.isalnum() for char in value)
 
 

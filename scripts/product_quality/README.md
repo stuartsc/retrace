@@ -19,9 +19,12 @@ on disk before and after reading. The checkout can differ from that image.
 It uses a time-limited, read-only database helper and bounded log reads. A
 privacy hold stops the content-dependent counts. The second privacy check runs
 after scanning the logs. Each report describes its read snapshot. It cannot
-authorise future disclosure after another privacy change. The report counts
-readable words using the conversation filter and reports missing CPU sample
-coverage separately. Never bypass the privacy fence.
+authorise future disclosure after another privacy change. The saved-word
+counts indicate possible spoken text in the database. They exclude decoder
+placeholders and stand-alone sound labels recognised by the Conversation
+filter, and keep speech mixed with labels. The counts cannot verify what was
+shown on screen. The report shows missing CPU sample coverage separately.
+Never bypass the privacy fence.
 Aggregate evidence stays in the owner's private
 `~/Library/Caches/RetraceProductChecks` directory. Keep those receipts and
 build logs out of source control. An interrupted check or a change of image
@@ -75,7 +78,8 @@ apply in order.
 4. `other_repair` counts the rest.
 
 The last two groups use the suffixes `_with_words` and `_without_words` for
-the Conversation filter. An absent transcript counts as without words.
+possible spoken text using the same filter as the saved-word counts. An absent
+transcript counts as without words.
 Non-text values, invalid encodings and text above 32 KiB count as `_unchecked`.
 The counts describe database rows and do not establish audio availability,
 recognition accuracy or distinct recordings. Run one queue profile at a time.
