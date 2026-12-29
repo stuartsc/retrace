@@ -367,20 +367,22 @@ final class AutomaticAudioSelectionTests: XCTestCase {
             INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,audio_path,transcript_status)
             VALUES('Another original recording',810,815,'system',1,'folder/old-aac','folder/old-aac','transcribed');
             """)
-        let trace = AutomaticAudioSQLTrace()
-        beginTracing(trace)
+        let earlyTrace = AutomaticAudioSQLTrace()
+        let laterTrace = AutomaticAudioSQLTrace()
+        beginTracing(earlyTrace)
         defer { sqlite3_trace_v2(connection, 0, nil, nil) }
         let early = try await queries.getDistinctBatchPathsForRefinement(limit: 5)
+        beginTracing(laterTrace)
         let later = try await queries.getDistinctBatchPathsForContextualRefinement(limit: 5)
         sqlite3_trace_v2(connection, 0, nil, nil)
         XCTAssertEqual(early, ["folder/old-aac"])
         XCTAssertEqual(later, (797...800).map { "folder/legacy-\($0)" })
-        let selectors = trace.entries.filter { $0.sql.contains("SELECT DISTINCT batch_audio_path") }
-        XCTAssertEqual(selectors.count, 2)
-        for selector in selectors {
+        XCTAssertEqual(earlyTrace.entries.count, 1, "Capture the first-pass selector")
+        XCTAssertEqual(laterTrace.entries.count, 1, "Capture the contextual selector")
+        for selector in earlyTrace.entries + laterTrace.entries {
             let details = try plan(selector.sql)
             XCTAssertTrue(details.contains { $0.contains("SEARCH raw USING INDEX idx_audio_captures_repair (transcript_status=? AND audio_path=?)") })
-            XCTAssertTrue(details.contains { $0.contains("SEARCH original USING INDEX idx_audio_captures_batch_pass_time") })
+            XCTAssertTrue(details.contains { $0.contains("SEARCH original USING INDEX idx_audio_captures_batch_pass_time (batch_audio_path=? AND transcription_pass=?)") })
             XCTAssertLessThan(selector.steps, 120_000, "Raw originals must be sought by path without scanning every pending file per candidate")
             print("REFINEMENT_ORIGIN_VM_STEPS \(selector.steps) PLAN \(details)")
         }
