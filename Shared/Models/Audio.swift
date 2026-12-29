@@ -82,16 +82,21 @@ public enum AudioRefinementHint {
     /// just by the last few words of that same repeat. Any four-word match
     /// spanning the join lies within three words on either side of it.
     public static func canUseNewerRow(older: String, newer: String, saved: String) -> Bool {
-        guard independentContext(older, saved: saved).isEmpty,
-              !independentContext(newer, saved: saved).isEmpty else { return false }
+        // Never leave behind an unfinished clause or any unique qualification
+        // after the repeated text. It can contain e.g. “but do not” or a price.
+        guard older.utf8.count <= 4096, !independentContext(newer, saved: saved).isEmpty,
+              let end = older.last(where: { !$0.isWhitespace }), ".!?。！？".contains(end) else { return false }
+        let previous = comparableText(older)
+        let previousWords = previous.split(separator: " ")
+        let current = " " + comparableText(saved) + " "
+        guard previousWords.count >= 4, current.contains(" " + previous + " ") else { return false }
         let next = comparableText(newer)
         let words = next.split(separator: " ")
         guard !words.isEmpty else { return false }
-        if words.count < 4, (" " + comparableText(saved) + " ").contains(" " + next + " ") {
+        if words.count < 4, current.contains(" " + next + " ") {
             return false
         }
-        let tail = comparableText(older).split(separator: " ").suffix(3)
-        let boundary = (tail + words.prefix(3)).joined(separator: " ")
+        let boundary = (previousWords.suffix(3) + words.prefix(3)).joined(separator: " ")
         return !independentContext(boundary, saved: saved).isEmpty
     }
 
