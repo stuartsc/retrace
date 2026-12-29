@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.30.11"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.30.12"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "2a3d04f8415205713074b6f0b75de7b29faae3fe7296f7834ad3a9cbc79679ff"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "b6f2132f60c4d35940097aedcf0e9af2a1ec18bf9afa45dc4de704d20b3e0fa9"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",
@@ -538,6 +538,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/Companion/CompanionSpeakerCatalog.swift",
     "App/Companion/CompanionTranscriptSelection.swift",
     "App/Companion/CompanionWire.swift",
+    "App/DataAdapter.swift",
     "App/LiveAudioContextReader.swift",
     "App/LiveTranscriptionController.swift",
     "App/LiveTranscriptionInput.swift",
@@ -618,9 +619,11 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "Processing/Tests/WhisperModelResidencyTests.swift",
     "Storage/Tests/AudioMediaReplacementTests.swift",
     "Storage/Tests/ExactAudioDecoderTests.swift",
+    "UI/Tests/LiveContextNativeViewTests.swift",
     "UI/Tests/LiveContextScrollInteractionTests.swift",
     "UI/Tests/LiveTranscriptReadingViewTests.swift",
     "UI/Tests/ManualRefinementPresentationTests.swift",
+    "UI/Tests/SearchQueryPreservationTests.swift",
     "UI/Tests/TranscriptRecordingVisibilityTests.swift",
 }
 VERIFIED_TRANSCRIPTION_NEW_FILES = {
