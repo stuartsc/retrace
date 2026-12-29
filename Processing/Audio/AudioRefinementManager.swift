@@ -121,7 +121,7 @@ public enum AudioRefinementMediaError: Error {
 
 enum LocalAudioRefinementDecode {
     static func comparableText(_ value: String) -> String {
-        value.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
+        AudioRefinementHint.comparableText(value)
     }
 
     static func run(_ audio: AudioFileDecoder.DecodedAudio, service: any TranscriptionProtocol,

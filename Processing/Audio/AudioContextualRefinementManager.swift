@@ -540,26 +540,8 @@ public actor AudioContextualRefinementManager {
 
     // MARK: - Helpers
 
-    /// Remove repeated context only from the hint. Never trim words from either
-    /// transcript. A fully repeated hint cannot support an independent read.
     static func independentContext(_ prior: String, saved: String) -> String {
-        guard prior.utf8.count <= 4096, saved.utf8.count <= 4096 else { return "" }
-        func phrases(_ text: String) -> Set<[Substring]> {
-            let words = LocalAudioRefinementDecode.comparableText(text).split(separator: " ")
-            return Set(words.indices.dropLast(3).map { Array(words[$0..<($0 + 4)]) })
-        }
-        let current = phrases(saved)
-        guard !current.isEmpty, !current.isDisjoint(with: phrases(prior)) else { return prior }
-        // Keep only complete preceding sentences. Removing the middle of a
-        // sentence can reverse a negative or change a number.
-        var end = prior.startIndex
-        for index in prior.indices where ".!?。！？\n".contains(prior[index]) {
-            let next = prior.index(after: index)
-            guard next == prior.endIndex || prior[next].isWhitespace else { continue }
-            if !current.isDisjoint(with: phrases(String(prior[..<next]))) { break }
-            end = next
-        }
-        return String(prior[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        AudioRefinementHint.independentContext(prior, saved: saved)
     }
 
     /// Context is a hint for rescuing uncertain words. It supplies no evidence
