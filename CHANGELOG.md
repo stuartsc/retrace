@@ -6,6 +6,9 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 29 December 2026
 
+- Give a waiting recent recording a turn after two newest selections in each review pass. Allow a delayed database read to give way to new speech. Keep one of every four eligible turns for older work.
+- Keep the oldest passage in view when a window resize changes the height of long paragraphs after End. Stop the correction when the reader scrolls elsewhere. Separate earlier pending recordings from arrivals in the diagnostic comparison.
+
 - Keep uncertain excerpts marked as drafts until the original audio supports each word's timing. Preserve manually corrected turns alongside independently matching neighbours. Reject a whole sentence attached to just the final second of its recording.
 - Prevent a confident full stop or suffix from inflating Whisper's confidence in an uncertain word. Allow explicit review of older native AAC after a bounded, privacy-checked read when it has no registration. Changed or denied recordings stay unavailable.
 

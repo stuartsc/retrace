@@ -320,23 +320,27 @@ class NativeLiveUpdateTests(unittest.TestCase):
         )
 
     def testQuietBackgroundChecksPredecessorAndNewFiles(self):
-        check = lambda **changed: self.assertTranscriptQualityPredecessor(
-            check_quiet_background_predecessor, "QUIET_BACKGROUND_COMMIT", QUIET_BACKGROUND_BASE, QUIET_BACKGROUND_SOURCES,
-            SAVED_SPEECH_CONTENTION_BUILD, SAVED_SPEECH_CONTENTION_COMMIT,
-            "review-2612.23.3-signing.json", "quietBackgroundBaseSource",
-            freeze_error="frozen quiet background update", required_tests=QUIET_BACKGROUND_TESTS, **changed,
-        )
+        def check(**changed):
+            return self.assertTranscriptQualityPredecessor(
+                check_quiet_background_predecessor, "QUIET_BACKGROUND_COMMIT", QUIET_BACKGROUND_BASE, QUIET_BACKGROUND_SOURCES,
+                SAVED_SPEECH_CONTENTION_BUILD, SAVED_SPEECH_CONTENTION_COMMIT,
+                "review-2612.23.3-signing.json", "quietBackgroundBaseSource",
+                freeze_error="frozen quiet background update", required_tests=QUIET_BACKGROUND_TESTS, **changed,
+            )
+
         check(new_source=QUIET_BACKGROUND_NEW_SOURCES)
         with self.assertRaisesRegex(ValueError, "exactly the reviewed ones"):
             check(new_source={"App/ThermalPressure.swift"})
 
     def testSmallerScreenshotsChecksPredecessorAndNewFiles(self):
-        check = lambda **changed: self.assertTranscriptQualityPredecessor(
-            check_smaller_screenshots_predecessor, "SMALLER_SCREENSHOTS_COMMIT", SMALLER_SCREENSHOTS_BASE,
-            SMALLER_SCREENSHOTS_SOURCES, QUIET_BACKGROUND_BUILD, QUIET_BACKGROUND_COMMIT,
-            "review-2612.28.3-signing.json", "smallerScreenshotsBaseSource",
-            freeze_error="frozen smaller screenshots update", required_tests=SMALLER_SCREENSHOTS_TESTS, **changed,
-        )
+        def check(**changed):
+            return self.assertTranscriptQualityPredecessor(
+                check_smaller_screenshots_predecessor, "SMALLER_SCREENSHOTS_COMMIT", SMALLER_SCREENSHOTS_BASE,
+                SMALLER_SCREENSHOTS_SOURCES, QUIET_BACKGROUND_BUILD, QUIET_BACKGROUND_COMMIT,
+                "review-2612.28.3-signing.json", "smallerScreenshotsBaseSource",
+                freeze_error="frozen smaller screenshots update", required_tests=SMALLER_SCREENSHOTS_TESTS, **changed,
+            )
+
         check(new_source=SMALLER_SCREENSHOTS_NEW_SOURCES)
         with self.assertRaisesRegex(ValueError, "exactly the reviewed ones"):
             check(new_source={"Storage/WAL/WALFramePayload.swift"})

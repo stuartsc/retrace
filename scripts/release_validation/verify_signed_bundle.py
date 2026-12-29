@@ -528,7 +528,7 @@ VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "fc4e0fff05b5aa5256ee494531eda27c9b66fa38245d6fa235bb04d502174479"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "aa8171c8e807f2a634b3df7d6294724caf16e517a863debf4f18a8a5b593c00a"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",
@@ -564,6 +564,8 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "UI/ViewModels/CompanionWorkspaceModel.swift",
     "UI/ViewModels/LiveContextWorkspaceModel.swift",
     "UI/Views/Dashboard/CompanionSpeakerView.swift",
+    "UI/Views/Dashboard/ConversationReadingView.swift",
+    "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift",
 }
 VERIFIED_TRANSCRIPTION_TESTS = {
     "App/Tests/BackgroundProcessingGovernorTests.swift",
@@ -592,6 +594,8 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "Processing/Tests/WhisperModelResidencyTests.swift",
     "Storage/Tests/AudioMediaReplacementTests.swift",
     "Storage/Tests/ExactAudioDecoderTests.swift",
+    "UI/Tests/LiveContextScrollInteractionTests.swift",
+    "UI/Tests/LiveTranscriptReadingViewTests.swift",
     "UI/Tests/ManualRefinementPresentationTests.swift",
 }
 VERIFIED_TRANSCRIPTION_NEW_FILES = {
