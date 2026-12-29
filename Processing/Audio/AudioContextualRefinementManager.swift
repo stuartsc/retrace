@@ -26,6 +26,7 @@ public actor AudioContextualRefinementManager {
         public let attemptedCount: Int
         public let refinedCount: Int
         public let deferredCount: Int
+        public let keptCount: Int
         public let skippedCount: Int
         public let failedCount: Int
         public let totalSentences: Int
@@ -56,16 +57,20 @@ public actor AudioContextualRefinementManager {
     public func processAllPendingRefinements(
         runMode: RunMode = .automatic,
         maxBatches: Int? = nil,
-        recentSince: Date? = nil
+        recentSince: Date? = nil,
+        freshOnly: Bool = false,
+        historicalBefore: Date? = nil
     ) async -> RefinementResult {
         guard !isRunning else {
             Log.warning("[ContextualRefinement] Already running, skipping", category: .processing)
-            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
+            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
         }
 
-        let batchLimit = recentSince == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
+        let scope = historicalBefore.map(AudioTranscriptionQueries.AutomaticRefinementScope.oldestBefore)
+            ?? recentSince.map(AudioTranscriptionQueries.AutomaticRefinementScope.newestSince)
+        let batchLimit = scope == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
         if batchLimit == 0 {
-            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
+            return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
         }
 
         isRunning = true
@@ -73,6 +78,7 @@ public actor AudioContextualRefinementManager {
 
         var totalRefined = 0
         var totalDeferred = 0
+        var totalKept = 0
         var totalSkipped = 0
         var totalFailed = 0
         var totalSentences = 0
@@ -83,13 +89,13 @@ public actor AudioContextualRefinementManager {
         processingLoop: while !Task.isCancelled {
             if let batchLimit, attemptedBatches >= batchLimit { break }
             // A deferred third pass gives the next scheduling turn back to pass 2.
-            if runMode == .automatic && !allowsAutomaticTurn(scheduled: recentSince != nil) {
+            if runMode == .automatic && !allowsAutomaticTurn(scheduled: scope != nil) {
                 let reason = BackgroundProcessingContext.isCancelled ? "cancelled" : "idle_or_power_gate"
                 Log.debug("[ContextualRefinement] phase=admission reason=\(reason)", category: .processing)
                 break
             }
 
-            if recentSince != nil, BackgroundProcessingContext.isCancelled {
+            if scope != nil, BackgroundProcessingContext.isCancelled {
                 Log.debug("[ContextualRefinement] phase=selection reason=cancelled", category: .processing)
                 break
             }
@@ -97,16 +103,12 @@ public actor AudioContextualRefinementManager {
             let batchPaths: [String]
             var automaticCandidate: AutomaticRefinementProgression.Candidate? = nil
             do {
-                if let recentSince {
-                    let before = automaticProgress.before
-                    let excluded = automaticProgress.exclusions(at: .now)
-                    let requireNearbyContext = runMode == .automatic
-                    let selection = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
-                        try await automaticReader().selectAutomaticRefinement(inputPass: 2, recentSince: recentSince,
-                            before: before, excluding: excluded, requireNearbyContext: requireNearbyContext)
-                    }
-                    try BackgroundProcessingContext.checkCancellation()
-                    guard let candidate = automaticProgress.take(selection, component: "ContextualRefinement") else { break }
+                if let scope {
+                    var progress = automaticProgress
+                    defer { automaticProgress = progress }
+                    guard let candidate = try await progress.select(inputPass: 2, scope: scope,
+                        freshOnly: freshOnly, requireNearbyContext: runMode == .automatic,
+                        component: "ContextualRefinement", reader: automaticReader) else { break }
                     automaticCandidate = candidate
                     batchPaths = [candidate.path]
                 } else {
@@ -143,12 +145,13 @@ public actor AudioContextualRefinementManager {
                 // Release the turn even when a read or inference is interrupted.
                 defer {
                     if let automaticCandidate {
-                        automaticProgress.advance(automaticCandidate, needsCooldown: !committed)
+                        automaticProgress.advance(automaticCandidate, needsCooldown: !committed,
+                                                  moveCursor: !freshOnly && historicalBefore == nil)
                     }
                 }
 
                 // Re-check idle and power before each batch.
-                if runMode == .automatic && !allowsAutomaticTurn(scheduled: recentSince != nil) {
+                if runMode == .automatic && !allowsAutomaticTurn(scheduled: scope != nil) {
                     totalDeferred += 1
                     let reason = BackgroundProcessingContext.isCancelled ? "cancelled" : "idle_or_power_gate"
                     Log.info("[ContextualRefinement] phase=admission reason=\(reason)", category: .processing)
@@ -191,7 +194,7 @@ public actor AudioContextualRefinementManager {
                 let version = SavedAACVersion(fileURL)
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
-                                                      fileVersion: version, automatic: recentSince != nil)
+                                                      fileVersion: version, automatic: scope != nil)
                 if case .failed = result {
                     Log.error("[ContextualRefinement] \(result.diagnostic)", category: .processing)
                 } else {
@@ -215,10 +218,11 @@ public actor AudioContextualRefinementManager {
                     } catch {
                         Log.debug("[AudioRevision] outcome=review_receipt_deferred", category: .processing)
                     }
-                    totalSkipped += 1
+                    if committed { totalKept += 1 }
+                    else { totalDeferred += 1 }
                 case .skipped(let reason):
                     totalSkipped += 1
-                    if automaticCandidate == nil {
+                    if automaticCandidate == nil, reason != "overlap_only", reason != "no_context" {
                         await retireBatchCandidate(batchPath, status: .refinementSkipped, reason: reason, recording: recording, mediaIsCurrent: mediaIsCurrent)
                     }
                 case .failed(_, let reason):
@@ -237,12 +241,13 @@ public actor AudioContextualRefinementManager {
         }
 
         if attemptedBatches > 0 {
-            Log.info("[ContextualRefinement] Complete: attempted=\(attemptedBatches) deferred=\(totalDeferred) \(totalRefined) refined, \(totalSkipped) skipped, \(totalFailed) failed, \(totalSentences) sentences", category: .processing)
+            Log.info("[ContextualRefinement] Complete: attempted=\(attemptedBatches) deferred=\(totalDeferred) kept=\(totalKept) \(totalRefined) refined, \(totalSkipped) skipped, \(totalFailed) failed, \(totalSentences) sentences", category: .processing)
         }
         return RefinementResult(
             attemptedCount: attemptedBatches,
             refinedCount: totalRefined,
             deferredCount: totalDeferred,
+            keptCount: totalKept,
             skippedCount: totalSkipped,
             failedCount: totalFailed,
             totalSentences: totalSentences
@@ -291,7 +296,7 @@ public actor AudioContextualRefinementManager {
                 let neighbors = try await transcriptionQueries.getNeighborBatchText(forBatchPath: batchPath)
                 let parts = [neighbors.preceding, neighbors.following].compactMap { $0 }
                 guard !parts.isEmpty else { return .skipped(reason: "no_context") }
-                prompt = parts.joined(separator: " ")
+                prompt = Self.independentContext(parts.joined(separator: " "), saved: recording.inputText)
             }
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .context) }
@@ -300,6 +305,10 @@ public actor AudioContextualRefinementManager {
             }
             return .failed(phase: .context, reason: "neighbor_query_failed")
         }
+
+        // A second decode with the very same inputs cannot establish that
+        // a context check took place. Allow a later independent neighbour.
+        guard !prompt.isEmpty else { return .skipped(reason: "overlap_only") }
 
         // 3. Resolve and decode batch audio
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -325,8 +334,7 @@ public actor AudioContextualRefinementManager {
         let decision: AudioTranscriptionDecision
         do {
             if automatic {
-                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService,
-                    prompt: prompt.isEmpty ? nil : prompt)
+                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: prompt)
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
                     audioData: decoded.data, sampleRate: decoded.sampleRate, channels: 1,

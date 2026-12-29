@@ -82,11 +82,12 @@ enum AudioRefinementSchedulingPolicy {
     }
 }
 
-/// Each pass advances through recent rows even when its newest recording cannot
-/// improve. Refreshing the head periodically admits newly recorded speech.
+/// Each pass tracks both scans independently and shares one retry cooldown.
 struct AutomaticRefinementProgression {
     typealias Candidate = AudioTranscriptionQueries.AutomaticRefinementCandidate
     private var cursor: Candidate?
+    private var recentCursor: Candidate?
+    private var historicalCursor: Candidate?
     private var scanTurns = 0
     private var cooldown: [String: ContinuousClock.Instant] = [:]
 
@@ -95,6 +96,66 @@ struct AutomaticRefinementProgression {
     mutating func exclusions(at now: ContinuousClock.Instant) -> [String] {
         cooldown = cooldown.filter { $0.value > now }
         return Array(cooldown.keys)
+    }
+
+    mutating func select(inputPass: Int, scope: AudioTranscriptionQueries.AutomaticRefinementScope,
+                         freshOnly: Bool, requireNearbyContext: Bool,
+                         component: String, reader: AutomaticAudioReviewReader) async throws -> Candidate? {
+        let excluded = exclusions(at: .now)
+        func read(before: Candidate?) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection {
+            let selection = try await Self.retryBusyRead {
+                try await reader().selectAutomaticRefinement(inputPass: inputPass, scope: scope,
+                    cursor: before, excluding: excluded, requireNearbyContext: requireNearbyContext)
+            }
+            try BackgroundProcessingContext.checkCancellation()
+            return selection
+        }
+
+        if case .oldestBefore = scope {
+            // Finish the forward scan before wrapping to check older work
+            // that became eligible behind the cursor.
+            switch try await read(before: historicalCursor) {
+            case .candidate(let candidate):
+                historicalCursor = candidate
+                return candidate
+            case .scanIncomplete(let boundary):
+                historicalCursor = boundary
+                Log.debug("[\(component)] phase=selection outcome=historical_page_scanned", category: .processing)
+            case .exhausted:
+                historicalCursor = nil
+            }
+            return nil
+        }
+
+        if !freshOnly {
+            let selection = try await read(before: before)
+            return take(selection, component: component)
+        }
+
+        // New speech always gets the head probe. If the head was screened,
+        // resume one saved page without restarting a deeper scan.
+        switch try await read(before: nil) {
+        case .candidate(let candidate):
+            return candidate
+        case .exhausted:
+            recentCursor = nil
+        case .scanIncomplete(let headBoundary):
+            guard let continuation = recentCursor else {
+                recentCursor = headBoundary
+                return nil
+            }
+            switch try await read(before: continuation) {
+            case .candidate(let candidate):
+                recentCursor = candidate
+                return candidate
+            case .scanIncomplete(let boundary):
+                recentCursor = boundary
+            case .exhausted:
+                recentCursor = nil
+            }
+            Log.debug("[\(component)] phase=selection outcome=recent_page_scanned", category: .processing)
+        }
+        return nil
     }
 
     mutating func advance(_ candidate: Candidate, needsCooldown: Bool, at now: ContinuousClock.Instant = .now,
@@ -193,21 +254,59 @@ enum AudioRefinementBatchResult {
     }
 }
 
-/// A quiet turn with no fresh work falls through to the existing backlog
-/// immediately. Count only attempts, never the number of rows inspected.
+/// Give recent quality and context up to three attempts before rotating through
+/// history. An empty lane gives up its opportunity within the same permit.
 public struct AudioReviewPriority: Sendable {
-    private var freshAttempts = 0
+    public enum Lane: Equatable, Sendable {
+        case recentQuality, recentContext, historicalQuality, historicalContext
+    }
+
+    private var recentAttempts = 0
+    private var offeredRecentContext = false
+    private var historicalContextFirst = false
+
     public init() {}
-    public var tryFreshFirst: Bool { freshAttempts < 3 }
-    public mutating func recordFreshAttempt() { freshAttempts = min(3, freshAttempts + 1) }
-    public mutating func beginBacklogTurn() { freshAttempts = 0 }
+
+    public mutating func runTurn(attempt: @Sendable (Lane) async -> Bool) async {
+        let historyDue = recentAttempts == 3
+        if !historyDue, await tryRecent(attempt) {
+            recentAttempts += 1
+            return
+        }
+        guard !BackgroundProcessingContext.isCancelled else { return }
+
+        recentAttempts = 0
+        offeredRecentContext = false
+        let historical: [Lane] = historicalContextFirst
+            ? [.historicalContext, .historicalQuality] : [.historicalQuality, .historicalContext]
+        for lane in historical {
+            guard !BackgroundProcessingContext.isCancelled else { return }
+            if await attempt(lane) {
+                historicalContextFirst = lane == .historicalQuality
+                return
+            }
+        }
+
+        if historyDue { _ = await tryRecent(attempt) }
+    }
+
+    private mutating func tryRecent(_ attempt: @Sendable (Lane) async -> Bool) async -> Bool {
+        let contextDue = recentAttempts == 2 && !offeredRecentContext
+        let recent: [Lane] = contextDue ? [.recentContext, .recentQuality] : [.recentQuality, .recentContext]
+        for lane in recent {
+            guard !BackgroundProcessingContext.isCancelled else { return false }
+            if lane == .recentContext { offeredRecentContext = true }
+            if await attempt(lane) { return true }
+        }
+        return false
+    }
 }
 
 /// All automatic preflight reads use committed state. Only the writer may
 /// publish, after checking the recording, privacy and context again.
 public protocol AutomaticAudioReviewReading: Sendable {
-    func selectAutomaticRefinement(inputPass: Int, recentSince: Date,
-        before: AudioTranscriptionQueries.AutomaticRefinementCandidate?, excluding: [String],
+    func selectAutomaticRefinement(inputPass: Int, scope: AudioTranscriptionQueries.AutomaticRefinementScope,
+        cursor: AudioTranscriptionQueries.AutomaticRefinementCandidate?, excluding: [String],
         requireNearbyContext: Bool) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection
     func automaticRecordingForRefinement(batchAudioPath: String, inputPass: Int) async throws
         -> AudioTranscriptionQueries.RefinementRecording?
@@ -215,12 +314,21 @@ public protocol AutomaticAudioReviewReading: Sendable {
         recording: AudioTranscriptionQueries.RefinementRecording) async throws -> String?
 }
 
-extension AudioTranscriptionQueries: AutomaticAudioReviewReading {
+extension AutomaticAudioReviewReading {
     public func selectAutomaticRefinement(inputPass: Int, recentSince: Date,
-        before: AutomaticRefinementCandidate?, excluding: [String],
+        before: AudioTranscriptionQueries.AutomaticRefinementCandidate?, excluding: [String],
+        requireNearbyContext: Bool) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection {
+        try await selectAutomaticRefinement(inputPass: inputPass, scope: .newestSince(recentSince),
+            cursor: before, excluding: excluding, requireNearbyContext: requireNearbyContext)
+    }
+}
+
+extension AudioTranscriptionQueries: AutomaticAudioReviewReading {
+    public func selectAutomaticRefinement(inputPass: Int, scope: AutomaticRefinementScope,
+        cursor: AutomaticRefinementCandidate?, excluding: [String],
         requireNearbyContext: Bool) throws -> AutomaticRefinementSelection {
-        try automaticRefinementSelection(inputPass: inputPass, recentSince: recentSince,
-            before: before, excluding: excluding, requireNearbyContext: requireNearbyContext,
+        try automaticRefinementSelection(inputPass: inputPass, scope: scope,
+            cursor: cursor, excluding: excluding, requireNearbyContext: requireNearbyContext,
             includeReviewedFirstPass: inputPass == 2)
     }
 }
@@ -279,13 +387,15 @@ public actor AudioRefinementManager {
 
     /// Process all pass-1 transcriptions that can be refined
     public func processAllPendingRefinements(maxBatches: Int? = nil, recentSince: Date? = nil,
-                                              freshOnly: Bool = false) async -> RefinementResult {
+                                              freshOnly: Bool = false, historicalBefore: Date? = nil) async -> RefinementResult {
         guard !isRunning else {
             Log.warning("[AudioRefinement] Already running, skipping", category: .processing)
             return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
         }
 
-        let batchLimit = recentSince == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
+        let scope = historicalBefore.map(AudioTranscriptionQueries.AutomaticRefinementScope.oldestBefore)
+            ?? recentSince.map(AudioTranscriptionQueries.AutomaticRefinementScope.newestSince)
+        let batchLimit = scope == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
         if batchLimit == 0 {
             return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
         }
@@ -305,12 +415,12 @@ public actor AudioRefinementManager {
 
         processingLoop: while !Task.isCancelled {
             if let batchLimit, attemptedBatches >= batchLimit { break }
-            if recentSince == nil, await yieldToPass1IfNeeded() {
+            if scope == nil, await yieldToPass1IfNeeded() {
                 continue
             }
             if Task.isCancelled { break }
 
-            if recentSince != nil, BackgroundProcessingContext.isCancelled {
+            if scope != nil, BackgroundProcessingContext.isCancelled {
                 Log.debug("[AudioRefinement] phase=selection reason=cancelled", category: .processing)
                 break
             }
@@ -318,23 +428,14 @@ public actor AudioRefinementManager {
             let batchPaths: [String]
             var automaticCandidate: AutomaticRefinementProgression.Candidate? = nil
             do {
-                if let recentSince {
-                    let before = freshOnly ? nil : automaticProgress.before
-                    let excluded = automaticProgress.exclusions(at: .now)
-                    let selection = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
-                        try await automaticReader().selectAutomaticRefinement(inputPass: 1, recentSince: recentSince,
-                            before: before, excluding: excluded, requireNearbyContext: false)
-                    }
-                    try BackgroundProcessingContext.checkCancellation()
-                    if freshOnly {
-                        guard case .candidate(let candidate) = selection else { break }
-                        automaticCandidate = candidate
-                        batchPaths = [candidate.path]
-                    } else {
-                        guard let candidate = automaticProgress.take(selection, component: "AudioRefinement") else { break }
-                        automaticCandidate = candidate
-                        batchPaths = [candidate.path]
-                    }
+                if let scope {
+                    var progress = automaticProgress
+                    defer { automaticProgress = progress }
+                    guard let candidate = try await progress.select(inputPass: 1, scope: scope,
+                        freshOnly: freshOnly, requireNearbyContext: false, component: "AudioRefinement",
+                        reader: automaticReader) else { break }
+                    automaticCandidate = candidate
+                    batchPaths = [candidate.path]
                 } else {
                     let fetchLimit = batchLimit.map { min(10, max($0 - attemptedBatches, 0)) } ?? 10
                     guard fetchLimit > 0 else { break }
@@ -369,7 +470,8 @@ public actor AudioRefinementManager {
                 // Release the turn even when a read or inference is interrupted.
                 defer {
                     if let automaticCandidate {
-                        automaticProgress.advance(automaticCandidate, needsCooldown: !committed, moveCursor: !freshOnly)
+                        automaticProgress.advance(automaticCandidate, needsCooldown: !committed,
+                                                  moveCursor: !freshOnly && historicalBefore == nil)
                     }
                 }
 
@@ -407,7 +509,7 @@ public actor AudioRefinementManager {
                 let version = SavedAACVersion(fileURL)
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
-                                                      fileVersion: version, automatic: recentSince != nil)
+                                                      fileVersion: version, automatic: scope != nil)
                 if case .failed = result {
                     Log.error("[AudioRefinement] \(result.diagnostic)", category: .processing)
                 } else {

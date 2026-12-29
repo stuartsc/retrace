@@ -14,12 +14,20 @@ public enum AudioPreparationMetadata {
     public static let windowedExcerpt = "windowed_recording_excerpt_v1"
     /// A completed quality attempt found no readable replacement for the excerpt.
     public static let reviewedWindowedExcerpt = "windowed_excerpt_without_full_text_v1"
+    public static func isReviewedWindowedExcerpt(_ flags: String?) -> Bool {
+        // A completed recheck can append a review receipt. The retained
+        // excerpt is still untimed and still needs verified whole-file playback.
+        flags?.split(separator: ",").contains(Substring(reviewedWindowedExcerpt)) == true
+    }
     public static func isWindowedExcerpt(_ flags: String?) -> Bool {
-        flags == windowedExcerpt || flags == reviewedWindowedExcerpt
+        flags == windowedExcerpt || isReviewedWindowedExcerpt(flags)
     }
     public static let verifiedBlank = "verified_original_blank_v1"
     public static let lowEnergyPending = "pending_low_energy_v1"
     public static let firstPassRepairPending = "first_pass_repair_pending_v1"
+    public static let wordReview = "word_review_v2"
+    public static let contextReview = "context_review_v1"
+    public static let contextRequested = "context_requested_v1"
     /// Quiet-at-capture recording that waited over 48 hours and was filed as
     /// no speech without Whisper. Kept so a later sound pass can find and undo it.
     public static let backlogQuiet = "backlog_quiet_v1"

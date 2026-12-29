@@ -150,6 +150,9 @@ final class RecordingLevelTimingTests: XCTestCase {
         let missing = try await queries.recordingForRefinement(batchAudioPath: "missing", inputPass: 1)
         XCTAssertNil(missing)
 
+        // A real contextual retry requires separate, unambiguous evidence.
+        _ = try await seed(path: "audio/batch_1799999980000_system_near.m4a", source: .system, pass: 1,
+                           date: start.addingTimeInterval(-20), text: "Earlier calendar context.")
         let model = RecordingLevelFixtureModel()
         let contextual = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
                                                           audioWriter: writer, storageRoot: root)
@@ -179,6 +182,53 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertEqual(calls.count, 1)
         XCTAssertNil(calls.first?.prompt)
         try assertRow(try XCTUnwrap(hits.first), pass: 2, path: saved.filePath, duration: Double(signal.count) / 32_000)
+    }
+
+    func testFreshQualityResumesDenseRecentPagesAndStillTakesNewSpeechImmediately() async throws {
+        let signal = Self.signal()
+        let deep = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
+        let newDate = start.addingTimeInterval(300)
+        let newest = try await writer.writeFullBatch(audioData: signal, timestamp: newDate, source: .system)
+        _ = try await seed(path: deep.filePath, source: .system, pass: 1, date: start)
+        for second in 1...260 {
+            let date = start.addingTimeInterval(Double(second))
+            _ = try await seed(path: "audio/screened-\(second).m4a", source: .system, pass: 3, date: date)
+        }
+        let model = RecordingLevelFixtureModel()
+        let manager = AudioRefinementManager(transcriptionService: model, transcriptionQueries: queries, audioWriter: writer,
+            storageRoot: root, mediaReader: try refinementMedia(paths: [deep.filePath, newest.filePath], frames: signal.count / 2))
+        let since = start.addingTimeInterval(-30)
+
+        let firstPage = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
+        XCTAssertEqual(firstPage.attemptedCount, 0)
+        _ = try await seed(path: newest.filePath, source: .system, pass: 1, date: newDate)
+        let head = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
+        XCTAssertEqual(head.refinedCount, 1)
+        let headHits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(headHits.map(\.batchAudioPath), [newest.filePath])
+
+        let secondPage = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
+        XCTAssertEqual(secondPage.attemptedCount, 0)
+        let resumed = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
+        XCTAssertEqual(resumed.refinedCount, 1)
+        let hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(Set(hits.compactMap(\.batchAudioPath)), Set([deep.filePath, newest.filePath]))
+        let calls = await model.calls
+        XCTAssertEqual(calls.count, 2)
+    }
+
+    func testFreshQualityDeferralSharesCooldownWithHistoricalQuality() async throws {
+        let path = "audio/batch_1800000000000_system_missing.m4a"
+        _ = try await seed(path: path, source: .system, pass: 1, date: start)
+        let manager = AudioRefinementManager(transcriptionService: RecordingLevelFixtureModel(),
+            transcriptionQueries: queries, audioWriter: writer, storageRoot: root)
+
+        let fresh = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: start.addingTimeInterval(-30),
+                                                               freshOnly: true)
+        XCTAssertEqual(fresh.attemptedCount, 1)
+        XCTAssertEqual(fresh.failedCount, 1)
+        let historical = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: Date(timeIntervalSince1970: 0))
+        XCTAssertEqual(historical.attemptedCount, 0)
     }
 
     func testScheduledAndManualPassTwoPreserveSavedOpeningWhenLargerModelOmitsIt() async throws {
@@ -239,7 +289,7 @@ final class RecordingLevelTimingTests: XCTestCase {
         try assertRow(try XCTUnwrap(hits.first), pass: 3, path: saved.filePath, duration: Double(signal.count) / 32_000)
     }
 
-    func testLocalPassThreeCanImproveNewestFirstPassAfterPassTwoDisagrees() async throws {
+    func testFreshContextCanImproveNewDisagreementWhileHistoricalCursorIsOlder() async throws {
         let signal = Self.signal()
         let newest = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
         let older = "audio/batch_1799999990000_system_near.m4a"
@@ -253,6 +303,13 @@ final class RecordingLevelTimingTests: XCTestCase {
         let originalID = try await seed(path: newest.filePath, source: .system, pass: 1, date: start, text: original, confidence: 0.95)
         let media = try refinementMedia(path: newest.filePath, frames: signal.count / 2)
         let since = start.addingTimeInterval(-30)
+        let contextualModel = RecordingLevelFixtureModel()
+        let contextual = AudioContextualRefinementManager(transcriptionService: contextualModel, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: media)
+        let historical = await contextual.processAllPendingRefinements(runMode: .manual, maxBatches: 1,
+            recentSince: Date(timeIntervalSince1970: 0))
+        XCTAssertEqual(historical.attemptedCount, 1)
+
         let qualityModel = RecordingLevelFixtureModel(text: "Repeat repeat the fourteen for tomorrow's meeting.")
         let quality = AudioRefinementManager(transcriptionService: qualityModel, transcriptionQueries: queries,
             audioWriter: writer, storageRoot: root, mediaReader: media)
@@ -265,10 +322,8 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertEqual(firstPass.map(\.text), [original])
         XCTAssertEqual(firstPass.map(\.transcriptionPass), [1])
 
-        let contextualModel = RecordingLevelFixtureModel()
-        let contextual = AudioContextualRefinementManager(transcriptionService: contextualModel, transcriptionQueries: queries,
-            audioWriter: writer, storageRoot: root, mediaReader: media)
-        let third = await contextual.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: since)
+        let third = await contextual.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: since,
+                                                                 freshOnly: true)
         let calls = await contextualModel.calls
         let latest = try await queries.searchTranscriptions(query: "invoices").filter { $0.batchAudioPath == newest.filePath }
         XCTAssertEqual(third.refinedCount, 1)
@@ -305,7 +360,9 @@ final class RecordingLevelTimingTests: XCTestCase {
             audioWriter: writer, storageRoot: root, mediaReader: media)
         let third = await contextual.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: since)
         XCTAssertEqual(third.attemptedCount, 1)
-        XCTAssertEqual(third.skippedCount, 1)
+        XCTAssertEqual(third.keptCount, 1)
+        XCTAssertEqual(third.skippedCount, 0)
+        XCTAssertEqual(third.deferredCount, 0)
         XCTAssertEqual(third.refinedCount, 0)
 
         try await database.close()
@@ -392,7 +449,7 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertEqual(hint("Please pay 25.50 today. The blue proposal is still new.", saved), "Please pay 25.50 today.")
     }
 
-    func testOverlappingHintUsesOriginalSnapshotForAtomicCommit() async throws {
+    func testOverlapAloneCannotCommitAThirdPassWithoutIndependentContext() async throws {
         let signal = Self.signal()
         let file = try await writer.writeFullBatch(audioData: signal, timestamp: start, source: .system)
         _ = try await seed(path: "audio/batch_1799999990000_system_near.m4a", source: .system,
@@ -406,11 +463,16 @@ final class RecordingLevelTimingTests: XCTestCase {
         let result = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1,
             recentSince: start.addingTimeInterval(-15))
         let calls = await model.calls
-        XCTAssertEqual(calls.count, 1)
-        XCTAssertNil(calls.first?.prompt)
-        XCTAssertEqual(result.refinedCount, 1)
-        let rows = try await queries.searchTranscriptions(query: "invoices").filter { $0.batchAudioPath == file.filePath }
-        XCTAssertEqual(rows.map(\.transcriptionPass), [3])
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertEqual(result.skippedCount, 1)
+        XCTAssertEqual(result.keptCount, 0)
+        XCTAssertEqual(result.refinedCount, 0)
+        let repeated = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1,
+            recentSince: start.addingTimeInterval(-15))
+        XCTAssertEqual(repeated.attemptedCount, 0, "A shared overlap must not cause a hot retry")
+        let rows = try await queries.searchTranscriptions(query: "fourteen").filter { $0.batchAudioPath == file.filePath }
+        XCTAssertEqual(rows.map(\.transcriptionPass), [2])
+        XCTAssertFalse(rows.first?.qualityFlags?.contains(AudioPreparationMetadata.wordReview) == true)
     }
 
     func testLocalContextualOmissionKeepsTheCompleteSecondPassSearchable() async throws {
@@ -432,7 +494,9 @@ final class RecordingLevelTimingTests: XCTestCase {
         let rows = try await queries.searchTranscriptions(query: "proposal")
         XCTAssertEqual(calls.first?.prompt, "Previous transcript.")
         XCTAssertEqual(result.refinedCount, 0)
-        XCTAssertEqual(result.skippedCount, 1)
+        XCTAssertEqual(result.skippedCount, 0)
+        XCTAssertEqual(result.keptCount, 1)
+        XCTAssertEqual(result.deferredCount, 0)
         XCTAssertEqual(rows.first?.text, original)
         XCTAssertEqual(rows.first?.transcriptionPass, 2)
         XCTAssertEqual(rows.first?.transcriptStatus, "transcribed")

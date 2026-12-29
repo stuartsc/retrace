@@ -63,6 +63,37 @@ final class ProgressiveRecallSearchTests: XCTestCase {
         }
     }
 
+    func testPromotedRawDraftAppearsOnceAndEarlierSearchProofCannotReopenIt() async throws {
+        try await withStore(source: .native) { fixture in
+            let queries = AudioTranscriptionQueries(db: fixture.nativeConnection.getConnection()!)
+            let path = "audio/batch_1700000000000_microphone_issued.m4a"
+            let id = try await queries.insertRawBatch(startTime: self.start, endTime: self.start.addingTimeInterval(15),
+                                                       source: .microphone, audioPath: path, audioSize: 300)
+            try await queries.updateBatchOutcome(id: id, text: "Cedar estimate", transcriptStatus: "needs_review",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.nativeFirstPassPending)
+            let query = SearchQuery(text: "Cedar")
+            let before = try await fixture.adapter.searchAudio(query: query)
+            let originalHit = try XCTUnwrap(before.hits.first)
+            XCTAssertEqual(originalHit.record.id, id)
+            let input = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+            let accepted = try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [
+                (nil, "Cedar invoice", self.start, self.start.addingTimeInterval(2), .microphone,
+                 0.96, [], path, 2, path, "transcribed", "en", "raw", nil)
+            ], expectedRecording: try XCTUnwrap(input), mediaIsCurrent: { true })
+            XCTAssertEqual(accepted.count, 1)
+            let after = try await fixture.adapter.searchAudio(query: query)
+            XCTAssertEqual(after.hits.map(\.record.id), accepted)
+            let old = try await fixture.adapter.searchAudio(query: SearchQuery(text: "estimate"))
+            XCTAssertTrue(old.hits.isEmpty)
+            do {
+                _ = try await fixture.adapter.resolveAudioSearchHit(originalHit)
+                XCTFail("An older selection must be revalidated after promotion")
+            } catch AudioSearchError.changed {}
+            let resolved = try await fixture.adapter.resolveAudioSearchHit(try XCTUnwrap(after.hits.first))
+            XCTAssertEqual(resolved.audioPath, path)
+        }
+    }
+
     func testSavedDraftIsSearchableAndEmptyHigherPassDoesNotHideIt() async throws {
         try await withStore(source: .native) { fixture in
             let queries = AudioTranscriptionQueries(db: fixture.nativeConnection.getConnection()!)

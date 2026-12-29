@@ -385,7 +385,7 @@ final class LiveAudioContextReaderTests: XCTestCase {
             CREATE TABLE audio_captures (
                 id INTEGER PRIMARY KEY, session_id TEXT, text TEXT NOT NULL,
                 start_time INTEGER NOT NULL, end_time INTEGER NOT NULL, source TEXT NOT NULL,
-                confidence REAL, created_at INTEGER DEFAULT 0, audio_path TEXT,
+                confidence REAL, created_at INTEGER DEFAULT 0, audio_path TEXT, audio_size INTEGER,
                 transcript_status TEXT DEFAULT 'transcribed', detected_language TEXT,
                 audio_variant TEXT DEFAULT 'original', quality_flags TEXT,
                 transcription_pass INTEGER DEFAULT 1, batch_audio_path TEXT)

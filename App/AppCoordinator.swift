@@ -1645,51 +1645,42 @@ public actor AppCoordinator {
 
     private static func runLocalAudioRefinement(services: ServiceContainer) async {
         let governor = await services.backgroundProcessing
-        var contextualFirst = false
         var priority = AudioReviewPriority()
         while !Task.isCancelled {
             if shouldStartAutomaticRefinementLoop(),
                await services.usesStandaloneAudioReview(),
                let pass2 = await services.audioRefinement, let pass3 = await services.audioContextualRefinement,
                let permit = try? await governor.acquire(.localAudioRefinement) {
-                // Keep the two historical cursors independent of the head probe.
-                // Older eligible recordings no longer expire on day seven.
-                let recentSince = Date(timeIntervalSince1970: 0)
-                let preferContext = contextualFirst
-                let nextContext = await withTaskCancellationHandler {
+                await withTaskCancellationHandler {
                     await BackgroundProcessingContext.$permit.withValue(permit) {
                         // A queued turn may outlive the setting or the local
                         // worker's ownership. Recheck before reading any audio.
                         guard !Task.isCancelled, !permit.cancellation.isCancelled,
                               shouldStartAutomaticRefinementLoop(),
                               await services.usesStandaloneAudioReview(),
-                              !permit.cancellation.isCancelled else { return preferContext }
-                        if priority.tryFreshFirst {
-                            let fresh = await pass2.processAllPendingRefinements(maxBatches: 1,
-                                recentSince: Date().addingTimeInterval(-recentSpeechWindow), freshOnly: true)
-                            if fresh.attemptedCount > 0 {
-                                priority.recordFreshAttempt()
-                                // Preserve the next backlog turn across a burst of fresh speech.
-                                return preferContext
+                              !permit.cancellation.isCancelled else { return }
+                        let recentSince = Date().addingTimeInterval(-recentSpeechWindow)
+                        await priority.runTurn { lane in
+                            switch lane {
+                            case .recentQuality:
+                                let result = await pass2.processAllPendingRefinements(maxBatches: 1,
+                                    recentSince: recentSince, freshOnly: true)
+                                return result.attemptedCount > 0
+                            case .recentContext:
+                                let result = await pass3.processAllPendingRefinements(maxBatches: 1,
+                                    recentSince: recentSince, freshOnly: true)
+                                return result.attemptedCount > 0
+                            case .historicalQuality:
+                                let result = await pass2.processAllPendingRefinements(maxBatches: 1, historicalBefore: recentSince)
+                                return result.attemptedCount > 0
+                            case .historicalContext:
+                                let result = await pass3.processAllPendingRefinements(maxBatches: 1, historicalBefore: recentSince)
+                                return result.attemptedCount > 0
                             }
-                            guard !Task.isCancelled, !permit.cancellation.isCancelled else { return preferContext }
                         }
-                        priority.beginBacklogTurn()
-                        if preferContext {
-                            let result = await pass3.processAllPendingRefinements(maxBatches: 1, recentSince: recentSince)
-                            if result.attemptedCount > 0 { return false }
-                            guard !Task.isCancelled, !permit.cancellation.isCancelled else { return true }
-                        }
-                        let result = await pass2.processAllPendingRefinements(maxBatches: 1, recentSince: recentSince)
-                        if result.attemptedCount > 0 { return true }
-                        if !preferContext, !Task.isCancelled, !permit.cancellation.isCancelled {
-                            _ = await pass3.processAllPendingRefinements(maxBatches: 1, recentSince: recentSince)
-                        }
-                        return preferContext
                     }
                 } onCancel: { permit.cancellation.cancel() }
                 await governor.release(permit)
-                contextualFirst = nextContext
             }
             do { try await Task.sleep(for: localRefinementInterval) } catch { return }
         }

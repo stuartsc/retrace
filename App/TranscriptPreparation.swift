@@ -67,8 +67,15 @@ public enum TranscriptPreparation {
         if row.qualityFlags == AudioPreparationMetadata.windowedExcerpt {
             return row.transcriptStatus == "needs_repair" ? "Draft excerpt · full transcript being checked" : "Draft excerpt · full transcript pending"
         }
-        if row.qualityFlags == AudioPreparationMetadata.reviewedWindowedExcerpt {
+        if AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags) {
             return "Draft excerpt · no full transcript available"
+        }
+        if revision.stage == .preview, row.transcriptStatus == "needs_review" {
+            let flags = Set((row.qualityFlags ?? "").split(separator: ",").map(String.init))
+            if flags.contains(AudioPreparationMetadata.wordReview),
+               !flags.contains(AudioPreparationMetadata.contextRequested) || flags.contains(AudioPreparationMetadata.contextReview) {
+                return "Reviewed · original draft kept"
+            }
         }
         switch row.transcriptStatus {
         case "pending", "needs_repair", "needs_review": return "Draft · improving text"

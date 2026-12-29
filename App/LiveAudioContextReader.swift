@@ -77,12 +77,12 @@ public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioRev
 
     /// Automatic refinement uses a separate instance so it never queues behind
     /// transcript browsing or the canonical writer's connection mutex.
-    public func selectAutomaticRefinement(inputPass: Int, recentSince: Date,
-        before cursor: AudioTranscriptionQueries.AutomaticRefinementCandidate?, excluding paths: [String],
+    public func selectAutomaticRefinement(inputPass: Int, scope: AudioTranscriptionQueries.AutomaticRefinementScope,
+        cursor: AudioTranscriptionQueries.AutomaticRefinementCandidate?, excluding paths: [String],
         requireNearbyContext: Bool) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection {
         try await automaticRead {
-            try await $0.selectAutomaticRefinement(inputPass: inputPass, recentSince: recentSince,
-                before: cursor, excluding: paths, requireNearbyContext: requireNearbyContext)
+            try await $0.selectAutomaticRefinement(inputPass: inputPass, scope: scope,
+                cursor: cursor, excluding: paths, requireNearbyContext: requireNearbyContext)
         }
     }
 
