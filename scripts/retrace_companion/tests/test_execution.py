@@ -175,9 +175,49 @@ class ExecutionTests(unittest.TestCase):
             revoke(self.db, self.job, self.attempt)
 
 
+class ExitRaceTests(unittest.TestCase):
+    def test_transient_denial_requires_group_disappearance_and_leader_join(self):
+        import signal
+        from unittest.mock import Mock
+        from retrace_companion import execution
+
+        for before, expected in [
+            ([], [signal.SIGTERM, 0, 0]),
+            ([None], [signal.SIGTERM, 0, 0, 0]),
+        ]:
+            with (
+                self.subTest(before=before),
+                patch.object(execution.os, "killpg",
+                    side_effect=[*before, PermissionError(), PermissionError(), ProcessLookupError()]) as send,
+                patch.object(execution.time, "sleep"),
+            ):
+                child = Mock(pid=123)
+                execution.stop_and_join(child)
+                child.wait.assert_called_once_with()
+                self.assertEqual([call.args for call in send.call_args_list],
+                                 [(child.pid, sig) for sig in expected])
+
+    def test_persistent_denial_or_live_group_never_counts_as_joined(self):
+        from unittest.mock import Mock
+        from retrace_companion import execution
+
+        for outcome in (PermissionError(), [PermissionError(), None]):
+            with (
+                self.subTest(outcome=outcome),
+                patch.object(execution.os, "killpg", side_effect=outcome) as send,
+                patch.object(execution.time, "sleep"),
+            ):
+                child = Mock(pid=123)
+                with self.assertRaises(PermissionError):
+                    execution.stop_and_join(child)
+                self.assertGreaterEqual(send.call_count, 2)
+                self.assertLessEqual(send.call_count, 6)
+                child.wait.assert_not_called()
+
+
 class LocalJobRoutingTests(unittest.TestCase):
     def setUp(self):
-        import test_companion
+        from retrace_companion.tests import test_companion
 
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.archive = self.root / "request-archive"
@@ -251,7 +291,7 @@ class LocalJobRoutingTests(unittest.TestCase):
 
 class ExecutionQueueTests(unittest.TestCase):
     def test_more_than_256_acknowledged_jobs_do_not_exhaust_grants(self):
-        import test_companion
+        from retrace_companion.tests import test_companion
         from retrace_companion.context import propose_context
 
         fixture = test_companion.CompanionTests()

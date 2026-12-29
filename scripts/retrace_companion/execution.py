@@ -166,33 +166,44 @@ def revoke(db, job_id, attempt):
     return {"joined": joined, "attempt": attempt}
 
 
-def group_alive(group):
+def _signal_group(group, sig):
     try:
-        os.killpg(group, 0)
+        os.killpg(group, sig)
         return True
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # On Darwin a dying group can briefly return EPERM before ESRCH.
+        # Probe only. Never repeat a denied signal or infer exit from EPERM.
+        for _ in range(5):
+            time.sleep(0.02)
+            try:
+                os.killpg(group, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                continue
+            if sig == 0:
+                return True
+            break
+        raise
+
+
+def group_alive(group):
+    return _signal_group(group, 0)
 
 
 def stop_and_join(process):
     # The direct Python child can exit before an ffmpeg/native descendant.
     # Ownership is released only once the entire group has left.
     group = process.pid
-    try:
-        os.killpg(group, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    deadline = time.monotonic() + 1
-    while group_alive(group) and time.monotonic() < deadline:
-        process.poll()  # reap the leader while waiting for descendants
-        time.sleep(0.02)
-    while group_alive(group):
-        try:
-            os.killpg(group, signal.SIGKILL)
-        except ProcessLookupError:
-            break
-        process.poll()
-        time.sleep(0.02)
+    if _signal_group(group, signal.SIGTERM):
+        deadline = time.monotonic() + 1
+        while group_alive(group):
+            if time.monotonic() >= deadline and not _signal_group(group, signal.SIGKILL):
+                break
+            process.poll()  # reap the leader while waiting for descendants
+            time.sleep(0.02)
     process.wait()
 
 
