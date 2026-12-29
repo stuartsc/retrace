@@ -141,6 +141,55 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         await owner.close()
     }
 
+    func testNativeTracksSurviveBriefHostLoadAndStopOnSustainedLoadOrHeat() async throws {
+        let mic = DraftFixtureRecognizer(), mac = DraftFixtureRecognizer()
+        let pressure = DraftPressureFixture()
+        let owner = LiveTranscriptionController(underPressure: { await pressure.hot },
+            cpuUsage: { await pressure.usage }, sourceIdleTimeout: .seconds(30), changed: {},
+            makeSystemRecognizer: { mac }, makeRecognizer: { mic })
+
+        await owner.setSystemAudioEnabled(true)
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        try await wait { await owner.snapshot().sources.values.allSatisfy { $0.state == .listening } }
+        owner.input.offer(packet())
+        owner.input.offer(packet(source: .system))
+        try await wait { await owner.snapshot().sources.values.allSatisfy { $0.spans.map(\.text) == ["corrected draft"] } }
+
+        for time in 1...6 {
+            await pressure.update(time: Double(time), busy: true)
+            // Reads by each lane can observe the same sample. Its age does not
+            // increase until the resource monitor returns a new timestamp.
+            for _ in 0..<3 { await owner.checkConditions() }
+        }
+        let brief = await owner.snapshot()
+        XCTAssertTrue(brief.sources.values.allSatisfy { $0.state == .listening && $0.spans.map(\.text) == ["corrected draft"] })
+        await pressure.update(time: 7, busy: false)
+        await owner.checkConditions()
+
+        for time in 8...17 {
+            await pressure.update(time: Double(time), busy: true)
+            await owner.checkConditions()
+        }
+        let beforeThreshold = await owner.snapshot()
+        XCTAssertTrue(beforeThreshold.sources.values.allSatisfy { $0.state == .listening })
+        await pressure.update(time: 18, busy: true)
+        await owner.checkConditions()
+        let sustained = await owner.snapshot()
+        XCTAssertTrue(sustained.sources.values.allSatisfy { $0.state == .resourcePressure && $0.spans.isEmpty })
+        let micRunning = await mic.running, macRunning = await mac.running
+        XCTAssertFalse(micRunning || macRunning)
+
+        await pressure.update(time: 19, busy: false)
+        await owner.checkConditions()
+        try await wait { await owner.snapshot().sources.values.allSatisfy { $0.state == .listening } }
+        await pressure.update(time: 20, busy: false, hot: true)
+        await owner.checkConditions()
+        let heated = await owner.snapshot()
+        XCTAssertTrue(heated.sources.values.allSatisfy { $0.state == .resourcePressure })
+        await owner.close()
+    }
+
     func testSourceContinuityChangeClearsDraftInsteadOfCombiningDifferentRecordings() async throws {
         let recognizer = DraftFixtureRecognizer()
         let owner = LiveTranscriptionController(changed: {}, makeRecognizer: { recognizer })
@@ -198,7 +247,18 @@ final class LiveTranscriptionControllerTests: XCTestCase {
             startSample: 0, sampleCount: 160, sampleRate: 16_000, approximateOrigin: Date())
         // Authored Int16 PCM; the lifecycle fixture never invokes a microphone/model.
         return CapturedAudio(timestamp: identity.approximateOrigin, audioData: Data(repeating: 1, count: 320),
-            duration: 0.01, source: source, sampleIdentity: identity)
+            duration: 0.01, source: source, sampleIdentity: identity,
+            systemAudioAdmission: source == .system ? NativeMutationFence() : nil)
+    }
+}
+
+private actor DraftPressureFixture {
+    var usage = ResourceUsageSnapshot.unavailable
+    var hot = false
+
+    func update(time: Double, busy: Bool, hot: Bool = false) {
+        self.hot = hot
+        usage = .init(sampleUptime: time, systemFiveSecondCPUPercent: busy ? 90 : 65, isCurrent: true)
     }
 }
 

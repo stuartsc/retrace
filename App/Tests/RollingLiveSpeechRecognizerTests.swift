@@ -4,6 +4,52 @@ import Shared
 @testable import App
 
 final class RollingLiveSpeechRecognizerTests: XCTestCase {
+    func testHeldNativePreparationPreservesSmallPacketsAndTheirClocks() async throws {
+        let release = AsyncStream<Void>.makeStream()
+        let native = WarmupRecognizer(release: release.stream)
+        let recognizer = RollingLiveSpeechRecognizer(warmup: LiveSpeechWarmupGate(), makeRecognizer: { native })
+        let generation = UUID(), continuity = UUID(), origin = Date(), grant = NativeMutationFence()
+        let frames: Int64 = 171
+        let packets: [CapturedAudio] = (0..<250).map { index in
+            let start = Int64(index) * frames
+            let nanos = UInt64(start) * 62_500
+            return .init(timestamp: origin.addingTimeInterval(Double(start) / 16_000),
+                audioData: Data(repeating: UInt8(index), count: Int(frames) * 2), duration: Double(frames) / 16_000,
+                source: .system, sampleIdentity: .init(recordingGeneration: generation, continuityID: continuity,
+                    startSample: start, sampleCount: frames, sampleRate: 16_000, approximateOrigin: origin),
+                clockAnchor: .init(sampleContinuousNanos: nanos, callbackContinuousNanos: nanos + 500,
+                    uncertaintyNanos: 500, nativePresentationValue: start, nativePresentationTimescale: 16_000,
+                    nativeSampleRate: 16_000, nativeFrameCount: Int(frames)), systemAudioAdmission: grant)
+        }
+        let feed = WarmupAudioFeed(packets)
+        let input = AsyncStream(unfolding: { await feed.next() })
+        let run = Task { try await recognizer.run(input: input) { _ in } }
+        defer { release.continuation.finish(); run.cancel() }
+        try await wait { await feed.exhausted }
+        release.continuation.finish()
+        try await run.value
+
+        let received = await native.packets
+        XCTAssertEqual(received.map(\.id), packets.map(\.id))
+        XCTAssertEqual(received.map(\.sampleIdentity), packets.map(\.sampleIdentity))
+        XCTAssertEqual(received.map(\.clockAnchor), packets.map(\.clockAnchor))
+        XCTAssertTrue(received.allSatisfy { $0.systemAudioAdmission === grant })
+    }
+
+    func testInboxRejectsOversizedBacklogAndDiscardsOnShutdown() async {
+        let inbox = LiveSpeechInbox()
+        let ids = (UUID(), UUID(), Date())
+        for index in 0..<300 {
+            let frame = packet(Int64(index * 160), ids: ids)
+            XCTAssertTrue(inbox.offer(frame, frames: 160))
+        }
+        XCTAssertFalse(inbox.offer(packet(48_000, ids: ids), frames: 160))
+        inbox.finish(discard: true)
+        var iterator = inbox.stream().makeAsyncIterator()
+        let afterShutdown = await iterator.next()
+        XCTAssertNil(afterShutdown)
+    }
+
     func testForcedRolloverPublishesEachSampleRangeOnceAndRecoversSharedWarmSlot() async throws {
         let engines = HandoffEngines()
         let gate = LiveSpeechWarmupGate()
@@ -72,6 +118,34 @@ final class RollingLiveSpeechRecognizerTests: XCTestCase {
             sampleCount: 160, sampleRate: 16_000, approximateOrigin: ids.2)
         return .init(timestamp: ids.2, audioData: Data(repeating: 1, count: 320), duration: 0.01,
                      source: .microphone, sampleIdentity: id)
+    }
+}
+
+private actor WarmupAudioFeed {
+    private let packets: [CapturedAudio]
+    private var index = 0
+    private(set) var exhausted = false
+
+    init(_ packets: [CapturedAudio]) { self.packets = packets }
+
+    func next() -> CapturedAudio? {
+        guard index < packets.count else { exhausted = true; return nil }
+        defer { index += 1 }
+        return packets[index]
+    }
+}
+
+private actor WarmupRecognizer: VoiceRecognitionProtocol {
+    let release: AsyncStream<Void>
+    private(set) var packets: [CapturedAudio] = []
+
+    init(release: AsyncStream<Void>) { self.release = release }
+
+    func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        for await _ in release {}
+        try Task.checkCancellation()
+        try await receive(.ready)
+        for await packet in input { packets.append(packet) }
     }
 }
 

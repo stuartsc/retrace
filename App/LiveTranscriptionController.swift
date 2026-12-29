@@ -17,6 +17,10 @@ public actor LiveTranscriptionController {
     private var pendingFallback: [AudioSource: (revision: UUID, reason: VoiceRecognitionError)] = [:]
     private let nativeSpeechAssetsInstalled: @Sendable () async -> Bool
     private let underPressure: @Sendable () async -> Bool
+    private let cpuUsage: @Sendable () async -> ResourceUsageSnapshot
+    private var pressure = LivePreviewPressure()
+    private var pressureRead: UInt64 = 0
+    private var appliedPressureRead: UInt64 = 0
     private let changed: @Sendable () -> Void
     private let microphoneEvent: (@Sendable (VoiceRecognitionEvent) async -> Void)?
     private let sourceIdleTimeout: Duration
@@ -71,6 +75,7 @@ public actor LiveTranscriptionController {
                 savedWindows: WindowedRecordingExcerpts? = nil,
                 spellingHints: LiveSpellingHints? = nil,
                 underPressure: @escaping @Sendable () async -> Bool = { false },
+                cpuUsage: @escaping @Sendable () async -> ResourceUsageSnapshot = { .unavailable },
                 sourceIdleTimeout: Duration = .seconds(5),
                 retryInterval: Duration = .seconds(30),
                 changed: @escaping @Sendable () -> Void = {
@@ -94,6 +99,7 @@ public actor LiveTranscriptionController {
         self.spellingHints = spellingHints
         self.savedWindows = savedWindows
         self.underPressure = underPressure
+        self.cpuUsage = cpuUsage
         self.changed = changed
         self.microphoneEvent = microphoneEvent
         self.makeRecognizer = makeRecognizer
@@ -242,7 +248,7 @@ public actor LiveTranscriptionController {
     private func finishDecoderReload() async {
         await join(mic, native: false)
         await join(mac, native: false)
-        let pressured = !terminal && enabled && recording ? await underPressure() : false
+        await refreshPressure()
         let pending = pendingFallback
         pendingFallback.removeAll()
         decoderReload = nil
@@ -250,7 +256,6 @@ public actor LiveTranscriptionController {
         for lane in [mic, mac] {
             guard let next = pending[lane.source], next.revision == lane.revision,
                   lane.permitted, lane.task == nil else { continue }
-            if pressured { setState(lane, .resourcePressure); continue }
             lane.packets.watch()
             start(lane, fallback: next.reason)
         }
@@ -282,6 +287,10 @@ public actor LiveTranscriptionController {
         // Invalidate both streams before any await so pausing immediately fences stale callbacks.
         let micToken = invalidate(mic)
         let macToken = invalidate(mac)
+        if !recording || !enabled {
+            pressure = .init()
+            appliedPressureRead = pressureRead
+        }
         if recording && enabled && timer == nil {
             timer = Task { [weak self] in
                 while !Task.isCancelled {
@@ -343,9 +352,9 @@ public actor LiveTranscriptionController {
         guard enabled, lane.permitted else { setState(lane, .disabled); return }
         guard recording else { setState(lane, .waitingForMicrophone); return }
         lane.packets.watch()
-        let pressure = await underPressure()
+        await refreshPressure()
         guard lane.revision == version, !terminal else { return }
-        guard !pressure else { setState(lane, .resourcePressure); return }
+        guard !pressure.deferWork else { setState(lane, .resourcePressure); return }
         if lane === mac && mic.permitted && mic.snapshot.state == .preparing {
             setState(mac, .preparing)
             return
@@ -362,6 +371,12 @@ public actor LiveTranscriptionController {
 
     private func start(_ lane: Lane, fallback reason: VoiceRecognitionError? = nil) {
         guard !terminal, recording, enabled, lane.permitted, lane.task == nil else { return }
+        if pressure.deferWork {
+            lane.fallbackReason = reason
+            lane.retryAfter = .now
+            setState(lane, .resourcePressure)
+            return
+        }
         // Routes and Apple refusals may arrive while old borrowers are unwinding.
         // Keep only the latest original refusal per lane until the shared decoder is free.
         if let reason, decoderReload != nil {
@@ -571,10 +586,25 @@ public actor LiveTranscriptionController {
         await configure(lane, token: version)
     }
 
+    private func refreshPressure() async {
+        guard !terminal, enabled, recording else { return }
+        pressureRead &+= 1
+        let read = pressureRead
+        let cpu = await cpuUsage()
+        let immediate = await underPressure()
+        guard !terminal, enabled, recording, read > appliedPressureRead else { return }
+        appliedPressureRead = read
+        pressure.update(cpu: cpu, immediate: immediate)
+    }
+
     func checkConditions() async {
         guard !terminal, enabled, recording else { return }
-        let pressured = await underPressure()
+        await refreshPressure()
         guard !terminal, enabled, recording else { return }
+        // Fence both native lanes before waiting for either recogniser to exit.
+        let stopNative = [mic, mac].filter { pressure.stopNative && !$0.windowed && $0.task != nil }
+        for lane in stopNative { _ = invalidate(lane) }
+        for lane in stopNative { setState(lane, .resourcePressure) }
         var installed: Bool?
         for lane in [mic, mac] where lane.permitted {
             if decoderReload != nil, pendingFallback[lane.source]?.revision == lane.revision { continue }
@@ -586,6 +616,7 @@ public actor LiveTranscriptionController {
             }
             if prior != lane.snapshot.spans.count { publish() }
             let activity = lane.packets.packetActivity
+            let pressured = pressure.deferWork
             if lane.task != nil, ContinuousClock.now - max(lane.started, activity.time ?? lane.started) > sourceIdleTimeout {
                 let version = invalidate(lane, watch: true)
                 waitForNextPacket(lane, after: activity.serial)
@@ -597,16 +628,15 @@ public actor LiveTranscriptionController {
                 // Stop expensive work while keeping the exact input grant for
                 // words that already returned. A route/privacy change still
                 // tears down the whole stream and revokes those grants.
-                if pressured {
-                    guard lane.snapshot.state != .resourcePressure else { continue }
+                if pressured, lane.snapshot.state != .resourcePressure {
                     setState(lane, .resourcePressure)
                 }
                 let version = lane.revision
                 await local.setResourcePressure(pressured)
-                if !pressured, lane.revision == version, !terminal {
+                if !pressured, !pressure.deferWork, lane.revision == version, !terminal {
                     setState(lane, .windowedPreview)
                 }
-            } else if pressured, lane.task != nil {
+            } else if pressured, lane.windowed, lane.task != nil {
                 _ = invalidate(lane)
                 setState(lane, .resourcePressure)
                 await join(lane)
@@ -614,6 +644,10 @@ public actor LiveTranscriptionController {
                       (lane.task == nil || lane.windowed),
                       lane.awaitingPacketAfter == nil || lane.awaitingPacketAfter != activity.serial {
                 if lane === mac && mic.permitted && mic.snapshot.state == .preparing { continue }
+                if lane.task == nil, lane.snapshot.state == .resourcePressure, let reason = lane.fallbackReason {
+                    start(lane, fallback: reason)
+                    continue
+                }
                 if lane.task != nil, lane.fallbackReason == .insufficientResources {
                     // Retrying the same contention every 30 seconds drops words and the
                     // warmed local model. Retry once the specific native peer has released
@@ -635,6 +669,7 @@ public actor LiveTranscriptionController {
                 await configure(lane, token: version)
             }
         }
+        for lane in stopNative { await join(lane) }
     }
 
     public func close() async {
@@ -694,6 +729,32 @@ public actor LiveTranscriptionController {
         if let error = error as? VoiceRecognitionError { return "\(error)" }
         if error is CancellationError { return "cancelled" }
         return String(describing: type(of: error))
+    }
+}
+
+/// Windowed inference and cold starts yield immediately. A running native stream
+/// relinquishes its sample clock only for heat or persistent host saturation.
+private struct LivePreviewPressure {
+    private static let sustainedSeconds: Double = 10
+    private var lastSample: Double?
+    private var busySince: Double?
+    private(set) var deferWork = false
+    private(set) var stopNative = false
+
+    mutating func update(cpu: ResourceUsageSnapshot, immediate: Bool) {
+        guard cpu.isCurrent, let time = cpu.sampleUptime, time.isFinite,
+              let percent = cpu.systemFiveSecondCPUPercent, percent.isFinite, (0...100).contains(percent) else {
+            self = Self()
+            deferWork = immediate
+            stopNative = immediate
+            return
+        }
+        if let lastSample, time < lastSample || time - lastSample > 3 { busySince = nil }
+        let busy = percent > 85
+        busySince = busy ? (busySince ?? time) : nil
+        lastSample = time
+        deferWork = immediate || busy
+        stopNative = immediate || busySince.map { time - $0 >= Self.sustainedSeconds } == true
     }
 }
 

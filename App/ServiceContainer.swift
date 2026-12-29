@@ -977,10 +977,9 @@ public actor ServiceContainer {
         liveSpellingHints.configure(hints.enabled ? FuseIntelSpellingClient.endpoint(hints.endpoint) : nil)
         let owner = LiveTranscriptionController(previewGovernor: backgroundProcessing,
             savedWindows: windowedRecordingExcerpts, spellingHints: liveSpellingHints, underPressure: {
-            let snapshot = await resource.snapshot()
-            return ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical ||
-                (snapshot.isCurrent && (snapshot.systemFiveSecondCPUPercent ?? 0) > 85)
-        }, microphoneEvent: { [weak self] event in
+            let thermal = ProcessInfo.processInfo.thermalState
+            return thermal == .serious || thermal == .critical || ThermalPressure.shared.isHoldingBack
+        }, cpuUsage: { await resource.snapshot() }, microphoneEvent: { [weak self] event in
             await self?.voiceMarkerOwner?.receiveSharedPreview(event)
         })
         liveTranscriptionOwner = owner

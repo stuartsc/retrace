@@ -23,7 +23,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
     private final class Engine {
         let id = UUID()
         let native: any VoiceRecognitionProtocol
-        let inlet: AsyncStream<CapturedAudio>.Continuation
+        let inlet = LiveSpeechInbox()
         var task: Task<Void, Never>?
         var ready = false
         var through: Int64?
@@ -32,9 +32,8 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
         var markNextRollover = false
         var held: [VoiceRecognitionUpdate] = []
         var requestTask: Task<Void, Never>?
-        init(_ native: any VoiceRecognitionProtocol, _ inlet: AsyncStream<CapturedAudio>.Continuation) {
+        init(_ native: any VoiceRecognitionProtocol) {
             self.native = native
-            self.inlet = inlet
         }
     }
 
@@ -102,7 +101,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
         current = nil
         warming = nil
         for engine in engines {
-            engine.inlet.finish()
+            engine.inlet.finish(discard: true)
             engine.task?.cancel()
             engine.requestTask?.cancel()
         }
@@ -123,13 +122,13 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
 
     private func launch() throws -> Engine {
         let native = try factory()
-        let input = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(LiveDraftPacketQueue.packetLimit))
-        let engine = Engine(native, input.continuation)
+        let engine = Engine(native)
+        let input = engine.inlet.stream()
         let id = engine.id
         engine.task = Task { [weak self] in
             var failure: Error?
             do {
-                try await native.run(input: input.stream) { [weak self] event in
+                try await native.run(input: input) { [weak self] event in
                     guard let self else { throw CancellationError() }
                     try await self.receive(event, id: id)
                 }
@@ -140,7 +139,9 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
     }
 
     private func forward(_ packet: CapturedAudio) throws {
-        guard let primary = current, let source = packet.sampleIdentity, source.isValid else {
+        guard let primary = current, let source = packet.sampleIdentity, source.isValid,
+              packet.sampleRate == 16_000, packet.channels == 1, source.sampleCount <= 16_000,
+              source.sampleCount * 2 == packet.audioData.count else {
             throw VoiceRecognitionError.invalidInput
         }
         if let previous = last,
@@ -151,13 +152,13 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
         last = source
         let end = source.startSample + source.sampleCount
         if nextWarm == nil { nextWarm = Self.advance(source.startSample, interval) }
-        if case .dropped = primary.inlet.yield(packet) {
+        if !primary.inlet.offer(packet, frames: source.sampleCount) {
             Log.warning("[LiveDraft] Preview overflow phase=recogniser packetFrames=\(source.sampleCount)", category: .processing)
             throw VoiceRecognitionError.droppedInput
         }
         history.append(packet)
         if let candidate = warming {
-            if case .dropped = candidate.inlet.yield(packet) { abandon(candidate); return }
+            if !candidate.inlet.offer(packet, frames: source.sampleCount) { abandon(candidate); return }
             if let target, end - target > grace { abandon(candidate) }
         } else if retiring.isEmpty, end >= (nextWarm ?? .max), primary.ready {
             if let lease = warmup.acquire() {
@@ -167,7 +168,9 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
                     warming = candidate
                     target = end
                     targetSource = source
-                    if let prefix = history.packet() { candidate.inlet.yield(prefix) }
+                    if let prefix = history.packet(), let range = prefix.sampleIdentity {
+                        _ = candidate.inlet.offer(prefix, frames: range.sampleCount)
+                    }
                 } catch {
                     warmup.release(lease)
                     nextWarm = Self.advance(end, 30 * 16_000)
@@ -285,7 +288,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
 
     private func retire(_ engine: Engine) {
         retiring[engine.id] = engine
-        engine.inlet.finish()
+        engine.inlet.finish(discard: true)
         engine.task?.cancel()
         engine.requestTask?.cancel()
     }

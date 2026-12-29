@@ -369,7 +369,7 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         let local = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: .microphone, windowFrames: 8_000)
         let ledger = WindowedRecordingExcerpts(storeID: UUID())
-        let owner = LiveTranscriptionController(savedWindows: ledger, underPressure: { await pressure.active }, changed: {},
+        let owner = LiveTranscriptionController(savedWindows: ledger, cpuUsage: { await pressure.usage }, changed: {},
             makeMicrophoneWindowedRecognizer: { local }, makeRecognizer: { ExcerptRefused() })
         let now = Date().addingTimeInterval(-2), ids = (UUID(), UUID())
         let first = packet(.microphone, start: 0, origin: now, ids: ids, output: .init())
@@ -886,8 +886,12 @@ final class WindowedRecordingExcerptTests: XCTestCase {
 
 private enum ExcerptTestError: Error { case timeout }
 private actor ExcerptPressure {
-    private(set) var active = false
-    func set(_ value: Bool) { active = value }
+    private var time = 0.0
+    private(set) var usage = ResourceUsageSnapshot.unavailable
+    func set(_ value: Bool) {
+        time += 1
+        usage = .init(sampleUptime: time, systemFiveSecondCPUPercent: value ? 90 : 65, isCurrent: true)
+    }
 }
 private actor ExcerptRefused: VoiceRecognitionProtocol {
     func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {

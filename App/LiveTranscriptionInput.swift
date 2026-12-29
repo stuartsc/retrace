@@ -16,6 +16,74 @@ public final class LiveTranscriptionInput: Sendable {
     }
 }
 
+/// A native analyser may prepare for longer than 128 ten-millisecond callbacks.
+/// Bound its pending audio by sample duration and packet count. The reader pulls
+/// immediately when ready and retains the capture clock and admission of each packet.
+final class LiveSpeechInbox: @unchecked Sendable {
+    static let frameLimit: Int64 = 3 * 16_000
+    private static let packetLimit = 384
+    private let lock = NSLock()
+    private var packets = [(audio: CapturedAudio, frames: Int64)?](repeating: nil, count: packetLimit)
+    private var first = 0
+    private var count = 0
+    private var frames: Int64 = 0
+    private var finished = false
+    private var reader: CheckedContinuation<CapturedAudio?, Never>?
+
+    func stream() -> AsyncStream<CapturedAudio> {
+        AsyncStream(unfolding: { await self.next() })
+    }
+
+    /// Returns false only on a capacity breach. The owner must end coverage
+    /// instead of trying to concatenate audio across the missing sample range.
+    func offer(_ packet: CapturedAudio, frames added: Int64) -> Bool {
+        lock.withLock {
+            if finished { return true }
+            if let reader {
+                self.reader = nil
+                reader.resume(returning: packet)
+                return true
+            }
+            guard count < packets.count, added <= Self.frameLimit - frames else { return false }
+            packets[(first + count) % packets.count] = (packet, added)
+            count += 1
+            frames += added
+            return true
+        }
+    }
+
+    func finish(discard: Bool = false) {
+        lock.withLock {
+            if discard {
+                for i in 0..<count { packets[(first + i) % packets.count] = nil }
+                count = 0
+                frames = 0
+            }
+            finished = true
+            reader?.resume(returning: nil)
+            reader = nil
+        }
+    }
+
+    private func next() async -> CapturedAudio? {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { reader in
+                lock.withLock {
+                    if Task.isCancelled { reader.resume(returning: nil) }
+                    else if let packet = packets[first] {
+                        packets[first] = nil
+                        first = (first + 1) % packets.count
+                        count -= 1
+                        frames -= packet.frames
+                        reader.resume(returning: packet.audio)
+                    } else if finished { reader.resume(returning: nil) }
+                    else { self.reader = reader }
+                }
+            }
+        } onCancel: { finish(discard: true) }
+    }
+}
+
 /// Used while a permitted source wakes or an overlapping recogniser warms.
 /// A single contiguous 400 ms tail can be replayed once per new subscription.
 struct LiveDraftLookback {
