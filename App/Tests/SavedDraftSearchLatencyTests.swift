@@ -103,7 +103,7 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
                                 let upper = Double(seen - window.began) / 1_000_000
                                 observations.append(String(format: "DRAFT_SEARCH_SAMPLE source=%@ run=%d postcommit_ms=%.3f upper_ms=%.3f polls=%d",
                                     source.rawValue, run + 1, elapsed, upper, polls))
-                                XCTAssertLessThan(upper, 2_000, "Upper bound includes the raw SQLite INSERT")
+                                XCTAssertLessThan(upper, 2_000, "Upper bound includes the raw recording transaction")
                                 break
                             }
                             guard ContinuousClock.now < deadline else {
@@ -216,6 +216,7 @@ private final class RawAudioCommitTrace: @unchecked Sendable {
     struct Timing { let began: UInt64; let completed: UInt64 }
     private let lock = NSLock()
     private var started: UInt64?
+    private var inserted: Int64?
     private var times: [Int64: Timing] = [:]
     func timing(for id: Int64) -> Timing? { lock.withLock { times[id] } }
 
@@ -225,17 +226,28 @@ private final class RawAudioCommitTrace: @unchecked Sendable {
             let stmt = OpaquePointer(statement)
             guard let raw = sqlite3_sql(stmt) else { return 0 }
             let sql = String(cString: raw)
-            guard sql.hasPrefix("INSERT INTO audio_captures ("), sql.contains("'pending', 'raw'") else { return 0 }
+            guard let writer = sqlite3_db_handle(stmt) else { return 0 }
             let trace = Unmanaged<RawAudioCommitTrace>.fromOpaque(opaque).takeUnretainedValue()
-            // SQLite may trace an FTS trigger using the same outer statement handle.
+            // Start before lock acquisition and end only on the explicit COMMIT.
+            // A pending INSERT inside a transaction is not yet a visible row.
             if kind == UInt32(SQLITE_TRACE_STMT) {
+                guard sql.hasPrefix("BEGIN IMMEDIATE") else { return 0 }
                 guard let detail, !String(cString: detail.assumingMemoryBound(to: CChar.self)).hasPrefix("--") else { return 0 }
-                trace.lock.withLock { trace.started = AudioCaptureClock.nowNanos() }
-            } else if let writer = sqlite3_db_handle(stmt), sqlite3_get_autocommit(writer) == 1 {
-                let id = sqlite3_last_insert_rowid(writer)
                 trace.lock.withLock {
-                    if let began = trace.started { trace.times[id] = .init(began: began, completed: AudioCaptureClock.nowNanos()) }
+                    trace.started = AudioCaptureClock.nowNanos()
+                    trace.inserted = nil
+                }
+            } else if sql.hasPrefix("INSERT INTO audio_captures ("), sql.contains("'pending', 'raw'"),
+                      sqlite3_get_autocommit(writer) == 0, sqlite3_changes(writer) == 1 {
+                trace.lock.withLock { trace.inserted = sqlite3_last_insert_rowid(writer) }
+            } else if sql.hasPrefix("COMMIT") || sql.hasPrefix("ROLLBACK") {
+                trace.lock.withLock {
+                    if sql.hasPrefix("COMMIT"), sqlite3_get_autocommit(writer) == 1,
+                       let began = trace.started, let id = trace.inserted {
+                        trace.times[id] = .init(began: began, completed: AudioCaptureClock.nowNanos())
+                    }
                     trace.started = nil
+                    trace.inserted = nil
                 }
             }
             return 0
