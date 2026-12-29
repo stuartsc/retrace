@@ -239,7 +239,10 @@ def check_cache_file(cache, source, raw, mtime):
     # Reproduce CPython's normal timestamp cache without loading or executing cache bytes.
     code = compile(raw, str(source), "exec", dont_inherit=True, optimize=0)
     header = importlib.util.MAGIC_NUMBER + struct.pack("<III", 0, mtime & 0xffffffff, len(raw))
-    require(data == header + marshal.dumps(code), "Python cache differs from its verified source")
+    # py_compile keeps an owning reference while importlib serialises the code.
+    # A borrowed local alone on CPython 3.14 changes marshal's reference table.
+    owned = (code,)
+    require(data == header + marshal.dumps(owned[0]), "Python cache differs from its verified source")
 
 
 def read_release(capsule, *, allow_working=False, installed=False, verify_caches=False):

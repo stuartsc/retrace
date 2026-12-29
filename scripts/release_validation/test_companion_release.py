@@ -419,7 +419,7 @@ class ManagedCompanionReleaseTests(TestCase):
         candidate = self.capsule(self.output, self.new_files)
         cache = self.cache(self.old, self.worker)
         data = cache.read_bytes()
-        for offset in (0, 4, 8, 12, 16):
+        for offset in (0, 4, 8, 12, 16, len(data) // 2, len(data) - 1):
             with self.subTest(offset=offset):
                 damaged = bytearray(data)
                 damaged[offset] ^= 1
