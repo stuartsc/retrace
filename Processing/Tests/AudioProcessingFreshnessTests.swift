@@ -204,7 +204,7 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         let callsBeforeAdmission = await repairService.callCount
         let requestedKinds = await repairGovernor.requestedKinds
         XCTAssertEqual(callsBeforeAdmission, 0)
-        XCTAssertEqual(requestedKinds, [.overdueTranscription])
+        XCTAssertEqual(requestedKinds, [.recentTranscription])
         await repairGovernor.grantOne()
         let repaired = await eventually { await repairGovernor.releaseCount == 1 }
         XCTAssertTrue(repaired)
@@ -351,6 +351,11 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(threads, Array(repeating: 2, count: 10), "Selection must preserve the admitted CPU limit")
         let peak = await governor.peakActivePermits
         XCTAssertEqual(peak, 1)
+        let lanes = await governor.requestedKinds
+        XCTAssertEqual(Array(lanes.prefix(4)), [.freshTranscription, .recentTranscription,
+            .recentTranscription, .overdueTranscription], "Recent speech priority preserves the oldest-work turn")
+        XCTAssertEqual(lanes.dropFirst(7).first, .recentTranscription,
+            "The oldest remaining row is eight minutes old. Its place in the rotation must not slow recent speech.")
         let storedFiles = try FileManager.default.contentsOfDirectory(atPath: root.path)
         XCTAssertEqual(storedFiles.count, 10, "Scheduling never deletes saved recordings")
     }
@@ -466,7 +471,7 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         await stop(run)
         XCTAssertTrue(completed)
         let kinds = await governor.requestedKinds
-        XCTAssertEqual(kinds.first, .overdueTranscription)
+        XCTAssertEqual(kinds.first, .recentTranscription)
         let pending = try await queries.getUntranscribedBatches(limit: 100)
         XCTAssertEqual(Set(pending.map(\.id)), [oldRepair, quiet, companionRepair])
     }
@@ -486,7 +491,7 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         await governor.grantOne()
         await fulfillment(of: [repairInferenceEntered], timeout: 20)
         let admittedKinds = await governor.requestedKinds
-        XCTAssertEqual(admittedKinds, [.overdueTranscription])
+        XCTAssertEqual(admittedKinds, [.recentTranscription])
 
         var speech = try XCTUnwrap(fixturePCM)
         if speech.count < 15 * 32_000 { speech.append(Data(count: 15 * 32_000 - speech.count)) }
@@ -609,6 +614,29 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         await stop(run)
         let remaining = try await queries.getUntranscribedBatches(limit: 100)
         XCTAssertEqual(remaining.map(\.id), [saved])
+    }
+
+    func testRecentSpeechLosesItsPriorityWhenItsPendingRowIsReclassifiedAsQuiet() async throws {
+        let now = Date()
+        let speech = try await seed(at: now.addingTimeInterval(-12 * 60))
+        let quiet = try await seed(at: now.addingTimeInterval(-5 * 60))
+        try await queries.updateBatchOutcome(id: quiet, text: "", transcriptStatus: "pending",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.lowEnergyPending)
+        let service = FreshnessTestTranscriber()
+        let governor = FreshnessTestGovernor()
+        let run = start(service: service, governor: governor)
+        let requested = await eventually { await governor.requestedKinds.last == .recentTranscription }
+        XCTAssertTrue(requested, "The older speech row earns priority ahead of the newer quiet row")
+        try await queries.updateBatchOutcome(id: speech, text: "", transcriptStatus: "pending",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.lowEnergyPending)
+        await governor.grantOne()
+        let downgraded = await eventually { await governor.requestedKinds.last == .overdueTranscription }
+        await stop(run)
+        let calls = await service.callCount
+        XCTAssertTrue(downgraded, "Quiet work returns to the older-audio lane")
+        XCTAssertEqual(calls, 0, "A stale priority permit must not start low-energy work")
+        let remaining = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(Set(remaining.map(\.id)), [speech, quiet])
     }
 
     func testQueueReadRecoversAndCanonicalLaneChangeRevokesStaleSelection() async throws {

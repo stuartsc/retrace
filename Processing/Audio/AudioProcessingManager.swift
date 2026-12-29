@@ -851,11 +851,11 @@ public actor AudioProcessingManager {
         if governor != nil, persistedBatch.pendingRecord != nil {
             // The legacy SQLite pending row is the queue. No deferred PCM or metadata array.
             if admissionKind == .ambientSpeech ||
-                (admissionKind == .overdueTranscription && persistedBatch.hasSpeechPriority) {
+                (admissionKind?.isPacedTranscription == true && persistedBatch.hasSpeechPriority) {
                 freshArrivalPending = freshArrivalPending || persistedBatch.hasSpeechPriority
                 admissionTask?.cancel()
             }
-            if (activeAutomaticKind == .overdueTranscription || activeAutomaticKind == .ambientSpeech),
+            if (activeAutomaticKind?.isPacedTranscription == true || activeAutomaticKind == .ambientSpeech),
                persistedBatch.hasSpeechPriority {
                 freshArrivalPending = true
                 activeAutomaticPermit?.cancellation.cancel()
@@ -882,6 +882,10 @@ public actor AudioProcessingManager {
         if governor != nil, liveTranscriptionQueue.isEmpty,
            transcriptionService is MockTranscriptionService { return }
         liveTranscriptionWorker = Task(priority: .utility) { await self.processLiveTranscriptionQueue() }
+    }
+
+    private static func isRecentFirstPass(_ row: UntranscribedBatch) -> Bool {
+        row.hasSpeechPriority && (0...900).contains(Date().timeIntervalSince(row.startTime))
     }
 
     private func processLiveTranscriptionQueue() async {
@@ -923,7 +927,13 @@ public actor AudioProcessingManager {
                         excluding: deferred, preferSpeech: preferSpeech))
                 }
                 if let fresh {
-                    kind = currentSpeech?.id == fresh.id ? .freshTranscription : .overdueTranscription
+                    if currentSpeech?.id == fresh.id {
+                        kind = .freshTranscription
+                    } else if Self.isRecentFirstPass(fresh) {
+                        kind = .recentTranscription
+                    } else {
+                        kind = .overdueTranscription
+                    }
                 } else {
                     kind = .ambientSpeech
                 }
@@ -954,7 +964,7 @@ public actor AudioProcessingManager {
                     } else if let recent {
                         fresh = recent
                         recentRepair = true
-                        kind = .overdueTranscription
+                        kind = .recentTranscription
                     } else if fresh == nil {
                         if recentScanIncomplete { continue }
                         if !deferred.isEmpty, try await nextUnownedRepair(queueReader) == nil, !hasMoreRepairCandidates {
@@ -1034,9 +1044,12 @@ public actor AudioProcessingManager {
                                 : .firstPass(preferRecent: preferRecent, excluding: deferred, preferSpeech: preferSpeech)
                             let selected = try await queueReader.selectPendingAudio(selection)
                             guard let firstPass = selected else { return false }
-                            if kind == .overdueTranscription,
-                               try await queueReader.selectPendingAudio(.fresh(excluding: deferred))?.id == firstPass.id {
-                                return false // New speech gets a fresh admission, not a paced old turn.
+                            if kind.isPacedTranscription {
+                                let current = try await queueReader.selectPendingAudio(.fresh(excluding: deferred))
+                                if current?.id == firstPass.id { return false }
+                                // Recheck the selected row itself. The reserved oldest turn
+                                // can have other, newer speech waiting behind it.
+                                if kind == .recentTranscription && !Self.isRecentFirstPass(firstPass) { return false }
                             }
                             row = firstPass
                         } else if let repair = try await nextUnownedRepair(queueReader) {

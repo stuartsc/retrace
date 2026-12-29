@@ -2,15 +2,18 @@ import Foundation
 
 /// Automatic work only. Recording, playback, explicit searches and dictation do not acquire a permit.
 public enum BackgroundProcessingKind: String, Sendable {
-    case livePreview, conversationOverlap, freshTranscription, overdueTranscription, ambientSpeech, ambientSilence, freshOCR, historicalOCR, refinement, indexing, localSummary
+    case livePreview, conversationOverlap, freshTranscription, overdueTranscription, recentTranscription
+    case ambientSpeech, ambientSilence, freshOCR, historicalOCR, refinement, indexing, localSummary
     /// One verified local recording, never a bulk refinement pass.
     case localAudioRefinement
 
     /// Fresh capture preparation has a latency budget, not an inactivity requirement.
     public var isFreshAudio: Bool { self == .livePreview || self == .freshTranscription }
     public var isFresh: Bool { self == .freshOCR || isFreshAudio }
-    /// Saved audio rows only. Volatile previews never claim or complete one.
-    public var isFirstPass: Bool { self == .freshTranscription || self == .overdueTranscription }
+    /// Saved audio outside the fresh lane shares an ordinary rest.
+    public var isPacedTranscription: Bool { self == .overdueTranscription || self == .recentTranscription }
+    /// Preparing first-pass text from a saved audio row, including repairing a draft.
+    public var isFirstPass: Bool { self == .freshTranscription || isPacedTranscription }
 }
 
 /// Synchronous, lock-protected cancellation for native inference callbacks.

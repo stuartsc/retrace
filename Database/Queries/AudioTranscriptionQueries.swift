@@ -1952,7 +1952,8 @@ public actor AudioTranscriptionQueries {
                    transcript_status = 'needs_repair' AND
                    instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0,
                    text, detected_language, CASE WHEN quality_flags = '\(AudioPreparationMetadata.windowedExcerpt)' THEN text END,
-                   transcript_status='needs_repair'
+                   transcript_status='needs_repair',
+                   transcript_status='pending' AND COALESCE(quality_flags, '') != '\(AudioPreparationMetadata.lowEnergyPending)'
             FROM audio_captures
             WHERE transcript_status = ?
             \(timeRange == nil ? "" : "AND start_time BETWEEN ? AND ?")
@@ -2011,7 +2012,8 @@ public actor AudioTranscriptionQueries {
             audioSize: sqlite3_column_int64(statement, 5),
             startTimeMilliseconds: start, endTimeMilliseconds: end,
             retainedFirstPass: Self.retainedFirstPass(from: statement),
-            windowedExcerpt: Self.windowedExcerpt(from: statement))
+            windowedExcerpt: Self.windowedExcerpt(from: statement),
+            hasSpeechPriority: sqlite3_column_int(statement, 11) == 1)
     }
 
     private static func windowedExcerpt(from statement: OpaquePointer?) -> UntranscribedBatch.Excerpt? {
@@ -3077,6 +3079,9 @@ public struct UntranscribedBatch: Sendable {
     }
     public let windowedExcerpt: Excerpt?
     public var needsFirstPassRepair: Bool { retainedFirstPass != nil }
+    /// Same test as the fresh queue. Even an oldest-first selection can be
+    /// recent. Rows from manual reads receive no automatic scheduling credit.
+    public let hasSpeechPriority: Bool
 
     public init(
         id: Int64,
@@ -3088,7 +3093,8 @@ public struct UntranscribedBatch: Sendable {
         startTimeMilliseconds: Int64? = nil,
         endTimeMilliseconds: Int64? = nil,
         retainedFirstPass: DetailedTranscriptionResult? = nil,
-        windowedExcerpt: Excerpt? = nil
+        windowedExcerpt: Excerpt? = nil,
+        hasSpeechPriority: Bool = false
     ) {
         self.id = id
         self.startTime = startTime
@@ -3100,5 +3106,6 @@ public struct UntranscribedBatch: Sendable {
         self.endTimeMilliseconds = endTimeMilliseconds ?? Schema.dateToTimestamp(endTime)
         self.retainedFirstPass = retainedFirstPass
         self.windowedExcerpt = windowedExcerpt
+        self.hasSpeechPriority = hasSpeechPriority
     }
 }

@@ -875,6 +875,7 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         let optional = try await governor.tryAcquire(.overdueTranscription)
         let first = try XCTUnwrap(optional, "Old audio can progress above the app-only soft target")
         XCTAssertEqual(first.threadCount, 1)
+        clock.advance(10)
         await governor.release(first)
         let old = Task { try await governor.acquire(.overdueTranscription) }
         try await waitForQueue(governor, count: 1)
@@ -882,16 +883,154 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         XCTAssertEqual(waiting.waitReason, .audioPacing)
         let freshOptional = try await governor.tryAcquire(.freshTranscription)
         await governor.release(try XCTUnwrap(freshOptional, "Fresh speech bypasses old-audio pacing"))
-        clock.advance(29)
+        let live = try await governor.tryAcquire(.livePreview)
+        await governor.release(try XCTUnwrap(live, "Live preview bypasses old-audio pacing"))
+        clock.advance(30)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample))
+        let originalPace = await governor.snapshot()
+        XCTAssertFalse(originalPace.isRunning, "Ten seconds of work needs more than the ordinary thirty seconds of rest")
+        clock.advance(59)
         await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample))
         let before = await governor.snapshot()
-        XCTAssertFalse(before.isRunning)
+        XCTAssertFalse(before.isRunning, "A ten-second single-thread turn gets ninety seconds of rest under load")
         clock.advance(1)
         await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample))
         let after = await governor.snapshot()
         XCTAssertEqual(after.activeKind, .overdueTranscription)
         await governor.release(try await old.value)
         await governor.close()
+    }
+
+    func testSavedAudioRestScalesWithCostOnlyForOlderFirstPasses() async throws {
+        let cases: [(BackgroundProcessingKind, TimeInterval, TimeInterval)] = [
+            (.overdueTranscription, 2, 30), (.overdueTranscription, 5, 45),
+            (.overdueTranscription, 25, 90), (.recentTranscription, 10, 30)
+        ]
+        for (kind, run, rest) in cases {
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+            await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40)))
+            let first = try await governor.tryAcquire(kind)
+            clock.advance(run)
+            await governor.release(try XCTUnwrap(first))
+            clock.advance(rest - 1)
+            let early = try await governor.tryAcquire(kind)
+            XCTAssertNil(early, "\(kind) after \(run) seconds of work")
+            clock.advance(1)
+            let next = try await governor.tryAcquire(kind)
+            await governor.release(try XCTUnwrap(next, "\(kind) allowed at \(rest) seconds of rest"))
+            await governor.close()
+        }
+    }
+
+    func testRecentSpeechAndDraftRepairBypassOnlyTheAdditionalOldAudioRest() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        await governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: cpuSample(cpu: 40)))
+        let first = try await governor.tryAcquire(.overdueTranscription)
+        clock.advance(10)
+        await governor.release(try XCTUnwrap(first))
+        let review = try await governor.tryAcquire(.localAudioRefinement)
+        await governor.release(try XCTUnwrap(review, "Local quality review keeps its own short-pause policy"))
+        clock.advance(29)
+        let early = try await governor.tryAcquire(.recentTranscription)
+        XCTAssertNil(early)
+        clock.advance(1)
+        let recent = try await governor.tryAcquire(.recentTranscription)
+        clock.advance(10)
+        await governor.release(try XCTUnwrap(recent, "Recent audio retains the ordinary thirty-second rest"))
+        clock.advance(49)
+        let old = try await governor.tryAcquire(.overdueTranscription)
+        XCTAssertNil(old, "Recent audio does not erase the still-running older first-pass deadline")
+        clock.advance(1)
+        let ready = try await governor.tryAcquire(.overdueTranscription)
+        await governor.release(try XCTUnwrap(ready))
+        await governor.close()
+    }
+
+    func testOldAudioResumesAtNormalPaceAfterRecoveryAndSurvivesRenewedCPUPressure() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40)))
+        let first = try await governor.tryAcquire(.overdueTranscription)
+        clock.advance(10)
+        await governor.release(try XCTUnwrap(first))
+        clock.advance(30)
+        let waiting = try await governor.tryAcquire(.overdueTranscription)
+        XCTAssertNil(waiting)
+        for uptime in 40...55 {
+            await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 10, uptime: Double(uptime))))
+            if uptime < 55 { clock.advance(1) }
+        }
+        let resumed = try await governor.tryAcquire(.overdueTranscription)
+        let permit = try XCTUnwrap(resumed)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40, uptime: 56)))
+        XCTAssertFalse(permit.cancellation.isCancelled, "The longer deadline is checked only at admission")
+        await governor.updateEnvironment(.init(idleSeconds: 0, pressureAllowsProcessing: false))
+        XCTAssertTrue(permit.cancellation.isCancelled, "Hard resource pressure still stops an admitted turn")
+        await governor.release(permit)
+        clock.advance(45)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40, uptime: 100)))
+        let next = try await governor.tryAcquire(.overdueTranscription)
+        await governor.release(try XCTUnwrap(next))
+        await governor.close()
+    }
+
+    func testQuietExplicitAndProcessNowBypassOlderAudioRestWithoutAddingToIt() async throws {
+        let clock = QuietGrantClock()
+        let scheduler = ConsumableBackgroundGrant()
+        let governor = BackgroundProcessingGovernor(scheduler: scheduler, monotonicNow: { clock.now })
+        let busy = BackgroundProcessingEnvironment(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40))
+        await governor.updateEnvironment(busy)
+        let first = try await governor.tryAcquire(.overdueTranscription)
+        clock.advance(10)
+        await governor.release(try XCTUnwrap(first))
+
+        let requested = try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            try await governor.tryAcquire(.overdueTranscription)
+        }
+        clock.advance(10)
+        await governor.release(try XCTUnwrap(requested, "Explicit requests bypass older audio rest"))
+        await governor.setProcessNow(true)
+        let processNow = try await governor.tryAcquire(.overdueTranscription)
+        clock.advance(10)
+        await governor.release(try XCTUnwrap(processNow, "Process Now starts immediately"))
+        await governor.setProcessNow(false)
+        scheduler.grant()
+        await governor.updateEnvironment(.init(idleSeconds: 600, resourceUsage: cpuSample(cpu: 40)))
+        let quiet = try await governor.tryAcquire(.overdueTranscription)
+        clock.advance(10)
+        await governor.release(try XCTUnwrap(quiet, "A quiet macOS grant can process older audio immediately"))
+
+        await governor.updateEnvironment(busy)
+        clock.advance(59)
+        let early = try await governor.tryAcquire(.overdueTranscription)
+        XCTAssertNil(early)
+        clock.advance(1)
+        let next = try await governor.tryAcquire(.overdueTranscription)
+        await governor.release(try XCTUnwrap(next, "The initial automatic rest ends on time"))
+        await governor.close()
+    }
+
+    func testCancelledOrBackwardsTimedOldAudioEarnsOnlyTheOrdinaryRest() async throws {
+        for cancelled in [false, true] {
+            let clock = QuietGrantClock()
+            clock.advance(20)
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+            await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40)))
+            let first = try await governor.tryAcquire(.overdueTranscription)
+            let permit = try XCTUnwrap(first)
+            clock.advance(cancelled ? 10 : -10)
+            if cancelled { permit.cancellation.cancel() }
+            await governor.release(permit)
+            clock.advance(29)
+            let early = try await governor.tryAcquire(.overdueTranscription)
+            XCTAssertNil(early)
+            clock.advance(1)
+            let next = try await governor.tryAcquire(.overdueTranscription)
+            await governor.release(try XCTUnwrap(next))
+            await governor.close()
+        }
     }
 
     func testFreshOCRProgressesOverCPUBudgetPacedToOnePerTwoSeconds() async throws {
