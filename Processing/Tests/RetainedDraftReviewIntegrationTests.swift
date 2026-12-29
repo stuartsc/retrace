@@ -8,6 +8,16 @@ import Storage
 
 final class RetainedDraftReviewIntegrationTests: XCTestCase {
     func testRecoverAPreciselyTimedInteriorExcerptFromOriginalRecordingWithoutErasingDraft() async throws {
+        try await checkExcerpt(fragment: "the folder with the review team",
+                               whole: "please share the folder with the review team during lunch.", timed: true)
+    }
+
+    func testHighScoresWithoutTimingCannotPresentAnExcerptAsACompleteRecording() async throws {
+        try await checkExcerpt(fragment: "please review the draft today",
+                               whole: "please review the draft today over lunch", timed: false)
+    }
+
+    private func checkExcerpt(fragment: String, whole: String, timed: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("interior-excerpt-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let database = DatabaseManager(databasePath: root.appendingPathComponent("private.sqlite").path)
@@ -30,19 +40,24 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
             }
             let raw = try await queries.insertRawBatch(startTime: time, endTime: time.addingTimeInterval(4),
                 source: .microphone, audioPath: saved.filePath, audioSize: saved.fileSize)
-            let fragment = "the folder with the review team"
             try await queries.updateBatchOutcome(id: raw, text: fragment, transcriptStatus: "needs_review",
                 detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
-            let whole = "please share the folder with the review team during lunch."
-            let model = RetainedDraftReviewModel(text: whole, timed: true)
+            let model = RetainedDraftReviewModel(text: whole, timed: timed)
             let manager = AudioRefinementManager(transcriptionService: model, transcriptionQueries: queries,
                 audioWriter: writer, storageRoot: root, mediaReader: reader)
             let stats = await manager.processAllPendingRefinements(maxBatches: 1, recentSince: time.addingTimeInterval(-1))
-            XCTAssertEqual(stats.refinedCount, 1)
+            XCTAssertEqual(stats.refinedCount, timed ? 1 : 0)
             let visible = try await queries.searchTranscriptions(query: "lunch")
-            XCTAssertEqual(visible.map(\.transcriptionPass), [2])
-            XCTAssertEqual(visible.map(\.text), [whole])
-            XCTAssertEqual(visible.first?.batchAudioPath, saved.filePath)
+            if timed {
+                XCTAssertEqual(visible.map(\.transcriptionPass), [2])
+                XCTAssertEqual(visible.map(\.text), [whole])
+                XCTAssertEqual(visible.first?.batchAudioPath, saved.filePath)
+            } else {
+                XCTAssertTrue(visible.isEmpty)
+                let savedWords = try await queries.searchTranscriptions(query: "draft")
+                XCTAssertEqual(savedWords.map(\.text), [fragment])
+                XCTAssertEqual(savedWords.map(\.id), [raw])
+            }
             let prior = try await queries.getRetainedFirstPassEntry(id: raw)
             XCTAssertEqual(prior?.text, fragment)
             XCTAssertEqual(try Data(contentsOf: file), bytes)

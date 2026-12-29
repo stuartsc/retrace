@@ -19,6 +19,17 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
                     result: result, candidateIsClean: true, verifiedExcerptDuration: duration).accept
             }
             XCTAssertTrue(accepts(whole))
+            // A suffix goes through the ordinary short-prefix rule, and a
+            // one-word addition through the generic correction rule. Neither
+            // may silently upgrade an incomplete excerpt with dubious timing.
+            for proposed in [saved, "\(saved) please", "\(saved) over lunch"] {
+                XCTAssertTrue(accepts(proposed))
+                XCTAssertFalse(accepts(proposed, coverage: .partial))
+                XCTAssertFalse(accepts(proposed, repeatTime: true))
+                XCTAssertFalse(accepts(proposed, duration: 0.2))
+            }
+            XCTAssertTrue(accepts("\(saved) please", duration: nil, coverage: .partial))
+            XCTAssertFalse(accepts("\(saved) today"))
             XCTAssertFalse(accepts(whole, duration: nil))
             XCTAssertFalse(accepts(whole, duration: 1.20))
             XCTAssertFalse(accepts(whole, coverage: .partial))
