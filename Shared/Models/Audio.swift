@@ -5,6 +5,41 @@ import Foundation
 
 // MARK: - Audio Models
 
+/// Presentation rules only. These never classify audio or authorise removal.
+public enum TranscriptDisplayText {
+    /// Detailed history can show labelled sounds, but never decoder sentinels.
+    public static func readableWords(_ text: String) -> String? {
+        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard words.rangeOfCharacter(from: .alphanumerics) != nil else { return nil }
+        guard words.first == "[", words.last == "]" else { return words }
+        let token = words.lowercased()
+        switch token {
+        case "[silence]", "[hallucination]", "[decode_error]", "[blank_audio]", "[no audio]", "[_beg_]":
+            return nil
+        default:
+            if token.hasPrefix("[_tt_"), token.count > 6, token.dropFirst(5).dropLast().allSatisfy(\.isNumber) {
+                return nil
+            }
+            return words
+        }
+    }
+
+    /// A wider preview can revise spoken words. A standalone sound label
+    /// cannot replace them. Keep mixed speech and deliberate repetitions intact.
+    public static func spokenWords(_ text: String) -> String? {
+        guard let words = readableWords(text) else { return nil }
+        guard (words.first == "(" && words.last == ")") ||
+              (words.first == "[" && words.last == "]") else { return words }
+        let cue = words.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch cue {
+        case "silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
+             "background noise", "water running", "clicking", "door closes", "sighs", "music", "applause":
+            return nil
+        default: return words
+        }
+    }
+}
+
 /// Versioned queue metadata in the existing audio quality_flags column. These
 /// flags never authorize recording deletion or claim a successful transcript.
 public enum AudioPreparationMetadata {

@@ -241,6 +241,8 @@ private final class AuthoredPreviewReplay {
                 let opening = openings[source] == Array(expected.prefix(2))
                 print("PREVIEW_REPLAY source=\(source.rawValue) expected=\(expected.count) recall=\(recall) ending=\(canonical.last == expected.last) opening=\(opening) first_controller=\(String(describing: firstWords[source]))")
                 XCTAssertTrue(opening, "\(source.rawValue) first preview must contain the actual opening pair")
+                XCTAssertTrue(canonical.starts(with: expected.prefix(2)),
+                              "\(source.rawValue) later previews must retain the opening pair")
                 XCTAssertGreaterThanOrEqual(recall, 0.75, "\(source.rawValue) sentence word recall: \(recall)")
                 XCTAssertEqual(canonical.last, expected.last, "The end of the authored sentence must survive")
                 XCTAssertLessThan(try XCTUnwrap(firstWords[source]), .seconds(2), "Onset to Live controller, including leading fixture silence")

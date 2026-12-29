@@ -131,17 +131,7 @@ struct LiveTranscriptFeed {
 
     /// Older libraries can contain literal decoder outcomes in the text column.
     static func readableWords(_ text: String) -> String? {
-        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard words.rangeOfCharacter(from: .alphanumerics) != nil else { return nil }
-        if words.first == "[", words.last == "]" {
-            let token = words.lowercased()
-            switch token {
-            case "[silence]", "[hallucination]", "[decode_error]", "[blank_audio]", "[no audio]", "[_beg_]": return nil
-            default: break
-            }
-            if token.hasPrefix("[_tt_"), token.count > 6, token.dropFirst(5).dropLast().allSatisfy(\.isNumber) { return nil }
-        }
-        return words
+        TranscriptDisplayText.readableWords(text)
     }
 
     static func savedWords(in item: LiveTranscriptItem) -> SavedWords? {

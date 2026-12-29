@@ -1177,16 +1177,7 @@ public actor AudioTranscriptionQueries {
     }
 
     private static func hasConversationWords(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.rangeOfCharacter(from: .alphanumerics) != nil else { return false }
-        guard trimmed.first == "[", trimmed.last == "]" else { return true }
-        let token = trimmed.lowercased()
-        switch token {
-        case "[silence]", "[hallucination]", "[decode_error]", "[blank_audio]", "[no audio]", "[_beg_]":
-            return false
-        default:
-            return !(token.hasPrefix("[_tt_") && token.count > 6 && token.dropFirst(5).dropLast().allSatisfy(\.isNumber))
-        }
+        TranscriptDisplayText.readableWords(text) != nil
     }
 
     /// Re-read one current latest-pass row before an explicit action. Callers

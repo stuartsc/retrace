@@ -677,8 +677,9 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         let result = try await model.transcribe(window.pcm, admission: window.first.systemAudioAdmission)
         let returned = AudioCaptureClock.nowNanos()
         try Task.checkCancellation()
-        let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
+        // Decide before the update reaches Live, captions, or the excerpt ledger.
+        // Publishing a hidden cue would otherwise displace the visible prefix.
+        guard let text = TranscriptDisplayText.spokenWords(result.text) else { return nil }
         let anchor = window.first.clockAnchor?.advanced(byFrames: window.offset, sampleRate: source.sampleRate)
         let start = source.startSample + window.offset
         let timing = LivePreviewRecognitionTiming(tapContinuousNanos: anchor?.sampleContinuousNanos,

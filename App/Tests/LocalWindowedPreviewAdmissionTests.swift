@@ -36,6 +36,90 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
+    func testUnspokenWideningDecodeKeepsTheLivePrefixAndLeavesNoDraft() async throws {
+        for widerText in ["(music)", "...?!", "[decode_error]"] {
+            let result = try await widenSpokenPrefix(with: widerText)
+            XCTAssertEqual(result.liveText, ["Review the quote"], widerText)
+            XCTAssertNil(result.excerpt, widerText)
+            XCTAssertEqual(result.metrics.blankResults, 1, widerText)
+            XCTAssertEqual(result.metrics.submittedResults, 1, widerText)
+        }
+    }
+
+    func testWideningDecodeWithSpeechStillUpdatesLiveAndTheSavedDraft() async throws {
+        for widerText in ["(music) keep this", "Review the revised quote"] {
+            let result = try await widenSpokenPrefix(with: widerText)
+            XCTAssertEqual(result.liveText.count, 2, widerText)
+            XCTAssertEqual(result.liveText.first, "Review the quote", widerText)
+            let updatedText = try XCTUnwrap(result.liveText.last)
+            if widerText == "(music) keep this" {
+                XCTAssertTrue(updatedText.contains("keep this"))
+            } else {
+                XCTAssertEqual(updatedText, widerText)
+            }
+            XCTAssertEqual(result.excerpt?.text, updatedText, widerText)
+            XCTAssertEqual(result.excerpt?.sourceWindows, [0..<19_200], widerText)
+            XCTAssertEqual(result.metrics.blankResults, 0, widerText)
+            XCTAssertEqual(result.metrics.submittedResults, 2, widerText)
+        }
+    }
+
+    private func widenSpokenPrefix(with widerText: String) async throws -> (
+        liveText: [String], excerpt: WindowedRecordingExcerpt?, metrics: LocalWindowedPreviewMetrics
+    ) {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let model = RecordingWindowModel(responses: ["Review the quote", widerText])
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: .microphone)
+        let excerpts = WindowedRecordingExcerpts(storeID: UUID())
+        let lane = NativeMutationFence()
+        await recognizer.observeWindows { identity, samples, pcm, output in
+            XCTAssertEqual(samples, 0..<19_200)
+            let completion = excerpts.submit(identity: identity, samples: samples, pcm: pcm,
+                                              source: .microphone, lane: lane, output: output)
+            XCTAssertNotNil(completion, "The wider decode must be eligible to save if it returns words")
+            return completion
+        }
+
+        let ids = (UUID(), UUID(), Date())
+        let opening = packet(0, value: 6_000, ids: ids, source: .microphone, frames: 9_600)
+        let rest = packet(9_600, value: 4_500, ids: ids, source: .microphone, frames: 9_600)
+        let originalPCM = opening.audioData + rest.audioData
+        let source = LiveAudioSampleIdentity(recordingGeneration: ids.0, continuityID: ids.1,
+            startSample: 0, sampleCount: 19_200, sampleRate: 16_000, approximateOrigin: ids.2)
+        let original = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: 1, relativePath: "audio/batch_fixture.m4a",
+            encodedSHA256: String(repeating: "a", count: 64), frameCount: 19_200, source: .microphone,
+            sampleRate: 16_000, channels: 1, ranges: [.init(source: source, batchStartSample: 0)], mappingIncomplete: false))
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let live = AsyncStream<VoiceRecognitionUpdate>.makeStream()
+        let prefix = expectation(description: "The speculative prefix reaches Live before more audio arrives")
+        let run = Task {
+            try await recognizer.run(input: input.stream) { event in
+                guard case .update(let update) = event else { return }
+                live.continuation.yield(update)
+                if update.endSample == 9_600 { prefix.fulfill() }
+            }
+        }
+        input.continuation.yield(opening)
+        await fulfillment(of: [prefix], timeout: 2)
+        input.continuation.yield(rest)
+        input.continuation.finish()
+        do {
+            try await run.value
+        } catch {
+            await governor.close()
+            throw error
+        }
+        live.continuation.finish()
+        await governor.close()
+
+        let inputs = await model.windows.map(\.pcm)
+        XCTAssertEqual(inputs, [opening.audioData, originalPCM], "The wider decode must re-read the spoken prefix")
+        var liveText: [String] = []
+        for await update in live.stream { liveText.append(update.text) }
+        return (liveText, excerpts.take(for: original, originalPCM: originalPCM), await recognizer.metrics)
+    }
+
     func testRoomToneSkipsInferenceAndFourHundredMillisecondsReturnAtSpeechOnset() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0, lowPowerMode: true, systemAllowsProcessing: false))
@@ -546,14 +630,19 @@ private actor RecordingWindowModel: TranscriptionProtocol {
     struct Input: Sendable { let pcm: Data; let threads: Int? }
     var windows: [Input] = []
     var cleanups = 0
+    private let responses: [String]
     let firstInference: (@Sendable () async -> Void)?
-    init(firstInference: (@Sendable () async -> Void)? = nil) { self.firstInference = firstInference }
+    init(responses: [String] = [], firstInference: (@Sendable () async -> Void)? = nil) {
+        self.responses = responses
+        self.firstInference = firstInference
+    }
     func initialize() {}
     func cleanup() { cleanups += 1 }
     func transcribe(_ audioData: Data) throws -> TranscriptionResult { throw VoiceRecognitionError.invalidInput }
     func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?) async -> DetailedTranscriptionResult {
         windows.append(.init(pcm: pcm, threads: BackgroundProcessingContext.permit?.threadCount))
         if windows.count == 1 { await firstInference?() }
-        return .init(text: "Authored preview", words: [])
+        let index = windows.count - 1
+        return .init(text: responses.indices.contains(index) ? responses[index] : "Authored preview", words: [])
     }
 }

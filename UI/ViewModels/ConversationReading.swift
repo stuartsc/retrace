@@ -138,16 +138,7 @@ final class ConversationReading {
     /// Only suppress exact, standalone decoder cues in the conversation.
     /// Mixed speech, deliberate repetition and all original records survive.
     nonisolated static func spokenWords(_ text: String) -> String? {
-        guard let words = LiveTranscriptFeed.readableWords(text) else { return nil }
-        guard (words.first == "(" && words.last == ")") ||
-              (words.first == "[" && words.last == "]") else { return words }
-        let cue = words.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch cue {
-        case "silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
-             "background noise", "water running", "clicking", "door closes", "sighs", "music", "applause":
-            return nil
-        default: return words
-        }
+        TranscriptDisplayText.spokenWords(text)
     }
     private var paragraphIndices = [String: Int]()
     private(set) var recordingPassageIDs = [Int64: String]()
