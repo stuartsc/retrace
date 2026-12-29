@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 29 December 2026
 
+- Keep valid word positions when the decoder rounds the last segment up to the next 20 ms. Require every word to end within the original recording. A word without a valid time stays in the text.
+- Stop a suggested correction from borrowing the end of a phrase from the previous recording. Report corrections a review missed separately from new errors it prevented on the public speech tests.
 - Give a waiting recent recording a turn after two newest selections in each review pass. Allow a delayed database read to give way to new speech. Keep one of every four eligible turns for older work.
 - Keep the oldest passage in view when a window resize changes the height of long paragraphs after End. Stop the correction when the reader scrolls elsewhere. Separate earlier pending recordings from arrivals in the diagnostic comparison.
 
