@@ -178,7 +178,12 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         try await assertOwedSpeechTurnSurvivesFurtherArrivals(allowFreshDuringRest: true)
     }
 
-    private func assertOwedSpeechTurnSurvivesFurtherArrivals(allowFreshDuringRest: Bool) async throws {
+    func testSavedArrivalsRecheckRestOpeningAndClosingDuringAnOwedWait() async throws {
+        try await assertOwedSpeechTurnSurvivesFurtherArrivals(allowFreshDuringRest: true, changeDuringWait: true)
+    }
+
+    private func assertOwedSpeechTurnSurvivesFurtherArrivals(allowFreshDuringRest: Bool,
+                                                              changeDuringWait: Bool = false) async throws {
         let now = Date()
         let oldID = try await seed(at: now.addingTimeInterval(-3_600))
         for seconds in [180.0, 240.0, 300.0] { _ = try await seed(at: now.addingTimeInterval(-seconds)) }
@@ -208,19 +213,21 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         _ = try await saveFreshSpeech(speech, through: input)
         requests.append(.freshTranscription)
         await assertRequests(requests, from: governor)
-        await governor.setRestingPacedTranscription(allowFreshDuringRest)
+        if !changeDuringWait { await governor.setRestingPacedTranscription(allowFreshDuringRest) }
         await governor.grantOne()
         requests.append(.overdueTranscription)
         await assertRequests(requests, from: governor)
 
         if allowFreshDuringRest {
+            if changeDuringWait { await governor.setRestingPacedTranscription(true) }
             _ = try await saveFreshSpeech(speech, through: input)
             requests.append(.freshTranscription)
             await assertRequests(requests, from: governor)
-            await governor.setRestingPacedTranscription(false)
+            if !changeDuringWait { await governor.setRestingPacedTranscription(false) }
             await governor.grantOne()
             requests.append(.overdueTranscription)
             await assertRequests(requests, from: governor)
+            if changeDuringWait { await governor.setRestingPacedTranscription(false) }
         }
 
         let beforeOwedAdmission = try await queries.getUntranscribedBatches(limit: 10)

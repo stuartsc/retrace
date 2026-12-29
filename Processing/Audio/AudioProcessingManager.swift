@@ -579,7 +579,7 @@ public actor AudioProcessingManager {
         let persistedBatch = await persistRawBatch(batch)
         scheduleNativePublication(persistedBatch)
         scheduleLateWindow(persistedBatch)
-        enqueueLiveTranscription(persistedBatch)
+        await enqueueLiveTranscription(persistedBatch)
     }
 
     private func commitBlank(_ recording: ProspectiveBlankRecording, writer: AudioSegmentWriter,
@@ -851,12 +851,23 @@ public actor AudioProcessingManager {
         )
     }
 
-    private func enqueueLiveTranscription(_ persistedBatch: PersistedAudioBatch) {
+    private func enqueueLiveTranscription(_ persistedBatch: PersistedAudioBatch) async {
         pendingGeneration &+= 1
         mediaRetryWait?.cancel()
-        if governor != nil, persistedBatch.pendingRecord != nil {
+        if let governor, persistedBatch.pendingRecord != nil {
             // The legacy SQLite pending row is the queue. No deferred PCM or metadata array.
-            guard savedArrivalPolicy != .keepReservation else { return }
+            if savedArrivalPolicy == .keepReservation {
+                // The quiet window or CPU rest can change while we wait behind
+                // another job. Only withdraw this exact waiting request, never
+                // a replacement or an already running inference.
+                guard persistedBatch.hasSpeechPriority, let request = admissionTask,
+                      let kind = admissionKind, kind.isPacedTranscription,
+                      await governor.isRestingPacedTranscription(kind),
+                      admissionTask == request, admissionKind == kind else { return }
+                freshArrivalPending = true
+                request.cancel()
+                return
+            }
             if savedArrivalPolicy == .yieldReservation, persistedBatch.hasSpeechPriority {
                 reservationOvertaken = true
             }
@@ -926,7 +937,6 @@ public actor AudioProcessingManager {
             var fresh: UntranscribedBatch?
             var kind: BackgroundProcessingKind
             var recentRepair = false
-            var reservationResting = false
             var divertedPermit: BackgroundProcessingPermit?
             do {
                 let deferred = deferredMediaIDs()
@@ -950,12 +960,10 @@ public actor AudioProcessingManager {
                 }
                 // Never hold newly saved speech behind the extra 30–90 s
                 // cooldown for older audio. Keep the debt until a real attempt.
-                if !preferRecent, kind.isPacedTranscription, reservationOvertaken {
-                    reservationResting = await governor.isRestingPacedTranscription(kind)
-                    if reservationResting, let currentSpeech {
-                        fresh = currentSpeech
-                        kind = .freshTranscription
-                    }
+                if !preferRecent, kind.isPacedTranscription, reservationOvertaken, let currentSpeech,
+                   await governor.isRestingPacedTranscription(kind) {
+                    fresh = currentSpeech
+                    kind = .freshTranscription
                 }
                 let repairDue: Bool
                 if fresh == nil {
@@ -1015,7 +1023,7 @@ public actor AudioProcessingManager {
             // it against current privacy, media and priority before inference.
             let reserved = !preferRecent && kind.isPacedTranscription && !recentRepair ? fresh : nil
             if reserved != nil {
-                savedArrivalPolicy = reservationOvertaken && !reservationResting ? .keepReservation : .yieldReservation
+                savedArrivalPolicy = reservationOvertaken ? .keepReservation : .yieldReservation
             }
             defer { savedArrivalPolicy = .ordinary }
             let permit: BackgroundProcessingPermit
@@ -1051,7 +1059,6 @@ public actor AudioProcessingManager {
             activeAutomaticPermit = permit
             activeAutomaticKind = kind
             let wasDiverted = divertedPermit != nil
-            if reserved != nil, reservationOvertaken { savedArrivalPolicy = .keepReservation }
             var retryDelay: Duration?
             var wasEmpty = false
             var readingQueue = true
