@@ -28,6 +28,11 @@ CREATE TABLE daily_metrics (
 );
 CREATE INDEX index_daily_metrics_on_type_timestamp ON daily_metrics(metricType, timestamp);
 """
+MANAGER_ERROR = "[❌ ERROR] [Processing] AudioProcessingManager.swift:830"
+MEDIA_SAVE_FAILED = "[AudioProcessingManager] Failed to save raw batch audio: "
+PENDING_ROW_FAILED = "[AudioProcessingManager] Failed to insert raw batch DB record: "
+FALLBACK = "[AudioProcessingManager] Raw audio persistence failed; using immediate legacy fallback"
+IMMEDIATE_ERROR = "[AudioProcessingManager] Immediate batch transcription failed: "
 
 
 class HealthTests(unittest.TestCase):
@@ -599,12 +604,12 @@ class HealthTests(unittest.TestCase):
             db.execute("INSERT INTO daily_metrics(metricType,timestamp,metadata) VALUES(?,?,?)",
                        (metric_type, int(timestamp * 1000), metadata))
 
-    def write_logs(self, name, *events):
+    def write_logs(self, name, *events, emitter="[INFO] [Processing] Fixture.swift:10"):
         with (self.logs / name).open("wb") as handle:
             for age, message in events:
                 instant = datetime.fromtimestamp(NOW - age, timezone.utc)
                 prefix = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                handle.write(f"[{prefix}] [INFO] [Processing] Fixture.swift:10 - {message}\n".encode())
+                handle.write(f"[{prefix}] {emitter} - {message}\n".encode())
 
     def test_privacy_hold_committed_during_log_read_discards_snapshot(self):
         self.add(20)
@@ -1067,6 +1072,60 @@ class HealthTests(unittest.TestCase):
             logs = self.collect()["logs"]
         self.assertEqual(logs["status"], "partial")
         self.assertEqual(logs["gaps"], ["byte_limit", "hour_start_not_covered"])
+
+    def test_audio_persistence_counts_stages_and_fallback_independently_across_rotation(self):
+        self.add(4)
+        self.write_logs("retrace.old.log",
+                        (3700, MEDIA_SAVE_FAILED + "older private path"),
+                        (3600, MEDIA_SAVE_FAILED + "a private path"),
+                        (3500, FALLBACK),
+                        emitter=MANAGER_ERROR)
+        self.write_logs("retrace.log",
+                        (100, PENDING_ROW_FAILED + "private SQLite error"),
+                        (100, FALLBACK),
+                        (99, IMMEDIATE_ERROR + "private recognition error"),
+                        (-1, PENDING_ROW_FAILED + "future private error"),
+                        emitter=MANAGER_ERROR)
+        result = self.collect()
+        self.assertLess(result["sources"]["microphone"]["last_recording_end_age_seconds"], 60)
+        self.assertEqual(result["logs"]["status"], "ok")
+        self.assertEqual(result["logs"]["audio_persistence"], {
+            "media_save_failures": 1,
+            "pending_row_registration_failures": 1,
+            "fallback_invocations": 2,
+            "immediate_transcription_errors": 1,
+        })
+        self.assertNotIn("private", json.dumps(result))
+
+    def test_audio_persistence_requires_the_exact_source_and_message_shape(self):
+        for emitter in (MANAGER_ERROR.replace(".swift", "Backup.swift"),
+                        MANAGER_ERROR.replace("[Processing]", "[Storage]"),
+                        MANAGER_ERROR.replace("[❌ ERROR]", "[INFO]")):
+            with self.subTest(emitter=emitter):
+                self.write_logs("retrace.log", (3650, "boundary"),
+                                (100, MEDIA_SAVE_FAILED + "quoted detail"),
+                                (99, PENDING_ROW_FAILED + "quoted detail"),
+                                (98, FALLBACK), (97, IMMEDIATE_ERROR + "quoted detail"),
+                                emitter=emitter)
+                self.assertEqual(self.collect()["logs"]["audio_persistence"], {
+                    "media_save_failures": 0, "pending_row_registration_failures": 0,
+                    "fallback_invocations": 0, "immediate_transcription_errors": 0,
+                })
+
+        self.write_logs("retrace.log", (3650, "boundary"),
+                        (100, "quoted " + PENDING_ROW_FAILED + "private detail"),
+                        (99, "[AudioProcessingManager] Failed to load queued batch audio: private detail"),
+                        (98, "[AudioProcessingManager] Saved audio context registration failed; recording remains available"),
+                        (97, PENDING_ROW_FAILED),
+                        (96, FALLBACK + " private detail"),
+                        emitter=MANAGER_ERROR)
+        logs = self.collect()["logs"]
+        self.assertEqual(logs["gaps"], ["malformed_event"])
+        self.assertEqual(logs["audio_persistence"], {
+            "media_save_failures": 0, "pending_row_registration_failures": 0,
+            "fallback_invocations": 0, "immediate_transcription_errors": 0,
+        })
+        self.assertNotIn("private", json.dumps(logs))
 
 
 if __name__ == "__main__":

@@ -110,6 +110,24 @@ class CycleTests(unittest.TestCase):
         observed["logs"]["review_receipt_errors"]["failed"] = 1
         self.assertIn("check_review_writes", self.observe(observed)["investigate"])
 
+    def test_audio_persistence_failures_surface_even_with_a_recent_saved_recording(self):
+        observed = sample()
+        self.assertEqual(self.observe(observed)["investigate"], [])
+        persistence = observed["logs"]["audio_persistence"] = {
+            "media_save_failures": 0,
+            "pending_row_registration_failures": 0,
+            "fallback_invocations": 1,
+            "immediate_transcription_errors": 0,
+        }
+        self.assertEqual(self.observe(observed)["investigate"], ["check_audio_persistence_fallback"])
+        persistence["pending_row_registration_failures"] = 1
+        self.assertEqual(self.observe(observed)["investigate"], ["check_pending_audio_registration"])
+        persistence.update(media_save_failures=1, immediate_transcription_errors=1)
+        self.assertEqual(self.observe(observed)["investigate"], [
+            "check_audio_media_writes", "check_pending_audio_registration",
+            "check_immediate_audio_transcription",
+        ])
+
     def test_review_observations_distinguish_cancellation_causes_without_blocking(self):
         observed = sample()
         observed["logs"]["review_permits"] = {"started": 4, "released": 4, "revoked": 3}

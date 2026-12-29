@@ -151,6 +151,16 @@ def prioritise(app: dict, sample: dict) -> list[str]:
     if not ages or min(ages) > 60:
         findings.append("verify_recording_or_deliberate_pause")
     logs = sample["logs"]
+    persistence = logs.get("audio_persistence", {})
+    if persistence.get("media_save_failures"):
+        findings.append("check_audio_media_writes")
+    if persistence.get("pending_row_registration_failures"):
+        findings.append("check_pending_audio_registration")
+    if (persistence.get("fallback_invocations")
+            and not (persistence.get("media_save_failures") or persistence.get("pending_row_registration_failures"))):
+        findings.append("check_audio_persistence_fallback")
+    if persistence.get("immediate_transcription_errors"):
+        findings.append("check_immediate_audio_transcription")
     if logs.get("live_draft", {}).get("overflows"):
         findings.append("trace_preview_loss")
     if any(group.get("sample_to_draw", {}).get("p95_ms", 0) >= 2000

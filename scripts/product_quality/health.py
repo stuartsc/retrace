@@ -787,9 +787,17 @@ def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only
 # cannot contribute a count.
 LOG_LINE = re.compile(
     rb"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?"
-    rb"(?:Z|[+-]\d\d:\d\d))\] \[[^\]\r\n]+\] \[[^\]\r\n]+\] "
-    rb"[A-Za-z0-9_.-]+:\d+ - "
+    rb"(?:Z|[+-]\d\d:\d\d))\] (?P<emitter>\[[^\]\r\n]+\] \[[^\]\r\n]+\] "
+    rb"[A-Za-z0-9_.-]+):\d+ - "
 )
+AUDIO_MANAGER_ERROR = "[❌ ERROR] [Processing] AudioProcessingManager.swift".encode("utf-8")
+AUDIO_MANAGER_MESSAGE = b"[AudioProcessingManager] "
+AUDIO_PERSISTENCE_FALLBACK = b"Raw audio persistence failed; using immediate legacy fallback"
+AUDIO_PERSISTENCE_ERRORS = {
+    b"Failed to save raw batch audio: ": "media_save_failures",
+    b"Failed to insert raw batch DB record: ": "pending_row_registration_failures",
+    b"Immediate batch transcription failed: ": "immediate_transcription_errors",
+}
 AUDIO_COMPLETE = re.compile(
     rb"\[AudioRefinement\] Complete: attempted=(\d{1,9}) deferred=(\d{1,9}) "
     rb"kept=(\d{1,9}) skipped=(\d{1,9}) (\d{1,9}) refined, "
@@ -871,7 +879,25 @@ def _record_review_permit(line: bytes, start: int, counts: dict) -> bool:
     return True
 
 
-def _record_log_event(line: bytes, start: int, counts: dict, age: float) -> bool:
+def _record_audio_manager_error(line: bytes, start: int, counts: dict) -> bool:
+    if line.startswith(AUDIO_PERSISTENCE_FALLBACK, start):
+        if len(line) != start + len(AUDIO_PERSISTENCE_FALLBACK):
+            return False
+        counts["fallback_invocations"] += 1
+        return True
+    for marker, key in AUDIO_PERSISTENCE_ERRORS.items():
+        if line.startswith(marker, start):
+            if not line[start + len(marker):].strip():
+                return False
+            counts[key] += 1
+            return True
+    return True
+
+
+def _record_log_event(line: bytes, prefix: re.Match[bytes], counts: dict, age: float) -> bool:
+    start = prefix.end()
+    if line.startswith(AUDIO_MANAGER_MESSAGE, start) and prefix["emitter"] == AUDIO_MANAGER_ERROR:
+        return _record_audio_manager_error(line, start + len(AUDIO_MANAGER_MESSAGE), counts["audio_persistence"])
     if line.startswith(b"[Governor] Automatic audio review ", start):
         return _record_review_permit(line, start, counts)
     if line.startswith((b"[AudioRevision] stage=quality", b"[AudioRevision] stage=context"), start):
@@ -971,6 +997,7 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
     counts = {
         "audio_refinement": dict.fromkeys(fields, 0),
         "contextual_refinement": dict.fromkeys(fields, 0),
+        "audio_persistence": dict.fromkeys((*AUDIO_PERSISTENCE_ERRORS.values(), "fallback_invocations"), 0),
         "live_draft": dict.fromkeys(("interruptions", "resource_pressure", "overflows"), 0),
         "preview_summaries": {},
         "read_budget_exceeded": 0,
@@ -1020,7 +1047,7 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
                         oldest = timestamp if oldest is None else min(oldest, timestamp)
                     if oldest_required <= timestamp <= now:
                         entries_in_hour = True
-                        if not _record_log_event(line, prefix.end(), counts, now - timestamp):
+                        if not _record_log_event(line, prefix, counts, now - timestamp):
                             gaps.add("malformed_event")
         except FileNotFoundError:
             if name == "retrace.log":

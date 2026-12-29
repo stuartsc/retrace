@@ -39,8 +39,22 @@ sampling coverage before changing CPU policy. Low activity alone cannot prove
 that a recording is blank. Overlapping windows, sentence rows and distinct
 recordings have different denominators.
 
-The report lists the last hour's transcription findings first. It then flags
-recordings older than one hour and up to 24 hours for three separate checks.
+`logs.audio_persistence` counts four types of error events from the audio
+recording manager in the last hour. A recent recording can be healthy while
+another recording's audio write fails (`media_save_failures`) or its saved
+audio fails registration in the pending queue (`pending_row_registration_failures`).
+The cycle flags each observed stage separately. It also counts calls to the
+immediate transcription fallback (`fallback_invocations`). The immediate batch
+worker reports some errors during model start, recognition and saving text
+(`immediate_transcription_errors`). A fallback call
+supplies a general persistence finding when the scan finds neither explicit
+persistence error. Immediate transcription errors always have their own
+finding. The same recording can generate several events. The counters have
+no recording identifiers or error details and cannot establish how many
+recordings were lost or recovered. Check log coverage alongside the counts.
+
+Within the saved-draft and review checks, the report lists the last hour's
+findings before recordings older than one hour and up to 24 hours.
 `trace_older_quality_wait` points to saved words awaiting a quality review,
 `trace_older_context_wait` to outstanding context requests, and
 `check_older_saved_draft_coverage` to pending recordings where the check found
