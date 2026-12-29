@@ -48,8 +48,61 @@ class HealthTests(unittest.TestCase):
                 (start, start + 100, source, status, stage, flags, text, batch, raw),
             )
 
-    def collect(self):
-        return health._collect(self.database, self.logs, now=NOW)
+    def collect(self, **kwargs):
+        return health._collect(self.database, self.logs, now=NOW, **kwargs)
+
+    def test_backlog_split_keeps_exact_boundary_and_excludes_undated_or_future_rows(self):
+        prior = (NOW - 20) * 1000
+        for age in (21, 20, 19, 0, -1):
+            self.add(age, status="pending")
+        self.add(21, status="needs_repair")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            for timestamp in (None, "invalid"):
+                db.execute("INSERT INTO audio_captures(start_time, transcript_status) VALUES (?, 'pending')",
+                           (timestamp,))
+            db.execute("INSERT INTO audio_captures(start_time, transcript_status) VALUES (?, 'needs_repair')",
+                       (prior - 0.5,))
+        result = self.collect(prior_as_of_ms=prior)
+        self.assertEqual(result["global_backlog"], {"pending_rows": 7, "needs_repair_rows": 2})
+        self.assertEqual(result["dated_backlog"], {
+            "as_of_ms": NOW * 1000,
+            "before_observation": {"pending_rows": 3, "needs_repair_rows": 2},
+            "relative_to_previous": {
+                "as_of_ms": prior,
+                "before_observation": {"pending_rows": 1, "needs_repair_rows": 2},
+                "at_or_after_observation": {"pending_rows": 3, "needs_repair_rows": 0},
+            },
+        })
+
+    def test_backlog_split_uses_the_same_read_snapshot_as_window_counts(self):
+        self.add(20, status="pending")
+        check_words = health._has_words
+        with closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+
+            def change_status(text):
+                with writer:
+                    writer.execute("UPDATE audio_captures SET transcript_status='transcribed'")
+                return check_words(text)
+
+            with patch.object(health, "_has_words", side_effect=change_status):
+                result = self.collect(prior_as_of_ms=(NOW - 10) * 1000)
+            self.assertEqual(result["sources"]["microphone"]["windows"]["1h"]["other_pending"], 1)
+            self.assertEqual(result["dated_backlog"]["relative_to_previous"]["before_observation"],
+                             {"pending_rows": 1, "needs_repair_rows": 0})
+            self.assertEqual(self.collect()["global_backlog"]["pending_rows"], 0)
+
+    def test_invalid_prior_dates_never_split_the_backlog(self):
+        for boundary in (True, "1", NOW * 1000, (NOW + 1) * 1000, (NOW - 86_401) * 1000):
+            with self.subTest(boundary=boundary):
+                self.assertNotIn("relative_to_previous", self.collect(prior_as_of_ms=boundary)["dated_backlog"])
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "Mac sandbox required")
+    def test_split_passes_through_protected_helper(self):
+        self.add(20, status="pending")
+        result = health.collect(self.database, self.logs, now=NOW, prior_as_of_ms=(NOW - 10) * 1000)
+        self.assertEqual(result["dated_backlog"]["relative_to_previous"]["before_observation"],
+                         {"pending_rows": 1, "needs_repair_rows": 0})
 
     def create_resource_table(self):
         with closing(sqlite3.connect(self.database)) as db:
@@ -92,7 +145,7 @@ class HealthTests(unittest.TestCase):
             return {"status": "ok"}
 
         with patch.object(health, "_read_logs", side_effect=hold):
-            self.assertEqual(self.collect(), {"status": "privacy_blocked"})
+            self.assertEqual(self.collect(prior_as_of_ms=(NOW - 30) * 1000), {"status": "privacy_blocked"})
 
     def test_saved_word_counts_match_conversation_placeholders_and_non_latin_speech(self):
         for index, text in enumerate([" [Hallucination] ", "[_TT_500]", "…?!", "\u2003\u3000",
@@ -380,8 +433,12 @@ class HealthTests(unittest.TestCase):
                 dict.fromkeys(("day", "quarter", "hour", "now"), 0),
             ))
             self.assertIn("SEARCH main.audio_captures USING INDEX idx_audio_captures_time", detail)
-            detail = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + health.BACKLOG_QUERY))
+            detail = " ".join(row[3] for row in db.execute(
+                "EXPLAIN QUERY PLAN " + health.BACKLOG_QUERY,
+                {"minimum": health.MIN_UNIX_SECONDS * 1000, "now": NOW * 1000, "prior": (NOW - 60) * 1000},
+            ))
             self.assertIn("USING COVERING INDEX idx_audio_captures_transcript_status", detail)
+            self.assertNotIn("TEMP B-TREE", detail)
         sqlite_connect = sqlite3.connect
 
         def read_only_connect(database_uri, **kwargs):

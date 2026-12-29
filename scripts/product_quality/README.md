@@ -33,8 +33,19 @@ First check for deliberate pause, missing evidence or capture gaps. Next
 separate missing words from stalled quality reviews, missing context and
 retained wording. Compare review permits, pressure reasons, persistence and
 sampling coverage before changing CPU policy. Low activity alone cannot prove
-that a recording is blank. Net queue movement includes new arrivals. Overlapping
-windows, sentence rows and distinct recordings have different denominators.
+that a recording is blank. Overlapping windows, sentence rows and distinct
+recordings have different denominators.
+
+The global queue change includes arrivals. On consecutive valid checks at most
+24 hours apart, `comparison.dated_backlog` compares pending and repair row
+counts strictly before the previous check's millisecond timestamp, using the
+same boundary in both database snapshots. It also counts current rows dated
+from that boundary through the current check. Undated, invalid and future starts
+are excluded from the date split and still contribute to the global queue total.
+The older-row change measures net status movement, which can include status
+reclassification, backdated rows and deletions. Completed transcriptions require
+separate evidence. Without a valid prior baseline, the next valid check supplies
+one for a later comparison.
 
 The last hour of `revision_checks` separates second-pass (`quality`) and
 third-pass (`context`) reasons for keeping the draft from eligible candidates.

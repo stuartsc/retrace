@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -143,19 +144,81 @@ def prioritise(app: dict, sample: dict) -> list[str]:
     return findings
 
 
-def compare(previous: dict | None, current: dict) -> dict:
-    """Net changes include new arrivals. Neither a drain rate nor a count of people."""
-    if (not previous or previous.get("schema") != VERSION or
-            current["installed"].get("status") != "running" or
-            previous.get("installed") != current["installed"] or
-            previous.get("sample", {}).get("status") != "ok" or current["sample"]["status"] != "ok"):
+def _backlog_counts(counts: object) -> bool:
+    return (isinstance(counts, dict) and counts.keys() == set(health.BACKLOG_KEYS)
+            and all(type(n) is int and n >= 0 for n in counts.values()))
+
+
+def _same_target(previous: dict | None, bundle: dict) -> bool:
+    return (previous is not None and type(previous.get("schema")) is int and previous["schema"] == VERSION
+            and bundle.get("status") == "running" and previous.get("installed") == bundle
+            and previous["sample"].get("status") == "ok")
+
+
+def _observation_boundary(record: dict) -> int | None:
+    dated = record["sample"].get("dated_backlog")
+    if isinstance(dated, dict):
+        boundary = dated.get("as_of_ms")
+        if (type(boundary) is int and boundary >= health.MIN_UNIX_SECONDS * 1000
+                and boundary // 1000 == record["observed_at"]):
+            return boundary
+    return None
+
+
+def _prior_backlog_baseline(previous: dict | None, bundle: dict, now_ms: int) -> dict | None:
+    if not _same_target(previous, bundle):
+        return None
+    boundary = _observation_boundary(previous)
+    if boundary is None or not 0 < now_ms - boundary <= health.BACKLOG_COMPARISON_SECONDS * 1000:
+        return None
+    sample = previous["sample"]
+    dated = sample["dated_backlog"]
+    counts = dated.get("before_observation")
+    if not _backlog_counts(counts) or any(counts[k] > sample["global_backlog"][k] for k in counts):
+        return None
+    return dated
+
+
+def _compare_dated_backlog(prior: dict, sample: dict, now_ms: int) -> dict | None:
+    dated = sample.get("dated_backlog")
+    if not isinstance(dated, dict) or dated.get("as_of_ms") != now_ms:
+        return None
+    relative = dated.get("relative_to_previous")
+    if not isinstance(relative, dict) or relative.get("as_of_ms") != prior["as_of_ms"]:
+        return None
+    older = relative.get("before_observation")
+    recent = relative.get("at_or_after_observation")
+    baseline = dated.get("before_observation")
+    if (not all(_backlog_counts(counts) for counts in (older, recent, baseline))
+            or any(not older[k] <= baseline[k] <= older[k] + recent[k] <= sample["global_backlog"][k]
+                   for k in health.BACKLOG_KEYS)):
+        return None
+    old = prior["before_observation"]
+    return {"prior_as_of_ms": prior["as_of_ms"], "prior_older_rows": old, "current_older_rows": older,
+            "current_rows_from_prior_observation": recent,
+            "older_net_status_change": {k: older[k] - old[k] for k in health.BACKLOG_KEYS}}
+
+
+def compare(previous: dict | None, current: dict, now_ms: int, prior: dict | None) -> dict:
+    """Compare queue rows for the same target and, when available, date boundary."""
+    sample = current["sample"]
+    if not _same_target(previous, current["installed"]) or sample["status"] != "ok":
         return {"status": "no_comparable_sample"}
-    elapsed = current["observed_at"] - previous["observed_at"]
-    if not 0 < elapsed <= 86400:
+    boundary = _observation_boundary(previous)
+    if boundary is None and "dated_backlog" in previous["sample"]:
         return {"status": "no_comparable_sample"}
-    changes = {k: n - previous["sample"]["global_backlog"][k]
-               for k, n in current["sample"]["global_backlog"].items()}
-    return {"status": "observed", "elapsed_seconds": elapsed, "net_row_change": changes}
+    elapsed = ((now_ms - boundary) / 1000 if boundary is not None
+               else current["observed_at"] - previous["observed_at"])
+    if not 0 < elapsed <= health.BACKLOG_COMPARISON_SECONDS:
+        return {"status": "no_comparable_sample"}
+    changes = {k: sample["global_backlog"][k] - previous["sample"]["global_backlog"][k]
+               for k in health.BACKLOG_KEYS}
+    result = {"status": "observed", "elapsed_seconds": elapsed, "net_row_change": changes}
+    if prior is not None:
+        dated = _compare_dated_backlog(prior, sample, now_ms)
+        if dated is not None:
+            result["dated_backlog"] = dated
+    return result
 
 
 @contextmanager
@@ -204,10 +267,7 @@ def _previous(path: Path) -> dict | None:
         if (not isinstance(record, dict) or type(record.get("observed_at")) is not int
                 or not isinstance(record.get("sample"), dict)):
             return None
-        totals = record["sample"].get("global_backlog")
-        if not isinstance(totals, dict) or any(
-            type(totals.get(k)) is not int or totals[k] < 0 for k in ("pending_rows", "needs_repair_rows")
-        ):
+        if not _backlog_counts(record["sample"].get("global_backlog")):
             return None
         return record
 
@@ -218,13 +278,16 @@ def observe(history: Path, trigger: advice.AdviceTrigger, check_auth: bool = Fal
         latest = history / "latest.json"
         interrupted = inflight.exists()
         _publish(inflight, {"started": int(time.time())})
-        previous = _previous(latest)
+        previous = None if interrupted else _previous(latest)
         checkout = source()
         bundle = installed()
-        now = int(time.time())
+        wall_time = time.time()
+        now_ms = math.floor(wall_time * 1000)
+        now = now_ms // 1000
+        prior = _prior_backlog_baseline(previous, bundle, now_ms)
         sample = {"status": "unverified_image_or_store"}
         if bundle.get("status") == "running":
-            sample = health.collect(DB, LOGS)
+            sample = health.collect(DB, LOGS, now=wall_time, prior_as_of_ms=prior["as_of_ms"] if prior else None)
             if installed() != bundle:
                 bundle = {"status": "changed_during_probe"}
                 sample = {"status": "discarded"}
@@ -233,7 +296,11 @@ def observe(history: Path, trigger: advice.AdviceTrigger, check_auth: bool = Fal
             "schema": VERSION, "observed_at": now, "interrupted_previous_check": interrupted,
             "checkout": checkout, "installed": bundle, "sample": sample, "investigate": findings,
         }
-        result["comparison"] = compare(None if interrupted else previous, result)
+        result["comparison"] = compare(previous, result, now_ms, prior)
+        dated = sample.get("dated_backlog")
+        if isinstance(dated, dict) and "relative_to_previous" in dated:
+            result["sample"] = {**sample, "dated_backlog": {k: v for k, v in dated.items()
+                                                           if k != "relative_to_previous"}}
         # A repeated symptom is not two failed fixes. Only the operator who
         # reproduced a defect and tested two changes may assert that trigger.
         result["advice"] = advice.evaluate_advice(trigger, check_auth=check_auth)

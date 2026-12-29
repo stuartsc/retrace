@@ -25,6 +25,15 @@ def sample(**hour):
 RUNNING = {"status": "running", "binary_sha256": "0" * 64, "bundle_version": "1.0"}
 
 
+def backlog(pending, repair):
+    return {"pending_rows": pending, "needs_repair_rows": repair}
+
+
+def dated_sample(now_ms, pending=4, repair=2, **dated):
+    return {**sample(), "global_backlog": backlog(pending, repair),
+            "dated_backlog": {"as_of_ms": now_ms, "before_observation": backlog(pending, repair), **dated}}
+
+
 class CycleTests(unittest.TestCase):
     def setUp(self):
         scratch = TemporaryDirectory()
@@ -117,6 +126,59 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(json.loads((self.directory / "latest.json").read_bytes()), next_check)
         self.assertEqual(len(list(self.directory.glob("*.json"))), 3)
         self.assertTrue(all((f.stat().st_mode & 0o077) == 0 for f in self.directory.iterdir()))
+
+    def test_older_status_changes_are_visible_despite_offsetting_arrivals(self):
+        self.observe(dated_sample(100250), now=100.250)
+        new = dated_sample(120750, 4, 4, relative_to_previous={
+            "as_of_ms": 100250, "before_observation": backlog(2, 3),
+            "at_or_after_observation": backlog(2, 1),
+        })
+        with (patch.object(cycle, "source", return_value={}),
+              patch.object(cycle, "installed", return_value=RUNNING),
+              patch.object(cycle.time, "time", return_value=120.750),
+              patch.object(cycle.health, "collect", return_value=new) as probe):
+            result = cycle.observe(self.directory, AdviceTrigger.NONE)
+        probe.assert_called_once_with(cycle.DB, cycle.LOGS, now=120.750, prior_as_of_ms=100250)
+        self.assertEqual(result["comparison"]["net_row_change"], backlog(0, 2))
+        self.assertEqual(result["comparison"]["dated_backlog"], {
+            "prior_as_of_ms": 100250, "prior_older_rows": backlog(4, 2),
+            "current_older_rows": backlog(2, 3), "current_rows_from_prior_observation": backlog(2, 1),
+            "older_net_status_change": backlog(-2, 1),
+        })
+
+    def test_dated_comparison_withholds_unreliable_boundaries(self):
+        for kind in ("missing", "malformed", "invalid_boundary", "interrupted", "too_old", "clock_reversed",
+                     "changed_image", "failed_probe", "discarded", "boundary_mismatch"):
+            with self.subTest(kind=kind):
+                baseline = sample() if kind == "missing" else dated_sample(100750)
+                if kind == "malformed":
+                    baseline["dated_backlog"]["before_observation"] = backlog(True, 2)
+                if kind == "invalid_boundary":
+                    baseline["dated_backlog"]["as_of_ms"] = 99750
+                self.observe(baseline, now=100.750)
+                if kind == "interrupted":
+                    (self.directory / ".checking").touch()
+                now = {"too_old": 86500.751, "clock_reversed": 100.5}.get(kind, 101)
+                bundle = dict(RUNNING, binary_sha256="1" * 64) if kind == "changed_image" else RUNNING
+                after = dict(RUNNING, binary_sha256="2" * 64) if kind == "discarded" else bundle
+                current = dated_sample(int(now * 1000), relative_to_previous={
+                    "as_of_ms": 100100, "before_observation": backlog(4, 2),
+                    "at_or_after_observation": backlog(0, 0),
+                })
+                if kind == "failed_probe":
+                    current = {"status": "deadline_exceeded"}
+                with (patch.object(cycle, "source", return_value={}),
+                      patch.object(cycle, "installed", side_effect=[bundle, after]),
+                      patch.object(cycle.time, "time", return_value=now),
+                      patch.object(cycle.health, "collect", return_value=current) as probe):
+                    result = cycle.observe(self.directory, AdviceTrigger.NONE)
+                self.assertNotIn("dated_backlog", result["comparison"])
+                expected = 100750 if kind in ("failed_probe", "discarded", "boundary_mismatch") else None
+                self.assertEqual(probe.call_args.kwargs["prior_as_of_ms"], expected)
+                if kind in ("too_old", "clock_reversed", "invalid_boundary"):
+                    self.assertEqual(result["comparison"], {"status": "no_comparable_sample"})
+                if kind in ("failed_probe", "discarded"):
+                    self.assertNotIn("pending_rows", json.dumps(result))
 
     def test_only_comparable_samples_produce_changes(self):
         for kind in ("changed", "unavailable", "old", "clock_reset"):

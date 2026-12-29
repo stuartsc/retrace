@@ -33,6 +33,10 @@ METRICS = (
 )
 TOTAL_BUDGET_SECONDS = 3.0
 SQL_LOCK_WAIT_SECONDS = 0.20
+MIN_UNIX_SECONDS = -62_135_596_800
+MAX_UNIX_SECONDS = 253_402_300_799
+BACKLOG_COMPARISON_SECONDS = 86_400
+BACKLOG_KEYS = ("pending_rows", "needs_repair_rows")
 LOG_BYTES_PER_FILE = 1024 * 1024
 RESOURCE_ROW_LIMIT = 120
 RESOURCE_METADATA_BYTES_PER_ROW = 4096  # Native persistence limit.
@@ -99,8 +103,13 @@ FROM periods JOIN recordings ON latest >= since
 GROUP BY source, label
 """
 
+# Split the same index range used for the global totals. The date bounds also
+# keep NULL, nonnumeric and out-of-range starts out of the dated cohorts.
 BACKLOG_QUERY = """
-SELECT transcript_status, count(*)
+SELECT transcript_status, count(*),
+       count(CASE WHEN start_time >= :minimum AND start_time < :now THEN 1 END),
+       count(CASE WHEN :prior IS NOT NULL AND start_time >= :minimum AND start_time < :prior THEN 1 END),
+       count(CASE WHEN :prior IS NOT NULL AND start_time BETWEEN :prior AND :now THEN 1 END)
 FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
 WHERE transcript_status IN ('pending', 'needs_repair')
 GROUP BY transcript_status
@@ -345,7 +354,8 @@ def _read_resource_usage(db: sqlite3.Connection, hour_ms: int, now_ms: int, dead
     }
 
 
-def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only: bool = False) -> dict:
+def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only: bool = False,
+                   prior_as_of_ms: int | None = None) -> dict:
     _check_deadline(deadline)
     uri = database.absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=SQL_LOCK_WAIT_SECONDS)) as db:
@@ -394,9 +404,23 @@ def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only
                     sources[source]["last_recording_end_age_seconds"] = (now_ms - saved_end) / 1000
 
         _check_deadline(deadline)
-        backlog = dict.fromkeys(("pending_rows", "needs_repair_rows"), 0)
-        for status, count in db.execute(BACKLOG_QUERY):
-            backlog[status + "_rows"] = count
+        backlog = dict.fromkeys(BACKLOG_KEYS, 0)
+        before_now = dict.fromkeys(BACKLOG_KEYS, 0)
+        before_prior = dict.fromkeys(BACKLOG_KEYS, 0)
+        from_prior = dict.fromkeys(BACKLOG_KEYS, 0)
+        backlog_parameters = {"minimum": MIN_UNIX_SECONDS * 1000, "now": now_ms, "prior": prior_as_of_ms}
+        for status, total, baseline, older, recent in db.execute(BACKLOG_QUERY, backlog_parameters):
+            key = status + "_rows"
+            backlog[key] = total
+            before_now[key] = baseline
+            before_prior[key] = older
+            from_prior[key] = recent
+        dated_backlog = {"as_of_ms": now_ms, "before_observation": before_now}
+        if prior_as_of_ms is not None:
+            dated_backlog["relative_to_previous"] = {
+                "as_of_ms": prior_as_of_ms, "before_observation": before_prior,
+                "at_or_after_observation": from_prior,
+            }
         _check_deadline(deadline)
         ages = [item["latest_age_seconds"] for item in sources.values()
                 if item["latest_age_seconds"] is not None]
@@ -405,6 +429,7 @@ def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only
             "latest_age_seconds": min(ages, default=None),
             "sources": sources,
             "global_backlog": backlog,
+            "dated_backlog": dated_backlog,
             "resource_usage": _read_resource_usage(db, parameters["hour"], now_ms, deadline),
         }
 
@@ -627,15 +652,19 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
     return {"status": status, "gaps": sorted(gaps), **counts}
 
 
-def _collect(database: Path, log_directory: Path, *, now: float | None = None) -> dict:
+def _collect(database: Path, log_directory: Path, *, now: float | None = None,
+             prior_as_of_ms: int | None = None) -> dict:
     """Collect counters without exposing paths, transcripts or log payloads."""
     deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
     now = time.time() if now is None else now
-    if not math.isfinite(now) or not -62_135_596_800 <= now <= 253_402_300_799:
+    if not math.isfinite(now) or not MIN_UNIX_SECONDS <= now <= MAX_UNIX_SECONDS:
         return {"status": "invalid_time"}
     try:
         now_ms = math.floor(now * 1000)
-        result = _read_database(database, now_ms, deadline - SQL_LOCK_WAIT_SECONDS)
+        if (type(prior_as_of_ms) is not int or prior_as_of_ms < MIN_UNIX_SECONDS * 1000
+                or not 0 < now_ms - prior_as_of_ms <= BACKLOG_COMPARISON_SECONDS * 1000):
+            prior_as_of_ms = None
+        result = _read_database(database, now_ms, deadline - SQL_LOCK_WAIT_SECONDS, prior_as_of_ms=prior_as_of_ms)
         if result["status"] == "ok":
             result["logs"] = _read_logs(log_directory, now, deadline - SQL_LOCK_WAIT_SECONDS)
             # The first read transaction deliberately pins its snapshot.
@@ -656,19 +685,20 @@ def _collect(database: Path, log_directory: Path, *, now: float | None = None) -
     return result
 
 
-def collect(database: Path, log_directory: Path) -> dict:
+def collect(database: Path, log_directory: Path, *, now: float | None = None,
+            prior_as_of_ms: int | None = None) -> dict:
     """Deny file writes at OS level. SQLite RO alone can recreate missing WAL sidecars."""
     child = """
 import json, runpy, sys
 from pathlib import Path
-database, logs = json.load(sys.stdin)
+database, logs, now, prior_as_of_ms = json.load(sys.stdin)
 probe = runpy.run_path(sys.argv[1])['_collect']
-print(json.dumps(probe(Path(database), Path(logs)), allow_nan=False))
+print(json.dumps(probe(Path(database), Path(logs), now=now, prior_as_of_ms=prior_as_of_ms), allow_nan=False))
 """
     command = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)(deny network*)",
                sys.executable, "-I", "-B", "-c", child, str(Path(__file__).resolve())]
     try:
-        run = subprocess.run(command, input=json.dumps([str(database), str(log_directory)]).encode(),
+        run = subprocess.run(command, input=json.dumps([str(database), str(log_directory), now, prior_as_of_ms]).encode(),
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              timeout=TOTAL_BUDGET_SECONDS + 1, check=True, env={"PATH": "/usr/bin:/bin"})
         return json.loads(run.stdout)
