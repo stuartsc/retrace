@@ -526,6 +526,9 @@ VERIFIED_TRANSCRIPTION_BUILD = "2612.29.2"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
+# Pin the exact production and test bytes independently of the command-line
+# commit. The release helper itself is deliberately outside its own digest.
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "fc4e0fff05b5aa5256ee494531eda27c9b66fa38245d6fa235bb04d502174479"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",
@@ -555,6 +558,8 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Processing/Audio/WhisperCppTranscriptionService.swift",
     "Shared/Models/Audio.swift",
     "Shared/Models/ResourceUsage.swift",
+    "Storage/Audio/AudioFileDecoder.swift",
+    "Storage/Audio/ExactAudioDecoder.swift",
     "UI/ViewModels/AppCoordinatorWrapper.swift",
     "UI/ViewModels/CompanionWorkspaceModel.swift",
     "UI/ViewModels/LiveContextWorkspaceModel.swift",
@@ -773,11 +778,15 @@ def verified_transcription_source(repo, commit):
     require(modes.keys() == changes.keys() and all(
         mode == b"100644" or (path in VERIFIED_TRANSCRIPTION_SUPPORT and mode == b"100755")
         for path, mode in modes.items()), "Reviewed transcription files must be regular tracked files")
+    hashes = {path: digest(tracked(repo, commit, path)) for path in sorted(
+        VERIFIED_TRANSCRIPTION_SOURCES | VERIFIED_TRANSCRIPTION_TESTS)}
+    require(manifest_hash(hashes) == VERIFIED_TRANSCRIPTION_SWIFT_SHA256,
+            "The transcription update differs from the reviewed Swift source or tests")
     return {
         "verifiedTranscriptionBaseSource": VERIFIED_TRANSCRIPTION_BASE,
         "verifiedTranscriptionBaseTree": VERIFIED_TRANSCRIPTION_BASE_TREE,
         "changedProductionSources": native,
-        "changedProductionSourceSHA256": {path: digest(tracked(repo, commit, path)) for path in native},
+        "changedProductionSourceSHA256": {path: hashes[path] for path in native},
     }
 
 

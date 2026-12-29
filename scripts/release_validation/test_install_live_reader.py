@@ -138,25 +138,14 @@ class LiveReaderInstallTests(unittest.TestCase):
         else:
             older, newer = "2612.7.3", "2612.8.1"
             old_pins, new_pins = installer.INTEGRATED_RELEASES, installer.WORKER_RELEASES
-        pins = {}
         quality_pair = (transcript_quality or transcript_quality_follow_up or audio_review_scheduling
                         or saved_speech or saved_speech_follow_up or saved_speech_contention or quiet_background
                         or smaller_screenshots)
         old_source = old_pins[older][0] if storage or audio_refinement or quality_pair else "3" * 40
         new_source = new_pins[newer][0] if storage else "8" * 40
-        for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
-            path = bundle / "Contents/Info.plist"
-            info = plistlib.loads(path.read_bytes())
-            info.update(CFBundleVersion=build, RetraceSourceCommit=source, RetraceBuildGitRevision=source)
-            path.write_bytes(plistlib.dumps(info))
-            pins[build] = (source, installer.digest(bundle / "Contents/MacOS/Retrace"), installer.digest(path))
-        old, new = pins[older], pins[newer]
+        old, new = self.author_pair(older, old_source, newer, new_source)
         self.enterContext(patch.dict(old_pins, {older: old}))
         self.enterContext(patch.dict(new_pins, {newer: new}))
-        self.receipt.update(localBuildVersion=newer, sourceCommit=new[0], installedBuildAtPreparation=older,
-                            installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
-                            installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
-                            candidateInfoPlistSHA256=new[2])
         if coverage or live_repair or overlap or recovery or scroll or metadata or storage or audio_refinement or quality_pair:
             worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
             self.receipt.update(compatiblePredecessorBuild=older,
@@ -222,6 +211,46 @@ class LiveReaderInstallTests(unittest.TestCase):
             self.receipt.update(completeUnsignedMachOMatches=True, packagingMethod="worker_resource_update_from_signed_application")
         self.receipt_path.write_text(json.dumps(self.receipt))
 
+    def author_pair(self, older, old_source, newer, new_source):
+        pins = []
+        for build, bundle, source in ((older, self.installed, old_source), (newer, self.candidate, new_source)):
+            path = bundle / "Contents/Info.plist"
+            info = plistlib.loads(path.read_bytes())
+            info.update(CFBundleVersion=build, RetraceSourceCommit=source, RetraceBuildGitRevision=source)
+            path.write_bytes(plistlib.dumps(info))
+            pins.append((source, installer.digest(bundle / "Contents/MacOS/Retrace"), installer.digest(path)))
+        old, new = pins
+        self.receipt.update(localBuildVersion=newer, sourceCommit=new[0], installedBuildAtPreparation=older,
+                            installedSourceAtPreparation=old[0], installedExecutableAtPreparationSHA256=old[1],
+                            installedInfoPlistAtPreparationSHA256=old[2], packagedBinarySHA256=new[1],
+                            candidateInfoPlistSHA256=new[2])
+        return old, new
+
+    def author_verified_transcription_pair(self):
+        older, newer = installer.SMALLER_SCREENSHOTS_BUILD, installer.VERIFIED_TRANSCRIPTION_BUILD
+        old, new = self.author_pair(older, installer.SMALLER_SCREENSHOTS_COMMIT, newer, "8" * 40)
+        self.enterContext(patch.dict(installer.SMALLER_SCREENSHOTS_RELEASES, {older: old}))
+        worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
+        sources = sorted(installer.VERIFIED_TRANSCRIPTION_SOURCES)
+        self.receipt.update(
+            compatiblePredecessorBuild=older, signedPredecessorSourceCommit=old[0],
+            verifiedTranscriptionBaseSource=installer.VERIFIED_TRANSCRIPTION_BASE,
+            verifiedTranscriptionBaseTree=installer.VERIFIED_TRANSCRIPTION_BASE_TREE,
+            changedProductionSources=sources,
+            changedProductionSourceSHA256={path: "a" * 64 for path in sources},
+            packagingMethod=installer.LIVE_REPAIR_PACKAGING, cleanBuildReceiptSHA256="b" * 64,
+            rawReleaseBinarySHA256="c" * 64, releaseBuildLogSHA256="d" * 64,
+            fullTestReceiptSHA256="e" * 64, fullTestLogSHA256="f" * 64,
+            fullTestSummary={"tests": 2244, "passed": 2202, "skipped": 42, "failedTests": 0},
+            predecessorWorkerManifestSHA256=worker, worker={"manifestSHA256": worker, "workerExecuted": False},
+            optionalLivePreview={"defaultEnabled": True, "explicitCPUChoicePreserved": True},
+            bundleIdentifier="io.retrace.app", deepStrictAllArchitectures=True, hardenedRuntime=True,
+            candidateLaunched=False, runtimePermissionsQueried=False, installedExecutableAndPlistUnchanged=True,
+        )
+        # Deliberately use an authored formatting to prove staging retains the exact verified bytes.
+        self.receipt_path.write_text(json.dumps(self.receipt) + "\n")
+        return {newer: new}, {newer: installer.digest(self.receipt_path)}
+
     def requireExchange(self):
         try:
             installer.check_exchange_support(self.root)
@@ -275,6 +304,14 @@ class LiveReaderInstallTests(unittest.TestCase):
     def testFailedSmallerScreenshotsInstallRestoresUnchangedPairOnlyWhileStopped(self):
         self.prepare_saved_speech_pair(smaller=True)
         self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
+
+    def testFailedVerifiedTranscriptionInstallRestoresUnchangedPairOnlyWhileStopped(self):
+        self.requireExchange()
+        packages, receipts = self.author_verified_transcription_pair()
+        with (patch.dict(installer.VERIFIED_TRANSCRIPTION_RELEASES, packages),
+              patch.dict(installer.VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS, receipts)):
+            self.prepare()
+            self.assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped()
 
     def assertFailedInstallVerificationRestoresUnchangedPairOnlyWhileStopped(self):
         checked_pair = installer.installed_candidate
@@ -786,6 +823,130 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.assertRejectsChangedQualityEvidence(installer.SMALLER_SCREENSHOTS_BUILD,
                                                  installer.SMALLER_SCREENSHOTS_SIGNING_RECEIPTS,
                                                  "smallerScreenshotsBaseSource")
+
+    def testVerifiedTranscriptionRequiresIndependentPackageAndReceiptPins(self):
+        packages, receipts = self.author_verified_transcription_pair()
+        for package_pin, receipt_pin in (({}, {}), (packages, {}), ({}, receipts)):
+            with (self.subTest(package_pin=bool(package_pin), receipt_pin=bool(receipt_pin)),
+                  patch.dict(installer.VERIFIED_TRANSCRIPTION_RELEASES, package_pin, clear=True),
+                  patch.dict(installer.VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS, receipt_pin, clear=True),
+                  self.assertRaisesRegex(ValueError, "pinned Retrace transcription package and signing receipt")):
+                self.prepare()
+            self.assertFalse(self.recovery.exists())
+        with (patch.dict(installer.VERIFIED_TRANSCRIPTION_RELEASES, packages),
+              patch.dict(installer.VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS, receipts)):
+            self.assertEqual(installer.read_receipt(self.receipt_path), self.receipt)
+            self.receipt_path.write_bytes(self.receipt_path.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, "pinned Retrace transcription package and signing receipt"):
+                installer.read_receipt(self.receipt_path)
+
+    def testVerifiedTranscriptionRejectsMalformedEvidenceEvenWithReceiptPin(self):
+        packages, _ = self.author_verified_transcription_pair()
+        version = installer.VERIFIED_TRANSCRIPTION_BUILD
+        sources = self.receipt["changedProductionSources"]
+        hashes = self.receipt["changedProductionSourceSHA256"]
+        summary = self.receipt["fullTestSummary"]
+        changes = (
+            {"installedBuildAtPreparation": installer.QUIET_BACKGROUND_BUILD},
+            {"compatiblePredecessorBuild": installer.QUIET_BACKGROUND_BUILD},
+            {"installedSourceAtPreparation": installer.VERIFIED_TRANSCRIPTION_BASE},
+            {"signedPredecessorSourceCommit": installer.VERIFIED_TRANSCRIPTION_BASE},
+            {"installedExecutableAtPreparationSHA256": "4" * 64},
+            {"installedInfoPlistAtPreparationSHA256": "4" * 64},
+            {"verifiedTranscriptionBaseSource": installer.SMALLER_SCREENSHOTS_COMMIT},
+            {"verifiedTranscriptionBaseTree": "4" * 40},
+            {"sourceCommit": "4" * 40},
+            {"packagedBinarySHA256": "4" * 64},
+            {"candidateInfoPlistSHA256": "4" * 64},
+            {"changedProductionSources": sources[1:]},
+            {"changedProductionSources": sorted([*sources, "App/Other.swift"])},
+            {"changedProductionSources": sorted([*sources, sources[0]])},
+            {"changedProductionSourceSHA256": {}},
+            {"changedProductionSourceSHA256": {**hashes, sources[0]: "wrong"}},
+            {"predecessorWorkerManifestSHA256": "4" * 64, "worker": {"manifestSHA256": "4" * 64,
+                                                                    "workerExecuted": False}},
+            {"worker": {**self.receipt["worker"], "workerExecuted": True}},
+            {"optionalLivePreview": {"defaultEnabled": True, "explicitCPUChoicePreserved": False}},
+            {"packagingMethod": "worker_resource_update_from_signed_application"},
+            {"rawReleaseBinarySHA256": None},
+            {"releaseBuildLogSHA256": None},
+            {"cleanBuildReceiptSHA256": None},
+            {"fullTestReceiptSHA256": None},
+            {"fullTestLogSHA256": "wrong"},
+            {"fullTestSummary": None},
+            {"fullTestSummary": {**summary, "unexpected": 0}},
+            {"fullTestSummary": {**summary, "failedTests": 1}},
+            {"fullTestSummary": {**summary, "failedTests": False}},
+            {"fullTestSummary": {**summary, "passed": summary["passed"] - 1}},
+            {"fullTestSummary": {"tests": 2201, "passed": 2201, "skipped": 0, "failedTests": 0}},
+            {"fullTestSummary": {"tests": 2202, "passed": 2159, "skipped": 43, "failedTests": 0}},
+            {"fullTestSummary": {"tests": 2202, "passed": 2203, "skipped": -1, "failedTests": 0}},
+            {"deepStrictAllArchitectures": False},
+            {"signedEntitlementsMatchSource": False},
+            {"matchesInstalledDesignatedRequirement": False},
+            {"installedExecutableAndPlistUnchanged": False},
+        )
+        with patch.dict(installer.VERIFIED_TRANSCRIPTION_RELEASES, packages):
+            for mutation in changes:
+                self.receipt_path.write_text(json.dumps({**self.receipt, **mutation}))
+                with (self.subTest(mutation=mutation),
+                      patch.dict(installer.VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS,
+                                 {version: installer.digest(self.receipt_path)}),
+                      self.assertRaisesRegex(ValueError, "verified transcription|verified, pinned|verified 2612.29.1")):
+                    installer.read_receipt(self.receipt_path)
+
+    def testVerifiedTranscriptionRefusesChangedPredecessorOrCandidateBundle(self):
+        packages, receipts = self.author_verified_transcription_pair()
+        initial_database = installer.database_metadata(self.library), installer.digest(self.database)
+        with (patch.dict(installer.VERIFIED_TRANSCRIPTION_RELEASES, packages),
+              patch.dict(installer.VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS, receipts)):
+            for bundle in (self.installed, self.candidate):
+                for name in ("Info.plist", "MacOS/Retrace"):
+                    path = bundle / "Contents" / name
+                    data = path.read_bytes()
+                    # Keep the plist parseable while changing its exact digest.
+                    path.write_bytes(data + b"\n")
+                    try:
+                        with (self.subTest(bundle=bundle.name, file=name),
+                              self.assertRaisesRegex(ValueError, "Application differs from the signed release")):
+                            self.prepare()
+                    finally:
+                        path.write_bytes(data)
+                    self.assertFalse(self.recovery.exists())
+                    self.assertEqual(initial_database, (installer.database_metadata(self.library), installer.digest(self.database)))
+
+    def testVerifiedTranscriptionInstallAndRollbackPreserveReceiptAndAuthoredHistory(self):
+        self.requireExchange()
+        packages, receipts = self.author_verified_transcription_pair()
+        self.sql("CREATE TABLE retrace_audio_privacy_interval(state TEXT)")
+        states = [("held",), ("deleted_interval",)]
+        for state in states:
+            self.sql("INSERT INTO retrace_audio_privacy_interval VALUES(?)", state)
+        initial_database = installer.database_metadata(self.library), installer.digest(self.database)
+        original_inode = self.installed.stat().st_ino
+        with (patch.dict(installer.VERIFIED_TRANSCRIPTION_RELEASES, packages),
+              patch.dict(installer.VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS, receipts)):
+            self.prepare()
+            alternate = self.recovery / "Alternate.app"
+            staged_receipt = self.recovery / "receipt.json"
+            original_receipt = self.receipt_path.read_bytes()
+            self.assertEqual(staged_receipt.read_bytes(), original_receipt)
+            staged_receipt.write_bytes(original_receipt + b"\n")
+            with self.assertRaisesRegex(ValueError, "pinned Retrace transcription package and signing receipt"):
+                self.change("install")
+            self.assertEqual(original_inode, self.installed.stat().st_ino)
+            staged_receipt.write_bytes(original_receipt)
+            self.assertTrue(self.change("install")["readerInstalled"])
+            self.assertEqual(original_inode, alternate.stat().st_ino)
+            self.assertFalse(self.change("install")["changed"])
+            self.assertEqual(initial_database, (installer.database_metadata(self.library), installer.digest(self.database)))
+            result = self.change("rollback")
+            self.assertTrue(result["changed"])
+            self.assertFalse(result["readerInstalled"])
+            self.assertEqual(original_inode, self.installed.stat().st_ino)
+            self.assertEqual(initial_database, (installer.database_metadata(self.library), installer.digest(self.database)))
+        self.assertEqual(self.sql("SELECT state FROM retrace_audio_privacy_interval ORDER BY rowid"), states)
+        self.assertEqual(self.sql("SELECT id FROM authored"), [(37,)])
 
     def assertRejectsChangedQualityEvidence(self, version, receipt_pins, base_field):
         sources = self.receipt["changedProductionSources"]

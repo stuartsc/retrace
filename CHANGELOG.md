@@ -6,6 +6,9 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 29 December 2026
 
+- Keep uncertain excerpts marked as drafts until the original audio supports each word's timing. Preserve manually corrected turns alongside independently matching neighbours. Reject a whole sentence attached to just the final second of its recording.
+- Prevent a confident full stop or suffix from inflating Whisper's confidence in an uncertain word. Allow explicit review of older native AAC after a bounded, privacy-checked read when it has no registration. Changed or denied recordings stay unavailable.
+
 - Check recent speech before older repairs, including recordings whose original draft survived a rejected replacement. Keep the checked outcome separate from a wording change. Reject proposed changes that lose critical wording, quantities or repetition. Context comes from verified nearby recordings on the same track.
 - Give **Process now** a bounded turn on recent quality and context work before historical backfill. Report retained wording, interruptions and errors. **Live → Details** explains the current wait for local review when the scheduler has a request.
 - Keep speech input in order during native start-up. Use one early preview for new speech without letting a speculative fragment become saved history. Check the graphics backend before allocating an accelerated model and measure host recovery from regular CPU samples.

@@ -37,6 +37,8 @@ from verify_signed_bundle import (
     TRANSCRIPT_QUALITY_BUILD, TRANSCRIPT_QUALITY_COMMIT, TRANSCRIPT_QUALITY_SIGNING_RECEIPT_SHA256,
     TRANSCRIPT_QUALITY_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT,
     TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPT_SHA256, TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES,
+    VERIFIED_TRANSCRIPTION_BASE, VERIFIED_TRANSCRIPTION_BASE_TREE, VERIFIED_TRANSCRIPTION_BUILD,
+    VERIFIED_TRANSCRIPTION_SOURCES,
     designated_requirement, digest, rename_exclusive, require, run, sha, signature,
 )
 
@@ -208,6 +210,10 @@ SMALLER_SCREENSHOTS_RELEASES = {
 SMALLER_SCREENSHOTS_SIGNING_RECEIPTS = {
     SMALLER_SCREENSHOTS_BUILD: SMALLER_SCREENSHOTS_SIGNING_RECEIPT_SHA256,
 }
+# Set both pins only after independently verifying the retained Developer ID app and its exact signing receipt.
+VERIFIED_TRANSCRIPTION_RELEASES = {}
+VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS = {}
+PREDECESSOR_WORKER_MANIFEST_SHA256 = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
 TEAM = "CC88WZ5SQ7"
 RESERVE = 20 * 1024**3
 SUPPORT = Path.home() / "Library/Application Support"
@@ -218,15 +224,71 @@ DATABASE_FILES = ("retrace.db", "retrace.db-wal", "retrace.db-journal")
 
 
 def read_receipt(path):
-    receipt_bytes = path.read_bytes()
+    return verify_receipt(path.read_bytes())
+
+
+def transcription_test_summary(summary):
+    if not isinstance(summary, dict) or summary.keys() != {"tests", "passed", "skipped", "failedTests"}:
+        return False
+    if any(type(count) is not int for count in summary.values()):
+        return False
+    # Match the predecessor coverage floor enforced by the signing verifier.
+    return (summary["tests"] >= 2202 and summary["passed"] >= 2160 and summary["skipped"] >= 0
+            and summary["passed"] + summary["skipped"] == summary["tests"] and summary["failedTests"] == 0)
+
+
+def verified_transcription_pair(receipt, receipt_bytes, candidate, predecessor):
+    version = VERIFIED_TRANSCRIPTION_BUILD
+    require(candidate == VERIFIED_TRANSCRIPTION_RELEASES.get(version)
+            and sha(receipt_bytes) == VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS.get(version),
+            "This installer requires a verified, pinned Retrace transcription package and signing receipt")
+    require(receipt.get("installedBuildAtPreparation") == receipt.get("compatiblePredecessorBuild")
+            == SMALLER_SCREENSHOTS_BUILD and predecessor == SMALLER_SCREENSHOTS_RELEASES[SMALLER_SCREENSHOTS_BUILD]
+            and predecessor[0] == receipt.get("signedPredecessorSourceCommit") == SMALLER_SCREENSHOTS_COMMIT,
+            "This installer requires the exact verified 2612.29.1 predecessor")
+    require(receipt.get("verifiedTranscriptionBaseSource") == VERIFIED_TRANSCRIPTION_BASE
+            and receipt.get("verifiedTranscriptionBaseTree") == VERIFIED_TRANSCRIPTION_BASE_TREE,
+            "The verified transcription baseline changed")
+    hashes = receipt.get("changedProductionSourceSHA256")
+    require(receipt.get("changedProductionSources") == sorted(VERIFIED_TRANSCRIPTION_SOURCES)
+            and isinstance(hashes, dict) and hashes.keys() == VERIFIED_TRANSCRIPTION_SOURCES
+            and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in hashes.values()),
+            "The verified transcription production scope changed")
+    worker = receipt.get("worker")
+    preview = receipt.get("optionalLivePreview")
+    require(isinstance(worker, dict) and worker.get("manifestSHA256") == PREDECESSOR_WORKER_MANIFEST_SHA256
+            == receipt.get("predecessorWorkerManifestSHA256") and worker.get("workerExecuted") is False
+            and isinstance(preview, dict) and preview.get("defaultEnabled") is True
+            and preview.get("explicitCPUChoicePreserved") is True,
+            "The verified transcription update must preserve the worker and preview configuration")
+    require(receipt.get("packagingMethod") == LIVE_REPAIR_PACKAGING
+            and isinstance(candidate[0], str) and re.fullmatch(r"[a-f0-9]{40}", candidate[0])
+            and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                    for value in (*candidate[1:], receipt.get("cleanBuildReceiptSHA256"),
+                                  receipt.get("rawReleaseBinarySHA256"), receipt.get("releaseBuildLogSHA256"),
+                                  receipt.get("fullTestReceiptSHA256"), receipt.get("fullTestLogSHA256")))
+            and transcription_test_summary(receipt.get("fullTestSummary")),
+            "The verified transcription update requires a clean build and a passing full test suite")
+    require(receipt.get("bundleIdentifier") == "io.retrace.app" and receipt.get("deepStrictAllArchitectures") is True
+            and receipt.get("hardenedRuntime") is True and receipt.get("candidateLaunched") is False
+            and receipt.get("runtimePermissionsQueried") is False
+            and receipt.get("installedExecutableAndPlistUnchanged") is True,
+            "The verified transcription signing receipt has inconsistent bundle or installation evidence")
+    return True
+
+
+def verify_receipt(receipt_bytes):
     receipt = json.loads(receipt_bytes)
+    require(isinstance(receipt, dict), "Missing verified release receipt")
     version = receipt.get("localBuildVersion")
     require(isinstance(version, str), "Missing verified release version")
     candidate = (receipt.get("sourceCommit"), receipt.get("packagedBinarySHA256"), receipt.get("candidateInfoPlistSHA256"))
     older = receipt.get("installedBuildAtPreparation")
     predecessor = (receipt.get("installedSourceAtPreparation"), receipt.get("installedExecutableAtPreparationSHA256"),
                    receipt.get("installedInfoPlistAtPreparationSHA256"))
-    if version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
+    if version == VERIFIED_TRANSCRIPTION_BUILD:
+        pinned = verified_transcription_pair(receipt, receipt_bytes, candidate, predecessor)
+    elif version in (LIVE_REPAIR_BUILD, CONVERSATION_OVERLAP_BUILD, *LIVE_RECOVERY_BUILDS, *READER_SCROLL_BUILDS,
                    METADATA_BUILD, STORAGE_BUILD, AUDIO_REFINEMENT_BUILD, TRANSCRIPT_QUALITY_BUILD,
                    TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, AUDIO_REVIEW_SCHEDULING_BUILD,
                    SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD, SAVED_SPEECH_CONTENTION_BUILD,
@@ -435,7 +497,8 @@ def verify_bundle(app, receipt, candidate):
 
 
 def prepare(installed, candidate, receipt_file, recovery, free_bytes=lambda path: shutil.disk_usage(path).free):
-    receipt = read_receipt(receipt_file)
+    receipt_bytes = receipt_file.read_bytes()
+    receipt = verify_receipt(receipt_bytes)
     verify_bundle(installed, receipt, False)
     verify_bundle(candidate, receipt, True)
     require(designated_requirement(installed) == designated_requirement(candidate), "Signing requirements differ")
@@ -449,9 +512,8 @@ def prepare(installed, candidate, receipt_file, recovery, free_bytes=lambda path
         alternate = stage / "Alternate.app"
         run("/usr/bin/ditto", candidate, alternate)
         verify_bundle(alternate, receipt, True)
-        with (stage / "receipt.json").open("x") as fh:
-            json.dump(receipt, fh, indent=2, sort_keys=True)
-            fh.write("\n")
+        with (stage / "receipt.json").open("xb") as fh:
+            fh.write(receipt_bytes)
             fh.flush()
             os.fsync(fh.fileno())
         require(free_bytes(recovery.parent) >= RESERVE, "Recording reserve changed during preparation")
@@ -635,7 +697,7 @@ def change(mode, installed, recovery, library, guard=quiescent):
             if wanted:
                 if receipt["localBuildVersion"] not in (SAVED_SPEECH_BUILD, SAVED_SPEECH_FOLLOW_UP_BUILD,
                                                         SAVED_SPEECH_CONTENTION_BUILD, QUIET_BACKGROUND_BUILD,
-                                                        SMALLER_SCREENSHOTS_BUILD):
+                                                        SMALLER_SCREENSHOTS_BUILD, VERIFIED_TRANSCRIPTION_BUILD):
                     raise
                 require(verify_bundle(alternate, receipt, False) == before_app, "Recovery application changed")
                 guard(library)

@@ -128,7 +128,10 @@ class NativeLiveUpdateTests(unittest.TestCase):
                             + b"\0" + path.encode() + b"\0" for path in sorted(required))
         raw_tree = b"".join(b"100644 blob " + b"e" * 40 + b"\t" + path.encode() + b"\0" for path in sorted(required))
         response = [bundle.VERIFIED_TRANSCRIPTION_BASE_TREE, "", raw_diff, raw_tree]
+        review = {path: sha(path.encode()) for path in required}
+        expected = bundle.manifest_hash(review)
         with (patch.object(bundle, "run", side_effect=response) as git,
+              patch.object(bundle, "VERIFIED_TRANSCRIPTION_SWIFT_SHA256", expected),
               patch.object(bundle, "tracked", side_effect=lambda _, __, path: path),
               patch.object(bundle, "digest", side_effect=lambda path: sha(path.encode()))):
             result = bundle.verified_transcription_source(repo, commit)
@@ -136,6 +139,17 @@ class NativeLiveUpdateTests(unittest.TestCase):
             self.assertEqual(result["verifiedTranscriptionBaseTree"], bundle.VERIFIED_TRANSCRIPTION_BASE_TREE)
             self.assertEqual(result["changedProductionSourceSHA256"], {
                 path: sha(path.encode()) for path in bundle.VERIFIED_TRANSCRIPTION_SOURCES})
+        # A different candidate can touch the very same reviewed files.
+        for group in (bundle.VERIFIED_TRANSCRIPTION_SOURCES, bundle.VERIFIED_TRANSCRIPTION_TESTS):
+            altered = dict(review)
+            altered[min(group)] = sha(b"unreviewed bytes")
+            with (self.subTest(changed=min(group)),
+                  patch.object(bundle, "run", side_effect=response),
+                  patch.object(bundle, "VERIFIED_TRANSCRIPTION_SWIFT_SHA256", expected),
+                  patch.object(bundle, "tracked", side_effect=lambda _, __, path: path),
+                  patch.object(bundle, "digest", side_effect=altered.__getitem__)):
+                with self.assertRaisesRegex(ValueError, "reviewed Swift"):
+                    bundle.verified_transcription_source(repo, "b" * 40)
         with patch.object(bundle, "run", side_effect=["unreviewed tree"]):
             with self.assertRaisesRegex(ValueError, "baseline differs"):
                 bundle.verified_transcription_source(repo, commit)
