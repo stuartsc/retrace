@@ -108,16 +108,24 @@ final class LiveAudioContextReaderTests: XCTestCase {
         let reader = LiveAudioContextReader(database: database, busyTimeoutMilliseconds: 0)
         let now = Date()
         let start = now.addingTimeInterval(-15)
-        let earlier = now.addingTimeInterval(-30)
         let committedPath = "audio/batch_committed.m4a"
         let pendingPath = "audio/batch_pending.m4a"
 
         do {
-            _ = try await canonical.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(5),
+            let id = try await canonical.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(5),
                 source: .system, audioPath: committedPath, audioSize: 100)
             try writer.beginTransaction()
-            _ = try await canonical.insertRawBatch(startTime: earlier, endTime: earlier.addingTimeInterval(5),
-                source: .system, audioPath: pendingPath, audioSize: 100)
+            // Registration returns only after its own commit. The competing
+            // writer needs an uncommitted row, so create it in this transaction.
+            try writer.execute(sql: """
+                INSERT INTO audio_captures(text, start_time, end_time, source, audio_path, audio_size,
+                                           transcription_pass, pipeline_version, transcript_status, audio_variant)
+                SELECT text, start_time - 15000, end_time - 15000, source, '\(pendingPath)', audio_size,
+                       transcription_pass, pipeline_version, transcript_status, audio_variant
+                FROM audio_captures WHERE id = \(id)
+                """)
+            XCTAssertEqual(sqlite3_changes(handle), 1)
+            XCTAssertEqual(sqlite3_get_autocommit(handle), 0)
             let mutex = UInt(bitPattern: try XCTUnwrap(sqlite3_db_mutex(handle)))
             let release = DispatchSemaphore(value: 0)
             let selection: UntranscribedBatch?
