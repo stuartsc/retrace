@@ -15,6 +15,7 @@ public actor AudioContextualRefinementManager {
     private let storageRoot: URL
     private let mediaReader: AudioRefinementMediaReader?
     private let automaticReader: AutomaticAudioReviewReader
+    private let power: @Sendable () -> (onAC: Bool, lowPower: Bool)
     private var isRunning = false
     private var automaticProgress = AutomaticRefinementProgression()
 
@@ -45,12 +46,31 @@ public actor AudioContextualRefinementManager {
         mediaReader: AudioRefinementMediaReader? = nil,
         automaticReader: AutomaticAudioReviewReader? = nil
     ) {
+        self.init(transcriptionService: transcriptionService, transcriptionQueries: transcriptionQueries,
+                  audioWriter: audioWriter, storageRoot: storageRoot, mediaReader: mediaReader,
+                  automaticReader: automaticReader, power: {
+                      (PowerStateMonitor.shared.isOnACPower, ProcessInfo.processInfo.isLowPowerModeEnabled)
+                  })
+    }
+
+    // Deterministic power readings let the integration test exercise the
+    // automatic path without depending on the build machine's power adapter.
+    init(
+        transcriptionService: any TranscriptionProtocol,
+        transcriptionQueries: AudioTranscriptionQueries,
+        audioWriter: AudioSegmentWriter,
+        storageRoot: URL,
+        mediaReader: AudioRefinementMediaReader? = nil,
+        automaticReader: AutomaticAudioReviewReader? = nil,
+        power: @escaping @Sendable () -> (onAC: Bool, lowPower: Bool)
+    ) {
         self.transcriptionService = transcriptionService
         self.transcriptionQueries = transcriptionQueries
         self.audioWriter = audioWriter
         self.storageRoot = storageRoot
         self.mediaReader = mediaReader
         self.automaticReader = automaticReader ?? { transcriptionQueries }
+        self.power = power
     }
 
     /// Work through eligible recordings until the batch limit or scheduling gate is reached.
@@ -277,8 +297,9 @@ public actor AudioContextualRefinementManager {
     private nonisolated func allowsAutomaticTurn(scheduled: Bool) -> Bool {
         guard (try? BackgroundProcessingContext.checkCancellation()) != nil else { return false }
         let hasPermit = scheduled && BackgroundProcessingContext.permit != nil
-        return Self.allowsAutomaticTurn(onAC: PowerStateMonitor.shared.isOnACPower,
-            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled, hasPermit: hasPermit,
+        let reading = power()
+        return Self.allowsAutomaticTurn(onAC: reading.onAC,
+            lowPower: reading.lowPower, hasPermit: hasPermit,
             idleSeconds: hasPermit ? 0 : min(
                 CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved),
                 CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)))

@@ -1,0 +1,237 @@
+import Foundation
+import Shared
+import Storage
+import XCTest
+@testable import App
+@testable import Database
+@testable import Processing
+
+#if DEBUG
+final class AutomaticReviewBacklogTests: XCTestCase {
+    private static let original = "Please do not approve the twelve invoices for the Brisbane project."
+    private static let regression = "Please do approve the twelve revised invoices for the Brisbane project."
+    private static let neighbour = "The shipping committee has finished its quarterly agenda."
+    private static let quietCount = 207_307
+    private static let unclassifiedCount = 1_031
+
+    func testAutomaticQualityAndContextKeepFinishedDraftDespitePendingBacklog() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("automatic-review-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                               attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+
+        let database = DatabaseManager(testingUnencryptedDatabasePath: root.appendingPathComponent("recordings.db").path)
+        try await database.initialize()
+        addTeardownBlock { try await database.close() }
+        let connection = await database.getConnection()
+        let handle = try XCTUnwrap(connection)
+        let queries = AudioTranscriptionQueries(db: handle)
+        let reader = LiveAudioContextReader(database: database)
+        addTeardownBlock { await reader.close() }
+
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let start = now.addingTimeInterval(-30)
+        try seedBacklog(SQLiteConnection(db: handle), now: now)
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let recording = try await saveFinishedDraft(start: start, writer: writer, queries: queries, root: root)
+        try await saveContext(start: start.addingTimeInterval(-10), writer: writer, queries: queries)
+
+        let storeID = try await database.activityStoreID()
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
+        addTeardownBlock { try await markers.close() }
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID })
+        let manifest = try await media.register(recording)
+        let originalAAC = try Data(contentsOf: recording.fileURL)
+        let decoded = try AudioFileDecoder.decodeVerified(originalAAC, expectedFrames: manifest.frameCount)
+        let mediaReader = AudioRefinementMediaReader { path, source in
+            guard let selected = try await markers.audioManifest(relativePath: path, recordMetrics: false),
+                  selected.source == source else { throw CocoaError(.fileReadNoSuchFile) }
+            return (selected, try await media.verifiedBytes(for: selected, recordMetrics: false))
+        }
+
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        addTeardownBlock { await governor.close() }
+        let sample = ResourceUsageSnapshot(observedAt: now, sampleUptime: 1, cpuPercent: 12,
+            systemFiveSecondCPUPercent: 25, oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60),
+            isCurrent: true)
+        let environment = BackgroundProcessingEnvironment(idleSeconds: 10, resourceUsage: sample)
+        await governor.updateEnvironment(environment)
+        let model = BacklogReviewTranscriber(text: Self.regression, governor: governor)
+        let inference = BackgroundTranscriptionService(service: model, governor: governor)
+        let automaticReader: AutomaticAudioReviewReader = { reader }
+        let quality = AudioRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: automaticReader)
+        let context = AudioContextualRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: automaticReader,
+            power: { (true, false) })
+
+        let initialPending = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(initialPending, Self.quietCount + Self.unclassifiedCount)
+        let since = now.addingTimeInterval(-15 * 60)
+        let selected = try await reader.selectAutomaticRefinement(inputPass: 1, recentSince: since,
+            before: nil, excluding: [], requireNearbyContext: false)
+        guard case .candidate(let initial) = selected else { return XCTFail("Finished draft is missing from quality review") }
+        XCTAssertEqual(initial.path, recording.relativePath)
+        let input = try await reader.automaticRecordingForRefinement(batchAudioPath: initial.path, inputPass: initial.inputPass)
+        XCTAssertEqual(input?.inputText, Self.original)
+
+        let fresh = try await governor.tryAcquire(.freshTranscription)
+        let priority = try await runTurn(priority: AudioReviewPriority(), governor: governor, quality: quality,
+            context: context, now: now, after: XCTUnwrap(fresh))
+        let first = try await reader.getRetainedFirstPassEntry(id: recording.rawBatchID)
+        XCTAssertEqual(first?.text, Self.original)
+        XCTAssertEqual(reviewFlags(first), [AudioPreparationMetadata.nativeFirstPassPending,
+            AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested])
+        let contextCandidate = try await reader.selectAutomaticRefinement(inputPass: 2, recentSince: since,
+            before: nil, excluding: [], requireNearbyContext: true)
+        guard case .candidate(let checked) = contextCandidate else { return XCTFail("Quality disagreement must enter context review") }
+        XCTAssertEqual(checked.path, recording.relativePath)
+        XCTAssertEqual(checked.inputPass, 1, "Context should read the retained draft without inventing a pass-two revision")
+
+        // Advance through the real governor's cooldown without sleeping a full review interval.
+        clock.advance(60)
+        await governor.updateEnvironment(environment)
+        _ = try await runTurn(priority: priority, governor: governor, quality: quality, context: context, now: now)
+
+        let found = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(found.map(\.id), [recording.rawBatchID])
+        XCTAssertEqual(found.map(\.text), [Self.original])
+        XCTAssertEqual(found.map(\.transcriptionPass), [1])
+        XCTAssertEqual(found.map(\.transcriptStatus), ["needs_review"])
+        XCTAssertEqual(reviewFlags(found.first), reviewFlags(first).union([AudioPreparationMetadata.contextReview]))
+        let rejected = try await queries.searchTranscriptions(query: "revised")
+        XCTAssertTrue(rejected.isEmpty)
+        for pass in [1, 2] {
+            let next = try await reader.selectAutomaticRefinement(inputPass: pass, recentSince: since,
+                before: nil, excluding: [], requireNearbyContext: pass == 2)
+            guard case .exhausted = next else { return XCTFail("Checked draft was eligible again for pass \(pass + 1)") }
+        }
+        let calls = await model.calls
+        XCTAssertEqual(calls.map(\.prompt), [nil, Self.neighbour])
+        XCTAssertTrue(calls.allSatisfy { $0.pcm == decoded.data && $0.automaticallyAdmitted })
+        XCTAssertTrue(try Data(contentsOf: recording.fileURL) == originalAAC)
+        let finalPending = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(finalPending, initialPending)
+    }
+
+    private func seedBacklog(_ db: SQLiteConnection, now: Date) throws {
+        let old = Schema.dateToTimestamp(now.addingTimeInterval(-5 * 86_400))
+        let unclassified = Schema.dateToTimestamp(now.addingTimeInterval(-4 * 3_600))
+        try db.execute(sql: """
+            WITH RECURSIVE rows(n) AS (VALUES(0) UNION ALL SELECT n + 1 FROM rows WHERE n + 1 < \(Self.quietCount))
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(old)+n*1000,\(old)+n*1000+10000,'microphone','audio/batch_authored_quiet_'||n||'.m4a',
+                   'pending','pending_low_energy_v1' FROM rows
+            """)
+        try db.execute(sql: """
+            WITH RECURSIVE rows(n) AS (VALUES(0) UNION ALL SELECT n + 1 FROM rows WHERE n + 1 < \(Self.unclassifiedCount))
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status)
+            SELECT '',\(unclassified)+n*1000,\(unclassified)+n*1000+10000,'microphone',
+                   'audio/batch_authored_unclassified_'||n||'.m4a','pending' FROM rows
+            """)
+    }
+
+    private func saveFinishedDraft(start: Date, writer: AudioSegmentWriter, queries: AudioTranscriptionQueries,
+                                   root: URL) async throws -> PersistedAudioBatchReceipt {
+        let frames: Int64 = 48_000
+        let end = start.addingTimeInterval(3)
+        let encoded = try await writer.writeFullBatch(audioData: signal(frames: Int(frames)), timestamp: start, source: .microphone)
+        let id = try await queries.insertRawBatch(startTime: start, endTime: end, source: .microphone,
+            audioPath: encoded.filePath, audioSize: encoded.fileSize)
+        try await queries.updateBatchOutcome(id: id, text: Self.original, transcriptStatus: "needs_repair",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.nativeFirstPassPending
+                + "," + AudioPreparationMetadata.firstPassRepairPending)
+        let pending = try await queries.getOldestRepairBatch()
+        let finished = try await preserveFirstPassDraft(XCTUnwrap(pending), queries: queries, media: nil)
+        XCTAssertTrue(finished)
+        return .init(rawBatchID: id, relativePath: encoded.filePath, fileURL: root.appendingPathComponent(encoded.filePath),
+            fileSize: encoded.fileSize, frameCount: frames, sampleRate: 16_000, channels: 1, source: .microphone,
+            startTimestamp: start, endTimestamp: end, sourceRanges: [
+                .init(source: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+                    sampleCount: frames, sampleRate: 16_000, approximateOrigin: start), batchStartSample: 0)
+            ])
+    }
+
+    private func saveContext(start: Date, writer: AudioSegmentWriter, queries: AudioTranscriptionQueries) async throws {
+        let encoded = try await writer.writeFullBatch(audioData: signal(frames: 16_000), timestamp: start, source: .microphone)
+        for pass in [1, 3] {
+            _ = try await queries.insertTranscription(sessionID: nil, text: Self.neighbour,
+                startTime: start, endTime: start.addingTimeInterval(1), source: .microphone, confidence: nil, words: [],
+                audioPath: encoded.filePath, transcriptionPass: pass, batchAudioPath: encoded.filePath)
+        }
+    }
+
+    private func runTurn(priority: AudioReviewPriority, governor: BackgroundProcessingGovernor,
+                         quality: AudioRefinementManager, context: AudioContextualRefinementManager, now: Date,
+                         after fresh: BackgroundProcessingPermit? = nil) async throws -> AudioReviewPriority {
+        try await withThrowingTaskGroup(of: AudioReviewPriority.self) { group in
+            group.addTask {
+                var next = priority
+                await AppCoordinator.runLocalAudioRefinementTurn(priority: &next, governor: governor,
+                    quality: quality, context: context, now: { now }, stillEnabled: { true })
+                return next
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw ReviewTimeout()
+            }
+            defer { group.cancelAll() }
+            if let fresh {
+                let deadline = ContinuousClock.now + .seconds(2)
+                while await governor.automaticReviewStatus() != .waiting(.admission), ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                let waiting = await governor.automaticReviewStatus()
+                await governor.release(fresh)
+                XCTAssertEqual(waiting, .waiting(.admission))
+            }
+            let completed = try await group.next()
+            return try XCTUnwrap(completed)
+        }
+    }
+
+    private func reviewFlags(_ row: AudioTranscription?) -> Set<String> {
+        Set((row?.qualityFlags ?? "").split(separator: ",").map(String.init))
+    }
+
+    private func signal(frames: Int) -> Data {
+        let samples = (0..<frames).map { Int16(6_000 * sin(Double($0) * 0.09)) }
+        return samples.withUnsafeBytes { Data($0) }
+    }
+
+    private struct ReviewTimeout: Error {}
+}
+
+private actor BacklogReviewTranscriber: TranscriptionProtocol {
+    struct Call: Sendable {
+        let pcm: Data
+        let prompt: String?
+        let automaticallyAdmitted: Bool
+    }
+
+    let text: String
+    let governor: BackgroundProcessingGovernor
+    private(set) var calls: [Call] = []
+
+    init(text: String, governor: BackgroundProcessingGovernor) {
+        self.text = text
+        self.governor = governor
+    }
+
+    func initialize() {}
+    func cleanup() {}
+    func transcribe(_ data: Data) -> TranscriptionResult { .init(text: text) }
+
+    func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?) async -> DetailedTranscriptionResult {
+        let admission = await governor.automaticReviewStatus()
+        calls.append(.init(pcm: data, prompt: initialPrompt, automaticallyAdmitted: admission == .admitted
+            && BackgroundProcessingContext.permit != nil && !BackgroundProcessingContext.explicitRequest))
+        let words = text.split(separator: " ").map {
+            TranscriptionWord(word: String($0), start: 0.1, end: 0.35, confidence: 0.95)
+        }
+        return .init(text: text, words: words, language: "en", duration: Double(data.count) / 32_000,
+            wordTimingCoverage: .partial)
+    }
+}
+#endif

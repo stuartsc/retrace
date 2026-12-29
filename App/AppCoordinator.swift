@@ -1654,41 +1654,54 @@ public actor AppCoordinator {
         while !Task.isCancelled {
             if shouldStartAutomaticRefinementLoop(),
                await services.usesStandaloneAudioReview(),
-               let pass2 = await services.audioRefinement, let pass3 = await services.audioContextualRefinement,
-               let permit = try? await governor.acquire(.localAudioRefinement) {
-                await withTaskCancellationHandler {
-                    await BackgroundProcessingContext.$permit.withValue(permit) {
-                        // A queued turn may outlive the setting or the local
-                        // worker's ownership. Recheck before reading any audio.
-                        guard !Task.isCancelled, !permit.cancellation.isCancelled,
-                              shouldStartAutomaticRefinementLoop(),
-                              await services.usesStandaloneAudioReview(),
-                              !permit.cancellation.isCancelled else { return }
-                        let recentSince = Date().addingTimeInterval(-recentSpeechWindow)
-                        await priority.runTurn { lane in
-                            switch lane {
-                            case .recentQuality:
-                                let result = await pass2.processAllPendingRefinements(maxBatches: 1,
-                                    recentSince: recentSince, freshOnly: true)
-                                return result.attemptedCount > 0
-                            case .recentContext:
-                                let result = await pass3.processAllPendingRefinements(maxBatches: 1,
-                                    recentSince: recentSince, freshOnly: true)
-                                return result.attemptedCount > 0
-                            case .historicalQuality:
-                                let result = await pass2.processAllPendingRefinements(maxBatches: 1, historicalBefore: recentSince)
-                                return result.attemptedCount > 0
-                            case .historicalContext:
-                                let result = await pass3.processAllPendingRefinements(maxBatches: 1, historicalBefore: recentSince)
-                                return result.attemptedCount > 0
-                            }
-                        }
-                    }
-                } onCancel: { permit.cancellation.cancel() }
-                await governor.release(permit)
+               let pass2 = await services.audioRefinement, let pass3 = await services.audioContextualRefinement {
+                await runLocalAudioRefinementTurn(priority: &priority, governor: governor, quality: pass2, context: pass3) {
+                    guard shouldStartAutomaticRefinementLoop() else { return false }
+                    return await services.usesStandaloneAudioReview()
+                }
             }
             do { try await Task.sleep(for: localRefinementInterval) } catch { return }
         }
+    }
+
+    /// One automatic opportunity, including the wait, the fresh eligibility
+    /// check and the joined release. The cutoff is relative to admission.
+    static func runLocalAudioRefinementTurn(
+        priority: inout AudioReviewPriority,
+        governor: BackgroundProcessingGovernor,
+        quality: AudioRefinementManager,
+        context: AudioContextualRefinementManager,
+        now: @Sendable () -> Date = { Date() },
+        stillEnabled: @Sendable () async -> Bool
+    ) async {
+        guard let permit = try? await governor.acquire(.localAudioRefinement) else { return }
+        await withTaskCancellationHandler {
+            await BackgroundProcessingContext.$permit.withValue(permit) {
+                // A queued turn may outlive the setting or the local worker's ownership.
+                guard !Task.isCancelled, !permit.cancellation.isCancelled, await stillEnabled(),
+                      !Task.isCancelled, !permit.cancellation.isCancelled else { return }
+                let recentSince = now().addingTimeInterval(-recentSpeechWindow)
+                await priority.runTurn { lane in
+                    switch lane {
+                    case .recentQuality:
+                        let result = await quality.processAllPendingRefinements(maxBatches: 1,
+                            recentSince: recentSince, freshOnly: true)
+                        return result.attemptedCount > 0
+                    case .recentContext:
+                        let result = await context.processAllPendingRefinements(maxBatches: 1,
+                            recentSince: recentSince, freshOnly: true)
+                        return result.attemptedCount > 0
+                    case .historicalQuality:
+                        let result = await quality.processAllPendingRefinements(maxBatches: 1, historicalBefore: recentSince)
+                        return result.attemptedCount > 0
+                    case .historicalContext:
+                        let result = await context.processAllPendingRefinements(maxBatches: 1, historicalBefore: recentSince)
+                        return result.attemptedCount > 0
+                    }
+                }
+            }
+        } onCancel: { permit.cancellation.cancel() }
+        await governor.release(permit)
     }
 
     /// Stop the capture pipeline
