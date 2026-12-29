@@ -61,7 +61,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         }
 
         let clock = QuietGrantClock()
-        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let grant = ConsumableBackgroundGrant()
+        let governor = BackgroundProcessingGovernor(scheduler: grant, monotonicNow: { clock.now })
         addTeardownBlock { await governor.close() }
         let sample = ResourceUsageSnapshot(observedAt: now, sampleUptime: 1, cpuPercent: 12,
             systemFiveSecondCPUPercent: 25, oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60),
@@ -134,10 +135,17 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         }
         XCTAssertEqual(historicalCandidate.path, older.relativePath)
 
+        // Both missed reviews can finish in a single quiet macOS grant. The first
+        // comparison has to commit before a new reading can use the shorter rest.
+        func quiet(_ uptime: Double) -> BackgroundProcessingEnvironment {
+            .init(idleSeconds: 600, resourceUsage: .init(observedAt: now, sampleUptime: uptime,
+                cpuPercent: 12, systemFiveSecondCPUPercent: 25, oneMinute: sample.oneMinute, isCurrent: true))
+        }
         clock.advance(60)
-        await governor.updateEnvironment(environment)
+        grant.grant()
+        await governor.updateEnvironment(quiet(clock.now))
         let missedPriority = try await runTurn(priority: AudioReviewPriority(), governor: governor, quality: quality,
-            context: context, now: now)
+            context: context, now: now, expectedRest: .seconds(3))
         let missedAfterQuality = try await reader.getRetainedFirstPassEntry(id: missed.rawBatchID)
         guard reviewFlags(missedAfterQuality).contains(AudioPreparationMetadata.wordReview) else {
             return XCTFail("Pass 2 should review the two-hour-old draft before the historical quality candidate")
@@ -152,9 +160,10 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         }
         XCTAssertEqual(eligible.path, missed.relativePath)
 
-        clock.advance(60)
-        await governor.updateEnvironment(environment)
+        clock.advance(3)
+        await governor.updateEnvironment(quiet(clock.now))
         _ = try await runTurn(priority: missedPriority, governor: governor, quality: quality, context: context, now: now)
+        XCTAssertTrue(grant.allowsProcessing)
         let missedSearchResults = try await queries.searchTranscriptions(query: "catalogue")
         XCTAssertEqual(missedSearchResults.map(\.id), [missed.rawBatchID])
         XCTAssertEqual(missedSearchResults.map(\.text), [Self.missedDraft])
@@ -221,12 +230,14 @@ final class AutomaticReviewBacklogTests: XCTestCase {
 
     private func runTurn(priority: AudioReviewPriority, governor: BackgroundProcessingGovernor,
                          quality: AudioRefinementManager, context: AudioContextualRefinementManager, now: Date,
-                         after fresh: BackgroundProcessingPermit? = nil) async throws -> AudioReviewPriority {
+                         after fresh: BackgroundProcessingPermit? = nil,
+                         expectedRest: Duration = .seconds(15)) async throws -> AudioReviewPriority {
         try await withThrowingTaskGroup(of: AudioReviewPriority.self) { group in
             group.addTask {
                 var next = priority
-                await AppCoordinator.runLocalAudioRefinementTurn(priority: &next, governor: governor,
+                let rest = await AppCoordinator.runLocalAudioRefinementTurn(priority: &next, governor: governor,
                     quality: quality, context: context, now: { now }, stillEnabled: { true })
+                XCTAssertEqual(rest, expectedRest)
                 return next
             }
             group.addTask {

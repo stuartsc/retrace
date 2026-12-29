@@ -470,13 +470,15 @@ public struct AudioReviewPriority: Sendable {
 
     public init() {}
 
-    public mutating func runTurn(attempt: @Sendable (Lane) async -> Bool) async {
-        let historyDue = recentAttempts == 3
+    public var owesHistoricalTurn: Bool { recentAttempts == 3 }
+
+    public mutating func runTurn(recentOnly: Bool = false, attempt: @Sendable (Lane) async -> Bool) async {
+        let historyDue = owesHistoricalTurn
         if !historyDue, await tryRecent(attempt) {
             recentAttempts += 1
             return
         }
-        guard !BackgroundProcessingContext.isCancelled else { return }
+        guard !recentOnly, !BackgroundProcessingContext.isCancelled else { return }
 
         recentAttempts = 0
         offeredRecentContext = false
