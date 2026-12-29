@@ -6,7 +6,8 @@ import XCTest
 
 final class CompanionTranscriptSelectionTests: XCTestCase {
     private let scope = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
-        startSample: 0, sampleCount: 240_000, sampleRate: 16_000, approximateOrigin: Date())
+        startSample: 0, sampleCount: 240_000, sampleRate: 16_000,
+        approximateOrigin: Date(timeIntervalSince1970: 1_800_000_000))
     private let before = "we will carry the pale folder to the office tomorrow"
     private let after = "we will carry the blue folder to the office tomorrow"
 
