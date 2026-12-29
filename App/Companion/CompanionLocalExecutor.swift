@@ -142,7 +142,9 @@ public struct CompanionLocalExecutor: Sendable {
                 _ = Darwin.kill(pid, SIGKILL)
             }
         }
-        process.waitUntilExit()
+        // Foundation reaps the child and updates isRunning. waitUntilExit drives a
+        // thread-local run loop and can hang when an async task resumes on a different thread.
+        while process.isRunning { await tick() }
         if Darwin.kill(-pid, 0) == 0 {
             _ = Darwin.kill(-pid, SIGTERM)
             let grace = ContinuousClock.now.advanced(by: .seconds(1))

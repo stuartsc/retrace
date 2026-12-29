@@ -22,7 +22,7 @@ final class CompanionWorkerReadinessTests: XCTestCase {
         let admitted = root.appendingPathComponent("admitted")
         let admission: @Sendable () async throws -> Void = { try Data([1]).write(to: admitted) }
         do {
-            _ = try await executor.execute(root: root, jobID: job, onAdmitted: admission)
+            _ = try await executeWithinDeadline(executor, root: root, onAdmitted: admission)
             XCTFail("Expected missing isolated runtime")
         } catch let fault as CompanionLocalWorkerFault { XCTAssertEqual(fault, .runtimeMissing) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: admitted.path))
@@ -35,14 +35,14 @@ final class CompanionWorkerReadinessTests: XCTestCase {
         }
         try script("exit 21")
         do {
-            _ = try await executor.execute(root: root, jobID: job, onAdmitted: admission)
+            _ = try await executeWithinDeadline(executor, root: root, onAdmitted: admission)
             XCTFail("Expected dependency mismatch")
         } catch let fault as CompanionLocalWorkerFault { XCTAssertEqual(fault, .dependencyMismatch) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: admitted.path))
         for reason in [CompanionRepairDeferral.missingEvidence, .changedEvidence] {
             try script("printf R\n/bin/dd bs=1 count=1 >/dev/null 2>/dev/null\nexit \(reason.rawValue)")
             do {
-                _ = try await executor.execute(root: root, jobID: job, onAdmitted: admission)
+                _ = try await executeWithinDeadline(executor, root: root, onAdmitted: admission)
                 XCTFail("Expected a recording-specific repair deferral")
             } catch let deferred as CompanionRepairDeferral { XCTAssertEqual(deferred, reason) }
             XCTAssertTrue(FileManager.default.fileExists(atPath: admitted.path))
@@ -57,11 +57,27 @@ final class CompanionWorkerReadinessTests: XCTestCase {
             ack=$(/bin/dd bs=1 count=1 2>/dev/null)
             test "$ack" = G
             """#)
-        let result = try await executor.execute(root: root, jobID: job, onAdmitted: admission)
+        let result = try await executeWithinDeadline(executor, root: root, onAdmitted: admission)
         XCTAssertEqual(result, data)
         XCTAssertTrue(FileManager.default.fileExists(atPath: admitted.path))
         let after = await governor.releases
         XCTAssertEqual(after, 4)
+    }
+
+    private func executeWithinDeadline(_ executor: CompanionLocalExecutor, root: URL,
+                                       onAdmitted: @escaping @Sendable () async throws -> Void,
+                                       file: StaticString = #filePath, line: UInt = #line) async throws -> Data {
+        let finished = XCTestExpectation(description: "Local worker execution joined")
+        let jobID = job
+        let work = Task {
+            defer { finished.fulfill() }
+            return try await executor.execute(root: root, jobID: jobID, onAdmitted: onAdmitted)
+        }
+        defer { work.cancel() }
+        let status = await XCTWaiter().fulfillment(of: [finished], timeout: 10)
+        let joined = try XCTUnwrap(status == .completed ? work : nil,
+                                   "Local worker exit and cleanup timed out", file: file, line: line)
+        return try await joined.value
     }
 }
 

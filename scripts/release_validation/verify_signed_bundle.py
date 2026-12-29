@@ -528,12 +528,13 @@ VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "146836532df51e670e0c63c109a3b34b7c1db713bdd77c2377d4ea49bf1b30c9"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "ba9c9df2d838da47b3b2afce02b83853a25539e4d07e9cd29f57efbcaa1d6c53"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",
     "App/BackgroundProcessingGovernor.swift",
     "App/Companion/CompanionController.swift",
+    "App/Companion/CompanionLocalExecutor.swift",
     "App/Companion/CompanionSpeakerCatalog.swift",
     "App/Companion/CompanionTranscriptSelection.swift",
     "App/LiveAudioContextReader.swift",
@@ -573,6 +574,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "App/Tests/BackgroundProcessingGovernorTests.swift",
     "App/Tests/CompanionOfflineSpeakerPagingTests.swift",
     "App/Tests/CompanionTranscriptSelectionTests.swift",
+    "App/Tests/CompanionWorkerReadinessTests.swift",
     "App/Tests/InstalledManualRefinementTests.swift",
     "App/Tests/LiveAudioContextReaderTests.swift",
     "App/Tests/LivePreviewDecoderSelectionTests.swift",
