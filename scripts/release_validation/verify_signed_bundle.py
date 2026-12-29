@@ -528,7 +528,7 @@ VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "f6123312c1b1fe16dbcf112f60a22e6511e303a13c420cfb1db0b46e7b59ee3b"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "146836532df51e670e0c63c109a3b34b7c1db713bdd77c2377d4ea49bf1b30c9"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioSearch.swift",
@@ -553,11 +553,13 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Database/Queries/AudioTranscriptionQueries.swift",
     "Processing/Audio/AudioBackfillManager.swift",
     "Processing/Audio/AudioContextualRefinementManager.swift",
+    "Processing/Audio/AudioProcessingManager.swift",
     "Processing/Audio/AudioRefinementManager.swift",
     "Processing/Audio/TranscriptRevisionQuality.swift",
     "Processing/Audio/WhisperCppTranscriptionService.swift",
     "Shared/Models/Audio.swift",
     "Shared/Models/ResourceUsage.swift",
+    "Shared/Protocols/BackgroundProcessingProtocol.swift",
     "Storage/Audio/AudioFileDecoder.swift",
     "Storage/Audio/ExactAudioDecoder.swift",
     "UI/ViewModels/AppCoordinatorWrapper.swift",
@@ -584,6 +586,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "App/Tests/WindowedRecordingExcerptTests.swift",
     "Database/Tests/AudioRepairPolicyTests.swift",
     "Database/Tests/AutomaticAudioSelectionTests.swift",
+    "Processing/Tests/AudioProcessingFreshnessTests.swift",
     "Processing/Tests/AudioProcessingGovernorTests.swift",
     "Processing/Tests/AudioRefinementSchedulingPolicyTests.swift",
     "Processing/Tests/NativeFirstPassPersistenceTests.swift",
@@ -621,6 +624,8 @@ VERIFIED_TRANSCRIPTION_SUPPORT = {
     "scripts/product_quality/test_health.py",
     "scripts/product_quality/test_replay_report.py",
     "scripts/release_validation/install_live_reader.py",
+    "scripts/release_validation/stage_transcription.py",
+    "scripts/release_validation/test_stage_transcription.py",
     "scripts/release_validation/test_install_live_reader.py",
     "scripts/release_validation/test_native_live_update.py",
     "scripts/release_validation/verify_signed_bundle.py",

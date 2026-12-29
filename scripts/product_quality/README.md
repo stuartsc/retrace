@@ -134,3 +134,17 @@ Keep installation, performance and acceptance open until independently
 verified. Recheck after an observed regression, host or route change, or a
 new build. A quiet interval and a green test suite alone cannot close a
 reported defect.
+
+## Prepare a local candidate
+
+Use the recording Mac's normal signing session, a fresh detached worktree and the full reviewed commit. Run with Python 3.11 or later. The laptop's verified interpreter is shown below. A plain preflight leaves the checkout untouched.
+
+```sh
+umask 077
+python_path=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3
+"$python_path" -B scripts/release_validation/stage_transcription.py --commit "$reviewed_commit" --check-only
+```
+
+Omit `--check-only` to run the full headless suite and a separate clean optimised build, then stage the signed candidate in a new private directory. The helper checks the source, the installed app and its matching Developer ID, the pinned preview model, storage headroom and the existing Sparkle archive. Supply `--sparkle-archive` with an absolute path if the pinned archive is outside the usual SwiftPM cache. Logs and receipts stay outside the worktree. Preserve a failed run for diagnosis and use a fresh workspace for the retry.
+
+Staging leaves the recorder running. Independently verify the signed package and receipt before pinning them for the installer. Require the private rollback rehearsal and a fresh recording check before declaring an installation successful. No staging or signing check proves installed accuracy or acceptable CPU.
