@@ -133,7 +133,11 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         try await scrollConversation(jumpAfterResize: true)
     }
 
-    private func scrollConversation(jumpAfterResize: Bool) async throws {
+    func testEndStillReachesOldestWordsWhenLastPageReflowsAfterTheJump() async throws {
+        try await scrollConversation(jumpAfterResize: true, reflowAfterEnd: true)
+    }
+
+    private func scrollConversation(jumpAfterResize: Bool, reflowAfterEnd: Bool = false) async throws {
         #if DEBUG
         let pageSize = 100
         let pageCount = 5
@@ -316,12 +320,26 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         let bottom = document.isFlipped ? document.bounds.maxY - scroll.documentVisibleRect.height : document.bounds.minY
         setScrollOrigin(bottom)
         observer.inspectReadingPosition(endRequested: true)
+        if reflowAfterEnd {
+            // Materialise a later height estimate using real wrapped text, as
+            // can happen after the native End handler has already returned.
+            window.setContentSize(.init(width: 736, height: size.height - 60))
+        }
         try await surface.wait("the final page still has readable words when there is no more history", diagnostics: {
-            "Clip \(scroll.documentVisibleRect), height \(document.bounds.height), anchor \(String(describing: visibleAnchor()))"
+            "Clip \(scroll.documentVisibleRect), height \(document.bounds.height), anchor \(String(describing: visibleAnchor())), " +
+                "same scroll \(surface.transcriptScroll === scroll), same document \(scroll.documentView === document), " +
+                "last \(String(describing: observer.lastPassageID))"
         }) {
-            visibleAnchor() != nil && surface.conversationRows.contains {
+            (!reflowAfterEnd || scroll.documentVisibleRect.width <= 736) && visibleAnchor() != nil && surface.conversationRows.contains {
                 $0.id == expectedIDs.last && $0.frame.intersects(scroll.documentVisibleRect)
             }
+        }
+        if reflowAfterEnd {
+            try await Task.sleep(for: .milliseconds(120))
+            XCTAssertTrue(surface.transcriptScroll === scroll && scroll.documentView === document)
+            XCTAssertTrue(surface.conversationRows.contains {
+                $0.id == expectedIDs.last && $0.frame.intersects(scroll.documentVisibleRect)
+            }, "The oldest passage must stay visible after wrapped text settles")
         }
         XCTAssertEqual(model.nextCursor, detailsCursor, "Conversation paging must not consume the recordings cursor")
         try surface.trigger("live-return-to-live", in: window)

@@ -68,6 +68,38 @@ final class LiveContextScrollInteractionTests: XCTestCase {
         observer.olderPageRevision = 1
         try await read(119)
         XCTAssertEqual(requestedPages, [0, 1], "A single extra line must rearm pagination on the next movement")
+        observer.lastPassageID = "authored-row-99"
+        // End again while this revision still has an outstanding page.
+        try await read(119)
+        document.setFrameSize(.init(width: document.frame.width, height: 2_180))
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
+        XCTAssertEqual(requestedPages, [0, 1])
+        observer.olderPageRevision = 2
+        var terminalChecks = 0
+        observer.onApproachOlderEnd = { terminalChecks += 1; return false }
+        // The native clip is already at its estimated bottom. End still
+        // expresses intent if that estimate changes on the next layout.
+        try await read(119)
+        document.setFrameSize(.init(width: document.frame.width, height: 2_300))
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
+        XCTAssertEqual(terminalChecks, 1, "Finishing an End jump must not request another page")
+        try await read(119)
+        try await read(116) // Page Up must win over deferred End correction.
+        let selectedY = scroll.documentVisibleRect.minY
+        XCTAssertLessThan(scroll.documentVisibleRect.maxY, document.bounds.maxY - 100)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(scroll.documentVisibleRect.minY, selectedY, accuracy: 1)
+        XCTAssertEqual(terminalChecks, 2)
+        position(0)
+        document.setFrameSize(.init(width: document.frame.width, height: 220))
+        try await read(119)
+        document.setFrameSize(.init(width: document.frame.width, height: 2_000))
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1,
+            "An End requested while the estimate fits should still reach the realised last row")
+        XCTAssertEqual(terminalChecks, 3)
         position(0)
         await Task.yield()
         XCTAssertFalse(following, "A layout or programmatic scroll must not pull a pinned reader back to Live")

@@ -301,6 +301,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                 },
                 olderPageRevision: workspace.olderPageRevision,
                 lastPassageID: passages.isEmpty ? nil : passages.id(at: passages.endIndex - 1),
+                revealLastPassage: { proxy.scrollTo($0, anchor: .bottom) },
                 onApproachOlderEnd: {
                     !workspace.earlierConversationFailed && requestOlder()
                 },
