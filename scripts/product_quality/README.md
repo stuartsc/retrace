@@ -94,6 +94,13 @@ the log does not prove a committed change. Compare the database counts,
 investigation. A deferred write or a protected term alone does not show a
 database failure. No hypothesis, source path or transcript is reported.
 
+`read_budget_by_phase` separates the search for a job (`selection`) from
+reading the chosen recording (`recording`). Selection can stop at a database
+deadline or after an explicit review exhausts its three search attempts.
+The context pass also counts deadlines while reading nearby words (`context`).
+The five counts add up to `read_budget_exceeded`. They count log events.
+One recording may have several attempts.
+
 `review_observations` reports automatic review turns revoked after exhausting
 the 15-second budget separately from interruptions by input, live speech or
 other governor reasons. These observations do not change the cycle's exit

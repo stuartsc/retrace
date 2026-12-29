@@ -378,6 +378,12 @@ class HealthTests(unittest.TestCase):
         with patch.object(health, "_read_logs", side_effect=hold):
             self.assertEqual(self.collect(prior_as_of_ms=(NOW - 30) * 1000), {"status": "privacy_blocked"})
 
+    def test_timestamp_markers_with_combining_marks_do_not_count_as_spoken_text(self):
+        for text in ("[_tt_2\ufe0f\u20e3]", "[_tt_1\u0301]", "[_tt_\u0664\u0650\u0665]"):
+            self.assertFalse(health._has_words(text), text)
+        for text in ("[_tt_2.4]", "[_tt_2\ufe0f\u20e3] yes", "[_tt_]", "\u0301", "नमस्ते"):
+            self.assertTrue(health._has_words(text), text)
+
     def test_saved_word_counts_match_conversation_placeholders_and_non_latin_speech(self):
         for index, text in enumerate([" [Hallucination] ", "[_TT_500]", "…?!", "\u2003\u3000",
                                       "[SiLence]", "[NO AUDIO]", "[_tt_12.3]", "你好", "7",
@@ -738,6 +744,27 @@ class HealthTests(unittest.TestCase):
                          {"status": "invalid_time"})
         with patch.object(health, "TOTAL_BUDGET_SECONDS", 0):
             self.assertEqual(self.collect(), {"status": "deadline_exceeded"})
+
+    def test_read_deadlines_distinguish_selection_from_reviewing_one_recording(self):
+        def event(lane, phase):
+            return f"[{lane}] phase={phase} reason=read_budget_exceeded outcome=deferred"
+
+        self.write_logs("retrace.old.log", (3500, event("AudioRefinement", "recording")))
+        self.write_logs("retrace.log",
+                        (1900, event("ContextualRefinement", "selection")),
+                        (1800, event("ContextualRefinement", "selection")),
+                        (1700, event("ContextualRefinement", "recording")),
+                        (1680, event("ContextualRefinement", "context")),
+                        (1640, event("AudioRefinement", "context")),
+                        (1600, event("AudioRefinement", "recording") + " extra"),
+                        (1500, event("AudioRefinement", "private_phase")))
+        logs = self.collect()["logs"]
+        self.assertEqual(logs["read_budget_exceeded"], 5)
+        self.assertEqual(logs["read_budget_by_phase"], {
+            "quality": {"selection": 0, "recording": 1},
+            "context": {"selection": 2, "recording": 1, "context": 1},
+        })
+        self.assertNotIn("private_phase", json.dumps(logs))
 
     def test_log_counts_only_exact_allowlist_uses_rotated_file_and_notes_malformed(self):
         audio = "[AudioRefinement] Complete: attempted=5 deferred=1 kept=2 skipped=1 3 refined, 1 failed, 8 sentences"

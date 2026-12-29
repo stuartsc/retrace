@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 from typing import BinaryIO, Iterator
+import unicodedata
 
 
 SOURCES = ("microphone", "system")
@@ -70,8 +71,14 @@ def _has_words(text: str | None) -> bool:
     if value in {"[silence]", "[hallucination]", "[decode_error]", "[blank_audio]",
                  "[no audio]", "[_beg_]"}:
         return False
-    if value.startswith("[_tt_") and value.endswith("]") and value[5:-1].isnumeric():
-        return False
+    if value.startswith("[_tt_") and value.endswith("]"):
+        # Swift Character.isNumber sees a digit and its combining marks as
+        # one character, including a digit with a keycap variation selector.
+        code = value[5:-1]
+        if code and code[0].isnumeric() and all(
+            c.isnumeric() or unicodedata.category(c).startswith("M") for c in code
+        ):
+            return False
     if (value.startswith("(") and value.endswith(")")) or (
         value.startswith("[") and value.endswith("]")
     ):
@@ -79,7 +86,8 @@ def _has_words(text: str | None) -> bool:
         if cue in {"silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
                    "background noise", "water running", "clicking", "door closes", "sighs", "music", "applause"}:
             return False
-    return any(char.isalnum() for char in value)
+    # Foundation's alphanumerics set also includes marks.
+    return any(c.isalnum() or (not c.isascii() and unicodedata.category(c).startswith("M")) for c in value)
 
 
 # Unlinked rows get distinct identities. An oversized or non-text value
@@ -617,7 +625,7 @@ REVISION_REASONS = {
 }
 RECEIPT_ERROR = re.compile(rb"\[AudioRevision\] outcome=review_receipt_(failed|deferred)")
 READ_BUDGET = re.compile(
-    rb"\[(?:AudioRefinement|ContextualRefinement)\] phase=(?:selection|recording) "
+    rb"\[(AudioRefinement|ContextualRefinement)\] phase=(selection|recording|context) "
     rb"reason=read_budget_exceeded outcome=deferred"
 )
 PREVIEW_SUMMARY = re.compile(
@@ -705,8 +713,13 @@ def _record_log_event(line: bytes, start: int, counts: dict, age: float) -> bool
             counts["live_draft"][key] += 1
         elif LIVE_OVERFLOW.fullmatch(line, start):
             counts["live_draft"]["overflows"] += 1
-        elif READ_BUDGET.fullmatch(line, start):
-            counts["read_budget_exceeded"] += 1
+        elif budget := READ_BUDGET.fullmatch(line, start):
+            stage = "quality" if budget[1] == b"AudioRefinement" else "context"
+            phase = budget[2].decode("ascii")
+            phases = counts["read_budget_by_phase"][stage]
+            if phase in phases:
+                counts["read_budget_exceeded"] += 1
+                phases[phase] += 1
         elif line.startswith(b"[Governor] ", start):
             denial = GOVERNOR_DENIED.fullmatch(line, start)
             if denial and b"localAudioRefinement" in denial[2].split(b","):
@@ -753,6 +766,10 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
         "live_draft": dict.fromkeys(("interruptions", "resource_pressure", "overflows"), 0),
         "preview_summaries": {},
         "read_budget_exceeded": 0,
+        "read_budget_by_phase": {
+            "quality": {"selection": 0, "recording": 0},
+            "context": {"selection": 0, "recording": 0, "context": 0},
+        },
         "denials_with_review_waiting": {},
         "review_permits": dict.fromkeys(("started", "released", "revoked"), 0),
         "review_revocations_by_reason": dict.fromkeys(REVIEW_REVOCATION_REASONS, 0),
