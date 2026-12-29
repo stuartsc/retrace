@@ -100,8 +100,10 @@ final class RecordingLevelTimingTests: XCTestCase {
         let decoded = try AudioFileDecoder.decodeToPCM(fileURL: root.appendingPathComponent(saved.filePath))
         _ = try await queries.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(41), source: .system,
                                              audioPath: saved.filePath, audioSize: saved.fileSize)
-        _ = try await seed(path: "audio/batch_1799999998000_system_prompt.m4a", source: .system, pass: 3,
-                           date: start.addingTimeInterval(-2), text: "Earlier invoice context.")
+        for pass in [1, 3] {
+            _ = try await seed(path: "audio/batch_1799999998000_system_prompt.m4a", source: .system, pass: pass,
+                               date: start.addingTimeInterval(-2), text: "Earlier invoice context.")
+        }
         let backfill = AudioBackfillManager(transcriptionService: model, transcriptionQueries: queries,
                                             audioWriter: writer, storageRoot: root)
         let raw = await backfill.processAllPendingBatches(maxBatches: 1)
@@ -157,6 +159,8 @@ final class RecordingLevelTimingTests: XCTestCase {
         let contextual = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
                                                           audioWriter: writer, storageRoot: root)
         let completed = await contextual.processAllPendingRefinements(runMode: .manual, maxBatches: 1)
+        let usedContext = await model.calls
+        XCTAssertEqual(usedContext.first?.prompt, "Earlier calendar context.")
         XCTAssertEqual(completed.refinedCount, 1)
         let hits = try await queries.searchTranscriptions(query: "invoices")
         XCTAssertEqual(hits.count, 1)
@@ -506,8 +510,10 @@ final class RecordingLevelTimingTests: XCTestCase {
         let saved = try await writer.writeFullBatch(audioData: Self.signal(), timestamp: start, source: .system)
         let prompt = "The green contract expires soon."
         let original = RecordingLevelFixtureModel.text
-        _ = try await seed(path: "audio/batch_1799999990000_system_near.m4a", source: .system, pass: 3,
-                           date: start.addingTimeInterval(-10), text: prompt)
+        for pass in [1, 3] {
+            _ = try await seed(path: "audio/batch_1799999990000_system_near.m4a", source: .system, pass: pass,
+                               date: start.addingTimeInterval(-10), text: prompt)
+        }
         _ = try await seed(path: saved.filePath, source: .system, pass: 1, date: start)
         _ = try await seed(path: saved.filePath, source: .system, pass: 2, date: start, text: original)
         let model = RecordingLevelFixtureModel(text: "\(original) \(prompt)")

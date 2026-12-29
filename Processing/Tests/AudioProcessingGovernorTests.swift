@@ -168,10 +168,12 @@ final class AudioProcessingGovernorTests: XCTestCase {
         let queries = try await makeQueries()
         let service = GovernorTestTranscriber(throwCancellationImmediately: true)
         let path = try await makeRefinementCandidate(queries, pass: 2, at: 6_000)
-        _ = try await queries.insertTranscription(sessionID: nil, text: "Previous invoice context.",
-            startTime: Date(timeIntervalSince1970: 5_999), endTime: Date(timeIntervalSince1970: 6_000),
-            source: .microphone, confidence: 0.9, words: [], transcriptionPass: 3,
-            batchAudioPath: "audio/batch_5999000_microphone_previous.m4a")
+        for pass in [1, 3] {
+            _ = try await queries.insertTranscription(sessionID: nil, text: "Previous invoice context.",
+                startTime: Date(timeIntervalSince1970: 5_999), endTime: Date(timeIntervalSince1970: 6_000),
+                source: .microphone, confidence: 0.9, words: [], transcriptionPass: pass,
+                batchAudioPath: "audio/batch_5999000_microphone_previous.m4a")
+        }
         let manager = AudioContextualRefinementManager(transcriptionService: service, transcriptionQueries: queries,
             audioWriter: AudioSegmentWriter(storageRoot: root), storageRoot: root)
         let result = await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1)

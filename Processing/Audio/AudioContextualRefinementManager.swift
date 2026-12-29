@@ -281,23 +281,22 @@ public actor AudioContextualRefinementManager {
         let prompt: String
         let contextSnapshot: String?
         do {
+            // Manual and automatic reads need the same track, origin and
+            // freshness checks. A closer row can belong to another conversation.
+            let nearby: String?
             if automatic {
-                let nearby = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
+                nearby = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
                     try await automaticReader().automaticNearbyRefinementText(forBatchPath: batchPath, recording: recording)
                 }
-                try BackgroundProcessingContext.checkCancellation()
-                guard let nearby else { return .skipped(reason: "no_context") }
-                contextSnapshot = nearby
-                // Adjacent files can contain five seconds of the same audio. A
-                // prompt containing this speech can make Whisper skip the opening.
-                prompt = Self.independentContext(nearby, saved: recording.inputText)
             } else {
-                contextSnapshot = nil
-                let neighbors = try await transcriptionQueries.getNeighborBatchText(forBatchPath: batchPath)
-                let parts = [neighbors.preceding, neighbors.following].compactMap { $0 }
-                guard !parts.isEmpty else { return .skipped(reason: "no_context") }
-                prompt = Self.independentContext(parts.joined(separator: " "), saved: recording.inputText)
+                nearby = try await transcriptionQueries.getNearbyRefinementText(forBatchPath: batchPath, recording: recording)
             }
+            try BackgroundProcessingContext.checkCancellation()
+            guard let nearby else { return .skipped(reason: "no_context") }
+            contextSnapshot = nearby
+            // Prompting with the five seconds shared by adjacent files can
+            // make Whisper skip the opening.
+            prompt = Self.independentContext(nearby, saved: recording.inputText)
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .context) }
             if automatic, let reason = AutomaticRefinementProgression.deferralReason(error) {

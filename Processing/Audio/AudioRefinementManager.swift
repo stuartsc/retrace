@@ -600,20 +600,16 @@ public actor AudioRefinementManager {
             return .failed(phase: .media, reason: automatic ? "unverified_refinement_media" : "decode_failed")
         }
 
-        // Explicit repair may use the preceding transcript as a hint. The
-        // decoded audio always comes from the selected recording alone.
+        // This is the independent reading of the target audio. Neighbour
+        // prompts belong to pass three, which verifies them again at commit.
         let decision: AudioTranscriptionDecision
-        let prompt: String?
         do {
             if automatic {
-                prompt = nil
-                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: prompt)
+                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: nil)
             } else {
-                let neighbor = try? await transcriptionQueries.getNeighborBatchText(forBatchPath: batchPath)
-                prompt = neighbor?.preceding
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
                     audioData: decoded.data, sampleRate: decoded.sampleRate, channels: 1,
-                    transcriptionService: transcriptionService, wordLevel: true, initialPrompt: prompt)
+                    transcriptionService: transcriptionService, wordLevel: true, initialPrompt: nil)
             }
             try BackgroundProcessingContext.checkCancellation()
         } catch {
@@ -641,11 +637,6 @@ public actor AudioRefinementManager {
         guard quality.accept else { return .keptExisting(reason: "revision_quality") }
         if automatic, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
             return .keptExisting(reason: "no_local_improvement")
-        }
-        if let prompt, !AudioContextualRefinementManager.acceptsContextualRevision(
-            saved: saved, candidate: candidate, prompt: prompt, allowsUnchanged: true
-        ) {
-            return .keptExisting(reason: "contextual_guard")
         }
 
         // Refinement changes text, not source audio. Reuse the raw batch.
