@@ -66,8 +66,9 @@ enum CompanionWire {
         func lexicalTokens(_ text: String) -> [String] {
             let normal = text.precomposedStringWithCompatibilityMapping
                 .replacingOccurrences(of: "’", with: "'")
-            return tailWordPattern.matches(in: normal, range: NSRange(normal.startIndex..., in: normal))
-                .compactMap { Range($0.range, in: normal).map { String(normal[$0]) } }
+            let characters = normal as NSString
+            return tailWordPattern.matches(in: normal, range: NSRange(location: 0, length: characters.length))
+                .map { characters.substring(with: $0.range) }
         }
         func caseFold(_ text: String) -> String {
             text.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
@@ -107,13 +108,17 @@ enum CompanionWire {
         let prefix = lexicalTokens(caseFold(words.prefix(proof.prefixWordCount).map(\.text).joined(separator: " ")))
         let suffix = nearReading.map(\.token)
         let combined = lexicalTokens(enrichment.enhancedText)
+        // Re-tokenise after folding, just as the worker does. A single
+        // letter can expand into multiple scalars and change a boundary.
+        let combinedPrefix = lexicalTokens(caseFold(combined.dropLast(suffix.count).joined(separator: " ")))
         guard !prefix.isEmpty, combined.suffix(suffix.count).elementsEqual(suffix),
-              combined.dropLast(suffix.count).map(caseFold).elementsEqual(prefix) else {
+              combinedPrefix == prefix else {
             throw CompanionError.invalidPayload
         }
-        if prefix.count >= 2 {
-            let foldedSuffix = suffix.map(caseFold)
-            guard !(2...min(prefix.count, suffix.count)).contains(where: {
+        let foldedSuffix = lexicalTokens(caseFold(suffix.joined(separator: " ")))
+        let sharedLength = min(prefix.count, foldedSuffix.count)
+        if sharedLength >= 2 {
+            guard !(2...sharedLength).contains(where: {
                 prefix.suffix($0).elementsEqual(foldedSuffix.prefix($0))
             }) else { throw CompanionError.invalidPayload }
         }
