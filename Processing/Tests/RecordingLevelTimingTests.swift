@@ -501,6 +501,71 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertEqual(following, later)
     }
 
+    func testMissedRefreshContinuesThroughScreenedRowsWithoutLosingTheOlderScan() async throws {
+        let db = try XCTUnwrap(queries)
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: start, before: start.addingTimeInterval(900))
+        var progress = AutomaticRefinementProgression()
+        let reader = ScriptedRecordingLevelReviewReader(queries: db, steps: Array(repeating: .readSQLite, count: 12))
+        func pick() async throws -> String {
+            let prior = await reader.reads.count
+            let result = try await progress.selectForReview(inputPass: 1, scope: scope, freshOnly: false,
+                requireNearbyContext: false, component: "test", reader: { reader })
+            let reads = await reader.reads.dropFirst(prior)
+            XCTAssertLessThanOrEqual(reads.count, 3)
+            XCTAssertEqual(Set(reads.compactMap(\.deadline)).count, 1)
+            let candidate = try XCTUnwrap(result)
+            progress.advance(candidate, needsCooldown: true, moveCursor: false)
+            return candidate.path
+        }
+        let scheduled = try await seedFreshQuality(offset: 450)
+        let older = try await seedFreshQuality(offset: 400)
+        let earlier = try await seedFreshQuality(offset: 350)
+        _ = try await seedFreshQuality(offset: 300)
+        let initial = try await pick()
+        XCTAssertEqual(initial, scheduled)
+        let late = try await seedFreshQuality(offset: 500)
+        for offset in 601...730 {
+            _ = try await seed(path: "audio/checked-\(offset).m4a", source: .system, pass: 3,
+                               date: start.addingTimeInterval(Double(offset)))
+        }
+        var picked: [String] = []
+        for _ in 0..<3 { picked.append(try await pick()) }
+        XCTAssertEqual(picked.filter { $0 != late }, [older, earlier])
+        XCTAssertTrue(picked.contains(late))
+    }
+
+    func testReservedOldestTurnKeepsItsScanWhileCheckingForLateSpeech() async throws {
+        let db = try XCTUnwrap(queries)
+        let reader = ScriptedRecordingLevelReviewReader(queries: db, steps: Array(repeating: .readSQLite, count: 27))
+        var progress = AutomaticRefinementProgression()
+        let initial = try await seedFreshQuality(offset: 200)
+        let next = try await seedFreshQuality(offset: 240)
+        _ = try await seedFreshQuality(offset: 280)
+        var late: String?
+        var reserved: [String] = []
+        for turn in 1...9 {
+            if turn == 4 {
+                try await seedScreenedRecentRecordings(count: 130)
+                late = try await seedFreshQuality(offset: 170)
+            }
+            let latest = try await seedFreshQuality(offset: 300 + turn)
+            let prior = await reader.reads.count
+            let result = try await selectFreshQuality(&progress, reader: { reader })
+            let reads = await reader.reads.dropFirst(prior)
+            XCTAssertLessThanOrEqual(reads.count, 3)
+            XCTAssertEqual(Set(reads.compactMap(\.deadline)).count, 1)
+            let candidate = try XCTUnwrap(result)
+            if turn.isMultiple(of: 3) { reserved.append(candidate.path) }
+            else { XCTAssertEqual(candidate.path, latest) }
+            let first = try await db.getContextBatchEntries(batchAudioPath: candidate.path).first
+            _ = try await seed(path: candidate.path, source: .system, pass: 2, date: XCTUnwrap(first?.startTime))
+            progress.advance(candidate, needsCooldown: false, moveCursor: false)
+        }
+        XCTAssertEqual(reserved.first, initial)
+        XCTAssertEqual(Set(reserved.dropFirst()), [next, try XCTUnwrap(late)])
+    }
+
     func testFreshQualityResumesNewestAfterAnOldestReadDeferral() async throws {
         _ = try await seedFreshQuality(offset: 0)
         var progress = AutomaticRefinementProgression()
