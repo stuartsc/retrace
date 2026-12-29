@@ -864,6 +864,208 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         await governor.close()
     }
 
+    func testFreshAudioRestScalesWithCostAndHasBoundedDeadlines() async throws {
+        let cases: [(cpu: Double, run: TimeInterval, rest: TimeInterval)] = [
+            (40, 0, 0), (75, 0.2, 0), (40, 0.25, 0.5), (40, 4, 8), (49, 12, 20), (50, 4, 16), (75, 40, 30)
+        ]
+        for (cpu, run, rest) in cases {
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+            let working = BackgroundProcessingEnvironment(idleSeconds: 0, lowPowerMode: true, resourceUsage: cpuSample(cpu: cpu))
+            await governor.updateEnvironment(working)
+            let admitted = try await governor.tryAcquire(.freshTranscription)
+            let first = try XCTUnwrap(admitted)
+            clock.advance(run)
+            await governor.updateEnvironment(working)
+            XCTAssertFalse(first.cancellation.isCancelled)
+            await governor.release(first)
+
+            if rest > 0 {
+                clock.advance(rest - 0.125)
+                let early = try await governor.tryAcquire(.freshTranscription)
+                XCTAssertNil(early, "CPU \(cpu), job \(run), expected rest \(rest)")
+                if let early { await governor.release(early) }
+                clock.advance(0.125)
+            }
+            let ready = try await governor.tryAcquire(.freshTranscription)
+            await governor.release(try XCTUnwrap(ready))
+            await governor.close()
+        }
+    }
+
+    func testFreshAudioRestQueuesSavedSpeechAndLetsUnrelatedWorkRun() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let working = BackgroundProcessingEnvironment(idleSeconds: 10, resourceUsage: cpuSample(cpu: 65))
+        await governor.updateEnvironment(working)
+        let fresh = try await governor.acquire(.freshTranscription)
+        let queued = Task { try await governor.acquire(.recentTranscription) }
+        try await waitForQueue(governor, count: 1)
+        clock.advance(4)
+        await governor.release(fresh)
+        let parked = await governor.snapshot()
+        XCTAssertFalse(parked.isRunning)
+        XCTAssertTrue(parked.isWaitingForQuietMoment)
+        XCTAssertEqual(parked.waitReason, .audioPacing)
+        if parked.isRunning {
+            await governor.release(try await queued.value)
+            await governor.close()
+            return
+        }
+
+        for kind in [BackgroundProcessingKind.freshTranscription, .overdueTranscription, .recentTranscription] {
+            let blocked = try await governor.tryAcquire(kind)
+            XCTAssertNil(blocked, "The fresh turn also paces \(kind)")
+            if let blocked { await governor.release(blocked) }
+        }
+        for kind in [BackgroundProcessingKind.livePreview, .freshOCR, .localAudioRefinement] {
+            let unrelated = try await governor.tryAcquire(kind)
+            await governor.release(try XCTUnwrap(unrelated, "Fresh audio pacing leaves \(kind) eligible"))
+        }
+        clock.advance(15)
+        await governor.updateEnvironment(working)
+        let early = await governor.snapshot()
+        XCTAssertFalse(early.isRunning)
+        clock.advance(1)
+        await governor.updateEnvironment(working)
+        let ready = await governor.snapshot()
+        XCTAssertEqual(ready.activeKind, .recentTranscription)
+        if !ready.isRunning { queued.cancel() }
+        if let permit = try? await queued.value { await governor.release(permit) }
+        await governor.close()
+    }
+
+    func testFreshAudioRestCountsACompletedTurnBeforeTheFirstHighCPUSample() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let normal = BackgroundProcessingEnvironment(idleSeconds: 0, resourceUsage: cpuSample(cpu: 15))
+        await governor.updateEnvironment(normal)
+        let first = try await governor.acquire(.freshTranscription)
+        clock.advance(4)
+        await governor.release(first)
+
+        let rapid = try await governor.tryAcquire(.livePreview)
+        await governor.release(try XCTUnwrap(rapid))
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 55, uptime: 5)))
+        let early = try await governor.tryAcquire(.freshTranscription)
+        XCTAssertNil(early)
+        if let early { await governor.release(early) }
+
+        await governor.updateEnvironment(.init(idleSeconds: 0, pressureAllowsProcessing: false))
+        let pressured = await governor.snapshot()
+        XCTAssertEqual(pressured.waitReason, .resourcePressure)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        clock.advance(15)
+        let stillResting = try await governor.tryAcquire(.freshTranscription)
+        XCTAssertNil(stillResting, "Pressure recovery retains the completed turn without restarting its rest")
+        if let stillResting { await governor.release(stillResting) }
+        clock.advance(1)
+        let ready = try await governor.tryAcquire(.freshTranscription)
+        await governor.release(try XCTUnwrap(ready))
+        await governor.close()
+    }
+
+    func testFreshAudioRestExcludesCancelledAndManualTurns() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let working = BackgroundProcessingEnvironment(idleSeconds: 0, resourceUsage: cpuSample(cpu: 75))
+        await governor.updateEnvironment(working)
+        let cancelled = try await governor.acquire(.freshTranscription)
+        clock.advance(10)
+        await governor.yieldToDictation()
+        XCTAssertTrue(cancelled.cancellation.isCancelled)
+        await governor.release(cancelled)
+        clock.advance(BackgroundProcessingGovernor.liveSpeechQuietSeconds)
+        let automatic = try await governor.tryAcquire(.freshTranscription)
+        clock.advance(4)
+        await governor.release(try XCTUnwrap(automatic, "The cancelled turn added no rest"))
+
+        let explicit = Task {
+            try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+                try await governor.acquire(.freshTranscription)
+            }
+        }
+        let explicitPermit = try await explicit.value
+        clock.advance(1)
+        await governor.release(explicitPermit)
+        await governor.setProcessNow(true)
+        let manual = try await governor.tryAcquire(.freshTranscription)
+        await governor.setProcessNow(false)
+        clock.advance(1)
+        await governor.release(try XCTUnwrap(manual))
+
+        clock.advance(13)
+        let early = try await governor.tryAcquire(.freshTranscription)
+        XCTAssertNil(early, "Manual turns preserve the original automatic deadline")
+        if let early { await governor.release(early) }
+        clock.advance(1)
+        let ready = try await governor.tryAcquire(.freshTranscription)
+        await governor.release(try XCTUnwrap(ready))
+        await governor.close()
+    }
+
+    func testFreshAudioRestExcludesReleaseFromACancelledCallerWithAnUncancelledPermit() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 75)))
+        let admitted = try await governor.tryAcquire(.freshTranscription)
+        let permit = try XCTUnwrap(admitted)
+        clock.advance(10)
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await governor.release(permit)
+        }.value
+        XCTAssertFalse(permit.cancellation.isCancelled)
+        let ready = try await governor.tryAcquire(.freshTranscription)
+        await governor.release(try XCTUnwrap(ready, "An already-cancelled caller adds no rest"))
+        await governor.close()
+    }
+
+    func testFreshAudioRestAllowsWorkAfterCPURecoveryAndDuringLongIdle() async throws {
+        let clock = QuietGrantClock(), scheduler = ConsumableBackgroundGrant()
+        let governor = BackgroundProcessingGovernor(scheduler: scheduler, monotonicNow: { clock.now })
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 75)))
+        let first = try await governor.acquire(.freshTranscription)
+        clock.advance(10)
+        await governor.release(first)
+
+        for second in 11...26 {
+            await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 10, uptime: Double(second))))
+            if second < 26 { clock.advance(1) }
+        }
+        let recovered = try await governor.tryAcquire(.freshTranscription)
+        let recoveredPermit = try XCTUnwrap(recovered, "The deadline only applies while the CPU budget is exceeded")
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 75, uptime: 27)))
+        XCTAssertFalse(recoveredPermit.cancellation.isCancelled, "A higher sample does not interrupt an admitted turn")
+        clock.advance(10)
+        await governor.release(recoveredPermit)
+
+        scheduler.grant()
+        await governor.updateEnvironment(.init(idleSeconds: 300, lowPowerMode: true, resourceUsage: cpuSample(cpu: 75, uptime: 37)))
+        let idle = try await governor.tryAcquire(.recentTranscription)
+        await governor.release(try XCTUnwrap(idle, "A quiet Mac with a grant can continue immediately"))
+        await governor.close()
+    }
+
+    func testFreshAudioRestIsClearedOnReopeningTheGovernor() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let working = BackgroundProcessingEnvironment(idleSeconds: 0, resourceUsage: cpuSample(cpu: 75))
+        await governor.updateEnvironment(working)
+        let first = try await governor.acquire(.freshTranscription)
+        clock.advance(10)
+        await governor.release(first)
+        let early = try await governor.tryAcquire(.freshTranscription)
+        XCTAssertNil(early)
+        if let early { await governor.release(early) }
+        await governor.close()
+        try await governor.reopenAfterJoinedClose()
+        await governor.updateEnvironment(working)
+        let reopened = try await governor.tryAcquire(.freshTranscription)
+        await governor.release(try XCTUnwrap(reopened))
+        await governor.close()
+    }
+
     func testPacedOverdueFirstPassCannotBlockFreshSpeechAndEventuallyProgresses() async throws {
         let scheduler = ConsumableBackgroundGrant()
         let clock = QuietGrantClock()

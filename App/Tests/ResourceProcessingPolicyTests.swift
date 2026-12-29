@@ -228,10 +228,12 @@ final class ResourceProcessingPolicyTests: XCTestCase {
     }
 
     func testFirstPassProgressesAboveAppSoftBudgetButHonoursHostPressure() async throws {
-        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
         await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(1, cpu: 40)))
         let optional = try await governor.tryAcquire(.freshTranscription)
         let permit = try XCTUnwrap(optional, "Recording CPU above the soft target cannot suppress all first-pass text")
+        clock.advance(1)
         await governor.release(permit)
         let refinement = try await governor.tryAcquire(.refinement)
         XCTAssertNil(refinement)
@@ -241,10 +243,12 @@ final class ResourceProcessingPolicyTests: XCTestCase {
         let overloaded = try await governor.tryAcquire(.freshTranscription)
         XCTAssertNil(overloaded, "System overload still prevents admission")
         for time in 3...17 {
+            clock.advance(1)
             await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(Double(time), cpu: 46, system: 55)))
         }
         let premature = try await governor.tryAcquire(.freshTranscription)
         XCTAssertNil(premature)
+        clock.advance(1)
         await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(18, cpu: 46, system: 55)))
         let recovered = try await governor.tryAcquire(.freshTranscription)
         await governor.release(try XCTUnwrap(recovered, "Live text must resume when host load has recovered even while recording is above the app-only CPU budget"))
@@ -316,7 +320,10 @@ final class ResourceProcessingPolicyTests: XCTestCase {
     }
 
     func testVisibleOverlapGetsATurnAmidQueuedSavedWork() async throws {
-        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        // All four contenders are eligible. Exercise the priority rule
+        // independently of how long the test process took to enqueue them.
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
         await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: sample(1, cpu: 42)))
         let firstSaved = try await governor.acquire(.freshTranscription)
         let overlap = Task { try await governor.acquire(.conversationOverlap) }
@@ -344,6 +351,33 @@ final class ResourceProcessingPolicyTests: XCTestCase {
         XCTAssertEqual(proof.threadCount, 1)
         await governor.release(proof)
         await governor.release(try await saved[2].value)
+        await governor.close()
+    }
+
+    func testVisibleOverlapCanRunDuringSavedAudioRest() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let working = BackgroundProcessingEnvironment(idleSeconds: 1, resourceUsage: sample(1, cpu: 42))
+        await governor.updateEnvironment(working)
+        let first = try await governor.acquire(.freshTranscription)
+        let next = Task { try await governor.acquire(.freshTranscription) }
+        let overlap = Task { try await governor.acquire(.conversationOverlap) }
+        defer { next.cancel(); overlap.cancel() }
+        try await waitForOverlapQueue(governor, count: 2)
+        clock.advance(3)
+        await governor.release(first)
+        let duringRest = await governor.snapshot()
+        XCTAssertEqual(duringRest.activeKind, .conversationOverlap)
+        guard duringRest.activeKind == .conversationOverlap else { return }
+        await governor.release(try await overlap.value)
+        let waiting = await governor.snapshot()
+        XCTAssertEqual(waiting.waitReason, .audioPacing)
+        clock.advance(6)
+        await governor.updateEnvironment(working)
+        let resumed = await governor.snapshot()
+        XCTAssertEqual(resumed.activeKind, .freshTranscription)
+        guard resumed.activeKind == .freshTranscription else { return }
+        await governor.release(try await next.value)
         await governor.close()
     }
 

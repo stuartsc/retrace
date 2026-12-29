@@ -6,7 +6,7 @@ public enum BackgroundProcessingWaitReason: String, Sendable {
 
     public var summary: String {
         switch self {
-        case .audioPacing: return "Preparing older audio gradually"
+        case .audioPacing: return "Preparing saved audio gradually"
         case .measurementsUnavailable: return "Waiting for current CPU measurements"
         case .cpuBudget: return "Waiting for CPU usage to fall"
         case .systemBusy: return "Waiting for the Mac to be less busy"

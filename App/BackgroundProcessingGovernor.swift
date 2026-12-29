@@ -136,6 +136,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private var nextPacedTranscriptionAdmission: TimeInterval = 0
     private var nextOverdueAdmissionUnderLoad: TimeInterval = 0
     private var activeMeasuresOverdueCost = false
+    private var activeMeasuresFreshTranscriptionCost = false
+    private var lastFreshTranscriptionCompletion: (endedAt: TimeInterval, duration: TimeInterval)?
+    private var latestAppCPUIsHigh = false
     /// Saved audio keeps moving while macOS limits the processor, resting twice as long as each job took.
     private var nextFirstPassAdmissionInHeat: TimeInterval = 0
     private static let longestFirstPassRestInHeat: TimeInterval = 60
@@ -289,6 +292,15 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         // window before the historical lane gets a chance to claim its work.
         let usedScheduledWindow = activeUsesScheduledWindow
         if activeKind?.isPacedTranscription == true { recordPacedTranscriptionRest(permit) }
+        if activeMeasuresFreshTranscriptionCost && !Task.isCancelled && !permit.cancellation.isCancelled {
+            let now = monotonicNow()
+            let duration = now - activeSince
+            // A stale-row recheck can return in microseconds. Making the next
+            // caller wait for a full observation tick would throttle empty reads.
+            if duration.isFinite && duration >= 0.25 {
+                lastFreshTranscriptionCompletion = (endedAt: now, duration: duration)
+            }
+        }
         if activeKind?.isFirstPass == true && !permit.cancellation.isCancelled {
             let now = monotonicNow()
             nextFirstPassAdmissionInHeat = now + min(2 * (now - activeSince), Self.longestFirstPassRestInHeat)
@@ -311,6 +323,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         activeExplicitRequest = false
         activeUsesScheduledWindow = false
         activeMeasuresOverdueCost = false
+        activeMeasuresFreshTranscriptionCost = false
         if usedScheduledWindow && permit.cancellation.isCancelled {
             finishScheduledWindow(deferred: true)
         } else {
@@ -337,7 +350,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     public func updateEnvironment(_ value: BackgroundProcessingEnvironment) {
         environment = value
-        if let sample = value.resourceUsage { resourcePolicy.update(sample, idleSeconds: value.idleSeconds) }
+        if let sample = value.resourceUsage {
+            resourcePolicy.update(sample, idleSeconds: value.idleSeconds)
+            latestAppCPUIsHigh = (sample.oneMinute.cpuPercent ?? 0) >= 50
+        }
         // An admitted, bounded fresh utterance may finish its own CPU burst. Killing
         // it for raising the app average would repeatedly redo the same audio.
         let finishingFreshBurst = activeKind?.isFresh == true && value.pressureAllowsProcessing &&
@@ -360,7 +376,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     public func setProcessNow(_ enabled: Bool) {
         guard !closed else { return }
         processNow = enabled
-        if enabled && activeKind == .conversationOverlap { active?.cancellation.cancel() }
+        if enabled {
+            activeMeasuresFreshTranscriptionCost = false
+            if activeKind == .conversationOverlap { active?.cancellation.cancel() }
+        }
         if !enabled && !activeExplicitRequest && activeKind?.isFresh != true && activeKind != .conversationOverlap {
             revokeActive(reason: .deferral)
         }
@@ -428,6 +447,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         activeUsesScheduledWindow = false
         nextPacedTranscriptionAdmission = 0
         nextOverdueAdmissionUnderLoad = 0
+        lastFreshTranscriptionCompletion = nil
+        latestAppCPUIsHigh = false
         nextFirstPassAdmissionInHeat = 0
         dictationYieldUntil = 0
         nextFreshOCRAdmission = 0
@@ -495,6 +516,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         }
         guard resourcePolicy.reason == nil ||
                 (cpuOnly && (kind?.isFirstPass == true || kind?.isFresh == true)) else { return false }
+        if enforceTranscriptionRest && kind?.isFirstPass == true && isRestingAfterFreshTranscription { return false }
         if kind == .freshOCR && (cpuOnly || environment.heldBackByHeat) && monotonicNow() < nextFreshOCRAdmission { return false }
         if kind?.isFresh == true { return true }
         if let kind, kind.isPacedTranscription {
@@ -506,6 +528,14 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     }
 
     private var isInteracting: Bool { environment.idleSeconds.isFinite && environment.idleSeconds < 300 }
+
+    private var isRestingAfterFreshTranscription: Bool {
+        guard isInteracting, resourcePolicy.reason == .cpuBudget,
+              let completed = lastFreshTranscriptionCompletion else { return false }
+        // Use the latest sample so a completed turn counts even if its CPU load was reported later.
+        let rest = latestAppCPUIsHigh ? min(4 * completed.duration, 30) : min(2 * completed.duration, 20)
+        return monotonicNow() < completed.endedAt + rest
+    }
 
     private func nextTranscriptionAdmission(for kind: BackgroundProcessingKind) -> TimeInterval {
         if kind == .overdueTranscription && isInteracting && resourcePolicy.reason == .cpuBudget {
@@ -575,6 +605,13 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         if let reason = resourcePolicy.reason, reason != .cpuBudget { return reason }
         if !waiters.isEmpty && waiters.allSatisfy({ $0.kind.isFirstPass }) &&
             monotonicNow() < savedAudioMayResumeAt { return .audioPacing }
+        if active == nil && isRestingAfterFreshTranscription {
+            let pending = waiters.lazy.filter { !$0.cancellation.isCancelled }
+            if pending.contains(where: { $0.kind.isFirstPass }) &&
+                !pending.contains(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }) {
+                return .audioPacing
+            }
+        }
         let pacedTranscription = waiters.lazy.filter { $0.kind.isPacedTranscription && !$0.cancellation.isCancelled }
         if !quietWindowAvailable && !waiters.contains(where: { $0.kind.isFresh }) &&
             !pacedTranscription.isEmpty && pacedTranscription.allSatisfy({
@@ -607,6 +644,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         activeSince = monotonicNow()
         activeExplicitRequest = explicitRequest
         activeMeasuresOverdueCost = kind == .overdueTranscription && !explicitRequest && !processNow && isInteracting
+        activeMeasuresFreshTranscriptionCost = kind == .freshTranscription && !explicitRequest && !processNow
         beginScheduledWindowIfNeeded(kind: kind, explicitRequest: explicitRequest)
         if kind == .localAudioRefinement && !explicitRequest {
             let admission: AutomaticReviewTurn.Admission
