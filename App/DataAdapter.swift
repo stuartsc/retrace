@@ -1273,7 +1273,7 @@ public actor DataAdapter {
     /// counter then remains unchanged, so ask the VFS whether that exact opened
     /// file moved before using any pathname-derived registry identity.
     private static func validatedDatabasePath(_ connection: DatabaseConnection,
-                                                       requireFile: Bool = false) throws -> String? {
+                                              requireFile: Bool = false) throws -> String? {
         guard let db = connection.getConnection(), let filename = sqlite3_db_filename(db, "main") else {
             throw EvidenceUnavailableReason.integrityFailure
         }
@@ -3562,6 +3562,21 @@ public actor DataAdapter {
             parts.excludeTerms.map { " NOT \($0)" }.joined()
     }
 
+    /// A cached reader can still return rows after its library has moved. Check
+    /// the open file on both sides of the read, including playback selection.
+    private static func withCurrentAudioStore<Value>(
+        _ connection: SQLiteConnection, read: () throws -> Value
+    ) throws -> Value {
+        func verify() throws {
+            do { _ = try validatedDatabasePath(connection) }
+            catch { throw AudioSearchError.changed }
+        }
+        try verify()
+        let value = try read()
+        try verify()
+        return value
+    }
+
     public func searchAudio(query: SearchQuery) async throws -> AudioSearchPage {
         guard isInitialized, let reader = audioSearchReader else { throw DataAdapterError.notInitialized }
         let parts = Self.parseFTSQueryComponents(query.text)
@@ -3570,7 +3585,9 @@ public actor DataAdapter {
             parts.excludeTerms.map { " NOT \($0)" }.joined()
         let owner = audioSearchIdentity
         let result = try await reader.withSearchConnection { connection in
-            try AudioSearchReader.search(connection: connection, owner: owner, query: query, match: match)
+            try Self.withCurrentAudioStore(connection) {
+                try AudioSearchReader.search(connection: connection, owner: owner, query: query, match: match)
+            }
         }
         guard audioSearchReader === reader else { throw AudioSearchError.changed }
         return result
@@ -3580,7 +3597,9 @@ public actor DataAdapter {
         guard isInitialized, let reader = audioSearchReader else { throw AudioSearchError.changed }
         let owner = audioSearchIdentity
         let record = try await reader.withSearchConnection { connection in
-            try AudioSearchReader.resolve(hit, connection: connection, owner: owner)
+            try Self.withCurrentAudioStore(connection) {
+                try AudioSearchReader.resolve(hit, connection: connection, owner: owner)
+            }
         }
         guard audioSearchReader === reader else { throw AudioSearchError.changed }
         return record
