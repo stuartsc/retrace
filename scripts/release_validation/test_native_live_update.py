@@ -102,7 +102,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertIn("UI/Tests/ConversationReadingTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
         self.assertIn("App/WindowedExcerptAudio.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("UI/Tests/WindowedExcerptPlaybackTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
-        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.30.25")
+        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.31.1")
         required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
         changes = {path: "A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else "M" for path in required}
         self.assertEqual(bundle.verified_transcription_sources(changes), sorted(bundle.VERIFIED_TRANSCRIPTION_SOURCES))
