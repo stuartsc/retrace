@@ -386,9 +386,13 @@ public actor AppCoordinator {
         services.modelManager
     }
 
+    private let recoveryReviewReconciliation = RecoveryReviewReconciliation()
+
     public func transcribePendingAudioNow() async -> AudioBackfillManager.BackfillResult? {
-        try? await services.manualAudioWork.run { [services] in
+        try? await services.manualAudioWork.run { [services, recoveryReviewReconciliation] in
             guard let backfill = await services.audioBackfill else { return nil }
+            try? await services.advanceRecoveryReviewReconciliation(recoveryReviewReconciliation, mode: .explicit)
+            try Task.checkCancellation()
             return await backfill.processAllPendingBatches(maxBatches: 25)
         }
     }
@@ -542,6 +546,8 @@ public actor AppCoordinator {
             context: services.audioContextualRefinement,
             recentSince: Date().addingTimeInterval(-Self.recentSpeechWindow),
             qualityLimit: Self.manualPass2BatchLimit, contextLimit: Self.manualPass3BatchLimit)
+        try? await services.advanceRecoveryReviewReconciliation(recoveryReviewReconciliation, mode: .explicit)
+        guard !Task.isCancelled else { return await reviews.result(backfill: nil) }
         // Give recent saved words a review before the older raw queue.
         await reviews.runTurns(upTo: 3)
         guard !Task.isCancelled else { return await reviews.result(backfill: nil) }
@@ -633,6 +639,12 @@ public actor AppCoordinator {
         let allocation = try await getAudioTranscriptionQueries()?.blankStorageReceipt(rowID: row.id, relativePath: path, digest: manifest.sha256)
         _ = try await reader.resolveTranscript(reference)
         return .init(result.state, source: result.source, framesChecked: result.framesChecked, originalChannels: result.originalChannels, storage: allocation)
+    }
+
+    package func verifiedRecoveryPlayback(_ row: AudioTranscription, privacy: NativeMutationFence) async throws -> Data {
+        guard !commandAccessClosed else { throw MarkerAudioMediaError.unavailable }
+        return try await RecoveryAudioPlayback.read(row, root: getAudioStorageDirectory(), database: services.database,
+            markers: services.timelineMarkers(), media: services.registeredAudioReader(), privacy: privacy)
     }
 
     public func verifiedWindowedExcerptAudio(_ selection: WindowedExcerptAudioSelection) async throws -> Data {
@@ -1632,8 +1644,8 @@ public actor AppCoordinator {
         }
 
         refinementLoopTask?.cancel()
-        refinementLoopTask = Task.detached(priority: .background) { [services] in
-            await Self.runLocalAudioRefinement(services: services)
+        refinementLoopTask = Task.detached(priority: .background) { [services, recoveryReviewReconciliation] in
+            await Self.runLocalAudioRefinement(services: services, reconciliation: recoveryReviewReconciliation)
         }
 
         // Save recording state for persistence across restarts
@@ -1670,17 +1682,24 @@ public actor AppCoordinator {
         return (quality, context)
     }
 
-    private static func runLocalAudioRefinement(services: ServiceContainer) async {
+    private static func runLocalAudioRefinement(services: ServiceContainer,
+                                                 reconciliation: RecoveryReviewReconciliation) async {
         let governor = await services.backgroundProcessing
         var priority = AudioReviewPriority()
-        var recoveryCursor: Int64? = 0
         var reportedRetry = false
         while !Task.isCancelled {
             var interval = localRefinementInterval
-            if let cursor = recoveryCursor, shouldStartAutomaticRefinementLoop() {
+            if shouldStartAutomaticRefinementLoop() {
                 do {
-                    recoveryCursor = try await services.reconcileRecoveryReviewPage(afterRawID: cursor)
+                    try await services.advanceRecoveryReviewReconciliation(reconciliation, mode: .automatic) {
+                        guard shouldStartAutomaticRefinementLoop() else { return false }
+                        let work = await governor.snapshot()
+                        return !work.isClosed && !work.processNow && !work.originalSpoolUnderPressure &&
+                            work.activeKind?.isFresh != true && work.activeKind != .conversationOverlap
+                    }
                     reportedRetry = false
+                } catch is RecoveryReviewReconciliation.Deferral {
+                    // Live or explicit work can resume before the next bounded page.
                 } catch is CancellationError {
                     if Task.isCancelled { return }
                 } catch {

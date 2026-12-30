@@ -62,15 +62,17 @@ enum AudioSearchReader {
         a.audio_path,a.batch_audio_path,a.transcript_status,a.detected_language,a.audio_variant,
         a.quality_flags,a.transcription_pass
         """
-    private static let visible = """
+    private static func visible(in db: OpaquePointer) throws -> String {
+        """
         a.source IN ('microphone','system') AND (a.transcript_status IN ('transcribed','needs_repair','needs_review')
         OR (a.transcript_status='pending' AND a.quality_flags='\(AudioPreparationMetadata.windowedExcerpt)')) AND length(trim(a.text)) > 0
-        AND ((a.batch_audio_path IS NULL AND \(AudioTranscriptionQueries.searchDraftVisibility))
+        AND ((a.batch_audio_path IS NULL AND \(try AudioTranscriptionQueries.searchDraftVisibility(in: db)))
           OR a.batch_audio_path='' OR a.transcription_pass=(
           SELECT MAX(latest.transcription_pass) FROM audio_captures latest
           WHERE latest.batch_audio_path=a.batch_audio_path AND latest.source=a.source
           AND latest.transcript_status IN ('transcribed','needs_repair','needs_review') AND length(trim(latest.text)) > 0))
         """
+    }
 
     static func search(connection: DatabaseConnection, owner: UUID,
                        query: SearchQuery, match: String) throws -> AudioSearchPage {
@@ -100,11 +102,11 @@ enum AudioSearchReader {
             if !parts.isEmpty { dateSQL.append("(" + parts.joined(separator: " AND ") + ")") }
         }
         let ordering = query.sortOrder == .oldestFirst ? "ASC" : "DESC"
-        let sql = "SELECT \(columns) FROM audio_captures a WHERE \(visible) " +
+        guard let db = connection.getConnection() else { throw AudioSearchError.unavailable }
+        let sql = "SELECT \(columns) FROM audio_captures a WHERE \(try visible(in: db)) " +
             "AND a.id IN (SELECT rowid FROM audio_captures_fts WHERE audio_captures_fts MATCH ?) " +
             (dateSQL.isEmpty ? "" : "AND (" + dateSQL.joined(separator: " OR ") + ") ") +
             "ORDER BY a.start_time \(ordering),a.id \(ordering) LIMIT ?"
-        guard let db = connection.getConnection() else { throw AudioSearchError.unavailable }
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { connection.finalize(statement) }
         sqlite3_bind_text(statement, 1, match, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
@@ -118,7 +120,7 @@ enum AudioSearchReader {
     static func resolve(_ hit: AudioSearchHit, connection: DatabaseConnection, owner: UUID) throws -> AudioTranscription {
         guard hit.owner == owner else { throw AudioSearchError.changed }
         guard let db = connection.getConnection() else { throw AudioSearchError.unavailable }
-        let statement = try NativeAudioPrivacyRead.prepare(db, sql: "SELECT \(columns) FROM audio_captures a WHERE a.id=? AND \(visible)")
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: "SELECT \(columns) FROM audio_captures a WHERE a.id=? AND \(try visible(in: db))")
         defer { connection.finalize(statement) }
         sqlite3_bind_int64(statement, 1, hit.record.id)
         guard let row = try read(statement).first,

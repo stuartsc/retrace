@@ -1,6 +1,5 @@
 import AVFoundation
 import App
-import CryptoKit
 import Combine
 import Database
 import Foundation
@@ -27,6 +26,14 @@ struct TranscriptAudioRequest: Equatable, Sendable {
         batchAudioPath = transcription.batchAudioPath
         requiresVerifiedExcerpt = AudioPreparationMetadata.isWindowedExcerpt(transcription.qualityFlags)
         excerpt = requiresVerifiedExcerpt ? WindowedExcerptAudioSelection(transcription) : nil
+    }
+
+    var needsVerifiedRecording: Bool {
+        [audioPath, batchAudioPath].compactMap { $0 }.contains { path in
+            if AudioRecoveryPath.isRecording(path) { return true }
+            let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            return UUID(uuidString: name) != nil
+        }
     }
 
     var hasAudioPath: Bool { [audioPath, batchAudioPath].contains { !($0 ?? "").isEmpty } }
@@ -208,6 +215,7 @@ final class TranscriptAudioPlayback: ObservableObject {
     private var excerptPublication: TranscriptPublicationGuard?
     private let resolve: @Sendable (TranscriptAudioRequest) async throws -> TranscriptAudioClip
     private let resolveExcerpt: (@Sendable (WindowedExcerptAudioSelection) async throws -> VerifiedTranscriptAudio)?
+    private let resolveRecording: (@Sendable (TranscriptAudioRequest) async throws -> VerifiedTranscriptAudio)?
     private let onEvent: (Event) -> Void
     private let isMuted: Bool
     private let suppression: TranscriptPlaybackSuppression
@@ -221,10 +229,12 @@ final class TranscriptAudioPlayback: ObservableObject {
 
     init(resolve: @escaping @Sendable (TranscriptAudioRequest) async throws -> TranscriptAudioClip,
          resolveExcerpt: (@Sendable (WindowedExcerptAudioSelection) async throws -> VerifiedTranscriptAudio)? = nil,
+         resolveRecording: (@Sendable (TranscriptAudioRequest) async throws -> VerifiedTranscriptAudio)? = nil,
          isMuted: Bool = false, playbackGate: RetracePlaybackGate = .shared,
          onEvent: @escaping (Event) -> Void = { _ in }) {
         self.resolve = resolve
         self.resolveExcerpt = resolveExcerpt
+        self.resolveRecording = resolveRecording
         self.isMuted = isMuted
         self.suppression = TranscriptPlaybackSuppression(gate: playbackGate)
         self.onEvent = onEvent
@@ -237,26 +247,7 @@ final class TranscriptAudioPlayback: ObservableObject {
                       let current = try await queries.getContextEntry(id: request.id),
                       TranscriptAudioRequest(transcription: current) == request else { throw TranscriptAudioError.unavailable }
             }
-            if let path = request.audioPath,
-               UUID(uuidString: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent) != nil,
-               let saved = try await coordinator.privacyPlaybackSpan(rowID: request.id, path: path) {
-                let root = await coordinator.getAudioStorageDirectory()
-                let url = try TranscriptAudioFileResolver.validatedURL(path: saved.path, storageRoot: root)
-                guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                      (1...16 * 1024 * 1024).contains(size) else { throw TranscriptAudioError.unreadable }
-                let input = try FileHandle(forReadingFrom: url)
-                defer { try? input.close() }
-                let bytes = try input.read(upToCount: size + 1) ?? Data()
-                guard bytes.count == size else { throw TranscriptAudioError.unreadable }
-                guard bytes.count <= 16 * 1024 * 1024, SHA256.hash(data: bytes).map({ String(format: "%02x",$0) }).joined() == saved.digest else {
-                    throw TranscriptAudioError.unreadable
-                }
-                let asset = AVURLAsset(url: url)
-                guard try await asset.load(.isPlayable) else { throw TranscriptAudioError.unreadable }
-                return TranscriptAudioClip(url: url, asset: asset,
-                    startTime: Double(saved.playbackFrames.lowerBound) / 16_000,
-                    endTime: Double(saved.playbackFrames.upperBound) / 16_000)
-            }
+            guard !request.needsVerifiedRecording else { throw TranscriptAudioError.unreadable }
             return try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: coordinator.getAudioStorageDirectory())
         }, resolveExcerpt: { selection in
             // Start observing before reading the row and keep the same admission through output.
@@ -267,6 +258,15 @@ final class TranscriptAudioPlayback: ObservableObject {
                   WindowedExcerptAudioSelection(row) == selection else { throw TranscriptAudioError.unverifiedExcerpt }
             publication.narrow(recordings: [row], speakers: [])
             let bytes = try await coordinator.verifiedWindowedExcerptAudio(selection)
+            return try publication.withAdmission { VerifiedTranscriptAudio(bytes: bytes, publication: publication) }
+        }, resolveRecording: { request in
+            let privacy = try coordinator.audioPresentationFence()
+            let publication = try await TranscriptPublicationGuard(owner: coordinator.companion(), privacyFence: privacy)
+            guard let queries = await coordinator.getAudioTranscriptionQueries(),
+                  let row = try await queries.getContextEntry(id: request.id),
+                  TranscriptAudioRequest(transcription: row) == request else { throw TranscriptAudioError.unavailable }
+            publication.narrow(recordings: [row], speakers: [])
+            let bytes = try await coordinator.verifiedRecoveryPlayback(row, privacy: privacy)
             return try publication.withAdmission { VerifiedTranscriptAudio(bytes: bytes, publication: publication) }
         }, isMuted: isMuted, onEvent: { event in
             Task { try? await coordinator.recordMetricEvent(metricType: .audioTranscriptPlayback, metadata: event.metadata) }
@@ -322,16 +322,22 @@ final class TranscriptAudioPlayback: ObservableObject {
         let started = ContinuousClock.now
         state = State(phase: .loading, request: request)
         record(.requested, request)
-        preparationTask = Task { [weak self, resolve, resolveExcerpt] in
+        preparationTask = Task { [weak self, resolve, resolveExcerpt, resolveRecording] in
             do {
-                if request.requiresVerifiedExcerpt {
-                    guard let selection = request.excerpt, let resolveExcerpt else { throw TranscriptAudioError.unverifiedExcerpt }
+                if request.requiresVerifiedExcerpt || request.needsVerifiedRecording {
                     // An unrelated capture may invalidate an unpublished read. Repeat
                     // every check once. A lost row or an unverified file stays unavailable.
                     for attempt in 0...1 {
                         try Task.checkCancellation()
                         do {
-                            let result = try await resolveExcerpt(selection)
+                            let result: VerifiedTranscriptAudio
+                            if request.requiresVerifiedExcerpt {
+                                guard let selection = request.excerpt, let resolveExcerpt else { throw TranscriptAudioError.unverifiedExcerpt }
+                                result = try await resolveExcerpt(selection)
+                            } else {
+                                guard let resolveRecording else { throw TranscriptAudioError.unreadable }
+                                result = try await resolveRecording(request)
+                            }
                             try Task.checkCancellation()
                             guard let self, self.generation == token else { return }
                             try self.startExcerpt(result, request: request, token: token)
@@ -383,7 +389,7 @@ final class TranscriptAudioPlayback: ObservableObject {
     }
 
     private func startExcerpt(_ recording: VerifiedTranscriptAudio, request: TranscriptAudioRequest, token: UUID) throws {
-        let isRecoveryPCM = request.excerpt.map { AudioRecoveryPath.isRecording($0.path) } ?? false
+        let isRecoveryPCM = request.excerpt.map { AudioRecoveryPath.isRecording($0.path) } ?? request.needsVerifiedRecording
         let output = try ExcerptAudioOutput(bytes: recording.bytes, fileType: isRecoveryPCM ? .wav : .m4a,
                                             muted: isMuted) { [weak self] success in
             Task { @MainActor in

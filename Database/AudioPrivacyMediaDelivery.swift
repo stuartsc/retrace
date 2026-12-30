@@ -2,7 +2,7 @@ import Foundation
 import Shared
 import SQLCipher
 
-public struct AudioPrivacyPlaybackSpan: Sendable {
+public struct AudioPrivacyPlaybackSpan: Sendable, Equatable {
     public let rowID: Int64
     public let path: String
     public let digest: String
@@ -343,16 +343,9 @@ extension DatabaseManager {
             var range: Range<Int64> = 0..<frames
             if sqlite3_column_type(stmt, 2) != SQLITE_NULL {
                 let origin = sqlite3_column_int64(stmt, 2)
-                let lower = sqlite3_column_int64(stmt, 3).subtractingReportingOverflow(origin)
-                let upper = sqlite3_column_int64(stmt, 4).subtractingReportingOverflow(origin)
-                // Saved sentence clocks are integer milliseconds. Do not
-                // shift a bad anchor into range or substitute the whole file.
-                guard !lower.overflow, !upper.overflow,
-                      lower.partialValue >= 0, upper.partialValue > lower.partialValue,
-                      upper.partialValue <= Int64.max / 16,
-                      upper.partialValue <= (frames - 1) / 16 + 1,
-                      lower.partialValue * 16 < frames else { return nil }
-                range = lower.partialValue * 16..<min(frames, upper.partialValue * 16)
+                guard let interval = AudioPrivacyPlaybackSpan.interval(origin: origin, start: sqlite3_column_int64(stmt, 3),
+                    end: sqlite3_column_int64(stmt, 4), frames: frames) else { return nil }
+                range = interval
             }
             return .init(rowID: rowID, path: path, digest: String(cString: sha), frames: frames, playbackFrames: range)
         default: throw AudioPrivacyIntervalError.unavailable

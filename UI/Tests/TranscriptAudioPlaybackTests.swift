@@ -140,6 +140,59 @@ final class TranscriptAudioPlaybackTests: XCTestCase {
         } catch TranscriptAudioError.unreadable { }
     }
 
+    func testOriginalAndCutRecordingsPlayOnlyInMemoryAndStopAtRevocation() async throws {
+        for width in [2, 3] {
+            let path = width == 2
+                ? "audio/2027/01/15/batch_1800000000000_microphone_12345678-1234-1234-1234-123456789abc_recovery.wav"
+                : "audio/2027/01/15/12345678-1234-1234-1234-123456789abc.m4a"
+            let samples = pcm()
+            var audio = Data()
+            for offset in stride(from: 0, to: 32_000 * 2, by: 2) {
+                if width == 3 { audio.append(0) }
+                audio.append(samples[offset])
+                audio.append(samples[offset + 1])
+            }
+            var wave = Data("RIFF".utf8)
+            func append(_ count: Int) {
+                withUnsafeBytes(of: UInt32(count).littleEndian) { wave.append(contentsOf: $0) }
+            }
+            append(audio.count + 36)
+            wave.append(Data("WAVEfmt ".utf8))
+            append(16)
+            wave.append(contentsOf: [1, 0, 1, 0])
+            append(16_000)
+            append(16_000 * width)
+            wave.append(contentsOf: [UInt8(width), 0, UInt8(width * 8), 0])
+            wave.append(Data("data".utf8))
+            append(audio.count)
+            wave.append(audio)
+            let bytes = wave
+            let events = TranscriptPublicationEvents()
+            let playback = TranscriptAudioPlayback(resolve: { _ in
+                XCTFail("Authenticated media must not reopen a mutable file")
+                throw TranscriptAudioError.unavailable
+            }, resolveRecording: { _ in
+                VerifiedTranscriptAudio(bytes: bytes, publication: events.guardBeforeRead())
+            }, isMuted: true)
+            defer { playback.stop(reason: .closed) }
+            let selection = request(path: path, batch: path, start: 0.5, end: 2.5)
+            playback.toggle(selection)
+            try await waitUntil { playback.state.phase == .playing }
+            let player = try XCTUnwrap(playback.excerptPlayer)
+            XCTAssertEqual(player.volume, 0)
+            XCTAssertEqual(player.duration, 2, accuracy: 0.002)
+            XCTAssertNil(playback.player)
+            playback.toggle(selection)
+            XCTAssertEqual(playback.state.phase, .paused)
+            playback.toggle(selection)
+            XCTAssertEqual(playback.state.phase, .playing)
+            events.send(.all)
+            XCTAssertFalse(player.isPlaying, "The native sound must stop before the next main actor turn")
+            try await waitUntil { playback.state.phase == .idle }
+            XCTAssertNil(playback.excerptPlayer)
+        }
+    }
+
     func testMissingCorruptAndOutOfRangeRecordingsFailWithoutPlaying() async throws {
         let fixture = try await makeRecording()
         defer { try? FileManager.default.removeItem(at: fixture.root) }

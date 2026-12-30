@@ -1876,6 +1876,20 @@ final class WindowedExcerptAudioTests: XCTestCase {
     }
 
     #if DEBUG
+    private func recoveryServices(_ root: URL) async throws -> ServiceContainer {
+        let services = ServiceContainer(databasePath: root.appendingPathComponent("recordings.db").path,
+            storageConfig: .init(storageRootPath: root.path))
+        await services.setInitializationBoundaryForTesting(remainder: {})
+        try await services.initialize()
+        let database = await services.database
+        let adapter = DataAdapter(retraceConnection: try await database.makeRecallReadConnection(),
+            retraceConfig: .init(dateFormatter: nil, storageRoot: root.path, source: .native, cutoffDate: nil),
+            retraceImageExtractor: HEVCStorageExtractor(storageRoot: root.path), database: database)
+        try await adapter.initialize()
+        await services.installTranscriptCommandTestAdapter(adapter)
+        return services
+    }
+
     func testRegisteredWavePublishesNativeWordsWithoutAnyBacklogPermit() async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1923,7 +1937,50 @@ final class WindowedExcerptAudioTests: XCTestCase {
         XCTAssertEqual(saved.first?.transcriptStatus, "needs_repair")
         let repair = try await store.queries.getOldestRepairBatch()
         XCTAssertTrue(repair?.requiresVerifiedRecoveryPCM == true)
+        let batch = try XCTUnwrap(repair)
+        let file = root.appendingPathComponent(batch.audioPath)
+        let original = try Data(contentsOf: file)
+        let row = try XCTUnwrap(saved.first)
+        let wave = try await RecoveryAudioPlayback.read(row, root: root, database: store.database, markers: store.markers,
+            media: store.media, privacy: NativeMutationFence())
+        XCTAssertEqual(Data(wave.dropFirst(44)), packet.audioData)
+        var wrong = original
+        wrong[wrong.endIndex - 2] ^= 0x20
+        try wrong.write(to: file, options: .atomic)
+        do {
+            _ = try await RecoveryAudioPlayback.read(row, root: root, database: store.database, markers: store.markers,
+                media: store.media, privacy: NativeMutationFence())
+            XCTFail("A correctly shaped WAVE with different samples must not play")
+        } catch {}
+
+        // Reproduce an older clockless registration with only the independent
+        // context-store receipt. The production reader must still find it.
+        let handle = await store.database.getConnection()
+        try PipelineSQL.execute(try XCTUnwrap(handle), "DELETE FROM retrace_recovery_review_sources")
         try await store.close()
+        let services = try await recoveryServices(root)
+        let database = await services.database
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let pending = try await queries.getOldestRepairBatch()
+        let old = try XCTUnwrap(pending)
+        XCTAssertFalse(old.requiresVerifiedRecoveryPCM)
+        let reader = await services.windowedQualityReader()
+        let verify = try await reader.shouldVerify(old)
+        XCTAssertTrue(verify)
+        for route in Route.allCases {
+            let rejected = QualityFixtureModel {}
+            await tryRecoveryFirstPass(route, root: root, queries: queries, reader: reader, model: rejected)
+            let observed = await rejected.inputs
+            XCTAssertTrue(observed.isEmpty)
+            let remains = try await queries.getOldestRepairBatch()
+            XCTAssertEqual(remains?.id, old.id)
+        }
+        try original.write(to: file, options: .atomic)
+        let verified = try await reader.decode(old, at: file)
+        XCTAssertEqual(verified.audio.data, packet.audioData)
+        XCTAssertTrue(verified.media.isCurrent())
+        try await services.shutdown()
     }
 
     func testManualAndAutomaticFirstPassVerifyALACPrivacySurvivorAndSavePlayableSentence() async throws {
@@ -1934,16 +1991,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let fixture = try await ConfirmedAudioBoundaryTests.makeRecoveryQualitySurvivor(root: root, database: seed.database)
             try await seed.close()
 
-            let services = ServiceContainer(databasePath: root.appendingPathComponent("recordings.db").path,
-                storageConfig: .init(storageRootPath: root.path))
-            await services.setInitializationBoundaryForTesting(remainder: {})
-            try await services.initialize()
+            let services = try await recoveryServices(root)
             let database = await services.database
-            let adapter = DataAdapter(retraceConnection: try await database.makeRecallReadConnection(),
-                retraceConfig: .init(dateFormatter: nil, storageRoot: root.path, source: .native, cutoffDate: nil),
-                retraceImageExtractor: HEVCStorageExtractor(storageRoot: root.path), database: database)
-            try await adapter.initialize()
-            await services.installTranscriptCommandTestAdapter(adapter)
             let connection = await database.getConnection()
             let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
             let reader = await services.windowedQualityReader()
@@ -2006,6 +2055,33 @@ final class WindowedExcerptAudioTests: XCTestCase {
             XCTAssertTrue(playable)
             XCTAssertEqual(duration.seconds, 3, accuracy: 0.001)
             XCTAssertLessThanOrEqual(Double(playback.playbackFrames.upperBound) / 16_000, duration.seconds)
+            let markers = try await services.timelineMarkers()
+            let media = try await services.registeredAudioReader()
+            let fence = NativeMutationFence()
+            let wave = try await RecoveryAudioPlayback.read(sentence, root: root, database: database, markers: markers,
+                media: media, privacy: fence)
+            try substitute.write(to: file, options: .atomic)
+            do {
+                _ = try await RecoveryAudioPlayback.read(sentence, root: root, database: database, markers: markers,
+                    media: media, privacy: fence)
+                XCTFail("A replaced file cannot be used for another playback")
+            } catch {}
+            var expected24 = Data()
+            for i in playback.playbackFrames {
+                expected24.append(0)
+                expected24.append(fixture.pcm[Int(i) * 2])
+                expected24.append(fixture.pcm[Int(i) * 2 + 1])
+            }
+            XCTAssertEqual(wave.prefix(4), Data("RIFF".utf8))
+            XCTAssertEqual(wave[34], 24)
+            XCTAssertEqual(Data(wave.dropFirst(44)), expected24)
+            try fixture.bytes.write(to: file, options: .atomic)
+            fence.invalidate()
+            do {
+                _ = try await RecoveryAudioPlayback.read(sentence, root: root, database: database, markers: markers,
+                    media: media, privacy: fence)
+                XCTFail("Access cannot resume after revocation")
+            } catch {}
             try await services.shutdown()
         }
     }

@@ -259,12 +259,13 @@ public actor AudioTranscriptionQueries {
         guard try pendingRawBatchMatches(batch) else { return false }
         if let excerpt, try RecallSQL.nativeStore(db) != excerpt.storeID { return false }
         let original = try RecoveryReviewSources.needsOriginalProof(db, id: batch.id, path: batch.audioPath)
-        if batch.windowedExcerpt != nil || batch.requiresVerifiedRecoveryMedia || batch.requiresVerifiedRecoveryPCM || original {
+        let registeredOriginal = verifiedExcerptMedia != nil && AudioRecoveryPath.isRecording(batch.audioPath)
+        if batch.windowedExcerpt != nil || batch.requiresVerifiedRecoveryMedia || batch.requiresVerifiedRecoveryPCM || original || registeredOriginal {
             guard let media = verifiedExcerptMedia, media.rowID == batch.id,
                   media.manifest.relativePath.utf8.elementsEqual(batch.audioPath.utf8),
                   media.manifest.source == batch.source, try RecallSQL.nativeStore(db) == media.manifest.nativeStoreID,
                   media.isCurrent() else { return false }
-            if batch.requiresVerifiedRecoveryMedia || original || batch.requiresVerifiedRecoveryPCM {
+            if batch.requiresVerifiedRecoveryMedia || original || batch.requiresVerifiedRecoveryPCM || registeredOriginal {
                 // A draft or a revision of the same live excerpt already holds
                 // the capture owner's publication fence through COMMIT.
                 guard media.privacyFence != nil || excerpt != nil,
@@ -295,8 +296,8 @@ public actor AudioTranscriptionQueries {
 
     package func pendingRecoveryMediaMatches(_ batch: UntranscribedBatch, manifest: AudioMediaManifest) throws -> Bool {
         try withContextReadDeadline(automaticRefinement: true) { _ in
-            try (batch.requiresVerifiedRecoveryMedia || batch.requiresVerifiedRecoveryPCM) && pendingRawBatchMatches(batch) &&
-                recoveryManifestMatches(batch, manifest: manifest)
+            try (batch.requiresVerifiedRecoveryMedia || AudioRecoveryPath.isRecording(batch.audioPath)) &&
+                pendingRawBatchMatches(batch) && recoveryManifestMatches(batch, manifest: manifest)
         }
     }
 
@@ -308,15 +309,7 @@ public actor AudioTranscriptionQueries {
                   try RecallSQL.nativeStore(db) == manifest.nativeStoreID else { return false }
             let path = manifest.relativePath
             if AudioRecoveryPath.isRecording(path) {
-                // Legacy WAVE files predate this index. The reader must still
-                // verify their current privacy grant, registration and bytes.
-                guard try RecoveryReviewSources.installed(db) else { return true }
-                return try PipelineSQL.integers(db, """
-                    SELECT NOT EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources
-                        WHERE path=? AND (source!=? OR digest!=? OR is_successor!=0
-                                          OR original_frames NOT IN (0,?)))
-                    """, [.text(path), .text(manifest.source.rawValue), .text(manifest.sha256),
-                          .integer(manifest.frameCount)]) == [1]
+                return try RecoveryReviewSources.originalManifestMatches(db, manifest: manifest)
             }
             guard RecoveryReviewSources.isSuccessorPath(path), try RecoveryReviewSources.installed(db) else { return false }
             return try PipelineSQL.integers(db, """
@@ -332,16 +325,12 @@ public actor AudioTranscriptionQueries {
     private func recoveryManifestMatches(_ batch: UntranscribedBatch, manifest: AudioMediaManifest) throws -> Bool {
         guard manifest.relativePath.utf8.elementsEqual(batch.audioPath.utf8), manifest.source == batch.source,
               manifest.hasRecoveryPCMOrigin, manifest.sampleRate == 16_000,
-              try RecallSQL.nativeStore(db) == manifest.nativeStoreID,
-              try RecoveryReviewSources.installed(db) else { return false }
+              try RecallSQL.nativeStore(db) == manifest.nativeStoreID else { return false }
         if AudioRecoveryPath.isRecording(batch.audioPath) {
-            return try PipelineSQL.integers(db, """
-                SELECT EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources
-                  WHERE raw_id=? AND path=? AND source=? AND start_time=? AND digest=?
-                    AND is_successor=0 AND original_frames=?)
-                """, [.integer(batch.id), .text(batch.audioPath), .text(batch.source.rawValue),
-                      .integer(batch.startTimeMilliseconds), .text(manifest.sha256), .integer(manifest.frameCount)]) == [1]
+            return try RecoveryReviewSources.originalManifestMatches(db, manifest: manifest,
+                pending: (batch.id, batch.startTimeMilliseconds, batch.audioSize))
         }
+        guard try RecoveryReviewSources.installed(db) else { return false }
         return try PipelineSQL.integers(db, """
             SELECT EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources m
                 JOIN main.retrace_audio_erasure_playback p ON p.row_id=m.raw_id
@@ -592,13 +581,24 @@ public actor AudioTranscriptionQueries {
 
     /// Only recogniser drafts kept after the pending/repair owner finished are
     /// eligible here. A raw row alone, or a sound classification, is no proof.
-    private static func retainedDraftSQL(_ alias: String, seekByAudioPath: Bool = false) -> String {
+    private static func retainedDraftSQL(_ alias: String, seekByAudioPath: Bool = false,
+                                         successorClocks: Bool = false) -> String {
         let batchColumn = (seekByAudioPath ? "+" : "") + alias + ".batch_audio_path"
         let flags = "(',' || COALESCE(\(alias).quality_flags, '') || ',')"
+        // Publication leaves the successor's encoded size NULL. Only its
+        // exact registered raw row may supply a completed local repair draft.
+        let media = successorClocks ? """
+            (\(alias).audio_size>0 OR (
+                \(alias).audio_size IS NULL
+                AND instr(\(flags), ',\(AudioPreparationMetadata.retainedLocalDraft),')>0
+                AND EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources m
+                    WHERE m.raw_id=\(alias).id AND m.path=\(alias).audio_path
+                      AND m.source=\(alias).source AND m.start_time=\(alias).start_time AND m.is_successor=1)))
+            """ : "\(alias).audio_size>0"
         return """
         (\(batchColumn) IS NULL AND \(alias).transcription_pass=1
           AND \(alias).source IN ('microphone','system') AND \(alias).transcript_status='needs_review'
-          AND \(alias).audio_path!='' AND \(alias).audio_size>0 AND \(alias).end_time>\(alias).start_time
+          AND \(alias).audio_path!='' AND \(media) AND \(alias).end_time>\(alias).start_time
           AND \(alias).session_id IS NULL AND \(alias).confidence IS NULL
           AND \(alias).audio_variant='raw' AND length(trim(\(alias).text))>0
           AND instr(\(flags), ',\(AudioPreparationMetadata.firstPassRepairPending),')=0
@@ -745,8 +745,10 @@ public actor AudioTranscriptionQueries {
         if !foundInput {
             guard inputPass == 1, rows.count == 1, let row = rows.first, row.batchAudioPath == nil,
                   row.audioPath == batchAudioPath else { return nil }
+            let successorClocks = try RecoveryReviewSources.isSuccessorPath(batchAudioPath) && RecoveryReviewSources.installed(db)
             let check = try NativeAudioPrivacyRead.prepare(db, sql:
-                "SELECT 1 FROM audio_captures AS r WHERE r.id=? AND " + Self.retainedDraftSQL("r"))
+                "SELECT 1 FROM audio_captures AS r WHERE r.id=? AND " +
+                    Self.retainedDraftSQL("r", successorClocks: successorClocks))
             defer { sqlite3_finalize(check) }
             sqlite3_bind_int64(check, 1, row.id)
             let step = sqlite3_step(check)
@@ -1032,9 +1034,13 @@ public actor AudioTranscriptionQueries {
     // exclusion applies both to new FTS hits and to an already selected hit.
     package static var searchDraftVisibility: String { visibleRawDraftSQL("a") }
 
-    private static func visibleRawDraftSQL(_ alias: String) -> String {
+    package static func searchDraftVisibility(in db: OpaquePointer) throws -> String {
+        try visibleRawDraftSQL("a", successorClocks: RecoveryReviewSources.installed(db))
+    }
+
+    private static func visibleRawDraftSQL(_ alias: String, successorClocks: Bool = false) -> String {
         """
-        (NOT \(retainedDraftSQL(alias)) OR NOT EXISTS (
+        (NOT \(retainedDraftSQL(alias, successorClocks: successorClocks)) OR NOT EXISTS (
             SELECT 1 FROM audio_captures AS promoted
             WHERE promoted.batch_audio_path=\(alias).audio_path
               AND promoted.source=\(alias).source AND promoted.transcription_pass>1
@@ -1044,10 +1050,10 @@ public actor AudioTranscriptionQueries {
         """
     }
 
-    private static func latestBatchPassPredicate(alias: String) -> String {
+    private static func latestBatchPassPredicate(alias: String, successorClocks: Bool = false) -> String {
         """
             AND (
-                (\(alias).batch_audio_path IS NULL AND \(visibleRawDraftSQL(alias)))
+                (\(alias).batch_audio_path IS NULL AND \(visibleRawDraftSQL(alias, successorClocks: successorClocks)))
                 OR \(alias).batch_audio_path = ''
                 OR \(alias).transcription_pass = (
                     SELECT MAX(latest.transcription_pass)
@@ -1593,8 +1599,9 @@ public actor AudioTranscriptionQueries {
 
         // Exact primary-key eligibility avoids reading captured text for the
         // rejected historical candidates. MATCH remains a bound literal phrase.
+        let successorClocks = try RecoveryReviewSources.installed(db)
         var eligibilitySQL = "SELECT id FROM audio_captures WHERE id = ?"
-            + Self.latestBatchPassPredicate(alias: "audio_captures")
+            + Self.latestBatchPassPredicate(alias: "audio_captures", successorClocks: successorClocks)
         if !query.isEmpty {
             eligibilitySQL += " AND EXISTS (SELECT 1 FROM audio_captures_fts WHERE rowid = audio_captures.id AND audio_captures_fts MATCH ?)"
         }
@@ -1833,8 +1840,9 @@ public actor AudioTranscriptionQueries {
 
     private func readContextEntry(id: Int64, latestOnly: Bool = true, within page: OpaquePointer? = nil) throws -> AudioTranscription? {
         try Task.checkCancellation()
+        let successorClocks = try latestOnly && RecoveryReviewSources.installed(db)
         let sql = Self.contextColumns + " WHERE id = ? AND source != 'word'"
-            + (latestOnly ? Self.latestBatchPassPredicate(alias: "audio_captures") : " AND transcription_pass = 1")
+            + (latestOnly ? Self.latestBatchPassPredicate(alias: "audio_captures", successorClocks: successorClocks) : " AND transcription_pass = 1")
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, continuing: page)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, id)
@@ -1961,7 +1969,7 @@ public actor AudioTranscriptionQueries {
             sql += " AND source = ?"
         }
 
-        sql += Self.latestBatchPassPredicate(alias: "audio_captures")
+        sql += try Self.latestBatchPassPredicate(alias: "audio_captures", successorClocks: RecoveryReviewSources.installed(db))
         sql += " ORDER BY start_time DESC LIMIT ? OFFSET ?;"
 
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
@@ -2045,7 +2053,7 @@ public actor AudioTranscriptionQueries {
             paramIndex += 1
         }
 
-        sql += Self.latestBatchPassPredicate(alias: "audio_captures")
+        sql += try Self.latestBatchPassPredicate(alias: "audio_captures", successorClocks: RecoveryReviewSources.installed(db))
         sql += " ORDER BY start_time DESC LIMIT ?;"
 
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
@@ -2114,7 +2122,7 @@ public actor AudioTranscriptionQueries {
             FROM audio_captures
             WHERE session_id = ?
             """
-        sql += Self.latestBatchPassPredicate(alias: "audio_captures")
+        sql += try Self.latestBatchPassPredicate(alias: "audio_captures", successorClocks: RecoveryReviewSources.installed(db))
         sql += " ORDER BY start_time ASC;"
 
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: sql)
@@ -3422,7 +3430,7 @@ public actor AudioTranscriptionQueries {
                            ) AS path_rank
                     FROM scan CROSS JOIN audio_captures AS c ON c.id = scan.id
                     WHERE c.source IN ('microphone','system')
-                      AND (c.batch_audio_path != '' OR (\(Self.retainedDraftSQL("c"))
+                      AND (c.batch_audio_path != '' OR (\(Self.retainedDraftSQL("c", successorClocks: successorClocks))
                           AND NOT EXISTS (SELECT 1 FROM audio_captures AS existing
                               WHERE existing.batch_audio_path=c.audio_path AND existing.source!='word')))
                       AND \(recordingPath) != ?6 \(exclusions) \(recoveryPaths)
@@ -3492,12 +3500,13 @@ public actor AudioTranscriptionQueries {
 
     /// Manual checks include a finished raw draft, never one still owned by repair.
     public func getDistinctBatchPathsForRefinement(limit: Int = 10) throws -> [String] {
+        let successorClocks = try RecoveryReviewSources.installed(db)
         let path = "COALESCE(audio_captures.batch_audio_path,audio_captures.audio_path)"
         let sql = """
             SELECT DISTINCT \(path) FROM audio_captures
             WHERE transcription_pass = 1
             AND ((batch_audio_path != '' AND transcript_status = 'transcribed')
-                 OR (\(Self.retainedDraftSQL("audio_captures"))
+                 OR (\(Self.retainedDraftSQL("audio_captures", successorClocks: successorClocks))
                      AND NOT EXISTS (SELECT 1 FROM audio_captures AS existing
                                      WHERE existing.batch_audio_path=audio_captures.audio_path AND existing.source!='word')))
             AND source NOT IN ('word')

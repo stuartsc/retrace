@@ -53,26 +53,40 @@ extension UntranscribedBatch {
 public struct WindowedExcerptQualityReader: Sendable {
     public typealias Read = @Sendable (UntranscribedBatch) async throws -> (manifest: AudioMediaManifest, bytes: Data)
     private let read: Read
+    private let registeredOriginal: (@Sendable (String) async throws -> Bool)?
     private let privacyPermit: @Sendable () throws -> NativeMutationFence?
     let agreement: ExcerptReadingAgreement?
 
     public init(agreement: ExcerptReadingAgreement? = nil,
                 privacyPermit: @escaping @Sendable () throws -> NativeMutationFence? = { nil },
+                registeredOriginal: (@Sendable (String) async throws -> Bool)? = nil,
                 read: @escaping Read) {
+        self.registeredOriginal = registeredOriginal
         self.agreement = agreement
         self.privacyPermit = privacyPermit
         self.read = read
+    }
+
+    /// Some early fallbacks have a context-store manifest but predate
+    /// both the main database catalogue and the host clock. A lookup error
+    /// must leave them pending, never authorise an unverified path read.
+    func shouldVerify(_ batch: UntranscribedBatch) async throws -> Bool {
+        if batch.requiresRegisteredFirstPassMedia { return true }
+        guard AudioRecoveryPath.isRecording(batch.audioPath), let registeredOriginal else { return false }
+        try BackgroundProcessingContext.checkCancellation()
+        return try await registeredOriginal(batch.audioPath)
     }
 
     func decode(_ batch: UntranscribedBatch, at url: URL) async throws
         -> (audio: AudioFileDecoder.DecodedAudio, media: UntranscribedBatch.VerifiedMedia) {
         try BackgroundProcessingContext.checkCancellation()
         let isRecoverySuccessor = batch.requiresVerifiedRecoveryMedia
-        guard batch.requiresRegisteredFirstPassMedia, let before = SavedAACVersion(url) else {
+        let originalPCM = AudioRecoveryPath.isRecording(batch.audioPath)
+        guard batch.requiresRegisteredFirstPassMedia || originalPCM, let before = SavedAACVersion(url) else {
             throw PendingAudioCompletionError.staleRow
         }
         let fence = try privacyPermit()
-        if isRecoverySuccessor || batch.requiresVerifiedRecoveryPCM, fence == nil {
+        if isRecoverySuccessor || originalPCM, fence == nil {
             throw PendingAudioCompletionError.staleRow
         }
         let (manifest, bytes) = try await read(batch)
@@ -82,7 +96,7 @@ public struct WindowedExcerptQualityReader: Sendable {
               Int64(bytes.count) == (isRecoverySuccessor ? before.size : batch.audioSize),
               SavedAACVersion(url) == before else { throw PendingAudioCompletionError.staleRow }
         let audio: AudioFileDecoder.DecodedAudio
-        if isRecoverySuccessor || batch.requiresVerifiedRecoveryPCM {
+        if isRecoverySuccessor || originalPCM {
             guard manifest.hasRecoveryPCMOrigin, manifest.sampleRate == 16_000 else {
                 throw PendingAudioCompletionError.staleRow
             }
@@ -1625,7 +1639,8 @@ public actor AudioProcessingManager {
             nativeFirstPassBatches[id] = nil; nativeFirstPassOrder.removeAll { $0 == id }
         }
         do {
-            if let pending = persistedBatch.pendingRecord, requiresVerifiedMedia {
+            if let pending = persistedBatch.pendingRecord,
+               try await windowedQualityReader?.shouldVerify(pending) ?? requiresVerifiedMedia {
                 guard let windowedQualityReader, let url = persistedBatch.savedBatchURL else {
                     throw PendingAudioCompletionError.staleRow
                 }
@@ -1638,7 +1653,8 @@ public actor AudioProcessingManager {
         } catch is CancellationError { throw CancellationError() }
         catch {
             // A failed verified read leaves the same pending row for a later permit.
-            if let row = persistedBatch.pendingRecord, requiresVerifiedMedia {
+            if let row = persistedBatch.pendingRecord,
+               requiresVerifiedMedia || AudioRecoveryPath.isRecording(row.audioPath) {
                 try BackgroundProcessingContext.checkCancellation()
                 throw PendingAudioCompletionError.unreadableVerifiedMedia(row.id)
             }

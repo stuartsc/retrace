@@ -151,35 +151,10 @@ final class RecoveryRecordingCommitTests: XCTestCase {
     }
 
     func testStagedRecoveryCutWithoutOriginalReceiptRetainsSuccessorReviewClock() async throws {
-        let id = UUID(), interval = UUID()
-        let start = click.addingTimeInterval(-302)
-        let frames: Int64 = 64_000
-        let path = "audio/2027/01/15/batch_\(Schema.dateToTimestamp(start))_microphone_\(id.uuidString.lowercased())_recovery.wav"
-        let identity = LiveAudioSampleIdentity(recordingGeneration: boot, continuityID: id, startSample: 0,
-            sampleCount: frames, sampleRate: 16_000, approximateOrigin: start)
-        let map = AudioPrivacySampleMap(boot: boot, packets: [.init(frame: 0, count: frames,
-            nanos: cutoffClock - 302_000_000_000, uncertainty: 0)])
-        let recording = RecoveryRecording(id: id, relativePath: path, bytes: 2 * frames + 52, start: start,
-            end: start.addingTimeInterval(4), source: .microphone, frameCount: frames, sha256: String(repeating: "a", count: 64),
-            sourceRanges: [.init(source: identity, batchStartSample: 0)], sourceMappingIncomplete: false,
-            privacySampleMap: map, deferForLowEnergy: false)
-        let store = try await database.activityStoreID()
-        let original = AudioMediaManifest(id: id, nativeStoreID: store, source: .microphone, relativePath: path,
-            sha256: recording.sha256, frameCount: frames, sourceRanges: recording.sourceRanges, privacySampleMap: map)
-
-        _ = try await database.holdFiveMinutesOfAudio(id: interval, clickedAt: click,
-            clock: .init(boot: boot, nanos: cutoffClock, date: click))
-        _ = try await database.prepareAudioPrivacyMedia(id: interval)
-        _ = try await database.confirmAudioErasure(id: interval, peer: nil)
-        let work = try await database.reserveStagedRecoveryErasure(interval, recording: recording, original: original, originalMissing: false)
-        let successorPath = "audio/2027/01/15/\(work.newID.uuidString.lowercased()).m4a"
-        let retained = LiveAudioSampleIdentity(recordingGeneration: boot, continuityID: id, startSample: 0,
-            sampleCount: 32_000, sampleRate: 16_000, approximateOrigin: start)
-        let successor = AudioMediaManifest(id: work.newID, nativeStoreID: store, source: .microphone, relativePath: successorPath,
-            sha256: String(repeating: "b", count: 64), frameCount: 32_000, sourceRanges: [.init(source: retained, batchStartSample: 0)],
-            privacySampleMap: map.retaining([0..<32_000]), recoveryPCMSuccessor: true)
-        try await database.publishPrivacyMapping(interval, work: work, original: original, replacement: successor)
-        try await database.retirePrivacyMedia(interval, work: work, original: original, remove: {})
+        let (start, original, successor) = try await publishStagedSuccessorForReview()
+        let store = original.nativeStoreID
+        let path = original.relativePath
+        let successorPath = successor.relativePath
         XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT count(*) FROM retrace_recovery_recording"), [0])
 
         let pending = try await queries.getOldestUntranscribedBatch()
@@ -240,6 +215,119 @@ final class RecoveryRecordingCommitTests: XCTestCase {
         let deleted = try await queries.hasRecoveryRecordingsForReview(now: click)
         XCTAssertFalse(deleted)
         XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT count(*) FROM retrace_recovery_review_sources"), [0])
+    }
+
+    func testPlaybackKeepsFractionalMillisecondTailWithoutExtendingInteriorWords() {
+        XCTAssertEqual(AudioPrivacyPlaybackSpan.interval(origin: 1500, start: 1500, end: 3500, frames: 32_015), 0..<32_015)
+        XCTAssertEqual(AudioPrivacyPlaybackSpan.interval(origin: 1500, start: 1510, end: 3500, frames: 32_015), 160..<32_000)
+        XCTAssertNil(AudioPrivacyPlaybackSpan.interval(origin: 1500, start: 1499, end: 3500, frames: 32_015))
+        XCTAssertNil(AudioPrivacyPlaybackSpan.interval(origin: 1500, start: 1500, end: 3502, frames: 32_015))
+        XCTAssertNil(AudioPrivacyPlaybackSpan.interval(origin: .min, start: .max, end: .max, frames: 32_015))
+    }
+
+    func testRecoveredSuccessorRetainedRepairDraftGetsBothReviewPasses() async throws {
+        let (start, _, successor) = try await publishStagedSuccessorForReview()
+        let pending = try await queries.getOldestUntranscribedBatch()
+        let batch = try XCTUnwrap(pending)
+        XCTAssertEqual(batch.audioSize, 0)
+        let draft = "Reserve eleven places for the workshop."
+        let fence = NativeMutationFence()
+        let proof = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: successor, privacyFence: fence, isCurrent: { true })
+        let queued = try await queries.updatePendingRawBatchOutcome(batch, text: draft, transcriptStatus: "needs_repair",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: AudioPreparationMetadata.firstPassRepairPending,
+            verifiedExcerptMedia: proof)
+        XCTAssertTrue(queued)
+        let deferred = try await queries.getOldestRepairBatch()
+        let repair = try XCTUnwrap(deferred)
+        XCTAssertEqual(repair.id, batch.id)
+        XCTAssertEqual(repair.retainedFirstPass?.text, draft)
+        let premature = try await queries.getDistinctBatchPathsForRefinement()
+        XCTAssertTrue(premature.isEmpty)
+        let retained = try await queries.updatePendingRawBatchOutcome(repair, text: draft, transcriptStatus: "needs_review",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: AudioPreparationMetadata.retainedLocalDraft,
+            verifiedExcerptMedia: proof)
+        XCTAssertTrue(retained)
+        try await reopen()
+
+        let unrelated = "audio/2027/01/15/\(UUID().uuidString.lowercased()).m4a"
+        _ = try await queries.insertTranscription(sessionID: nil, text: "An unrelated raw reading", startTime: start,
+            endTime: start.addingTimeInterval(1), source: .microphone, confidence: nil, words: [], audioPath: unrelated,
+            transcriptStatus: "needs_review", detectedLanguage: "en", qualityFlags: AudioPreparationMetadata.retainedLocalDraft)
+        let manual = try await queries.getDistinctBatchPathsForRefinement()
+        XCTAssertEqual(manual, [successor.relativePath])
+        let unrelatedInput = try await queries.recordingForRefinement(batchAudioPath: unrelated, inputPass: 1)
+        XCTAssertNil(unrelatedInput)
+        let contextStart = start.addingTimeInterval(-10)
+        let earlier = "audio/2027/01/15/batch_\(Schema.dateToTimestamp(contextStart))_microphone_context.m4a"
+        _ = try await queries.insertTranscription(sessionID: nil, text: "The auditorium opens early for registered attendees.", startTime: contextStart,
+            endTime: contextStart.addingTimeInterval(2), source: .microphone, confidence: 0.9, words: [], audioPath: earlier,
+            batchAudioPath: earlier)
+
+        try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+            let second = try await queries.automaticRefinementSelection(inputPass: 1, recentSince: start, before: nil, excluding: [])
+            guard case .candidate(let quality) = second else { return XCTFail("Expected the completed repair draft") }
+            XCTAssertEqual(quality.path, successor.relativePath)
+            let firstRead = try await queries.automaticRecordingForRefinement(batchAudioPath: quality.path, inputPass: 1)
+            let original = try XCTUnwrap(firstRead)
+            XCTAssertEqual(original.startTime, start)
+            XCTAssertEqual(original.inputText, draft)
+            let marked = try await queries.markWordingReviewed(batchAudioPath: quality.path, expected: original,
+                needsContext: true, privacyFence: fence, mediaIsCurrent: { true })
+            XCTAssertTrue(marked)
+            let third = try await queries.automaticRefinementSelection(inputPass: 2, recentSince: start,
+                before: nil, excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+            guard case .candidate(let contextual) = third else { return XCTFail("Expected context review of the same draft") }
+            XCTAssertEqual(contextual.path, quality.path)
+            XCTAssertEqual(contextual.inputPass, 1)
+            let contextRead = try await queries.automaticRecordingForRefinement(batchAudioPath: contextual.path, inputPass: 1)
+            let updated = try XCTUnwrap(contextRead)
+            let nearby = try await queries.automaticRefinementContext(forBatchPath: contextual.path, recording: updated)
+            let context = try XCTUnwrap(nearby)
+            let corrected: AudioTranscriptionQueries.TranscriptionBatchRecord = (
+                nil, "Reserve twelve places for the workshop.", start, batch.endTime, batch.source, 0.85,
+                [], successor.relativePath, 3, successor.relativePath, "transcribed", "en", "raw", nil
+            )
+            let promoted = try await queries.replacePass2RecordsForBatch(batchAudioPath: contextual.path, with: [corrected],
+                expectedRecording: updated, expectedContext: context.text, contextProof: context, privacyFence: fence, mediaIsCurrent: { true })
+            XCTAssertEqual(promoted.count, 1)
+        }
+        let latest = try await queries.getContextEntry(id: batch.id)
+        XCTAssertNil(latest)
+        let original = try await queries.getRetainedFirstPassEntry(id: batch.id)
+        XCTAssertEqual(original?.text, draft)
+    }
+
+    private func publishStagedSuccessorForReview() async throws -> (Date, AudioMediaManifest, AudioMediaManifest) {
+        let id = UUID(), interval = UUID()
+        let start = click.addingTimeInterval(-302)
+        let frames: Int64 = 64_000
+        let path = "audio/2027/01/15/batch_\(Schema.dateToTimestamp(start))_microphone_\(id.uuidString.lowercased())_recovery.wav"
+        let identity = LiveAudioSampleIdentity(recordingGeneration: boot, continuityID: id, startSample: 0,
+            sampleCount: frames, sampleRate: 16_000, approximateOrigin: start)
+        let map = AudioPrivacySampleMap(boot: boot, packets: [.init(frame: 0, count: frames,
+            nanos: cutoffClock - 302_000_000_000, uncertainty: 0)])
+        let recording = RecoveryRecording(id: id, relativePath: path, bytes: 2 * frames + 52, start: start,
+            end: start.addingTimeInterval(4), source: .microphone, frameCount: frames, sha256: String(repeating: "a", count: 64),
+            sourceRanges: [.init(source: identity, batchStartSample: 0)], sourceMappingIncomplete: false,
+            privacySampleMap: map, deferForLowEnergy: false)
+        let store = try await database.activityStoreID()
+        let original = AudioMediaManifest(id: id, nativeStoreID: store, source: .microphone, relativePath: path,
+            sha256: recording.sha256, frameCount: frames, sourceRanges: recording.sourceRanges, privacySampleMap: map)
+
+        _ = try await database.holdFiveMinutesOfAudio(id: interval, clickedAt: click,
+            clock: .init(boot: boot, nanos: cutoffClock, date: click))
+        _ = try await database.prepareAudioPrivacyMedia(id: interval)
+        _ = try await database.confirmAudioErasure(id: interval, peer: nil)
+        let work = try await database.reserveStagedRecoveryErasure(interval, recording: recording, original: original, originalMissing: false)
+        let successorPath = "audio/2027/01/15/\(work.newID.uuidString.lowercased()).m4a"
+        let retained = LiveAudioSampleIdentity(recordingGeneration: boot, continuityID: id, startSample: 0,
+            sampleCount: 32_000, sampleRate: 16_000, approximateOrigin: start)
+        let successor = AudioMediaManifest(id: work.newID, nativeStoreID: store, source: .microphone, relativePath: successorPath,
+            sha256: String(repeating: "b", count: 64), frameCount: 32_000, sourceRanges: [.init(source: retained, batchStartSample: 0)],
+            privacySampleMap: map.retaining([0..<32_000]), recoveryPCMSuccessor: true)
+        try await database.publishPrivacyMapping(interval, work: work, original: original, replacement: successor)
+        try await database.retirePrivacyMedia(interval, work: work, original: original, remove: {})
+        return (start, original, successor)
     }
 
     func testDeletionKeepsReceiptAndNeverRecreatesAudio() async throws {

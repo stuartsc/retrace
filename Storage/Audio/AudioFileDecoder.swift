@@ -24,6 +24,18 @@ public enum AudioFileDecoder {
         return .init(data: pcm, sampleRate: 16_000, duration: Double(expectedFrames) / 16_000)
     }
 
+    /// Build a bounded, immutable playback buffer. A file replaced after
+    /// authentication can never be re-opened by the player. Preserve all 24
+    /// bits of a privacy replacement and the exact 16-bit recovery samples.
+    package static func playbackWave(fromVerified bytes: Data, isOriginalPCM: Bool,
+                                     frames: Int64, range: Range<Int64>) throws -> Data {
+        guard (1...1_920_000).contains(frames), range.lowerBound >= 0,
+              range.upperBound <= frames, !range.isEmpty else { throw ExactAudioDecodeError.invalidInput }
+        let pcm = isOriginalPCM ? try RecordingPCM.decode(bytes, expectedFrames: frames)
+                                : try ExactAudioDecoder.canonical24(bytes, expectedFrames: frames, requireALAC: true)
+        return try RecordingPCM.playbackWave(pcm, bytesPerSample: isOriginalPCM ? 2 : 3, frames: frames, range: range)
+    }
+
     /// Native legacy AAC carries its frame count in the container when no registration exists.
     public static func decodeLegacyAAC(_ bytes: Data) throws -> DecodedAudio {
         let pcm = try ExactAudioDecoder.decodeLegacyAAC(bytes)

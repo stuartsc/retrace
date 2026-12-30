@@ -6,18 +6,21 @@ import SQLCipher
 /// Its sample clock is separate from transcript sentence times.
 enum RecoveryReviewSources {
     static func installed(_ db: OpaquePointer) throws -> Bool {
-        let status = sqlite3_table_column_metadata(db, "main", "retrace_recovery_review_sources", nil,
-                                                    nil, nil, nil, nil, nil)
+        try installed(db, table: "retrace_recovery_review_sources")
+    }
+
+    private static func installed(_ db: OpaquePointer, table: String) throws -> Bool {
+        let status = sqlite3_table_column_metadata(db, "main", table, nil, nil, nil, nil, nil, nil)
         if status == SQLITE_OK { return true }
         guard status == SQLITE_ERROR else { throw AudioPrivacyIntervalError.unavailable }
         // Refresh an old connection's schema cookie without scanning sqlite_schema
         // or stepping a statement in the hot first-pass selector.
         var probe: OpaquePointer?
-        let result = sqlite3_prepare_v2(db, "SELECT 1 FROM main.retrace_recovery_review_sources LIMIT 0", -1, &probe, nil)
+        let result = sqlite3_prepare_v2(db, "SELECT 1 FROM main.\(table) LIMIT 0", -1, &probe, nil)
         defer { sqlite3_finalize(probe) }
         if result == SQLITE_OK { return true }
         guard result == SQLITE_ERROR,
-              String(cString: sqlite3_errmsg(db)) == "no such table: main.retrace_recovery_review_sources"
+              String(cString: sqlite3_errmsg(db)) == "no such table: main.\(table)"
         else { throw AudioPrivacyIntervalError.unavailable }
         return false
     }
@@ -75,11 +78,68 @@ enum RecoveryReviewSources {
     }
 
     static func needsOriginalProof(_ db: OpaquePointer, id: Int64, path: String) throws -> Bool {
-        guard AudioRecoveryPath.isRecording(path), try installed(db) else { return false }
-        return try PipelineSQL.integers(db, """
+        guard AudioRecoveryPath.isRecording(path) else { return false }
+        if try installed(db), try PipelineSQL.integers(db, """
             SELECT EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources
-                WHERE raw_id=? AND path=? AND is_successor=0 AND original_frames > 0)
-            """, [.integer(id), .text(path)]) == [1]
+                WHERE (raw_id=? OR path=?) AND (is_successor!=0 OR original_frames>0))
+            """, [.integer(id), .text(path)]) == [1] { return true }
+        // Recording-clock registration predates the recovery review catalogue.
+        // Even a malformed clock requires proof so that it cannot downgrade a read.
+        guard try installed(db, table: "retrace_registered_audio_clock") else { return false }
+        return try PipelineSQL.integers(db, """
+            SELECT EXISTS(SELECT 1 FROM main.retrace_registered_audio_clock WHERE path=?)
+            """, [.text(path)]) == [1]
+    }
+
+    static func originalManifestMatches(_ db: OpaquePointer, manifest: AudioMediaManifest,
+                                        pending: (id: Int64, start: Int64, bytes: Int64)? = nil) throws -> Bool {
+        let path = manifest.relativePath
+        guard path.hasPrefix("audio/"), AudioRecoveryPath.isRecording(path),
+              (1...960_000).contains(manifest.frameCount), (try? CompanionBounds.digest(manifest.sha256)) != nil else { return false }
+        let filename = (path as NSString).lastPathComponent.split(separator: "_")
+        guard filename[2] == manifest.source.rawValue else { return false }
+        if let pending {
+            guard Int64(filename[1]) == pending.start, pending.bytes == manifest.frameCount * 2 + 52 else { return false }
+        }
+        if try installed(db) {
+            let byRaw = pending == nil ? "path=?" : "(path=? OR raw_id=?)"
+            let exactRaw = pending == nil ? "" : "OR raw_id!=? OR start_time!=?"
+            var values: [PipelineSQL.Value] = [.text(path)]
+            if let pending { values.append(.integer(pending.id)) }
+            values += [.text(path), .text(manifest.source.rawValue), .text(manifest.sha256), .integer(manifest.frameCount)]
+            if let pending { values += [.integer(pending.id), .integer(pending.start)] }
+            guard try PipelineSQL.integers(db, """
+                SELECT NOT EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources
+                    WHERE \(byRaw) AND (path!=? OR source!=? OR digest!=? OR is_successor!=0
+                                      OR original_frames NOT IN (0,?) \(exactRaw)))
+                """, values) == [1] else { return false }
+        }
+        // Older native registry entries can carry a clock without a catalogue
+        // row, or omit the clock when the registration retained partial mapping.
+        guard let clock = try originalClock(db, path: path) else { return true }
+        guard clock.digest == manifest.sha256, clock.start >= 0, clock.end > clock.start else { return false }
+        guard let map = manifest.privacySampleMap else { return true }
+        guard UUID(uuidString: clock.boot) == map.boot,
+              map.frames(in: 0..<UInt64.max, boot: map.boot, frameCount: manifest.frameCount) == 0..<manifest.frameCount,
+              let first = map.packets.first, let last = map.packets.last,
+              first.nanos >= first.uncertainty else { return false }
+        let (end, overflow) = last.nanos.addingReportingOverflow(last.uncertainty + UInt64(last.count) * 62_500)
+        return !overflow && Int64(exactly: first.nanos - first.uncertainty) == clock.start && Int64(exactly: end) == clock.end
+    }
+
+    private static func originalClock(_ db: OpaquePointer, path: String) throws
+        -> (digest: String, boot: String, start: Int64, end: Int64)? {
+        guard try installed(db, table: "retrace_registered_audio_clock") else { return nil }
+        return try PipelineSQL.query(db, """
+            SELECT sha,boot,lo,hi FROM main.retrace_registered_audio_clock WHERE path=?
+            """, [.text(path)]) { row in
+                guard let sha = sqlite3_column_text(row, 0), let boot = sqlite3_column_text(row, 1),
+                      sqlite3_column_bytes(row, 0) == 64, sqlite3_column_bytes(row, 1) == 36,
+                      sqlite3_column_type(row, 2) == SQLITE_INTEGER, sqlite3_column_type(row, 3) == SQLITE_INTEGER else {
+                    throw AudioPrivacyIntervalError.conflict
+                }
+                return (String(cString: sha), String(cString: boot), sqlite3_column_int64(row, 2), sqlite3_column_int64(row, 3))
+            }.first
     }
 
     static func retire(_ db: OpaquePointer, path: String) throws {

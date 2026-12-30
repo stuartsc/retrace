@@ -171,7 +171,7 @@ public actor AudioBackfillManager {
             return .deferred
         }
         do {
-            if batch.requiresRegisteredFirstPassMedia {
+            if try await windowedQualityReader?.shouldVerify(batch) ?? batch.requiresRegisteredFirstPassMedia {
                 guard let windowedQualityReader else { return .unreadableVerifiedMedia }
                 let verified = try await windowedQualityReader.decode(batch, at: fileURL)
                 decoded = verified.audio
@@ -179,7 +179,7 @@ public actor AudioBackfillManager {
             } else { decoded = try AudioFileDecoder.decodeToPCM(fileURL: fileURL) }
         } catch is CancellationError { return .deferred }
         catch {
-            if batch.requiresRegisteredFirstPassMedia {
+            if batch.requiresRegisteredFirstPassMedia || AudioRecoveryPath.isRecording(batch.audioPath) {
                 do { try BackgroundProcessingContext.checkCancellation() } catch { return .deferred }
                 return .unreadableVerifiedMedia
             }

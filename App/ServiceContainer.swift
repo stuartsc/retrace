@@ -1238,7 +1238,13 @@ public actor ServiceContainer {
 
     func windowedQualityReader() -> WindowedExcerptQualityReader {
         WindowedExcerptQualityReader(agreement: audioPrivacyOutput.readingAgreement,
-            privacyPermit: { [audioPrivacyOutput] in try audioPrivacyOutput.permit() }) { [weak self] batch in
+            privacyPermit: { [audioPrivacyOutput] in try audioPrivacyOutput.permit() },
+            registeredOriginal: { [weak self] path in
+                guard let self else { throw MarkerAudioMediaError.unavailable }
+                let permit = try self.audioPrivacyOutput.permit()
+                let present = try await self.timelineMarkers().audioManifest(relativePath: path, recordMetrics: false) != nil
+                return try permit.withAdmission { present }
+            }) { [weak self] batch in
             guard let self else { throw MarkerAudioMediaError.unavailable }
             return try await self.readWindowedQualityAudio(batch)
         }
@@ -1250,7 +1256,7 @@ public actor ServiceContainer {
         }
         let queries = AudioTranscriptionQueries(db: connection)
         let markers = try timelineMarkers(), media = try registeredAudioReader()
-        guard batch.requiresVerifiedRecoveryMedia || batch.requiresVerifiedRecoveryPCM else {
+        guard batch.requiresVerifiedRecoveryMedia || AudioRecoveryPath.isRecording(batch.audioPath) else {
             return try await WindowedExcerptAudio.readQuality(batch, storeID: database.activityStoreID(),
                 queries: queries, markers: markers, media: media)
         }
