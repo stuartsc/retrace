@@ -54,6 +54,18 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
         self.audioSource = source
     }
 
+    #if DEBUG
+    // The faster reporting mode can change the recognised words. The control
+    // and comparison use the same converter, queue, timing and finalisation.
+    // No preference or launch flag can select this in the recorded pipeline.
+    private var comparisonModule: SpeechTranscriber?
+    init(authoredComparison module: SpeechTranscriber) {
+        localeIdentifier = "en-AU"
+        audioSource = .microphone
+        comparisonModule = module
+    }
+    #endif
+
     private static func exactLocale(_ identifier: String) async -> Locale? {
         let requested = Locale(identifier: identifier)
         return await SpeechTranscriber.supportedLocales.first {
@@ -100,7 +112,11 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
               let locale = await Self.exactLocale(localeIdentifier) else {
             throw VoiceRecognitionError.unavailable
         }
+        #if DEBUG
+        let transcriber = comparisonModule ?? Self.makeTranscriber(locale)
+        #else
         let transcriber = Self.makeTranscriber(locale)
+        #endif
         guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
             throw VoiceRecognitionError.missingAssets
         }
