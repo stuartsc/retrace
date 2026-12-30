@@ -251,7 +251,19 @@ Each source needs its own timing receipt, the correct opening pair on the
 first delivery, the final word, at least 75% of the ordered sentence words and
 a passing enclosing suite. The report measures time to append, inference,
 worst feed delay across the sentence and words reaching the controller. Only an
-actual draw can establish visible latency. The warmed fallback run must also
+actual draw can establish visible latency. Cold and warmed replay logs record
+feed delay in whole milliseconds rounded down. Every source in every trial
+must report less than 200 ms to establish that the feed stayed within the
+200 ms ceiling. The report shows each source's threshold, highest observed
+delay and number of trials at or above the threshold. It separately counts
+trials without complete feed evidence, including missing or invalid logs,
+unconfirmed trial status and missing timing or controller observations.
+Either measured late feed or incomplete feed evidence fails timing acceptance
+and withholds controller and stage p95s for both sources, which share a feed
+loop. Transcript and delivery checks still report available observations and
+failures.
+
+The warmed fallback run must also
 observe a missing quality model, 500 pending metadata rows, 20 selector reads
 and one governed recheck during the paced feed. It verifies that no rows
 changed. This exercises the actual queue and a local model failure. A remote
@@ -269,8 +281,9 @@ must have the right recording and continuity, and end in the expected word.
 A late, missing, duplicated or incorrect ending fails the run.
 The report requires one `TAIL_DELIVERY` line per source and distinguishes
 results delivered by feed end from those arriving during the drain. Older
-logs, including the former shared target of 96,000 frames, still yield
-timing statistics but cannot pass the new delivery check.
+logs, including the former shared target of 96,000 frames, still yield timing
+statistics when the feed evidence is complete and meets the timing ceiling.
+These logs fail the delivery check.
 
 The offline quality replay uses the fixed 32-word recording in
 `Processing/Tests/Fixtures/WhisperTimedWords` and a separate in-memory

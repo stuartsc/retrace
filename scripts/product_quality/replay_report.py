@@ -17,6 +17,7 @@ from typing import NamedTuple
 SOURCES = ("microphone", "system")
 EXPECTED_TRIALS = 20
 CONTROLLER_LIMIT_SECONDS = 2.0
+FEED_LATE_THRESHOLD_MS = 200
 MINIMUM_RECALL = 0.75
 BACKLOG_RECEIPT = (
     "PREVIEW_BACKLOG metadata_only=true quality_model=modelLoadFailed "
@@ -28,6 +29,7 @@ COLD_SUITE = "ColdLivePreviewTests"
 COLD_CASE = "testColdOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks"
 COLD_RECEIPT = "PREVIEW_COLD unprimed=true"
 MAX_STAGE_MS = 60_000
+MAX_FEED_LATE_MS = ((1 << 64) - 1) // 1_000_000
 MAX_TAIL_DRAIN_MS = 500
 # Original 16 kHz WAV frame counts. The replay appends two seconds of silence.
 PINNED_WAV_FRAMES = {"microphone": 86_274, "system": 78_047}
@@ -69,7 +71,7 @@ SERVICE = re.compile(
 
 AUTHORED_TIMING = re.compile(
     r"AUTHORED_TIMING source=(microphone|system) append_ms=([0-9]{1,5}) "
-    r"inference_ms=([0-9]{1,5}) max_feed_late_ms=([0-9]{1,5})"
+    r"inference_ms=([0-9]{1,5}) max_feed_late_ms=([0-9]{1,14})"
 )
 TAIL_SOURCE = re.compile(r"TAIL_DELIVERY source=(microphone|system)(?: |$)")
 TAIL_DELIVERY = re.compile(
@@ -250,7 +252,7 @@ def parse_trial(log: str, *, cold: bool = False) -> Trial:
             if not match or match[1] in stages:
                 raise ValueError
             timing = Stages(*map(int, match.groups()[1:]))
-            if max(timing) > MAX_STAGE_MS:
+            if max(timing.append_ms, timing.inference_ms) > MAX_STAGE_MS or timing.max_feed_late_ms > MAX_FEED_LATE_MS:
                 raise ValueError
             stages[match[1]] = timing
         elif event.startswith("PREVIEW_STARTUP"):
@@ -311,6 +313,13 @@ def track_summary(trials: list[tuple[Trial, int | None]], source: str, expected:
     recalls = [track.recall for track, _ in observations]
     timings = [track.controller_seconds for track, _ in observations if track.controller_seconds is not None]
     stages = [trial.stages[source] for trial, _ in trials if source in trial.stages]
+    feed_delays = [timing.max_feed_late_ms for timing in stages]
+    complete_feed_evidence_trials = sum(
+        code is not None and trial.passed == (code == 0) and not trial.skipped
+        and source in trial.stages and source in trial.tracks
+        and trial.tracks[source].controller_seconds is not None
+        for trial, code in trials
+    )
     return {
         "observed_trials": len(observations),
         "missing_track_trials": expected - len(observations),
@@ -325,6 +334,12 @@ def track_summary(trials: list[tuple[Trial, int | None]], source: str, expected:
         "authored_stage_p95_nearest_rank": {
             field: nearest_rank_p95([getattr(timing, field) for timing in stages]) for field in Stages._fields
         },
+        # Swift truncates nanoseconds to milliseconds, so a receipt of 200
+        # cannot prove the injection delay met the paced replay's 200 ms ceiling.
+        "authored_feed_late_threshold_ms": FEED_LATE_THRESHOLD_MS,
+        "authored_feed_late_trials": sum(delay >= FEED_LATE_THRESHOLD_MS for delay in feed_delays),
+        "max_authored_feed_late_ms": max(feed_delays, default=None),
+        "incomplete_authored_feed_evidence_trials": expected - complete_feed_evidence_trials,
         "minimum_word_recall": min(recalls) if recalls else None,
         "median_word_recall": median(recalls) if recalls else None,
         "correct_opening_trials": sum(track.opening_correct for track, _ in observations),
@@ -394,6 +409,9 @@ def make_report(directory: Path, expected: int, *, cold: bool = False) -> dict:
     failed_runs = sum(dispositions[trial_id] != 0 for trial_id in complete_statuses)
     measured_runs = sum(trial.measured for trial, _ in trials)
     tracks = {source: track_summary(trials, source, expected) for source in SOURCES}
+    late_feed = any(summary["authored_feed_late_trials"] for summary in tracks.values())
+    incomplete_feed_evidence = any(summary["incomplete_authored_feed_evidence_trials"] for summary in tracks.values())
+    withhold_timing = late_feed or incomplete_feed_evidence
     incomplete_tail_receipts = "invalid_tail_delivery_receipts" in problems or any(
         summary["missing_tail_delivery_receipt_trials"] or summary["invalid_tail_delivery_receipt_trials"]
         for summary in tracks.values()
@@ -430,6 +448,15 @@ def make_report(directory: Path, expected: int, *, cold: bool = False) -> dict:
                 gate_failures.add(f"{source}_{problem}")
         if summary["missing_authored_stage_timing_trials"]:
             gate_failures.add(f"{source}_missing_authored_stage_timing")
+        if summary["authored_feed_late_trials"]:
+            gate_failures.add(f"{source}_authored_feed_too_late")
+        if summary["incomplete_authored_feed_evidence_trials"]:
+            gate_failures.add(f"{source}_incomplete_authored_feed_evidence")
+        # Both sources use the same paced loop and controller. Keep the cohort
+        # intact instead of comparing timings from a subset of its repetitions.
+        if withhold_timing:
+            summary["controller_seconds_p95_nearest_rank"] = None
+            summary["authored_stage_p95_nearest_rank"] = dict.fromkeys(Stages._fields)
         p95 = summary["controller_seconds_p95_nearest_rank"]
         if p95 is not None and p95 >= CONTROLLER_LIMIT_SECONDS:
             gate_failures.add(f"{source}_controller_p95_limit")
@@ -442,7 +469,9 @@ def make_report(directory: Path, expected: int, *, cold: bool = False) -> dict:
         "test_executable_sha256": identity[0] if identity else None,
         "fixture_mode": identity[1] if identity else None,
         "requests_metal_during_replay": identity[2] if identity else None,
-        "diagnostic_only": expected < EXPECTED_TRIALS or rendered or incomplete_tail_receipts,
+        "diagnostic_only": expected < EXPECTED_TRIALS or rendered or incomplete_tail_receipts or withhold_timing,
+        "timing_aggregates_withheld_for_late_feed": late_feed,
+        "timing_aggregates_withheld_for_incomplete_feed_evidence": incomplete_feed_evidence,
         "private_queue_and_absent_quality_model": {
             "trials_with_500_pending_and_no_changes": backlog_trials,
             "pending_fixtures_are_metadata_only": True,
