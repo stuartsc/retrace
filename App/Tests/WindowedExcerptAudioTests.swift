@@ -180,60 +180,78 @@ final class WindowedExcerptAudioTests: XCTestCase {
     }
 
     func testAutomaticQualitySubstitutionRequiresTheCorrectLiveExcerptWindow() async throws {
-        for aligned in [true, false] {
-            try await reviewSubstitution(aligned: aligned, contextual: false)
+        for evidence in [ExcerptEvidence.aligned, .disjoint] {
+            try await reviewExcerpt(evidence: evidence, contextual: false)
         }
     }
 
     func testAutomaticContextSubstitutionAfterQualityDisagreementRequiresTheCorrectLiveExcerptWindow() async throws {
-        for aligned in [true, false] {
-            try await reviewSubstitution(aligned: aligned, contextual: true)
+        for evidence in [ExcerptEvidence.aligned, .disjoint] {
+            try await reviewExcerpt(evidence: evidence, contextual: true)
         }
     }
 
-    private func reviewSubstitution(aligned: Bool, contextual: Bool) async throws {
-        let root = try temporaryRoot()
-        let store = try await Store(root)
-        let liveReader = LiveAudioContextReader(database: store.database)
-        addTeardownBlock {
-            await liveReader.close()
-            try await store.close()
-            try FileManager.default.removeItem(at: root)
+    func testReopenedExcerptKeepsOriginalWordsInQualityAndContextReviews() async throws {
+        for evidence in [ExcerptEvidence.reopenedAligned, .reopenedDisjoint] {
+            for contextual in [false, true] {
+                try await reviewExcerpt(evidence: evidence, contextual: contextual)
+            }
         }
+    }
+
+    func testReopenedExcerptCanRecoverAnAdditionWithoutChangingSavedWords() async throws {
+        try await reviewExcerpt(evidence: .reopenedAligned, contextual: false, addition: true)
+    }
+
+    private enum ExcerptEvidence {
+        case aligned, disjoint, reopenedAligned, reopenedDisjoint
+        var reopened: Bool { self == .reopenedAligned || self == .reopenedDisjoint }
+        var disjointWindow: Bool { self == .disjoint || self == .reopenedDisjoint }
+    }
+
+    private func reviewExcerpt(evidence: ExcerptEvidence, contextual: Bool, addition: Bool = false) async throws {
+        let root = try temporaryRoot()
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let initialStore = try await Store(root)
+        addTeardownBlock { try await initialStore.close() }
 
         let saved = "We left the velvet jacket inside the cupboard."
-        let corrected = "We left the yellow jacket inside the cupboard."
+        let candidate = addition ? "We left the velvet jacket inside the cupboard upstairs."
+                                 : "We left the yellow jacket inside the cupboard."
         let rejected = "We never left the velvet jacket inside the cupboard."
+        let shouldPromote = evidence == .aligned || addition
+        let scenario = "\(evidence), contextual=\(contextual), addition=\(addition)"
         // Every unchanged word fits its own incoming window in both cases.
         // "yellow" is timed to 3.10–3.38 s. Only the saved word's enclosing
         // 1.2-second window moves, from 2.70–3.90 s to 1.20–2.40 s.
-        let changedWindow: Range<Int64> = aligned ? 43_200..<62_400 : 19_200..<38_400
+        let changedWindow: Range<Int64> = evidence.disjointWindow ? 19_200..<38_400 : 43_200..<62_400
         let fragments: [(samples: Range<Int64>, text: String)] = [
             (0..<19_200, "We left the"), (changedWindow, "velvet"), (62_400..<81_600, "jacket inside the cupboard.")
         ]
         let timing = [0.22..<0.38, 0.44..<0.63, 0.69..<0.83, 3.10..<3.38,
-                      3.98..<4.17, 4.22..<4.43, 4.48..<4.62, 4.68..<4.98]
-        let item = try await store.write(source: .microphone, frequency: 440, draft: saved,
-                                         liveFragments: fragments, frameCount: 83_200)
+                      3.98..<4.17, 4.22..<4.43, 4.48..<4.62, 4.68..<4.98] + (addition ? [5.02..<5.17] : [])
+        let item = try await initialStore.write(source: .microphone, frequency: 440, draft: saved,
+                                                liveFragments: fragments, frameCount: 83_200)
         let recording = item.receipt
-        let manifest = try await store.markers.audioManifest(relativePath: recording.relativePath)
+        let registered = try await initialStore.markers.audioManifest(relativePath: recording.relativePath)
+        let manifest = try XCTUnwrap(registered)
         let original = try Data(contentsOf: recording.fileURL)
         let expectedPCM = try ExactAudioDecoder.decode(aac: original, expectedFrames: recording.frameCount)
         let expectedWindows = fragments.flatMap { fragment in
             Array(repeating: fragment.samples, count: fragment.text.split(separator: " ").count)
         }
-        XCTAssertEqual(store.queries.excerptWindows(rowID: recording.rawBatchID, manifest: try XCTUnwrap(manifest),
-                                                     saved: saved), expectedWindows)
+        XCTAssertEqual(initialStore.queries.excerptWindows(rowID: recording.rawBatchID, manifest: manifest,
+                                                            saved: saved), expectedWindows)
 
         let writer = AudioSegmentWriter(storageRoot: root)
         let privacy = AudioPrivacyOutput()
         let completed = expectation(description: "The first full reading kept the live excerpt for review")
         let first = QualityFixtureModel(text: rejected, architecture: .small) {}
-        let manager = AudioProcessingManager(transcriptionService: first, transcriptionQueries: store.queries,
+        let manager = AudioProcessingManager(transcriptionService: first, transcriptionQueries: initialStore.queries,
             audioWriter: writer, governor: LimitedQualityPermits(released: completed))
         await manager.setWindowedQualityReader(.init(privacyPermit: { try privacy.permit() }) { batch in
-            try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
-                                                       markers: store.markers, media: store.media)
+            try await WindowedExcerptAudio.readQuality(batch, storeID: initialStore.storeID, queries: initialStore.queries,
+                                                       markers: initialStore.markers, media: initialStore.media)
         })
         await manager.setStandaloneExcerptReviewAvailability { true }
         let input = AsyncStream<CapturedAudio>.makeStream()
@@ -242,20 +260,37 @@ final class WindowedExcerptAudioTests: XCTestCase {
         input.continuation.finish()
         await worker.value
 
-        let before = try await store.queries.getContextEntry(id: recording.rawBatchID)
+        let before = try await initialStore.queries.getContextEntry(id: recording.rawBatchID)
         XCTAssertEqual(before?.text, saved)
         XCTAssertEqual(before?.transcriptStatus, "needs_review")
         XCTAssertEqual(before?.qualityFlags, AudioPreparationMetadata.reviewedWindowedExcerpt)
         let firstInputs = await first.inputs
         XCTAssertEqual(firstInputs, [expectedPCM])
 
+        let store: Store
+        if evidence.reopened {
+            try await initialStore.close()
+            let reopened = try await Store(root)
+            addTeardownBlock { try await reopened.close() }
+            store = reopened
+            let restoredManifest = try await store.markers.audioManifest(relativePath: recording.relativePath)
+            let restored = try await store.queries.getContextEntry(id: recording.rawBatchID)
+            XCTAssertEqual(restoredManifest, manifest)
+            XCTAssertEqual(restored, before)
+            XCTAssertNil(store.queries.excerptWindows(rowID: recording.rawBatchID,
+                                                       manifest: try XCTUnwrap(restoredManifest), saved: saved))
+        } else {
+            store = initialStore
+        }
+        let liveReader = LiveAudioContextReader(database: store.database)
+        addTeardownBlock { await liveReader.close() }
         let mediaReader = AudioRefinementMediaReader(privacyPermit: { try privacy.permit() }) { path, source in
             guard let manifest = try await store.markers.audioManifest(relativePath: path),
                   manifest.source == source else { throw MarkerAudioMediaError.invalidMedia }
             return (manifest, try await store.media.verifiedBytes(for: manifest))
         }
         let since = recording.startTimestamp.addingTimeInterval(-1)
-        let qualityModel = QualityFixtureModel(text: contextual ? rejected : corrected, response: .timed,
+        let qualityModel = QualityFixtureModel(text: contextual ? rejected : candidate, response: .timed,
                                                architecture: .largeV3Turbo, timing: contextual ? nil : timing) {}
         let quality = AudioRefinementManager(transcriptionService: qualityModel, transcriptionQueries: store.queries,
             audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: { liveReader })
@@ -264,8 +299,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
         XCTAssertEqual(qualityInputs, [expectedPCM])
         XCTAssertEqual(second.attemptedCount, 1)
         XCTAssertEqual(second.failedCount, 0)
-        XCTAssertEqual(second.refinedCount, !contextual && aligned ? 1 : 0, "aligned=\(aligned)")
-        XCTAssertEqual(second.keptCount, contextual || !aligned ? 1 : 0, "aligned=\(aligned)")
+        XCTAssertEqual(second.refinedCount, !contextual && shouldPromote ? 1 : 0, scenario)
+        XCTAssertEqual(second.keptCount, contextual || !shouldPromote ? 1 : 0, scenario)
 
         if contextual {
             let kept = try await store.queries.getContextEntry(id: recording.rawBatchID)
@@ -279,7 +314,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             _ = try await store.queries.insertTranscription(sessionID: nil, text: neighbour, startTime: neighbourStart,
                 endTime: neighbourStart.addingTimeInterval(1), source: recording.source, confidence: nil, words: [],
                 audioPath: neighbouringAudio.filePath, batchAudioPath: neighbouringAudio.filePath)
-            let contextModel = QualityFixtureModel(text: corrected, response: .timed, architecture: .largeV3Turbo,
+            let contextModel = QualityFixtureModel(text: candidate, response: .timed, architecture: .largeV3Turbo,
                                                    timing: timing, expectedPrompt: neighbour) {}
             let context = AudioContextualRefinementManager(transcriptionService: contextModel,
                 transcriptionQueries: store.queries, audioWriter: writer, storageRoot: root, mediaReader: mediaReader,
@@ -292,16 +327,18 @@ final class WindowedExcerptAudioTests: XCTestCase {
             XCTAssertEqual(contextInputs, [expectedPCM])
             XCTAssertEqual(third.attemptedCount, 1)
             XCTAssertEqual(third.failedCount, 0)
-            XCTAssertEqual(third.refinedCount, aligned ? 1 : 0, "aligned=\(aligned)")
-            XCTAssertEqual(third.keptCount, aligned ? 0 : 1, "aligned=\(aligned)")
+            XCTAssertEqual(third.refinedCount, shouldPromote ? 1 : 0, scenario)
+            XCTAssertEqual(third.keptCount, shouldPromote ? 0 : 1, scenario)
         }
 
         let hits = try await store.queries.searchTranscriptions(query: "cupboard")
-        XCTAssertEqual(hits.map(\.text), [aligned ? corrected : saved], "aligned=\(aligned), contextual=\(contextual)")
-        XCTAssertEqual(hits.map(\.transcriptionPass), [aligned ? (contextual ? 3 : 2) : 1])
+        XCTAssertEqual(hits.map(\.text), [shouldPromote ? candidate : saved], scenario)
+        XCTAssertEqual(hits.map(\.transcriptionPass), [shouldPromote ? (contextual ? 3 : 2) : 1])
         XCTAssertEqual(hits.map(\.audioPath), [recording.relativePath])
-        let other = try await store.queries.searchTranscriptions(query: aligned ? "velvet" : "yellow")
-        XCTAssertTrue(other.isEmpty)
+        let newWord = try await store.queries.searchTranscriptions(query: addition ? "upstairs" : "yellow")
+        let savedWord = try await store.queries.searchTranscriptions(query: "velvet")
+        XCTAssertEqual(newWord, shouldPromote ? hits : [])
+        XCTAssertEqual(savedWord, shouldPromote && !addition ? [] : hits)
         let retained = try await store.queries.getRetainedFirstPassEntry(id: recording.rawBatchID)
         XCTAssertEqual(retained?.text, saved)
         XCTAssertEqual(try Data(contentsOf: recording.fileURL), original)

@@ -343,8 +343,8 @@ public struct TranscriptRevisionQuality: Sendable {
 
     /// An AAC may contain two almost identical phrases. Where Live still
     /// knows which fragment supplied each word, do not move an edit to the
-    /// other occurrence. Without those windows (e.g. after restart), the
-    /// ordinary recording checks apply and no new evidence is inferred.
+    /// other occurrence. Without those windows (e.g. after restart), a
+    /// later reading must keep all the saved excerpt words in order.
     private struct ExcerptPosition {
         let windows: [Range<Double>]
         let words: [TranscriptionWord]
@@ -464,6 +464,12 @@ public struct TranscriptRevisionQuality: Sendable {
                   position.supports(saved: saved, old: old, new: new, pairs: pairs) else {
                 return verdict(false, .unsupported)
             }
+        } else if timing == .timedExcerpt && matched < oldCount {
+            // A restart or eviction can leave us with the original file but
+            // no position for its preview. Even two readers of the whole file
+            // cannot place a replacement then. Keep additions eligible if the
+            // original words survive in order, subject to the checks below.
+            return verdict(false, .unsupported)
         }
         if matched == oldCount && matched == newCount { return verdict(true, .equivalent) }
         if let confidence, !confidence.isFinite || confidence > 1 || confidence < 0.65 {
