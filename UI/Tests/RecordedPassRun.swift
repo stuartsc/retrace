@@ -86,6 +86,7 @@ struct RecordedPassRun: Sendable {
         }
         var cursor = 0, awaiting = 0
         var saved: [SavedReading] = []
+        var answerDigests = Data()
         var pending: [Int: [ReplayRequest]] = [:]
         var previous: String?
         for index in 0..<24 {
@@ -118,6 +119,9 @@ struct RecordedPassRun: Sendable {
                     break
                 }
                 guard let row = await reader.saved else { throw ReplayError.missingStage }
+                let consumed = await reader.answerDigests
+                guard consumed.count == 32 * row.modelCalls else { throw ReplayError.changedRequest }
+                answerDigests.append(consumed)
                 saved.append(row)
                 if row.stage == 1, row.kept == 1, !row.words.isEmpty { previous = row.words }
             }
@@ -136,6 +140,8 @@ struct RecordedPassRun: Sendable {
         guard saved.count == (withPreview ? 96 : 72) else { throw ReplayError.missingStage }
         let resultBytes = try JSONEncoder().encode(saved)
         try publish(resultBytes, to: exchange)
+        // Bind the comparison to the exact answers we decoded, in (clip, stage, call) order.
+        print("PUBLIC_ANSWERS count=\(answerDigests.count / 32) sha256=\(digest(answerDigests))")
         print("CONVERSATION_PROJECTION stages=\(saved.count) sha256=\(digest(resultBytes))")
     }
 
@@ -252,6 +258,7 @@ private actor ReplayReader: TranscriptionProtocol {
     private(set) var pending: ReplayRequest?
     var waiting: Bool { pending != nil }
     private(set) var calls = 0
+    private(set) var answerDigests = Data()
     private(set) var saved: SavedReading?
     private var failure = false
 
@@ -299,11 +306,13 @@ private actor ReplayReader: TranscriptionProtocol {
             pending = request
             throw CancellationError()
         }
-        let answer = try JSONDecoder().decode(ReplayAnswer.self, from: readBounded(file, limit: 131_072))
+        let bytes = try readBounded(file, limit: 131_072)
+        let answer = try JSONDecoder().decode(ReplayAnswer.self, from: bytes)
         guard answer.request == request, answer.modelSHA256 == requiredModel(stage),
               let coverage = TranscriptionWordTimingCoverage(rawValue: answer.coverage) else {
             throw ReplayError.changedRequest
         }
+        answerDigests.append(contentsOf: SHA256.hash(data: bytes))
         calls += 1
         failure = false
         return .init(text: answer.text, words: answer.words.map {

@@ -230,3 +230,38 @@ transcript can still have had several model calls. The four snapshots per
 clip measure saved words reaching Conversation. They cannot establish
 latency, actual screen paint, recognition under load or performance on a
 continuous stream of microphone input.
+
+### Compare each proposed reading with Conversation
+
+For a preview replay, keep the numbered answer files until this check
+finishes. The new test writes one `PUBLIC_ANSWERS` receipt after every
+expected stage completes. It hashes the concatenated binary SHA-256 digests
+of the bytes actually decoded, ordered by clip, stage and call. The
+comparison checks that receipt, the projected words, the supplied preview
+and the original holdout inventory before reporting counts.
+
+```sh
+python3 -B scripts/speech_accuracy/reading_choices.py \
+  --inventory "$ref/holdout.json" --results "$run/results.json" --log "$log" \
+  --preview-input "$run/previews.json" --preview-sha256 "$RETRACE_RECORDED_PREVIEW_SHA256" \
+  --answers-dir "$run"
+```
+
+Use `called_clips` to compare raw output and visible text on the same
+recordings. Both are scored against the human reference, compared with
+the words visible just before that stage. An empty answer counts as all
+deletions. The separate nonempty comparison excludes those answers. The
+all-clip view also counts unchanged text where the worker made no call.
+An improvement held back means the proposed words scored better while
+Conversation did not improve. A regression prevented means the proposed
+words scored worse and the visible words held steady or improved. These
+are end-to-end effects. Segmentation, filtering and the choice to save a
+revision can all affect the outcome.
+
+The receipt binds answers to this replay. Keep the separately verified
+model-run logs, model hashes and test executable to establish where those
+answers came from. Timing coverage describes the model's declaration,
+checked for structural consistency. It does not establish that the word
+really occurred at that instant. Earlier logs without this receipt and
+stages with several calls cannot support this comparison. The existing
+`saved_sentences.py` report remains available for those runs.
