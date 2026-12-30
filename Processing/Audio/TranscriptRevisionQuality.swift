@@ -19,9 +19,9 @@ public struct TranscriptRevisionQuality: Sendable {
     // at the outside of a partial, but never substituted inside it.
     private static let recoverableDays: Set<String> = ["yesterday", "tonight"]
     private static let relativeDays = recoverableDays.union(["today", "tomorrow"])
-    private static let days = relativeDays.union([
+    private static let weekdays: Set<String> = [
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
-    ])
+    ]
     private static let critical: Set<String> = Set([
         "yes", "no", "not", "without", "never", "neither", "nor", "none", "nothing", "cannot",
         "dont", "doesnt", "didnt", "cant", "couldnt", "wont", "wouldnt", "shouldnt", "isnt", "arent",
@@ -36,8 +36,8 @@ public struct TranscriptRevisionQuality: Sendable {
         "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand",
         "million", "billion", "trillion", "plus", "minus", "percent", "dollars", "cents", "am", "pm",
         "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
-        "november", "december"
-    ]).union(days)
+        "november", "december", "today", "tomorrow"
+    ]).union(weekdays)
 
     // These words can also receive content-word tags. Keep common function
     // words, quantifiers and currency units out of the narrow exception.
@@ -408,28 +408,37 @@ public struct TranscriptRevisionQuality: Sendable {
         // Check the tail itself even when an opening word was also recovered.
         // Hold an isolated change of day until there is a continuation. A
         // separate question or answer can legitimately consist of just a day.
-        if excerpt, matched == oldCount, last.1 == newCount - 2,
+        if matched == oldCount, last.1 == newCount - 2,
            let previous = old.last?.value, let addition = new.last?.value,
            relativeDays.contains(previous), relativeDays.contains(addition), previous != addition {
             let end = candidate.split(whereSeparator: \.isWhitespace).suffix(2)
             let question = end.first?.last == "?" ||
                 (end.first?.last == "." && end.last?.last == "?")
-            if !question { return verdict(false, .protectedTerm) }
+            if !excerpt || !question { return verdict(false, .protectedTerm) }
         }
         let unchanged = Set(pairs.map { $0.1 })
         let retained = Set(pairs.map { $0.0 })
-        guard unmatchedProtectedTerms(old, in: saved, matched: retained).isEmpty else {
+        guard unmatchedProtectedTerms(old, in: saved, matched: retained).isEmpty,
+              !old.indices.contains(where: { !retained.contains($0) && recoverableDays.contains(old[$0].value) }) else {
             return verdict(false, .protectedTerm)
         }
+        // Count only additions. A day in the saved sentence need not prevent
+        // recovering another in the next sentence. The independent dual-crop
+        // append path keeps its own evidence rules.
+        let addedDays = new.indices.filter { !unchanged.contains($0) && recoverableDays.contains(new[$0].value) }
+        for index in addedDays {
+            guard index < first.1 || index > last.1,
+                  excerpt || (excerptStart != nil && addedDays.count == 1) else {
+                return verdict(false, .protectedTerm)
+            }
+            if first.1 == 1, index == 0,
+               old.contains(where: { relativeDays.contains($0.value) || weekdays.contains($0.value) }) {
+                return verdict(false, .protectedTerm)
+            }
+        }
         let recoveringPrefix = !excerpt && (excerptStart ?? 0) > 0
-        // Allow one unopposed day outside the intact words of a partial.
-        // Later passes must still prove unique placement, complete timing
-        // and strong evidence for every word of the longer reading below.
-        let oneDay = new.lazy.filter { days.contains($0.value) }.prefix(2).count == 1
         for index in unmatchedProtectedTerms(new, in: candidate, matched: unchanged,
                                              recoveringPrefix: recoveringPrefix) {
-            if (excerpt || excerptStart != nil), oneDay, recoverableDays.contains(new[index].value),
-               index < first.1 || index > last.1 { continue }
             guard excerpt, index > last.1 || index < first.1 else { return verdict(false, .protectedTerm) }
             if index < first.1, first.1 - index <= 2,
                critical.contains(new[index].value) || isNegativeContraction(new[index].value) {
