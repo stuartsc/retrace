@@ -4,6 +4,7 @@ import Database
 import Foundation
 import Processing
 import Shared
+import Storage
 import XCTest
 
 // Opt-in, public speech only. Each case is a separate recording and database.
@@ -17,6 +18,33 @@ struct RecordedPassRun: Sendable {
     let root: URL
     let earlier: String?
     let preview: Preview?
+
+    // Even an identical waveform can have a different AAC container on
+    // each run. A paired test can freeze the original file in the private
+    // public-speech exchange, then replay that exact file on both builds.
+    func pairedAudio(_ encoded: Data) throws -> Data {
+        guard let mode = ProcessInfo.processInfo.environment["RETRACE_RECORDED_PAIRED_AAC"] else { return encoded }
+        guard preview != nil else { throw ReplayError.input }
+        let file = try replayDirectory().appendingPathComponent("public-\(index).m4a")
+        return try Self.pairedAudio(encoded, file: file, mode: mode)
+    }
+
+    static func pairedAudio(_ encoded: Data, file: URL, mode: String) throws -> Data {
+        let limit = 1_048_576
+        guard !encoded.isEmpty, encoded.count <= limit, mode == "freeze" || mode == "reuse" else {
+            throw ReplayError.input
+        }
+        let decoded = try AudioFileDecoder.decodeVerified(encoded, expectedFrames: 240_000)
+        if mode == "freeze" {
+            try encoded.write(to: file, options: .withoutOverwriting)
+            guard try readBounded(file, limit: limit) == encoded else { throw ReplayError.input }
+            return encoded
+        }
+        let frozen = try readBounded(file, limit: limit)
+        let original = try AudioFileDecoder.decodeVerified(frozen, expectedFrames: 240_000)
+        guard decoded.data == original.data else { throw ReplayError.changedRequest }
+        return frozen
+    }
 
     // A previously observed short-window answer. Replaying the save is
     // distinct from timing the recogniser or requesting a new answer.

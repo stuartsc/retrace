@@ -265,3 +265,49 @@ checked for structural consistency. It does not establish that the word
 really occurred at that instant. Earlier logs without this receipt and
 stages with several calls cannot support this comparison. The existing
 `saved_sentences.py` report remains available for those runs.
+
+### Check paired saved readings before release
+
+Use the preview replay above once all expected answers are available.
+Build each policy with the same replay harness. For the baseline set
+`RETRACE_RECORDED_PAIRED_AAC=freeze` in its test process. The test saves
+one `public-<index>.m4a` per clip in its private exchange directory and
+refuses overwrites. Copy just these 24 files alongside the candidate's
+inputs in a fresh directory and set `RETRACE_RECORDED_PAIRED_AAC=reuse`
+in the candidate process. Leave the variable unset for ordinary runs.
+
+The candidate encodes the same synthetic recording again and requires all
+240,000 decoded samples to match the baseline. It registers the exact
+baseline bytes before inserting any recording, then checks them at every
+stage. This keeps container metadata out of the comparison without
+weakening the playback check. A missing file or different waveform fails
+the replay. Use these options only for the pinned public clips.
+
+Keep the baseline and candidate replays in separate private directories, each
+with its own `results.json` and `direct.log`. Use one set of numbered answers,
+the same pinned inventory and the same independently measured preview.
+
+```sh
+python3 -B scripts/speech_accuracy/compare_saved_readings.py \
+  --inventory "$ref/holdout.json" --preview-input "$preview" \
+  --preview-sha256 "$RETRACE_RECORDED_PREVIEW_SHA256" --answers-dir "$answers" \
+  --baseline "$baseline" --candidate "$candidate"
+```
+
+The checker verifies both replay and answer receipts, pairs the AAC digests
+for every clip and requires both replays to attempt the first two stages
+with one model call per clip at each stage. The baseline must make at least
+one third-stage model call. The candidate can omit a third-stage review or
+call when that clip has fewer errors than the baseline by stage two. Any
+additional third-stage attempt or call fails coverage. The report counts
+permitted omissions and scores the text still visible in stage three.
+
+The JSON contains clip indices, counts, scores and digests. Each stage compares
+the candidate with the same baseline stage and with the candidate's previous
+visible text, starting from the preview. Exit 1 means at least one clip gained
+errors, lost a correct word or negation, or newly broke its opening word.
+These losses can fail the check even when overall word error rate improves.
+Exit 2 means the inputs or coverage did not support a paired comparison.
+Exit 0 distinguishes an improvement over baseline from an equal clean
+diagnostic. This gate covers fixed public replay clips only. Installed audio
+performance and release acceptance need their own verification.

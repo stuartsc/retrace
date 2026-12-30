@@ -83,6 +83,30 @@ final class RecordedSentenceReplayTests: XCTestCase {
                                                        mediaIsCurrent: { true }) else { throw IntegrityError.source }
     }
 
+    func testPairedRecordingRequiresIdenticalSamplesAndPreservesOriginal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("paired-audio-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let file = root.appendingPathComponent("public-0.m4a")
+        func encode(_ value: Int16, seconds: TimeInterval) async throws -> Data {
+            let pcm = [Int16](repeating: value, count: 240_000).withUnsafeBytes { Data($0) }
+            let result = try await writer.writeFullBatch(audioData: pcm,
+                timestamp: Date(timeIntervalSince1970: 1_800_000_000 + seconds), source: .microphone)
+            return try Data(contentsOf: root.appendingPathComponent(result.filePath))
+        }
+        let first = try await encode(0, seconds: 0)
+        let same = try await encode(0, seconds: 20)
+        let changed = try await encode(8_000, seconds: 40)
+        XCTAssertThrowsError(try RecordedPassRun.pairedAudio(first, file: file, mode: "reuse"))
+        XCTAssertEqual(try RecordedPassRun.pairedAudio(first, file: file, mode: "freeze"), first)
+        XCTAssertThrowsError(try RecordedPassRun.pairedAudio(changed, file: file, mode: "freeze"))
+        XCTAssertThrowsError(try RecordedPassRun.pairedAudio(changed, file: file, mode: "reuse"))
+        XCTAssertEqual(try RecordedPassRun.pairedAudio(same, file: file, mode: "reuse"), first)
+        XCTAssertEqual(try Data(contentsOf: file), first)
+    }
+
     private func replay(_ job: RecordedPassRun) async throws {
         // The live excerpt ledger compares the source clock with Date() and
         // expires old windows. Replay an immediately completed recording,
@@ -107,15 +131,21 @@ final class RecordedSentenceReplayTests: XCTestCase {
         let encoded = try await writer.writeFullBatch(audioData: job.pcm, timestamp: start, source: .microphone)
         let path = encoded.filePath
         let file = job.root.appendingPathComponent(path)
-        let bytes = try Data(contentsOf: file)
+        let fresh = try Data(contentsOf: file)
+        let bytes = try job.pairedAudio(fresh)
+        if fresh != bytes {
+            // The file is in this test's new temporary root. Install the
+            // matched container before any DB, digest or playback reference.
+            try bytes.write(to: file, options: .atomic)
+        }
         let end = start.addingTimeInterval(15)
         let rawID = try await queries.insertRawBatch(startTime: start, endTime: end, source: .microphone,
-            audioPath: path, audioSize: encoded.fileSize)
+            audioPath: path, audioSize: Int64(bytes.count))
         let storeID = try RecallSQL.nativeStore(db)
         let markers = TimelineMarkerService(storageRoot: job.root, nativeStoreID: { storeID })
         let media = MarkerAudioMediaService(storageRoot: job.root, markers: markers, nativeStoreID: { storeID })
         let receipt = PersistedAudioBatchReceipt(rawBatchID: rawID, relativePath: path, fileURL: file,
-            fileSize: encoded.fileSize, frameCount: frameCount, sampleRate: 16_000, channels: 1, source: .microphone,
+            fileSize: Int64(bytes.count), frameCount: frameCount, sampleRate: 16_000, channels: 1, source: .microphone,
             startTimestamp: start, endTimestamp: end, sourceRanges: [
                 .init(source: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
                     sampleCount: frameCount, sampleRate: 16_000, approximateOrigin: start), batchStartSample: 0)
