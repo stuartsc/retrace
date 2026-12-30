@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import struct
 import time
 from uuid import UUID
 
@@ -20,6 +21,13 @@ MAX_ID = 2**63 - 1
 MAX_ROWS = 512
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 APPLE_EPOCH = 978_307_200
+RECOVERY_PATH = re.compile(
+    r"(?:audio/[0-9]{4}/[0-9]{2}/[0-9]{2}/)?"
+    r"batch_([1-9][0-9]{0,18})_(microphone|system)_"
+    r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}_recovery\.wav"
+)
+RECOVERY_HEADER = struct.Struct("<4sI4s4sIHHIIHH4sI4sI")
+MAX_RECOVERY_PCM_BYTES = 960_000 * 2
 
 
 class AuditError(ValueError):
@@ -33,6 +41,9 @@ class Track:
     referencedPaths: int = 0
     regularFiles: int = 0
     allocatedBytes: int = 0
+    aacAllocatedBytes: int = 0
+    recoveryPCMFiles: int = 0
+    recoveryPCMAllocatedBytes: int = 0
     multipleCaptureReferences: int = 0
     missingOrUnsafeFiles: int = 0
     pathsWithoutManifest: int = 0
@@ -121,10 +132,29 @@ def media_parts(value):
     return parts
 
 
-def media_stat(root_fd, path):
-    parts = media_parts(path)
-    if not parts:
+def recovery_source(path):
+    if isinstance(path, str) and len(path) <= 160:
+        match = RECOVERY_PATH.fullmatch(path)
+        if match and int(match[1]) <= MAX_ID:
+            return match[2]
+    return None
+
+
+def recovery_frames(fd, size):
+    """Match Storage/Audio/RecordingPCM.swift without reading the samples."""
+    pcm_bytes = size - RECOVERY_HEADER.size
+    if not 2 <= pcm_bytes <= MAX_RECOVERY_PCM_BYTES or pcm_bytes % 2:
         return None
+    expected = RECOVERY_HEADER.pack(
+        b"RIFF", size - 8, b"WAVE", b"fmt ", 16, 1, 1, 16_000, 32_000, 2, 16,
+        b"RTp1", 0, b"data", pcm_bytes,
+    )
+    if os.pread(fd, RECOVERY_HEADER.size, 0) == expected:
+        return pcm_bytes // 2
+    return None
+
+
+def media_stat(root_fd, parts, recovery):
     with ExitStack() as stack:
         parent = root_fd
         try:
@@ -132,9 +162,33 @@ def media_stat(root_fd, path):
                 parent = os.open(component, DIR_FLAGS, dir_fd=parent)
                 stack.callback(os.close, parent)
             info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-            return info if stat.S_ISREG(info.st_mode) else None
+            if not stat.S_ISREG(info.st_mode):
+                return None, None
+            if not recovery:
+                return info, None
+            if info.st_nlink != 1:
+                return None, None
+            fd = os.open(
+                parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+            )
+            stack.callback(os.close, fd)
+            opened = os.fstat(fd)
+            if (
+                not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+            ):
+                return None, None
+            frames = recovery_frames(fd, opened.st_size)
+            checked = os.fstat(fd)
+            if (
+                frames is None
+                or (checked.st_size, checked.st_mtime_ns, checked.st_ctime_ns, checked.st_nlink)
+                != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns, opened.st_nlink)
+            ):
+                return None, None
+            return checked, frames
         except OSError:
-            return None
+            return None, None
 
 
 def manifest(db, path, native):
@@ -306,7 +360,7 @@ def audit(root: Path, limit: int = 128, before: int = MAX_ID) -> dict:
                     f"SELECT row_id,path,digest,extent_shared,staging_allocated,free_change FROM retrace_verified_blank WHERE row_id IN ({marks})",
                     keys,
                 ):
-                    if shared is None or allocated is None:
+                    if recovery_source(path) or shared is None or allocated is None:
                         continue
                     integer(shared, 0, 1)
                     integer(allocated, 0, MAX_ID)
@@ -334,6 +388,7 @@ def summarise(root_fd, ctx, native, rows, limit, deadline, retirements):
     newest_observation = {}
     row_sources = {row[0]: row[1] for row in rows[:limit]}
     refs = defaultdict(list)
+    media = {}
     unsafe = other = 0
     for _, source, audio, batch in rows[:limit]:
         if source in tracks:
@@ -342,8 +397,11 @@ def summarise(root_fd, ctx, native, rows, limit, deadline, retirements):
         else:
             other += 1
         for path in {audio, batch} - {None, ""}:
-            if media_parts(path):
+            recovery = recovery_source(path)
+            parts = path.split("/") if recovery else media_parts(path)
+            if parts:
                 refs[path].append(source)
+                media[path] = (parts, recovery)
             else:
                 unsafe += 1
     groups = {source: defaultdict(list) for source in TRACKS}
@@ -355,21 +413,27 @@ def summarise(root_fd, ctx, native, rows, limit, deadline, retirements):
     for path in refs:
         if time.monotonic() > deadline:
             raise AuditError("snapshot_read_budget_exhausted")
-        info = infos[path] = media_stat(root_fd, path)
+        info, _ = infos[path] = media_stat(root_fd, *media[path])
         if info:
             aliases[info.st_dev, info.st_ino] += 1
     for path, references in refs.items():
         if time.monotonic() > deadline:
             raise AuditError("snapshot_read_budget_exhausted")
-        info = infos[path]
+        info, recovery_frame_count = infos[path]
+        _, recovery = media[path]
         try:
             proof = manifest(ctx, path, native)
         except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
             invalid += 1
             proof = None
         sources = set(references)
+        if recovery:
+            sources.add(recovery)
         if proof:
             sources.add(proof[0])
+            if recovery and proof[1] != recovery_frame_count:
+                invalid += 1
+                proof = None
         if (
             len(sources) != 1
             or references[0] not in tracks
@@ -377,7 +441,7 @@ def summarise(root_fd, ctx, native, rows, limit, deadline, retirements):
         ):
             ambiguous += 1
             if info:
-                unassigned[info.st_dev, info.st_ino] = info.st_blocks * 512
+                unassigned[info.st_dev, info.st_ino] = (info.st_blocks * 512, recovery)
             continue
         name = references[0]
         track = tracks[name]
@@ -385,14 +449,20 @@ def summarise(root_fd, ctx, native, rows, limit, deadline, retirements):
         track.multipleCaptureReferences += len(references) > 1
         if info:
             track.regularFiles += 1
-            track.allocatedBytes += info.st_blocks * 512
+            allocated = info.st_blocks * 512
+            track.allocatedBytes += allocated
+            if recovery:
+                track.recoveryPCMFiles += 1
+                track.recoveryPCMAllocatedBytes += allocated
+            else:
+                track.aacAllocatedBytes += allocated
         else:
             track.missingOrUnsafeFiles += 1
         if proof is None:
             track.pathsWithoutManifest += 1
             continue
         _, frames, mapped, spans, all_zero, digest = proof
-        if all_zero:
+        if all_zero and not recovery:
             track.allChannelZeroCaptureFiles += 1
             receipt = retirements.get(path)
             if receipt:
@@ -428,7 +498,10 @@ def summarise(root_fd, ctx, native, rows, limit, deadline, retirements):
         "manifestStoreAvailable": ctx is not None,
         "tracks": {name: asdict(track) for name, track in tracks.items()},
         "unassignedPaths": ambiguous,
-        "unassignedAllocatedBytes": sum(unassigned.values()),
+        "unassignedAllocatedBytes": sum(allocated for allocated, _ in unassigned.values()),
+        "unassignedRecoveryPCMAllocatedBytes": sum(
+            allocated for allocated, recovery in unassigned.values() if recovery
+        ),
         "invalidPathReferences": unsafe,
         "invalidManifestPaths": invalid,
         "verifiedBlankEligibleBytes": 0,

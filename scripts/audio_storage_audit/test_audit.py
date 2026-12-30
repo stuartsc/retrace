@@ -18,6 +18,20 @@ def execute(path, sql, values=()):
         db.execute(sql, values)
 
 
+def recovery_name(source="microphone", timestamp="1800000000000"):
+    return f"batch_{timestamp}_{source}_12345678-1234-1234-1234-123456789abc_recovery.wav"
+
+
+def recovery_wav(samples, marker=b"RTp1\x00\x00\x00\x00"):
+    # The WAV fmt chunk is signed 16-bit little-endian, 16 kHz, mono.
+    chunks = (
+        b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+        b"\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00"
+        + marker + b"data" + len(samples).to_bytes(4, "little") + samples
+    )
+    return b"RIFF" + len(chunks).to_bytes(4, "little") + chunks
+
+
 class StorageAuditTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -142,6 +156,137 @@ class StorageAuditTests(unittest.TestCase):
         execute(self.db, "UPDATE retrace_verified_blank SET digest=? WHERE row_id=2", ("a" * 64,))
         with self.assertRaisesRegex(AuditError, "invalid_allocation_receipt"):
             audit(self.root)
+
+    def test_recovery_pcm_is_counted_separately_and_is_never_blank(self):
+        (self.root / "audio/2027/01/15").mkdir(parents=True)
+        pcm = self.record("microphone", "2027/01/15/" + recovery_name(), recovery_wav(bytes(64)))
+        self.reference("microphone", pcm)
+        self.add_manifest("microphone", pcm, 0, 32, zero=True)
+        aac = self.record("microphone", "private-legacy.aac")
+        flat = recovery_name("system")
+        (self.root / flat).write_bytes(recovery_wav(b"\x01\x00"))
+        self.reference("system", flat)
+        execute(self.db, "CREATE TABLE retrace_verified_blank(row_id INTEGER PRIMARY KEY,path,digest,extent_shared,staging_allocated,free_change)")
+        execute(self.db, "INSERT INTO retrace_verified_blank VALUES(1,?,?,1,4096,8192)", (pcm, "a" * 64))
+        before = self.receipt()
+
+        run = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).with_name("audit.py")),
+             "--snapshot-root", str(self.root)],
+            capture_output=True, text=True, check=True,
+        )
+        report = json.loads(run.stdout)
+        mic = report["tracks"]["microphone"]
+        pcm_allocation = (self.root / pcm).stat().st_blocks * 512
+        aac_allocation = (self.root / aac).stat().st_blocks * 512
+        self.assertGreater(pcm_allocation, 0)
+        self.assertEqual(mic["allocatedBytes"], pcm_allocation + aac_allocation)
+        self.assertEqual(mic["aacAllocatedBytes"], aac_allocation)
+        self.assertEqual(mic["recoveryPCMAllocatedBytes"], pcm_allocation)
+        self.assertEqual(mic["recoveryPCMFiles"], 1)
+        self.assertEqual(mic["multipleCaptureReferences"], 1)
+        self.assertEqual(mic["mappedFileFrames"], 32)
+        self.assertEqual(report["tracks"]["system"]["recoveryPCMFiles"], 1)
+        self.assertEqual(report["tracks"]["system"]["recoveryPCMAllocatedBytes"],
+                         (self.root / flat).stat().st_blocks * 512)
+        for field in ("allChannelZeroCaptureFiles", "allChannelZeroCaptureAllocatedBytes",
+                      "blankRetirementsMeasured", "blankStagingAllocatedBytesRetired",
+                      "blankVolumeObservations"):
+            self.assertEqual(mic[field], 0)
+        self.assertIsNone(mic["latestObservedVolumeFreeChange"])
+        self.assertEqual(report["verifiedBlankEligibleBytes"], 0)
+        self.assertEqual(run.stderr, "")
+        for private in (str(self.root), pcm, flat, self.native, self.continuity,
+                        "private", "probable_silence"):
+            self.assertNotIn(private, run.stdout)
+        self.assertEqual(before, self.receipt())
+
+    def test_only_canonical_recovery_names_and_headers_are_inventory_media(self):
+        good = recovery_wav(bytes(32))
+        malformed_names = (
+            "private.wav", recovery_name(timestamp="01"), recovery_name(timestamp="0"),
+            recovery_name(timestamp=str(2**63)), recovery_name("dictation"),
+            recovery_name().replace("789abc", "789ABC"),
+            "audio/2027/1/15/" + recovery_name(),
+            "audio/" + recovery_name(),
+        )
+        for name in malformed_names:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(good)
+            self.reference("microphone", name)
+
+        invalid_wavs = (
+            recovery_wav(bytes(32), marker=b""),  # Conventional PCM WAV, without RTp1.
+            good[:-2],
+            good + b"\x00\x00",
+            good[:24] + b"\x00\x00" + good[26:],  # Wrong sample rate.
+            recovery_wav(bytes(1)),
+            recovery_wav(bytes(1_920_002)),
+        )
+        for timestamp, data in enumerate(invalid_wavs, start=10):
+            name = recovery_name(timestamp=str(timestamp))
+            (self.root / name).write_bytes(data)
+            self.reference("microphone", name)
+
+        report = audit(self.root)
+        mic = report["tracks"]["microphone"]
+        self.assertEqual(report["invalidPathReferences"], len(malformed_names))
+        self.assertEqual(mic["missingOrUnsafeFiles"], len(invalid_wavs))
+        self.assertEqual(mic["recoveryPCMFiles"], 0)
+        self.assertEqual(mic["allocatedBytes"], 0)
+
+    def test_recovery_links_and_incompatible_metadata_cannot_add_track_proof(self):
+        pcm = recovery_name()
+        good = recovery_wav(bytes(32))
+        (self.root / pcm).write_bytes(good)
+        self.reference("system", pcm)
+        self.add_manifest("system", pcm, 0, 15)
+        report = audit(self.root)
+        self.assertEqual(report["unassignedPaths"], 1)
+        self.assertEqual(report["invalidManifestPaths"], 1)
+        self.assertEqual(report["unassignedRecoveryPCMAllocatedBytes"],
+                         (self.root / pcm).stat().st_blocks * 512)
+        self.assertEqual(report["tracks"]["system"]["mappedFileFrames"], 0)
+        self.assertEqual(report["tracks"]["system"]["recoveryPCMAllocatedBytes"], 0)
+
+        for timestamp, link in ((11, os.symlink), (12, os.link)):
+            name = recovery_name(timestamp=str(timestamp))
+            link(self.root / pcm, self.root / name)
+            self.reference("microphone", name)
+        fifo = recovery_name(timestamp="13")
+        os.mkfifo(self.root / fifo)
+        self.reference("microphone", fifo)
+        (self.root / "audio/2027/01").mkdir(parents=True)
+        (self.root / "audio/2027/01/15").symlink_to(self.root, target_is_directory=True)
+        self.reference("microphone", "audio/2027/01/15/" + pcm)
+        report = audit(self.root)
+        self.assertEqual(report["tracks"]["microphone"]["missingOrUnsafeFiles"], 4)
+        self.assertEqual(report["unassignedRecoveryPCMAllocatedBytes"], 0)
+
+    def test_invalid_recovery_frame_count_preserves_manifest_track_conflict(self):
+        pcm = recovery_name()
+        (self.root / pcm).write_bytes(recovery_wav(bytes(32)))
+        self.reference("microphone", pcm)
+        self.add_manifest("system", pcm, 0, 15)
+        allocation = (self.root / pcm).stat().st_blocks * 512
+
+        report = audit(self.root)
+        self.assertEqual(report["invalidManifestPaths"], 1)
+        self.assertEqual(report["unassignedPaths"], 1)
+        self.assertEqual(report["unassignedRecoveryPCMAllocatedBytes"], allocation)
+        for track in report["tracks"].values():
+            self.assertEqual(track["recoveryPCMAllocatedBytes"], 0)
+            self.assertEqual(track["mappedFileFrames"], 0)
+
+        execute(self.ctx, "DELETE FROM audio_media_ranges")
+        execute(self.ctx, "DELETE FROM audio_media_manifests")
+        self.add_manifest("microphone", pcm, 0, 15)
+        report = audit(self.root)
+        self.assertEqual(report["invalidManifestPaths"], 1)
+        self.assertEqual(report["unassignedPaths"], 0)
+        self.assertEqual(report["tracks"]["microphone"]["recoveryPCMAllocatedBytes"], allocation)
+        self.assertEqual(report["tracks"]["microphone"]["mappedFileFrames"], 0)
 
     def receipt(self):
         return {
