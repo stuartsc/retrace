@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.30.15"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.30.16"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "e0adec303876db73f126069bbe5e8c14f9c68d312aa2d764570c03468db74a59"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "940dc8d3ae11709fc98840b6b90a814a900ddef500ca1c348456b1b5ea432c85"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioPrivacyOutput.swift",
@@ -540,6 +540,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/Companion/CompanionSpeakerCatalog.swift",
     "App/Companion/CompanionTranscriptSelection.swift",
     "App/Companion/CompanionWire.swift",
+    "App/ConversationOverlapVerifier.swift",
     "App/DataAdapter.swift",
     "App/LiveAudioContextReader.swift",
     "App/LiveTranscriptionController.swift",
@@ -558,6 +559,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Capture/Audio/AudioCaptureSampleClock.swift",
     "Capture/Audio/MicrophoneAudioCapture.swift",
     "Database/Companion/CompanionDeliveryDatabase.swift",
+    "Database/Context/ContextDatabase.swift",
     "Database/Queries/AudioTranscriptionQueries.swift",
     "Database/Queries/ConversationAudioLineage.swift",
     "Processing/Audio/AudioBackfillManager.swift",
@@ -567,10 +569,12 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Processing/Audio/AudioSpeechActivityPolicy.swift",
     "Processing/Audio/AudioTranscriptQualityPolicy.swift",
     "Processing/Audio/ExcerptReadingAgreement.swift",
+    "Processing/Audio/NativeStreamingSpeechService.swift",
     "Processing/Audio/TranscriptRevisionQuality.swift",
     "Processing/Audio/WhisperCppTranscriptionService.swift",
     "Shared/Models/Audio.swift",
     "Shared/Models/CompanionContext.swift",
+    "Shared/Models/ConversationAudioAnchor.swift",
     "Shared/Models/ExactOCRRepair.swift",
     "Shared/Models/NativeFirstPass.swift",
     "Shared/Models/ResourceUsage.swift",
@@ -581,6 +585,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "UI/ViewModels/AppCoordinatorWrapper.swift",
     "UI/ViewModels/CompanionWorkspaceModel.swift",
     "UI/ViewModels/ConversationReading.swift",
+    "UI/ViewModels/ConversationRecordingOverlap.swift",
     "UI/ViewModels/LiveContextWorkspaceModel.swift",
     "UI/ViewModels/LiveTranscriptProjection.swift",
     "UI/Views/Audio/TranscriptContentView.swift",
@@ -589,16 +594,20 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift",
 }
 VERIFIED_TRANSCRIPTION_TESTS = {
+    "App/Tests/AuthoredSpellingBenchmark.swift",
     "App/Tests/AutomaticReviewBacklogTests.swift",
     "App/Tests/BackgroundProcessingGovernorTests.swift",
     "App/Tests/CompanionOfflineSpeakerPagingTests.swift",
     "App/Tests/CompanionTranscriptSelectionTests.swift",
     "App/Tests/CompanionWorkerReadinessTests.swift",
+    "App/Tests/ConversationOverlapVerifierTests.swift",
     "App/Tests/InstalledManualRefinementTests.swift",
     "App/Tests/LiveAudioContextReaderTests.swift",
     "App/Tests/LivePreviewDecoderSelectionTests.swift",
     "App/Tests/LiveTranscriptionControllerTests.swift",
+    "App/Tests/LiveTranscriptionNativeTests.swift",
     "App/Tests/LiveVideoWriterFailureTests.swift",
+    "App/Tests/LocalQualityReplayTests.swift",
     "App/Tests/LocalWindowedPreviewAdmissionTests.swift",
     "App/Tests/ProgressiveRecallSearchTests.swift",
     "App/Tests/RecognitionEchoFilterTests.swift",
@@ -614,6 +623,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "Database/Tests/AudioRepairPolicyTests.swift",
     "Database/Tests/AutomaticAudioSelectionTests.swift",
     "Database/Tests/PendingAudioCommitTests.swift",
+    "Database/Tests/SpokenMarkerPersistenceTests.swift",
     "Processing/Tests/AudioProcessingFreshnessTests.swift",
     "Processing/Tests/AudioProcessingGovernorTests.swift",
     "Processing/Tests/AudioRefinementSchedulingPolicyTests.swift",
@@ -626,8 +636,10 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "Processing/Tests/WhisperModelResidencyTests.swift",
     "Storage/Tests/AudioMediaReplacementTests.swift",
     "Storage/Tests/ExactAudioDecoderTests.swift",
+    "UI/Tests/ConversationReadingTests.swift",
     "UI/Tests/LiveContextNativeViewTests.swift",
     "UI/Tests/LiveContextScrollInteractionTests.swift",
+    "UI/Tests/LiveContextWorkspaceTests.swift",
     "UI/Tests/LiveTranscriptReadingViewTests.swift",
     "UI/Tests/ManualRefinementPresentationTests.swift",
     "UI/Tests/SearchQueryPreservationTests.swift",
