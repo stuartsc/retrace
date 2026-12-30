@@ -22,13 +22,18 @@ public struct AudioBatch: Sendable {
     /// Provenance was omitted because of malformed PCM/identity or the metadata bound.
     public let sourceMappingIncomplete: Bool
     public let privacySampleMap: AudioPrivacySampleMap?
+    /// Already delivered tap clocks, retained only through this write. A failed
+    /// encoder must be able to register safe audio after an earlier erasure.
+    let recoverySampleMap: AudioPrivacySampleMap?
     public let originalZeroCoverage: OriginalZeroAudioCoverage?
 
     public init(audioData: Data, source: AudioSource, startTimestamp: Date, endTimestamp: Date,
                 duration: TimeInterval, sampleRate: Int, channels: Int,
                 sourceRanges: [AudioBatchSourceRange] = [], sourceMappingIncomplete: Bool = false,
-                originalZeroCoverage: OriginalZeroAudioCoverage? = nil, privacySampleMap: AudioPrivacySampleMap? = nil) {
+                originalZeroCoverage: OriginalZeroAudioCoverage? = nil, privacySampleMap: AudioPrivacySampleMap? = nil,
+                recoverySampleMap: AudioPrivacySampleMap? = nil) {
         self.privacySampleMap = privacySampleMap
+        self.recoverySampleMap = recoverySampleMap ?? privacySampleMap
         self.originalZeroCoverage = originalZeroCoverage
         self.audioData = audioData; self.source = source
         self.startTimestamp = startTimestamp; self.endTimestamp = endTimestamp
@@ -106,7 +111,7 @@ public actor AudioBufferManager {
             if let identity = audio.sampleIdentity {
                 if canonical, identity.isValid, identity.sampleCount == Int64(audio.audioData.count / 2),
                    audio.source == source {
-                    if collectPrivacyClock, let anchor = audio.clockAnchor, let first = anchor.sampleContinuousNanos,
+                    if let anchor = audio.clockAnchor, let first = anchor.sampleContinuousNanos,
                        let uncertainty = anchor.uncertaintyNanos, privacyPackets.count < 4096 {
                         privacyPackets.append(.init(frame: Int64(data.count / 2), count: identity.sampleCount,
                                                     nanos: first, uncertainty: uncertainty))
@@ -137,10 +142,11 @@ public actor AudioBufferManager {
                mapped.count == 1, let range = mapped.first, range.batchStartSample == 0, range.source.sampleCount == Int64(data.count / 2) {
                 zero = OriginalZeroAudioCoverage(track: source, samples: range.source, originalFormat: format)
             }
-            let clock = collectPrivacyClock && !privacyPackets.isEmpty ? AudioPrivacyInstant.bootID.map { AudioPrivacySampleMap(boot: $0, packets: privacyPackets) } : nil
+            let clock = privacyPackets.isEmpty ? nil : AudioPrivacyInstant.bootID.map { AudioPrivacySampleMap(boot: $0, packets: privacyPackets) }
             let batch = AudioBatch(audioData: data, source: source, startTimestamp: start, endTimestamp: end ?? start,
                 duration: duration, sampleRate: rate, channels: channels, sourceRanges: mapped,
-                sourceMappingIncomplete: invalidThrough > 0 || omittedThrough > 0 || mapped.count != ranges.count, originalZeroCoverage: zero, privacySampleMap: clock)
+                sourceMappingIncomplete: invalidThrough > 0 || omittedThrough > 0 || mapped.count != ranges.count,
+                originalZeroCoverage: zero, privacySampleMap: collectPrivacyClock ? clock : nil, recoverySampleMap: clock)
 
             let (bytesPerSecond, overflow) = rate.multipliedReportingOverflow(by: channels)
             let (overlapBytes, overlapOverflow) = bytesPerSecond.multipliedReportingOverflow(by: 10) // five seconds of Int16 PCM

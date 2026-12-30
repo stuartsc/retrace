@@ -8,6 +8,34 @@ final class AudioBufferSourceRangeTests: XCTestCase {
     private let continuity = UUID()
     private let origin = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testRecoveryNeverFillsAnUnclockedPacketAndRecoversAfterItLeavesTheOverlap() async throws {
+        let buffer = AudioBufferManager(maxBufferDuration: 15)
+        let boot = try XCTUnwrap(AudioPrivacyInstant.bootID)
+        let start: UInt64 = 9_000_000_000
+        func timed(_ second: Int, _ seconds: Int) -> CapturedAudio {
+            let count = seconds * 16_000, offset = Int64(second * 16_000)
+            let t = start + UInt64(second) * 1_000_000_000
+            return .init(timestamp: origin.addingTimeInterval(Double(second)),
+                audioData: Data(repeating: 13, count: 2 * count), duration: Double(seconds), source: .microphone,
+                sampleIdentity: .init(recordingGeneration: generation, continuityID: continuity,
+                    startSample: offset, sampleCount: Int64(count), sampleRate: 16_000, approximateOrigin: origin),
+                clockAnchor: .init(sampleContinuousNanos: t, callbackContinuousNanos: t + UInt64(seconds) * 1_000_000_000,
+                    uncertaintyNanos: 1, nativePresentationValue: offset, nativePresentationTimescale: 16_000,
+                    nativeSampleRate: 16_000, nativeFrameCount: count))
+        }
+        _ = await buffer.addSample(packet(startSample: 0, count: 16_000))
+        let first = await buffer.addSample(timed(1, 14))
+        let partial = try XCTUnwrap(first?.recoverySampleMap)
+        XCTAssertEqual(partial.packets.first?.frame, 16_000)
+        XCTAssertNil(partial.frames(in: 0..<UInt64.max, boot: boot, frameCount: 240_000))
+        XCTAssertEqual(first?.audioData.count, 480_000)
+        let second = await buffer.addSample(timed(15, 10))
+        let complete = try XCTUnwrap(second?.recoverySampleMap)
+        XCTAssertEqual(complete.packets.first?.nanos, start + 10_000_000_000)
+        XCTAssertEqual(complete.frames(in: 0..<UInt64.max, boot: boot, frameCount: 240_000), 0..<240_000)
+        XCTAssertEqual(first?.audioData.suffix(160_000), second?.audioData.prefix(160_000))
+    }
+
     func testInterleavedMacAndMicRetainSeparateRangesThroughOverlap() async throws {
         let buffer = AudioBufferManager(maxBufferDuration: 6)
         let mac = UUID()

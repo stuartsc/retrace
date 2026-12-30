@@ -1,10 +1,9 @@
 import AVFoundation
+import Darwin
 import Foundation
 import Shared
 
-/// Decodes M4A (AAC) audio files back to raw PCM Int16 data
-/// Used by the backfill job to load saved batch audio for transcription
-/// Owner: STORAGE agent
+/// Decodes saved batch audio to signed Int16 PCM for transcription and backfill.
 public enum AudioFileDecoder {
 
     public struct DecodedAudio: Sendable {
@@ -13,8 +12,7 @@ public enum AudioFileDecoder {
         public let duration: TimeInterval
     }
 
-    /// Source-linked quality work decodes the registered bytes and checks the
-    /// native AAC packet table and frame count before exposing PCM to a model.
+    /// Decode an immutable recording using its registered frame count.
     public static func decodeVerified(_ bytes: Data, expectedFrames: Int64) throws -> DecodedAudio {
         let pcm = try ExactAudioDecoder.decode(aac: bytes, expectedFrames: expectedFrames)
         return .init(data: pcm, sampleRate: 16_000, duration: Double(expectedFrames) / 16_000)
@@ -26,10 +24,17 @@ public enum AudioFileDecoder {
         return .init(data: pcm, sampleRate: 16_000, duration: Double(pcm.count) / 32_000)
     }
 
-    /// Decode an M4A file to PCM Int16 data at 16kHz mono
-    /// - Parameter fileURL: Path to the M4A file
-    /// - Returns: PCM Int16 data, sample rate, and duration
+    /// Decode tagged recovery PCM for a caller that has independently verified its file identity.
+    public static func decodeRecoveryPCM(_ bytes: Data) throws -> DecodedAudio {
+        let pcm = try RecordingPCM.decode(bytes)
+        return .init(data: pcm, sampleRate: 16_000, duration: Double(pcm.count) / 32_000)
+    }
+
+    /// Decode a saved file to PCM Int16 data at 16 kHz mono.
     public static func decodeToPCM(fileURL: URL) throws -> DecodedAudio {
+        if AudioRecoveryPath.isRecording(fileURL.lastPathComponent) {
+            return try decodeRecoveryPCM(readRecoveryPCM(fileURL))
+        }
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             throw StorageError.fileReadFailed(path: fileURL.path, underlying: "File not found")
         }
@@ -106,5 +111,23 @@ public enum AudioFileDecoder {
             sampleRate: Int(targetSampleRate),
             duration: duration
         )
+    }
+
+    private static func readRecoveryPCM(_ fileURL: URL) throws -> Data {
+        try Task.checkCancellation()
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            throw StorageError.fileReadFailed(path: fileURL.path, underlying: "Could not open recovery audio")
+        }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              (1...Int64(RecordingPCM.maximumFileBytes)).contains(info.st_size) else {
+            throw ExactAudioDecodeError.invalidInput
+        }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let bytes = try file.read(upToCount: Int(info.st_size) + 1) ?? Data()
+        guard bytes.count == info.st_size else { throw ExactAudioDecodeError.invalidInput }
+        return bytes
     }
 }

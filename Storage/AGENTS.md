@@ -20,7 +20,8 @@ Storage/
 ├── Audio/
 │   ├── AACContainerCompactor.swift        # Strict new-file padding removal; unknown profiles unchanged
 │   ├── AudioFileDecoder.swift
-│   ├── ExactAudioDecoder.swift           # Immutable AAC/24-bit ALAC reads at native sample offsets
+│   ├── ExactAudioDecoder.swift           # Immutable AAC, 24-bit ALAC and tagged PCM at native sample offsets
+│   ├── RecordingPCM.swift                # Exact 16 kHz mono recovery when native AAC is unavailable
 │   ├── AudioMediaReplacementWriter.swift # Exclusive verified 24-bit ALAC staging and retained frame mappings
 │   └── AudioSegmentWriter.swift
 ├── FileManager/
@@ -37,6 +38,8 @@ Storage/
 │   └── RecoveryManager.swift            # Journaled recovery and atomic database publication
 └── Tests/
     ├── AACContainerCompactorTests.swift
+    ├── AudioEncoderRecoveryTests.swift    # Real writer, encoder faults, disk errors and exact recording bytes
+    ├── RecordingPCMTests.swift            # Canonical format, integer equality, malformed files and strict readers
     ├── DirectoryManagerTests.swift
     ├── HEVCEncoderTests.swift
     ├── ExactFrameReaderTests.swift

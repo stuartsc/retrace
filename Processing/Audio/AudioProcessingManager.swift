@@ -292,6 +292,10 @@ public actor AudioProcessingManager {
     /// Wall time of the last canonical file and row committed by this process, per source.
     /// The capture timestamp can predate the commit when a buffer drains after a pause.
     public private(set) var recordingSaves: (dates: [AudioSource: Date], failures: Set<AudioSource>) = ([:], [])
+    public private(set) var uncompressedSources: Set<AudioSource> = []
+    public private(set) var recoveryRegistrationPending = false
+    private var recoveryRegistrationEpoch: UInt64 = 0
+    private var recoveryRetry: Task<Void, Never>?
     /// Sticky disclosure: canonical recordings survive a failed optional context registration.
     public private(set) var hasPersistedBatchCallbackFailure = false
     public typealias NativeFirstPassProvider = @Sendable (NativeFirstPassBatch) async throws -> NativeFirstPassText?
@@ -614,6 +618,9 @@ public actor AudioProcessingManager {
 
     private func ingest(_ audioStream: AsyncStream<CapturedAudio>) async {
         defer { isProcessing = false; ingestionTask = nil }
+        // The recovery reader owns a separate, bounded set of inputs. A held
+        // SQLite transaction must not stop consumption of fresh capture frames.
+        let recovery = Task(priority: .utility) { await self.resumeInterruptedRecordings() }
         if governor != nil { startLiveTranscriptionWorkerIfNeeded() }
         if let writer = audioWriter, let queries = transcriptionQueries, registerPersistedBatch != nil {
             for recording in await writer.pendingBlankRecordings() {
@@ -633,6 +640,12 @@ public actor AudioProcessingManager {
         }
         let remaining = await bufferManager.flush()
         for batch in remaining { await persistAcceptedBatchJoined(batch) }
+        if Task.isCancelled { recovery.cancel() }
+        await recovery.value
+        if let recoveryRetry {
+            recoveryRetry.cancel()
+            await recoveryRetry.value
+        }
         if governor != nil || Task.isCancelled {
             await cancelLiveTranscriptionQueue()
         } else {
@@ -667,9 +680,87 @@ public actor AudioProcessingManager {
             } catch { Log.warning("[Audio] Unavailable blank-storage optimisation; preserving raw capture", category: .processing) }
         }
         let persistedBatch = await persistRawBatch(batch)
+        if persistedBatch.pendingRecord == nil, transcriptionQueries != nil,
+           let path = persistedBatch.savedBatchPath, AudioRecoveryPath.isRecording(path) {
+            // A journal owns this recording until its exact SQLite registration
+            // is known. The rowless fallback would publish it a second time.
+            recoveryRegistrationEpoch &+= 1
+            scheduleRecoveryRetry()
+            return
+        }
         scheduleNativePublication(persistedBatch)
         scheduleLateWindow(persistedBatch)
         await enqueueLiveTranscription(persistedBatch)
+    }
+
+    private func scheduleRecoveryRetry() {
+        recoveryRegistrationPending = true
+        guard recoveryRetry == nil, !Task.isCancelled else { return }
+        recoveryRetry = Task(priority: .utility) {
+            defer { self.recoveryRetry = nil }
+            var delay = 5
+            while self.recoveryRegistrationPending && !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(delay), clock: .continuous) }
+                catch { return }
+                guard self.acceptedCaptureWrite == nil else { continue }
+                await self.resumeInterruptedRecordings()
+                delay = min(delay * 2, 60)
+            }
+        }
+    }
+
+    /// Check private receipts only. Once its registration is complete, the
+    /// ordinary transcription queue owns the job even if no model is ready.
+    private func resumeInterruptedRecordings() async {
+        guard let writer = audioWriter, let queries = transcriptionQueries else { return }
+        guard acceptedCaptureWrite == nil else {
+            scheduleRecoveryRetry()
+            return
+        }
+        let epoch = recoveryRegistrationEpoch
+        var needsRetry = false
+        do {
+            let page = try await writer.nextRecoveryRecordings()
+            needsRetry = page.incomplete
+            for item in page.ready {
+                guard !Task.isCancelled else { needsRetry = true; break }
+                do { try await resumeRecording(item, writer: writer, queries: queries) }
+                catch { needsRetry = true }
+            }
+        } catch { needsRetry = true }
+        if needsRetry || epoch != recoveryRegistrationEpoch {
+            if !recoveryRegistrationPending {
+                Log.warning("[Audio] Interrupted recording registration remains pending", category: .processing)
+            }
+            scheduleRecoveryRetry()
+        } else {
+            recoveryRegistrationPending = false
+        }
+    }
+
+    private func resumeRecording(_ item: RecoveryRecording, writer: AudioSegmentWriter,
+                                 queries: AudioTranscriptionQueries) async throws {
+        let mapped = !item.sourceRanges.isEmpty
+        if let id = try await queries.commitRecoveryRecording(item, awaitingManifest: mapped) {
+            if mapped {
+                guard let registerPersistedBatch else { throw PendingAudioCompletionError.staleRow }
+                let receipt = PersistedAudioBatchReceipt(rawBatchID: id, relativePath: item.relativePath,
+                    fileURL: writer.storageRoot.appendingPathComponent(item.relativePath),
+                    fileSize: item.bytes, frameCount: item.frameCount, sampleRate: 16_000, channels: 1,
+                    source: item.source, startTimestamp: item.start, endTimestamp: item.end,
+                    sourceRanges: item.sourceRanges, sourceMappingIncomplete: item.sourceMappingIncomplete,
+                    privacySampleMap: item.privacySampleMap)
+                guard let manifest = try await registerPersistedBatch(receipt),
+                      manifest.sha256 == item.sha256, manifest.relativePath == item.relativePath,
+                      manifest.source == item.source, manifest.frameCount == item.frameCount,
+                      manifest.sourceRanges == item.sourceRanges else { throw PendingAudioCompletionError.staleRow }
+                try await queries.acknowledgeRecoveryManifest(item, rawID: id)
+            }
+            pendingGeneration &+= 1
+            mediaRetryWait?.cancel()
+            if governor != nil { startLiveTranscriptionWorkerIfNeeded() }
+        }
+        try await writer.finishRecoveryRecording(item)
     }
 
     private func commitBlank(_ recording: ProspectiveBlankRecording, writer: AudioSegmentWriter,
@@ -686,6 +777,7 @@ public actor AudioProcessingManager {
         guard let manifest = try await registerPersistedBatch(receipt), manifest.sha256 == recording.sha256, manifest.originalZeroCoverage == proof else { throw PendingAudioCompletionError.staleRow }
         recordingSaves.dates[proof.track] = Date()
         recordingSaves.failures.remove(proof.track)
+        uncompressedSources.remove(proof.track)
         let result = try await writer.finishProspectiveBlank(recording)
         try await queries.noteBlankRetirement(recording, receipt: result)
     }
@@ -834,6 +926,7 @@ public actor AudioProcessingManager {
 
     private func persistRawBatch(_ batch: AudioBatch) async -> PersistedAudioBatch {
         var rawBatchID: Int64?
+        var interruptedSave: RecoveryRecording?
         var savedBatchPath: String?
         var savedBatchURL: URL?
         var savedBatchSize: Int64?
@@ -843,13 +936,30 @@ public actor AudioProcessingManager {
         var awaitingWindow: AwaitingWindowedExcerpt?
         if let writer = audioWriter {
             do {
-                let (batchPath, batchSize) = try await writer.writeFullBatch(
+                let shouldPrioritise = AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
+                    batch.audioData, sampleRate: batch.sampleRate, channels: batch.channels)
+                let makeIntent: AudioSegmentWriter.RecoveryBuilder = { id, path, bytes, digest in
+                    let frames = Int64(batch.audioData.count / 2)
+                    // A missing hardware anchor means timing is unproven. Keep
+                    // the bytes. Never fabricate the missing part of the map.
+                    let map = batch.recoverySampleMap.flatMap { candidate in
+                        candidate.frames(in: 0..<UInt64.max, boot: candidate.boot, frameCount: frames) == 0..<frames
+                            ? candidate : nil
+                    }
+                    return RecoveryRecording(id: id, relativePath: path, bytes: bytes, start: batch.startTimestamp,
+                        end: batch.endTimestamp, source: batch.source, frameCount: frames,
+                        sha256: digest, sourceRanges: batch.sourceRanges,
+                        sourceMappingIncomplete: batch.sourceMappingIncomplete, privacySampleMap: map,
+                        deferForLowEnergy: !shouldPrioritise)
+                }
+                let (batchPath, batchSize, recovery) = try await writer.writeRecording(
                     audioData: batch.audioData,
                     sampleRate: batch.sampleRate,
                     channels: batch.channels,
                     timestamp: batch.startTimestamp,
-                    source: batch.source
+                    source: batch.source, makeIntent: transcriptionQueries == nil ? nil : makeIntent
                 )
+                interruptedSave = recovery
                 savedBatchPath = batchPath
                 savedBatchURL = writer.storageRoot.appendingPathComponent(batchPath)
                 savedBatchSize = batchSize
@@ -860,20 +970,24 @@ public actor AudioProcessingManager {
                     do {
                         // Prioritization only. Quiet speech can be misclassified, so
                         // every original remains pending and eligible for catch-up.
-                        hasSpeechPriority = AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
-                            batch.audioData, sampleRate: batch.sampleRate, channels: batch.channels
-                        )
-                        rawBatchID = try await queries.insertRawBatch(
-                            startTime: batch.startTimestamp,
-                            endTime: batch.endTimestamp,
-                            source: batch.source,
-                            audioPath: batchPath,
-                            audioSize: batchSize,
-                            deferForLowEnergy: !hasSpeechPriority
-                        )
+                        hasSpeechPriority = shouldPrioritise
+                        if let recovery {
+                            rawBatchID = try await queries.commitRecoveryRecording(recovery, awaitingManifest: !recovery.sourceRanges.isEmpty)
+                        } else {
+                            rawBatchID = try await queries.insertRawBatch(
+                                startTime: batch.startTimestamp, endTime: batch.endTimestamp, source: batch.source,
+                                audioPath: batchPath, audioSize: batchSize, deferForLowEnergy: !hasSpeechPriority)
+                        }
                         if let rawBatchID {
                             recordingSaves.dates[batch.source] = Date()
                             recordingSaves.failures.remove(batch.source)
+                            if AudioRecoveryPath.isRecording(batchPath) {
+                                if uncompressedSources.insert(batch.source).inserted {
+                                    Log.warning("[Audio] AAC unavailable. Saving original PCM on this Mac.", category: .processing)
+                                }
+                            } else if uncompressedSources.remove(batch.source) != nil {
+                                Log.info("[Audio] AAC recording resumed.", category: .processing)
+                            }
                             pendingRecord = UntranscribedBatch(id: rawBatchID,
                                 startTime: batch.startTimestamp, endTime: batch.endTimestamp,
                                 source: batch.source, audioPath: batchPath, audioSize: batchSize)
@@ -882,6 +996,9 @@ public actor AudioProcessingManager {
                         Log.error("[AudioProcessingManager] Failed to insert raw batch DB record: \(error)", category: .processing)
                     }
                 }
+            } catch let failure as InterruptedRecordingWrite {
+                savedBatchPath = failure.recording.relativePath
+                Log.warning("[Audio] Original recording awaiting durable publication", category: .processing)
             } catch {
                 Log.error("[AudioProcessingManager] Failed to save raw batch audio: \(error)", category: .processing)
             }
@@ -903,6 +1020,7 @@ public actor AudioProcessingManager {
             while nativeFirstPassOrder.count > 64 { nativeFirstPassBatches[nativeFirstPassOrder.removeFirst()] = nil }
         }
 
+        var registered = batch.sourceRanges.isEmpty
         if let rawBatchID, let path = savedBatchPath, let fileURL = savedBatchURL,
            let fileSize = savedBatchSize, !batch.sourceRanges.isEmpty || batch.sourceMappingIncomplete,
            onPersistedBatch != nil || registerPersistedBatch != nil {
@@ -910,12 +1028,19 @@ public actor AudioProcessingManager {
                 fileURL: fileURL, fileSize: fileSize, frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),
                 sampleRate: batch.sampleRate, channels: batch.channels, source: batch.source,
                 startTimestamp: batch.startTimestamp, endTimestamp: batch.endTimestamp, sourceRanges: batch.sourceRanges,
-                sourceMappingIncomplete: batch.sourceMappingIncomplete, originalZeroCoverage: batch.originalZeroCoverage, privacySampleMap: batch.privacySampleMap)
+                sourceMappingIncomplete: batch.sourceMappingIncomplete, originalZeroCoverage: batch.originalZeroCoverage,
+                privacySampleMap: interruptedSave == nil ? batch.privacySampleMap : interruptedSave?.privacySampleMap)
             do {
                 try await onPersistedBatch?(receipt)
-                // This is the digest already computed while registering the final
-                // AAC. A missing/failed registration leaves the original queued.
-                if let manifest = try await registerPersistedBatch?(receipt), windowedDraftsRequested(),
+                let media = try await registerPersistedBatch?(receipt)
+                if let interruptedSave, let media {
+                    guard media.sha256 == interruptedSave.sha256, media.relativePath == interruptedSave.relativePath
+                    else { throw PendingAudioCompletionError.staleRow }
+                    registered = true
+                }
+                // Use the digest already computed at registration. A missing or
+                // failed registration leaves the original queued.
+                if let manifest = media, windowedDraftsRequested(),
                    let recorded = proof(for: rawBatchID, path: path, sha256: manifest.sha256) {
                     if governor != nil, let version = SavedAACVersion(fileURL), version.size == fileSize,
                        let arrival = awaitWindowedExcerpt?(recorded, batch.audioData) {
@@ -928,6 +1053,21 @@ public actor AudioProcessingManager {
             } catch {
                 hasPersistedBatchCallbackFailure = true
                 Log.warning("[AudioProcessingManager] Saved audio context registration failed; recording remains available", category: .processing)
+            }
+        }
+
+        if let interruptedSave, let rawBatchID, let audioWriter, let transcriptionQueries {
+            do {
+                guard registered else { throw PendingAudioCompletionError.staleRow }
+                if !interruptedSave.sourceRanges.isEmpty {
+                    try await transcriptionQueries.acknowledgeRecoveryManifest(interruptedSave, rawID: rawBatchID)
+                }
+                try await audioWriter.finishRecoveryRecording(interruptedSave)
+            } catch {
+                pendingRecord = nil
+                nativeFirstPassBatches[rawBatchID] = nil
+                nativeFirstPassOrder.removeAll { $0 == rawBatchID }
+                Log.warning("[Audio] Recording registration receipt remains pending", category: .processing)
             }
         }
 

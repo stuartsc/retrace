@@ -78,7 +78,7 @@ public struct SpokenMarkerReceipt: Codable, Equatable, Sendable {
     }
 }
 
-/// An immutable registration of an original AAC file and its exact source PCM slices.
+/// An immutable registration of a native audio file and its exact source PCM slices.
 /// Registration is metadata only; a reader must verify the file hash and decoded frames before playback.
 public struct AudioMediaManifest: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
@@ -91,10 +91,18 @@ public struct AudioMediaManifest: Codable, Equatable, Identifiable, Sendable {
     public let sourceRanges: [AudioBatchSourceRange]
     public let privacySampleMap: AudioPrivacySampleMap?
     public let originalZeroCoverage: OriginalZeroAudioCoverage?
+    // Omit this key from existing manifest payloads and infer it from the first recovery filename.
+    private let recoveryPCMSuccessor: Bool?
+
+    public var hasRecoveryPCMOrigin: Bool {
+        recoveryPCMSuccessor == true || AudioRecoveryPath.isRecording(relativePath)
+    }
 
     public init(id: UUID = UUID(), nativeStoreID: UUID, source: AudioSource = .microphone,
                 relativePath: String, sha256: String, frameCount: Int64, sampleRate: Int = 16_000,
-                sourceRanges: [AudioBatchSourceRange], originalZeroCoverage: OriginalZeroAudioCoverage? = nil, privacySampleMap: AudioPrivacySampleMap? = nil) {
+                sourceRanges: [AudioBatchSourceRange], originalZeroCoverage: OriginalZeroAudioCoverage? = nil,
+                privacySampleMap: AudioPrivacySampleMap? = nil, recoveryPCMSuccessor: Bool = false) {
+        self.recoveryPCMSuccessor = recoveryPCMSuccessor ? true : nil
         self.privacySampleMap = privacySampleMap
         self.originalZeroCoverage = originalZeroCoverage
         self.id = id; self.nativeStoreID = nativeStoreID; self.source = source; self.relativePath = relativePath

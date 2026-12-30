@@ -14,7 +14,8 @@ extension AudioTranscription {
     }
 
     private static func isConversationPath(_ path: String) -> Bool {
-        path.utf8.count <= 1_024 && path.hasPrefix("audio/") && path.hasSuffix(".m4a") &&
+        path.utf8.count <= 1_024 && path.hasPrefix("audio/") &&
+            (path.hasSuffix(".m4a") || AudioRecoveryPath.isRecording(path)) &&
             !path.utf8.contains(0) && !path.contains("\\") &&
             path.split(separator: "/", omittingEmptySubsequences: false)
                 .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }

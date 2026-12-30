@@ -174,6 +174,9 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
             default: break
             }
         }
+        if recording, let health = model.health, !health.uncompressedSources.isEmpty {
+            return "Audio saved uncompressed · Using more disk space"
+        }
         if model.health?.qualityWorkerNeedsAttention == true { return "Transcription needs attention" }
         return nil
     }

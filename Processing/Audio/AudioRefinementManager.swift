@@ -54,10 +54,11 @@ public struct AudioRefinementMediaReader: Sendable {
     private func decodeLegacy(path: String, source: AudioSource, version: SavedAACVersion,
                               legacy: (root: URL, start: Date), fence: NativeMutationFence) async throws -> AudioFileDecoder.DecodedAudio {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        let isRecoveryPCM = AudioRecoveryPath.isRecording(path)
         guard parts.count == 5, parts[0] == "audio", !path.contains("\0"), path.utf8.count <= 1_024,
               parts[1].utf8.count == 4, parts[2].utf8.count == 2, parts[3].utf8.count == 2,
               parts[1...3].allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
-              (parts[4].hasPrefix("sentence_") || parts[4].hasPrefix("batch_")), parts[4].hasSuffix(".m4a"),
+              isRecoveryPCM || ((parts[4].hasPrefix("sentence_") || parts[4].hasPrefix("batch_")) && parts[4].hasSuffix(".m4a")),
               version.size > 0, version.size <= 16 * 1_024 * 1_024 else { throw AudioRefinementMediaError.changed }
         let root = legacy.root.resolvingSymlinksInPath().standardizedFileURL
         let file = root.appendingPathComponent(path)
@@ -70,7 +71,7 @@ public struct AudioRefinementMediaReader: Sendable {
         try requireCurrentFile()
         let bytes = try Self.readLegacyBytes(root: root, parts: parts, version: version)
         try requireCurrentFile()
-        let audio = try AudioFileDecoder.decodeLegacyAAC(bytes)
+        let audio = try isRecoveryPCM ? AudioFileDecoder.decodeRecoveryPCM(bytes) : AudioFileDecoder.decodeLegacyAAC(bytes)
         // A recording can run past its last visible sentence. Check the entire decoded interval.
         try await authorizeLegacy(.init(start: legacy.start, duration: audio.duration))
         do {
@@ -1009,7 +1010,7 @@ public actor AudioRefinementManager {
             return .missingFile(fileURL, version: fileVersion, automatic: scoped && mediaReader != nil, privacy: privacyFence)
         }
 
-        // 2. Decode M4A → PCM
+        // 2. Decode the original recording
         guard let fileVersion else { return .unavailableSource(phase: .media) }
         let requiresManifest = scoped || recording.hasLiveWordOrigin
         let manual = BackgroundProcessingContext.explicitRequest

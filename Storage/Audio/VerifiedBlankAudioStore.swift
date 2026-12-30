@@ -25,7 +25,7 @@ public struct StagedBlankErasure: Sendable {
 /// Prospective blank publication and confirmed-erasure recovery for private capture intents.
 struct VerifiedBlankAudioStore: Sendable {
     struct Anchor { let relativePath: String }
-    struct PublishedFile: Codable, Equatable {
+    struct PublishedFile: Codable, Equatable, Sendable {
         let device: Int32
         let inode: UInt64
         let createdSeconds: Int
@@ -36,6 +36,13 @@ struct VerifiedBlankAudioStore: Sendable {
             createdSeconds = file.st_birthtimespec.tv_sec
             createdNanos = file.st_birthtimespec.tv_nsec
         }
+    }
+    /// Process-local ownership of a newly created, unpublished journal.
+    struct Begun: Sendable {
+        let id: UUID
+        let relativePath: String
+        fileprivate let jobIdentity: PublishedFile
+        fileprivate let journalIdentity: PublishedFile
     }
     struct Intent: Codable {
         var version = 1
@@ -117,7 +124,7 @@ struct VerifiedBlankAudioStore: Sendable {
         return intent
     }
     /// Call only before the raw recording has a row or a registered media path.
-    func begin(relativePath: String, start: Date, end: Date, proof: OriginalZeroAudioCoverage, privacySampleMap: AudioPrivacySampleMap?) throws -> UUID {
+    func begin(relativePath: String, start: Date, end: Date, proof: OriginalZeroAudioCoverage, privacySampleMap: AudioPrivacySampleMap?) throws -> Begun {
         try prepareDirectory()
         let dest = try safePublic(relativePath), id = UUID()
         var info = stat()
@@ -125,8 +132,70 @@ struct VerifiedBlankAudioStore: Sendable {
         guard mkdir(job(id).path, 0o700) == 0 else { throw BlankStorageError.unavailable }
         try Self.sync(directory, directory: true)
         try save(.init(id: id, relativePath: relativePath, start: start, end: end, proof: proof, privacySampleMap: privacySampleMap))
-        return id
+        var jobInfo = stat(), journalInfo = stat()
+        let privateDir = job(id)
+        guard lstat(privateDir.path, &jobInfo) == 0, jobInfo.st_mode & S_IFMT == S_IFDIR,
+              lstat(privateDir.appendingPathComponent("intent.json").path, &journalInfo) == 0,
+              Self.isOwnedSingleLinkFile(journalInfo) else { throw BlankStorageError.unsafe }
+        return .init(id: id, relativePath: relativePath, jobIdentity: PublishedFile(jobInfo), journalIdentity: PublishedFile(journalInfo))
     }
+
+    /// Retire only this process's private failed-encode attempt before falling back to ordinary capture.
+    func discardFailedEncoding(_ begun: Begun) throws {
+        try Self.realDirectory(directory)
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let parent = open(directory.path, flags)
+        guard parent >= 0 else { throw BlankStorageError.unsafe }
+        defer { close(parent) }
+        let name = begun.id.uuidString
+        let dir = openat(parent, name, flags)
+        guard dir >= 0 else { throw BlankStorageError.unsafe }
+        defer { close(dir) }
+
+        let journal = "intent.json", capture = "capture.m4a"
+        var dirInfo = stat(), journalInfo = stat(), captureInfo = stat(), publicInfo = stat()
+        guard fstat(dir, &dirInfo) == 0, dirInfo.st_uid == geteuid(), dirInfo.st_mode & 0o077 == 0,
+              PublishedFile(dirInfo) == begun.jobIdentity,
+              fstatat(dir, journal, &journalInfo, AT_SYMLINK_NOFOLLOW) == 0,
+              Self.isOwnedSingleLinkFile(journalInfo), PublishedFile(journalInfo) == begun.journalIdentity
+        else { throw BlankStorageError.unsafe }
+        let intent = try load(begun.id)
+        guard intent.relativePath == begun.relativePath, intent.sha256 == nil, intent.encodedSize == nil,
+              intent.publishedFile == nil, intent.erasingInterval == nil, !intent.sharedExtents,
+              intent.stagedAllocatedBytes == 0 else { throw BlankStorageError.unsafe }
+        let destination = try safePublic(begun.relativePath)
+        guard lstat(destination.path, &publicInfo) != 0, errno == ENOENT else { throw BlankStorageError.unsafe }
+
+        let hasCapture = fstatat(dir, capture, &captureInfo, AT_SYMLINK_NOFOLLOW) == 0
+        guard hasCapture ? Self.isOwnedSingleLinkFile(captureInfo) : errno == ENOENT else { throw BlankStorageError.unsafe }
+        let expectedNames: Set<String> = hasCapture ? [journal, capture] : [journal]
+        guard Set(try FileManager.default.contentsOfDirectory(atPath: job(begun.id).path)) == expectedNames,
+              Self.unchangedEntry(name, in: parent, original: dirInfo),
+              Self.unchangedEntry(journal, in: dir, original: journalInfo),
+              !hasCapture || Self.unchangedEntry(capture, in: dir, original: captureInfo)
+        else { throw BlankStorageError.unsafe }
+
+        if hasCapture, unlinkat(dir, capture, 0) != 0 { throw BlankStorageError.unavailable }
+        // APFS counts entries in a directory's link count. Compare the same
+        // pinned directory again after removing its two authorised entries.
+        guard fsync(dir) == 0, unlinkat(dir, journal, 0) == 0, fsync(dir) == 0,
+              fstat(dir, &dirInfo) == 0, PublishedFile(dirInfo) == begun.jobIdentity,
+              Self.unchangedEntry(name, in: parent, original: dirInfo),
+              unlinkat(parent, name, AT_REMOVEDIR) == 0, fsync(parent) == 0
+        else { throw BlankStorageError.unavailable }
+    }
+
+    private static func isOwnedSingleLinkFile(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFREG && info.st_uid == geteuid() && info.st_nlink == 1
+    }
+
+    private static func unchangedEntry(_ name: String, in dir: Int32, original: stat) -> Bool {
+        var info = stat()
+        return fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+            info.st_mode == original.st_mode && info.st_uid == original.st_uid &&
+            info.st_nlink == original.st_nlink && PublishedFile(info) == PublishedFile(original)
+    }
+
     static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
     private func provenanceKey(_ proof: OriginalZeroAudioCoverage, hash: String) -> String {

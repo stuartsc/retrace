@@ -2,7 +2,8 @@ import Foundation
 import Shared
 import SQLCipher
 
-/// Each receipt covers only its own sample cut. The original recording has one lossless successor for their union.
+/// Staged AAC and recovery PCM each keep one lossless successor for the union of confirmed sample cuts.
+/// Each interval receives its own erased-sample receipt.
 public struct StagedBlankPrivacyCuts: Equatable, Sendable {
     public struct Member: Equatable, Sendable {
         public let id: UUID
@@ -50,7 +51,7 @@ extension DatabaseManager {
         return .init(members: members, removed: removed)
     }
 
-    /// Only the private journal owner can retire a staged file. Another ordinary scan might also have discovered its public link.
+    /// Only the staging journal owner can retire a staged file that an ordinary scan also discovered.
     public func isPrivateStagedErasure(_ path: String) throws -> Bool {
         guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
         guard try PipelineSQL.integers(db, "SELECT count(*) FROM sqlite_schema WHERE name='retrace_erasure_staged_blank'") == [1] else { return false }
@@ -69,6 +70,16 @@ extension DatabaseManager {
         try AudioPrivacySQL.transaction(db) {
             guard cuts == (try stagedBlankPrivacyCuts(for: first.id, original: original)),
                   (replacement?.frameCount ?? 0) == original.frameCount - cuts.removedFrames else { throw AudioPrivacyIntervalError.conflict }
+            for (member, owned) in zip(cuts.members, works) {
+                guard owned.original == original.relativePath,
+                      try PipelineSQL.integers(db, """
+                        SELECT count(*) FROM retrace_audio_erasure_files f JOIN retrace_erasure_staged_blank s
+                          ON s.interval_id=f.interval_id AND s.path=f.path
+                        WHERE f.interval_id=? AND f.path=? AND f.new_id=? AND s.sha=? AND f.stage='reserved'
+                        """, [.text(member.id.uuidString), .text(owned.original), .text(owned.newID.uuidString), .text(original.sha256)]) == [1] else {
+                    throw AudioPrivacyIntervalError.conflict
+                }
+            }
             if works.count == 1 {
                 try writePrivacyMapping(first.id, work: work, original: original, replacement: replacement, db: db)
                 return
@@ -78,14 +89,6 @@ extension DatabaseManager {
                     lead_id TEXT NOT NULL, generation TEXT NOT NULL,lo INTEGER NOT NULL,hi INTEGER NOT NULL,PRIMARY KEY(interval_id,path)) WITHOUT ROWID
                 """)
             for (member, owned) in zip(cuts.members, works) {
-                guard owned.original == original.relativePath,
-                      try PipelineSQL.integers(db, """
-                        SELECT count(*) FROM retrace_audio_erasure_files f JOIN retrace_erasure_staged_blank b
-                          ON b.interval_id=f.interval_id AND b.path=f.path
-                        WHERE f.interval_id=? AND f.path=? AND f.new_id=? AND b.sha=? AND f.stage='reserved'
-                        """, [.text(member.id.uuidString), .text(owned.original), .text(owned.newID.uuidString), .text(original.sha256)]) == [1] else {
-                    throw AudioPrivacyIntervalError.conflict
-                }
                 try PipelineSQL.execute(db, "INSERT INTO retrace_shared_staged_cuts VALUES(?,?,?,?,?,?)",
                     [.text(member.id.uuidString), .text(owned.original), .text(first.id.uuidString), .text(work.newID.uuidString),
                      .integer(member.frames.lowerBound), .integer(member.frames.upperBound)])
@@ -103,31 +106,37 @@ extension DatabaseManager {
         }
     }
 
+    /// When preparing a WAV claim, run the same retirement checks without dropping rows or unlinking.
+    /// The caller holds the verified original's exclusive descriptor across both transactions.
     public func retireStagedPrivacyCuts(_ cuts: StagedBlankPrivacyCuts, works: [AudioPrivacyMediaWork], original: AudioMediaManifest,
+                                      prepareRecovery: RecoveryRecording? = nil,
                                       remove: @Sendable () throws -> Void) throws {
         guard let db = getConnection(), let first = cuts.members.first, let leader = works.first,
               cuts.members.count == works.count else { throw AudioPrivacyIntervalError.conflict }
         try AudioPrivacySQL.transaction(db) {
             guard cuts == (try stagedBlankPrivacyCuts(for: first.id, original: original)) else { throw AudioPrivacyIntervalError.conflict }
-            if works.count == 1 {
-                try retireMappedRecording(first.id, work: leader, original: original, db: db, remove: remove)
-                return
-            }
-            guard try PipelineSQL.integers(db, "SELECT count(*) FROM retrace_shared_staged_cuts WHERE path=? AND lead_id=? AND generation=?",
+            if works.count > 1 {
+                guard try PipelineSQL.integers(db, "SELECT count(*) FROM retrace_shared_staged_cuts WHERE path=? AND lead_id=? AND generation=?",
                        [.text(original.relativePath), .text(first.id.uuidString), .text(leader.newID.uuidString)]) == [Int64(cuts.members.count)] else {
-                throw AudioPrivacyIntervalError.conflict
-            }
-            for (member, work) in zip(cuts.members, works) {
-                guard try PipelineSQL.integers(db, """
-                    SELECT count(*) FROM retrace_shared_staged_cuts c JOIN retrace_audio_erasure_files f ON c.interval_id=f.interval_id AND c.path=f.path
-                    WHERE c.interval_id=? AND c.path=? AND c.lead_id=? AND c.generation=? AND c.lo=? AND c.hi=?
-                      AND f.new_id=? AND f.original_sha=? AND f.stage IN ('published','retired')
-                    """, [.text(member.id.uuidString), .text(original.relativePath), .text(first.id.uuidString), .text(leader.newID.uuidString),
-                          .integer(member.frames.lowerBound), .integer(member.frames.upperBound), .text(work.newID.uuidString), .text(original.sha256)]) == [1] else {
                     throw AudioPrivacyIntervalError.conflict
                 }
+                for (member, work) in zip(cuts.members, works) {
+                    guard try PipelineSQL.integers(db, """
+                        SELECT count(*) FROM retrace_shared_staged_cuts c JOIN retrace_audio_erasure_files f ON c.interval_id=f.interval_id AND c.path=f.path
+                        WHERE c.interval_id=? AND c.path=? AND c.lead_id=? AND c.generation=? AND c.lo=? AND c.hi=?
+                          AND f.new_id=? AND f.original_sha=? AND f.stage IN ('published','retired')
+                        """, [.text(member.id.uuidString), .text(original.relativePath), .text(first.id.uuidString), .text(leader.newID.uuidString),
+                              .integer(member.frames.lowerBound), .integer(member.frames.upperBound), .text(work.newID.uuidString), .text(original.sha256)]) == [1] else {
+                        throw AudioPrivacyIntervalError.conflict
+                    }
+                }
             }
-            try retireMappedRecording(first.id, work: leader, original: original, unionCoversAll: cuts.removedFrames == original.frameCount, db: db, remove: remove)
+            try retireMappedRecording(first.id, work: leader, original: original, unionCoversAll: cuts.removedFrames == original.frameCount,
+                                      verifyOnly: prepareRecovery != nil, db: db, remove: remove)
+            if let prepareRecovery {
+                try recordRecoveryRetirementClaim(prepareRecovery, original: original, cuts: cuts, works: works, db: db)
+                return
+            }
             for member in cuts.members.dropFirst() {
                 try PipelineSQL.execute(db, "UPDATE retrace_audio_erasure_files SET stage='retired' WHERE interval_id=? AND path=?",
                                         [.text(member.id.uuidString), .text(original.relativePath)])
@@ -194,6 +203,7 @@ extension DatabaseManager {
 
     public func finishLaterStagedCut(_ cuts: StagedBlankPrivacyCuts, works: [AudioPrivacyMediaWork], original: AudioMediaManifest,
                                      earlier: PublishedPrivacySuccessor?, followup: AudioPrivacyMediaWork?, survivor: PublishedPrivacySuccessor?,
+                                     prepareRecovery: RecoveryRecording? = nil,
                                      remove: @Sendable () throws -> Void) throws {
         guard let db = getConnection(), cuts.members.count == 2, works.count == 2 else { throw AudioPrivacyIntervalError.conflict }
         let first = cuts.members[0], later = cuts.members[1], source = works[0], duplicate = works[1]
@@ -210,6 +220,12 @@ extension DatabaseManager {
             } else {
                 guard survivor == earlier, cuts.removedFrames == Int64(first.frames.count) else { throw AudioPrivacyIntervalError.conflict }
             }
+            if let prepareRecovery {
+                try retireMappedRecording(first.id, work: source, original: original, unionCoversAll: cuts.removedFrames == original.frameCount,
+                                          verifyOnly: true, db: db, remove: remove)
+                try recordRecoveryRetirementClaim(prepareRecovery, original: original, cuts: cuts, works: works, db: db)
+                return
+            }
             try recordErasedSamples(id: later.id, original: original, click: later.click, cut: later.frames, db: db)
             try retireMappedRecording(first.id, work: source, original: original, unionCoversAll: cuts.removedFrames == original.frameCount, db: db, remove: remove)
             let result: [PipelineSQL.Value] = [.text(original.sha256), .text(survivor?.path ?? ""), .text(survivor?.generation.uuidString ?? "")]
@@ -219,6 +235,41 @@ extension DatabaseManager {
                     (stage='retired' AND original_sha=? AND replacement_path=? AND replacement_id=?))
                 """, result + [.text(later.id.uuidString), .text(original.relativePath), .text(duplicate.newID.uuidString)] + result)
             guard sqlite3_changes(db) == 1 else { throw AudioPrivacyIntervalError.conflict }
+        }
+    }
+}
+
+extension DatabaseManager {
+    private func recordRecoveryRetirementClaim(_ recording: RecoveryRecording, original: AudioMediaManifest,
+                                               cuts: StagedBlankPrivacyCuts, works: [AudioPrivacyMediaWork], db: OpaquePointer) throws {
+        guard recording.isValid, !recording.sourceMappingIncomplete, original.hasRecoveryPCMOrigin,
+              recording.relativePath == original.relativePath, recording.sha256 == original.sha256 else {
+            throw AudioPrivacyIntervalError.conflict
+        }
+        let commitment = recording.commitment
+        try CompanionBounds.digest(commitment)
+        let identity = recording.id.uuidString + ":" + commitment
+        try PipelineSQL.execute(db, """
+            CREATE TABLE IF NOT EXISTS retrace_staged_recovery_retirement(
+                interval_id TEXT NOT NULL,path TEXT NOT NULL,new_id TEXT NOT NULL,capture_id TEXT NOT NULL,sha TEXT NOT NULL,
+                PRIMARY KEY(interval_id,path)) WITHOUT ROWID
+            """)
+        for (member, work) in zip(cuts.members, works) {
+            guard work.original == original.relativePath else { throw AudioPrivacyIntervalError.conflict }
+            let values: [PipelineSQL.Value] = [.text(member.id.uuidString), .text(work.original), .text(work.newID.uuidString),
+                                               .text(identity), .text(original.sha256)]
+            try PipelineSQL.execute(db, """
+                INSERT OR IGNORE INTO retrace_staged_recovery_retirement
+                SELECT f.interval_id,f.path,f.new_id,s.capture_id,s.sha
+                FROM retrace_audio_erasure_files f JOIN retrace_erasure_staged_blank s
+                  ON s.interval_id=f.interval_id AND s.path=f.path
+                WHERE f.interval_id=? AND f.path=? AND f.new_id=? AND s.capture_id=? AND s.sha=?
+                  AND (f.stage='reserved' OR (f.stage IN ('published','retired') AND f.original_sha=s.sha))
+                """, values)
+            guard try PipelineSQL.integers(db, """
+                SELECT count(*) FROM retrace_staged_recovery_retirement
+                WHERE interval_id=? AND path=? AND new_id=? AND capture_id=? AND sha=?
+                """, values) == [1] else { throw AudioPrivacyIntervalError.conflict }
         }
     }
 }

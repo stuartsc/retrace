@@ -263,6 +263,9 @@ enum LiveSourcePresentation {
         if health.recordingSaveFailures.contains(source) {
             return label.map { "Save failed · last saved " + $0 } ?? "Save failed"
         }
+        if let label, health.uncompressedSources.contains(source) {
+            return "\(label) · Uncompressed audio uses more space"
+        }
         return label ?? "No confirmed save yet"
     }
 }

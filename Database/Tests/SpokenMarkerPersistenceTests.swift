@@ -253,6 +253,32 @@ final class SpokenMarkerPersistenceTests: XCTestCase {
         XCTAssertEqual(state?.observation, spoken.observation)
     }
 
+    func testCanonicalRecoveryManifestRemainsLocalAndRejectsOtherWaveFiles() async throws {
+        let source = manifest(start: 0, count: 16_000)
+        let path = "audio/2027/01/15/batch_1800000000000_microphone_12345678-1234-1234-1234-123456789abc_recovery.wav"
+        func recording(at path: String) -> AudioMediaManifest {
+            AudioMediaManifest(nativeStoreID: nativeID, relativePath: path, sha256: source.sha256,
+                               frameCount: source.frameCount, sourceRanges: source.sourceRanges)
+        }
+        _ = try await database.setCompanionEnrollment(enabled: true)
+        let recovery = recording(at: path)
+        let registered = try await database.registerAudioManifest(recovery)
+        let loaded = try await database.audioManifest(relativePath: path)
+        let candidate = try await database.companionBatchCandidate(manifestID: recovery.id)
+        XCTAssertEqual(registered, recovery)
+        XCTAssertEqual(loaded, recovery)
+        XCTAssertNil(candidate)
+
+        _ = try await database.registerAudioManifest(source)
+        let normal = try await database.companionBatchCandidate(manifestID: source.id)
+        XCTAssertEqual(normal?.manifest, source)
+
+        for unsafe in ["audio/ordinary.wav", String(path.dropFirst("audio/2027/01/15/".count)),
+                       path.replacingOccurrences(of: "/01/15/", with: "/../15/")] {
+            await assertError(.invalidInput) { _ = try await self.database.registerAudioManifest(recording(at: unsafe)) }
+        }
+    }
+
     func testMediaOverlapConflictingRetryAndUnsafeMappingsAreRejected() async throws {
         let first = manifest(start: 0, count: 32_000)
         _ = try await database.registerAudioManifest(first)

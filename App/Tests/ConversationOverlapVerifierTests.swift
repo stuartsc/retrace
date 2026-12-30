@@ -10,10 +10,11 @@ final class ConversationOverlapVerifierTests: XCTestCase {
     func testRevisedRawRecordingsRequireTheCurrentRowAndUnchangedWords() throws {
         let candidate = try makeCandidate(["silver", "lantern"])
         let time = candidate.earlierFile.approximateOrigin
-        let path = "audio/batch_1800000000000_microphone_A3_11111111.m4a"
+        let aac = "audio/batch_1800000000000_microphone_A3_11111111.m4a"
         func checked(_ pass: Int, id: Int64 = 1, text: String = "silver lantern",
                      variant: String = "raw", batch: String? = nil, status: String = "transcribed",
-                     excerpt: Bool = false, session: String? = nil) -> String? {
+                     excerpt: Bool = false, session: String? = nil, path: String? = nil) -> String? {
+            let path = path ?? aac
             let row = AudioTranscription(id: id, sessionID: session, text: text, startTime: time,
                 endTime: time + 15, source: .microphone, confidence: nil, createdAt: time,
                 audioPath: path, batchAudioPath: excerpt ? nil : (batch ?? path), transcriptStatus: status,
@@ -21,10 +22,13 @@ final class ConversationOverlapVerifierTests: XCTestCase {
                 transcriptionPass: pass)
             return ConversationOverlapVerifier.recordingPath(row, candidate: candidate, earlier: true)
         }
-        XCTAssertEqual(checked(1), path)
-        XCTAssertEqual(checked(2), path)
-        XCTAssertEqual(checked(3, status: "needs_review"), path)
-        XCTAssertEqual(checked(1, status: "pending", excerpt: true), path)
+        XCTAssertEqual(checked(1), aac)
+        XCTAssertEqual(checked(2), aac)
+        XCTAssertEqual(checked(3, status: "needs_review"), aac)
+        XCTAssertEqual(checked(1, status: "pending", excerpt: true), aac)
+        let recovery = "audio/2027/01/15/batch_1800000000000_microphone_12345678-1234-1234-1234-123456789abc_recovery.wav"
+        XCTAssertEqual(checked(2, path: recovery), recovery)
+        XCTAssertNil(checked(2, path: "audio/batch_1800000000000_microphone_A3_11111111.wav"))
         XCTAssertNil(checked(1, id: 2))
         XCTAssertNil(checked(2, id: 3))
         XCTAssertNil(checked(2, text: "silver lanterns"))

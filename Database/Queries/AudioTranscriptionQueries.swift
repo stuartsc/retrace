@@ -1121,6 +1121,222 @@ public actor AudioTranscriptionQueries {
         return rawID
     }
 
+    /// Register one verified fallback recording. A committed receipt survives
+    /// completion and deletion. Mapped audio can wait for its media manifest.
+    public func commitRecoveryRecording(_ recording: RecoveryRecording, awaitingManifest: Bool = false) async throws -> Int64? {
+        try await writeRecoveryRecording(recording, operation: .register(awaitingManifest: awaitingManifest))
+    }
+
+    /// Release a held row after the caller has confirmed its separate manifest.
+    /// Revalidate the registered recording and privacy in the release transaction.
+    public func acknowledgeRecoveryManifest(_ recording: RecoveryRecording, rawID: Int64) async throws {
+        _ = try await writeRecoveryRecording(recording, operation: .acknowledge(rawID: rawID))
+    }
+
+    private enum RecoveryOperation {
+        case register(awaitingManifest: Bool)
+        case acknowledge(rawID: Int64)
+    }
+
+    private func writeRecoveryRecording(_ recording: RecoveryRecording, operation: RecoveryOperation) async throws -> Int64? {
+        guard recording.isValid else { throw DatabaseError.queryExecutionFailed("Invalid recovery recording") }
+        let commitment = recording.commitment
+        guard commitment.utf8.count == 64 else { throw DatabaseError.queryExecutionFailed("Invalid recovery recording commitment") }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        repeat {
+            try Task.checkCancellation()
+            switch try writeRecoveryRecordingIfAvailable(recording, commitment: commitment, operation: operation) {
+            case .committed(let rawID): return rawID
+            case .busy: try await Task.sleep(for: .milliseconds(10), clock: .continuous)
+            }
+        } while ContinuousClock.now < deadline
+        throw DatabaseError.queryExecutionFailed("Recovery recording registration is busy")
+    }
+
+    private enum RecoveryRegistration {
+        case busy
+        case committed(Int64?)
+    }
+
+    private func writeRecoveryRecordingIfAvailable(_ recording: RecoveryRecording, commitment: String,
+                                                    operation: RecoveryOperation) throws -> RecoveryRegistration {
+        guard let mutex = sqlite3_db_mutex(db) else {
+            throw DatabaseError.queryExecutionFailed("Recovery audio requires a serialized SQLite connection")
+        }
+        guard sqlite3_mutex_try(mutex) == SQLITE_OK else { return .busy }
+        defer { sqlite3_mutex_leave(mutex) }
+        guard sqlite3_get_autocommit(db) != 0, sqlite3_txn_state(db, nil) != SQLITE_TXN_WRITE else { return .busy }
+
+        // Only a refused BEGIN is retried automatically. The durable receipt
+        // arbitrates any later replay after an interrupted or uncertain attempt.
+        let begin = sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
+        guard begin == SQLITE_OK else {
+            if begin & 0xff == SQLITE_BUSY, sqlite3_get_autocommit(db) != 0 { return .busy }
+            throw DatabaseError.queryExecutionFailed("Cannot begin recovery recording registration")
+        }
+        defer { if sqlite3_get_autocommit(db) == 0 { try? executeStatement("ROLLBACK") } }
+
+        // Deliberately retain no source metadata, and do not cascade row retirement
+        // into receipt removal. The recording database allocates non-reused row IDs.
+        try PipelineSQL.execute(db, """
+            CREATE TABLE IF NOT EXISTS main.retrace_recovery_recording(
+                id TEXT PRIMARY KEY, commitment TEXT NOT NULL, raw_id INTEGER NOT NULL UNIQUE
+            ) WITHOUT ROWID
+            """)
+        let id = PipelineSQL.Value.text(recording.id.uuidString)
+        let receipt = try PipelineSQL.query(db, """
+            SELECT commitment,raw_id FROM main.retrace_recovery_recording WHERE id=?
+            """, [id]) { row in
+            (sqlite3_column_text(row, 0).map { String(cString: $0) }, sqlite3_column_int64(row, 1))
+        }.first
+        let start = Schema.dateToTimestamp(recording.start), end = Schema.dateToTimestamp(recording.end)
+        let identity: [PipelineSQL.Value] = [.text(recording.relativePath), .text(recording.source.rawValue),
+                                            .integer(start), .integer(end), .integer(recording.bytes)]
+        if let (prior, rawID) = receipt {
+            guard prior == commitment, rawID > 0 else {
+                throw DatabaseError.queryExecutionFailed("Conflicting recovery recording receipt")
+            }
+            let state = try recoveryRecordingState(rawID: rawID, identity: identity)
+            if state != .retired { try requireRecoveryPrivacyAccess(recording) }
+            if case .acknowledge(let expectedID) = operation {
+                guard expectedID == rawID else { throw DatabaseError.queryExecutionFailed("Recovery recording receipt has a different row") }
+                if state == .awaitingManifest {
+                    try PipelineSQL.execute(db, """
+                        UPDATE main.audio_captures SET transcript_status='pending' WHERE id=? AND transcript_status='awaiting_media'
+                        """, [.integer(rawID)])
+                    guard sqlite3_changes(db) == 1, try recoveryRecordingState(rawID: rawID, identity: identity) == .pending else {
+                        throw DatabaseError.queryExecutionFailed("Recovery recording manifest could not release its raw row")
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            try executeStatement("COMMIT")
+            return .committed(state == .retired ? nil : rawID)
+        }
+        guard case .register(let awaitingManifest) = operation else {
+            throw DatabaseError.queryExecutionFailed("Recovery recording receipt is missing")
+        }
+
+        try requireRecoveryPrivacyAccess(recording)
+        if let map = recording.privacySampleMap {
+            try AudioPrivacySQL.registerClock(db, map: map, frames: recording.frameCount,
+                                              path: recording.relativePath, digest: recording.sha256)
+        }
+        let lowEnergy = recording.deferForLowEnergy ? "?" : "NULL"
+        let arguments: [PipelineSQL.Value] = [.integer(start), .integer(end), .text(recording.source.rawValue),
+            .text(recording.relativePath), .integer(recording.bytes), .integer(Int64(CURRENT_PIPELINE_VERSION)),
+            .text(awaitingManifest ? "awaiting_media" : "pending")]
+        let quality: [PipelineSQL.Value] = recording.deferForLowEnergy ? [.text(AudioPreparationMetadata.lowEnergyPending)] : []
+        try PipelineSQL.execute(db, """
+            INSERT INTO main.audio_captures(session_id,text,start_time,end_time,source,confidence,audio_path,audio_size,
+                transcription_pass,pipeline_version,transcript_status,audio_variant,quality_flags)
+            VALUES(NULL,'',?,?,?,NULL,?,?,1,?,?,'raw',\(lowEnergy))
+            """, arguments + quality)
+        guard sqlite3_changes(db) == 1 else { throw DatabaseError.queryExecutionFailed("Recovery recording was not inserted") }
+        let rawID = sqlite3_last_insert_rowid(db)
+        try PipelineSQL.execute(db, "INSERT INTO main.retrace_recovery_recording(id,commitment,raw_id) VALUES(?,?,?)",
+                                [id, .text(commitment), .integer(rawID)])
+        guard sqlite3_changes(db) == 1 else { throw DatabaseError.queryExecutionFailed("Recovery recording receipt was not inserted") }
+        guard try recoveryRecordingState(rawID: rawID, identity: identity) == (awaitingManifest ? .awaitingManifest : .pending) else {
+            throw DatabaseError.queryExecutionFailed("Recovery recording did not retain its raw row")
+        }
+        try Task.checkCancellation()
+        try executeStatement("COMMIT")
+        recordPreparationMetric(outcome: recording.deferForLowEnergy ? "saved_low_energy" : "saved_unclassified", source: recording.source)
+        return .committed(rawID)
+    }
+
+    private enum RecoveryRawState: Int64 {
+        case retired, pending, awaitingManifest
+    }
+
+    private func recoveryRecordingState(rawID: Int64, identity: [PipelineSQL.Value]) throws -> RecoveryRawState {
+        let state = try PipelineSQL.integers(db, """
+            SELECT CASE
+                WHEN audio_path IS NOT ? OR source IS NOT ? OR start_time IS NOT ? OR end_time IS NOT ?
+                    OR audio_size IS NOT ? THEN -1
+                WHEN transcription_pass=1 AND batch_audio_path IS NULL
+                    AND transcript_status IN ('pending','needs_repair','awaiting_media')
+                    AND NOT EXISTS(SELECT 1 FROM main.audio_captures promoted
+                        WHERE promoted.batch_audio_path=a.audio_path AND promoted.source=a.source
+                          AND promoted.transcription_pass>1 AND length(trim(promoted.text))>0
+                          AND promoted.transcript_status IN ('transcribed','needs_repair','needs_review','language_uncertain'))
+                    THEN CASE WHEN transcript_status='awaiting_media' THEN 2 ELSE 1 END
+                ELSE 0
+            END FROM main.audio_captures a WHERE id=?
+            """, identity + [.integer(rawID)]).first
+        guard let resolved = RecoveryRawState(rawValue: state ?? 0) else {
+            throw DatabaseError.queryExecutionFailed("Recovery recording row identity changed")
+        }
+        return resolved
+    }
+
+    private func requireRecoveryPrivacyAccess(_ recording: RecoveryRecording) throws {
+        guard try AudioPrivacySQL.installed(db) else { return }
+
+        // Include the authoritative batch time, rounded out to the real interval,
+        // plus every independently mapped source window. The path can also have
+        // been included through an already catalogued companion or linked batch.
+        let start = (recording.start.timeIntervalSince1970 * 1_000).rounded(.down)
+        let end = max((recording.end.timeIntervalSince1970 * 1_000).rounded(.up), start + 1)
+        var windows: [PipelineSQL.Value] = [.real(start), .real(end)]
+        for mapping in recording.sourceRanges {
+            let source = mapping.source
+            let origin = source.approximateOrigin.timeIntervalSince1970
+            let lower = (origin + Double(source.startSample) / Double(source.sampleRate)) * 1_000
+            let upper = (origin + Double(source.startSample + source.sampleCount) / Double(source.sampleRate)) * 1_000
+            guard lower.isFinite, upper.isFinite, upper > lower else { throw AudioPrivacyIntervalError.conflict }
+            windows += [.real(lower.rounded(.down)), .real(upper.rounded(.up))]
+        }
+        let parameters = Array(repeating: "(?,?)", count: windows.count / 2).joined(separator: ",")
+        let denied = try PipelineSQL.integers(db, """
+            WITH recording_windows(lo,hi) AS (VALUES \(parameters))
+            SELECT EXISTS(SELECT 1 FROM main.retrace_audio_privacy_interval i
+              WHERE i.state='held' OR (i.state='deleted_interval' AND (
+                i.media_ready=0 OR EXISTS(SELECT 1 FROM recording_windows w WHERE i.start_ms<w.hi AND i.end_ms>w.lo)
+                OR EXISTS(SELECT 1 FROM main.retrace_audio_privacy_media p WHERE p.path=? AND p.interval_id=i.id))))
+            """, windows + [.text(recording.relativePath)])
+        guard denied == [0] else { throw AudioPrivacyIntervalError.conflict }
+
+        let deleted = try PipelineSQL.integers(db, """
+            SELECT EXISTS(SELECT 1 FROM main.retrace_audio_privacy_interval WHERE state='deleted_interval')
+            """)
+        guard deleted == [1] else { return }
+        guard let map = recording.privacySampleMap,
+              try PipelineSQL.integers(db, "SELECT count(*) FROM main.sqlite_schema WHERE name='retrace_audio_privacy_clock'") == [1],
+              try PipelineSQL.integers(db, """
+                SELECT EXISTS(SELECT 1 FROM main.retrace_audio_privacy_interval i
+                  LEFT JOIN main.retrace_audio_privacy_clock c ON c.id=i.id
+                  WHERE i.state='deleted_interval' AND (c.id IS NULL OR length(c.boot)<>36
+                    OR typeof(c.nanos)<>'integer' OR c.nanos<300000000000))
+                """) == [0] else { throw AudioPrivacyIntervalError.conflict }
+        // Packet uncertainty can extend the earliest or latest possible sample
+        // past the first or last packet's nominal time. Bound all packets once,
+        // then run exact sample selection only for physically intersecting cuts.
+        let tick: UInt64 = 62_500
+        var lower = UInt64(Int64.max), upper: UInt64 = 0
+        for packet in map.packets {
+            let extent = packet.uncertainty + UInt64(packet.count) * tick
+            guard packet.nanos >= packet.uncertainty, packet.nanos <= UInt64(Int64.max) - extent else {
+                throw AudioPrivacyIntervalError.conflict
+            }
+            lower = min(lower, packet.nanos - packet.uncertainty)
+            upper = max(upper, packet.nanos + extent)
+        }
+        guard upper > lower else { throw AudioPrivacyIntervalError.conflict }
+        let cuts = try PipelineSQL.integers(db, """
+            SELECT c.nanos FROM main.retrace_audio_privacy_clock c JOIN main.retrace_audio_privacy_interval i ON i.id=c.id
+            WHERE i.state='deleted_interval' AND c.boot=? AND c.nanos>? AND c.nanos-300000000000<?
+            """, [.text(map.boot.uuidString), .integer(Int64(lower)), .integer(Int64(upper))])
+        for cut in cuts {
+            guard let samples = map.frames(in: UInt64(cut - 300_000_000_000)..<UInt64(cut),
+                                           boot: map.boot, frameCount: recording.frameCount), samples.isEmpty else {
+                throw AudioPrivacyIntervalError.conflict
+            }
+        }
+    }
+
     // MARK: - Query Transcriptions
 
     /// A bounded live read, not an immutable snapshot or durable evidence grant.

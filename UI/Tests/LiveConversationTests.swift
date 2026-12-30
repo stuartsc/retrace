@@ -156,6 +156,17 @@ final class LiveConversationTests: XCTestCase {
         XCTAssertEqual(LiveSourcePresentation.queue(.system, health: health), "Saved queue unchecked")
     }
 
+    func testUncompressedCaptureIsVisiblePerTrackAndDoesNotMaskAFailedSave() {
+        let now = Date()
+        let health = LiveAudioHealthSnapshot(microphoneLastSavedAt: now, systemLastSavedAt: now,
+                                            uncompressedSources: [.microphone])
+        XCTAssertTrue(LiveSourcePresentation.saved(.microphone, health: health, now: now).contains("more space"))
+        XCTAssertFalse(LiveSourcePresentation.saved(.system, health: health, now: now).contains("more space"))
+        let failed = LiveAudioHealthSnapshot(microphoneLastSavedAt: now, recordingSaveFailures: [.microphone],
+                                            uncompressedSources: [.microphone])
+        XCTAssertTrue(LiveSourcePresentation.saved(.microphone, health: failed, now: now).contains("Save failed"))
+    }
+
     func testSourceQueueUsesOnlyItsOwnConfirmedCount() {
         let partial = LiveAudioHealthSnapshot(pendingBySource: [.microphone: 7, .system: 0],
             pendingCountsAreLowerBounds: true)
