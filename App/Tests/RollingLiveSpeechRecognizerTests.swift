@@ -1,6 +1,9 @@
 import Foundation
 import XCTest
+import Database
+import Processing
 import Shared
+import Storage
 @testable import App
 
 final class RollingLiveSpeechRecognizerTests: XCTestCase {
@@ -49,6 +52,196 @@ final class RollingLiveSpeechRecognizerTests: XCTestCase {
         let afterShutdown = await iterator.next()
         XCTAssertNil(afterShutdown)
     }
+
+    #if DEBUG
+    func testRunningMicrophoneRecogniserDrainsTwoSecondsInOrder() async throws {
+        let packets = microphonePackets(221)
+        let end = try XCTUnwrap(packets.last?.sampleIdentity).endSample
+        try await withStalledPreview(through: end) { live, native, release, forwarded in
+            let opening = try XCTUnwrap(packets.first)
+            live.input.offer(opening)
+            _ = try await waitForPreview(live, "opening word") { $0.spans.map(\.text) == ["opening"] }
+            try await offerWhileStalled(packets.dropFirst(), to: live, forwarded: forwarded)
+
+            let queued = await native.received
+            XCTAssertEqual(queued.map(\.id), [opening.id], "The running recogniser must still be held after its first result")
+            release.finish()
+
+            let preview = try await waitForPreview(live, "the full drained preview") { $0.spans.last?.endSample == end }
+            let received = await native.received
+            XCTAssertEqual(received.map(\.id), packets.map(\.id))
+            XCTAssertEqual(received.map(\.sampleIdentity), packets.map(\.sampleIdentity))
+            XCTAssertEqual(received.map(\.clockAnchor), packets.map(\.clockAnchor))
+            XCTAssertEqual(received.map(\.timestamp), packets.map(\.timestamp))
+            XCTAssertEqual(received.map(\.audioData), packets.map(\.audioData))
+            XCTAssertEqual(preview.state, .listening)
+            XCTAssertEqual(preview.spans.map(\.text), ["opening", "continuation"])
+            XCTAssertEqual(preview.spans.map(\.startSample), [0, 170])
+            XCTAssertEqual(preview.spans.map(\.endSample), [170, end])
+        }
+    }
+
+    func testRunningMicrophoneOverflowClearsPreviewAndRestartsWhileOriginalIsSaved() async throws {
+        let packets = microphonePackets(283)
+        let first = try XCTUnwrap(packets.first), crossing = try XCTUnwrap(packets.last)
+        let identity = try XCTUnwrap(first.sampleIdentity), threshold = try XCTUnwrap(crossing.sampleIdentity)
+        XCTAssertLessThanOrEqual(threshold.startSample - identity.endSample, 48_000)
+        XCTAssertGreaterThan(threshold.endSample - identity.endSample, 48_000)
+        let originals = AudioPipelineBufferPolicy.makeStream()
+        defer { originals.continuation.finish() }
+
+        try await withStalledPreview(through: nil) { live, native, _, forwarded in
+            func offerOriginal(_ packet: CapturedAudio) {
+                if case .enqueued = originals.continuation.yield(packet) { return }
+                XCTFail("The recording feed must accept every original packet")
+            }
+            offerOriginal(first)
+            live.input.offer(first)
+            _ = try await waitForPreview(live, "opening word") { $0.spans.map(\.text) == ["opening"] }
+            let pending = packets.dropFirst().dropLast()
+            pending.forEach(offerOriginal)
+            try await offerWhileStalled(pending, to: live, forwarded: forwarded)
+            let listening = await live.snapshot()
+            XCTAssertEqual(listening.state, .listening)
+            offerOriginal(crossing)
+            live.input.offer(crossing)
+
+            let interrupted = try await waitForPreview(live, "the sample-budget interruption") { $0.state == .interrupted }
+            XCTAssertTrue(interrupted.spans.isEmpty, "Preview words from the interrupted session must be cleared")
+            XCTAssertFalse(live.input.microphone.didDrop, "This must overflow inside the recogniser, after ingress")
+            let discarded = await native.received
+            XCTAssertEqual(discarded.map(\.id), [first.id])
+
+            let fresh = try XCTUnwrap(microphonePackets(1, generation: identity.recordingGeneration).first)
+            let freshIdentity = try XCTUnwrap(fresh.sampleIdentity)
+            live.input.offer(fresh)
+            let recovered = try await waitForPreview(live, "the restarted preview") { $0.spans.first?.source == freshIdentity }
+            XCTAssertEqual(recovered.state, .listening)
+            XCTAssertEqual(recovered.spans.map(\.text), ["recovered"])
+            XCTAssertEqual(recovered.spans.flatMap(\.tokens).map(\.text), ["recovered"])
+            let attempts = await native.attempts
+            XCTAssertEqual(attempts, 2)
+        }
+
+        originals.continuation.finish()
+        let savedIdentity = LiveAudioSampleIdentity(recordingGeneration: identity.recordingGeneration,
+            continuityID: identity.continuityID, startSample: 0, sampleCount: threshold.endSample,
+            sampleRate: 16_000, approximateOrigin: identity.approximateOrigin)
+        try await assertOriginalIsSaved(originals.stream, identity: savedIdentity)
+    }
+
+    private func withStalledPreview(through end: Int64?,
+        _ body: (LiveTranscriptionController, StalledMicrophoneRecogniser, AsyncStream<Void>.Continuation, AsyncStream<Int64>) async throws -> Void
+    ) async throws {
+        let release = AsyncStream<Void>.makeStream()
+        let forwarded = AsyncStream<Int64>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let native = StalledMicrophoneRecogniser(release: release.stream, end: end)
+        let live = LiveTranscriptionController(sourceIdleTimeout: .seconds(60), changed: {}, makeRecognizer: { native })
+        await live.setForwardCheckpointForTesting { _ = forwarded.continuation.yield($0) }
+        await live.setEnabled(true)
+        await live.setRecording(true)
+        defer { forwarded.continuation.finish() }
+        do {
+            _ = try await waitForPreview(live, "initial listening") { $0.state == .listening }
+            try await body(live, native, release.continuation, forwarded.stream)
+        } catch {
+            release.continuation.finish()
+            await live.close()
+            throw error
+        }
+        release.continuation.finish()
+        await live.close()
+    }
+
+    private func offerWhileStalled(_ packets: ArraySlice<CapturedAudio>, to live: LiveTranscriptionController,
+                                   forwarded: AsyncStream<Int64>) async throws {
+        // Each burst fits in the upstream 128-packet FIFO. Wait for its last
+        // packet to enter the native inbox before offering the next burst.
+        for offset in stride(from: packets.startIndex, to: packets.endIndex, by: 110) {
+            let batch = packets[offset..<min(offset + 110, packets.endIndex)]
+            let end = try XCTUnwrap(batch.last?.sampleIdentity).endSample
+            for packet in batch { live.input.offer(packet) }
+            _ = try await waitFor(forwarded, "forwarded microphone sample \(end)") { $0 == end }
+            XCTAssertFalse(live.input.microphone.didDrop)
+        }
+    }
+
+    private func waitForPreview(_ live: LiveTranscriptionController, _ description: String,
+                                matching: @escaping @Sendable (LiveTranscriptionSnapshot) -> Bool) async throws -> LiveTranscriptionSnapshot {
+        try await waitFor(await live.updates(), description, matching: matching)
+    }
+
+    private func waitFor<Value: Sendable>(_ stream: AsyncStream<Value>, _ description: String,
+                                         matching: @escaping @Sendable (Value) -> Bool) async throws -> Value {
+        try await withThrowingTaskGroup(of: Value.self) { group in
+            group.addTask {
+                for await value in stream where matching(value) { return value }
+                throw PreviewStallError.streamEnded(description)
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw PreviewStallError.deadline(description)
+            }
+            defer { group.cancelAll() }
+            let result = try await group.next()
+            return try XCTUnwrap(result)
+        }
+    }
+
+    private func microphonePackets(_ count: Int, generation: UUID = UUID()) -> [CapturedAudio] {
+        let origin = Date(), continuity = UUID(), route = NativeMutationFence()
+        var start: Int64 = 0
+        return (0..<count).map { index in
+            let frames: Int64 = index.isMultiple(of: 2) ? 170 : 171
+            let nanos = UInt64(start) * 62_500
+            defer { start += frames }
+            return CapturedAudio(timestamp: origin.addingTimeInterval(Double(start) / 16_000),
+                audioData: Data(repeating: UInt8(truncatingIfNeeded: index + 1), count: Int(frames) * 2),
+                duration: Double(frames) / 16_000, source: .microphone,
+                sampleIdentity: .init(recordingGeneration: generation, continuityID: continuity, startSample: start,
+                    sampleCount: frames, sampleRate: 16_000, approximateOrigin: origin),
+                clockAnchor: .init(sampleContinuousNanos: nanos, callbackContinuousNanos: nanos + 500,
+                    uncertaintyNanos: 500, nativePresentationValue: start, nativePresentationTimescale: 16_000,
+                    nativeSampleRate: 16_000, nativeFrameCount: Int(frames)), microphoneRouteAdmission: route)
+        }
+    }
+
+    private func assertOriginalIsSaved(_ stream: AsyncStream<CapturedAudio>, identity: LiveAudioSampleIdentity) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("retrace-preview-overflow-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = DatabaseManager(databasePath: directory.appendingPathComponent("test.db").path)
+        try await database.initialize()
+        do {
+            let connection = await database.getConnection()
+            let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+            let receiptStream = AsyncStream<PersistedAudioBatchReceipt>.makeStream()
+            defer { receiptStream.continuation.finish() }
+            let manager = AudioProcessingManager(transcriptionService: MockTranscriptionService(), transcriptionQueries: queries,
+                audioWriter: AudioSegmentWriter(storageRoot: directory), governor: PreviewStallRecordingGovernor(),
+                onPersistedBatch: { _ = receiptStream.continuation.yield($0) })
+            await manager.startProcessing(audioStream: stream)
+            receiptStream.continuation.finish()
+            var receipts = receiptStream.stream.makeAsyncIterator()
+            let first = await receipts.next()
+            let receipt = try XCTUnwrap(first)
+            let extra = await receipts.next()
+            XCTAssertNil(extra)
+            XCTAssertEqual(receipt.frameCount, identity.sampleCount)
+            XCTAssertFalse(receipt.sourceMappingIncomplete)
+            XCTAssertEqual(receipt.sourceRanges, [.init(source: identity, batchStartSample: 0)])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.fileURL.path))
+            XCTAssertGreaterThan(receipt.fileSize, 0)
+            let row = try await queries.getOldestUntranscribedBatch()
+            XCTAssertEqual(row?.id, receipt.rawBatchID)
+            XCTAssertEqual(row?.audioPath, receipt.relativePath)
+        } catch {
+            try await database.close()
+            throw error
+        }
+        try await database.close()
+    }
+    #endif
 
     func testForcedRolloverPublishesEachSampleRangeOnceAndRecoversSharedWarmSlot() async throws {
         let engines = HandoffEngines()
@@ -120,6 +313,62 @@ final class RollingLiveSpeechRecognizerTests: XCTestCase {
                      source: .microphone, sampleIdentity: id)
     }
 }
+
+#if DEBUG
+private enum PreviewStallError: Error {
+    case deadline(String)
+    case streamEnded(String)
+}
+
+private extension LiveAudioSampleIdentity {
+    var endSample: Int64 { startSample + sampleCount }
+}
+
+private actor StalledMicrophoneRecogniser: VoiceRecognitionProtocol {
+    let release: AsyncStream<Void>
+    let end: Int64?
+    private(set) var attempts = 0
+    private(set) var received: [CapturedAudio] = []
+
+    init(release: AsyncStream<Void>, end: Int64?) {
+        self.release = release
+        self.end = end
+    }
+
+    func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        attempts += 1
+        try await receive(.ready)
+        var packets = input.makeAsyncIterator()
+        guard let first = await packets.next(), let source = first.sampleIdentity else { return }
+        received.append(first)
+        if attempts == 2 {
+            try await receive(update("recovered", source: source, from: source.startSample, to: source.endSample))
+            while await packets.next() != nil { try Task.checkCancellation() }
+            return
+        }
+        try await receive(update("opening", source: source, from: source.startSample, to: source.endSample))
+        for await _ in release {}
+        try Task.checkCancellation()
+        while let packet = await packets.next() {
+            try Task.checkCancellation()
+            received.append(packet)
+            if let end, packet.sampleIdentity?.endSample == end {
+                try await receive(update("continuation", source: source, from: source.endSample, to: end))
+            }
+        }
+    }
+
+    private func update(_ text: String, source: LiveAudioSampleIdentity, from start: Int64, to end: Int64) -> VoiceRecognitionEvent {
+        .update(.init(source: source, startSample: start, endSample: end, text: text,
+            tokens: [.init(text: text, startSample: start, endSample: end, hasStartBoundary: true, hasEndBoundary: true)], isFinal: true))
+    }
+}
+
+private actor PreviewStallRecordingGovernor: BackgroundProcessingProtocol {
+    func acquire(_ kind: BackgroundProcessingKind) throws -> BackgroundProcessingPermit { throw CancellationError() }
+    func release(_ permit: BackgroundProcessingPermit) {}
+}
+#endif
 
 private actor WarmupAudioFeed {
     private let packets: [CapturedAudio]
