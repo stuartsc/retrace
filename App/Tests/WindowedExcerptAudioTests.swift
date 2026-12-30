@@ -422,6 +422,265 @@ final class WindowedExcerptAudioTests: XCTestCase {
         }
     }
 
+    private struct CheckedContextFixture {
+        let store: Store
+        let liveReader: LiveAudioContextReader
+        let writer: AudioSegmentWriter
+        let privacy: AudioPrivacyOutput
+        let mediaReader: AudioRefinementMediaReader
+        let target: PersistedAudioBatchReceipt
+        let verifiedWords: String
+        let targetTiming: [Range<Double>]
+
+        var since: Date { target.startTimestamp.addingTimeInterval(-1) }
+
+        func review(using model: QualityFixtureModel) async -> AudioContextualRefinementManager.RefinementResult {
+            let context = AudioContextualRefinementManager(transcriptionService: model,
+                transcriptionQueries: store.queries, audioWriter: writer, storageRoot: store.root, mediaReader: mediaReader,
+                automaticReader: { [liveReader] in liveReader }, power: { (true, false) })
+            return await BackgroundProcessingContext.$permit.withValue(BackgroundProcessingPermit(threadCount: 1)) {
+                await context.processAllPendingRefinements(maxBatches: 1, recentSince: since)
+            }
+        }
+    }
+
+    private enum CaptureTransition { case sameGrant, newLane, newFeature }
+
+    private func makeCheckedContextFixture(transition: CaptureTransition = .sameGrant) async throws -> CheckedContextFixture {
+        let root = try temporaryRoot()
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = try await Store(root, origin: Date().addingTimeInterval(-30))
+        addTeardownBlock { try await store.close() }
+        let liveReader = LiveAudioContextReader(database: store.database, conversationLineage: store.lineage)
+        addTeardownBlock { await liveReader.close() }
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let privacy = AudioPrivacyOutput()
+        let mediaReader = AudioRefinementMediaReader(privacyPermit: { try privacy.permit() }) { path, source in
+            guard let manifest = try await store.markers.audioManifest(relativePath: path),
+                  manifest.source == source else { throw MarkerAudioMediaError.invalidMedia }
+            return (manifest, try await store.media.verifiedBytes(for: manifest))
+        }
+
+        let preview = WindowedRecordingExcerpts(storeID: store.storeID)
+        let lane = NativeMutationFence()
+        func reviewDraft(_ fragments: [(samples: Range<Int64>, text: String)],
+                         startSample: Int64, frameCount: Int64,
+                         reading: String, timing: [Range<Double>]) async throws -> PersistedAudioBatchReceipt {
+            let saved = fragments.map(\.text).joined(separator: " ")
+            let item = try await store.write(source: .microphone, frequency: 440, draft: saved,
+                liveFragments: fragments, frameCount: frameCount, startSample: startSample,
+                preview: preview, lane: startSample > 0 && transition == .newLane ? NativeMutationFence() : lane)
+            let audio = item.receipt
+            try await store.queries.updateBatchOutcome(id: audio.rawBatchID, text: saved, transcriptStatus: "needs_review",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+            let model = QualityFixtureModel(text: reading, response: .timed, architecture: .largeV3Turbo, timing: timing) {}
+            let quality = AudioRefinementManager(transcriptionService: model, transcriptionQueries: store.queries,
+                audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: { liveReader })
+            let stats = await quality.processAllPendingRefinements(maxBatches: 1,
+                recentSince: audio.startTimestamp.addingTimeInterval(-1))
+            XCTAssertEqual(stats.attemptedCount, 1)
+            XCTAssertEqual(stats.keptCount, 1)
+            XCTAssertEqual(stats.refinedCount, 0)
+            XCTAssertEqual(stats.failedCount, 0)
+            let expectedPCM = try ExactAudioDecoder.decode(aac: Data(contentsOf: audio.fileURL),
+                expectedFrames: audio.frameCount)
+            let inputs = await model.inputs
+            XCTAssertEqual(inputs, [expectedPCM])
+            let retained = try await store.queries.getContextEntry(id: audio.rawBatchID)
+            XCTAssertEqual(retained?.text, saved)
+            XCTAssertEqual(retained?.transcriptStatus, "needs_review")
+            XCTAssertEqual(retained?.transcriptionPass, 1)
+            XCTAssertTrue(retained?.qualityFlags?.contains(AudioPreparationMetadata.contextRequested) == true)
+            return audio
+        }
+
+        func wordTimes(start: Double) -> [Range<Double>] {
+            (0..<6).map { index in
+                let onset = start + Double(index) * 0.2
+                return onset..<(onset + 0.15)
+            }
+        }
+
+        let verifiedWords = "bright silver branches followed careful footsteps"
+        let overlapWords = "quiet hikers passed beside tall lanterns"
+        let targetTiming = wordTimes(start: 0.55) + wordTimes(start: 2.1)
+        let earlier = try await reviewDraft([
+            (16_000..<48_000, verifiedWords),
+            (64_000..<96_000, "brown sparrows carried seeds across fields"),
+            (168_000..<190_000, overlapWords)
+        ], startSample: 0, frameCount: 192_000,
+            reading: "\(verifiedWords) yellow ducklings gathered stones near water \(overlapWords)",
+            timing: wordTimes(start: 1.1) + wordTimes(start: 4.1) + wordTimes(start: 10.55))
+        preview.discardWindows(source: .microphone)
+        if transition == .newFeature {
+            preview.setEnabled(false)
+            preview.setEnabled(true)
+        }
+        let target = try await reviewDraft([
+            (8_000..<32_000, overlapWords),
+            (32_000..<64_000, "red sails crossed cloudy harbour water")
+        ], startSample: 160_000, frameCount: 64_000,
+            reading: "\(overlapWords) small boats drifted through steady fog",
+            timing: targetTiming)
+        XCTAssertGreaterThan(earlier.endTimestamp, target.startTimestamp)
+        return .init(store: store, liveReader: liveReader, writer: writer, privacy: privacy, mediaReader: mediaReader,
+                     target: target, verifiedWords: verifiedWords, targetTiming: targetTiming)
+    }
+
+    func testAutomaticContextCannotCrossTheOriginalPreviewGrant() async throws {
+        for change in [CaptureTransition.newLane, .newFeature] {
+            let fixture = try await makeCheckedContextFixture(transition: change)
+            let selection = try await fixture.liveReader.selectAutomaticRefinement(inputPass: 2,
+                scope: .newestSince(fixture.since), cursor: nil, excluding: [], requireNearbyContext: true)
+            guard case .exhausted = selection else {
+                return XCTFail("A different preview grant must not supply prompt words after \(change)")
+            }
+        }
+    }
+
+    func testAutomaticContextUsesOnlyCheckedWordsBeforeTheTargetRecording() async throws {
+        let fixture = try await makeCheckedContextFixture()
+        let store = fixture.store, liveReader = fixture.liveReader, target = fixture.target
+        let verifiedWords = fixture.verifiedWords, privacy = fixture.privacy, since = fixture.since
+        let selection = try await store.queries.automaticRefinementSelection(inputPass: 2, scope: .newestSince(since),
+            cursor: nil, excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+        guard case .candidate(let candidate) = selection else {
+            return XCTFail("The checked earlier words did not admit the target for contextual review")
+        }
+        XCTAssertEqual(candidate.path, target.relativePath)
+        XCTAssertEqual(candidate.inputPass, 1)
+        let automaticSelection = try await liveReader.selectAutomaticRefinement(inputPass: 2, scope: .newestSince(since),
+            cursor: nil, excluding: [], requireNearbyContext: true)
+        guard case .candidate(let automaticCandidate) = automaticSelection else {
+            return XCTFail("The automatic reader did not find the target for contextual review")
+        }
+        XCTAssertEqual(automaticCandidate, candidate)
+        let selectedRecording = try await store.queries.recordingForRefinement(batchAudioPath: candidate.path,
+            inputPass: candidate.inputPass)
+        let recording = try XCTUnwrap(selectedRecording)
+        let snapshot = try await store.queries.getNearbyRefinementText(forBatchPath: candidate.path, recording: recording)
+        XCTAssertEqual(snapshot, verifiedWords)
+        let readerSnapshot = try await liveReader.automaticNearbyRefinementText(forBatchPath: candidate.path,
+            recording: recording)
+        XCTAssertEqual(readerSnapshot, verifiedWords)
+
+        let selectedProof = try await liveReader.automaticRefinementContext(forBatchPath: candidate.path, recording: recording)
+        let proof = try XCTUnwrap(selectedProof)
+        XCTAssertEqual(proof.text, verifiedWords)
+        XCTAssertTrue(proof.admitsMedia())
+        let before = try await store.queries.getContextEntry(id: target.rawBatchID)
+        let targetVersion = try XCTUnwrap(SavedAACVersion(target.fileURL))
+        privacy.block()
+        privacy.allowCheckedReads()
+        XCTAssertFalse(proof.admitsMedia())
+        try LocalAudioRefinementDecode.$promptSource.withValue(proof) {
+            XCTAssertThrowsError(try LocalAudioRefinementDecode.checkPromptSource())
+        }
+        let freshTargetPermit = try privacy.permit()
+        let recorded = try await store.queries.markWordingReviewed(batchAudioPath: candidate.path, expected: recording,
+            expectedContext: try XCTUnwrap(snapshot), contextProof: proof, privacyFence: freshTargetPermit,
+            mediaIsCurrent: { SavedAACVersion(target.fileURL) == targetVersion })
+        XCTAssertFalse(recorded, "The target remains readable, but its earlier hint lost permission")
+        let revoked = try await liveReader.automaticNearbyRefinementText(forBatchPath: candidate.path, recording: recording)
+        XCTAssertNil(revoked)
+
+        let contextModel = QualityFixtureModel(architecture: .largeV3Turbo) {}
+        let stats = await fixture.review(using: contextModel)
+        XCTAssertEqual(stats.attemptedCount, 0)
+        let contextualInputs = await contextModel.inputs
+        XCTAssertTrue(contextualInputs.isEmpty)
+        let after = try await store.queries.getContextEntry(id: target.rawBatchID)
+        XCTAssertEqual(after, before)
+    }
+
+    func testAutomaticContextRejectsAnIdenticalHintFromAReplacementSourceDuringInference() async throws {
+        for switchSource in [false, true] {
+            let fixture = try await makeCheckedContextFixture()
+            let queries = fixture.store.queries, liveReader = fixture.liveReader, target = fixture.target
+            let hint = fixture.verifiedWords
+            let raw = try await queries.getContextEntry(id: target.rawBatchID)
+            let draft = try XCTUnwrap(raw)
+            let selected = try await queries.recordingForRefinement(batchAudioPath: target.relativePath, inputPass: 1)
+            let recording = try XCTUnwrap(selected)
+            let originalContext = try await liveReader.automaticRefinementContext(forBatchPath: target.relativePath,
+                recording: recording)
+            let issued = try XCTUnwrap(originalContext)
+            XCTAssertEqual(issued.text, hint)
+            let targetPCM = try ExactAudioDecoder.decode(aac: Data(contentsOf: target.fileURL),
+                expectedFrames: target.frameCount)
+            let replacementStart = target.startTimestamp.addingTimeInterval(-3)
+            let replacementPath: String?
+            if switchSource {
+                let audio = try await fixture.writer.writeFullBatch(audioData: Data(targetPCM.prefix(32_000)),
+                    timestamp: replacementStart, source: target.source)
+                replacementPath = audio.filePath
+            } else {
+                replacementPath = nil
+            }
+
+            let revisedText = draft.text + " near shore"
+            let timing = fixture.targetTiming + [3.46..<3.61, 3.70..<3.86]
+            let model = QualityFixtureModel(text: revisedText, response: .timed, architecture: .largeV3Turbo,
+                timing: timing, expectedPrompt: hint) {
+                guard let replacementPath else { return }
+                do {
+                    _ = try await queries.insertTranscription(sessionID: nil, text: hint, startTime: replacementStart,
+                        endTime: replacementStart.addingTimeInterval(1), source: target.source, confidence: 0.99,
+                        words: [], audioPath: replacementPath, batchAudioPath: replacementPath)
+                    let replacement = try await liveReader.automaticRefinementContext(
+                        forBatchPath: target.relativePath, recording: recording)
+                    XCTAssertEqual(replacement?.text, issued.text)
+                    XCTAssertNotEqual(replacement, issued)
+                    XCTAssertTrue(issued.admitsMedia(), "The original media did not change")
+                } catch {
+                    XCTFail("Could not add the other confirmed source during inference: \(error)")
+                }
+            }
+
+            let stats = await fixture.review(using: model)
+            XCTAssertEqual(stats.attemptedCount, 1)
+            XCTAssertEqual(stats.refinedCount, switchSource ? 0 : 1)
+            XCTAssertEqual(stats.keptCount, 0)
+            let inputs = await model.inputs
+            XCTAssertEqual(inputs, [targetPCM])
+            let revisions = try await queries.searchTranscriptions(query: "harbour")
+            XCTAssertEqual(revisions.map(\.transcriptionPass), [switchSource ? 1 : 3])
+            XCTAssertEqual(revisions.map(\.text), [switchSource ? draft.text : revisedText])
+            XCTAssertEqual(revisions.map(\.audioPath), [target.relativePath])
+            let addedWords = try await queries.searchTranscriptions(query: "shore")
+            XCTAssertEqual(addedWords.map(\.text), switchSource ? [] : [revisedText])
+            let retained = try await queries.getRetainedFirstPassEntry(id: target.rawBatchID)
+            XCTAssertEqual(retained, draft)
+        }
+    }
+
+    func testAutomaticContextFindsCheckedTargetAcrossPagesOfUnqualifiedRows() async throws {
+        let fixture = try await makeCheckedContextFixture()
+        let reader = fixture.liveReader
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.newestSince(fixture.since)
+        for offset in [-1.0, 1.0] {
+            for index in 1...140 {
+                let start = fixture.target.startTimestamp.addingTimeInterval(offset * Double(index) * 0.005)
+                _ = try await fixture.store.queries.insertTranscription(sessionID: nil, text: "", startTime: start,
+                    endTime: start.addingTimeInterval(0.003), source: .system, confidence: nil, words: [])
+            }
+            var selection = try await reader.selectAutomaticRefinement(inputPass: 2, scope: scope,
+                cursor: nil, excluding: [], requireNearbyContext: true)
+            if offset > 0 {
+                guard case .scanIncomplete(let cursor) = selection else {
+                    return XCTFail("The first page of newer rows must return its continuation before the target")
+                }
+                selection = try await reader.selectAutomaticRefinement(inputPass: 2, scope: scope,
+                    cursor: cursor, excluding: [], requireNearbyContext: true)
+            }
+            guard case .candidate(let candidate) = selection else {
+                return XCTFail("The checked target was skipped at the page boundary")
+            }
+            XCTAssertEqual(candidate.path, fixture.target.relativePath)
+            XCTAssertEqual(candidate.inputPass, 1)
+        }
+    }
+
     func testAutomaticContextRequiresIndependentAgreementAndTimingForFinalWordCorrection() async throws {
         enum Scenario: CaseIterable {
             case aligned, interleavedNativeTracks, differentOccurrence, differentQualityWords, missingCorrectionTiming
@@ -1465,10 +1724,11 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let markers: TimelineMarkerService
         let media: MarkerAudioMediaService
         let generation = UUID(), continuity = UUID()
-        let origin = Date().addingTimeInterval(-10)
+        let origin: Date
 
-        init(_ root: URL) async throws {
+        init(_ root: URL, origin: Date = Date().addingTimeInterval(-10)) async throws {
             self.root = root
+            self.origin = origin
             database = DatabaseManager(databasePath: root.appendingPathComponent("recordings.db").path)
             try await database.initialize()
             let connection = await database.getConnection()
@@ -1481,31 +1741,41 @@ final class WindowedExcerptAudioTests: XCTestCase {
 
         func write(source: AudioSource, rowSource: AudioSource? = nil, frequency: Double,
                    draft: String = "the approved delivery for tomorrow",
-                   liveFragments: [(samples: Range<Int64>, text: String)]? = nil, frameCount: Int64 = 32_000) async throws
+                   liveFragments: [(samples: Range<Int64>, text: String)]? = nil, frameCount: Int64 = 32_000,
+                   startSample: Int64 = 0, preview: WindowedRecordingExcerpts? = nil,
+                   lane: NativeMutationFence = NativeMutationFence()) async throws
             -> (selection: WindowedExcerptAudioSelection, receipt: PersistedAudioBatchReceipt) {
-            let samples: [Int16] = (0..<frameCount).map { Int16(8_000 * sin(Double($0) * 2 * .pi * frequency / 16_000)) }
+            let sampleRange = startSample..<(startSample + frameCount)
+            let start = origin.addingTimeInterval(Double(startSample) / 16_000)
+            let samples: [Int16] = sampleRange.map { Int16(8_000 * sin(Double($0) * 2 * .pi * frequency / 16_000)) }
             let pcm = samples.withUnsafeBytes { Data($0) }
             let encoded = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(
-                audioData: pcm, timestamp: origin, source: source)
-            // Equal-length, independently playable AACs. A legal MP4 free box rules
-            // out rejecting the substituted tone just because the file size changed.
+                audioData: pcm, timestamp: start, source: source)
             let url = root.appendingPathComponent(encoded.filePath)
             var bytes = try Data(contentsOf: url)
-            let padding = 65_536 - bytes.count
-            guard padding >= 8 else { throw MarkerAudioMediaError.invalidMedia }
-            var boxSize = UInt32(padding).bigEndian
-            withUnsafeBytes(of: &boxSize) { bytes.append(contentsOf: $0) }
-            bytes.append(contentsOf: "free".utf8)
-            bytes.append(Data(count: padding - 8))
-            try bytes.write(to: url, options: .atomic)
-            let end = origin.addingTimeInterval(Double(frameCount) / 16_000)
-            let id = try await queries.insertRawBatch(startTime: origin, endTime: end, source: rowSource ?? source,
+            if encoded.filePath.hasSuffix(".m4a") {
+                // Equalise short AACs so a substituted tone cannot be
+                // rejected just because the file size changed.
+                let padding = max(8, 65_536 - bytes.count)
+                var boxSize = UInt32(padding).bigEndian
+                withUnsafeBytes(of: &boxSize) { bytes.append(contentsOf: $0) }
+                bytes.append(contentsOf: "free".utf8)
+                bytes.append(Data(count: padding - 8))
+                try bytes.write(to: url, options: .atomic)
+            } else {
+                // Recovery WAV files already have equal lengths. Appending
+                // an M4A box would corrupt their exact PCM header and count.
+                XCTAssertTrue(AudioRecoveryPath.isRecording(encoded.filePath))
+                XCTAssertEqual(try ExactAudioDecoder.decodeRecording(bytes, expectedFrames: frameCount), pcm)
+            }
+            let end = start.addingTimeInterval(Double(frameCount) / 16_000)
+            let id = try await queries.insertRawBatch(startTime: start, endTime: end, source: rowSource ?? source,
                 audioPath: encoded.filePath, audioSize: Int64(bytes.count))
             let receipt = PersistedAudioBatchReceipt(rawBatchID: id, relativePath: encoded.filePath,
                 fileURL: url, fileSize: Int64(bytes.count),
                 frameCount: frameCount, sampleRate: 16_000, channels: 1, source: source,
-                startTimestamp: origin, endTimestamp: end, sourceRanges: [
-                    .init(source: .init(recordingGeneration: generation, continuityID: continuity, startSample: 0,
+                startTimestamp: start, endTimestamp: end, sourceRanges: [
+                    .init(source: .init(recordingGeneration: generation, continuityID: continuity, startSample: startSample,
                         sampleCount: frameCount, sampleRate: 16_000, approximateOrigin: origin), batchStartSample: 0)])
             if let liveFragments {
                 let manifest = try await media.register(receipt)
@@ -1515,21 +1785,21 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 let proof = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: id, relativePath: encoded.filePath,
                     encodedSHA256: manifest.sha256, frameCount: frameCount, source: source, sampleRate: 16_000,
                     channels: 1, ranges: manifest.sourceRanges, mappingIncomplete: false))
-                let lane = NativeMutationFence()
                 let output = source == .system ? NativeMutationFence() : nil
                 let excerpt: WindowedRecordingExcerpt
                 if liveFragments.isEmpty {
                     excerpt = try XCTUnwrap(WindowedRecordingExcerpt(storeID: storeID, recording: proof,
                         text: draft, expiresAt: Date().addingTimeInterval(60), lane: lane, output: output))
                 } else {
-                    let ledger = WindowedRecordingExcerpts(storeID: storeID)
+                    let ledger = preview ?? WindowedRecordingExcerpts(storeID: storeID)
                     let identity = proof.range.source
                     for fragment in liveFragments {
                         let bytes = Int(fragment.samples.lowerBound * 2)..<Int(fragment.samples.upperBound * 2)
-                        let complete = try XCTUnwrap(ledger.submit(identity: identity, samples: fragment.samples,
+                        let absolute = (startSample + fragment.samples.lowerBound)..<(startSample + fragment.samples.upperBound)
+                        let complete = try XCTUnwrap(ledger.submit(identity: identity, samples: absolute,
                             pcm: Data(pcm[bytes]), source: source, lane: lane, output: output))
-                        complete(.init(source: identity, startSample: fragment.samples.lowerBound,
-                            endSample: fragment.samples.upperBound, text: fragment.text, tokens: [], isFinal: false))
+                        complete(.init(source: identity, startSample: absolute.lowerBound,
+                            endSample: absolute.upperBound, text: fragment.text, tokens: [], isFinal: false))
                     }
                     excerpt = try XCTUnwrap(ledger.take(for: proof, originalPCM: pcm))
                     XCTAssertEqual(excerpt.text, draft)

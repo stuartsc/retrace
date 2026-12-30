@@ -82,6 +82,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let manifest: AudioMediaManifest
         let identity: LiveAudioSampleIdentity
         var excerpt: Excerpt?
+        var checked: ReviewedExcerpt?
         var reboundExcerpt: ReboundExcerpt?
         var conflicted = false
         var nativeRanges: [Range<Int64>] = []
@@ -97,6 +98,97 @@ public final class ConversationAudioLineage: @unchecked Sendable {
     private var pathsByTrack = [AudioSource: [String]]()
 
     public init() {}
+
+    // In-memory only. A checked recording stays provisional. Keep indices,
+    // sample limits and media ownership here, never a second copy of the text.
+    // The existing 128-recording limit per source also bounds these entries.
+    struct ReviewedExcerpt: Sendable {
+        let token: UUID
+        let rowID: Int64
+        let start: Date
+        let manifest: AudioMediaManifest
+        let samples: LiveAudioSampleIdentity
+        let previewGrant: ConversationExcerptGrant
+        let runs: [(words: Range<Int>, end: Int64)]
+        let fence: NativeMutationFence
+        let currentFile: @Sendable () -> Bool
+        let expires: ContinuousClock.Instant
+
+        var path: String { manifest.relativePath }
+    }
+
+    struct HintPair: Sendable {
+        let earlier: ReviewedExcerpt
+        let target: ReviewedExcerpt
+        let words: Range<Int>
+    }
+
+    func rememberReview(_ checked: AudioTranscriptionQueries.CheckedHint, rowID: Int64, start: Date,
+                        saved: String, fence: NativeMutationFence, currentFile: @escaping @Sendable () -> Bool) {
+        let manifest = checked.manifest
+        guard let samples = manifest.sourceRanges.first?.source,
+              checked.runs.count <= 8,
+              let windows = excerptWindows(rowID: rowID, manifest: manifest, saved: saved),
+              !windows.isEmpty, currentFile(), (try? fence.withAdmission { true }) == true else { return }
+        var runs: [(words: Range<Int>, end: Int64)] = []
+        for range in checked.runs {
+            guard range.lowerBound >= 0, range.upperBound <= windows.count, (3...12).contains(range.count),
+                  let first = windows[range].first, windows[range].allSatisfy({ $0 == first }) else { return }
+            runs.append((range, samples.startSample + first.upperBound))
+        }
+        let path = manifest.relativePath
+        lock.withLock {
+            guard let item = byPath[path], !item.conflicted, item.rawID == rowID,
+                  item.manifest == manifest, item.sentencePass == 0,
+                  let grant = item.excerpt?.grant else { return }
+            byPath[path]?.checked = ReviewedExcerpt(token: UUID(), rowID: rowID, start: start, manifest: manifest,
+                samples: samples, previewGrant: grant, runs: runs, fence: fence, currentFile: currentFile,
+                expires: .now.advanced(by: .seconds(900)))
+        }
+    }
+
+    /// Only the immediate predecessor on the original sample clock can
+    /// contribute. A phrase extending into the shared five seconds is excluded
+    /// in full, even if the reader placed its final word before the boundary.
+    func checkedPairs(for path: String? = nil) -> [HintPair] {
+        let entries = lock.withLock { byPath.values.compactMap { item -> ReviewedExcerpt? in
+            guard !item.conflicted, item.sentencePass == 0 else { return nil }
+            return item.checked
+        } }
+        let now = ContinuousClock.now
+        let tracks = Dictionary(grouping: entries) { $0.manifest.source }
+        var pairs: [HintPair] = []
+        for track in tracks.values {
+            let ordered = track.sorted { $0.start < $1.start }
+            let counts = Dictionary(grouping: ordered, by: \.start)
+            for (earlier, target) in zip(ordered, ordered.dropFirst()) {
+                let a = earlier.samples, b = target.samples
+                let interval = target.start.timeIntervalSince(earlier.start)
+                guard path == nil || target.path == path,
+                      counts[earlier.start]?.count == 1, counts[target.start]?.count == 1,
+                      earlier.expires > now, target.expires > now,
+                      earlier.previewGrant == target.previewGrant,
+                      earlier.fence === target.fence, earlier.rowID != target.rowID,
+                      earlier.manifest.nativeStoreID == target.manifest.nativeStoreID,
+                      a.recordingGeneration == b.recordingGeneration, a.continuityID == b.continuityID,
+                      a.sampleRate == b.sampleRate, a.approximateOrigin == b.approximateOrigin,
+                      a.startSample < b.startSample, a.startSample + a.sampleCount >= b.startSample,
+                      interval > 0, interval <= 30,
+                      abs(interval - Double(b.startSample - a.startSample) / Double(b.sampleRate)) < 0.003,
+                      let last = earlier.runs.filter({ $0.end <= b.startSample })
+                        .max(by: { ($0.end, $0.words.upperBound) < ($1.end, $1.words.upperBound) }) else { continue }
+                pairs.append(.init(earlier: earlier, target: target, words: last.words))
+            }
+        }
+        return pairs.sorted { $0.target.start > $1.target.start }
+    }
+
+    func stillCurrent(_ pair: HintPair) -> Bool {
+        guard pair.earlier.currentFile(), pair.target.currentFile(),
+              (try? pair.target.fence.withAdmission { true }) == true,
+              let now = checkedPairs(for: pair.target.path).first else { return false }
+        return now.earlier.token == pair.earlier.token && now.target.token == pair.target.token
+    }
 
     /// Reopen an original by its own file clock. Saved sentences have UTC
     /// millisecond bounds, not the recogniser's precise input ranges or grants.

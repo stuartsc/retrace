@@ -7,6 +7,7 @@ import Shared
 /// The service container joins active reads before releasing the recording store.
 public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioReviewReading {
     private let openConnection: @Sendable () async throws -> SQLiteConnection
+    private let conversationLineage: ConversationAudioLineage?
     private var connection: SQLiteConnection?
     private var queries: AudioTranscriptionQueries?
     private var opening: (id: UUID, task: Task<SQLiteConnection, Error>)?
@@ -20,11 +21,14 @@ public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioRev
     }
     #endif
 
-    init(database: DatabaseManager, busyTimeoutMilliseconds: Int32? = nil) {
+    init(database: DatabaseManager, busyTimeoutMilliseconds: Int32? = nil,
+         conversationLineage: ConversationAudioLineage? = nil) {
+        self.conversationLineage = conversationLineage
         openConnection = { try await database.makeRecallReadConnection(busyTimeoutMilliseconds: busyTimeoutMilliseconds) }
     }
 
     init(openConnection: @escaping @Sendable () async throws -> SQLiteConnection) {
+        self.conversationLineage = nil
         self.openConnection = openConnection
     }
 
@@ -97,7 +101,12 @@ public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioRev
 
     public func automaticNearbyRefinementText(forBatchPath path: String,
         recording: AudioTranscriptionQueries.RefinementRecording) async throws -> String? {
-        try await automaticRead { try await $0.automaticNearbyRefinementText(forBatchPath: path, recording: recording) }
+        try await automaticRefinementContext(forBatchPath: path, recording: recording)?.text
+    }
+
+    public func automaticRefinementContext(forBatchPath path: String, recording: AudioTranscriptionQueries.RefinementRecording)
+        async throws -> AudioTranscriptionQueries.RefinementContext? {
+        try await automaticRead { try await $0.automaticRefinementContext(forBatchPath: path, recording: recording) }
     }
 
     public func automaticPendingRawBatchMatches(_ batch: UntranscribedBatch, isRepair: Bool) async throws -> Bool {
@@ -169,7 +178,7 @@ public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioRev
         // must share that first published actor, including its cursor identity.
         if let queries { return queries }
         guard let pointer = opened.getConnection() else { throw AudioContextReadError.closed }
-        let reader = AudioTranscriptionQueries(db: pointer)
+        let reader = AudioTranscriptionQueries(db: pointer, conversationLineage: conversationLineage)
         connection = opened
         queries = reader
         return reader
