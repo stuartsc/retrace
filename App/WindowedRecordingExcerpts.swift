@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Processing
 import Shared
 
 /// A store-bound record of exact local model inputs. Each track retains at most
@@ -29,6 +30,13 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         let recording: NativeFirstPassBatch
         let continuation: AsyncStream<WindowedRecordingExcerpt>.Continuation
         var last: WindowedRecordingExcerpt?
+        var ending: (window: UUID, timeout: Task<Void, Never>)?
+        var protectedPrefix: UUID?
+
+        func finish() {
+            ending?.timeout.cancel()
+            continuation.finish()
+        }
     }
     private struct Track {
         let identity: LiveAudioSampleIdentity
@@ -43,12 +51,12 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         }
 
         mutating func finishReservation(_ id: UUID) {
-            reservations.removeValue(forKey: id)?.continuation.finish()
+            reservations.removeValue(forKey: id)?.finish()
             windows.removeAll { $0.owner == id }
         }
 
         mutating func finishAll() {
-            for reservation in reservations.values { reservation.continuation.finish() }
+            for reservation in reservations.values { reservation.finish() }
             reservations.removeAll()
             windows.removeAll()
         }
@@ -222,7 +230,25 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
     private func publishReservation(_ id: UUID, in track: inout Track, feature: NativeMutationFence, now: Date) {
         guard var reservation = track.reservations[id] else { return }
         let owned = track.windows.filter { $0.owner == id && $0.expires > now && $0.admitted }
-        if let excerpt = ready(owned, recording: reservation.recording, feature: feature),
+        var settled = owned
+        if let ending = reservation.ending {
+            if let pending = owned.first(where: { $0.id == ending.window && $0.text == nil }) {
+                settled.removeAll { $0.samples.lowerBound == pending.samples.lowerBound }
+            } else {
+                ending.timeout.cancel()
+                reservation.ending = nil
+                track.reservations[id] = reservation
+            }
+        }
+        if let id = reservation.protectedPrefix, let prior = owned.first(where: { $0.id == id }),
+           let draft = prior.text {
+            settled.removeAll { input in
+                guard input.samples.lowerBound == prior.samples.lowerBound,
+                      input.samples.upperBound > prior.samples.upperBound, let longer = input.text else { return false }
+                return !TranscriptRevisionQuality.admitsSettlingEnd(draft: draft, longer: longer)
+            }
+        }
+        if let excerpt = ready(settled, recording: reservation.recording, feature: feature),
            reservation.last.map({ excerpt.extends($0) }) ?? true {
             reserve(excerpt, track: &track)
             reservation.continuation.yield(excerpt)
@@ -230,6 +256,15 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             track.reservations[id] = reservation
         }
         if !owned.contains(where: { $0.text == nil }) { track.finishReservation(id) }
+    }
+
+    private func releaseEnding(_ id: UUID, source: AudioSource) {
+        lock.withLock {
+            guard let feature, var track = tracks[source], track.reservations[id]?.ending != nil else { return }
+            track.reservations[id]?.ending = nil
+            publishReservation(id, in: &track, feature: feature, now: Date())
+            tracks[source] = track
+        }
     }
 
     /// At commit only, pre-authorise already submitted model inputs using the same
@@ -247,6 +282,25 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             let approved = Set(matches.map(\.id))
             for i in track.windows.indices where approved.contains(track.windows[i].id) { track.windows[i].owner = reservationID }
             track.reservations[reservationID] = .init(recording: recording, continuation: delivery.continuation)
+            // A preview that has reached its last second can already be in
+            // flight when the recorder commits. Publish independent passages
+            // immediately. Give just that growing, fully verified input at
+            // most 200 ms to finish before saving its shorter draft. Neither
+            // capture nor an already published revision waits on this timer.
+            if let tail = matches.max(by: { $0.samples.upperBound < $1.samples.upperBound }),
+               tail.text == nil,
+               tail.samples.count >= LocalWindowedPreviewRecognizer.maximumPassageSamples - recording.range.source.sampleRate,
+               let prior = matches.filter({ $0.text != nil && $0.samples.lowerBound == tail.samples.lowerBound &&
+                   $0.samples.upperBound < tail.samples.upperBound }).max(by: { $0.samples.upperBound < $1.samples.upperBound }) {
+                let source = recording.source
+                let until = ContinuousClock.now.advanced(by: .milliseconds(200))
+                let timeout = Task { [weak self] in
+                    do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
+                    self?.releaseEnding(reservationID, source: source)
+                }
+                track.reservations[reservationID]?.ending = (tail.id, timeout)
+                track.reservations[reservationID]?.protectedPrefix = prior.id
+            }
             publishReservation(reservationID, in: &track, feature: feature, now: now)
             return WindowedExcerptArrival(stream: delivery.stream, expiresAt: expires) { [weak self] in
                 self?.lock.withLock {
