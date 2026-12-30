@@ -1521,6 +1521,13 @@ public actor AudioProcessingManager {
                   verifiedExcerptMedia: media)
     }
 
+    private func noteFreshCommit() async {
+        guard activeAutomaticKind == .freshTranscription,
+              let permit = BackgroundProcessingContext.permit, activeAutomaticPermit?.id == permit.id,
+              let reporter = governor as? any FreshTranscriptionProgressReporting else { return }
+        await reporter.noteFreshTranscriptionCommitted(permit)
+    }
+
     private func resumeExcerptReview(_ batch: PersistedAudioBatch) async throws -> Bool {
         guard let pending = batch.pendingRecord, let excerpt = pending.windowedExcerpt, excerpt.rawAttempted,
               let media = batch.verifiedQualityMedia, let agreement = windowedQualityReader?.agreement,
@@ -1547,6 +1554,7 @@ public actor AudioProcessingManager {
         }
         agreement.activate(rowID: pending.id, waitingID: id)
         NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
+        await noteFreshCommit()
         return true
     }
 
@@ -1705,11 +1713,13 @@ public actor AudioProcessingManager {
                     if direct {
                         NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
                     }
+                    await noteFreshCommit()
                     return true
                 }
                 guard try await preserveFirstPassDraft(pending, queries: queries, media: persistedBatch.verifiedQualityMedia) else {
                     throw PendingAudioCompletionError.staleRow
                 }
+                await noteFreshCommit()
                 return true
             }
 
@@ -1869,6 +1879,7 @@ public actor AudioProcessingManager {
                 _ = try await queries.insertTranscriptionsBatch(transcriptionsBatch)
             }
 
+            if persistedBatch.pendingRecord != nil { await noteFreshCommit() }
             await publishCommittedBatch(persistedBatch)
 
             // Step 6: Update statistics
@@ -1954,6 +1965,13 @@ public actor AudioProcessingManager {
             verifiedExcerptMedia: persisted.verifiedQualityMedia, nativeSpeechRanges: nativeSpeechRanges,
             nativeUpdateRanges: nativeUpdateRanges, nativePublicationGrant: nativePublicationGrant) else {
             throw PendingAudioCompletionError.staleRow
+        }
+        switch transcriptStatus {
+        case "needs_repair", AudioTranscriptStatus.transcribed.rawValue, AudioTranscriptStatus.needsReview.rawValue,
+             AudioTranscriptStatus.probableSilence.rawValue, AudioTranscriptStatus.probableJunk.rawValue,
+             AudioTranscriptStatus.languageUncertain.rawValue:
+            await noteFreshCommit()
+        default: break
         }
         // An uncertain but retained first pass is still evidence. Later repair may improve it.
         if !text.isEmpty { await publishCommittedBatch(persisted) }

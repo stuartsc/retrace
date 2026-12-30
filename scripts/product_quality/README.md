@@ -188,9 +188,15 @@ The context pass also counts deadlines while reading nearby words (`context`).
 The five counts add up to `read_budget_exceeded`. They count log events.
 One recording may have several attempts.
 
-`review_observations` reports automatic review turns revoked after exhausting
-the 15-second budget separately from interruptions by input, live speech or
-other governor reasons. These observations do not change the cycle's exit
+`review_observations` reports timeouts separately from interruptions by
+input, live speech or other governor reasons. The ordinary budget for a
+short pause or waiting fresh speech is 15 seconds. If a fresh request
+interrupts a full quiet grant, actual progress on a fresh recording can
+earn one recovery turn in the next five minutes. This needs mains power,
+five minutes of inactivity and another macOS grant. It stops at 60 seconds
+or earlier if the user returns, speech needs the model, or pressure rises.
+Ordinary quiet work without competing fresh requests can run past 15 seconds.
+These observations do not change the cycle's exit
 status. `review_release_elapsed_ms` counts releases with a measured duration,
 shows how many logged at least 15 seconds after rounding to milliseconds
 and reports the maximum. The governor can

@@ -57,6 +57,172 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         try await checkMissingMedia(.replacedDuringManifestLookup, needsContext: true)
     }
 
+    func testSlowQualityReviewCommitsDuringContinuedSavedAudioArrivals() async throws {
+        try await checkSlowReviewWithSavedWaiters(needsContext: false)
+    }
+
+    func testSlowContextReviewCommitsDuringContinuedSavedAudioArrivals() async throws {
+        try await checkSlowReviewWithSavedWaiters(needsContext: true)
+    }
+
+    private func checkSlowReviewWithSavedWaiters(needsContext: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("automatic-review-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                               attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let database = DatabaseManager(testingUnencryptedDatabasePath: root.appendingPathComponent("recordings.db").path)
+        try await database.initialize()
+        addTeardownBlock { try await database.close() }
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let reader = LiveAudioContextReader(database: database)
+        addTeardownBlock { await reader.close() }
+
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let target = try await saveFinishedDraft(start: now.addingTimeInterval(-120), writer: writer,
+            queries: queries, root: root)
+        let interrupted = try await saveFinishedDraft(start: now.addingTimeInterval(-30), writer: writer,
+            queries: queries, root: root, text: Self.olderDraft, frames: 64_000)
+        let storeID = try await database.activityStoreID()
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
+        addTeardownBlock { try await markers.close() }
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID })
+        for receipt in [target, interrupted] {
+            _ = try await media.register(receipt)
+            if needsContext {
+                try await saveContext(start: receipt.startTimestamp.addingTimeInterval(-10), writer: writer, queries: queries)
+                let input = try await reader.automaticRecordingForRefinement(batchAudioPath: receipt.relativePath, inputPass: 1)
+                let marked = try await queries.markWordingReviewed(batchAudioPath: receipt.relativePath,
+                    expected: XCTUnwrap(input), mediaIsCurrent: { true })
+                XCTAssertTrue(marked)
+            }
+        }
+        let before = try await reader.getRetainedFirstPassEntry(id: target.rawBatchID)
+        let interruptedBefore = try await reader.getRetainedFirstPassEntry(id: interrupted.rawBatchID)
+
+        let clock = QuietGrantClock()
+        let grant = ConsumableBackgroundGrant()
+        let governor = BackgroundProcessingGovernor(scheduler: grant, monotonicNow: { clock.now },
+            reviewOnMains: { true })
+        addTeardownBlock { await governor.close() }
+        let refresh: @Sendable () async -> Void = {
+            await governor.updateEnvironment(.init(idleSeconds: 600, resourceUsage: .init(
+                observedAt: now, sampleUptime: clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
+                oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
+        }
+        await refresh()
+        let model = BacklogReviewTranscriber(text: Self.regression, governor: governor)
+        let inference = BackgroundTranscriptionService(service: model, governor: governor)
+        let mediaReader = verifiedMediaReader(markers: markers, media: media)
+        let automaticReader: AutomaticAudioReviewReader = { reader }
+        let quality = AudioRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: automaticReader)
+        let context = AudioContextualRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: automaticReader,
+            power: { (true, false) })
+
+        for (index, mayFinish) in [false, true].enumerated() {
+            let gate = AsyncStream<Void>.makeStream()
+            await model.holdNextResult(until: gate.stream)
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    var priority = AudioReviewPriority()
+                    let rest = await AppCoordinator.runLocalAudioRefinementTurn(priority: &priority, governor: governor,
+                        quality: quality, context: context, now: { now }, stillEnabled: { true })
+                    XCTAssertEqual(rest, .seconds(15))
+                }
+                defer {
+                    gate.continuation.finish()
+                    group.cancelAll()
+                }
+                try await waitForReviewFixture("Review never reached inference") {
+                    await model.calls.count == index + 1
+                }
+                clock.advance(10)
+                await refresh()
+                let start = now.addingTimeInterval(Double(index * 10))
+                let audio = try await writer.writeFullBatch(audioData: Data(count: 32_000),
+                    timestamp: start, source: .microphone)
+                let saved = try await queries.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(1),
+                    source: .microphone, audioPath: audio.filePath, audioSize: audio.fileSize)
+                group.addTask {
+                    try await BackgroundProcessingContext.run(governor: governor, kind: .freshTranscription) {
+                        try await queries.updateBatchOutcome(id: saved, text: "",
+                            transcriptStatus: AudioTranscriptStatus.probableSilence.rawValue, detectedLanguage: nil,
+                            audioVariant: "raw", qualityFlags: nil)
+                        let permit = try XCTUnwrap(BackgroundProcessingContext.permit)
+                        await governor.noteFreshTranscriptionCommitted(permit)
+                    }
+                }
+                try await waitForReviewFixture("Saved audio never queued behind the running review") {
+                    await governor.snapshot().waitingCount == 1
+                }
+                let waiting = try await queries.getUntranscribedBatchCount()
+                XCTAssertEqual(waiting, 1)
+                clock.advance(5)
+                await refresh()
+                let afterOrdinaryDeadline = await governor.automaticReviewStatus()
+                XCTAssertEqual(afterOrdinaryDeadline, mayFinish ? .admitted : .idle,
+                    mayFinish ? "An ordinary timeout followed by a saved first pass should give the next quiet review more time"
+                    : "The first saved recording must still be able to preempt a quiet review at 15 seconds")
+                if mayFinish {
+                    clock.advance(35)
+                    await refresh()
+                    let atFiftySeconds = await governor.automaticReviewStatus()
+                    XCTAssertEqual(atFiftySeconds, .admitted,
+                        "A slow quiet review must still be admitted after 50 seconds with a saved recording waiting")
+                    let blocked = await governor.snapshot()
+                    XCTAssertEqual(blocked.activeKind, .localAudioRefinement)
+                    XCTAssertEqual(blocked.waitingCount, 1)
+                }
+                gate.continuation.finish()
+                group.addTask {
+                    try await Task.sleep(for: .seconds(5))
+                    throw ReviewTimeout()
+                }
+                _ = try await group.next()
+                _ = try await group.next()
+            }
+            let pendingAfterRelease = try await queries.getUntranscribedBatchCount()
+            XCTAssertEqual(pendingAfterRelease, 0, "The queued first pass must finish after the review releases")
+            if !mayFinish {
+                let targetAfterTimeout = try await reader.getRetainedFirstPassEntry(id: target.rawBatchID)
+                let afterTimeout = try await reader.getRetainedFirstPassEntry(id: interrupted.rawBatchID)
+                XCTAssertEqual(targetAfterTimeout, before)
+                XCTAssertEqual(afterTimeout, interruptedBefore)
+                clock.advance(15)
+                grant.grant()
+                await refresh()
+            }
+        }
+
+        let targetAfter = try await reader.getRetainedFirstPassEntry(id: target.rawBatchID)
+        let expected = needsContext
+            ? [AudioPreparationMetadata.contextReview]
+            : [AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested]
+        XCTAssertEqual(reviewFlags(targetAfter), reviewFlags(before).union(expected),
+            "Slow automatic review must commit its receipt to the retained draft")
+        XCTAssertEqual(targetAfter?.text, Self.original)
+        XCTAssertEqual(targetAfter?.transcriptionPass, 1)
+        XCTAssertEqual(targetAfter?.transcriptStatus, "needs_review")
+        let calls = await model.calls
+        XCTAssertEqual(calls.map { $0.pcm.count }, [Int(interrupted.frameCount * 2), Int(target.frameCount * 2)])
+        XCTAssertEqual(calls.map { $0.prompt != nil }, [needsContext, needsContext])
+        XCTAssertTrue(calls.allSatisfy(\.automaticallyAdmitted))
+    }
+
+    private func waitForReviewFixture(_ message: String, ready: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !(await ready()) {
+            guard ContinuousClock.now < deadline else {
+                XCTFail(message)
+                throw ReviewTimeout()
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     private enum ReviewMediaIssue {
         case missingFile
         case missingManifest
@@ -492,11 +658,14 @@ private actor BacklogReviewTranscriber: TranscriptionProtocol {
     let text: String
     let governor: BackgroundProcessingGovernor
     private(set) var calls: [Call] = []
+    private var resultGate: AsyncStream<Void>?
 
     init(text: String, governor: BackgroundProcessingGovernor) {
         self.text = text
         self.governor = governor
     }
+
+    func holdNextResult(until gate: AsyncStream<Void>) { resultGate = gate }
 
     func initialize() {}
     func cleanup() {}
@@ -506,6 +675,11 @@ private actor BacklogReviewTranscriber: TranscriptionProtocol {
         let admission = await governor.automaticReviewStatus()
         calls.append(.init(pcm: data, prompt: initialPrompt, automaticallyAdmitted: admission == .admitted
             && BackgroundProcessingContext.permit != nil && !BackgroundProcessingContext.explicitRequest))
+        if let gate = resultGate {
+            resultGate = nil
+            var iterator = gate.makeAsyncIterator()
+            _ = await iterator.next()
+        }
         let words = text.split(separator: " ").map {
             TranscriptionWord(word: String($0), start: 0.1, end: 0.35, confidence: 0.95)
         }
