@@ -13,6 +13,7 @@ struct ConversationPassage: Identifiable {
     let traceID: UUID?
     var alternatives: [ConversationAlternative] = []
     var originalRecordingWording: String? = nil
+    var earlierDraftEnding: String? = nil
     /// A growing draft can still play a verified original that contains all its samples.
     var liveOriginal: AudioTranscription?
     var isLive: Bool { item == nil }
@@ -34,7 +35,7 @@ struct ConversationPassage: Identifiable {
     fileprivate func identified(by id: String) -> Self {
         .init(id: id, startedAt: startedAt, source: source, text: text,
               speaker: speaker, item: item, traceID: traceID, alternatives: alternatives,
-              originalRecordingWording: originalRecordingWording, liveOriginal: liveOriginal)
+              originalRecordingWording: originalRecordingWording, earlierDraftEnding: earlierDraftEnding, liveOriginal: liveOriginal)
     }
 }
 
@@ -261,6 +262,7 @@ final class ConversationReading {
                   let earlierSpeech = Self.spokenWords(prefix) else { continue }
             rows[index].passage.originalRecordingWording = source[index].passage.text
             rows[index].passage.text = earlierSpeech
+            rows[index].passage.earlierDraftEnding = end.earlierEnding
         }
         return (rows.indices.compactMap { folded.contains($0) ? nil : rows[$0] }, overlap)
     }

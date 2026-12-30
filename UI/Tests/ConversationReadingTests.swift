@@ -316,6 +316,24 @@ final class ConversationReadingTests: XCTestCase {
         }
     }
 
+    func testLongGrowingDraftShowsItsUncertainEndingOnceAndKeepsBothRecordings() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        for (tail, laterText, earlierEnding) in [
+            ("We saw the waves turn around.", "We saw the waves turn round. Then we left.", "around."),
+            ("A runner was due to arrive a…", "A runner was due to arrive after lunch.", "a…")
+        ] {
+            let parts = ["Go, go, go!", tail]
+            let earlier = try window(591, at: 0, text: parts.joined(separator: " "),
+                excerpts: [10_000..<50_000, 168_000..<212_000], grant: grant, lengths: parts.map { $0.utf8.count })
+            let later = try window(592, at: 160_000, text: laterText, excerpts: [168_000..<248_000], grant: grant)
+            let rows = readWindows([later, earlier]).rows(live: [])
+            XCTAssertEqual(rows.map(\.text), [laterText, parts[0]])
+            XCTAssertEqual(rows.last?.originalRecordingWording, earlier.row.text)
+            XCTAssertEqual(rows.last?.earlierDraftEnding, earlierEnding)
+            XCTAssertEqual(rows.map { $0.actionItem?.recording?.id }, [592, 591])
+        }
+    }
+
     func testDifferentGrantsClocksAndUnrelatedInputRangesKeepBothOriginalTexts() throws {
         let lane = NativeMutationFence(), feature = NativeMutationFence()
         let grant = ConversationExcerptGrant(lane: lane, output: nil, feature: feature)
