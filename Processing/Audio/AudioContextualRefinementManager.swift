@@ -261,7 +261,7 @@ public actor AudioContextualRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting(_, let snapshot, let legacyFence):
+                case .keptExisting(_, let snapshot, let legacyFence, _):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
@@ -443,7 +443,18 @@ public actor AudioContextualRefinementManager {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .inference) }
             return .failed(phase: .inference, reason: "transcription_failed")
         }
-        let transcription = decision.transcription
+        let saved = recording.inputText
+        let completion: ExcerptReadingAgreement.Completion?
+        if automatic, decision.status == .transcribed, decision.qualityFlags.isEmpty,
+           decision.audioVariant == .raw, decision.attempts == 1, let privacyFence, let originalManifest,
+           let rowID = recording.retainedWindowedExcerptID, let agreement = mediaReader?.agreement {
+            completion = agreement.completingTiming(rowID: rowID, start: recording.startTime, saved: saved,
+                manifest: originalManifest, privacyFence: privacyFence, reading: decision.transcription,
+                prompt: prompt, queries: transcriptionQueries)
+        } else {
+            completion = nil
+        }
+        let transcription = completion?.reading ?? decision.transcription
 
         // 7. Segment into sentences
         let sentences = SentenceSegmenter.segment(
@@ -453,11 +464,11 @@ public actor AudioContextualRefinementManager {
             wordTimingCoverage: transcription.wordTimingCoverage
         )
 
-        let saved = recording.inputText
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
         let quality = TranscriptRevisionQuality.evaluateRecording(stage: .context, saved: saved, candidate: candidate,
             result: transcription, candidateIsClean: decision.status == .transcribed,
             verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
+            completesAgreedTiming: completion != nil,
             excerptWindows: windows,
             liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
             previousWordTimings: recording.inputPass == 2)
@@ -524,6 +535,7 @@ public actor AudioContextualRefinementManager {
                 with: transcriptionsBatch, expectedRecording: recording, expectedContext: contextSnapshot,
                 privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
                     SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
+                        && completion?.isCurrent() != false
                 }
             )
             guard !inserted.isEmpty else {

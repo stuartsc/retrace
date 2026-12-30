@@ -7,7 +7,7 @@ import Shared
 public struct TranscriptRevisionQuality: Sendable {
     public enum Stage: String, Sendable { case preview, firstPass, quality, context }
     private enum Reason: String, Sendable {
-        case initial, equivalent, extensionAccepted, correction, corroboratedCorrection, corroboratedExtension
+        case initial, equivalent, extensionAccepted, correction, corroboratedCorrection, corroboratedExtension, corroboratedTiming
         case bounds, empty, flagged, confidence, repetition, protectedTerm, loss, unsupported, masking
     }
     public let accept: Bool
@@ -348,7 +348,25 @@ public struct TranscriptRevisionQuality: Sendable {
         return capitalisedTag != .personalName && capitalisedTag != .placeName && capitalisedTag != .organizationName
     }
 
-    private enum Agreement { case none, whole, embedded }
+    /// The later timed reading cannot resolve ambiguity about which of two
+    /// repeated words was missing. Only one earlier omission is recoverable,
+    /// and it must sit outside the three independently timed closing words.
+    static func missingUnchangedPosition(saved: String, reading: DetailedTranscriptionResult) -> Int? {
+        let count = reading.words.count + 1
+        guard (6...32).contains(count), saved.utf8.count <= 4096, reading.text.utf8.count <= 4096,
+              let old = plainWords(saved, count: count), let new = plainWords(reading.text, count: count),
+              old.dropLast().elementsEqual(new.dropLast()), old.last != new.last,
+              let timed = plainWords(reading.words.map(\.word).joined(separator: " "), count: count - 1)
+        else { return nil }
+        var missing: Int?
+        for gap in new.indices where timed.indices.allSatisfy({ timed[$0] == new[$0 < gap ? $0 : $0 + 1] }) {
+            guard missing == nil, gap < count - 3 else { return nil }
+            missing = gap
+        }
+        return missing
+    }
+
+    private enum Agreement { case none, whole, embedded, completedTiming }
 
     private static func supportsCorroboratedCorrection(
         saved: String, candidate: String, wordCount: Int, pairs: [(Int, Int)], confidence: Double?,
@@ -363,7 +381,8 @@ public struct TranscriptRevisionQuality: Sendable {
               let index = old.indices.first(where: { old[$0] != new[$0] }), index > 0,
               pairs.allSatisfy({ old[$0.0] == new[$0.1] }) else { return false }
 
-        let minimum = wordCount <= 7 ? 0.85 : 0.95
+        let minimum = agreement == .completedTiming ? 0.90 : (wordCount <= 7 ? 0.85 : 0.95)
+        if agreement == .completedTiming && index != wordCount - 1 { return false }
         guard wordCount <= 7 || index == wordCount - 1 || agreement == .embedded,
               let replacementScore = wordEvidence[index].1, (minimum...1).contains(replacementScore),
               !old.indices.contains(where: { other in
@@ -432,6 +451,7 @@ public struct TranscriptRevisionQuality: Sendable {
     static func evaluateRecording(stage: Stage, saved: String, candidate: String,
                                   result: DetailedTranscriptionResult, candidateIsClean: Bool,
                                   verifiedExcerptDuration: Double?, corroboratedFullReading: Bool = false,
+                                  completesAgreedTiming: Bool = false,
                                   excerptWindows: [Range<Double>?]? = nil,
                                   liveReadingDuration: Double? = nil, previousWordTimings: Bool = false) -> Self {
         func hasCompleteTiming() -> Bool {
@@ -464,9 +484,12 @@ public struct TranscriptRevisionQuality: Sendable {
                             previousWordTimings: previousWordTimings && timing == .timedFullReading)
         }
         let confirmed = corroboratedFullReading && result.language == "en"
+        let completion = completesAgreedTiming && stage == .context && result.language == "en" &&
+            timing == .timedExcerpt && position != nil && agreementWords(candidate) != nil &&
+            agreementWords(candidate) == agreementWords(result.text)
         let standard = evaluate(stage: stage, saved: saved, candidate: candidate, confidence: confidence,
                                 candidateIsClean: candidateIsClean, wordEvidence: evidence, timing: timing,
-                                agreement: confirmed ? .whole : .none, position: position)
+                                agreement: completion ? .completedTiming : (confirmed ? .whole : .none), position: position)
         guard !standard.accept, confirmed, candidateIsClean, stage == .quality, timing == .timedExcerpt,
               let position, let full = agreementWords(result.text), agreementWords(candidate) == full,
               let span = correctionSpan(saved: saved, full: candidate, fieldCount: result.words.count),
@@ -621,10 +644,11 @@ public struct TranscriptRevisionQuality: Sendable {
                 return verdict(false, .protectedTerm)
             }
         }
-        if agreement != .none, stage == .quality, timing == .timedExcerpt, oldCount == newCount,
+        if agreement != .none, stage == .quality || agreement == .completedTiming,
+           timing == .timedExcerpt, oldCount == newCount,
            supportsCorroboratedCorrection(saved: saved, candidate: candidate, wordCount: oldCount, pairs: pairs,
                                           confidence: confidence, wordEvidence: wordEvidence, agreement: agreement) {
-            return verdict(true, .corroboratedCorrection)
+            return verdict(true, agreement == .completedTiming ? .corroboratedTiming : .corroboratedCorrection)
         }
         // Inside a longer reading the generic one-word rule cannot stand in
         // for a corroborated content-word correction.

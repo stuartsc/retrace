@@ -346,6 +346,168 @@ final class WindowedExcerptAudioTests: XCTestCase {
         }
     }
 
+    func testAutomaticContextRequiresIndependentAgreementAndTimingForFinalWordCorrection() async throws {
+        enum Scenario: CaseIterable {
+            case aligned, differentOccurrence, differentQualityWords, missingCorrectionTiming, changedPrivacy
+            case straddlesTwoWords, hintContainsReplacement, movedWithinWindow, gapOutsideEarlierWords
+            case weakQuality, qualityOutsideInput, missingAdjacentTiming
+        }
+
+        for scenario in Scenario.allCases {
+            let root = try temporaryRoot()
+            addTeardownBlock { try FileManager.default.removeItem(at: root) }
+            let store = try await Store(root)
+            addTeardownBlock { try await store.close() }
+            let liveReader = LiveAudioContextReader(database: store.database)
+            addTeardownBlock { await liveReader.close() }
+            let writer = AudioSegmentWriter(storageRoot: root)
+            let privacy = AudioPrivacyOutput()
+            let saved = "The worker had packed several heavy wooden crates."
+            let corrected = "The worker had packed several heavy wooden boxes."
+            let fragments: [(samples: Range<Int64>, text: String)] = [
+                (0..<19_200, "The worker had packed several"), (19_200..<38_400, "heavy"),
+                (38_400..<57_600, "wooden"), (57_600..<76_800, "crates.")
+            ]
+            let timing = [0.08..<0.24, 0.26..<0.41, 0.44..<0.56, 0.60..<0.76, 0.82..<1.03,
+                          1.24..<1.44, 2.48..<2.69, 3.70..<3.91]
+            let item = try await store.write(source: .microphone, frequency: 440, draft: saved,
+                                              liveFragments: fragments, frameCount: 80_000)
+            let recording = item.receipt
+            let registered = try await store.markers.audioManifest(relativePath: recording.relativePath)
+            let manifest = try XCTUnwrap(registered)
+            let original = try Data(contentsOf: recording.fileURL)
+            let expectedPCM = try ExactAudioDecoder.decode(aac: original, expectedFrames: recording.frameCount)
+            let expectedWindows = fragments.flatMap { fragment in
+                Array(repeating: fragment.samples, count: fragment.text.split(separator: " ").count)
+            }
+            XCTAssertEqual(store.queries.excerptWindows(rowID: recording.rawBatchID, manifest: manifest, saved: saved),
+                           expectedWindows, "\(scenario)")
+
+            let first = QualityFixtureModel(text: corrected, architecture: .small) {}
+            let completed = expectation(description: "Small finished its unprompted reading: \(scenario)")
+            let manager = AudioProcessingManager(transcriptionService: first, transcriptionQueries: store.queries,
+                audioWriter: writer, governor: LimitedQualityPermits(released: completed))
+            await manager.setWindowedQualityReader(.init(agreement: privacy.readingAgreement,
+                privacyPermit: { try privacy.permit() }) { batch in
+                try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
+                                                           markers: store.markers, media: store.media)
+            })
+            await manager.setStandaloneExcerptReviewAvailability { .ready }
+            let input = AsyncStream<CapturedAudio>.makeStream()
+            let worker = Task { await manager.startProcessing(audioStream: input.stream) }
+            await fulfillment(of: [completed], timeout: 5)
+            input.continuation.finish()
+            await worker.value
+            let firstInputs = await first.inputs
+            XCTAssertEqual(firstInputs, [expectedPCM], "\(scenario)")
+            let beforeQuality = try await store.queries.getContextEntry(id: recording.rawBatchID)
+            XCTAssertEqual(beforeQuality?.text, saved, "\(scenario)")
+            XCTAssertEqual(beforeQuality?.transcriptStatus, "needs_review", "\(scenario)")
+
+            let mediaReader = AudioRefinementMediaReader(agreement: privacy.readingAgreement,
+                privacyPermit: { try privacy.permit() }) { path, source in
+                guard let manifest = try await store.markers.audioManifest(relativePath: path),
+                      manifest.source == source else { throw MarkerAudioMediaError.invalidMedia }
+                return (manifest, try await store.media.verifiedBytes(for: manifest))
+            }
+            let qualityText = scenario == .differentQualityWords
+                ? "The worker had packed several heavy wooden baskets." : corrected
+            let missing = scenario == .missingCorrectionTiming ? timing.count - 1 :
+                (scenario == .missingAdjacentTiming ? timing.count - 2 : 2)
+            var initialTiming = timing
+            if scenario == .qualityOutsideInput { initialTiming[5] = 1.14..<1.44 }
+            let qualityModel = QualityFixtureModel(text: qualityText, response: .timed, architecture: .largeV3Turbo,
+                timing: initialTiming, uncertainPrefix: scenario == .weakQuality ? timing.count : 0,
+                untimedWordIndex: missing) {}
+            let quality = AudioRefinementManager(transcriptionService: qualityModel, transcriptionQueries: store.queries,
+                audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: { liveReader })
+            let since = recording.startTimestamp.addingTimeInterval(-1)
+            let second = await quality.processAllPendingRefinements(maxBatches: 1, recentSince: since)
+            let qualityInputs = await qualityModel.inputs
+            XCTAssertEqual(qualityInputs, [expectedPCM], "\(scenario)")
+            XCTAssertEqual(second.attemptedCount, 1, "\(scenario)")
+            XCTAssertEqual(second.refinedCount, 0, "\(scenario)")
+            XCTAssertEqual(second.keptCount, 1, "\(scenario)")
+            XCTAssertEqual(second.failedCount, 0, "\(scenario)")
+            let afterQuality = try await store.queries.getContextEntry(id: recording.rawBatchID)
+            XCTAssertEqual(afterQuality?.text, saved, "\(scenario)")
+            XCTAssertTrue(afterQuality?.qualityFlags?.contains(AudioPreparationMetadata.contextRequested) == true,
+                          "\(scenario)")
+            let earlyHits = try await store.queries.searchTranscriptions(query: "boxes")
+            XCTAssertTrue(earlyHits.isEmpty, "\(scenario)")
+
+            let neighbour = scenario == .hintContainsReplacement
+                ? "The shipping committee has counted the boxes."
+                : "The shipping committee has finished its quarterly agenda."
+            let neighbourStart = recording.startTimestamp.addingTimeInterval(-10)
+            let neighbourPCM = (0..<16_000).map { Int16(6_000 * sin(Double($0) * 0.17)) }.withUnsafeBytes { Data($0) }
+            let neighbouringAudio = try await writer.writeFullBatch(audioData: neighbourPCM, timestamp: neighbourStart,
+                                                                    source: recording.source)
+            _ = try await store.queries.insertTranscription(sessionID: nil, text: neighbour, startTime: neighbourStart,
+                endTime: neighbourStart.addingTimeInterval(1), source: recording.source, confidence: nil, words: [],
+                audioPath: neighbouringAudio.filePath, batchAudioPath: neighbouringAudio.filePath)
+            if scenario == .changedPrivacy {
+                privacy.block()
+                privacy.allowCheckedReads()
+            }
+            var contextualTiming = timing
+            if scenario == .differentOccurrence {
+                // Still within the final Live fragment, but disjoint from Turbo's unprompted word.
+                contextualTiming[timing.count - 1] = 4.32..<4.53
+            } else if scenario == .straddlesTwoWords {
+                contextualTiming[timing.count - 1] = 3.80..<4.53
+            } else if scenario == .movedWithinWindow {
+                contextualTiming[timing.count - 1] = 3.74..<3.96
+            } else if scenario == .gapOutsideEarlierWords {
+                // Context alone is ordered, but the word would overlap its
+                // neighbour in the earlier, unprompted reading.
+                contextualTiming[2] = 0.44..<0.64
+                contextualTiming[3] = 0.65..<0.76
+            }
+            let contextModel = QualityFixtureModel(text: corrected, response: .timed, architecture: .largeV3Turbo,
+                                                   timing: contextualTiming, expectedPrompt: neighbour) {}
+            let context = AudioContextualRefinementManager(transcriptionService: contextModel,
+                transcriptionQueries: store.queries, audioWriter: writer, storageRoot: root, mediaReader: mediaReader,
+                automaticReader: { liveReader }, power: { (true, false) })
+            let third = await BackgroundProcessingContext.$permit.withValue(BackgroundProcessingPermit(threadCount: 1)) {
+                await context.processAllPendingRefinements(maxBatches: 1, recentSince: since)
+            }
+            let contextInputs = await contextModel.inputs
+            XCTAssertEqual(contextInputs, [expectedPCM], "\(scenario)")
+            let accepted = scenario == .aligned || scenario == .movedWithinWindow
+            XCTAssertEqual(third.attemptedCount, 1, "\(scenario)")
+            XCTAssertEqual(third.refinedCount, accepted ? 1 : 0, "\(scenario)")
+            XCTAssertEqual(third.keptCount, accepted ? 0 : 1, "\(scenario)")
+            XCTAssertEqual(third.failedCount, 0, "\(scenario)")
+            let hits = try await store.queries.searchTranscriptions(query: "wooden")
+            XCTAssertEqual(hits.map(\.text), [accepted ? corrected : saved], "\(scenario)")
+            XCTAssertEqual(hits.map(\.transcriptionPass), [accepted ? 3 : 1], "\(scenario)")
+            XCTAssertEqual(hits.map(\.audioPath), [recording.relativePath], "\(scenario)")
+            if accepted {
+                let row = try XCTUnwrap(hits.first)
+                // The last pass keeps playback anchors, not the internal
+                // word windows used to evaluate a subsequent pass.
+                let anchor = try XCTUnwrap(store.lineage.anchors(for: hits, storeID: store.storeID)[row.id])
+                let originalSamples: Range<Int64> = 1_280..<62_560
+                XCTAssertEqual(anchor.samples, originalSamples, "\(scenario)")
+                XCTAssertEqual(anchor.recognisedRanges, [originalSamples], "\(scenario)")
+                let start = try XCTUnwrap(beforeQuality).startTime
+                let storedEnd = Schema.timestampToDate(Schema.dateToTimestamp(start.addingTimeInterval(3.91)))
+                XCTAssertEqual(row.endTime, storedEnd, "\(scenario)")
+            }
+            let correctedHits = try await store.queries.searchTranscriptions(query: "boxes")
+            let savedHits = try await store.queries.searchTranscriptions(query: "crates")
+            let thisRecording = correctedHits.filter { $0.audioPath == recording.relativePath }
+            XCTAssertEqual(thisRecording, accepted ? hits : [], "\(scenario)")
+            XCTAssertEqual(savedHits, accepted ? [] : hits, "\(scenario)")
+            let retained = try await store.queries.getRetainedFirstPassEntry(id: recording.rawBatchID)
+            XCTAssertEqual(retained?.text, saved, "\(scenario)")
+            let playback = try await store.media.verifiedBytes(for: manifest)
+            XCTAssertEqual(playback, original, "\(scenario)")
+            XCTAssertEqual(try Data(contentsOf: recording.fileURL), original, "\(scenario)")
+        }
+    }
+
     func testReopenedExcerptKeepsOriginalWordsInQualityAndContextReviews() async throws {
         for evidence in [ExcerptEvidence.reopenedAligned, .reopenedDisjoint] {
             for contextual in [false, true] {
@@ -1157,17 +1319,19 @@ private actor QualityFixtureModel: TranscriptionProtocol {
     let timing: [Range<Double>]?
     let expectedPrompt: String?
     let uncertainPrefix: Int
+    let untimedWordIndex: Int?
     private var text: String
     let onFirst: @Sendable () async -> Void
     private(set) var inputs: [Data] = []
     init(text: String = "We confirm the approved delivery for tomorrow.", response: Response = .untimed,
          architecture: WhisperModelArchitecture? = nil, timing: [Range<Double>]? = nil, expectedPrompt: String? = nil,
-         uncertainPrefix: Int = 0, onFirst: @escaping @Sendable () async -> Void) {
+         uncertainPrefix: Int = 0, untimedWordIndex: Int? = nil, onFirst: @escaping @Sendable () async -> Void) {
         self.response = response
         self.architecture = architecture
         self.timing = timing
         self.expectedPrompt = expectedPrompt
         self.uncertainPrefix = uncertainPrefix
+        self.untimedWordIndex = untimedWordIndex
         self.text = text
         self.onFirst = onFirst
     }
@@ -1184,14 +1348,16 @@ private actor QualityFixtureModel: TranscriptionProtocol {
             XCTAssertTrue(wordLevel)
             let tokens = text.split(separator: " ")
             if let timing, timing.count != tokens.count { throw MarkerAudioMediaError.invalidMedia }
-            let words = tokens.enumerated().map { index, word in
+            let words: [TranscriptionWord] = tokens.enumerated().compactMap { index, word in
+                guard index != untimedWordIndex else { return nil }
                 let start = Double(index) * 0.2
                 let range = timing?[index] ?? start..<(start + 0.18)
                 return TranscriptionWord(word: String(word), start: range.lowerBound,
                                          end: range.upperBound, confidence: index < uncertainPrefix ? 0.69 : 0.97)
             }
             return .init(text: text, words: words, language: "en", duration: Double(pcm.count) / 32_000,
-                         wordTimingCoverage: .complete, whisperArchitecture: architecture)
+                         wordTimingCoverage: untimedWordIndex == nil ? .complete : .partial,
+                         whisperArchitecture: architecture)
         }
         return .init(text: text, words: [], language: "en",
                      duration: Double(pcm.count) / 32_000, whisperArchitecture: architecture)

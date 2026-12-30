@@ -896,7 +896,7 @@ REVISION_REASONS = {
     b"keep": {b"bounds", b"empty", b"flagged", b"confidence", b"repetition", b"protectedTerm",
               b"loss", b"unsupported", b"masking"},
     b"eligible": {b"initial", b"equivalent", b"extensionAccepted", b"correction",
-                  b"corroboratedCorrection", b"corroboratedExtension"},
+                  b"corroboratedCorrection", b"corroboratedExtension", b"corroboratedTiming"},
 }
 RECEIPT_ERROR = re.compile(rb"\[AudioRevision\] outcome=review_receipt_(failed|deferred)")
 READ_BUDGET = re.compile(
@@ -974,6 +974,8 @@ def _record_log_event(line: bytes, prefix: re.Match[bytes], counts: dict, age: f
         if check[1] == b"preview" and (check["confidence"] != b"na" or check[2] in (b"confidence", b"flagged")):
             return False
         if check[2] in {b"corroboratedCorrection", b"corroboratedExtension"} and check[1] != b"quality":
+            return False
+        if check[2] == b"corroboratedTiming" and check[1] != b"context":
             return False
         if check[2] == b"correction" and check[1] not in (b"quality", b"context"):
             return False

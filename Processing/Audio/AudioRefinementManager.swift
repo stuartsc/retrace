@@ -547,7 +547,8 @@ enum AudioRefinementBatchResult {
     case deferred(phase: AudioRefinementPhase, reason: String = "cancelled")
     case refined(sentenceCount: Int)
     case skipped(reason: String)
-    case keptExisting(reason: String, contextSnapshot: String? = nil, legacyFence: NativeMutationFence? = nil)
+    case keptExisting(reason: String, contextSnapshot: String? = nil, legacyFence: NativeMutationFence? = nil,
+                      timing: ExcerptReadingAgreement.PartialTiming? = nil)
     case failed(phase: AudioRefinementPhase, reason: String)
 
     /// fileExists alone cannot distinguish a missing file from denied access.
@@ -588,7 +589,7 @@ enum AudioRefinementBatchResult {
             return "phase=commit outcome=committed sentences=\(count)"
         case .skipped(let reason):
             return "phase=quality reason=\(reason) outcome=skipped"
-        case .keptExisting(let reason, _, _):
+        case .keptExisting(let reason, _, _, _):
             return "phase=quality reason=\(reason) outcome=kept_existing"
         case .failed(let phase, let reason):
             return "phase=\(phase.rawValue) reason=\(reason) outcome=failed"
@@ -930,7 +931,7 @@ public actor AudioRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting(let reason, _, let legacyFence):
+                case .keptExisting(let reason, _, let legacyFence, let timing):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
@@ -938,6 +939,7 @@ public actor AudioRefinementManager {
                             privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
                                 mediaIsCurrent() && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
                             })
+                        if committed, let timing { mediaReader?.agreement?.didRetain(timing) }
                     } catch {
                         if !BackgroundProcessingContext.isCancelled, !(error is CancellationError),
                            AutomaticRefinementProgression.deferralReason(error) == nil {
@@ -1064,11 +1066,17 @@ public actor AudioRefinementManager {
         let saved = recording.inputText
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
         let corroborated: Bool
+        var partialTiming: ExcerptReadingAgreement.PartialTiming?
         if scoped, !manual, decision.status == .transcribed, decision.qualityFlags.isEmpty,
            decision.audioVariant == .raw, decision.attempts == 1, let privacyFence, let originalManifest,
            let rowID = recording.retainedWindowedExcerptID, let agreement = mediaReader?.agreement {
             corroborated = agreement.confirms(rowID: rowID, start: recording.startTime, saved: saved,
                 manifest: originalManifest, privacyFence: privacyFence, reading: transcription)
+            if transcription.wordTimingCoverage == .partial, candidate == transcription.text {
+                partialTiming = agreement.partialTiming(rowID: rowID, start: recording.startTime, saved: saved,
+                    manifest: originalManifest, privacyFence: privacyFence, reading: transcription,
+                    windows: transcriptionQueries.excerptWindows(rowID: rowID, manifest: originalManifest, saved: saved))
+            }
         } else {
             corroborated = false
         }
@@ -1084,7 +1092,9 @@ public actor AudioRefinementManager {
             // finish this review without queuing a fictional disagreement.
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
         }
-        guard quality.accept else { return .keptExisting(reason: "revision_quality", legacyFence: legacyFence) }
+        guard quality.accept else {
+            return .keptExisting(reason: "revision_quality", legacyFence: legacyFence, timing: partialTiming)
+        }
         if scoped, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
         }

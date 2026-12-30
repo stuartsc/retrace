@@ -13,12 +13,30 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
     }
 
     private struct Evidence {
+        let id = UUID()
         let expires: ContinuousClock.Instant
         let start: Date
         let media: UntranscribedBatch.VerifiedMedia
         let windows: [Range<Int64>]
         let fingerprint: HashedAuthenticationCode<SHA256>
         var waiting: Waiting?
+        var timing: PartialTiming?
+    }
+
+    /// Recorded only when the quality writer actually retained the excerpt.
+    /// No text, prompt or audio. The bounds refer to the original AAC, and
+    /// have the same revocation and expiry as the unprompted comparison.
+    struct PartialTiming: Sendable {
+        fileprivate let id = UUID()
+        fileprivate let evidenceID: UUID
+        fileprivate let rowID: Int64
+        fileprivate let words: [Range<Double>?]
+        fileprivate let scores: [Double?]
+    }
+
+    struct Completion: Sendable {
+        let reading: DetailedTranscriptionResult
+        let isCurrent: @Sendable () -> Bool
     }
 
     private let lock = NSLock()
@@ -94,15 +112,22 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         }
     }
 
-    func confirms(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
-                  privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult) -> Bool {
+    private func sameReading(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
+                             privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult) -> Evidence? {
         guard reading.whisperArchitecture == .largeV3Turbo, reading.language == "en",
               !BackgroundProcessingContext.isCancelled,
               let prior = lock.withLock({ recent[rowID] }), prior.waiting == nil,
               prior.expires > now(), prior.start == start, prior.media.privacyFence === privacyFence,
               prior.media.manifest == manifest, prior.media.isCurrent(),
               let fingerprint = fingerprint(saved: saved, full: reading.text),
-              prior.fingerprint == fingerprint else { return false }
+              prior.fingerprint == fingerprint else { return nil }
+        return prior
+    }
+
+    func confirms(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
+                  privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult) -> Bool {
+        guard let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
+                                      privacyFence: privacyFence, reading: reading) else { return false }
         // The fingerprint still covers the *entire* unprompted reading.
         // Only the original fragment has Live input windows to match against.
         let excerpt: Range<Int>
@@ -120,5 +145,100 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
                   word.end <= Double(window.upperBound) / rate else { return false }
         }
         return (try? privacyFence.withAdmission { true }) == true
+    }
+
+    /// Two unprompted recognisers agreed on every word. Turbo omitted a
+    /// timestamp for exactly one unchanged word before the final phrase.
+    /// A later reading may complete the timing, never supply different text.
+    func partialTiming(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
+                       privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult,
+                       windows: [Range<Int64>]?) -> PartialTiming? {
+        guard reading.wordTimingCoverage == .partial,
+              let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
+                                      privacyFence: privacyFence, reading: reading),
+              let windows, prior.windows == windows, (6...32).contains(windows.count),
+              reading.words.count == windows.count - 1, reading.words.allSatisfy({ $0.word.utf8.count <= 256 }),
+              let mean = LocalAudioRefinementDecode.revisionConfidence(reading.words), mean >= 0.90,
+              let missing = TranscriptRevisionQuality.missingUnchangedPosition(saved: saved, reading: reading)
+        else { return nil }
+        let rate = Double(manifest.sampleRate)
+        var positions = [Range<Double>?](repeating: nil, count: windows.count)
+        var scores = [Double?](repeating: nil, count: windows.count)
+        var previous = 0.0
+        for (offset, word) in reading.words.enumerated() {
+            let index = offset < missing ? offset : offset + 1
+            let window = windows[index]
+            guard previous <= word.start, word.start < word.end,
+                  Double(window.lowerBound) / rate <= word.start, word.end <= Double(window.upperBound) / rate,
+                  let score = word.confidence, score >= (index >= windows.count - 3 ? 0.90 : 0.65) else { return nil }
+            positions[index] = word.start..<word.end
+            scores[index] = score
+            previous = word.end
+        }
+        return PartialTiming(evidenceID: prior.id, rowID: rowID, words: positions, scores: scores)
+    }
+
+    func didRetain(_ timing: PartialTiming) {
+        guard !BackgroundProcessingContext.isCancelled else { return }
+        lock.withLock {
+            guard recent[timing.rowID]?.id == timing.evidenceID, recent[timing.rowID]?.waiting == nil else { return }
+            recent[timing.rowID]?.timing = timing
+        }
+    }
+
+    /// Return a commit-time check, not permission to copy any words out of
+    /// the prompt. Both timed readings must point to the same occurrence.
+    func completingTiming(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
+                          privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult,
+                          prompt: String, queries: AudioTranscriptionQueries) -> Completion? {
+        guard reading.wordTimingCoverage == .complete,
+              let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
+                                      privacyFence: privacyFence, reading: reading),
+              let timing = prior.timing, timing.words.count == reading.words.count,
+              let last = TranscriptRevisionQuality.agreementWords(reading.text)?.split(separator: " ").last,
+              prompt.utf8.count <= 4096,
+              !prompt.lowercased().split(whereSeparator: { !$0.isLetter }).contains(where: { $0 == last.lowercased() })
+        else { return nil }
+        // Keep every independent reading position. Only the single missing
+        // position may come from the prompted pass, inside the existing gap.
+        let rate = Double(manifest.sampleRate)
+        var completed = [TranscriptionWord]()
+        var previous = 0.0, previousIndependent = 0.0
+        for (index, word) in reading.words.enumerated() {
+            let window = prior.windows[index]
+            let tail = index >= timing.words.count - 3
+            guard previous <= word.start, word.start < word.end, Double(window.lowerBound) / rate <= word.start,
+                  word.end <= Double(window.upperBound) / rate,
+                  let score = word.confidence, score >= (tail ? 0.90 : 0.65), score <= 1 else { return nil }
+            let chosen = timing.words[index] ?? (word.start..<word.end)
+            guard previousIndependent <= chosen.lowerBound,
+                  chosen.overlaps(word.start..<word.end) else { return nil }
+            if index == timing.words.count - 1 {
+                // A word that just clips the previous reading and runs into
+                // the next occurrence must not count. Allow a small common
+                // shift only when both preceding independent anchors agree.
+                let shift = previous - previousIndependent
+                guard let earlier = timing.words[index - 2],
+                      abs(shift) <= 0.25,
+                      abs(reading.words[index - 2].end - earlier.upperBound - shift) <= 0.05 else { return nil }
+                let shared = min(word.end - shift, chosen.upperBound) - max(word.start - shift, chosen.lowerBound)
+                let longer = max(word.end - word.start, chosen.upperBound - chosen.lowerBound)
+                guard shared >= longer / 2 else { return nil }
+            }
+            completed.append(.init(word: word.word, start: chosen.lowerBound, end: chosen.upperBound,
+                                   confidence: min(score, timing.scores[index] ?? score)))
+            previous = word.end
+            previousIndependent = chosen.upperBound
+        }
+        let current: @Sendable () -> Bool = { [self] in
+            guard !BackgroundProcessingContext.isCancelled, prior.expires > now(), prior.media.isCurrent(),
+                  prior.windows == queries.excerptWindows(rowID: rowID, manifest: manifest, saved: saved)
+            else { return false }
+            return lock.withLock { recent[rowID]?.timing?.id == timing.id }
+        }
+        guard current() else { return nil }
+        return Completion(reading: .init(text: reading.text, words: completed, language: reading.language,
+            duration: reading.duration, wordTimingCoverage: .complete, whisperArchitecture: reading.whisperArchitecture),
+            isCurrent: current)
     }
 }
