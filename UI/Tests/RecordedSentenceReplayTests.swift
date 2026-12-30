@@ -172,7 +172,7 @@ final class RecordedSentenceReplayTests: XCTestCase {
                     try await WindowedExcerptAudio.readQuality(batch, storeID: storeID, queries: queries,
                                                                markers: markers, media: media)
                 })
-                await first.setStandaloneExcerptReviewAvailability { true }
+                await first.setStandaloneExcerptReviewAvailability { .ready }
             }
             let input = AsyncStream<CapturedAudio>.makeStream()
             let worker = Task { await first.startProcessing(audioStream: input.stream) }

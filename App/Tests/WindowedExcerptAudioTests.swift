@@ -53,12 +53,12 @@ final class WindowedExcerptAudioTests: XCTestCase {
             sha256: String(repeating: "0", count: 64), frameCount: 32_000, sourceRanges: [])
         let start = Date(timeIntervalSince1970: 100)
         let current = OSAllocatedUnfairLock(initialState: true)
-        func remember(_ id: Int64) {
+        func remember(_ id: Int64, waiting: Bool = false) {
             let media = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: manifest, privacyFence: permit,
                 isCurrent: { current.withLock { $0 } })
             cache.remember(media: media, start: start, saved: saved,
                 windows: Array(repeating: Int64(0)..<32_000, count: 7),
-                reading: .init(text: full, words: [], language: "en", whisperArchitecture: .small))
+                reading: .init(text: full, words: [], language: "en", whisperArchitecture: .small), waiting: waiting)
         }
         func matches(_ id: Int64 = 1, old: String? = nil, words: String? = nil, audio: AudioMediaManifest? = nil,
                      at: Date? = nil, privacy: NativeMutationFence? = nil) -> Bool {
@@ -70,6 +70,35 @@ final class WindowedExcerptAudioTests: XCTestCase {
                     whisperArchitecture: .largeV3Turbo))
         }
         XCTAssertFalse(matches())
+        func pending(text: String? = nil, windowEnd: Int64 = 32_000,
+                     fence: NativeMutationFence? = nil) -> UUID? {
+            let media = UntranscribedBatch.VerifiedMedia(rowID: 1, manifest: manifest, privacyFence: fence ?? permit,
+                isCurrent: { current.withLock { $0 } })
+            return cache.waitingID(media: media, start: start, saved: text ?? saved,
+                                   windows: Array(repeating: 0..<windowEnd, count: 7))
+        }
+        remember(1, waiting: true)
+        guard let stale = pending() else { return XCTFail("Missing deferred turn") }
+        XCTAssertFalse(matches())
+        XCTAssertNil(pending(text: saved + " "))
+        XCTAssertNil(pending(windowEnd: 31_999))
+        XCTAssertNil(pending(fence: NativeMutationFence()))
+        current.withLock { $0 = false }
+        XCTAssertNil(pending())
+        current.withLock { $0 = true }
+        remember(1, waiting: true)
+        cache.activate(rowID: 1, waitingID: stale)
+        XCTAssertFalse(matches())
+        guard let latest = pending() else { return XCTFail("Replacement should still be waiting") }
+        clock.withLock { $0 = $0.advanced(by: .seconds(899)) }
+        cache.activate(rowID: 1, waitingID: latest)
+        XCTAssertNil(pending())
+        XCTAssertTrue(matches())
+        clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
+        XCTAssertFalse(matches())
+        remember(1, waiting: true)
+        clock.withLock { $0 = $0.advanced(by: .seconds(900)) }
+        XCTAssertNil(pending())
         remember(1)
         XCTAssertTrue(matches())
         XCTAssertFalse(matches(2))
@@ -104,6 +133,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
         enum Scenario: CaseIterable, Sendable {
             case agree, differentWords, sameModel, changedPrivacy, revokeDuringRead, anotherUtterance, missingRanges
             case continuation, continuationWrongWindow, differentContinuation, prefixAndContinuation
+            case reviewerBecomesReady, reviewerBecomesReadyAfterPrivacyChange, readyReviewerHasNoTiming
+            case reviewerStillWarming, reviewWasDisabled, reviewWasDisabledWhileWaiting, reviewerStartsOnThisRow
+            case evidenceLostAtCommit
         }
         for scenario in Scenario.allCases {
             let root = try temporaryRoot()
@@ -156,22 +188,69 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let privacy = AudioPrivacyOutput()
             let original = try Data(contentsOf: item.receipt.fileURL)
             let expectedPCM = try ExactAudioDecoder.decode(aac: original, expectedFrames: item.receipt.frameCount)
-            let complete = expectation(description: "First review returned")
             let first = QualityFixtureModel(text: scenario == .differentWords ? "The painter carried canvases towards camp" : full,
                                             architecture: .small) {}
-            let manager = AudioProcessingManager(transcriptionService: first, transcriptionQueries: store.queries,
-                audioWriter: AudioSegmentWriter(storageRoot: root), governor: LimitedQualityPermits(released: complete))
-            await manager.setWindowedQualityReader(.init(agreement: privacy.readingAgreement,
+            let qualityReader = WindowedExcerptQualityReader(agreement: privacy.readingAgreement,
                 privacyPermit: { try privacy.permit() }) { batch in
                 try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
                                                            markers: store.markers, media: store.media)
-            })
-            await manager.setStandaloneExcerptReviewAvailability { true }
-            let input = AsyncStream<CapturedAudio>.makeStream()
-            let worker = Task { await manager.startProcessing(audioStream: input.stream) }
-            await fulfillment(of: [complete], timeout: 5)
-            input.continuation.finish()
-            await worker.value
+            }
+            func runFirstPass(_ availability: StandaloneExcerptReviewAvailability) async {
+                let complete = expectation(description: "Automatic turn released, reviewer: \(availability)")
+                let manager = AudioProcessingManager(transcriptionService: first, transcriptionQueries: store.queries,
+                    audioWriter: AudioSegmentWriter(storageRoot: root), governor: LimitedQualityPermits(released: complete))
+                await manager.setWindowedQualityReader(qualityReader)
+                await manager.setStandaloneExcerptReviewAvailability { availability }
+                let input = AsyncStream<CapturedAudio>.makeStream()
+                let worker = Task { await manager.startProcessing(audioStream: input.stream) }
+                await fulfillment(of: [complete], timeout: 5)
+                input.continuation.finish()
+                await worker.value
+            }
+            let mustRepeat = [Scenario.reviewerBecomesReadyAfterPrivacyChange, .reviewerStillWarming,
+                              .reviewWasDisabled, .reviewWasDisabledWhileWaiting, .evidenceLostAtCommit].contains(scenario)
+            if [Scenario.reviewerBecomesReady, .reviewerBecomesReadyAfterPrivacyChange,
+                .readyReviewerHasNoTiming, .reviewerStillWarming, .reviewWasDisabled,
+                .reviewWasDisabledWhileWaiting, .reviewerStartsOnThisRow, .evidenceLostAtCommit].contains(scenario) {
+                await runFirstPass(scenario == .reviewWasDisabled ? .unavailable : .warming)
+                let cold = try await store.queries.getContextEntry(id: item.selection.rowID)
+                XCTAssertEqual(cold?.text, saved, "\(scenario)")
+                XCTAssertEqual(cold?.transcriptStatus, "needs_repair", "\(scenario)")
+                XCTAssertEqual(cold?.qualityFlags, AudioPreparationMetadata.windowedExcerpt, "\(scenario)")
+                let coldCalls = await first.inputs
+                XCTAssertEqual(coldCalls, [expectedPCM], "\(scenario)")
+                let liveReader = LiveAudioContextReader(database: store.database)
+                let scope = AudioTranscriptionQueries.AutomaticRefinementScope.newestSince(
+                    item.receipt.startTimestamp.addingTimeInterval(-1))
+                let coldSelection = try await liveReader.selectAutomaticRefinement(inputPass: 1, scope: scope,
+                    cursor: nil, excluding: [], requireNearbyContext: false)
+                await liveReader.close()
+                switch coldSelection {
+                case .exhausted: break
+                case .candidate, .scanIncomplete: XCTFail("Cold refusal admitted independent review: \(scenario)")
+                }
+                if scenario == .reviewerBecomesReadyAfterPrivacyChange {
+                    privacy.block()
+                    privacy.allowCheckedReads()
+                }
+                if scenario == .evidenceLostAtCommit {
+                    // Lose only the in-memory comparison while waiting for
+                    // the SQLite writer. The audio and normal grant stay valid.
+                    await store.queries.setPendingTransactionWillCommitForTesting {
+                        privacy.readingAgreement.clear()
+                    }
+                }
+                if mustRepeat {
+                    // A disallowed or cold handoff cannot corroborate Turbo
+                    // when the normal repair has since provided different words.
+                    await first.setText("The painter carried canvases towards camp")
+                }
+            }
+            switch scenario {
+            case .reviewerStillWarming, .reviewerStartsOnThisRow: await runFirstPass(.warming)
+            case .reviewWasDisabledWhileWaiting: await runFirstPass(.unavailable)
+            default: await runFirstPass(.ready)
+            }
             let before = try await store.queries.getContextEntry(id: item.selection.rowID)
             XCTAssertEqual(before?.text, saved)
             XCTAssertEqual(before?.transcriptStatus, "needs_review")
@@ -189,7 +268,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 return (manifest, try await store.media.verifiedBytes(for: manifest))
             }
             let secondText = scenario == .differentContinuation ? "\(opening) supplies towards camp singing loudly" : full
-            let second = QualityFixtureModel(text: secondText, response: .timed,
+            let second = QualityFixtureModel(text: secondText,
+                                             response: scenario == .readyReviewerHasNoTiming ? .untimed : .timed,
                                              architecture: scenario == .sameModel ? .small : .largeV3Turbo,
                                              timing: timing) {
                 if scenario == .revokeDuringRead {
@@ -201,7 +281,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 audioWriter: AudioSegmentWriter(storageRoot: root), storageRoot: root, mediaReader: reader)
             let stats = await reviewer.processAllPendingRefinements(maxBatches: 1,
                 recentSince: item.receipt.startTimestamp.addingTimeInterval(-1))
-            let agreed = [Scenario.agree, .continuation, .prefixAndContinuation].contains(scenario)
+            let agreed = [Scenario.agree, .continuation, .prefixAndContinuation, .reviewerBecomesReady,
+                          .reviewerStartsOnThisRow].contains(scenario)
             XCTAssertEqual(stats.refinedCount, agreed ? 1 : 0, "\(scenario)")
             let hits = try await store.queries.searchTranscriptions(query: "painter")
             XCTAssertEqual(hits.map(\.text), [agreed ? full : saved], "\(scenario)")
@@ -243,7 +324,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
             }
             let a = await first.inputs
             let b = await second.inputs
-            XCTAssertEqual(a, [expectedPCM], "\(scenario)")
+            let ordinaryRepair = mustRepeat || scenario == .reviewerStartsOnThisRow
+            XCTAssertEqual(a, ordinaryRepair ? [expectedPCM, expectedPCM] : [expectedPCM], "\(scenario)")
             XCTAssertEqual(b, [expectedPCM], "\(scenario)")
             let playback = try await store.media.verifiedBytes(for: manifest)
             XCTAssertEqual(playback, original, "\(scenario)")
@@ -405,7 +487,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             try await WindowedExcerptAudio.readQuality(batch, storeID: initialStore.storeID, queries: initialStore.queries,
                                                        markers: initialStore.markers, media: initialStore.media)
         })
-        await manager.setStandaloneExcerptReviewAvailability { true }
+        await manager.setStandaloneExcerptReviewAvailability { .ready }
         let input = AsyncStream<CapturedAudio>.makeStream()
         let worker = Task { await manager.startProcessing(audioStream: input.stream) }
         await fulfillment(of: [completed], timeout: 5)
@@ -589,7 +671,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
                                                        markers: store.markers, media: store.media)
         })
-        await manager.setStandaloneExcerptReviewAvailability { reviewEnabled }
+        await manager.setStandaloneExcerptReviewAvailability { reviewEnabled ? .ready : .unavailable }
         let input = AsyncStream<CapturedAudio>.makeStream()
         let worker = Task { await manager.startProcessing(audioStream: input.stream) }
         await fulfillment(of: [completed], timeout: 5)
@@ -1075,7 +1157,7 @@ private actor QualityFixtureModel: TranscriptionProtocol {
     let timing: [Range<Double>]?
     let expectedPrompt: String?
     let uncertainPrefix: Int
-    let text: String
+    private var text: String
     let onFirst: @Sendable () async -> Void
     private(set) var inputs: [Data] = []
     init(text: String = "We confirm the approved delivery for tomorrow.", response: Response = .untimed,
@@ -1091,6 +1173,7 @@ private actor QualityFixtureModel: TranscriptionProtocol {
     }
     func initialize() {}
     func cleanup() {}
+    func setText(_ text: String) { self.text = text }
     func transcribe(_ audioData: Data) throws -> TranscriptionResult { throw MarkerAudioMediaError.unavailable }
     func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?) async throws -> DetailedTranscriptionResult {
         inputs.append(pcm)

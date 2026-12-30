@@ -1161,7 +1161,7 @@ public actor AppCoordinator {
         let voiceMarkers = try? await services.voiceMarkers()
         _ = try? await companion()
         await services.audioProcessing.setStandaloneExcerptReviewAvailability { [weak self] in
-            await self?.standaloneExcerptReviewIsAvailable() == true
+            await self?.standaloneExcerptReviewAvailability() ?? .unavailable
         }
         guard !commandAccessClosed, masterCaptureRequested, audioTask == nil else { throw AudioSessionError.closed }
         try await services.audioCapture.startCapture(config: config)
@@ -1651,13 +1651,14 @@ public actor AppCoordinator {
         Log.info("Capture pipeline started successfully", category: .app)
     }
 
-    private func standaloneExcerptReviewIsAvailable() async -> Bool {
+    private func standaloneExcerptReviewAvailability() async -> StandaloneExcerptReviewAvailability {
         guard masterCaptureRequested, !commandAccessClosed,
               let loop = refinementLoopTask, !loop.isCancelled,
-              await Self.standaloneAudioReviewManagers(services: services) != nil,
-              await services.hasRecentStandaloneQualityResult() else { return false }
-        return masterCaptureRequested && !commandAccessClosed && !loop.isCancelled &&
-            Self.shouldStartAutomaticRefinementLoop()
+              await Self.standaloneAudioReviewManagers(services: services) != nil else { return .unavailable }
+        let ready = await services.hasRecentStandaloneQualityResult()
+        guard await services.usesStandaloneAudioReview(), masterCaptureRequested, !commandAccessClosed,
+              !loop.isCancelled, Self.shouldStartAutomaticRefinementLoop() else { return .unavailable }
+        return ready ? .ready : .warming
     }
 
     private static func standaloneAudioReviewManagers(services: ServiceContainer) async
