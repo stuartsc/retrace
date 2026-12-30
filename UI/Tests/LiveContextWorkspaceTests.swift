@@ -410,23 +410,20 @@ final class LiveContextWorkspaceTests: XCTestCase {
         let store = try await database.activityStoreID()
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
         let changes = ContextRangePresentationService(markers: markers, validateEvidence: { _ in }, currentEpoch: { "pinned-writer" })
-        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
+        let fixture = LiveContextRecordingFixture(root: root, database: database, queries: audio, storeID: store)
+        let media = fixture.media(for: markers)
         let start = now.addingTimeInterval(-120), end = start.addingTimeInterval(1)
         let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
             startSample: 0, sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: start)
-        let (path, size) = try await AudioSegmentWriter(storageRoot: root)
-            .writeFullBatch(audioData: Data(count: 32_000), timestamp: start, source: .microphone)
-        let rawID = try await audio.insertRawBatch(startTime: start, endTime: end, source: .microphone,
-            audioPath: path, audioSize: size)
-        let manifest = try await media.register(.init(rawBatchID: rawID, relativePath: path, fileURL: root.appendingPathComponent(path),
-            fileSize: size, frameCount: 16_000, sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: start,
-            endTimestamp: end, sourceRanges: [.init(source: source, batchStartSample: 0)]))
+        let (original, manifest) = try await fixture.save(Data(count: 32_000), identity: source, media: media)
+        let rawID = original.id, path = original.audioPath
         lineage.register(manifest, rawID: rawID)
-        let original = UntranscribedBatch(id: rawID, startTime: start, endTime: end, source: .microphone, audioPath: path, audioSize: size)
         let flags = [AudioPreparationMetadata.nativeFirstPassPending, AudioPreparationMetadata.firstPassRepairPending].joined(separator: ",")
+        let nativeProof = manifest.hasRecoveryPCMOrigin
+            ? try await fixture.verifiedRecoveryMedia(for: original, markers: markers, media: media) : nil
         let published = try await audio.updatePendingRawBatchOutcome(original, text: "Hire.",
             transcriptStatus: "needs_repair", detectedLanguage: "en", audioVariant: "raw", qualityFlags: flags,
-            nativeSpeechRanges: [0..<16_000])
+            verifiedExcerptMedia: nativeProof, nativeSpeechRanges: [0..<16_000])
         XCTAssertTrue(published)
         let otherID = try await audio.insertTranscription(sessionID: nil, text: "Still reading.", startTime: start.addingTimeInterval(-6),
             endTime: start.addingTimeInterval(-3), source: .system, confidence: nil, words: [])
@@ -454,10 +451,12 @@ final class LiveContextWorkspaceTests: XCTestCase {
         }
         let read = try await audio.getOldestRepairBatch()
         let batch = try XCTUnwrap(read)
+        let repairProof = manifest.hasRecoveryPCMOrigin
+            ? try await fixture.verifiedRecoveryMedia(for: batch, markers: markers, media: media) : nil
         let completed = try await audio.completePendingRawBatch(batch, with: [(sessionID: nil, text: "Higher.",
             startTime: start, endTime: end, source: .microphone, confidence: nil, words: [.init(word: "Higher.", start: 0, end: 1)],
             audioPath: path, transcriptionPass: 1, batchAudioPath: path, transcriptStatus: "transcribed",
-            detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil)])
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil)], verifiedExcerptMedia: repairProof)
         XCTAssertTrue(completed)
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while (model.transcripts.contains { $0.id == rawID } || model.presentationReady), ContinuousClock.now < deadline { await Task.yield() }
@@ -507,7 +506,11 @@ final class LiveContextWorkspaceTests: XCTestCase {
         try await exerciseRevisedOverlap(timedSentences: true)
     }
 
-    private func exerciseRevisedOverlap(timedSentences: Bool) async throws {
+    func testRecoveryWaveRevisedSentencesKeepBothClipsThroughRestart() async throws {
+        try await exerciseRevisedOverlap(timedSentences: true, forceRecovery: true)
+    }
+
+    private func exerciseRevisedOverlap(timedSentences: Bool, forceRecovery: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("conversation-overlap-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -525,8 +528,9 @@ final class LiveContextWorkspaceTests: XCTestCase {
         let catalogue = ContextDatabase(databasePath: cataloguePath, nativeStoreID: store)
         let markers = TimelineMarkerService(factory: { catalogue })
         addTeardownBlock { try await markers.close() }
-        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
-        let audioWriter = AudioSegmentWriter(storageRoot: root)
+        let fixture = LiveContextRecordingFixture(root: root, database: database, queries: writer, storeID: store)
+        let media = fixture.media(for: markers)
+        if forceRecovery { await fixture.writer.simulateUnsupportedAACForTesting() }
         let origin = now.addingTimeInterval(-30), generation = UUID(), continuity = UUID()
         let pcm = (0..<400_000).map { Int16($0 % 1_009 - 504) }
         let earlyStart = "The kettle is ready"
@@ -534,36 +538,31 @@ final class LiveContextWorkspaceTests: XCTestCase {
         let earlyText = earlyStart + " " + earlyOverlap
         let lateText = "When the lanterns flicker beside the empty garden gate remember to bring the old paperback mat."
         let lane = NativeMutationFence(), feature = NativeMutationFence()
-        var originals: [(batch: UntranscribedBatch, manifest: AudioMediaManifest, bytes: Data)] = []
+        var originals: [(batch: UntranscribedBatch, manifest: AudioMediaManifest, bytes: Data, pcm: Data)] = []
         for (index, text) in [earlyText, lateText].enumerated() {
             let startSample = index * 160_000, frameCount = 240_000
-            let start = origin.addingTimeInterval(Double(index * 10)), end = start.addingTimeInterval(15)
             let samples = pcm[startSample..<(startSample + frameCount)]
             let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
-            let (path, size) = try await audioWriter.writeFullBatch(audioData: data, timestamp: start, source: .microphone)
-            let rawID = try await writer.insertRawBatch(startTime: start, endTime: end, source: .microphone,
-                                                        audioPath: path, audioSize: size)
             let original = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
                 startSample: Int64(startSample), sampleCount: Int64(frameCount), sampleRate: 16_000, approximateOrigin: origin)
-            let source = AudioBatchSourceRange(source: original, batchStartSample: 0)
-            let url = root.appendingPathComponent(path)
-            let manifest = try await media.register(.init(rawBatchID: rawID, relativePath: path, fileURL: url,
-                fileSize: size, frameCount: Int64(frameCount), sampleRate: 16_000, channels: 1, source: .microphone,
-                startTimestamp: start, endTimestamp: end, sourceRanges: [source]))
-            lineage.register(manifest, rawID: rawID)
-            let recording = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: rawID, relativePath: path,
+            let (batch, manifest) = try await fixture.save(data, identity: original, media: media)
+            if forceRecovery { XCTAssertTrue(manifest.hasRecoveryPCMOrigin) }
+            let url = root.appendingPathComponent(batch.audioPath)
+            lineage.register(manifest, rawID: batch.id)
+            let recording = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: batch.id, relativePath: batch.audioPath,
                 encodedSHA256: manifest.sha256, frameCount: manifest.frameCount, source: .microphone,
-                sampleRate: 16_000, channels: 1, ranges: [source], mappingIncomplete: false))
-            let batch = UntranscribedBatch(id: rawID, startTime: start, endTime: end, source: .microphone,
-                                           audioPath: path, audioSize: size)
+                sampleRate: 16_000, channels: 1, ranges: manifest.sourceRanges, mappingIncomplete: false))
             let windows: [Range<Int64>] = index == 0 ? [88_000..<160_000, 160_000..<232_000] : [160_000..<232_000]
             let textLengths = index == 0 ? [earlyStart.utf8.count, earlyOverlap.utf8.count] : [lateText.utf8.count]
             let excerpt = try XCTUnwrap(WindowedRecordingExcerpt(storeID: store, recording: recording, text: text,
                 expiresAt: .distantFuture, lane: lane, output: nil, feature: feature,
                 sourceWindows: windows, sourceUTF8Lengths: textLengths))
-            let published = try await writer.publishWindowedExcerpt(excerpt, for: batch, registeredMedia: manifest, mediaIsCurrent: { true })
+            let recoveryProof = manifest.hasRecoveryPCMOrigin
+                ? try await fixture.verifiedRecoveryMedia(for: batch, markers: markers, media: media) : nil
+            let published = try await writer.publishWindowedExcerpt(excerpt, for: batch, registeredMedia: manifest,
+                                                                    mediaIsCurrent: recoveryProof?.isCurrent ?? { true })
             XCTAssertTrue(published)
-            originals.append((batch, manifest, try Data(contentsOf: url)))
+            originals.append((batch, manifest, try Data(contentsOf: url), data))
         }
         XCTAssertNotEqual(originals[0].bytes, originals[1].bytes)
 
@@ -572,7 +571,7 @@ final class LiveContextWorkspaceTests: XCTestCase {
                            passes: [Int] = [1, 1]) async throws {
             let reader = LiveAudioContextReader(database: database)
             addTeardownBlock { await reader.close() }
-            let playbackMedia = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
+            let playbackMedia = fixture.media(for: markers)
             let model = LiveContextWorkspaceModel(loadAudio: { interval, cursor, query in
                 try await reader.getContextPage(from: interval.start, to: interval.end, limit: 1, before: cursor, query: query)
             }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readEntry: { try await reader.getContextEntry(id: $0) },
@@ -624,6 +623,11 @@ final class LiveContextWorkspaceTests: XCTestCase {
                     let bytes = try await WindowedExcerptAudio.read(excerpt, storeID: store, queries: writer,
                                                                   markers: markers, media: playbackMedia)
                     XCTAssertEqual(bytes, saved.bytes)
+                } else if saved.manifest.hasRecoveryPCMOrigin {
+                    XCTAssertTrue(request.needsVerifiedRecording)
+                    let wave = try await RecoveryAudioPlayback.read(original, root: root, database: database,
+                        markers: markers, media: playbackMedia, privacy: fixture.privacy.permit())
+                    XCTAssertEqual(Data(wave.dropFirst(44)), saved.pcm)
                 } else {
                     let clip = try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: root)
                     XCTAssertEqual(try Data(contentsOf: clip.url), saved.bytes)
@@ -641,6 +645,7 @@ final class LiveContextWorkspaceTests: XCTestCase {
         try await markers.close()
         let reopened = ContextDatabase(databasePath: cataloguePath, nativeStoreID: store)
         let reopenedMarkers = TimelineMarkerService(factory: { reopened })
+        let reopenedMedia = fixture.media(for: reopenedMarkers)
         addTeardownBlock { try await reopenedMarkers.close() }
         try await reopened.initialize()
         try await assertHistory(lineage: ConversationAudioLineage(), catalogue: reopened, markers: reopenedMarkers,
@@ -650,7 +655,9 @@ final class LiveContextWorkspaceTests: XCTestCase {
         let pending = try await writer.getUntranscribedBatches()
         for (index, original) in originals.enumerated() {
             let batch = try XCTUnwrap(pending.first { $0.id == original.batch.id })
-            let verified = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: original.manifest, isCurrent: { true })
+            let verified = original.manifest.hasRecoveryPCMOrigin
+                ? try await fixture.verifiedRecoveryMedia(for: batch, markers: reopenedMarkers, media: reopenedMedia)
+                : UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: original.manifest, isCurrent: { true })
             let completed = try await writer.completePendingRawBatch(batch, with: [(sessionID: nil,
                 text: index == 0 ? earlyText : lateText + " " + continuation, startTime: batch.startTime, endTime: batch.endTime,
                 source: .microphone, confidence: nil, words: [], audioPath: batch.audioPath, transcriptionPass: 1,
@@ -705,12 +712,21 @@ final class LiveContextWorkspaceTests: XCTestCase {
             let linked = rows.flatMap { [$0] + $0.alternatives.map(\.passage) }.compactMap { $0.actionItem?.recording }
             XCTAssertEqual(Set(linked.map(\.id)), Set(offsets.keys))
             for row in linked {
-                let clip = try await TranscriptAudioFileResolver.resolve(request: .init(transcription: row), storageRoot: root)
                 let original = try XCTUnwrap(originals.first { $0.manifest.relativePath == row.audioPath })
-                XCTAssertEqual(try Data(contentsOf: clip.url), original.bytes)
                 let offset = try XCTUnwrap(offsets[row.id])
-                XCTAssertEqual(clip.startTime, offset, accuracy: 0.001)
-                XCTAssertEqual(clip.endTime, offset + 1, accuracy: 0.001)
+                if original.manifest.hasRecoveryPCMOrigin {
+                    XCTAssertTrue(TranscriptAudioRequest(transcription: row).needsVerifiedRecording)
+                    let wave = try await RecoveryAudioPlayback.read(row, root: root, database: database,
+                        markers: reopenedMarkers, media: reopenedMedia, privacy: fixture.privacy.permit())
+                    let start = Int(offset * 16_000) * MemoryLayout<Int16>.size
+                    let end = start + 16_000 * MemoryLayout<Int16>.size
+                    XCTAssertEqual(Data(wave.dropFirst(44)), original.pcm.subdata(in: start..<end))
+                } else {
+                    let clip = try await TranscriptAudioFileResolver.resolve(request: .init(transcription: row), storageRoot: root)
+                    XCTAssertEqual(try Data(contentsOf: clip.url), original.bytes)
+                    XCTAssertEqual(clip.startTime, offset, accuracy: 0.001)
+                    XCTAssertEqual(clip.endTime, offset + 1, accuracy: 0.001)
+                }
             }
             return
         }

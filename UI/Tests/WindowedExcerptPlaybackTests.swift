@@ -85,7 +85,18 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
     }
 
     func testLiveAndTimelinePlayTheVerifiedBytesAndWithholdFinderAfterReplacement() async throws {
-        let fixture = try await Fixture.make()
+        try await verifyPlaybackAndReplacement(forceRecovery: false)
+    }
+
+    #if DEBUG
+    func testLiveAndTimelinePlayVerifiedRecoveryAfterTheAACEncoderRefuses() async throws {
+        try await verifyPlaybackAndReplacement(forceRecovery: true)
+    }
+    #endif
+
+    private func verifyPlaybackAndReplacement(forceRecovery: Bool) async throws {
+        let fixture = try await Fixture.make(forceRecovery: forceRecovery)
+        if forceRecovery { XCTAssertTrue(fixture.manifest.hasRecoveryPCMOrigin) }
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         for surface in [TranscriptAudioPlayback.Surface.live, .timeline] {
             try fixture.original.write(to: fixture.url, options: .atomic)
@@ -331,7 +342,7 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
     func testReplacementAfterVerificationBeforeTheFirstPlayUsesTheOriginalBytes() async throws {
         let fixture = try await Fixture.make()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
-        let verified = expectation(description: "Original AAC bytes read")
+        let verified = expectation(description: "Original recording bytes read")
         let gate = PlaybackReadGate()
         let coordinator = fixture.coordinator, row = fixture.row
         let playback = TranscriptAudioPlayback(resolve: { _ in
@@ -395,7 +406,8 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
         let url: URL
         let original, replacement: Data
 
-        static func make(origin: Date = Date(timeIntervalSince1970: 1_800_000_000)) async throws -> Self {
+        static func make(origin: Date = Date(timeIntervalSince1970: 1_800_000_000),
+                         forceRecovery: Bool = false) async throws -> Self {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                    attributes: [.posixPermissions: 0o700])
@@ -414,29 +426,57 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
             let reader = await coordinator.getAudioTranscriptionQueries()
             let queries = try XCTUnwrap(reader)
             let end = origin.addingTimeInterval(4)
+            let frameCount: Int64 = 64_000
+            let sampleRate = 16_000
+            let ranges = [AudioBatchSourceRange(source: .init(recordingGeneration: UUID(), continuityID: UUID(),
+                startSample: 0, sampleCount: frameCount, sampleRate: sampleRate, approximateOrigin: origin), batchStartSample: 0)]
             let writer = AudioSegmentWriter(storageRoot: root)
-            func recording(_ hertz: Double) async throws -> (filePath: String, fileSize: Int64) {
-                let samples: [Int16] = (0..<64_000).map { Int16(8_000 * sin(Double($0) * 2 * .pi * hertz / 16_000)) }
-                return try await writer.writeFullBatch(audioData: samples.withUnsafeBytes { Data($0) },
-                                                       timestamp: origin, source: .system)
+            func tone(_ hertz: Double) -> Data {
+                let samples: [Int16] = (0..<Int(frameCount)).map {
+                    Int16(8_000 * sin(Double($0) * 2 * .pi * hertz / Double(sampleRate)))
+                }
+                return samples.withUnsafeBytes { Data($0) }
             }
-            let encoded = try await recording(620)
-            let other = try await recording(860)
-            let id = try await queries.insertRawBatch(startTime: origin, endTime: end, source: .system,
+            #if DEBUG
+            if forceRecovery { await writer.simulateUnsupportedAACForTesting() }
+            #endif
+            let encoded = try await writer.writeRecording(audioData: tone(620), sampleRate: sampleRate,
+                channels: 1, timestamp: origin, source: .system) { id, path, size, digest in
+                    RecoveryRecording(id: id, relativePath: path, bytes: size, start: origin, end: end,
+                        source: .system, frameCount: frameCount, sha256: digest, sourceRanges: ranges,
+                        sourceMappingIncomplete: false, privacySampleMap: nil, deferForLowEnergy: false)
+                }
+            let id: Int64
+            if let recovery = encoded.recovery {
+                // Keep the row pending registration while the media owner checks the staged writer receipt.
+                let committed = try await queries.commitRecoveryRecording(recovery, awaitingManifest: true)
+                id = try XCTUnwrap(committed)
+            } else {
+                id = try await queries.insertRawBatch(startTime: origin, endTime: end, source: .system,
                                                        audioPath: encoded.filePath, audioSize: encoded.fileSize)
+            }
+            let url = root.appendingPathComponent(encoded.filePath)
+            let media = try await services.registeredAudioReader()
+            let manifest = try await media.register(.init(rawBatchID: id, relativePath: encoded.filePath, fileURL: url,
+                fileSize: encoded.fileSize, frameCount: frameCount, sampleRate: sampleRate, channels: 1, source: .system,
+                startTimestamp: origin, endTimestamp: end, sourceRanges: ranges))
+            XCTAssertEqual(manifest.hasRecoveryPCMOrigin, encoded.recovery != nil)
+            if let recovery = encoded.recovery {
+                XCTAssertEqual(manifest.sha256, recovery.sha256)
+                try await queries.acknowledgeRecoveryManifest(recovery, rawID: id)
+                try await writer.finishRecoveryRecording(recovery)
+            }
             try await queries.updateBatchOutcome(id: id, text: "Private authored excerpt", transcriptStatus: "pending",
                 detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.windowedExcerpt)
             let current = try await queries.getContextEntry(id: id)
             let row = try XCTUnwrap(current)
-            let url = root.appendingPathComponent(encoded.filePath)
-            let media = try await services.registeredAudioReader()
-            let manifest = try await media.register(.init(rawBatchID: id, relativePath: encoded.filePath, fileURL: url,
-                fileSize: encoded.fileSize, frameCount: 64_000, sampleRate: 16_000, channels: 1, source: .system,
-                startTimestamp: origin, endTimestamp: end, sourceRanges: [
-                    .init(source: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
-                        sampleCount: 64_000, sampleRate: 16_000, approximateOrigin: origin), batchStartSample: 0)]))
-            return Self(root: root, database: database, services: services, coordinator: coordinator, row: row, manifest: manifest, url: url,
-                        original: try Data(contentsOf: url), replacement: try Data(contentsOf: root.appendingPathComponent(other.filePath)))
+            let other = try await writer.writeFullBatch(audioData: tone(860), sampleRate: sampleRate,
+                timestamp: origin, source: .system)
+            let original = try Data(contentsOf: url)
+            let replacement = try Data(contentsOf: root.appendingPathComponent(other.filePath))
+            XCTAssertNotEqual(original, replacement)
+            return Self(root: root, database: database, services: services, coordinator: coordinator, row: row,
+                        manifest: manifest, url: url, original: original, replacement: replacement)
         }
 
         func seedSpellingRevision(endOffsetMilliseconds: Int = 0) async throws -> (AudioTranscription, AudioTranscription) {
