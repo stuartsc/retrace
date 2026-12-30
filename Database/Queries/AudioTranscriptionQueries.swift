@@ -2358,6 +2358,23 @@ public actor AudioTranscriptionQueries {
                 excluding: paths, requireNearbyContext: requireNearbyContext,
                 includeReviewedFirstPass: includeReviewedFirstPass)
         }
+        // A night of completed empty rows can otherwise spend several grants
+        // before the first missed sentence. Never extend a successful search.
+        if case .missed(let lower, let upper) = scope,
+           case .scanIncomplete(let boundary) = page, ContinuousClock.now < deadline {
+            let end = min(deadline, ContinuousClock.now.advanced(by: .milliseconds(40)))
+            do {
+                return try withContextReadDeadline(automaticRefinement: true, until: end) { _ in
+                    try skipEmptyReviewRows(after: boundary, since: lower, before: upper)
+                }
+            } catch AudioContextReadError.budgetExceeded, AudioContextReadError.connectionBusy,
+                    AudioPrivacyIntervalError.unavailable {
+                // No recording is returned on a deferral. Preserve only the
+                // opaque position the ordinary page already established.
+                try BackgroundProcessingContext.checkCancellation()
+                return page
+            }
+        }
         // An optional shortcut must not discard a completed page or restart its
         // deadline. No candidate is published from an interrupted statement.
         guard case .newestSince(let recentSince) = scope, inputPass == 2, includeReviewedFirstPass, cursor == nil,
@@ -2376,6 +2393,45 @@ public actor AudioTranscriptionQueries {
             try BackgroundProcessingContext.checkCancellation()
         }
         return page
+    }
+
+    /// Only advance over a contiguous run of completed, visibly empty text.
+    /// Keep every other key for the full eligibility, ownership and context
+    /// checks, even an unusually quiet recording or one awaiting recognition.
+    private func skipEmptyReviewRows(after boundary: AutomaticRefinementCandidate, since lower: Date,
+                                     before upper: Date) throws -> AutomaticRefinementSelection {
+        // Read only ordering keys from the physical index. The joined row is
+        // privacy-filtered. A hidden row ends this shortcut like any unknown.
+        let sql = """
+            SELECT k.start_time, k.end_time, k.id,
+                   c.transcript_status = 'transcribed' AND c.text = ''
+            FROM main.audio_captures AS k INDEXED BY idx_audio_captures_time
+            LEFT JOIN audio_captures AS c ON c.id = k.id
+            WHERE k.start_time >= ?1 AND k.start_time < ?2 AND k.start_time <= ?3
+              AND (k.start_time, k.end_time, k.id) < (?3, ?4, ?5)
+            ORDER BY k.start_time DESC, k.end_time DESC, k.id DESC LIMIT 2048
+            """
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Schema.dateToTimestamp(lower))
+        sqlite3_bind_int64(statement, 2, Schema.dateToTimestamp(upper))
+        sqlite3_bind_int64(statement, 3, boundary.start)
+        sqlite3_bind_int64(statement, 4, boundary.end)
+        sqlite3_bind_int64(statement, 5, boundary.rowID)
+        var cursor = boundary
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else {
+                throw DatabaseError.queryExecutionFailed("Unable to check empty review entries")
+            }
+            guard sqlite3_column_int(statement, 3) == 1,
+                  sqlite3_column_type(statement, 0) == SQLITE_INTEGER,
+                  sqlite3_column_type(statement, 1) == SQLITE_INTEGER else { break }
+            cursor = .init(path: "", inputPass: boundary.inputPass, start: sqlite3_column_int64(statement, 0),
+                           end: sqlite3_column_int64(statement, 1), rowID: sqlite3_column_int64(statement, 2))
+        }
+        return .scanIncomplete(before: cursor)
     }
 
     /// One-shot lookup for callers without a scheduling cursor. The whole lookup shares one deadline.

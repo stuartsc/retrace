@@ -501,6 +501,127 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertEqual(following, later)
     }
 
+    func testMissedWordingReviewFindsFirstSavedSentenceBehindBlankRecordings() async throws {
+        let oldest = start.addingTimeInterval(-86_400)
+        let secondInOrder = try await seedFreshQuality(offset: -86_400)
+        let firstInOrder = "audio/batch_\(Schema.dateToTimestamp(oldest))_system_missed_review.m4a"
+        _ = try await seed(path: firstInOrder, source: .system, pass: 1, date: oldest,
+                           text: "The fixture review starts on Monday.")
+        _ = try await seedFreshQuality(offset: -900)
+        try await seedMissedBlankRecordings(from: oldest)
+
+        var progress = AutomaticRefinementProgression()
+        let first = try await selectMissedReview(&progress, inputPass: 1)
+        let candidate = try XCTUnwrap(first)
+        XCTAssertEqual(candidate.path, firstInOrder)
+        XCTAssertEqual(candidate.inputPass, 1)
+
+        // Equal start and end keys still have distinct row IDs. Resume at the
+        // next sentence without losing it or returning the first one again.
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: oldest, before: start.addingTimeInterval(-900))
+        let next = try await queries.selectAutomaticRefinement(inputPass: 1, scope: scope, cursor: candidate,
+            excluding: [], requireNearbyContext: false)
+        guard case .candidate(let following) = next else {
+            return XCTFail("Expected the next sentence with the same start and end keys")
+        }
+        XCTAssertEqual(following.path, secondInOrder)
+    }
+
+    func testMissedContextReviewFindsRetainedDraftBehindBlankRecordings() async throws {
+        let oldest = start.addingTimeInterval(-86_400)
+        let preceding = oldest.addingTimeInterval(-10)
+        let hint = "The warehouse team confirmed the delivery date."
+        let previous = try await writer.writeFullBatch(audioData: Self.signal(), timestamp: preceding, source: .system)
+        _ = try await seed(path: previous.filePath, source: .system, pass: 1, date: preceding, text: hint)
+        _ = try await seed(path: previous.filePath, source: .system, pass: 3, date: preceding, text: hint)
+        let saved = try await writer.writeFullBatch(audioData: Self.signal(), timestamp: oldest, source: .system)
+        let raw = try await queries.insertRawBatch(startTime: oldest, endTime: oldest.addingTimeInterval(3),
+            source: .system, audioPath: saved.filePath, audioSize: saved.fileSize)
+        let draft = "The draft still needs the confirmed date."
+        let flags = [AudioPreparationMetadata.nativeFirstPassPending, AudioPreparationMetadata.wordReview,
+                     AudioPreparationMetadata.contextRequested].joined(separator: ",")
+        try await queries.updateBatchOutcome(id: raw, text: draft, transcriptStatus: "needs_review",
+                                             detectedLanguage: nil, audioVariant: "raw", qualityFlags: flags)
+        try await seedMissedBlankRecordings(from: oldest.addingTimeInterval(1))
+
+        var progress = AutomaticRefinementProgression()
+        let result = try await selectMissedReview(&progress, inputPass: 2)
+        let candidate = try XCTUnwrap(result)
+        XCTAssertEqual(candidate.path, saved.filePath)
+        XCTAssertEqual(candidate.inputPass, 1, "The retained draft has no replacement from wording review")
+        let original = try await queries.recordingForRefinement(batchAudioPath: saved.filePath, inputPass: candidate.inputPass)
+        let recording = try XCTUnwrap(original)
+        XCTAssertEqual(recording.inputText, draft)
+        let nearby = try await queries.getNearbyRefinementText(forBatchPath: saved.filePath, recording: recording)
+        XCTAssertEqual(nearby, hint)
+    }
+
+    func testMissedScanResumesAtTheFirstHiddenSentenceOnceTheHoldIsCancelled() async throws {
+        let saved = try await seedFreshQuality(offset: -3_600)
+        _ = try await seedFreshQuality(offset: -5_400)
+        try await seedMissedBlankRecordings(from: start.addingTimeInterval(-3_000), count: 260)
+        try await seedMissedBlankRecordings(from: start.addingTimeInterval(-4_500), count: 180)
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: start.addingTimeInterval(-86_400), before: start.addingTimeInterval(-900))
+        let hold = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: hold, clickedAt: start.addingTimeInterval(-3_550))
+        _ = try await database.prepareAudioPrivacyMedia(id: hold)
+        let hidden = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil, excluding: [])
+        guard case .scanIncomplete(let boundary) = hidden else {
+            return XCTFail("Expected a cursor before the held sentence")
+        }
+        XCTAssertTrue(boundary.path.isEmpty)
+        _ = try await database.cancelAudioPrivacyHold(id: hold)
+        let resumed = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: boundary, excluding: [])
+        guard case .candidate(let restored) = resumed else {
+            return XCTFail("The shortcut must pass the newer blanks and stop before the held recording")
+        }
+        XCTAssertEqual(restored.path, saved)
+    }
+
+    private func seedMissedBlankRecordings(from oldest: Date, count: Int = 3_600) async throws {
+        let connection = await database.getConnection()
+        let db = try XCTUnwrap(connection)
+        let oldestMilliseconds = Schema.dateToTimestamp(oldest)
+        // One statement commits completed raw recordings in the same shape as
+        // their production rows. Three rows share each start and end key.
+        let sql = """
+            WITH RECURSIVE blank(n) AS (
+                SELECT 0 UNION ALL SELECT n + 1 FROM blank WHERE n + 1 < \(count)
+            ), timed AS (
+                SELECT n, \(oldestMilliseconds) + (n / 3) * 1000 AS captured FROM blank
+            )
+            INSERT INTO audio_captures (
+                session_id, text, start_time, end_time, source, confidence, audio_path,
+                audio_size, transcription_pass, pipeline_version, transcript_status, audio_variant, quality_flags
+            )
+            SELECT NULL, '', captured, captured + 1000, 'system', NULL,
+                   'audio/batch_' || captured || '_system_blank_' || n || '.m4a',
+                   4096, 1, \(CURRENT_PIPELINE_VERSION), 'transcribed', 'raw', NULL
+            FROM timed
+            """
+        let result = sqlite3_exec(db, sql, nil, nil, nil)
+        guard result == SQLITE_OK else {
+            throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        XCTAssertEqual(Int(sqlite3_changes(db)), count)
+    }
+
+    private func selectMissedReview(_ progress: inout AutomaticRefinementProgression,
+                                    inputPass: Int) async throws -> AutomaticRefinementProgression.Candidate? {
+        let db = try XCTUnwrap(queries)
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: start.addingTimeInterval(-86_400), before: start.addingTimeInterval(-900))
+        let reader = ScriptedRecordingLevelReviewReader(queries: db, steps: Array(repeating: .readSQLite, count: 3))
+        let candidate = try await progress.selectForReview(inputPass: inputPass, scope: scope, freshOnly: false,
+            requireNearbyContext: inputPass == 2, component: "test", reader: { reader })
+        let reads = await reader.reads
+        XCTAssertLessThanOrEqual(reads.count, 3)
+        XCTAssertEqual(Set(reads.compactMap(\.deadline)).count, 1)
+        return candidate
+    }
+
     func testMissedRefreshContinuesThroughScreenedRowsWithoutLosingTheOlderScan() async throws {
         let db = try XCTUnwrap(queries)
         let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
