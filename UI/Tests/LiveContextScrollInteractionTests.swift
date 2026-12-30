@@ -39,6 +39,19 @@ final class LiveContextScrollInteractionTests: XCTestCase {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
             scroll.reflectScrolledClipView(scroll.contentView)
         }
+        let finalRow = try XCTUnwrap(document.subviews.last)
+        let finalMarker = try XCTUnwrap(finalRow.subviews.last as? LiveContextTranscriptRowIdentity.MarkerView)
+        XCTAssertEqual(finalMarker.rowID, "authored-row-99")
+        func finalPassageIsVisible() -> Bool {
+            document.convert(finalMarker.bounds, from: finalMarker).intersects(scroll.documentVisibleRect)
+        }
+        func reflow(to height: CGFloat) {
+            let retainedOrigin = scroll.documentVisibleRect.minY
+            document.setFrameSize(.init(width: document.frame.width, height: height))
+            finalRow.setFrameOrigin(.init(x: finalRow.frame.minX, y: height - finalRow.frame.height))
+            // Model a lazy height revision that retains the old clip position.
+            position(retainedOrigin)
+        }
         func read(_ keyCode: UInt16) async throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
@@ -71,33 +84,42 @@ final class LiveContextScrollInteractionTests: XCTestCase {
         observer.lastPassageID = "authored-row-99"
         // End again while this revision still has an outstanding page.
         try await read(119)
-        document.setFrameSize(.init(width: document.frame.width, height: 2_180))
-        try await Task.sleep(for: .milliseconds(120))
-        XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
+        reflow(to: 2_180)
+        await settleNativeLayout()
+        XCTAssertTrue(finalPassageIsVisible())
         XCTAssertEqual(requestedPages, [0, 1])
         observer.olderPageRevision = 2
         var terminalChecks = 0
         observer.onApproachOlderEnd = { terminalChecks += 1; return false }
-        // The native clip is already at its estimated bottom. End still
-        // expresses intent if that estimate changes on the next layout.
+        // End first reaches the old layout. Let all four original 16 ms
+        // callbacks run before realising a taller last page.
         try await read(119)
-        document.setFrameSize(.init(width: document.frame.width, height: 2_300))
-        try await Task.sleep(for: .milliseconds(120))
-        XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
+        XCTAssertTrue(finalPassageIsVisible())
+        for _ in 0..<5 {
+            await withCheckedContinuation { (next: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(24)) { next.resume() }
+            }
+        }
+        reflow(to: 2_480)
+        XCTAssertFalse(finalPassageIsVisible(), "Reflow must put the last words outside the old clip")
+        await settleNativeLayout()
+        XCTAssertTrue(finalPassageIsVisible(), "End must reveal the final words even after late reflow")
         XCTAssertEqual(terminalChecks, 1, "Finishing an End jump must not request another page")
         try await read(119)
         try await read(116) // Page Up must win over deferred End correction.
         let selectedY = scroll.documentVisibleRect.minY
         XCTAssertLessThan(scroll.documentVisibleRect.maxY, document.bounds.maxY - 100)
-        try await Task.sleep(for: .milliseconds(120))
+        reflow(to: 2_780)
+        await settleNativeLayout()
         XCTAssertEqual(scroll.documentVisibleRect.minY, selectedY, accuracy: 1)
+        XCTAssertFalse(finalPassageIsVisible())
         XCTAssertEqual(terminalChecks, 2)
         position(0)
-        document.setFrameSize(.init(width: document.frame.width, height: 220))
+        reflow(to: 220)
         try await read(119)
-        document.setFrameSize(.init(width: document.frame.width, height: 2_000))
-        try await Task.sleep(for: .milliseconds(120))
-        XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1,
+        reflow(to: 2_000)
+        await settleNativeLayout()
+        XCTAssertTrue(finalPassageIsVisible(),
             "An End requested while the estimate fits should still reach the realised last row")
         XCTAssertEqual(terminalChecks, 3)
         position(0)
@@ -108,6 +130,156 @@ final class LiveContextScrollInteractionTests: XCTestCase {
         XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
         XCTAssertTrue(following, "Scrolling back to the newest paragraph should follow new words again")
         XCTAssertEqual(anchor, "authored-row-0", "A custom interval needs the correct anchor after Home")
+        try await read(119)
+        let originBeforeDetach = scroll.documentVisibleRect.minY
+        observer.removeFromSuperview()
+        reflow(to: 2_500)
+        await settleNativeLayout()
+        XCTAssertEqual(scroll.documentVisibleRect.minY, originBeforeDetach, accuracy: 1)
+        XCTAssertFalse(finalPassageIsVisible(), "A detached reader must leave the clip at its current position")
+        XCTAssertEqual(terminalChecks, 4)
+    }
+
+    func testEndDoesNotFollowTheOldDocumentAfterSameWindowReaderReplacement() async throws {
+        try await assertEndStopsAfterReplacingReader(movePreviousAside: true)
+        try await assertEndStopsAfterReplacingReader(movePreviousAside: false)
+    }
+
+    private func assertEndStopsAfterReplacingReader(movePreviousAside: Bool) async throws {
+        _ = NSApplication.shared
+        let frame = NSRect(x: 0, y: 0, width: 360, height: 240)
+        let window = HiddenTranscriptWindow(contentRect: .init(x: 0, y: 0, width: 720, height: 240),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let content = try XCTUnwrap(window.contentView)
+        let documentFrame = NSRect(x: 0, y: 0, width: 340, height: 2_000)
+        let previousScroll = NSScrollView(frame: frame)
+        let previousDocument = NativeLiveScrollFixture.ReadingDocument(frame: documentFrame)
+        previousScroll.documentView = previousDocument
+        let replacementScroll = NSScrollView(frame: frame)
+        let replacementDocument = NativeLiveScrollFixture.ReadingDocument(frame: documentFrame)
+        replacementScroll.documentView = replacementDocument
+        let observer = LiveContextScrollInteractionObserver.ObserverView(frame: frame)
+        observer.lastPassageID = "authored-row-99"
+        observer.onReadingPosition = { _ in }
+        content.addSubview(previousScroll)
+        content.addSubview(observer)
+        defer {
+            observer.stop()
+            XCTAssertFalse(window.isVisible)
+            window.close()
+        }
+
+        observer.inspectReadingPosition(endRequested: true)
+        let previousOrigin = previousScroll.documentVisibleRect.minY
+        let finalRow = try XCTUnwrap(previousDocument.subviews.last)
+        XCTAssertTrue(finalRow.frame.intersects(previousScroll.documentVisibleRect))
+
+        // Both documents stay attached to the original window. In the
+        // overlapping case, only native hit testing distinguishes the readers.
+        if movePreviousAside { previousScroll.setFrameOrigin(.init(x: frame.maxX, y: frame.minY)) }
+        content.addSubview(replacementScroll, positioned: .above, relativeTo: previousScroll)
+        XCTAssertTrue(observer.window === window && previousScroll.window === window && replacementScroll.window === window)
+        let hit = content.hitTest(.init(x: frame.midX, y: frame.midY))
+        XCTAssertTrue(hit === replacementScroll || hit?.isDescendant(of: replacementScroll) == true)
+        let replacementOrigin = replacementScroll.documentVisibleRect.minY
+        var replacementReveals: [String] = []
+        observer.revealLastPassage = { replacementReveals.append($0) }
+
+        let newHeight: CGFloat = 2_500
+        previousDocument.setFrameSize(.init(width: documentFrame.width, height: newHeight))
+        finalRow.setFrameOrigin(.init(x: 0, y: newHeight - finalRow.frame.height))
+        previousScroll.contentView.scroll(to: .init(x: 0, y: previousOrigin))
+        previousScroll.reflectScrolledClipView(previousScroll.contentView)
+        XCTAssertFalse(finalRow.frame.intersects(previousScroll.documentVisibleRect))
+
+        await settleNativeLayout()
+        XCTAssertTrue(replacementReveals.isEmpty, "Old geometry must not move the replacement reader by passage ID")
+        XCTAssertEqual(replacementScroll.documentVisibleRect.minY, replacementOrigin, accuracy: 1)
+        XCTAssertEqual(previousScroll.documentVisibleRect.minY, previousOrigin, accuracy: 1,
+            "Old geometry must not move the previous reader either")
+    }
+
+    func testEndRetriesTheLastPassageWhenTheNativeBottomIsBlank() async throws {
+        try await assertEndRecoversFromBlankTail(revealSucceeds: true)
+        try await assertEndRecoversFromBlankTail(revealSucceeds: false)
+    }
+
+    func testEndFindsTheLastMountedPassageAboveABlankFooterBeforeReturningToAnOldPage() async throws {
+        try await assertEndRecoversFromBlankTail(revealSucceeds: false, nearby: true)
+    }
+
+    func testEndChecksNearbyWordsEvenIfAProxyJumpLandsInAnotherBlankViewport() async throws {
+        try await assertEndRecoversFromBlankTail(revealSucceeds: false, nearby: true, proxyMoves: true)
+    }
+
+    private func assertEndRecoversFromBlankTail(revealSucceeds: Bool, nearby: Bool = false,
+                                               proxyMoves: Bool = false) async throws {
+        _ = NSApplication.shared
+        let bounds = NSRect(x: 0, y: 0, width: 360, height: 240)
+        let window = HiddenTranscriptWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let content = try XCTUnwrap(window.contentView)
+        let scroll = NSScrollView(frame: bounds)
+        let document = NativeLiveScrollFixture.ReadingDocument(frame: .init(x: 0, y: 0, width: 340, height: nearby ? 2_300 : 3_480))
+        let observer = LiveContextScrollInteractionObserver.ObserverView(frame: bounds)
+        let finalRow = try XCTUnwrap(document.subviews.last)
+        let finalMarker = try XCTUnwrap(finalRow.subviews.last as? LiveContextTranscriptRowIdentity.MarkerView)
+        scroll.documentView = document
+        observer.lastPassageID = finalMarker.rowID
+        observer.onReadingPosition = { _ in }
+        content.addSubview(scroll)
+        content.addSubview(observer)
+        defer {
+            observer.stop()
+            XCTAssertFalse(window.isVisible)
+            window.close()
+        }
+
+        let readingOrigin: CGFloat = 1_200
+        scroll.contentView.scroll(to: .init(x: 0, y: readingOrigin))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        observer.inspectReadingPosition()
+
+        let estimatedOrigin = document.bounds.maxY - scroll.documentVisibleRect.height
+        var revealTargets: [String] = []
+        var revealOrigins: [CGFloat] = []
+        observer.revealLastPassage = { id in
+            revealTargets.append(id)
+            revealOrigins.append(scroll.documentVisibleRect.minY)
+            if proxyMoves {
+                // A lazy ID estimate can move the clip while still showing no actual passage.
+                scroll.contentView.scroll(to: .init(x: 0, y: estimatedOrigin - 30))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                return
+            }
+            // The first reveal cannot realise a row in the multi-screen
+            // gap. Only the viewport that actually showed words can retry.
+            guard abs(scroll.documentVisibleRect.minY - readingOrigin) <= 1 else { return }
+            let row = document.convert(finalMarker.bounds, from: finalMarker)
+            let destination = revealSucceeds ? row.maxY - scroll.documentVisibleRect.height : estimatedOrigin
+            scroll.contentView.scroll(to: .init(x: 0, y: destination))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+
+        observer.inspectReadingPosition(endRequested: true)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, estimatedOrigin, accuracy: 1)
+        XCTAssertFalse(finalRow.frame.intersects(scroll.documentVisibleRect))
+        await settleNativeLayout()
+        if nearby {
+            XCTAssertTrue(document.convert(finalMarker.bounds, from: finalMarker).intersects(scroll.documentVisibleRect))
+            XCTAssertFalse(revealOrigins.contains(readingOrigin))
+            XCTAssertEqual(revealTargets, [finalMarker.rowID])
+            return
+        }
+        XCTAssertEqual(revealTargets, [finalMarker.rowID, finalMarker.rowID])
+        XCTAssertEqual(revealOrigins, [estimatedOrigin, readingOrigin])
+        if revealSucceeds {
+            XCTAssertTrue(document.convert(finalMarker.bounds, from: finalMarker).intersects(scroll.documentVisibleRect))
+        } else {
+            XCTAssertEqual(scroll.documentVisibleRect.minY, readingOrigin, accuracy: 1)
+            XCTAssertTrue(document.subviews.contains { $0.frame.intersects(scroll.documentVisibleRect) })
+        }
     }
 
     func testGenericReadingOwnerSurvivesSameWindowReparentAndStopsOnDetach() async throws {

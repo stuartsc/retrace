@@ -26,6 +26,10 @@ final class LiveTranscriptionNativeTests: XCTestCase {
         try await compareSpelling(engine: .production)
     }
 
+    func testAuthoredVocabularyUsingFastSpeech() async throws {
+        try await compareSpelling(engine: .fastSpeech)
+    }
+
     func testAuthoredVocabularyUsingDictationWithoutHints() async throws {
         try await compareSpelling(engine: .dictation)
     }
@@ -84,12 +88,15 @@ final class LiveTranscriptionNativeTests: XCTestCase {
                 let count = min(1_600, pcm.count / 2 - sample)
                 let identity = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
                     startSample: Int64(sample), sampleCount: Int64(count), sampleRate: 16_000, approximateOrigin: origin)
+                // The first sample's timestamp is earlier than the tap's delivery.
+                // No complete packet is available until its last sample arrives.
+                let packetEnd = started.advanced(by: .seconds(Double(sample + count) / 16_000))
+                try await ContinuousClock().sleep(until: packetEnd, tolerance: .milliseconds(2))
                 let result = continuation.yield(CapturedAudio(timestamp: origin.addingTimeInterval(Double(sample) / 16_000),
                     audioData: pcm.subdata(in: sample * 2..<(sample + count) * 2), duration: Double(count) / 16_000,
                     source: .microphone, sampleIdentity: identity))
                 if case .dropped = result { throw VoiceRecognitionError.droppedInput }
                 sample += count
-                try await ContinuousClock().sleep(until: started.advanced(by: .seconds(Double(sample) / 16_000)), tolerance: .milliseconds(2))
             }
             if requireContinuousCoverage {
                 let source = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
@@ -129,10 +136,36 @@ final class LiveTranscriptionNativeTests: XCTestCase {
         XCTAssertGreaterThan(receipt["final_updates"] ?? 0, 0)
         XCTAssertGreaterThanOrEqual(receipt["first_update_seconds"] ?? -1, 0)
         if comparison { return } // Keep all measured arms, including those that miss promotion thresholds.
-        XCTAssertLessThanOrEqual(receipt["first_update_seconds"] ?? .infinity, 5,
-            "A paced authored first update must meet the five-second target; a failure blocks promotion")
+        // This clock stops at recognition. A faster result here is necessary
+        // but cannot establish the separate microphone-to-draw p95 target.
+        XCTAssertLessThan(receipt["first_update_seconds"] ?? .infinity, 2,
+            "A first word that already takes two seconds to recognise cannot reach Live on time")
         XCTAssertEqual(receipt["critical_phrase_preserved"], 1,
             "Negation/payment phrase must survive before promoting this native candidate")
+    }
+}
+
+final class DraftNativeReceiptTests: XCTestCase {
+    func testPunctuationIsNotASpokenPreviewAndARepairedOpeningIsScoredTwice() async throws {
+        let collector = DraftNativeReceipt()
+        let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: Date())
+        func words(_ text: String, final: Bool = false) -> VoiceRecognitionEvent {
+            .update(.init(source: source, startSample: 0, endSample: 16_000, text: text, tokens: [], isFinal: final))
+        }
+        await collector.begin(.now)
+        try await collector.receive(words(" … "))
+        let reference = "The proposal. Do not approve the payment."
+        let empty = await collector.report(reference)
+        XCTAssertEqual(empty["first_update_seconds"], -1)
+        try await collector.receive(words("A proposal"))
+        try await collector.receive(words("The proposal. Do not approve the payments.", final: true))
+        let receipt = await collector.report(reference)
+        XCTAssertGreaterThanOrEqual(receipt["first_update_seconds"] ?? -1, 0)
+        XCTAssertEqual(receipt["first_preview_word_preserved"], 0)
+        XCTAssertEqual(receipt["first_word_preserved"], 1)
+        XCTAssertEqual(receipt["word_errors"], 1)
+        XCTAssertEqual(receipt["critical_phrase_preserved"], 0)
     }
 }
 
@@ -140,6 +173,7 @@ private actor DraftNativeReceipt {
     var ready = false
     private var started: ContinuousClock.Instant?
     private var first: Double?
+    private var firstPreviewWord: String?
     private var updates = 0
     private var finals = 0
     private var finalElapsed: Double?
@@ -156,7 +190,10 @@ private actor DraftNativeReceipt {
             let d = started.duration(to: .now)
             let elapsed = Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
             updates += 1
-            if first == nil, !update.text.isEmpty { first = elapsed }
+            if first == nil, let word = update.text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).first {
+                first = elapsed
+                firstPreviewWord = String(word)
+            }
             if update.isFinal { finals += 1; finalElapsed = elapsed; finalText += " " + update.text }
         }
     }
@@ -175,10 +212,11 @@ private actor DraftNativeReceipt {
         let lexical = ["draft", "approve", "payment", "approved", "yesterday", "amount"]
         return ["word_errors": Double(row.last ?? 0), "reference_words": Double(expected.count),
             "critical_terms_recalled": Double(lexical.filter { heard.contains(Substring($0)) }.count), "critical_terms": Double(lexical.count),
-            "first_word_preserved": heard.first == expected.first ? 1 : 0,
+            "first_word_preserved": !expected.isEmpty && heard.first == expected.first ? 1 : 0,
+            "first_preview_word_preserved": !expected.isEmpty && firstPreviewWord == expected.first.map(String.init) ? 1 : 0,
             "updates": Double(updates), "final_updates": Double(finals),
             "first_update_seconds": first ?? -1, "last_final_seconds": finalElapsed ?? -1,
-            "critical_phrase_preserved": normal.contains("do not approve the payment") ? 1 : 0,
+            "critical_phrase_preserved": (" " + normal + " ").contains(" do not approve the payment ") ? 1 : 0,
             "final_word_count": Double(normal.split(separator: " ").count), "audio_seconds": 10.7316875]
     }
 }

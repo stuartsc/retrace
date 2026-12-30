@@ -500,6 +500,14 @@ final class LiveContextWorkspaceTests: XCTestCase {
 
     #if DEBUG
     func testFiveSecondOverlapAcrossSavedPagesSurvivesReopeningAndQualityCompletion() async throws {
+        try await exerciseRevisedOverlap(timedSentences: false)
+    }
+
+    func testTwoRevisedSentencesKeepBothClipsThroughRestart() async throws {
+        try await exerciseRevisedOverlap(timedSentences: true)
+    }
+
+    private func exerciseRevisedOverlap(timedSentences: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("conversation-overlap-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -560,7 +568,8 @@ final class LiveContextWorkspaceTests: XCTestCase {
         XCTAssertNotEqual(originals[0].bytes, originals[1].bytes)
 
         func assertHistory(lineage: ConversationAudioLineage, catalogue: ContextDatabase, markers: TimelineMarkerService,
-                           statuses: [String], expected: [String], needsVerification: Bool = false) async throws {
+                           statuses: [String], expected: [String], needsVerification: Bool = false,
+                           passes: [Int] = [1, 1]) async throws {
             let reader = LiveAudioContextReader(database: database)
             addTeardownBlock { await reader.close() }
             let playbackMedia = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
@@ -585,6 +594,7 @@ final class LiveContextWorkspaceTests: XCTestCase {
             XCTAssertTrue(model.canLoadOlder)
             await model.loadOlderIfNeeded()
             XCTAssertEqual(model.transcripts.map(\.transcriptStatus), statuses)
+            XCTAssertEqual(model.transcripts.map(\.transcriptionPass), passes)
             XCTAssertFalse(model.canLoadOlder)
             XCTAssertEqual(model.transcripts.map(\.audioPath), originals.reversed().map(\.manifest.relativePath))
             if needsVerification {
@@ -650,6 +660,86 @@ final class LiveContextWorkspaceTests: XCTestCase {
         }
         try await assertHistory(lineage: ConversationAudioLineage(), catalogue: reopened, markers: reopenedMarkers,
                                 statuses: ["needs_review", "transcribed"], expected: ["mat. " + continuation, earlyText], needsVerification: true)
+
+        if timedSentences {
+            let phrases = ["Please sign right here.", "Take your copy home."]
+            var offsets = [Int64: Double]()
+            for (index, original) in originals.enumerated() {
+                let batch = original.batch
+                let rows: [AudioTranscriptionQueries.TranscriptionBatchRecord] = phrases.enumerated().map { position, text in
+                    let offset = Double(10 - index * 10 + position * 2) + 0.5
+                    let words = text.split(separator: " ").enumerated().map { i, word in
+                        let begin = offset + Double(i) * 0.25
+                        return TranscriptionWord(word: String(word), start: begin, end: begin + 0.25, confidence: 0.95)
+                    }
+                    return (nil, text, batch.startTime + offset, batch.startTime + (offset + 1), .microphone, 0.95,
+                            words, batch.audioPath, 2, batch.audioPath, "transcribed", "en", "raw", nil)
+                }
+                let ids = try await writer.replacePass1RecordsForBatch(batchAudioPath: batch.audioPath, with: rows)
+                XCTAssertEqual(ids.count, 2)
+                for (id, row) in zip(ids, rows) { offsets[id] = row.startTime.timeIntervalSince(batch.startTime) }
+            }
+            let reader = LiveAudioContextReader(database: database)
+            addTeardownBlock { await reader.close() }
+            let page = try await reader.getContextPage(from: origin - 1, to: now, limit: 10, before: nil, query: nil)
+            let entries = page.entries
+            XCTAssertEqual(Set(entries.map(\.id)), Set(offsets.keys))
+            let feed = LiveTranscriptFeed(items: entries.map { .recording($0) })
+            let current = lineage.anchors(for: entries, storeID: store)
+            let warm = ConversationReading(feed: feed, anchors: current)
+            XCTAssertEqual(warm.rows(live: []).map(\.text), Array(phrases.reversed()))
+            let fresh = ConversationAudioLineage()
+            let anchors = try await reopened.conversationRecordingAnchors(fresh.missingRecordingRequests(for: entries))
+            XCTAssertEqual(anchors.count, 4)
+            XCTAssertTrue(anchors.values.allSatisfy { $0.recognisedRanges.isEmpty && $0.savedSentenceEnvelope != nil })
+            let cold = ConversationReading(feed: feed, anchors: anchors)
+            XCTAssertEqual(cold.rows(live: []).count, 4)
+            XCTAssertEqual(cold.overlapCandidates.count, 2)
+            let proofs = try cold.overlapCandidates.map { candidate in
+                try XCTUnwrap(ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+                    checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive))
+            }
+            let resolved = ConversationReading(feed: feed, anchors: anchors, previous: cold, overlapProofs: proofs)
+            let rows = resolved.rows(live: [])
+            XCTAssertEqual(rows.map(\.text), Array(phrases.reversed()))
+            let linked = rows.flatMap { [$0] + $0.alternatives.map(\.passage) }.compactMap { $0.actionItem?.recording }
+            XCTAssertEqual(Set(linked.map(\.id)), Set(offsets.keys))
+            for row in linked {
+                let clip = try await TranscriptAudioFileResolver.resolve(request: .init(transcription: row), storageRoot: root)
+                let original = try XCTUnwrap(originals.first { $0.manifest.relativePath == row.audioPath })
+                XCTAssertEqual(try Data(contentsOf: clip.url), original.bytes)
+                let offset = try XCTUnwrap(offsets[row.id])
+                XCTAssertEqual(clip.startTime, offset, accuracy: 0.001)
+                XCTAssertEqual(clip.endTime, offset + 1, accuracy: 0.001)
+            }
+            return
+        }
+
+        // Product reads replace only the revised side of the join. Both a live
+        // writer and a fresh reader must request proof for the new pair of IDs.
+        let revisedEarly = earlyStart + " " + lateText
+        for pass in [2, 3] {
+            for (index, original) in originals.enumerated() {
+                let batch = original.batch
+                let rows: [AudioTranscriptionQueries.TranscriptionBatchRecord] = [(sessionID: nil,
+                    text: index == 0 ? revisedEarly : lateText + " " + continuation, startTime: batch.startTime,
+                    endTime: batch.endTime, source: .microphone, confidence: nil, words: [], audioPath: batch.audioPath,
+                    transcriptionPass: pass, batchAudioPath: batch.audioPath, transcriptStatus: "transcribed",
+                    detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil)]
+                if pass == 2 {
+                    try await writer.replacePass1RecordsForBatch(batchAudioPath: batch.audioPath, with: rows)
+                } else {
+                    try await writer.replacePass2RecordsForBatch(batchAudioPath: batch.audioPath, with: rows)
+                }
+                try await assertHistory(lineage: lineage, catalogue: reopened, markers: reopenedMarkers,
+                    statuses: [pass == 2 && index == 0 ? "needs_review" : "transcribed", "transcribed"],
+                    expected: [continuation, revisedEarly], needsVerification: true,
+                    passes: [index == 0 ? pass - 1 : pass, pass])
+            }
+            try await assertHistory(lineage: ConversationAudioLineage(), catalogue: reopened, markers: reopenedMarkers,
+                statuses: ["transcribed", "transcribed"], expected: [continuation, revisedEarly],
+                needsVerification: true, passes: [pass, pass])
+        }
     }
     #endif
 
@@ -1277,7 +1367,7 @@ final class LiveContextWorkspaceTests: XCTestCase {
             let identity = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
                 startSample: samples.lowerBound, sampleCount: 240_000, sampleRate: 16_000, approximateOrigin: origin)
             anchors[id] = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: identity,
-                                                              samples: samples, recognisedRanges: []))
+                                                              samples: samples, recognisedRanges: [], sentencePosition: .only))
             rows.append(row)
         }
         return (store, rows.reversed(), anchors)

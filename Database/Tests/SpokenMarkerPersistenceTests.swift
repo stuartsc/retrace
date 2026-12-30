@@ -46,18 +46,86 @@ final class SpokenMarkerPersistenceTests: XCTestCase {
         let lineage = ConversationAudioLineage()
         let requests = lineage.missingRecordingRequests(for: [
             row(1), row(2, duration: 5), row(3, offset: 2), row(4, track: .system), row(5, pass: 2),
-            row(6, file: "audio/2026/12/08/batch_1800000000000_microphone_B2_22222222.m4a")
+            row(6, file: "audio/2026/12/08/batch_1800000000000_microphone_B2_22222222.m4a"),
+            row(7, pass: 3), row(8, pass: 4), row(9, offset: 2, pass: 2), row(10, duration: 5, pass: 3),
+            row(11, offset: 11.2, duration: 0.75, pass: 2), row(12, offset: -0.01, duration: 1, pass: 3),
+            row(13, offset: 14.8, duration: 0.5, pass: 2),
+            .init(id: 14, sessionID: nil, text: "A rolling preview.", startTime: start, endTime: start + 5,
+                  source: .microphone, confidence: nil, createdAt: start, audioPath: path,
+                  transcriptStatus: "pending", qualityFlags: AudioPreparationMetadata.windowedExcerpt)
         ])
         let result = try await database.conversationRecordingAnchors(requests)
-        XCTAssertEqual(Set(result.keys), [1])
+        XCTAssertEqual(Set(result.keys), [1, 2, 5, 7, 10, 11])
         let anchor = try XCTUnwrap(result[1])
         XCTAssertEqual(anchor.storeID, nativeID)
         XCTAssertEqual(anchor.identity, samples)
         XCTAssertEqual(anchor.samples, 80_000..<320_005)
         XCTAssertTrue(anchor.recognisedRanges.isEmpty)
+        XCTAssertEqual(result[5], anchor)
+        XCTAssertEqual(result[7], anchor)
+        XCTAssertNil(anchor.savedSentenceEnvelope)
+        XCTAssertEqual(anchor.sentencePosition, .only)
+        for id: Int64 in [2, 10, 11] {
+            let restored = try XCTUnwrap(result[id])
+            XCTAssertEqual(restored.identity, samples)
+            XCTAssertEqual(restored.samples, anchor.samples)
+            XCTAssertTrue(restored.recognisedRanges.isEmpty)
+            XCTAssertNil(restored.excerptGrant)
+            XCTAssertEqual(restored.sentencePosition, .unknown)
+        }
+        XCTAssertEqual(result[2]?.savedSentenceEnvelope, 80_000..<160_016)
+        XCTAssertEqual(result[10]?.savedSentenceEnvelope, result[2]?.savedSentenceEnvelope)
+        XCTAssertEqual(result[11]?.savedSentenceEnvelope, 259_184..<271_216)
+        XCTAssertNil(ConversationAudioAnchor(storeID: nativeID, source: .microphone, identity: samples,
+            samples: anchor.samples, recognisedRanges: [anchor.samples], savedSentenceEnvelope: 259_184..<271_216))
+        XCTAssertNil(ConversationAudioAnchor(storeID: nativeID, source: .microphone, identity: samples,
+            samples: anchor.samples, recognisedRanges: [], savedSentenceEnvelope: 79_999..<271_216))
         lineage.register(original, rawID: 123)
         XCTAssertTrue(lineage.missingRecordingRequests(for: [row(1)]).isEmpty,
                       "Current or conflicted live registrations must take precedence over recovered whole-file ranges")
+    }
+
+    func testConversationSentencePositionsComeFromTheCompleteCommit() throws {
+        let path = "audio/authored-sentences.m4a"
+        let samples = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
+            startSample: 80_000, sampleCount: 240_000, sampleRate: 16_000, approximateOrigin: origin)
+        let manifest = AudioMediaManifest(nativeStoreID: nativeID, source: .microphone, relativePath: path,
+            sha256: String(repeating: "a", count: 64), frameCount: samples.sampleCount,
+            sourceRanges: [.init(source: samples, batchStartSample: 0)])
+        let lineage = ConversationAudioLineage()
+        lineage.register(manifest, rawID: 100)
+
+        func record(_ text: String, start: Double, pass: Int = 2, timed: Bool = true)
+            -> AudioTranscriptionQueries.TranscriptionBatchRecord {
+            let words = timed ? [TranscriptionWord(word: text, start: start, end: start + 1, confidence: 0.9)] : []
+            return (nil, text, origin + start, origin + start + 1, .microphone, 0.9, words,
+                    path, pass, path, "transcribed", "en", "raw", nil)
+        }
+        func row(_ id: Int64, _ record: AudioTranscriptionQueries.TranscriptionBatchRecord) -> AudioTranscription {
+            AudioTranscription(id: id, sessionID: nil, text: record.text, startTime: record.startTime,
+                endTime: record.endTime, source: record.source, confidence: record.confidence, createdAt: origin,
+                audioPath: path, batchAudioPath: path, transcriptionPass: record.transcriptionPass)
+        }
+        let first = record("First.", start: 2)
+        let middle = record("Middle.", start: 9)
+        let last = record("Last.", start: 13)
+        lineage.savedSentences([3, 1, 2], [last, first, middle])
+        let expected: [(AudioTranscription, ConversationAudioAnchor.SentencePosition)] = [
+            (row(1, first), .first(followingStart: 224_000)),
+            (row(2, middle), .interior),
+            (row(3, last), .last(precedingEnd: 240_000))
+        ]
+        for (entry, position) in expected {
+            let anchor = try XCTUnwrap(lineage.anchors(for: [entry], storeID: nativeID)[entry.id])
+            XCTAssertEqual(anchor.sentencePosition, position)
+        }
+
+        let revised = record("Revised.", start: 9, pass: 3)
+        let untimedSibling = record("Untimed.", start: 13, pass: 3, timed: false)
+        lineage.savedSentences([4, 5], [revised, untimedSibling])
+        let revisedAnchor = try XCTUnwrap(lineage.anchors(for: [row(4, revised)], storeID: nativeID)[4])
+        XCTAssertEqual(revisedAnchor.sentencePosition, .unknown)
+        XCTAssertTrue(lineage.anchors(for: [row(2, middle)], storeID: nativeID).isEmpty)
     }
 
     func testManualTitleAndNoteSurviveRecognitionRevisionWithoutChangingVerbatimExplanation() async throws {

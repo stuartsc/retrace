@@ -326,9 +326,16 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
             window.setContentSize(.init(width: 736, height: size.height - 60))
         }
         try await surface.wait("the final page still has readable words when there is no more history", diagnostics: {
-            "Clip \(scroll.documentVisibleRect), height \(document.bounds.height), anchor \(String(describing: visibleAnchor())), " +
-                "same scroll \(surface.transcriptScroll === scroll), same document \(scroll.documentView === document), " +
-                "last \(String(describing: observer.lastPassageID))"
+            let markers = LiveContextNativeViewTests.nativeDescendants(document)
+                .compactMap { $0 as? LiveContextTranscriptRowIdentity.MarkerView }
+                .filter { $0.enclosingScrollView === scroll && !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }
+            let attached = LiveContextNativeViewTests.nativeDescendants(surface.host).contains { $0 === scroll }
+            let final = markers.first { $0.rowID == expectedIDs.last }
+                .map { document.convert($0.bounds, from: $0) }
+            return "Clip \(scroll.documentVisibleRect), height \(document.bounds.height), anchor \(String(describing: visibleAnchor())), " +
+                "attached scroll \(attached), same document \(scroll.documentView === document), " +
+                "mounted marker count \(markers.count), unique IDs \(Set(markers.map(\.rowID)).count), " +
+                "final marker \(String(describing: final)), last \(String(describing: observer.lastPassageID))"
         }) {
             (!reflowAfterEnd || scroll.documentVisibleRect.width <= 736) && visibleAnchor() != nil && surface.conversationRows.contains {
                 $0.id == expectedIDs.last && $0.frame.intersects(scroll.documentVisibleRect)
@@ -594,17 +601,24 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         await model.refresh(forceAfterJoin: true)
         let surface = ReadingSurface(host: controller.view)
         try await surface.wait("quiet microphone capture and its independent worker state") {
-            model.presentationReady && conversation.snapshot?.enabled == true && conversation.health?.pendingBySource[.microphone] == 500
+            model.presentationReady && conversation.snapshot?.enabled == true &&
+                conversation.health?.pendingBySource[.microphone] == 500 &&
+                (try? surface.words().contains("listening for words")) == true
         }
         let quiet = try surface.words()
         XCTAssertTrue(quiet.contains("listening for words"), quiet)
         XCTAssertFalse(quiet.contains("needs attention"), quiet)
         XCTAssertFalse(quiet.contains("500"), quiet)
+        let failureStart = ContinuousClock.now
         await health.failWorker()
+        var fault = ""
         try await surface.wait("only a real quality-worker fault surfaces in the reader") {
-            conversation.health?.qualityWorkerNeedsAttention == true
+            guard conversation.health?.qualityWorkerNeedsAttention == true,
+                  let painted = try? surface.words() else { return false }
+            fault = painted
+            return painted.contains("transcription needs attention")
         }
-        let fault = try surface.words()
+        XCTAssertLessThan(ContinuousClock.now - failureStart, .seconds(5), "Measure rendered words, including UI delivery")
         XCTAssertTrue(fault.contains("transcription needs attention"), fault)
         XCTAssertTrue(fault.contains("listening for words"), "Capture continues independently of the quality worker. \(fault)")
         XCTAssertFalse(fault.contains("runtime mismatch"), fault)
@@ -734,7 +748,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
                                     confidence: nil, createdAt: end, audioPath: path, batchAudioPath: path))
             let ranges = index < 2 ? [exactInput] : []
             anchors[id] = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: clip,
-                samples: ranges.first ?? start..<(start + count), recognisedRanges: ranges))
+                samples: ranges.first ?? start..<(start + count), recognisedRanges: ranges, sentencePosition: .only))
         }
         let page = AudioContextPage(entries: recordings.reversed(), nextCursor: nil)
         let byID = Dictionary(uniqueKeysWithValues: recordings.map { ($0.id, $0) }), savedAnchors = anchors

@@ -5,9 +5,9 @@ import Speech
 import XCTest
 @testable import Processing
 
-/// A test-only arm of the paced production replay. All three arms hear identical PCM.
+/// Test-only comparisons of the same paced, authored PCM.
 enum SpellingBenchmarkEngine: String {
-    case production, dictation, hintedDictation
+    case production, fastSpeech, dictation, hintedDictation
 
     @available(macOS 26.0, *)
     func installedRecognizer() async throws -> any VoiceRecognitionProtocol {
@@ -17,6 +17,22 @@ enum SpellingBenchmarkEngine: String {
                 throw XCTSkip("Production en-AU timing/word assets are unavailable under this identity")
             }
             return NativeStreamingSpeechService()
+        }
+        if self == .fastSpeech {
+            #if DEBUG
+            guard SpeechTranscriber.isAvailable,
+                  let match = await SpeechTranscriber.supportedLocales.first(where: {
+                      $0.identifier(.bcp47).caseInsensitiveCompare("en-AU") == .orderedSame
+                  }) else { throw XCTSkip("The fast en-AU comparison is unavailable under this identity") }
+            let fast = SpeechTranscriber(locale: match, transcriptionOptions: [],
+                reportingOptions: [.volatileResults, .fastResults], attributeOptions: [.audioTimeRange, .transcriptionConfidence])
+            guard await AssetInventory.status(forModules: [fast]) == .installed else {
+                throw XCTSkip("Fast en-AU timing/word assets are unavailable under this identity")
+            }
+            return NativeStreamingSpeechService(authoredComparison: fast)
+            #else
+            throw XCTSkip("The fast reporting comparison is only compiled into debug tests")
+            #endif
         }
         let module = DictationTranscriber(locale: locale, contentHints: [], transcriptionOptions: [],
             reportingOptions: [.volatileResults], attributeOptions: [.audioTimeRange, .transcriptionConfidence])

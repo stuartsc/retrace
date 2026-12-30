@@ -504,7 +504,7 @@ public actor LiveTranscriptionController {
             let version = lane.revision
             let savedWindows = lane.windowed ? self.savedWindows : nil
             let packets = lane.packets
-            let stream = packets.install(savesWindows: savedWindows?.isEnabled == true)
+            let stream = packets.install(savesWindows: savedWindows?.isEnabled == true, nativeStreaming: !lane.windowed)
             lane.watchingRetainedFirstPass = false
             lane.recognizer = recognizer
             lane.awaitingPacketAfter = nil

@@ -88,6 +88,17 @@ final class LiveSpeechInbox: @unchecked Sendable {
     }
 }
 
+private extension CapturedAudio {
+    // A missing pre-conversion observation, a non-zero sample (even one bit)
+    // or an echo-suppressed copy must take the normal recognition path.
+    var canHoldAtLiveStart: Bool {
+        originalZeroFormat?.isValid == true && !confirmedPlaybackEcho &&
+            audioData.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                !bytes.contains { $0 != 0 }
+            }
+    }
+}
+
 /// Used while a permitted source wakes or an overlapping recogniser warms.
 /// A single contiguous 400 ms tail can be replayed once per new subscription.
 struct LiveDraftLookback {
@@ -95,6 +106,19 @@ struct LiveDraftLookback {
     private var packets: [CapturedAudio] = []
     private var first = 0
     private var frames: Int64 = 0
+
+    var hasOnlyInitialSilence: Bool {
+        packets.dropFirst(first).allSatisfy(\.canHoldAtLiveStart)
+    }
+
+    func tail(before next: CapturedAudio) -> CapturedAudio? {
+        guard let previous = packets.last, let last = previous.sampleIdentity, let incoming = next.sampleIdentity,
+              previous.source == next.source, previous.systemAudioAdmission === next.systemAudioAdmission,
+              previous.microphoneRouteAdmission === next.microphoneRouteAdmission,
+              WindowedRecordingExcerpts.sameStream(last, incoming),
+              last.startSample + last.sampleCount == incoming.startSample else { return nil }
+        return packet()
+    }
 
     mutating func append(_ packet: CapturedAudio) {
         guard let incoming = packet.sampleIdentity else { return }
@@ -147,6 +171,7 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
     private var continuation: AsyncStream<CapturedAudio>.Continuation?
     private var watching = false
     private var lookback = LiveDraftLookback()
+    private var waitingForInitialSignal = false
     private var dropped = false
     private var packetSerial: UInt64 = 0
     private var idleRestartAfter: UInt64?
@@ -325,6 +350,19 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             packetSerial &+= 1
             packetTime = now
             routeAdmission = route.map { (identity.recordingGeneration, identity.continuityID, $0) }
+            // Only before the first native input. An active analyser still
+            // receives *every* pause to preserve endpointing and sample time.
+            // The capture, route, freshness and recording paths above continue
+            // to see every packet, even if native preparation stalls.
+            if let continuation, waitingForInitialSignal {
+                if audio.canHoldAtLiveStart {
+                    lookback.append(audio)
+                    return nil
+                }
+                waitingForInitialSignal = false
+                // No packets have been yielded to this subscription yet.
+                if let prefix = lookback.tail(before: audio) { continuation.yield(prefix) }
+            }
             lookback.append(audio)
             guard let continuation else {
                 let callback = wake
@@ -354,7 +392,7 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
         }
         if alreadyArrived { callback() }
     }
-    func install(savesWindows: Bool = false) -> AsyncStream<CapturedAudio> {
+    func install(savesWindows: Bool = false, nativeStreaming: Bool = true) -> AsyncStream<CapturedAudio> {
         lock.withLock {
             expireIdleInput(at: .now)
             retireWindowFence()
@@ -367,7 +405,8 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             let pair = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(Self.packetLimit))
             // Keep the bounded tail available for a successor if this recogniser
             // refuses before its first callback. Each subscription gets it only once.
-            if let prefix = lookback.packet() {
+            waitingForInitialSignal = nativeStreaming && !savesWindows && lookback.hasOnlyInitialSilence
+            if !waitingForInitialSignal, let prefix = lookback.packet() {
                 if let identity = prefix.sampleIdentity {
                     let route = source == .system ? prefix.systemAudioAdmission : prefix.microphoneRouteAdmission
                     let end = identity.startSample + identity.sampleCount

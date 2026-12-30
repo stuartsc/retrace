@@ -310,6 +310,127 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         }
     }
 
+    func testInitialDigitalSilenceCannotFillTheNativeQueueOrClipAQuietOpening() async throws {
+        // No consumer until the whole burst has arrived. This also exercises a
+        // cold subscription with silence in the ring before native preparation.
+        for source in [AudioSource.microphone, .system] {
+            let input = LiveDraftPacketQueue(source: source)
+            let route = NativeMutationFence()
+            let first = try XCTUnwrap(packet(source: source, route: route).sampleIdentity)
+            input.watch()
+            for tick in 0..<50 { input.offer(zeroPacket(source, tick, first, route)) }
+            let stream = input.install()
+            for tick in 50..<600 { input.offer(zeroPacket(source, tick, first, route)) }
+            let onset = zeroPacket(source, 600, first, route, signal: 1, proven: false)
+            let trailing = zeroPacket(source, 601, first, route)
+            input.offer(onset)
+            input.offer(trailing)
+            XCTAssertFalse(input.didDrop)
+            input.stop()
+            var received: [CapturedAudio] = []
+            for await next in stream { received.append(next) }
+            let prefix = try XCTUnwrap(received.first)
+            XCTAssertEqual(received.count, 3)
+            XCTAssertEqual(prefix.sampleIdentity?.startSample, 89_600)
+            XCTAssertEqual(prefix.sampleIdentity?.sampleCount, 6_400)
+            XCTAssertEqual(prefix.clockAnchor?.sampleContinuousNanos, 5_600_000_000)
+            XCTAssertEqual(prefix.audioData, Data(count: 12_800))
+            XCTAssertTrue((source == .system ? prefix.systemAudioAdmission : prefix.microphoneRouteAdmission) === route)
+            XCTAssertEqual(received.dropFirst().map(\.id), [onset.id, trailing.id])
+            XCTAssertEqual(received.dropFirst().first?.audioData.first, 1)
+        }
+    }
+
+    func testSilentStartKeepsNativePeerLiveAndWakesWithoutWaitingForAnotherPacket() async throws {
+        let mic = DraftFixtureRecognizer(), mac = DraftFixtureRecognizer()
+        let owner = LiveTranscriptionController(sourceIdleTimeout: .seconds(30), changed: {},
+            makeSystemRecognizer: { mac }, makeRecognizer: { mic })
+        await owner.setSystemAudioEnabled(true)
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        try await wait { await owner.snapshot().sources.values.allSatisfy { $0.state == .listening } }
+        let route = NativeMutationFence()
+        let first = try XCTUnwrap(packet(route: route).sampleIdentity)
+        for tick in 500..<1_100 {
+            owner.input.offer(zeroPacket(.microphone, tick, first, route))
+            if tick == 800 { owner.input.offer(packet(source: .system)) }
+        }
+        try await wait { await owner.snapshot().sources[.system]?.spans.last?.endSample == 160 }
+        let before = await owner.snapshot()
+        XCTAssertEqual(before.sources[.microphone]?.spans.count, 0)
+        XCTAssertFalse(owner.input.microphone.didDrop)
+        owner.input.offer(zeroPacket(.microphone, 1_100, first, route, signal: 1, proven: false))
+        try await wait { await owner.snapshot().sources[.microphone]?.spans.last?.endSample == 176_160 }
+        let after = await owner.snapshot()
+        XCTAssertEqual(after.sources[.microphone]?.spans.last?.source.startSample, 169_600)
+        XCTAssertEqual(after.sources[.system]?.spans, before.sources[.system]?.spans)
+        await owner.close()
+    }
+
+    func testWindowedFallbackStillReceivesInitialSilence() async throws {
+        let input = LiveDraftPacketQueue(source: .microphone)
+        let route = NativeMutationFence()
+        let first = try XCTUnwrap(packet(route: route).sampleIdentity)
+        let stream = input.install(nativeStreaming: false)
+        let original = zeroPacket(.microphone, 0, first, route)
+        input.offer(original)
+        input.stop()
+        var received = [UUID]()
+        for await next in stream { received.append(next.id) }
+        XCTAssertEqual(received, [original.id])
+    }
+
+    func testInitialSilenceRequiresOriginalProofAndExactPCMAndStopsAtFirstUncertainPacket() async throws {
+        for unproven in [true, false] {
+            let route = NativeMutationFence()
+            let first = try XCTUnwrap(packet(route: route).sampleIdentity)
+            let input = LiveDraftPacketQueue(source: .microphone)
+            let stream = input.install()
+            let opening = zeroPacket(.microphone, 0, first, route, signal: unproven ? 0 : 1, proven: !unproven)
+            let rest = (1...60).map { zeroPacket(.microphone, $0, first, route) }
+            for part in [opening] + rest { input.offer(part) }
+            input.stop()
+            var ids: [UUID] = []
+            for await next in stream { ids.append(next.id) }
+            XCTAssertEqual(ids, ([opening] + rest).map(\.id))
+        }
+    }
+
+    func testInitialSilenceNeverCrossesAnAdmissionOrContinuityBoundary() async throws {
+        for replacingRoute in [false, true] {
+            let route = NativeMutationFence()
+            let first = try XCTUnwrap(packet(source: .system, route: route).sampleIdentity)
+            let input = LiveDraftPacketQueue(source: .system)
+            let stream = input.install()
+            for tick in 0..<60 { input.offer(zeroPacket(.system, tick, first, route)) }
+            let newOrigin = replacingRoute ? first : try XCTUnwrap(packet(source: .system, route: route).sampleIdentity)
+            let opening = zeroPacket(.system, 60, newOrigin, replacingRoute ? NativeMutationFence() : route,
+                                     signal: 1, proven: false)
+            input.offer(opening)
+            input.stop()
+            var ids: [UUID] = []
+            for await next in stream { ids.append(next.id) }
+            XCTAssertEqual(ids, [opening.id])
+        }
+    }
+
+    private func zeroPacket(_ source: AudioSource, _ tick: Int, _ first: LiveAudioSampleIdentity,
+                            _ route: NativeMutationFence, signal: UInt8 = 0, proven: Bool = true) -> CapturedAudio {
+        let position = Int64(tick) * 160
+        var pcm = Data(count: 320)
+        pcm[0] = signal
+        let nanos = UInt64(tick) * 10_000_000
+        return CapturedAudio(timestamp: first.approximateOrigin.addingTimeInterval(Double(tick) / 100),
+            audioData: pcm, duration: 0.01, source: source,
+            sampleIdentity: .init(recordingGeneration: first.recordingGeneration, continuityID: first.continuityID,
+                startSample: position, sampleCount: 160, sampleRate: 16_000, approximateOrigin: first.approximateOrigin),
+            clockAnchor: .init(sampleContinuousNanos: nanos, callbackContinuousNanos: nanos + 800,
+                uncertaintyNanos: 800, nativePresentationValue: position, nativePresentationTimescale: 16_000,
+                nativeSampleRate: 16_000, nativeFrameCount: 160),
+            systemAudioAdmission: source == .system ? route : nil, microphoneRouteAdmission: source == .microphone ? route : nil,
+            originalZeroFormat: proven ? .init(sampleRate: 16_000, channels: 1) : nil)
+    }
+
     func testIdleSubscriberDoesNotReplayExpiredLookbackOrDropFreshInput() async throws {
         let input = LiveDraftPacketQueue(source: .system, sourceIdleTimeout: .milliseconds(30))
         input.watch()

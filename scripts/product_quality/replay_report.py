@@ -28,6 +28,9 @@ COLD_SUITE = "ColdLivePreviewTests"
 COLD_CASE = "testColdOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks"
 COLD_RECEIPT = "PREVIEW_COLD unprimed=true"
 MAX_STAGE_MS = 60_000
+MAX_TAIL_DRAIN_MS = 500
+PINNED_TAIL_TARGET = 96_000
+PINNED_FEED_SAMPLES = {"microphone": 86_274 + 32_000, "system": 78_047 + 32_000}
 CASES = (
     "testProductionStartupWithAuthoredPCM",
     "testWarmedOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks",
@@ -44,7 +47,7 @@ SUITE_EVENT = re.compile(
     r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\."
 )
 SUITE_COUNTS = re.compile(
-    rf"Executed (1 test|2 tests), with (?:([0-2]) tests? skipped and )?([0-9]{{1,3}}) failures "
+    rf"Executed (1 test|2 tests), with (?:([0-2]) tests? skipped and )?(?:(1) failure|([0-9]{{1,3}}) failures) "
     rf"\(([0-9]{{1,3}}) unexpected\) in {DECIMAL} \({DECIMAL}\) seconds"
 )
 STARTUP = re.compile(
@@ -67,6 +70,11 @@ AUTHORED_TIMING = re.compile(
     r"AUTHORED_TIMING source=(microphone|system) append_ms=([0-9]{1,5}) "
     r"inference_ms=([0-9]{1,5}) max_feed_late_ms=([0-9]{1,5})"
 )
+TAIL_SOURCE = re.compile(r"TAIL_DELIVERY source=(microphone|system)(?: |$)")
+TAIL_DELIVERY = re.compile(
+    r"TAIL_DELIVERY source=(microphone|system) target=([0-9]{1,6}) "
+    r"at_feed_end=([0-9]{1,6}) measured=([0-9]{1,6}) drain_ms=([0-9]{1,6})"
+)
 
 
 class Stages(NamedTuple):
@@ -82,6 +90,20 @@ class Track(NamedTuple):
     controller_seconds: float | None
 
 
+class TailDelivery(NamedTuple):
+    target: int
+    at_feed_end: int
+    measured: int
+    drain_ms: int
+
+    def has_valid_offsets(self, pinned_sample_count: int | None) -> bool:
+        if self.target == 0 or self.at_feed_end > self.measured:
+            return False
+        return pinned_sample_count is None or (
+            self.target == PINNED_TAIL_TARGET and self.measured <= pinned_sample_count
+        )
+
+
 @dataclass
 class Trial:
     started_at: str
@@ -90,6 +112,8 @@ class Trial:
     startup: list[tuple[bool, int]]
     tracks: dict[str, Track]
     stages: dict[str, Stages]
+    tail_delivery: dict[str, TailDelivery | None]
+    unassigned_tail_receipt: bool
     backlog_exercised: bool
     identity: tuple[str, str, bool] | None
     cold: bool = False
@@ -157,7 +181,10 @@ def parse_xctest_events(events: list[str], *, cold: bool = False) -> tuple[str, 
         if (not finish or not counts or (finish[1], finish[2]) != (wrapper, expected_result)
                 or counts[1] != ("1 test" if cold else "2 tests")):
             raise ValueError
-        reported_skips, failures, unexpected = (int(value or 0) for value in counts.groups()[1:])
+        _, reported_skips_text, singular_failure, plural_failures, unexpected_text = counts.groups()
+        reported_skips = int(reported_skips_text or 0)
+        failures = int(singular_failure or plural_failures)
+        unexpected = int(unexpected_text)
         if reported_skips != skipped or failures < outcomes.count("failed") or unexpected > failures:
             raise ValueError
         if passed and failures != 0:
@@ -174,6 +201,8 @@ def parse_trial(log: str, *, cold: bool = False) -> Trial:
     startup = []
     tracks = {}
     stages = {}
+    tail_delivery = {}
+    unassigned_tail_receipt = False
     backlog = False
     unprimed = False
     services = set()
@@ -203,6 +232,18 @@ def parse_trial(log: str, *, cold: bool = False) -> Trial:
             if backlog or line != BACKLOG_RECEIPT:
                 raise ValueError
             backlog = True
+        elif event.startswith("TAIL_DELIVERY"):
+            source = TAIL_SOURCE.match(event)
+            if source is None:
+                unassigned_tail_receipt = True
+                continue
+            name = source[1]
+            # An early tail cannot establish a cold delivery. The other
+            # measurements still count if the cold marker itself is valid.
+            match = None if cold and not unprimed else TAIL_DELIVERY.fullmatch(line)
+            tail_delivery[name] = TailDelivery(*map(int, match.groups()[1:])) if (
+                match and name not in tail_delivery
+            ) else None
         elif event.startswith("AUTHORED_TIMING"):
             match = AUTHORED_TIMING.fullmatch(line)
             if not match or match[1] in stages:
@@ -230,11 +271,38 @@ def parse_trial(log: str, *, cold: bool = False) -> Trial:
     if cold and (not unprimed or services != set(SOURCES)):
         raise ValueError
     started_at, passed, skipped = parse_xctest_events(xctest_events, cold=cold)
-    return Trial(started_at, passed, skipped, startup, tracks, stages, backlog, identity, cold=cold)
+    return Trial(started_at, passed, skipped, startup, tracks, stages, tail_delivery,
+                 unassigned_tail_receipt, backlog, identity, cold=cold)
 
 
 def nearest_rank_p95(values: list[int] | list[float]) -> int | float | None:
     return sorted(values)[math.ceil(0.95 * len(values)) - 1] if values else None
+
+
+def tail_summary(trials: list[tuple[Trial, int | None]], source: str, expected: int) -> dict:
+    receipts = []
+    invalid = 0
+    for trial, _ in trials:
+        if source not in trial.tail_delivery:
+            continue
+        receipt = trial.tail_delivery[source]
+        pinned = trial.identity is not None and trial.identity[1] == "pinned"
+        if receipt is None or not receipt.has_valid_offsets(PINNED_FEED_SAMPLES[source] if pinned else None):
+            invalid += 1
+        else:
+            receipts.append(receipt)
+    return {
+        "tail_delivery_receipt_trials": len(receipts),
+        "missing_tail_delivery_receipt_trials": expected - len(receipts) - invalid,
+        "invalid_tail_delivery_receipt_trials": invalid,
+        "tail_ready_by_feed_end_trials": sum(receipt.at_feed_end >= receipt.target for receipt in receipts),
+        "tail_ready_after_bounded_drain_trials": sum(
+            receipt.at_feed_end < receipt.target <= receipt.measured and receipt.drain_ms <= MAX_TAIL_DRAIN_MS
+            for receipt in receipts
+        ),
+        "tail_not_delivered_trials": sum(receipt.measured < receipt.target for receipt in receipts),
+        "tail_drain_over_limit_trials": sum(receipt.drain_ms > MAX_TAIL_DRAIN_MS for receipt in receipts),
+    }
 
 
 def track_summary(trials: list[tuple[Trial, int | None]], source: str, expected: int) -> dict:
@@ -261,6 +329,7 @@ def track_summary(trials: list[tuple[Trial, int | None]], source: str, expected:
         "correct_opening_trials": sum(track.opening_correct for track, _ in observations),
         "tail_retained_trials": sum(track.tail_retained for track, _ in observations),
         "tail_coverage": sum(track.tail_retained for track, _ in observations) / expected,
+        **tail_summary(trials, source, expected),
     }
 
 
@@ -313,6 +382,8 @@ def make_report(directory: Path, expected: int, *, cold: bool = False) -> dict:
         code = dispositions.get(trial_id) if trial_id not in invalid_ids else None
         if code is not None and trial.passed != (code == 0):
             problems["conflicting_trial_statuses"] += 1
+        if trial.unassigned_tail_receipt:
+            problems["invalid_tail_delivery_receipts"] += 1
         trials.append((trial, code))
 
     startup = [check for trial, _ in trials for check in trial.startup]
@@ -341,12 +412,17 @@ def make_report(directory: Path, expected: int, *, cold: bool = False) -> dict:
     if len(profiles) > 1:
         gate_failures.add("mixed_startup_backend_profiles")
     identities = {trial.identity for trial, _ in trials}
+    rendered = any(item is not None and item[1] == "rendered" for item in identities)
     identity = next(iter(identities)) if len(identities) == 1 else None
     if identity is None or identity[1] != "pinned":
         gate_failures.add("missing_mixed_or_unpinned_inputs")
     elif any(profile[-1] != identity[2] for profile in profiles):
         gate_failures.add("decoder_changed_during_replay")
     for source, summary in tracks.items():
+        for problem in ("missing_tail_delivery_receipt", "invalid_tail_delivery_receipt",
+                        "tail_not_delivered", "tail_drain_over_limit"):
+            if summary[f"{problem}_trials"]:
+                gate_failures.add(f"{source}_{problem}")
         if summary["missing_authored_stage_timing_trials"]:
             gate_failures.add(f"{source}_missing_authored_stage_timing")
         p95 = summary["controller_seconds_p95_nearest_rank"]
@@ -361,7 +437,7 @@ def make_report(directory: Path, expected: int, *, cold: bool = False) -> dict:
         "test_executable_sha256": identity[0] if identity else None,
         "fixture_mode": identity[1] if identity else None,
         "requests_metal_during_replay": identity[2] if identity else None,
-        "diagnostic_only": expected < EXPECTED_TRIALS,
+        "diagnostic_only": expected < EXPECTED_TRIALS or rendered,
         "private_queue_and_absent_quality_model": {
             "trials_with_500_pending_and_no_changes": backlog_trials,
             "pending_fixtures_are_metadata_only": True,

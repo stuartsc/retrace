@@ -34,6 +34,8 @@ def replay_log(index, *, outcome="passed", mic="1.25", system="1.5", startup_met
             f"Test Suite '{name}' {'failed' if failed else 'passed'} at {stamp}", summary
         )),
         *((COLD_RECEIPT,) if cold else warm_receipts),
+        "TAIL_DELIVERY source=microphone target=96000 at_feed_end=76800 measured=96000 drain_ms=137",
+        "TAIL_DELIVERY source=system target=96000 at_feed_end=96000 measured=96000 drain_ms=137",
         "PREVIEW_SERVICE source=microphone starts=6 completed=6 results=6 displaced=0 deferred=0 max_inference_ms=201",
         "PREVIEW_SERVICE source=system starts=6 completed=6 results=6 displaced=0 deferred=0 max_inference_ms=186",
         f"AUTHORED_TIMING source=microphone append_ms={append} inference_ms=800 max_feed_late_ms=15",
@@ -79,6 +81,23 @@ class ReplayReportTests(unittest.TestCase):
         })
         self.assertEqual(report["tracks"]["microphone"]["failed_trials_with_controller_timing"], 2)
 
+    def test_single_xctest_failure_keeps_measurements_and_fails_report(self):
+        self.completed.write_text("1 1\n")
+        failed = replay_log(1, outcome="failed", mic="1.75").replace("1 failures", "1 failure")
+        path = self.directory / "trial-1.log"
+        path.write_text(failed)
+
+        report = make_report(self.directory, 1)
+
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["gate_failures"], ["failed_trials"])
+        self.assertEqual(report["input_problems"], {})
+        self.assertEqual(report["trials"]["failed_and_measured"], 1)
+        self.assertEqual(report["tracks"]["microphone"]["controller_seconds_p95_nearest_rank"], 1.75)
+
+        path.write_text(failed.replace("1 failure", "2 failure"))
+        self.assertEqual(make_report(self.directory, 1)["input_problems"], {"invalid_trial_logs": 1})
+
     def test_short_run_is_diagnostic_even_for_matching_fixture_evidence(self):
         self.completed.write_text("1 0\n2 0\n")
         self.write_trial(1)
@@ -92,6 +111,90 @@ class ReplayReportTests(unittest.TestCase):
         self.assertFalse(report["installed_ui_measured"])
         self.assertEqual(report["startup_model_word_coverage"]["required_word_hits"], 12)
         self.assertEqual(report["tracks"]["system"]["tail_coverage"], 1)
+
+    def test_tail_delivery_distinguishes_feed_end_and_bounded_drain(self):
+        self.completed.write_text("1 0\n")
+        trial = self.write_trial(1)
+        trial.write_text(trial.read_text().replace("drain_ms=137", "drain_ms=500"))
+
+        report = make_report(self.directory, 1)
+
+        self.assertEqual(report["gate_failures"], [])
+        microphone = report["tracks"]["microphone"]
+        self.assertEqual(microphone["tail_ready_by_feed_end_trials"], 0)
+        self.assertEqual(microphone["tail_ready_after_bounded_drain_trials"], 1)
+        system = report["tracks"]["system"]
+        self.assertEqual(system["tail_ready_by_feed_end_trials"], 1)
+        self.assertEqual(system["tail_ready_after_bounded_drain_trials"], 0)
+
+        trial.write_text(trial.read_text().replace("at_feed_end=96000 measured=96000", "at_feed_end=96000 measured=110048"))
+        self.assertEqual(make_report(self.directory, 1)["gate_failures"], ["system_invalid_tail_delivery_receipt"])
+
+    def test_tail_delivery_failures_keep_onset_timing(self):
+        self.completed.write_text("1 0\n")
+        trial = self.write_trial(1)
+        baseline = trial.read_text()
+        tail = next(line for line in baseline.splitlines() if line.startswith("TAIL_DELIVERY source=microphone"))
+        for changed, gate in (
+            ("", "microphone_missing_tail_delivery_receipt"),
+            (f"{tail}\n{tail}", "microphone_invalid_tail_delivery_receipt"),
+            (tail.replace("drain_ms=137", "drain_ms=oops"), "microphone_invalid_tail_delivery_receipt"),
+            (tail.replace("target=96000", "target=76800"), "microphone_invalid_tail_delivery_receipt"),
+            (tail.replace("measured=96000", "measured=118275"), "microphone_invalid_tail_delivery_receipt"),
+            (tail.replace("at_feed_end=76800", "at_feed_end=96001"), "microphone_invalid_tail_delivery_receipt"),
+            (tail.replace("measured=96000", "measured=76800"), "microphone_tail_not_delivered"),
+            (tail.replace("drain_ms=137", "drain_ms=501"), "microphone_tail_drain_over_limit"),
+            (tail.replace("source=microphone", "source=unknown"), "invalid_tail_delivery_receipts"),
+        ):
+            with self.subTest(gate=gate, changed=changed):
+                trial.write_text(baseline.replace(tail, changed).replace("ending=true", "ending=false", 1))
+                report = make_report(self.directory, 1)
+                self.assertIn(gate, report["gate_failures"])
+                self.assertIn("fixture_quality_shortfall", report["gate_failures"])
+                self.assertEqual(report["trials"]["measured"], 1)
+                microphone = report["tracks"]["microphone"]
+                self.assertEqual(microphone["controller_seconds_p95_nearest_rank"], 1.25)
+                self.assertEqual(microphone["tail_ready_after_bounded_drain_trials"], 0)
+
+    def test_old_cold_log_keeps_onset_with_missing_tail_delivery(self):
+        self.completed.write_text("1 0\n")
+        trial = self.write_trial(1, cold=True)
+        trial.write_text("\n".join(line for line in trial.read_text().splitlines()
+                                   if not line.startswith("TAIL_DELIVERY")))
+
+        report = make_report(self.directory, 1, cold=True)
+
+        self.assertEqual(report["gate_failures"], [
+            "microphone_missing_tail_delivery_receipt", "system_missing_tail_delivery_receipt",
+        ])
+        self.assertEqual(report["trials"]["measured"], 1)
+        self.assertEqual(report["tracks"]["microphone"]["controller_seconds_p95_nearest_rank"], 1.25)
+
+    def test_premature_cold_tail_fails_without_discarding_onset(self):
+        self.completed.write_text("1 0\n")
+        trial = self.write_trial(1, cold=True)
+        lines = trial.read_text().splitlines()
+        tail = next(line for line in lines if line.startswith("TAIL_DELIVERY source=microphone"))
+        lines.remove(tail)
+        for premature in (tail, "TAIL_DELIVERY source=microphone malformed"):
+            with self.subTest(premature=premature):
+                trial.write_text("\n".join([premature, *lines]))
+                report = make_report(self.directory, 1, cold=True)
+                self.assertEqual(report["gate_failures"], ["microphone_invalid_tail_delivery_receipt"])
+                self.assertEqual(report["trials"]["measured"], 1)
+                self.assertEqual(report["tracks"]["microphone"]["controller_seconds_p95_nearest_rank"], 1.25)
+
+    def test_full_rendered_cohort_is_diagnostic(self):
+        self.completed.write_text("".join(f"{index} 0\n" for index in range(1, 21)))
+        for index in range(1, 21):
+            trial = self.write_trial(index)
+            trial.write_text(trial.read_text().replace("fixtures=pinned", "fixtures=rendered"))
+
+        report = make_report(self.directory, 20)
+
+        self.assertTrue(report["diagnostic_only"])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["gate_failures"], ["missing_mixed_or_unpinned_inputs"])
 
     def test_cold_cli_requires_unprimed_suite_and_reports_requested_backend(self):
         self.completed.write_text("".join(f"{i} 0\n" for i in range(1, 21)))
