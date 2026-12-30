@@ -291,13 +291,20 @@ final class PublicStreamReplayTests: XCTestCase {
                 let interval = DateInterval(start: start.addingTimeInterval(-1),
                     end: start.addingTimeInterval(Double(covered) / 16_000 + 1))
                 let review = await PublicReviewReading(interval: interval, store: storeID, sequence: sequenceSHA256,
-                    queries: queries, lineage: lineage, originals: rows, markers: markers, media: media)
-                try await review.observe("draft")
-                try await PublicRecordingReviewRun.run(root: root, db: db, queries: queries, lineage: lineage,
-                    markers: markers, media: media, output: output, start: interval.start, end: interval.end,
-                    small: small, turbo: turbo) { stage in
-                        try await review.observe(stage)
-                    }
+                    queries: queries, lineage: lineage, originals: rows, markers: markers, media: media,
+                    output: output, smallModel: small)
+                do {
+                    try await review.observe("draft")
+                    try await PublicRecordingReviewRun.run(root: root, db: db, queries: queries, lineage: lineage,
+                        markers: markers, media: media, output: output, start: interval.start, end: interval.end,
+                        small: small, turbo: turbo) { stage in
+                            try await review.observe(stage)
+                        }
+                } catch {
+                    await review.close()
+                    throw error
+                }
+                await review.close()
             }
         } catch {
             channel.continuation.finish()

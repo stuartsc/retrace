@@ -160,6 +160,26 @@ Run the same report command and check its exit status. In a review run,
   Repeated words can yield tied alignments. Inspect the disputed words and
   the original source before drawing conclusions about a missing word.
 
+New review runs also emit `PUBLIC_REVIEW_EVIDENCE` and
+`PUBLIC_REVIEW_VERIFIED` receipts after the draft, processed and reviewed
+readings. The same pinned Small model
+runs on CPU to check the shared samples and the exclusive portions of both
+original recordings. The test applies successful proofs to both the warmed
+and freshly rebuilt Conversation projections and checks that their wording
+agrees.
+
+Each stage's `overlap_verified_reading` reports the number of verified pairs,
+the visible passage counts and word accuracy for primary wording. Word
+accuracy includes comparisons with Live, the stage before verification and
+earlier verified stages. The report ties each verification to the matching
+stage, saved text and original recording ranges. Only a corroborated pair
+can trim the later passage or fold it when the checked words cover it all.
+If a fold suppresses a known decoder growth link, the earlier passage can
+restore its retained raw ending. Keep the full stdout, including the
+evidence and verification receipts for all three stages. Older complete
+logs still score the original readings, and those readings continue to
+drive the `display_gate`.
+
 For a growing input with two readings of the same ending, the projection
 must show the disputed wording, preserve the full earlier draft and keep
 both original playback actions. The report validates this against the

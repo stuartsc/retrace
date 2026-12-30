@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import struct
 import sys
+import unicodedata
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -52,6 +53,8 @@ REVIEW_PAGE_LIMIT = 200
 REVIEW_COUNT = r"[0-9]{1,6}"
 REVIEW_SELECTION = r"eligible|exhausted|scanIncomplete"
 REVIEW_READING = "PUBLIC_REVIEW_READING "
+REVIEW_EVIDENCE = "PUBLIC_REVIEW_EVIDENCE "
+REVIEW_VERIFIED = "PUBLIC_REVIEW_VERIFIED "
 REVIEW_FIRST = re.compile(
     rf"PUBLIC_REVIEW stage=first status=(?P<status>complete|incomplete) "
     rf"pending_before=(?P<pending_before>{REVIEW_COUNT}) pending_after=(?P<pending_after>{REVIEW_COUNT}) "
@@ -314,7 +317,7 @@ def replay_records(log):
             metrics_prefix = None
             continue
         if "PUBLIC_REVIEW" in line:
-            require(line.startswith((REVIEW_READING, "PUBLIC_REVIEW ")) and "PACED_" not in line,
+            require(line.startswith((REVIEW_READING, REVIEW_EVIDENCE, REVIEW_VERIFIED, "PUBLIC_REVIEW ")) and "PACED_" not in line,
                     "review_marker")
             records["REVIEW"].append(line)
             positions["REVIEW"].append(index)
@@ -858,11 +861,13 @@ def review_categories(line, pattern):
             for key, value in match.groupdict().items()}
 
 
-def review_reading(line, stage, sequence, recording_count):
-    require(line.startswith(REVIEW_READING), "review_reading")
-    reading = fields(wire(line.removeprefix(REVIEW_READING)), {
-        "sequence", "stage", "recordings", "indexed", "checkedAnchors", "overlapsToVerify", "lines",
-    })
+def review_reading(line, stage, sequence, recording_count, *, verified=False):
+    prefix = REVIEW_VERIFIED if verified else REVIEW_READING
+    require(line.startswith(prefix), "review_reading")
+    keys = {"sequence", "stage", "recordings", "indexed", "checkedAnchors", "overlapsToVerify", "lines"}
+    if verified:
+        keys.update(("verifiedPairs", "proofs"))
+    reading = fields(wire(line.removeprefix(prefix)), keys)
     require(reading["sequence"] == sequence, "review_sequence")
     require(reading["stage"] == stage, "review_stage")
     require(integer(reading["recordings"], least=1, most=FIXTURE_LIMIT) == recording_count,
@@ -892,7 +897,181 @@ def review_reading(line, stage, sequence, recording_count):
     require(sum(any(char.isalpha() for char in text) for _, text, _ in primary) <= summary["indexed_rows"],
             "review_indexed_rows")
     summary["primary_passage_counts"] = passes
+    if verified:
+        summary["verified_pairs"] = integer(reading["verifiedPairs"], most=summary["overlaps_to_verify"])
+        proof_ids = reading["proofs"]
+        require(isinstance(proof_ids, list) and len(proof_ids) == summary["verified_pairs"], "review_proof_count")
+        indices = [integer(value, most=summary["overlaps_to_verify"] - 1) for value in proof_ids]
+        require(indices == sorted(set(indices)), "review_proof_identity")
+        summary["proof_indices"] = indices
     return primary, summary
+
+
+def separate_verified_readings(lines):
+    ordinary, evidence, verified = [], [], []
+    for index, line in enumerate(lines):
+        if line.startswith(REVIEW_EVIDENCE):
+            require(index > 0 and lines[index - 1].startswith(REVIEW_READING), "review_verified_order")
+            evidence.append(line)
+        elif line.startswith(REVIEW_VERIFIED):
+            require(index > 0 and lines[index - 1].startswith(REVIEW_EVIDENCE), "review_verified_order")
+            verified.append(line)
+        else:
+            ordinary.append(line)
+    require(len(evidence) == len(verified) and len(verified) in (0, 3), "review_verified_count")
+    return ordinary, list(zip(evidence, verified))
+
+
+OVERLAP_ORDINALS = dict(zip(
+    "1st 2nd 3rd 4th 5th 6th 7th 8th 9th 10th 11th 12th 13th 14th 15th 16th 17th 18th 19th 20th".split(),
+    "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth "
+    "fifteenth sixteenth seventeenth eighteenth nineteenth twentieth".split(),
+))
+
+
+OVERLAP_SPELLINGS = dict(zip(
+    "colour colours coloured colouring favour favours favourite favourites flavour flavours behaviour behaviours "
+    "neighbour neighbours neighbourhood organisation organisations organise organised organising recognise recognised".split(),
+    "color colors colored coloring favor favors favorite favorites flavor flavors behavior behaviors "
+    "neighbor neighbors neighborhood organization organizations organize organized organizing recognize recognized".split(),
+))
+
+
+def overlap_input(text):
+    words = []
+    starts = []
+    for match in re.finditer(r"\S+", text):
+        word = match.group()
+        punctuation = "".join(char for char in word if unicodedata.category(char).startswith("P"))
+        word = (word.strip(punctuation) if punctuation else word).lower()
+        if word:
+            words.append(OVERLAP_ORDINALS.get(word, word))
+            starts.append(match.start())
+    return words, [*starts, len(text)]
+
+
+def review_evidence(line, stage, sequence, expected, original_rows, view, known_sources, draft_saved):
+    evidence = fields(wire(line.removeprefix(REVIEW_EVIDENCE)), {"sequence", "stage", "rows", "candidates", "tails"})
+    require(evidence["sequence"] == sequence, "review_sequence")
+    require(evidence["stage"] == stage, "review_stage")
+    require(all(isinstance(evidence[key], list) for key in ("rows", "candidates", "tails")), "review_evidence")
+    require(len(evidence["candidates"]) == expected and len(evidence["rows"]) <= REVIEW_PAGE_LIMIT
+            and len(evidence["tails"]) <= len(evidence["rows"]), "review_evidence")
+    original = {item["rowID"]: item["fileSamples"] for item in view["recordings"]}
+    displayed = {row: (text, stage_pass) for row, text, stage_pass in original_rows}
+    bound = {}
+    for source in evidence["rows"]:
+        fields(source, {"id", "originalID", "pass", "text"})
+        row = integer(source["id"], least=1)
+        original_id = integer(source["originalID"], least=1)
+        stage_pass = integer(source["pass"], least=1, most=3 if stage == "reviewed" else 1)
+        text = word_text(source["text"])
+        require(row not in bound and original_id in original and "\0" not in text
+                and (stage != "draft" or row == original_id), "review_evidence_source")
+        require(known_sources.setdefault(row, (original_id, stage_pass)) == (original_id, stage_pass),
+                "review_evidence_source")
+        if stage == "draft" and draft_saved is not None:
+            require(row in draft_saved and draft_saved[row].text.strip() == text, "review_evidence_draft")
+        if row in displayed:
+            shown, shown_pass = displayed[row]
+            require(shown_pass == stage_pass and shown in text, "review_evidence_source")
+        bound[row] = (original_id, text)
+
+    pairs = []
+    seen_pairs = set()
+    expected_rows = set()
+    draft_candidates = []
+    for candidate in evidence["candidates"]:
+        fields(candidate, {"earlierRowID", "laterRowID", "earlierStart", "wordCount"}, {"laterFinalSpelling"})
+        earlier, later = (integer(candidate[key], least=1) for key in ("earlierRowID", "laterRowID"))
+        first = integer(candidate["earlierStart"], most=94)
+        count = integer(candidate["wordCount"], least=2, most=24)
+        require((earlier, later) not in seen_pairs and earlier in bound and later in bound and earlier != later,
+                "review_proof_identity")
+        seen_pairs.add((earlier, later))
+        expected_rows.update((earlier, later))
+        a_start, a_end = original[bound[earlier][0]]
+        b_start, b_end = original[bound[later][0]]
+        require(a_start < b_start < a_end < b_end and a_end - b_start == 5 * RATE
+                and all(14 * RATE <= end - start <= 16 * RATE for start, end in ((a_start, a_end), (b_start, b_end))),
+                "review_proof_samples")
+        early_words, _ = overlap_input(bound[earlier][1])
+        late_words, late_offsets = overlap_input(bound[later][1])
+        shared = early_words[first:first + count]
+        require(len(shared) == count and first + count <= 96 and len(late_words) >= count
+                and len(set(shared)) >= 2, "review_proof_words")
+        alternate = candidate.get("laterFinalSpelling")
+        if "laterFinalSpelling" in candidate:
+            require(count >= 11 and isinstance(alternate, str) and alternate == late_words[count - 1]
+                    and alternate != shared[-1]
+                    and (OVERLAP_SPELLINGS.get(shared[-1]) == alternate
+                         or OVERLAP_SPELLINGS.get(alternate) == shared[-1]), "review_proof_words")
+        require([*shared[:-1], alternate or shared[-1]] == late_words[:count], "review_proof_words")
+        pairs.append((earlier, later, late_offsets[count]))
+        draft_candidates.append({"earlierRowID": earlier, "laterRowID": later, "samples": [b_start, a_end], "words": shared})
+    if stage == "draft":
+        require(draft_candidates == view["unverifiedOverlapCandidates"], "review_evidence_draft")
+
+    tails = {}
+    later_ids = {later for _, later, _ in pairs}
+    for tail in evidence["tails"]:
+        fields(tail, {"rowID", "nextRowID"})
+        row, next_row = (integer(tail[key], least=1) for key in ("rowID", "nextRowID"))
+        require(row != next_row and row not in tails and row in bound and row in displayed
+                and next_row in displayed and next_row in later_ids
+                and bound[row][1].startswith(displayed[row][0] + " "), "review_evidence_tail")
+        expected_rows.add(row)
+        tails[row] = next_row
+    require(set(bound) == expected_rows, "review_evidence_source")
+    return bound, pairs, tails
+
+
+def verified_reading(evidence, line, stage, sequence, recording_count, original_rows, original_summary, view,
+                     known_sources, draft_saved):
+    rows, summary = review_reading(line, stage, sequence, recording_count, verified=True)
+    require(all(summary[key] == original_summary[key] for key in
+                ("indexed_rows", "checked_anchors", "overlaps_to_verify")), "review_verified_counts")
+    bound, candidates, tails = review_evidence(evidence, stage, sequence, summary["overlaps_to_verify"],
+                                               original_rows, view, known_sources, draft_saved)
+    # Retained passages keep their source row, pass and relative order.
+    retained = [(row, stage_pass) for row, _, stage_pass in rows]
+    kept = set(retained)
+    require(retained == [(row, stage_pass) for row, _, stage_pass in original_rows
+                         if (row, stage_pass) in kept], "review_verified_source")
+
+    before = {row: text for row, text, _ in original_rows}
+    after = {row: text for row, text, _ in rows}
+    cuts = defaultdict(set)
+    for index in summary["proof_indices"]:
+        earlier, later, cut = candidates[index]
+        if earlier in after and later in before:
+            cuts[later].add(cut)
+    removed = before.keys() - after.keys()
+    require(all(row in cuts and len(bound[row][1]) in cuts[row] for row in removed), "review_verified_fold")
+    for row, text in after.items():
+        shown = before[row]
+        if text == shown:
+            continue
+        require(row in bound, "review_verified_text")
+        raw = bound[row][1]
+        sources = [shown]
+        if tails.get(row) in removed:
+            sources.append(raw)
+        # The only new visible text can be a known raw tail restored when its
+        # dependent passage is folded. A checked overlap can remove a prefix.
+        permitted = set(sources)
+        for cut in cuts[row]:
+            retained_text = raw[cut:]
+            for source in sources:
+                if raw.startswith(source) and cut < len(source):
+                    permitted.add(raw[cut:len(source)].rstrip())
+                elif source.endswith(retained_text):
+                    permitted.add(retained_text)
+        require(text in permitted, "review_verified_text")
+    return [text for _, text, _ in rows], {
+        "verified_pairs": summary["verified_pairs"],
+        "primary_passage_counts": summary["primary_passage_counts"],
+    }
 
 
 def review_saved_counts(line, stage, recording_count):
@@ -1018,8 +1197,10 @@ def display_gate(scores):
     return {"passed": not reasons, "blocking_reasons": reasons}
 
 
-def review_report(lines, *, linkage, sequence, recording_count, indexed, originals, view, reference, live, combined):
+def review_report(lines, *, linkage, sequence, recording_count, indexed, originals, view, reference, live, combined,
+                  draft_saved=None):
     require(linkage == "verified", "review_linkage_required")
+    lines, proof_receipts = separate_verified_readings(lines)
     require(len(lines) >= 7, "review_receipt_count")
     draft_line, first_line, processed_counts_line, processed_line = lines[:4]
     end_line, reviewed_counts_line, reviewed_line = lines[-3:]
@@ -1059,12 +1240,25 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
     turns["context_status"] = context_outcome(turns, context, first["status"])
     turns["passes"] = {"word_review": word, "context_review": context}
     layers = {stage: [text for _, text, _ in values] for stage, values in readings.items()}
+    comparisons = {"live": ("live_and_history", *layers), "draft": ("processed", "reviewed"),
+                   "processed": ("reviewed",)}
+    if proof_receipts:
+        known_sources = {}
+        for (stage, original_rows), (evidence, line) in zip(readings.items(), proof_receipts):
+            verified_stage = f"{stage}_verified"
+            layers[verified_stage], stages[stage]["overlap_verified_reading"] = verified_reading(
+                evidence, line, stage, sequence, recording_count, original_rows, stages[stage], view, known_sources,
+                draft_saved)
+            comparisons["live"] += (verified_stage,)
+            comparisons[stage] = comparisons.get(stage, ()) + (verified_stage,)
+        comparisons["draft_verified"] = ("processed_verified", "reviewed_verified")
+        comparisons["processed_verified"] = ("reviewed_verified",)
     scores = score_layers(reference, {"live": live, "live_and_history": combined, **layers},
-                          {"live": ("live_and_history", *layers), "draft": ("processed", "reviewed"),
-                           "processed": ("reviewed",)},
-                          loss_unit="reference_positions")
+                          comparisons, loss_unit="reference_positions")
     for stage, result in stages.items():
         result["word_accuracy"] = scores[stage]
+        if proof_receipts:
+            result["overlap_verified_reading"]["word_accuracy"] = scores[f"{stage}_verified"]
     workers = worker_gate(first, turns, word, context)
     display = display_gate(scores)
     reasons = workers["blocking_reasons"] + display["blocking_reasons"]
@@ -1164,7 +1358,7 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
         report["automatic_quality_replay"] = review_report(
             review, linkage=linkage, sequence=handoff.get("sequenceSHA256"), recording_count=rows,
             indexed=indexed, originals=originals, view=view, reference=reference, live=layers["live"],
-            combined=layers["live_and_history"],
+            combined=layers["live_and_history"], draft_saved=saved_rows,
         )
     return report
 

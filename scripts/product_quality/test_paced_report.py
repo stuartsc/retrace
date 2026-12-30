@@ -15,7 +15,7 @@ from unittest.mock import patch
 from paced_report import (
     DraftWindow, ExcerptLink, InputError, ObservedGrowth, PRESENTATION_TEST, RATE, REPLAY_TEST,
     ReferenceClip, SavedRow, Span, evaluate, load_reference, main, passage_texts, preview_timing,
-    reconstruct_live, replay_records, score_layers,
+    reconstruct_live, replay_records, review_report, score_layers,
     validate_recordings, verify_linkage, verify_test_receipts, verify_xctest, wire,
 )
 
@@ -794,6 +794,22 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                   **overrides}
         return "PUBLIC_REVIEW_READING " + encoded(fields)
 
+    def verified(self, reading, **overrides):
+        payload = wire(reading.removeprefix("PUBLIC_REVIEW_READING "))
+        return "PUBLIC_REVIEW_VERIFIED " + encoded({**payload, "verifiedPairs": 0, "proofs": [], **overrides})
+
+    def evidence(self, reading, *, rows=(), candidates=(), tails=()):
+        payload = wire(reading.removeprefix("PUBLIC_REVIEW_READING "))
+        return "PUBLIC_REVIEW_EVIDENCE " + encoded({
+            "sequence": payload["sequence"], "stage": payload["stage"],
+            "rows": rows, "candidates": candidates, "tails": tails,
+        })
+
+    def with_verified(self):
+        return [receipt for line in self.receipts for receipt in (
+            [line, self.evidence(line), self.verified(line)] if line.startswith("PUBLIC_REVIEW_READING ") else [line]
+        )]
+
     def evaluate(self, receipts, *, legacy=False, with_envelopes=True, before_handoff=False,
                  modern=True, cli=False, feed_delay=None):
         if feed_delay is None:
@@ -863,6 +879,124 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual(stages["reviewed"]["word_accuracy"]["word_error_rate"], .25)
         for private in (self.draft, "one three two", self.digest, '"sequence"', '"id"', '"text"'):
             self.assertNotIn(private, json.dumps(review))
+
+    def test_verified_receipts_are_scored_without_changing_legacy_fields(self):
+        older = self.evaluate(self.receipts)
+        report = self.evaluate(self.with_verified())
+        stages = report["automatic_quality_replay"]["stages"]
+        for stage in stages.values():
+            verified = stage.pop("overlap_verified_reading")
+            self.assertEqual(verified["verified_pairs"], 0)
+            self.assertEqual(verified["primary_passage_counts"], stage["primary_passage_counts"])
+            self.assertEqual(verified["word_accuracy"]["errors"], stage["word_accuracy"]["errors"])
+        self.assertEqual(report, older)
+
+    def test_verified_receipts_score_folded_and_trimmed_passages(self):
+        _, first, processed, _, turn, ending, reviewed, _ = self.receipts
+        first = first.replace("pending_before=1", "pending_before=3")
+        early = {"id": 98, "text": self.draft, "pass": 1}
+        late = {"id": 100, "text": "three two", "pass": 1}
+        revised = {"id": 99, "text": "one four two three", "pass": 3}
+        revised_late = {"id": 101, "text": "two three two", "pass": 1}
+        restored = {"id": 102, "text": "opening words", "pass": 1}
+        restored_raw = {**restored, "text": "opening words full ending"}
+        draft = self.reading("draft", recordings=3)
+        processed_reading = self.reading("processed", recordings=3, indexed=3, checkedAnchors=3,
+                                         overlapsToVerify=1, entries=[restored, early, late])
+        processed_evidence = self.evidence(
+            processed_reading,
+            rows=[{**restored_raw, "originalID": 102}, {**early, "originalID": 98}, {**late, "originalID": 100}],
+            candidates=[{"earlierRowID": 98, "laterRowID": 100, "earlierStart": 2, "wordCount": 2}],
+            tails=[{"rowID": 102, "nextRowID": 100}],
+        )
+        reviewed_reading = self.reading("reviewed", recordings=3, indexed=3, checkedAnchors=3,
+                                        overlapsToVerify=1, entries=[revised, revised_late])
+        reviewed_evidence = self.evidence(
+            reviewed_reading, rows=[{**revised, "originalID": 98}, {**revised_late, "originalID": 100}],
+            candidates=[{"earlierRowID": 99, "laterRowID": 101, "earlierStart": 2, "wordCount": 2}],
+        )
+        processed_verified = self.verified(processed_reading, verifiedPairs=1, proofs=[0], lines=[restored_raw, early])
+        reviewed_verified = self.verified(reviewed_reading, verifiedPairs=1, proofs=[0],
+                                          lines=[revised, {**revised_late, "text": "two"}])
+        self.view["recordings"] = [
+            {"rowID": 102, "fileSamples": [0, 240_000]}, {"rowID": 98, "fileSamples": [160_000, 400_000]},
+            {"rowID": 100, "fileSamples": [320_000, 560_000]},
+        ]
+        receipts = [draft, self.evidence(draft), self.verified(draft), first, processed, processed_reading,
+                    processed_evidence, processed_verified, turn, ending, reviewed, reviewed_reading,
+                    reviewed_evidence, reviewed_verified]
+
+        def report(lines):
+            return review_report(lines, linkage="verified", sequence=self.digest, recording_count=3,
+                                 indexed=1, originals=1, view=self.view, reference=self.reference,
+                                 live=[self.draft], combined=[self.draft])
+
+        result = report(receipts)
+        stages = result["stages"]
+        processed_stage = stages["processed"]
+        self.assertEqual(processed_stage["word_accuracy"]["errors"], 4)
+        final_first_pass = processed_stage["overlap_verified_reading"]
+        self.assertEqual(final_first_pass["verified_pairs"], 1)
+        self.assertEqual(final_first_pass["primary_passage_counts"]["first_pass"], 2)
+        self.assertEqual(final_first_pass["word_accuracy"]["errors"], 4)
+        final = stages["reviewed"]["overlap_verified_reading"]
+        self.assertEqual(final["verified_pairs"], 1)
+        self.assertEqual(final["word_accuracy"]["errors"], 1)
+        self.assertEqual(final["word_accuracy"]["correct_processed_verified_reference_positions_lost"], 0)
+        for private in (self.draft, self.digest, '"id"', '"text"'):
+            self.assertNotIn(private, json.dumps(result))
+
+        for entries, category in (
+            ([revised_late, revised], "review_verified_source"),
+            ([revised, {**revised_late, "id": 103}], "review_verified_source"),
+            ([{**revised, "pass": 2}], "review_verified_source"),
+            ([{**revised, "text": self.draft}, revised_late], "review_verified_text"),
+            ([revised, {**revised_late, "text": self.draft}], "review_verified_text"),
+            ([revised], "review_verified_fold"),
+            ([revised_late], "review_verified_fold"),
+        ):
+            with self.subTest(entries=entries), self.assertRaisesRegex(InputError, category):
+                report([*receipts[:-1], self.verified(reviewed_reading, verifiedPairs=1, proofs=[0], lines=entries)])
+        with self.assertRaisesRegex(InputError, "review_verified_fold"):
+            report([*receipts[:7], self.verified(processed_reading, verifiedPairs=1, proofs=[0], lines=[early]), *receipts[8:]])
+
+        bogus_evidence = wire(reviewed_evidence.removeprefix("PUBLIC_REVIEW_EVIDENCE "))
+        for candidate, category in (
+            ({"earlierRowID": 101}, "review_proof_identity"),
+            ({"earlierStart": 0}, "review_proof_words"),
+            ({"wordCount": 3}, "review_proof_words"),
+        ):
+            altered = {**bogus_evidence, "candidates": [{**bogus_evidence["candidates"][0], **candidate}]}
+            with self.subTest(candidate=candidate), self.assertRaisesRegex(InputError, category):
+                report([*receipts[:-2], "PUBLIC_REVIEW_EVIDENCE " + encoded(altered), receipts[-1]])
+        for indices, category in (([], "review_proof_count"), ([1], "receipt_integer")):
+            with self.subTest(indices=indices), self.assertRaisesRegex(InputError, category):
+                report([*receipts[:-1], self.verified(reviewed_reading, verifiedPairs=1, proofs=indices)])
+
+    def test_verified_receipts_reject_partial_or_malformed_sets(self):
+        full = self.with_verified()
+        malformed = [
+            (full[:-1], "review_verified_count"),
+            ([*full, full[-1]], "review_verified_order"),
+            ([full[1], full[0], *full[2:]], "review_verified_order"),
+        ]
+        for overrides, error in (
+            ({"stage": "processed"}, "review_stage"),
+            ({"sequence": "0" * 64}, "review_sequence"),
+            ({"recordings": 2}, "review_recordings"),
+            ({"indexed": 2}, "review_verified_counts"),
+            ({"checkedAnchors": 0}, "review_verified_counts"),
+            ({"overlapsToVerify": 1}, "review_verified_counts"),
+            ({"verifiedPairs": 1}, "receipt_integer"),
+            ({"verifiedPairs": True}, "receipt_integer"),
+            ({"proofs": [0]}, "review_proof_count"),
+            ({"lines": [{"id": 99, "text": self.draft, "pass": 1}]}, "review_verified_source"),
+            ({"lines": [{"id": 98, "text": "three two", "pass": 1}]}, "review_verified_text"),
+        ):
+            malformed.append(([*full[:2], self.verified(full[0], **overrides), *full[3:]], error))
+        for receipts, error in malformed:
+            with self.subTest(error=error), self.assertRaisesRegex(InputError, error):
+                self.evaluate(receipts)
 
     def test_feed_delay_controls_timing_without_changing_accuracy(self):
         baseline = self.evaluate(self.receipts)
