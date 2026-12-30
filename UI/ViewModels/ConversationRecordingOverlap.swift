@@ -149,14 +149,23 @@ enum ConversationRecordingOverlap {
 
     /// Same-start, same-grant model-input growth is a revision of one decoder
     /// input. A unique prefix can retain a final-word correction as the input grows.
-    static func groups(of excerpts: [Excerpt]) -> [Int: [Alternative]] {
+    struct Growth {
+        var alternatives = [Int: [Alternative]]()
+        // A row may contain other speech before a provisional last window.
+        // Only that window can be covered by the growing input of its neighbour.
+        var tails = [Int: (next: Int, suffix: String)]()
+    }
+
+    static func groups(of excerpts: [Excerpt]) -> Growth {
         let inputs = excerpts.flatMap { original in
             original.anchor.recognisedRanges.enumerated().map { (original: original, index: $0.offset, samples: $0.element) }
         }
         let starts = Dictionary(grouping: inputs) { Edge($0.original.anchor, at: $0.samples.lowerBound) }
-        var result = [Int: [Alternative]]()
-        for shorter in excerpts where shorter.anchor.recognisedRanges.count == 1 {
-            let range = shorter.anchor.samples
+        var result = Growth()
+        for shorter in excerpts {
+            let last = shorter.anchor.recognisedRanges.count - 1
+            guard last >= 0 else { continue }
+            let range = shorter.anchor.recognisedRanges[last]
             guard let matches = starts[Edge(shorter.anchor, at: range.lowerBound)], matches.count == 2,
                   let match = matches.first(where: { $0.samples.upperBound > range.upperBound }) else { continue }
             let longer = match.original
@@ -164,11 +173,36 @@ enum ConversationRecordingOverlap {
                   shorter.original.rowID != longer.original.rowID,
                   shorter.anchor.identity.startSample != longer.anchor.identity.startSample,
                   PreparedTranscriptProjection.sameClockOrigin(shorter.anchor.identity.approximateOrigin, longer.anchor.identity.approximateOrigin),
-                  let shortWords = shorter.words(at: 0), !shortWords.isEmpty,
-                  let longWords = longer.words(at: match.index), isGrowingInputReading(shortWords, in: longWords) else { continue }
-            result[longer.index, default: []].append(Alternative(index: shorter.index))
+                  let shortWords = shorter.words(at: last), !shortWords.isEmpty,
+                  let longWords = longer.words(at: match.index) else { continue }
+            if last == 0 {
+                guard isGrowingInputReading(shortWords, in: longWords) else { continue }
+                result.alternatives[longer.index, default: []].append(Alternative(index: shorter.index))
+                continue
+            }
+            // Only decoder-produced draft text, with byte-exact fragment lengths,
+            // can be shortened. Revised and untimed text needs its own evidence.
+            guard shorter.anchor.identity.startSample < longer.anchor.identity.startSample,
+                  match.index == 0, !shorter.row.isSpellingRevision, !longer.row.isSpellingRevision,
+                  let tail = shorter.anchor.recognisedText(at: last, in: shorter.row.text),
+                  Self.coversDraftEnd(shortWords, in: longWords, tail: tail) else { continue }
+            result.tails[shorter.index] = (longer.index, " " + tail)
         }
         return result
+    }
+
+    private static func coversDraftEnd(_ short: [String], in long: [String], tail: String) -> Bool {
+        guard long.count >= short.count else { return false }
+        let prefix = Array(long.prefix(short.count))
+        guard hasUniqueMatch(prefix, in: long) else { return false }
+        if short == prefix { return true }
+        // The recogniser sometimes appends "..." after a single initial.
+        // Require the whole preceding clause as well as that same initial.
+        guard short.count >= 4, short.dropLast().elementsEqual(prefix.dropLast()),
+              tail.hasSuffix("...") || tail.hasSuffix("…"),
+              let initial = short.last, initial.count == 1, initial.allSatisfy(\.isLetter),
+              let word = prefix.last, word.count > 1, word.hasPrefix(initial) else { return false }
+        return true
     }
 
     private static func isGrowingInputReading(_ earlier: [String], in later: [String]) -> Bool {
@@ -229,7 +263,7 @@ enum ConversationRecordingOverlap {
     }
 
     static func project(_ recordings: [Recording], previous: Cache?, proofs: [ConversationOverlapProof],
-                        alternatives: inout [Int: [Alternative]]) -> Projection {
+                        growth: inout Growth) -> Projection {
         let verified = Dictionary(grouping: proofs.prefix(128)) { Pair(earlier: $0.candidate.earlierRowID, later: $0.candidate.laterRowID) }
         var cache = Cache()
         for recording in recordings { cache.recordings[recording.row.id] = recording }
@@ -240,13 +274,14 @@ enum ConversationRecordingOverlap {
         } else {
             cache.neighbours = neighbours(in: recordings)
         }
-        var folded = Set(alternatives.values.flatMap { $0.map(\.index) })
+        var folded = Set(growth.alternatives.values.flatMap { $0.map(\.index) })
         var printedFrom = [Int: Int]()
         var candidates = [ConversationOverlapCandidate]()
         var continuations = [Int: Continuation]()
         for neighbour in cache.neighbours {
             let pair = neighbour.pair
             guard let earlier = cache.recordings[pair.earlier], let later = cache.recordings[pair.later] else { continue }
+            if growth.tails[earlier.index]?.next == later.index { continue }
             let comparison: Comparison
             if let cached = cache.comparisons[neighbour] {
                 comparison = cached
@@ -274,8 +309,8 @@ enum ConversationRecordingOverlap {
                 let start = later.wordRanges[match.laterCount].lowerBound
                 continuations[later.index] = Continuation(text: String(later.text[start...]))
                 printedFrom[later.index] = match.laterCount
-            } else if alternatives[later.index] == nil {
-                alternatives[earlier.index, default: []].append(.init(index: later.index, otherEnding: match.alternateEnding))
+            } else if growth.alternatives[later.index] == nil {
+                growth.alternatives[earlier.index, default: []].append(.init(index: later.index, otherEnding: match.alternateEnding))
                 folded.insert(later.index)
             }
         }

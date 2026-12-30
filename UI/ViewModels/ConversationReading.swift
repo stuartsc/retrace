@@ -236,15 +236,15 @@ final class ConversationReading {
             ConversationRecordingOverlap.Excerpt(index: index, row: source[index].passage.item?.recording,
                                                  anchor: source[index].anchor)
         }
-        var groups = ConversationRecordingOverlap.groups(of: excerpts)
-        let overlap = ConversationRecordingOverlap.project(recordings, previous: previous, proofs: proofs, alternatives: &groups)
-        guard !groups.isEmpty || !overlap.continuations.isEmpty else { return (source, overlap) }
+        var growth = ConversationRecordingOverlap.groups(of: excerpts)
+        let overlap = ConversationRecordingOverlap.project(recordings, previous: previous, proofs: proofs, growth: &growth)
+        guard !growth.alternatives.isEmpty || !growth.tails.isEmpty || !overlap.continuations.isEmpty else { return (source, overlap) }
         var rows = source, folded = Set<Int>()
         for (index, continuation) in overlap.continuations {
             rows[index].passage.originalRecordingWording = source[index].passage.text
             rows[index].passage.text = continuation.text
         }
-        for (primary, alternatives) in groups {
+        for (primary, alternatives) in growth.alternatives {
             for alternative in alternatives {
                 let original = source[alternative.index]
                 guard let anchor = original.anchor else { continue }
@@ -252,6 +252,15 @@ final class ConversationReading {
                 rows[primary].passage.alternatives.append(.init(passage: passage, anchor: anchor, otherEnding: alternative.otherEnding))
                 folded.insert(alternative.index)
             }
+        }
+        for (index, end) in growth.tails where !folded.contains(index) && !folded.contains(end.next) {
+            let text = rows[index].passage.text
+            guard text.utf8.count > end.suffix.utf8.count,
+                  text.utf8.suffix(end.suffix.utf8.count).elementsEqual(end.suffix.utf8),
+                  let prefix = String(bytes: text.utf8.dropLast(end.suffix.utf8.count), encoding: .utf8),
+                  let earlierSpeech = Self.spokenWords(prefix) else { continue }
+            rows[index].passage.originalRecordingWording = source[index].passage.text
+            rows[index].passage.text = earlierSpeech
         }
         return (rows.indices.compactMap { folded.contains($0) ? nil : rows[$0] }, overlap)
     }

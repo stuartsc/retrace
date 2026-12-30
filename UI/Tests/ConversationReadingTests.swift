@@ -240,6 +240,58 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(readWindows([later, differentGrant]).rows(live: []).count, 2)
     }
 
+    func testGrowingTailOfMultiWindowDraftKeepsEarlierSpeechOnceAndBothPlaybackActions() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let first = ["Réserver deux cafés.", "Go, go, go.", "We should check"]
+        let next = ["We should check the order.", "Remember the address."]
+        let earlier = try window(501, at: 0, text: first.joined(separator: " "),
+            excerpts: [8_000..<77_000, 77_000..<176_000, 176_000..<211_000], grant: grant,
+            lengths: first.map { $0.utf8.count })
+        let later = try window(502, at: 160_040, text: next.joined(separator: " "),
+            excerpts: [176_000..<255_000, 255_000..<322_000], grant: grant, lengths: next.map { $0.utf8.count })
+        let before = readWindows([earlier])
+        let slot = try XCTUnwrap(before.rows(live: []).only?.id)
+        for order in [[earlier, later], [later, earlier]] {
+            let reader = readWindows(order, previous: before)
+            XCTAssertTrue(reader.overlapCandidates.isEmpty, "The growing decoder window needs no second model")
+            for live in [[], [preview(first[2], 176_000..<211_000, identity: earlier.anchor.identity, windowed: true)]] {
+                let rows = reader.rows(live: live)
+                XCTAssertEqual(rows.count, 2)
+                let before = try XCTUnwrap(rows.first { $0.actionItem?.recording?.id == 501 })
+                let after = try XCTUnwrap(rows.first { $0.actionItem?.recording?.id == 502 })
+                XCTAssertEqual(after.text, later.row.text)
+                XCTAssertEqual(before.text, first.dropLast().joined(separator: " "))
+                XCTAssertEqual(before.originalRecordingWording, earlier.row.text)
+                XCTAssertEqual(before.id, slot)
+            }
+            XCTAssertEqual(readWindows([earlier], previous: reader).rows(live: []).only?.text, earlier.row.text)
+        }
+    }
+
+    func testMultiWindowGrowthNeedsAnExactUniqueStartGrantAndSafeWording() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let other = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let first = ["Keep the meeting.", "Do not approve"]
+        let earlier = try window(502, at: 0, text: first.joined(separator: " "),
+            excerpts: [100_000..<171_000, 180_000..<210_000], grant: grant, lengths: first.map { $0.utf8.count })
+        let phrase = "Do not approve the transfer."
+        let range: [Range<Int64>] = [180_000..<249_000]
+        for later in [
+            try window(503, at: 160_000, text: phrase, excerpts: range, grant: other),
+            try window(503, at: 160_000, text: phrase, continuity: UUID(), excerpts: range, grant: grant),
+            try window(503, at: 160_000, text: phrase, excerpts: [180_001..<249_000], grant: grant),
+            try window(503, at: 160_000, text: phrase, excerpts: [180_000..<210_000], grant: grant),
+            try window(503, at: 160_000, text: "Do approve the transfer.", excerpts: range, grant: grant),
+            try window(503, at: 160_000, text: "Do not approve. Do not approve.", excerpts: range, grant: grant)
+        ] {
+            let rows = readWindows([later, earlier]).rows(live: [])
+            XCTAssertEqual(rows.map(\.text), [later.row.text, earlier.row.text])
+        }
+        let a = try window(503, at: 160_000, text: phrase, excerpts: range, grant: grant)
+        let b = try window(504, at: 160_032, text: phrase, excerpts: range, grant: grant)
+        XCTAssertEqual(readWindows([b, a, earlier]).rows(live: []).last?.text, earlier.row.text)
+    }
+
     func testDifferentGrantsClocksAndUnrelatedInputRangesKeepBothOriginalTexts() throws {
         let lane = NativeMutationFence(), feature = NativeMutationFence()
         let grant = ConversationExcerptGrant(lane: lane, output: nil, feature: feature)
