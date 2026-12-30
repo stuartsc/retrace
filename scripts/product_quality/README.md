@@ -168,7 +168,10 @@ Preview comparisons carry no model confidence score.
 Within each stage, `kept` groups the reasons the earlier words won.
 `eligible` includes unchanged wording (`equivalent`) and corrections,
 including `corroboratedCorrection` for independent readings that agree
-during the quality pass. These counts measure choices before saving.
+during the quality pass. The `corroboratedExtension` count requires a
+correction within a uniquely located excerpt and a separate successful
+check of the words before or after it. Both readers must agree on the
+whole recording. These counts measure choices before saving.
 Check the database for actual changes to the words. Compare the database counts,
 `review_receipt_errors`, log coverage and source ages. A failed write needs
 investigation. A deferred write or a protected term alone does not show a

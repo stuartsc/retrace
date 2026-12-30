@@ -904,19 +904,25 @@ class HealthTests(unittest.TestCase):
                         (2100, event("firstPass", "protectedTerm", " gate=keep")),
                         (2000, event("preview", "extensionAccepted", " gate=eligible")),
                         (1800, "[AudioRevision] stage=quality reason=corroboratedCorrection before=7 after=7 "
-                               "matched=6 coveragePct=85 modelConfidencePct=96 gate=eligible"))
+                               "matched=6 coveragePct=85 modelConfidencePct=96 gate=eligible"),
+                        (1750, "[AudioRevision] stage=quality reason=corroboratedExtension before=6 after=8 "
+                               "matched=5 coveragePct=83 modelConfidencePct=97 gate=eligible"))
         logs = self.collect()["logs"]
         self.assertEqual(logs["gaps"], [])
         self.assertEqual(logs["initial_readings"], {"initial": 1, "flagged": 1})
         self.assertEqual(logs["revision_checks"]["firstPass"], {"kept": {"protectedTerm": 1}, "eligible": {}})
         self.assertEqual(logs["revision_checks"]["preview"], {"kept": {}, "eligible": {"extensionAccepted": 1}})
-        self.assertEqual(logs["revision_checks"]["quality"]["eligible"], {"corroboratedCorrection": 1})
+        self.assertEqual(logs["revision_checks"]["quality"]["eligible"],
+                         {"corroboratedCorrection": 1, "corroboratedExtension": 1})
         self.assertEqual(logs["review_receipt_errors"], {"failed": 0, "deferred": 0})
 
     def test_impossible_revision_events_never_enter_diagnostics(self):
         for stage, reason, rest in (
             ("quality", "corroboratedCorrection", " gate=keep"),
             ("context", "corroboratedCorrection", " gate=eligible"),
+            ("context", "corroboratedExtension", " gate=eligible"),
+            ("firstPass", "corroboratedExtension", " gate=eligible"),
+            ("quality", "corroboratedExtension", " gate=keep"),
             ("firstPass", "correction", " gate=eligible"),
             ("firstPass", "privateWords", ""),
             ("firstPass", "initial", " personal text"),

@@ -462,6 +462,61 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
         XCTAssertTrue(extensionVerdict.diagnostic.contains("reason=extensionAccepted"), extensionVerdict.diagnostic)
     }
 
+    func testCorrectionInsideAShorterLiveExcerptRequiresBothReadingsOfTheWholeUtterance() {
+        let saved = "the painter carried supplies towards camp"
+        let corrected = "the painter carried canvases towards camp"
+        for whole in ["\(corrected) singing softly", "Quietly \(corrected) singing softly",
+                      "Quietly \(corrected)"] {
+            let verdict = corroboratedVerdict(saved, whole)
+            XCTAssertTrue(verdict.accept, verdict.diagnostic)
+            XCTAssertTrue(verdict.diagnostic.contains("reason=corroboratedExtension"), verdict.diagnostic)
+            XCTAssertFalse(corroboratedVerdict(saved, whole, proof: false).accept)
+            XCTAssertFalse(corroboratedVerdict(saved, whole, hasWindows: false).accept)
+            XCTAssertFalse(corroboratedVerdict(saved, whole, stage: .context).accept)
+            XCTAssertFalse(corroboratedVerdict(saved, whole, coverage: .partial).accept)
+            XCTAssertFalse(corroboratedVerdict(saved, whole, clean: false).accept)
+        }
+        let ending = "\(corrected) singing softly"
+        XCTAssertFalse(corroboratedVerdict(saved, ending, replacement: (3, 0.54)).accept)
+        XCTAssertFalse(corroboratedVerdict(saved, ending, replacement: (7, 0.54)).accept)
+        for unsafe in ["\(corrected) not now", "Never \(corrected)", "\(corrected) on Friday",
+                       "\(corrected) carrying supplies", "\(corrected) carrying canvases",
+                       "\(corrected) \(corrected)", "\(corrected) \(saved.replacingOccurrences(of: "supplies", with: "tools"))",
+                       "the painter carried silver tools towards camp singing softly",
+                       "the painter carried canvases towards town singing softly",
+                       "the painter carried canvases towards camp today",
+                       "the painter carried canvases towards camp quietly?"] {
+            let verdict = corroboratedVerdict(saved, unsafe)
+            XCTAssertFalse(verdict.accept, "\(unsafe) — \(verdict.diagnostic)")
+        }
+        // There are two real utterances here. Appending the second without
+        // overwriting the first is allowed, using the ordinary extension rule.
+        let repeated = "\(saved) \(corrected)"
+        XCTAssertNil(TranscriptRevisionQuality.correctionSpan(saved: saved, full: repeated, fieldCount: 12))
+        let unchangedFirst = corroboratedVerdict(saved, repeated, proof: false)
+        XCTAssertTrue(unchangedFirst.accept)
+        XCTAssertTrue(unchangedFirst.diagnostic.contains("reason=extensionAccepted"))
+    }
+
+    func testAgreementWithSurroundingSpeechDoesNotRelaxLongerSentenceProtections() {
+        let saved = "the painter said we should carry supplies towards camp"
+        let tail = " singing softly"
+        let alternative = saved.replacingOccurrences(of: "should", with: "could")
+        for stage in [TranscriptRevisionQuality.Stage.quality, .context] {
+            XCTAssertFalse(corroboratedVerdict(saved, alternative, proof: false, stage: stage).accept)
+        }
+        for (old, new) in [("should", "could"), ("should", "must"), ("towards", "from"),
+                           ("supplies", "euros"), ("supplies", "marie")] {
+            let change = saved.replacingOccurrences(of: old, with: new) + tail
+            let result = corroboratedVerdict(saved, change)
+            XCTAssertFalse(result.accept, "\(change) — \(result.diagnostic)")
+        }
+        let supported = saved.replacingOccurrences(of: "supplies", with: "canvases") + tail
+        XCTAssertTrue(corroboratedVerdict(saved, supported).accept)
+        XCTAssertFalse(corroboratedVerdict(saved, supported, replacement: (6, 0.91)).accept)
+        XCTAssertFalse(corroboratedVerdict(saved, supported, proof: false).accept)
+    }
+
     private func corroboratedVerdict(
         _ saved: String, _ candidate: String, proof: Bool = true, stage: TranscriptRevisionQuality.Stage = .quality,
         duration: Double? = 4, coverage: TranscriptionWordTimingCoverage = .complete,

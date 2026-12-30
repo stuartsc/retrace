@@ -68,13 +68,21 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
               let prior = lock.withLock({ recent[rowID] }),
               prior.expires > now(), prior.start == start, prior.media.privacyFence === privacyFence,
               prior.media.manifest == manifest, prior.media.isCurrent(),
-              reading.words.count == prior.windows.count,
               let fingerprint = fingerprint(saved: saved, full: reading.text),
               prior.fingerprint == fingerprint else { return false }
-        // A second occurrence in the same file must not take the place of
-        // the saved utterance. Every word needs support from its own window.
+        // The fingerprint still covers the *entire* unprompted reading.
+        // Only the original fragment has Live input windows to match against.
+        let excerpt: Range<Int>
+        if reading.words.count == prior.windows.count {
+            excerpt = reading.words.indices
+        } else {
+            guard let span = TranscriptRevisionQuality.correctionSpan(
+                saved: saved, full: reading.text, fieldCount: reading.words.count
+            ), span.count == prior.windows.count else { return false }
+            excerpt = span
+        }
         let rate = Double(manifest.sampleRate)
-        for (word, window) in zip(reading.words, prior.windows) {
+        for (word, window) in zip(reading.words[excerpt], prior.windows) {
             guard word.start >= Double(window.lowerBound) / rate, word.start < word.end,
                   word.end <= Double(window.upperBound) / rate else { return false }
         }
