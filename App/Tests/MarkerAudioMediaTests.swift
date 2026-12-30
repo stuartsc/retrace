@@ -58,7 +58,7 @@ final class MarkerAudioMediaTests: XCTestCase {
         defer { fixture.remove() }
         let first = try await fixture.save(start: 0, count: 32_003)
         let second = try await fixture.save(start: 32_003, count: 32_003)
-        let repeated = try await fixture.media.register(first.receipt)
+        let repeated = try await fixture.media.registerAuthoredBatch(first.receipt)
         XCTAssertEqual(repeated, first.manifest)
         let marker = try await fixture.marker(start: 24_000, end: 40_000)
         let selected = try await fixture.media.resolve(markerID: marker.id, expectedRevision: marker.revision)
@@ -135,7 +135,7 @@ final class MarkerAudioMediaTests: XCTestCase {
                 endTimestamp: timestamp.addingTimeInterval(Double(count) / 16_000), sourceRanges: [
                     .init(source: .init(recordingGeneration: generation, continuityID: continuity, startSample: start,
                         sampleCount: Int64(count), sampleRate: 16_000, approximateOrigin: origin), batchStartSample: 0)])
-            return (receipt, try await media.register(receipt))
+            return (receipt, try await media.registerAuthoredBatch(receipt))
         }
         func marker(start: Int64, end: Int64) async throws -> TimelineMarker {
             let rule = try await markers.saveKeywordRule(.init(phrase: "purple banana", name: "Remember", meaning: "Context", enabled: true), expectedRevision: nil)

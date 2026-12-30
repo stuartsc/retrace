@@ -230,13 +230,23 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
         let proof = OriginalZeroAudioCoverage(track: .microphone, samples: source, originalFormat: format)
         let bytes = try RecordingPCM.encode(Data(count: Int(source.sampleCount) * 2))
         try bytes.write(to: originalURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: originalURL.path)
+        let captureClock = AudioPrivacySampleMap(boot: click.boot,
+            packets: [.init(frame: 0, count: source.sampleCount, nanos: 597_000_000_000, uncertainty: 0)])
+        let intent = RecoveryRecording(id: try XCTUnwrap(UUID(uuidString: "12345678-1234-1234-1234-123456789abc")),
+            relativePath: relative, bytes: Int64(bytes.count), start: start, end: start + 6, source: .microphone,
+            frameCount: source.sampleCount, sha256: MarkerAudioMediaService.hash(bytes),
+            sourceRanges: [.init(source: source, batchStartSample: 0)], sourceMappingIncomplete: false,
+            privacySampleMap: captureClock, deferForLowEnergy: false)
+        let journal = RecoveryRecordingStore(root: root)
+        try journal.begin(intent)
         let row = try await query.insertTranscription(sessionID: nil, text: "Local fixture", startTime: click.date - 299,
             endTime: click.date - 298, source: .microphone, confidence: nil, words: [], audioPath: relative)
         let original = try await media.register(.init(rawBatchID: row, relativePath: relative, fileURL: originalURL,
             fileSize: Int64(bytes.count), frameCount: source.sampleCount, sampleRate: 16_000, channels: 1, source: .microphone,
             startTimestamp: start, endTimestamp: start + 6, sourceRanges: [.init(source: source, batchStartSample: 0)],
-            originalZeroCoverage: proof, privacySampleMap: .init(boot: click.boot,
-                packets: [.init(frame: 0, count: source.sampleCount, nanos: 597_000_000_000, uncertainty: 0)])))
+            originalZeroCoverage: proof, privacySampleMap: captureClock))
+        try journal.finish(intent)
         XCTAssertTrue(original.hasRecoveryPCMOrigin)
         XCTAssertNil(original.originalZeroCoverage)
         let interval = UUID()
@@ -309,7 +319,7 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
                 sampleCount: Int64(frames),sampleRate: 16_000,approximateOrigin: start)
             let timing = AudioPrivacySampleMap(boot: boot,packets: [.init(frame: 0,count: Int64(frames),
                 nanos: 597_000_000_000 + UInt64(offset)*62_500,uncertainty: 0)])
-            let manifest = try await media.register(.init(rawBatchID: row,relativePath: saved.filePath,
+            let manifest = try await media.registerAuthoredBatch(.init(rawBatchID: row,relativePath: saved.filePath,
                 fileURL: root.appendingPathComponent(saved.filePath),fileSize: saved.fileSize,frameCount: Int64(frames),sampleRate: 16_000,
                 channels: 1,source: .microphone,startTimestamp: stamp,endTimestamp: stamp.addingTimeInterval(Double(frames)/16_000),
                 sourceRanges: [.init(source: source,batchStartSample: 0)],privacySampleMap: timing))

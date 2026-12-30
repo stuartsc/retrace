@@ -1753,8 +1753,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let seed = try await Store(root)
             let first = try await seed.write(source: .microphone, frequency: 440)
             let second = try await seed.write(source: .system, frequency: 880)
-            try await seed.media.register(first.receipt)
-            try await seed.media.register(second.receipt)
+            try await seed.media.registerAuthoredBatch(first.receipt)
+            try await seed.media.registerAuthoredBatch(second.receipt)
             let different = try Data(contentsOf: second.receipt.fileURL)
             let expected = try ExactAudioDecoder.decode(aac: different, expectedFrames: 32_000)
             try await seed.close()
@@ -1807,7 +1807,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let store = try await Store(root)
         let unreadable = try await store.write(source: .microphone, frequency: 440)
         let recording = try ExactAudioDecoder.decode(aac: Data(contentsOf: unreadable.receipt.fileURL), expectedFrames: 32_000)
-        try await store.media.register(unreadable.receipt)
+        try await store.media.registerAuthoredBatch(unreadable.receipt)
         try FileManager.default.removeItem(at: unreadable.receipt.fileURL)
         let finished = expectation(description: "The new recording joins before the older row retries")
         finished.expectedFulfillmentCount = 2
@@ -1845,7 +1845,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let seed = try await Store(root)
         let saved = try await seed.write(source: .system, frequency: 750)
-        try await seed.media.register(saved.receipt)
+        try await seed.media.registerAuthoredBatch(saved.receipt)
         let expected = try ExactAudioDecoder.decode(aac: Data(contentsOf: saved.receipt.fileURL), expectedFrames: 32_000)
         try await seed.close()
         let services = ServiceContainer(databasePath: root.appendingPathComponent("recordings.db").path,
@@ -1881,7 +1881,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let original = try await Store(root)
         let picked = try await original.write(source: .microphone, frequency: 440)
         let other = try await original.write(source: .microphone, frequency: 880)
-        try await original.media.register(picked.receipt)
+        try await original.media.registerAuthoredBatch(picked.receipt)
         _ = try await original.queries.deleteTranscription(id: other.selection.rowID)
         let before = try Data(contentsOf: picked.receipt.fileURL)
         let different = try Data(contentsOf: other.receipt.fileURL)
@@ -1978,8 +1978,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let first = try await Store(root)
         let microphone = try await first.write(source: .microphone, frequency: 360)
         let macAudio = try await first.write(source: .system, frequency: 810)
-        try await first.media.register(microphone.receipt)
-        try await first.media.register(macAudio.receipt)
+        try await first.media.registerAuthoredBatch(microphone.receipt)
+        try await first.media.registerAuthoredBatch(macAudio.receipt)
         let micBytes = try Data(contentsOf: microphone.receipt.fileURL)
         let macBytes = try Data(contentsOf: macAudio.receipt.fileURL)
         XCTAssertNotEqual(micBytes, macBytes)
@@ -2014,11 +2014,11 @@ final class WindowedExcerptAudioTests: XCTestCase {
         // Both batches have identical sample clocks and ranges. Only the second is registered.
         let missing = try await store.write(source: .microphone, frequency: 550)
         let neighbour = try await store.write(source: .microphone, frequency: 750)
-        try await store.media.register(neighbour.receipt)
+        try await store.media.registerAuthoredBatch(neighbour.receipt)
         await assertUnavailable { try await store.read(missing.selection) }
 
         let wrongTrack = try await store.write(source: .system, rowSource: .microphone, frequency: 640)
-        try await store.media.register(wrongTrack.receipt)
+        try await store.media.registerAuthoredBatch(wrongTrack.receipt)
         await assertUnavailable { try await store.read(wrongTrack.selection) }
         await assertUnavailable { try await store.read(neighbour.selection, storeID: UUID()) }
         try await store.queries.updateBatchOutcome(id: neighbour.selection.rowID, text: "Full quality revision",
@@ -2109,7 +2109,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
                     .init(source: .init(recordingGeneration: generation, continuityID: continuity, startSample: startSample,
                         sampleCount: frameCount, sampleRate: 16_000, approximateOrigin: origin), batchStartSample: 0)])
             if let liveFragments {
-                let manifest = try await media.register(receipt)
+                let manifest = try await media.registerAuthoredBatch(receipt)
                 lineage.register(manifest, rawID: id)
                 let pending = try await queries.getOldestUntranscribedBatch()
                 let row = try XCTUnwrap(pending)

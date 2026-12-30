@@ -171,7 +171,7 @@ final class CompanionTurnPlaybackTests: XCTestCase {
             let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0, sampleCount: 32000,
                 sampleRate: 16000, approximateOrigin: start)
             let file = root.appendingPathComponent(saved.filePath)
-            let manifest = try await media.register(.init(rawBatchID: row, relativePath: saved.filePath, fileURL: file, fileSize: saved.fileSize,
+            let manifest = try await media.registerAuthoredBatch(.init(rawBatchID: row, relativePath: saved.filePath, fileURL: file, fileSize: saved.fileSize,
                 frameCount: 32000, sampleRate: 16000, channels: 1, source: .microphone, startTimestamp: start, endTimestamp: start.addingTimeInterval(2),
                 sourceRanges: [.init(source: source, batchStartSample: 0)]))
             let rows = try await audio.getContextBatchEntries(batchAudioPath: saved.filePath)

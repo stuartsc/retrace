@@ -55,7 +55,7 @@ final class QualityVoiceMarkerRecoveryTests: XCTestCase {
             fileSize: stored.fileSize, frameCount: full.sampleCount, sampleRate: 16_000, channels: 1, source: .microphone,
             startTimestamp: origin, endTimestamp: origin.addingTimeInterval(10), sourceRanges: map)
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { native })
-        let manifest = try await media.register(receipt, markerCoverage: proof)
+        let manifest = try await media.registerAuthoredBatch(receipt, markerCoverage: proof)
         let splitSample: Int64 = 10_000 // Between the two words of the 0.5-second occurrence.
         let tail = identity(splitSample, full.sampleCount - splitSample)
         let tailMap = [AudioBatchSourceRange(source: tail, batchStartSample: 0)]
@@ -64,7 +64,7 @@ final class QualityVoiceMarkerRecoveryTests: XCTestCase {
         let tailReceipt = PersistedAudioBatchReceipt(rawBatchID: 2, relativePath: tailFile.filePath, fileURL: root.appendingPathComponent(tailFile.filePath),
             fileSize: tailFile.fileSize, frameCount: tail.sampleCount, sampleRate: 16_000, channels: 1, source: .microphone,
             startTimestamp: tailTime, endTimestamp: receipt.endTimestamp, sourceRanges: tailMap)
-        let tailManifest = try await media.register(tailReceipt, markerCoverage: controller.input.admittedRecoverySpans(for: tailMap))
+        let tailManifest = try await media.registerAuthoredBatch(tailReceipt, markerCoverage: controller.input.admittedRecoverySpans(for: tailMap))
         func observation(at first: Double, status: SpokenRecognitionStatus) -> SpokenObservationCommand {
             .init(occurrenceID: UUID(), status: status,
                 anchor: .init(nativeStoreID: native, recordingGeneration: generation, continuityID: continuity,

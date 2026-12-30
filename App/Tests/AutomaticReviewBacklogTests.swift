@@ -89,7 +89,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         addTeardownBlock { try await markers.close() }
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID })
         for receipt in [target, interrupted] {
-            _ = try await media.register(receipt)
+            _ = try await media.registerAuthoredBatch(receipt)
             if needsContext {
                 try await saveContext(start: receipt.startTimestamp.addingTimeInterval(-10), writer: writer, queries: queries)
                 let input = try await reader.automaticRecordingForRefinement(batchAudioPath: receipt.relativePath, inputPass: 1)
@@ -256,9 +256,9 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
         addTeardownBlock { try await markers.close() }
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID })
-        let manifest = try await media.register(playable)
+        let manifest = try await media.registerAuthoredBatch(playable)
         if issue != .missingManifest && issue != .replacedDuringManifestLookup {
-            _ = try await media.register(newest)
+            _ = try await media.registerAuthoredBatch(newest)
         }
         let stagedReplacement = newest.fileURL.appendingPathExtension("replacement")
         let replacementInode: UInt64?
@@ -396,9 +396,9 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
         addTeardownBlock { try await markers.close() }
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID })
-        let manifest = try await media.register(recording)
-        let missedManifest = try await media.register(missed)
-        _ = try await media.register(older)
+        let manifest = try await media.registerAuthoredBatch(recording)
+        let missedManifest = try await media.registerAuthoredBatch(missed)
+        _ = try await media.registerAuthoredBatch(older)
         let originalAAC = try Data(contentsOf: recording.fileURL)
         let decoded = try AudioFileDecoder.decodeVerified(originalAAC, expectedFrames: manifest.frameCount)
         let mediaReader = verifiedMediaReader(markers: markers, media: media)

@@ -17,6 +17,11 @@ public actor AudioSegmentWriter {
     private var blankAnchors: [String: VerifiedBlankAudioStore.Anchor] = [:]
     private let recoveryCursor = RecoveryRecordingStore.Cursor()
 
+    #if DEBUG
+    private var simulateUnsupportedAAC = false
+    package func simulateUnsupportedAACForTesting() { simulateUnsupportedAAC = true }
+    #endif
+
     public init(storageRoot: URL, compactContainerPadding: Bool = false) {
         self.storageRoot = storageRoot
         self.compactContainerPadding = compactContainerPadding
@@ -242,6 +247,11 @@ public actor AudioSegmentWriter {
         }
 
         do {
+            #if DEBUG
+            if simulateUnsupportedAAC {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioConverterErr_FormatNotSupported))
+            }
+            #endif
             try await convertPCMToM4A(
                 pcmData: audioData,
                 outputURL: outputURL,
@@ -341,6 +351,10 @@ public actor AudioSegmentWriter {
 
     public func finishRecoveryRecording(_ recording: RecoveryRecording) throws {
         try RecoveryRecordingStore(root: storageRoot).finish(recording)
+    }
+
+    package static func stagedRecoveryRecording(storageRoot: URL, relativePath: String) throws -> RecoveryRecording? {
+        try RecoveryRecordingStore(root: storageRoot).stagedRecording(relativePath)
     }
 
     public func hasStagedRecoveryRecording(relativePath: String) throws -> Bool {

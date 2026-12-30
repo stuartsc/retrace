@@ -732,6 +732,9 @@ public actor AudioProcessingManager {
                 do { try await resumeRecording(item, writer: writer, queries: queries) }
                 catch { needsRetry = true }
             }
+            if !needsRetry {
+                needsRetry = try await queries.hasOutstandingRecoveryRegistration()
+            }
         } catch { needsRetry = true }
         if needsRetry || epoch != recoveryRegistrationEpoch {
             if !recoveryRegistrationPending {
@@ -741,6 +744,15 @@ public actor AudioProcessingManager {
         } else {
             recoveryRegistrationPending = false
         }
+    }
+
+    /// Both the fresh and restarted writer require the very same audio.
+    /// The catalogue may omit a fragmented clock, never substitute a different one.
+    private static func matchesRecovery(_ manifest: AudioMediaManifest, _ item: RecoveryRecording) -> Bool {
+        manifest.sha256 == item.sha256 && manifest.relativePath == item.relativePath &&
+        manifest.source == item.source && manifest.frameCount == item.frameCount && manifest.sampleRate == 16_000 &&
+        manifest.sourceRanges == item.sourceRanges && manifest.originalZeroCoverage == nil &&
+        (manifest.privacySampleMap == nil || (!item.sourceMappingIncomplete && manifest.privacySampleMap == item.privacySampleMap))
     }
 
     private func resumeRecording(_ item: RecoveryRecording, writer: AudioSegmentWriter,
@@ -756,9 +768,7 @@ public actor AudioProcessingManager {
                     sourceRanges: item.sourceRanges, sourceMappingIncomplete: item.sourceMappingIncomplete,
                     privacySampleMap: item.privacySampleMap)
                 guard let manifest = try await registerPersistedBatch(receipt),
-                      manifest.sha256 == item.sha256, manifest.relativePath == item.relativePath,
-                      manifest.source == item.source, manifest.frameCount == item.frameCount,
-                      manifest.sourceRanges == item.sourceRanges else { throw PendingAudioCompletionError.staleRow }
+                      Self.matchesRecovery(manifest, item) else { throw PendingAudioCompletionError.staleRow }
                 try await queries.acknowledgeRecoveryManifest(item, rawID: id)
             }
             pendingGeneration &+= 1
@@ -1039,8 +1049,7 @@ public actor AudioProcessingManager {
                 try await onPersistedBatch?(receipt)
                 let media = try await registerPersistedBatch?(receipt)
                 if let interruptedSave, let media {
-                    guard media.sha256 == interruptedSave.sha256, media.relativePath == interruptedSave.relativePath
-                    else { throw PendingAudioCompletionError.staleRow }
+                    guard Self.matchesRecovery(media, interruptedSave) else { throw PendingAudioCompletionError.staleRow }
                     registered = true
                 }
                 // Use the digest already computed at registration. A missing or
