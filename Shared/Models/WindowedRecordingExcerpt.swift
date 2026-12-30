@@ -11,6 +11,7 @@ public struct WindowedRecordingExcerpt: Sendable {
     public let sourceWindows: [Range<Int64>]
     public let sourceUTF8Lengths: [Int]
     public let expiresAt: Date
+    public let excerptLink: ConversationExcerptLink?
     private let lane: NativeMutationFence
     private let output: NativeMutationFence?
     private let feature: NativeMutationFence?
@@ -20,7 +21,8 @@ public struct WindowedRecordingExcerpt: Sendable {
 
     public init?(storeID: UUID, recording: NativeFirstPassBatch, text: String, expiresAt: Date,
                  lane: NativeMutationFence, output: NativeMutationFence?, feature: NativeMutationFence? = nil,
-                 sourceWindows: [Range<Int64>] = [], sourceUTF8Lengths: [Int] = []) {
+                 sourceWindows: [Range<Int64>] = [], sourceUTF8Lengths: [Int] = [],
+                 excerptLink: ConversationExcerptLink? = nil) {
         guard !text.isEmpty, text.utf8.count <= 16_384, !text.contains("\0"),
               (recording.source == .system) == (output != nil), output !== lane,
               feature == nil || (feature !== lane && feature !== output) else { return nil }
@@ -31,12 +33,16 @@ public struct WindowedRecordingExcerpt: Sendable {
         guard sourceUTF8Lengths.isEmpty || (sourceUTF8Lengths.count == sourceWindows.count &&
             sourceUTF8Lengths.allSatisfy { (1...16_384).contains($0) } &&
             sourceUTF8Lengths.reduce(0, +) + sourceUTF8Lengths.count - 1 == text.utf8.count) else { return nil }
+        if let excerptLink {
+            guard !sourceUTF8Lengths.isEmpty, excerptLink.extendsInputID != excerptLink.lastInputID else { return nil }
+        }
         self.sourceWindows = sourceWindows
         self.sourceUTF8Lengths = sourceUTF8Lengths
         self.storeID = storeID
         self.recording = recording
         self.text = text
         self.expiresAt = expiresAt
+        self.excerptLink = excerptLink
         self.lane = lane
         self.output = output
         self.feature = feature

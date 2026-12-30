@@ -13,6 +13,209 @@ final class WindowedExcerptAudioTests: XCTestCase {
     private enum Change { case none, beforeRead, duringInference, atCommit, blankAtCommit, deletion, hold, stop }
     private static let deliveryDraft = "the approved delivery for tomorrow"
 
+    func testPrefixLinkRequiresTheExactUnexpiredTailFromTheSameGrants() throws {
+        enum Scenario: CaseIterable { case exact, changedPCM, changedStart, changedLane, changedOutput, disabled, expired }
+        for scenario in Scenario.allCases {
+            let fixture = PrefixFixture()
+            let earlier = try fixture.recording(1, samples: 0..<240)
+            try fixture.submit(30..<60)(fixture.result(30..<60, "Other words."))
+            try fixture.submit(100..<200)(fixture.result(100..<200, "The green"))
+            let first = try XCTUnwrap(fixture.ledger.take(for: earlier, originalPCM: fixture.pcm(0..<240)))
+            let prior = try XCTUnwrap(first.excerptLink)
+            XCTAssertEqual(first.sourceWindows, [30..<60, 100..<200])
+            XCTAssertNil(prior.extendsInputID)
+
+            let laterSamples: Range<Int64> = 80..<40_080
+            let later = try fixture.recording(2, samples: laterSamples)
+            let opening: Range<Int64> = (scenario == .changedStart ? 200 : 100)..<32_100
+            var pcm = fixture.pcm(laterSamples)
+            if scenario == .changedPCM { pcm[pcm.startIndex + 40] = 8 }
+            if scenario == .disabled {
+                fixture.ledger.setEnabled(false)
+                fixture.ledger.setEnabled(true)
+            }
+            let now = fixture.origin.addingTimeInterval(scenario == .expired ? 61 : 0)
+            let finish = try fixture.submit(opening, pcm: Data(pcm[(Int(opening.lowerBound - 80) * 2)..<(Int(opening.upperBound - 80) * 2)]),
+                lane: scenario == .changedLane ? NativeMutationFence() : fixture.lane,
+                output: scenario == .changedOutput ? NativeMutationFence() : fixture.output, now: now)
+            finish(fixture.result(opening, "The green leaves are growing."))
+            let next = try XCTUnwrap(fixture.ledger.take(for: later, originalPCM: pcm, now: now), "\(scenario)")
+            let link = try XCTUnwrap(next.excerptLink)
+            XCTAssertEqual(next.sourceWindows, [opening])
+            XCTAssertNotEqual(link.lastInputID, prior.lastInputID)
+            XCTAssertEqual(link.extendsInputID, scenario == .exact ? prior.lastInputID : nil, "\(scenario)")
+        }
+    }
+
+    func testDelayedPrefixLinkStaysWithTheOpeningInputAndExpiresWhenAnotherRecordingPublishes() async throws {
+        enum Supersession: CaseIterable { case never, beforeOpening, afterOpening }
+        for supersession in Supersession.allCases {
+            let fixture = PrefixFixture()
+            let earlier = try fixture.recording(1, samples: 0..<240)
+            try fixture.submit(100..<200)(fixture.result(100..<200, "The green"))
+            let first = try XCTUnwrap(fixture.ledger.take(for: earlier, originalPCM: fixture.pcm(0..<240)))
+            let prior = try XCTUnwrap(first.excerptLink)
+
+            let laterSamples: Range<Int64> = 80..<300
+            let later = try fixture.recording(2, samples: laterSamples)
+            let finishOpening = try fixture.submit(100..<250)
+            let finishExpansion = try fixture.submit(100..<255)
+            let finishOther = try fixture.submit(260..<290)
+            let arrival = try XCTUnwrap(fixture.ledger.awaitWindow(for: later, originalPCM: fixture.pcm(laterSamples)))
+            func publishIndependent() throws {
+                let independentSamples: Range<Int64> = 300..<420
+                let independent = try fixture.recording(3, samples: independentSamples)
+                try fixture.submit(340..<380)(fixture.result(340..<380, "Some other conversation."))
+                XCTAssertNotNil(fixture.ledger.take(for: independent, originalPCM: fixture.pcm(independentSamples)))
+            }
+
+            if supersession == .beforeOpening { try publishIndependent() }
+            finishOpening(fixture.result(100..<250, "The green leaves."))
+            if supersession == .afterOpening { try publishIndependent() }
+            var updates: [WindowedRecordingExcerpt] = []
+            await arrival.withResults { stream in
+                for await excerpt in stream {
+                    updates.append(excerpt)
+                    if updates.count == 1 {
+                        finishExpansion(fixture.result(100..<255, "The green leaves are growing."))
+                    } else if updates.count == 2 {
+                        finishOther(fixture.result(260..<290, "More words after a pause."))
+                    }
+                }
+            }
+            XCTAssertEqual(updates.map(\.sourceWindows), [[100..<250], [100..<255], [100..<255, 260..<290]])
+            let opening = try XCTUnwrap(updates.first?.excerptLink)
+            let expanded = try XCTUnwrap(updates.dropFirst().first?.excerptLink)
+            let revised = try XCTUnwrap(updates.last?.excerptLink)
+            if supersession == .never {
+                XCTAssertEqual(opening.lastInputID, expanded.lastInputID)
+            } else {
+                XCTAssertNotEqual(opening.lastInputID, expanded.lastInputID)
+            }
+            XCTAssertNotEqual(expanded.lastInputID, revised.lastInputID)
+            XCTAssertEqual(opening.extendsInputID, supersession == .beforeOpening ? nil : prior.lastInputID)
+            XCTAssertEqual(expanded.extendsInputID, supersession == .never ? prior.lastInputID : nil)
+            XCTAssertEqual(revised.extendsInputID, expanded.extendsInputID)
+        }
+    }
+
+    func testADeclinedTailRevisionKeepsTheSavedIdentityAndRequiresTheLongerPCMPrefix() async throws {
+        enum Scenario: CaseIterable { case completePrefix, shorterPrefixOnly, equalBounds, reservedBeforeExpansion }
+        for scenario in Scenario.allCases {
+            let fixture = PrefixFixture()
+            let earlierSamples: Range<Int64> = 0..<230
+            let earlier = try fixture.recording(1, samples: earlierSamples)
+            let finishSaved = try fixture.submit(100..<170)
+            let finishDeclined = try fixture.submit(100..<210)
+            let first = try XCTUnwrap(fixture.ledger.awaitWindow(for: earlier, originalPCM: fixture.pcm(earlierSamples)))
+            finishSaved(fixture.result(100..<170, "Send"))
+
+            let nextSamples: Range<Int64> = 80..<300
+            let next = try fixture.recording(2, samples: nextSamples)
+            var raw = fixture.pcm(nextSamples)
+            if scenario == .shorterPrefixOnly { raw[(180 - 80) * 2] = 8 }
+            let opening: Range<Int64> = 100..<(scenario == .equalBounds ? 210 : 250)
+            let finishNext = try fixture.submit(opening, pcm: Data(raw[40..<(Int(opening.upperBound - 80) * 2)]))
+            let pending: WindowedExcerptArrival?
+            if scenario == .reservedBeforeExpansion {
+                pending = try XCTUnwrap(fixture.ledger.awaitWindow(for: next, originalPCM: raw))
+            } else { pending = nil }
+            var offered: [WindowedRecordingExcerpt] = []
+            await first.withResults { stream in
+                for await excerpt in stream {
+                    offered.append(excerpt)
+                    if offered.count == 1 { finishDeclined(fixture.result(100..<210, "Don't send")) }
+                }
+            }
+            XCTAssertEqual(offered.map(\.sourceWindows), [[100..<170], [100..<210]])
+            let saved = try XCTUnwrap(offered.first)
+            let declined = try XCTUnwrap(offered.last)
+            XCTAssertFalse(TranscriptRevisionQuality.evaluate(stage: .preview, saved: saved.text, candidate: declined.text,
+                confidence: nil, candidateIsClean: true).accept)
+            let savedLink = try XCTUnwrap(saved.excerptLink)
+            XCTAssertEqual(declined.excerptLink?.lastInputID, savedLink.lastInputID)
+
+            finishNext(fixture.result(opening, "Send the map."))
+            let nextExcerpt: WindowedRecordingExcerpt?
+            if let pending { nextExcerpt = await pending.result() }
+            else { nextExcerpt = fixture.ledger.take(for: next, originalPCM: raw) }
+            if scenario == .equalBounds {
+                XCTAssertNil(nextExcerpt)
+            } else {
+                let link = try XCTUnwrap(nextExcerpt?.excerptLink)
+                XCTAssertNotEqual(link.lastInputID, savedLink.lastInputID)
+                XCTAssertEqual(link.extendsInputID, scenario == .completePrefix ? savedLink.lastInputID : nil)
+            }
+        }
+    }
+
+    func testOnlyTheCurrentInMemoryOriginalRowsExposeTheirPrefixLink() async throws {
+        let root = try temporaryRoot()
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = try await Store(root)
+        addTeardownBlock { try await store.close() }
+        let preview = WindowedRecordingExcerpts(storeID: store.storeID)
+        let lane = NativeMutationFence()
+        let firstText = "the green"
+        let first = try await store.write(source: .microphone, frequency: 440, draft: firstText,
+            liveFragments: [(24_000..<28_000, firstText)], preview: preview, lane: lane)
+        try await store.queries.updateBatchOutcome(id: first.receipt.rawBatchID, text: firstText,
+            transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+        let nextText = "the green leaves are growing"
+        let next = try await store.write(source: .microphone, frequency: 440, draft: nextText,
+            liveFragments: [(8_000..<20_000, nextText)], startSample: 16_000, preview: preview, lane: lane)
+        let earlier = try await store.queries.getContextEntry(id: first.receipt.rawBatchID)
+        let later = try await store.queries.getContextEntry(id: next.receipt.rawBatchID)
+        let oldRow = try XCTUnwrap(earlier)
+        let nextRow = try XCTUnwrap(later)
+        let anchors = store.lineage.anchors(for: [oldRow, nextRow], storeID: store.storeID)
+        let prior = try XCTUnwrap(anchors[oldRow.id]?.excerptLink)
+        XCTAssertEqual(anchors[nextRow.id]?.excerptLink?.extendsInputID, prior.lastInputID)
+
+        let restored = ConversationAudioLineage()
+        let registered = try await store.markers.audioManifest(relativePath: next.receipt.relativePath)
+        let manifest = try XCTUnwrap(registered)
+        restored.register(manifest, rawID: nextRow.id)
+        XCTAssertNil(restored.anchors(for: [nextRow], storeID: store.storeID)[nextRow.id]?.excerptLink)
+
+        try await store.queries.updateTranscriptionText(id: nextRow.id, text: "An edited reading.")
+        let edited = try await store.queries.getContextEntry(id: nextRow.id)
+        let editedRow = try XCTUnwrap(edited)
+        XCTAssertNil(store.lineage.anchors(for: [editedRow], storeID: store.storeID)[editedRow.id])
+    }
+
+    private struct PrefixFixture {
+        let ledger = WindowedRecordingExcerpts(storeID: UUID())
+        let lane = NativeMutationFence(), output = NativeMutationFence()
+        let origin = Date(), generation = UUID(), continuity = UUID()
+
+        func pcm(_ samples: Range<Int64>) -> Data { Data(repeating: 7, count: samples.count * 2) }
+
+        private func identity(_ samples: Range<Int64>) -> LiveAudioSampleIdentity {
+            .init(recordingGeneration: generation, continuityID: continuity, startSample: samples.lowerBound,
+                sampleCount: Int64(samples.count), sampleRate: 16_000, approximateOrigin: origin)
+        }
+
+        func recording(_ id: Int64, samples: Range<Int64>) throws -> NativeFirstPassBatch {
+            try XCTUnwrap(NativeFirstPassBatch(rawBatchID: id, relativePath: "audio/prefix_\(id).m4a",
+                encodedSHA256: String(repeating: "a", count: 64), frameCount: Int64(samples.count), source: .system,
+                sampleRate: 16_000, channels: 1, ranges: [.init(source: identity(samples), batchStartSample: 0)],
+                mappingIncomplete: false))
+        }
+
+        func submit(_ samples: Range<Int64>, pcm: Data? = nil, lane: NativeMutationFence? = nil,
+                    output: NativeMutationFence? = nil, now: Date? = nil) throws -> WindowedRecordingExcerpts.Completion {
+            try XCTUnwrap(ledger.submit(identity: identity(samples), samples: samples, pcm: pcm ?? self.pcm(samples),
+                source: .system, lane: lane ?? self.lane, output: output ?? self.output, now: now ?? origin))
+        }
+
+        func result(_ samples: Range<Int64>, _ text: String) -> VoiceRecognitionUpdate {
+            .init(source: identity(samples), startSample: samples.lowerBound, endSample: samples.upperBound,
+                text: text, tokens: [], isFinal: false)
+        }
+    }
+
     func testAutomaticAndManualQualityUseOnlyTheRegisteredAudioAfterRestart() async throws {
         for route in Route.allCases {
             try await quality(route, change: .beforeRead)
@@ -924,6 +1127,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             XCTAssertEqual(previous.transcriptStatus, "needs_review", "\(scenario)")
             let oldSelection = try XCTUnwrap(WindowedExcerptAudioSelection(previous))
             let oldAnchor = try XCTUnwrap(store.lineage.anchors(for: [previous], storeID: store.storeID)[previous.id])
+            XCTAssertNotNil(oldAnchor.excerptLink)
 
             let prompt = scenario == .hintContainsRepair ? "The committee learned that the suspect was jailed."
                 : "The orchard committee has finished its quarterly agenda."
@@ -986,6 +1190,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 let anchor = try XCTUnwrap(store.lineage.anchors(for: hits, storeID: store.storeID)[current.id])
                 XCTAssertEqual(anchor.samples, oldAnchor.samples)
                 XCTAssertEqual(anchor.recognisedRanges, oldAnchor.recognisedRanges)
+                XCTAssertNil(anchor.excerptLink)
+                XCTAssertNil(store.lineage.anchors(for: [previous], storeID: store.storeID)[previous.id])
                 await assertUnavailable { try await store.read(oldSelection) }
                 let replay = await BackgroundProcessingContext.$permit.withValue(BackgroundProcessingPermit(threadCount: 1)) {
                     await context.processAllPendingRefinements(maxBatches: 1, recentSince: since)

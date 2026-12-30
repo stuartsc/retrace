@@ -61,6 +61,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let utf8Lengths: [Int]
         let signature: HashedAuthenticationCode<SHA256>
         let grant: ConversationExcerptGrant
+        let link: ConversationExcerptLink?
     }
 
     struct SpellingRevision {
@@ -294,11 +295,10 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let signature = HMAC<SHA256>.authenticationCode(for: Data(excerpt.text.utf8), using: key)
         lock.withLock {
             let path = manifest.relativePath
-            guard let existing = byPath[path], existing.manifest == manifest,
-                  existing.rawID == excerpt.recording.rawBatchID else { return }
-            guard existing.sentencePass == 0 else { return }
+            guard let existing = byPath[path], existing.manifest == manifest, !existing.conflicted,
+                  existing.rawID == excerpt.recording.rawBatchID, existing.sentencePass == 0 else { return }
             byPath[path]?.excerpt = Excerpt(windows: excerpt.sourceWindows, utf8Lengths: excerpt.sourceUTF8Lengths,
-                                          signature: signature, grant: excerpt.conversationGrant)
+                                          signature: signature, grant: excerpt.conversationGrant, link: excerpt.excerptLink)
         }
     }
 
@@ -506,7 +506,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         }
         guard changed, position == before.count else { return nil }
         let rebound = Excerpt(windows: excerpt.windows, utf8Lengths: lengths,
-            signature: HMAC<SHA256>.authenticationCode(for: Data(revised.utf8), using: key), grant: excerpt.grant)
+            signature: HMAC<SHA256>.authenticationCode(for: Data(revised.utf8), using: key), grant: excerpt.grant, link: nil)
         return SpellingRevision(manifest: recording.manifest, originalID: original.id, original: excerpt,
             corrected: rebound, startTime: original.startTime, endTime: original.endTime)
     }
@@ -536,6 +536,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             var recognised: [Range<Int64>]?
             var nativeUpdates: [Range<Int64>] = []
             var excerpt: Excerpt?
+            var excerptLink: ConversationExcerptLink?
             var sentencePosition: ConversationAudioAnchor.SentencePosition = .unknown
             if row.isSpellingRevision {
                 guard let rebound = recording.reboundExcerpt, rebound.id == row.id, recording.sentencePass == 3,
@@ -558,6 +559,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                     samples = first.lowerBound..<last.upperBound
                     recognised = original.windows
                     excerpt = original
+                    if recording.sentencePass == 0 { excerptLink = original.link }
                 } else if recording.sentencePass == 0, let flags = row.qualityFlags,
                           flags.split(separator: ",").contains(Substring(AudioPreparationMetadata.nativeFirstPassPending)) {
                     samples = identity.startSample..<(identity.startSample + identity.sampleCount)
@@ -580,7 +582,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                                                     nativeUpdateRanges: nativeUpdates, requiresExactPreviewRange: excerpt != nil,
                                                     excerptGrant: excerpt?.grant,
                                                     recognisedUTF8Lengths: excerpt?.utf8Lengths ?? [],
-                                                    sentencePosition: sentencePosition)
+                                                    sentencePosition: sentencePosition, excerptLink: excerptLink)
         }
         return result
     }
