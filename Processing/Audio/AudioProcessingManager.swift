@@ -80,6 +80,11 @@ public struct WindowedExcerptQualityReader: Sendable {
 
 extension AudioTranscriptionDecision {
     func rejectsFirstPassRevision(of batch: UntranscribedBatch, candidate: String, confidence: Double? = nil) -> Bool {
+        rejectedFirstPassRevision(of: batch, candidate: candidate, confidence: confidence) != nil
+    }
+
+    fileprivate func rejectedFirstPassRevision(of batch: UntranscribedBatch, candidate: String,
+                                               confidence: Double?) -> TranscriptRevisionQuality? {
         let earlier = batch.windowedExcerpt?.text ?? batch.retainedFirstPass?.text ?? ""
         let saved = earlier.trimmingCharacters(in: .whitespacesAndNewlines)
         // First observations have no reference. Record the model signal, never
@@ -90,16 +95,16 @@ extension AudioTranscriptionDecision {
                     confidence: confidence, candidateIsClean: status == .transcribed)
                 Log.info("[AudioRevision] " + initial.measurement, category: .processing)
             }
-            return false
+            return nil
         }
         // The repair pipeline can select the original raw result again. Keep
         // its original status and follow normal completion when no words changed.
-        if batch.windowedExcerpt == nil, saved == candidate.trimmingCharacters(in: .whitespacesAndNewlines) { return false }
+        if batch.windowedExcerpt == nil, saved == candidate.trimmingCharacters(in: .whitespacesAndNewlines) { return nil }
         let baseline = batch.windowedExcerpt == nil && Self.isStandaloneNonSpeechCue(saved) ? "" : saved
         let review = TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: baseline, candidate: candidate,
             confidence: confidence, candidateIsClean: status == .transcribed)
         Log.info("[AudioRevision] \(review.diagnostic)", category: .processing)
-        return !review.accept
+        return review.accept ? nil : review
     }
 
     private static func isStandaloneNonSpeechCue(_ text: String) -> Bool {
@@ -1659,7 +1664,8 @@ public actor AudioProcessingManager {
             func preserveDraftIfNeeded(_ candidate: String, confidence: Double? = nil,
                                        allowDirectReview: Bool = false) async throws -> Bool {
                 guard let pending = persistedBatch.pendingRecord, let queries = transcriptionQueries,
-                      decision.rejectsFirstPassRevision(of: pending, candidate: candidate, confidence: confidence) else {
+                      let rejection = decision.rejectedFirstPassRevision(of: pending, candidate: candidate,
+                                                                           confidence: confidence) else {
                     return false
                 }
                 if allowDirectReview, governor != nil, decision.attempts == 1,
@@ -1671,7 +1677,14 @@ public actor AudioProcessingManager {
                    AudioTranscriptQualityPolicy.canReviewRetainedWords(words, flags: []),
                    let media = persistedBatch.verifiedQualityMedia, let standaloneExcerptReviewAvailable {
                     let state = await standaloneExcerptReviewAvailable()
-                    let direct = !excerpt.rawAttempted && state == .ready
+                    // Deferred repair starts with the very same unprompted English
+                    // samples and exits on a clean result, before enhancement.
+                    // A disagreement about missing or protected words needs an
+                    // independent review. Keep the draft even if that reader is
+                    // still loading or disabled. A later review is still eligible.
+                    let repeatedRaw = rejection.rejectsLossOrProtectedTerm && decision.languageHint == .english &&
+                        transcription.whisperArchitecture == .small && transcription.language == "en"
+                    let direct = !excerpt.rawAttempted && (state == .ready || repeatedRaw)
                     if direct {
                         guard try await queueRetainedExcerpt(pending, queries: queries, media: media)
                         else { throw PendingAudioCompletionError.staleRow }
@@ -1687,7 +1700,7 @@ public actor AudioProcessingManager {
                        let windows = queries.excerptWindows(rowID: pending.id, manifest: media.manifest, saved: excerpt.text) {
                         agreement.remember(media: media, start: pending.startTime, saved: excerpt.text,
                                            windows: windows, reading: transcription,
-                                           waiting: !excerpt.rawAttempted && state == .warming)
+                                           waiting: !direct && !excerpt.rawAttempted && state == .warming)
                     }
                     if direct {
                         NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)

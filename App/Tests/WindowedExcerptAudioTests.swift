@@ -11,6 +11,7 @@ import XCTest
 final class WindowedExcerptAudioTests: XCTestCase {
     private enum Route: CaseIterable { case automatic, manual }
     private enum Change { case none, beforeRead, duringInference, atCommit, blankAtCommit, deletion, hold, stop }
+    private static let deliveryDraft = "the approved delivery for tomorrow"
 
     func testAutomaticAndManualQualityUseOnlyTheRegisteredAudioAfterRestart() async throws {
         for route in Route.allCases {
@@ -28,20 +29,44 @@ final class WindowedExcerptAudioTests: XCTestCase {
     }
 
     func testRejectedCleanRawDraftSurvivesReviewerFailureAndLaterBecomesSearchableWithTiming() async throws {
-        try await rejectedFirstPass(text: "We settled the monthly budget before lunch.", reviewEnabled: true,
+        try await rejectedFirstPass(text: "We settled the monthly budget before lunch.", availability: .ready,
                                     expectedStatus: "needs_review")
     }
 
+    func testSmallLossRejectionQueuesReviewWithNoRawRetryWhileTurboWarmsOrIsDisabled() async throws {
+        try await verifySmallRejection(text: "The approved delivery.", reason: "loss")
+    }
+
+    func testSmallProtectedTermRejectionQueuesReviewWithNoRawRetryWhileTurboWarmsOrIsDisabled() async throws {
+        try await verifySmallRejection(text: "The approved delivery for Monday.", reason: "protectedTerm")
+    }
+
     func testDisabledReviewAndUncertainOrBlankRawOutputKeepOrdinaryRepair() async throws {
-        try await rejectedFirstPass(text: "We settled the monthly budget before lunch.", reviewEnabled: false,
+        try await rejectedFirstPass(text: "We settled the monthly budget before lunch.", availability: .unavailable,
                                     expectedStatus: "needs_repair")
-        try await rejectedFirstPass(text: "Unclear", reviewEnabled: true, expectedStatus: "needs_repair")
-        try await rejectedFirstPass(text: "", reviewEnabled: true, expectedStatus: "needs_repair")
+        for text in ["Unclear", "", "[music]"] {
+            try await rejectedFirstPass(text: text, availability: .ready, expectedStatus: "needs_repair")
+            try await rejectedFirstPass(text: text, availability: .ready, expectedStatus: "needs_repair",
+                                        architecture: .small)
+        }
     }
 
     func testDirectReviewHandoffDoesNotCommitAfterVerifiedAudioChanges() async throws {
-        try await rejectedFirstPass(text: "We settled the monthly budget before lunch.", reviewEnabled: true,
+        try await rejectedFirstPass(text: "We settled the monthly budget before lunch.", availability: .ready,
                                     expectedStatus: "pending", replaceAtCommit: true)
+        try await rejectedFirstPass(text: "The approved delivery for Monday.", availability: .warming,
+                                    expectedStatus: "pending", architecture: .small, replaceAtCommit: true)
+    }
+
+    private func verifySmallRejection(text: String, reason: String) async throws {
+        let verdict = TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: Self.deliveryDraft,
+            candidate: text, confidence: nil, candidateIsClean: true)
+        XCTAssertFalse(verdict.accept)
+        XCTAssertTrue(verdict.diagnostic.contains("reason=\(reason) "), verdict.diagnostic)
+        for availability in [StandaloneExcerptReviewAvailability.warming, .unavailable] {
+            try await rejectedFirstPass(text: text, availability: availability, expectedStatus: "needs_review",
+                                        architecture: .small)
+        }
     }
 
     func testAgreementRequiresTheSameDraftAudioAndPrivacyAndExpiresEvenAfterSleep() {
@@ -1033,13 +1058,14 @@ final class WindowedExcerptAudioTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: recording.fileURL), original)
     }
 
-    private func rejectedFirstPass(text: String, reviewEnabled: Bool, expectedStatus: String,
+    private func rejectedFirstPass(text: String, availability: StandaloneExcerptReviewAvailability,
+                                   expectedStatus: String, architecture: WhisperModelArchitecture? = nil,
                                    replaceAtCommit: Bool = false) async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try await Store(root)
-        let recording = try await store.write(source: .microphone, frequency: 440)
-        try await store.media.register(recording.receipt)
+        let recording = try await store.write(source: .microphone, frequency: 440, draft: Self.deliveryDraft,
+            liveFragments: [(0..<32_000, Self.deliveryDraft)])
         let original = try Data(contentsOf: recording.receipt.fileURL)
         let expectedPCM = try ExactAudioDecoder.decode(aac: original, expectedFrames: 32_000)
         if replaceAtCommit {
@@ -1050,7 +1076,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
         }
 
         let completed = expectation(description: "The first-pass permit was released")
-        let model = QualityFixtureModel(text: text) {}
+        let model = QualityFixtureModel(text: text, architecture: architecture) {}
         let governor = LimitedQualityPermits(released: completed)
         let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: store.queries,
             audioWriter: AudioSegmentWriter(storageRoot: root), governor: governor)
@@ -1058,7 +1084,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
                                                        markers: store.markers, media: store.media)
         })
-        await manager.setStandaloneExcerptReviewAvailability { reviewEnabled ? .ready : .unavailable }
+        await manager.setStandaloneExcerptReviewAvailability { availability }
         let input = AsyncStream<CapturedAudio>.makeStream()
         let worker = Task { await manager.startProcessing(audioStream: input.stream) }
         await fulfillment(of: [completed], timeout: 5)
@@ -1067,8 +1093,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
 
         let retainedRow = try await store.queries.getContextEntry(id: recording.selection.rowID)
         let retained = try XCTUnwrap(retainedRow)
-        XCTAssertEqual(retained.transcriptStatus, expectedStatus)
-        XCTAssertEqual(retained.text, "the approved delivery for tomorrow")
+        XCTAssertEqual(retained.transcriptStatus, expectedStatus, "Reviewer availability: \(availability)")
+        XCTAssertEqual(retained.text, Self.deliveryDraft)
         XCTAssertEqual(retained.audioPath, recording.receipt.relativePath)
         XCTAssertEqual(retained.source, recording.receipt.source)
         XCTAssertEqual(retained.transcriptionPass, 1)
@@ -1088,9 +1114,12 @@ final class WindowedExcerptAudioTests: XCTestCase {
         await reader.close()
         if reviewed {
             guard case .candidate(let candidate) = quality else {
-                return XCTFail("The retained excerpt did not reach independent quality review")
+                return XCTFail("The retained excerpt did not reach independent quality review from \(availability)")
             }
             XCTAssertEqual(candidate.path, recording.receipt.relativePath)
+            let initialHits = try await store.queries.searchTranscriptions(query: "tomorrow")
+            XCTAssertEqual(initialHits.map(\.id), [retained.id])
+            XCTAssertEqual(initialHits.map(\.text), [Self.deliveryDraft])
             let selection = try XCTUnwrap(WindowedExcerptAudioSelection(retained))
             let retainedAudio = try await store.read(selection)
             XCTAssertEqual(retainedAudio, original)
@@ -1103,7 +1132,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
             // A failed turn must leave this row eligible for a fresh reviewer.
             for failure in [true, false] {
                 let sentence = "Please check the approved delivery for tomorrow morning."
-                let reviewer = QualityFixtureModel(text: sentence, response: failure ? .failed : .timed) {}
+                let reviewer = QualityFixtureModel(text: sentence, response: failure ? .failed : .timed,
+                                                   architecture: .largeV3Turbo) {}
                 let review = AudioRefinementManager(transcriptionService: reviewer,
                     transcriptionQueries: store.queries, audioWriter: AudioSegmentWriter(storageRoot: root),
                     storageRoot: root, mediaReader: mediaReader)
