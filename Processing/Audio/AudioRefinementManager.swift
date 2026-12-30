@@ -144,9 +144,18 @@ enum LocalAudioRefinementDecode {
     }
 
     static func revisionConfidence(_ words: [TranscriptionWord]) -> Double? {
-        let scores = words.compactMap(\.confidence).filter { (0...1).contains($0) }
-        guard !scores.isEmpty, scores.count == words.count else { return nil }
-        return scores.reduce(0, +) / Double(scores.count)
+        // A detached comma can have its own time range but no lexical
+        // probability. It should neither veto nor strengthen a correction.
+        // Keep signs, currency and unidentified fields subject to the gate.
+        var total = 0.0
+        var count = 0
+        for index in words.indices {
+            if TranscriptRevisionQuality.isProsePunctuation(at: index, in: words) { continue }
+            guard let score = words[index].confidence, (0...1).contains(score) else { return nil }
+            total += score
+            count += 1
+        }
+        return count > 0 ? total / Double(count) : nil
     }
 }
 

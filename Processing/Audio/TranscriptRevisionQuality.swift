@@ -58,6 +58,7 @@ public struct TranscriptRevisionQuality: Sendable {
         let caseSensitiveSpelling: String?
         let protected: Bool
         let sentenceInitialCapital: Int?
+        let terminal: Character?
     }
 
     /// Keep internal punctuation in numbers, identifiers and contractions. Sentence punctuation
@@ -73,13 +74,23 @@ public struct TranscriptRevisionQuality: Sendable {
         func startsWithDecimalPoint(at index: Int) -> Bool {
             index + 1 < chars.count && chars[index] == "." && chars[index + 1].isNumber
         }
+        // The recogniser may space out a time, a ratio or a decimal. Keep
+        // its separator in the comparison even if no other words changed.
+        func separatesDigits(at index: Int) -> Bool {
+            guard ".,:/-−–".contains(chars[index]), result.last?.value.last?.isNumber == true else {
+                return false
+            }
+            var next = index + 1
+            while next < chars.count && chars[next].isWhitespace { next += 1 }
+            return next < chars.count && chars[next].isNumber
+        }
         while i < chars.count {
             let c = chars[i]
             let numericDash = numericDashes.contains(c) && i + 1 < chars.count &&
                 (chars[i + 1].isNumber || startsWithDecimalPoint(at: i + 1))
-            if marks.contains(c) || numericDash {
+            if marks.contains(c) || numericDash || separatesDigits(at: i) {
                 result.append(Token(value: String(c), caseSensitiveSpelling: nil, protected: true,
-                                    sentenceInitialCapital: nil))
+                                    sentenceInitialCapital: nil, terminal: nil))
                 i += 1
                 continue
             }
@@ -112,10 +123,28 @@ public struct TranscriptRevisionQuality: Sendable {
             let protected = possibleName || internalCapital || critical.contains(word) ||
                 isNegativeContraction(word) || word.contains { $0.isNumber || "._@/:".contains($0) }
             result.append(Token(value: word, caseSensitiveSpelling: internalCapital ? spelling : nil, protected: protected,
-                sentenceInitialCapital: sentenceStart && c.isUppercase && i - start > 1 ? start : nil))
+                sentenceInitialCapital: sentenceStart && c.isUppercase && i - start > 1 ? start : nil,
+                terminal: i < chars.count && ".!?".contains(chars[i]) ? chars[i] : nil))
             sentenceStart = false
         }
         return result
+    }
+
+    /// Only punctuation next to ordinary words can be disregarded when
+    /// averaging lexical evidence. An empty field or part of a number is
+    /// not a free pass for an otherwise unscored change.
+    static func isProsePunctuation(at index: Int, in words: [TranscriptionWord]) -> Bool {
+        let field = words[index].word
+        guard !field.isEmpty, field.utf8.count <= 12, field.allSatisfy({ ".,!?;:…".contains($0) }) else {
+            return false
+        }
+        for neighbour in [index - 1, index + 1] where words.indices.contains(neighbour) {
+            let adjacent = words[neighbour].word
+            guard adjacent.utf8.count <= 256 else { return false }
+            let parts = tokens(adjacent)
+            guard parts.count == 1, !parts[0].protected else { return false }
+        }
+        return true
     }
 
     private static func isNegativeContraction(_ word: String) -> Bool {
@@ -410,10 +439,10 @@ public struct TranscriptRevisionQuality: Sendable {
         // separate question or answer can legitimately consist of just a day.
         if matched == oldCount, last.1 == newCount - 2,
            let previous = old.last?.value, let addition = new.last?.value,
-           relativeDays.contains(previous), relativeDays.contains(addition), previous != addition {
-            let end = candidate.split(whereSeparator: \.isWhitespace).suffix(2)
-            let question = end.first?.last == "?" ||
-                (end.first?.last == "." && end.last?.last == "?")
+           relativeDays.contains(previous) || weekdays.contains(previous),
+           relativeDays.contains(addition), previous != addition {
+            let boundary = new[last.1].terminal
+            let question = boundary == "?" || (boundary == "." && new.last?.terminal == "?")
             if !excerpt || !question { return verdict(false, .protectedTerm) }
         }
         let unchanged = Set(pairs.map { $0.1 })
@@ -431,7 +460,8 @@ public struct TranscriptRevisionQuality: Sendable {
                   excerpt || (excerptStart != nil && addedDays.count == 1) else {
                 return verdict(false, .protectedTerm)
             }
-            if first.1 == 1, index == 0,
+            if first.1 <= 2, index + 1 == first.1,
+               first.1 == 1 || new[index].terminal == nil,
                old.contains(where: { relativeDays.contains($0.value) || weekdays.contains($0.value) }) {
                 return verdict(false, .protectedTerm)
             }

@@ -3,6 +3,68 @@ import Shared
 @testable import Processing
 
 final class TranscriptRevisionProtectionTests: XCTestCase {
+    func testStandaloneTimedPunctuationIsNeitherMissingNorSupportingWordEvidence() throws {
+        let saved = "We left the velvet jacket inside the cupboard."
+        func accepts(_ text: String, baseline: String = saved, weak: String? = nil, missing: String? = nil,
+                     stage: TranscriptRevisionQuality.Stage) throws -> Bool {
+            let tokens = text.split(separator: " ").enumerated().map { index, item in
+                WhisperCppTranscriptionService.WordToken(text: " " + item,
+                    start: Int64(index * 15), end: Int64(index * 15 + 13),
+                    confidence: String(item) == missing ? .nan : (String(item) == weak ? 0.54 : 0.97))
+            }
+            let words = try XCTUnwrap(WhisperCppTranscriptionService.timedWords(
+                text: text, tokens: tokens, start: 0, end: 200, after: 0, limit: 200))
+            let coverage = TranscriptionWordTimingCoverage.comparing(text, with: words)
+            XCTAssertEqual(coverage, .complete)
+            let result = DetailedTranscriptionResult(text: text, words: words, wordTimingCoverage: coverage)
+            return TranscriptRevisionQuality.evaluateRecording(stage: stage, saved: baseline, candidate: text,
+                result: result, candidateIsClean: true, verifiedExcerptDuration: nil).accept
+        }
+        for stage in [TranscriptRevisionQuality.Stage.quality, .context] {
+            let text = "We left the yellow jacket , inside the cupboard."
+            XCTAssertTrue(try accepts("We left the yellow jacket, inside the cupboard.", stage: stage))
+            XCTAssertTrue(try accepts(text, stage: stage))
+            XCTAssertFalse(try accepts(text, weak: "yellow", stage: stage))
+            XCTAssertFalse(try accepts(text, missing: "yellow", stage: stage))
+            XCTAssertFalse(try accepts(text, missing: "inside", stage: stage))
+            XCTAssertFalse(try accepts("We left the yellow jacket $ inside the cupboard.", stage: stage))
+            XCTAssertFalse(try accepts("We left the yellow jacket - inside the cupboard.", stage: stage))
+            XCTAssertFalse(try accepts("We left the wrong jacket , inside the cupboard tomorrow.", stage: stage))
+            XCTAssertFalse(try accepts("We measured the revised sample at 2 . 5 concentration.",
+                baseline: "We measured the original sample at 2 : 5 concentration.", stage: stage))
+            XCTAssertFalse(try accepts("They tested the blue button at 1 , 500 cycles.",
+                baseline: "They tested the green button at 1 . 500 cycles.", stage: stage))
+            XCTAssertFalse(try accepts("They tested the blue button at ten : thirty today.",
+                baseline: "They tested the green button at ten . thirty today.", stage: stage))
+        }
+        func reading(_ word: String, _ confidence: Double?) -> TranscriptionWord {
+            TranscriptionWord(word: word, start: 0, end: 0.2, confidence: confidence)
+        }
+        XCTAssertNil(LocalAudioRefinementDecode.revisionConfidence([reading(",", nil)]))
+        XCTAssertNil(LocalAudioRefinementDecode.revisionConfidence([reading("invoice", 0.92), reading("%", nil)]))
+        XCTAssertEqual(LocalAudioRefinementDecode.revisionConfidence([reading("parcel", 0.6), reading(",", 1)]), 0.6)
+        XCTAssertNil(LocalAudioRefinementDecode.revisionConfidence([reading("2", 0.97), reading(":", nil),
+                                                                     reading("45", 0.95)]))
+    }
+
+    func testNumberSeparatorsSurviveAllChecksEvenWhenThereIsNoOtherWordChange() {
+        for (saved, candidate) in [
+            ("meet at 2 : 30", "meet at 2 . 30"),
+            ("the bill was 1 , 500", "the bill was 1 . 500"),
+            ("ratio 2 / 5", "ratio 2 5"),
+            ("between 2 - 5 hours", "between 2 5 hours"),
+            ("ratio 2 : 5", "ratio 2 : 6")
+        ] {
+            XCTAssertFalse(TranscriptRevisionQuality.sameWords(saved, candidate))
+            for stage in [TranscriptRevisionQuality.Stage.preview, .firstPass, .quality, .context] {
+                let verdict = TranscriptRevisionQuality.evaluate(stage: stage, saved: saved, candidate: candidate,
+                    confidence: 0.99, candidateIsClean: true)
+                XCTAssertFalse(verdict.accept, verdict.diagnostic)
+            }
+        }
+        XCTAssertTrue(TranscriptRevisionQuality.sameWords("let us meet, please.", "let us meet , please"))
+    }
+
     func testInteriorWordsNeedPriorExcerptProofAndPreciseOrderedTimingsAcrossTheWholeFile() {
         let saved = "the folder with the review team"
         let whole = "please share \(saved) during lunch."
@@ -74,6 +136,8 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
                 ("The booking was confirmed yesterday.", "apparently the booking was confirmed yesterday. today."),
                 ("We leave tonight", "We leave tonight tomorrow?"),
                 ("The booking was confirmed today", "The booking was confirmed today yesterday"),
+                ("we leave Monday", "we leave Monday yesterday"),
+                ("we leave town tomorrow", "early tonight we leave town tomorrow"),
                 ("The parcel was sent", "tomorrow the parcel was sent"),
                 ("They said Monday", "yesterday they said Monday"),
                 ("Tomorrow we catch the ferry", "Tonight. Tomorrow we catch the ferry"),
@@ -95,6 +159,7 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
                 ("We can meet today.", "We can meet today. Tomorrow?"),
                 ("Will they arrive tonight?", "Will they arrive tonight? Tomorrow."),
                 ("we sent the parcel", "yesterday we sent the parcel"),
+                ("We leave town tomorrow", "Late tonight. We leave town tomorrow"),
                 ("We left yesterday, yesterday.", "We left yesterday, yesterday. Today we return."),
                 ("We leave", "We leave tonight"),
                 ("We leave", "We leave tomorrow")
@@ -114,8 +179,12 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
     }
 
     func testSupportedSeparateSentenceCanMentionADifferentDay() {
-        for saved in ["we sent the parcel yesterday.", "we sent the parcel Monday."] {
-            let text = saved + " we expect rain tonight."
+        for (saved, text, expected) in [
+            ("we sent the parcel yesterday.", "we sent the parcel yesterday. we expect rain tonight.", true),
+            ("we sent the parcel Monday.", "we sent the parcel Monday. we expect rain tonight.", true),
+            ("we leave town tomorrow", "early tonight we leave town tomorrow", false),
+            ("we leave town tomorrow", "late tonight. we leave town tomorrow", true)
+        ] {
             let words = text.split(separator: " ").enumerated().map { index, word in
                 let start = Double(index) * 0.25
                 return TranscriptionWord(word: String(word), start: start, end: start + 0.2, confidence: 0.96)
@@ -124,7 +193,7 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
             for stage in [TranscriptRevisionQuality.Stage.quality, .context] {
                 let verdict = TranscriptRevisionQuality.evaluateRecording(stage: stage, saved: saved, candidate: text,
                     result: result, candidateIsClean: true, verifiedExcerptDuration: 4)
-                XCTAssertTrue(verdict.accept, verdict.diagnostic)
+                XCTAssertEqual(verdict.accept, expected, verdict.diagnostic)
             }
         }
     }
