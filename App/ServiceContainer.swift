@@ -540,7 +540,9 @@ public actor ServiceContainer {
                 qualityModelURL: turboPath)
             standaloneQualityService = turboService
         }
-        let refinementMedia = AudioRefinementMediaReader(authorizeLegacy: { [database] interval in
+        let refinementMedia = AudioRefinementMediaReader(agreement: audioPrivacyOutput.readingAgreement,
+            privacyPermit: { [audioPrivacyOutput] in try audioPrivacyOutput.permit() },
+            authorizeLegacy: { [database] interval in
             try await database.requireAudioPrivacyAccess(from: interval.start.timeIntervalSince1970,
                 to: interval.end.timeIntervalSince1970)
         }) { [weak self] path, source in
@@ -1193,7 +1195,8 @@ public actor ServiceContainer {
     }
 
     func windowedQualityReader() -> WindowedExcerptQualityReader {
-        WindowedExcerptQualityReader { [weak self] batch in
+        WindowedExcerptQualityReader(agreement: audioPrivacyOutput.readingAgreement,
+            privacyPermit: { [audioPrivacyOutput] in try audioPrivacyOutput.permit() }) { [weak self] batch in
             guard let self else { throw MarkerAudioMediaError.unavailable }
             return try await self.readWindowedQualityAudio(batch)
         }

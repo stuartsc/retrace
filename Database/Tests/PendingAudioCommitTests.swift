@@ -28,6 +28,121 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertEqual(rows.first?.audioPath, pending.audioPath)
     }
 
+    func testRevokedExcerptPrivacyAtPendingCommitKeepsDraftAndMetrics() async throws {
+        let raw = try await makePending()
+        let draftText = "The original invoice draft."
+        try await queries.updateBatchOutcome(id: raw.id, text: draftText,
+            transcriptStatus: "pending", detectedLanguage: nil, audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.windowedExcerpt)
+        let selected = try await queries.getOldestUntranscribedBatch()
+        let batch = try XCTUnwrap(selected)
+        XCTAssertEqual(batch.windowedExcerpt?.text, draftText)
+        let storeID = try await database.activityStoreID()
+        let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 160_000, sampleRate: 16_000, approximateOrigin: batch.startTime)
+        let manifest = AudioMediaManifest(nativeStoreID: storeID, source: batch.source, relativePath: batch.audioPath,
+            sha256: String(repeating: "a", count: 64), frameCount: source.sampleCount,
+            sourceRanges: [.init(source: source, batchStartSample: 0)])
+        let metrics = try preparationMetrics()
+
+        for promotes in [true, false] {
+            let fence = NativeMutationFence()
+            let media = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: manifest,
+                privacyFence: fence, isCurrent: { true })
+            let reachedCommit = PendingAudioCompletionFlag()
+            await queries.setPendingTransactionWillCommitForTesting {
+                reachedCommit.set()
+                fence.invalidate()
+            }
+            let committed: Bool
+            if promotes {
+                committed = try await queries.completePendingRawBatch(batch, with: [record(batch)],
+                                                                       verifiedExcerptMedia: media)
+            } else {
+                committed = try await queries.updatePendingRawBatchOutcome(batch, text: "",
+                    transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
+                    qualityFlags: nil, verifiedExcerptMedia: media)
+            }
+            XCTAssertTrue(reachedCommit.value)
+            XCTAssertFalse(committed)
+            let retained = try await queries.getOldestUntranscribedBatch()
+            XCTAssertEqual(retained?.id, batch.id)
+            XCTAssertEqual(retained?.windowedExcerpt?.text, draftText)
+            XCTAssertEqual(retained?.windowedExcerpt?.rawAttempted, false)
+            XCTAssertEqual(try preparationMetrics(), metrics)
+            let search = try await queries.searchTranscriptions(query: "twelve")
+            XCTAssertTrue(search.isEmpty)
+        }
+        await queries.setPendingTransactionWillCommitForTesting(nil)
+        let current = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: manifest,
+            privacyFence: NativeMutationFence(), isCurrent: { true })
+        let committed = try await queries.completePendingRawBatch(batch, with: [record(batch)], verifiedExcerptMedia: current)
+        XCTAssertTrue(committed)
+        let published = try await queries.searchTranscriptions(query: "twelve")
+        XCTAssertEqual(published.map(\.text), [record(batch).text])
+    }
+
+    func testRevokedExcerptPrivacyAtVersionedCommitKeepsOriginalDraftAndWordingMetadata() async throws {
+        let raw = try await makePending()
+        try await queries.updateBatchOutcome(id: raw.id, text: "The original invoice draft.",
+            transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+        let loaded = try await queries.recordingForRefinement(batchAudioPath: raw.audioPath, inputPass: 1)
+        let original = try XCTUnwrap(loaded)
+        XCTAssertEqual(original.retainedWindowedExcerptID, raw.id)
+        var revised = record(raw)
+        revised.transcriptionPass = 2
+        revised.words = [.init(word: "twelve", start: 2, end: 3, confidence: 0.9)]
+
+        let replacementFence = NativeMutationFence()
+        let replacementReachedCommit = PendingAudioCompletionFlag()
+        let inserted = try await queries.replacePass1RecordsForBatch(batchAudioPath: raw.audioPath, with: [revised],
+            expectedRecording: original, privacyFence: replacementFence, mediaIsCurrent: {
+                replacementReachedCommit.set()
+                replacementFence.invalidate()
+                return true
+            })
+        XCTAssertTrue(replacementReachedCommit.value)
+        XCTAssertTrue(inserted.isEmpty)
+        let search = try await queries.searchTranscriptions(query: "twelve")
+        XCTAssertTrue(search.isEmpty)
+
+        let reviewFence = NativeMutationFence()
+        let reviewReachedCommit = PendingAudioCompletionFlag()
+        let reviewed = try await queries.markWordingReviewed(batchAudioPath: raw.audioPath, expected: original,
+            privacyFence: reviewFence, mediaIsCurrent: {
+                reviewReachedCommit.set()
+                reviewFence.invalidate()
+                return true
+            })
+        XCTAssertTrue(reviewReachedCommit.value)
+        XCTAssertFalse(reviewed)
+        let after = try await queries.recordingForRefinement(batchAudioPath: raw.audioPath, inputPass: 1)
+        XCTAssertEqual(after, original)
+        let retained = try await queries.getContextEntry(id: raw.id)
+        XCTAssertEqual(retained?.qualityFlags, AudioPreparationMetadata.reviewedWindowedExcerpt)
+        let retried = try await queries.replacePass1RecordsForBatch(batchAudioPath: raw.audioPath, with: [revised],
+            expectedRecording: original, privacyFence: NativeMutationFence(), mediaIsCurrent: { true })
+        XCTAssertEqual(retried.count, 1)
+
+        let secondPass = try await queries.recordingForRefinement(batchAudioPath: raw.audioPath, inputPass: 2)
+        let second = try XCTUnwrap(secondPass)
+        XCTAssertNil(second.retainedWindowedExcerptID)
+        let statusFence = NativeMutationFence()
+        let statusReachedCommit = PendingAudioCompletionFlag()
+        let updated = try await queries.markBatchRefinementAttempted(batchAudioPath: raw.audioPath,
+            transcriptionPass: 2, transcriptStatus: "needs_review", qualityFlag: "fixture_review",
+            expectedRecording: second, privacyFence: statusFence, mediaIsCurrent: {
+                statusReachedCommit.set()
+                statusFence.invalidate()
+                return true
+            })
+        XCTAssertTrue(statusReachedCommit.value)
+        XCTAssertEqual(updated, 0)
+        let afterStatus = try await queries.recordingForRefinement(batchAudioPath: raw.audioPath, inputPass: 2)
+        XCTAssertEqual(afterStatus, second)
+    }
+
     func testReadingLineagePublishesCommittedSpeechOffsetsAndFencesOtherStores() async throws {
         let lineage = ConversationAudioLineage()
         queries = AudioTranscriptionQueries(db: connection, conversationLineage: lineage)

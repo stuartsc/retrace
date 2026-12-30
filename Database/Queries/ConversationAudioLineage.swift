@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Shared
 
@@ -10,6 +11,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let identity: LiveAudioSampleIdentity
         var sourceWindows: [Range<Int64>] = []
         var sourceUTF8Lengths: [Int] = []
+        var excerptSignature: HashedAuthenticationCode<SHA256>?
         var excerptGrant: ConversationExcerptGrant?
         var conflicted = false
         var nativeRanges: [Range<Int64>] = []
@@ -17,6 +19,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         var sentences = [Int64: (Int, Range<Int64>, Bool)]()
     }
     private let lock = NSLock()
+    private let key = SymmetricKey(size: .bits256)
     private var byPath = [String: Recording]()
     private var order = [String]()
 
@@ -86,14 +89,48 @@ public final class ConversationAudioLineage: @unchecked Sendable {
     }
 
     func savedExcerpt(_ excerpt: WindowedRecordingExcerpt, manifest: AudioMediaManifest) {
+        let signature = HMAC<SHA256>.authenticationCode(for: Data(excerpt.text.utf8), using: key)
         lock.withLock {
             let path = manifest.relativePath
             guard let existing = byPath[path], existing.manifest == manifest,
                   existing.rawID == excerpt.recording.rawBatchID else { return }
             byPath[path]?.sourceWindows = excerpt.sourceWindows
             byPath[path]?.sourceUTF8Lengths = excerpt.sourceUTF8Lengths
+            byPath[path]?.excerptSignature = signature
             byPath[path]?.excerptGrant = excerpt.conversationGrant
         }
+    }
+
+    /// Only a live publication has the association between each fragment of
+    /// the *exact* saved text and the source samples passed to the recogniser.
+    /// Return enclosing windows relative to the recording, never word times.
+    func excerptWindows(rowID: Int64, manifest: AudioMediaManifest, saved: String) -> [Range<Int64>]? {
+        guard saved.utf8.count <= 4096,
+              let item = lock.withLock({ byPath[manifest.relativePath] }),
+              !item.conflicted, item.rawID == rowID, item.manifest == manifest,
+              item.sentencePass == 0, !item.sourceWindows.isEmpty,
+              item.sourceWindows.count == item.sourceUTF8Lengths.count,
+              item.excerptSignature == HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key)
+        else { return nil }
+        let bytes = Array(saved.utf8)
+        var offset = 0
+        var ranges: [Range<Int64>] = []
+        for (window, length) in zip(item.sourceWindows, item.sourceUTF8Lengths) {
+            if offset > 0 {
+                guard offset < bytes.count, bytes[offset] == 32 else { return nil }
+                offset += 1
+            }
+            let end = offset + length
+            let start = item.identity.startSample
+            guard end <= bytes.count, let phrase = String(bytes: bytes[offset..<end], encoding: .utf8),
+                  window.lowerBound >= start, window.upperBound <= start + item.identity.sampleCount else { return nil }
+            let count = phrase.split(whereSeparator: \.isWhitespace).count
+            guard count > 0, ranges.count + count <= 256 else { return nil }
+            let relative = (window.lowerBound - start)..<(window.upperBound - start)
+            ranges.append(contentsOf: repeatElement(relative, count: count))
+            offset = end
+        }
+        return offset == bytes.count ? ranges : nil
     }
 
     func savedSentences(_ ids: [Int64], _ records: [AudioTranscriptionQueries.TranscriptionBatchRecord]) {

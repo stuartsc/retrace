@@ -7,7 +7,7 @@ import Shared
 public struct TranscriptRevisionQuality: Sendable {
     public enum Stage: String, Sendable { case preview, firstPass, quality, context }
     private enum Reason: String, Sendable {
-        case initial, equivalent, extensionAccepted, correction
+        case initial, equivalent, extensionAccepted, correction, corroboratedCorrection
         case bounds, empty, flagged, confidence, repetition, protectedTerm, loss, unsupported, masking
     }
     public let accept: Bool
@@ -30,6 +30,20 @@ public struct TranscriptRevisionQuality: Sendable {
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "today", "tomorrow",
         "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
         "november", "december"
+    ]
+
+    // These words can also receive content-word tags. Keep common function
+    // words, quantifiers and currency units out of the narrow exception.
+    private static let corroborationProtectedWords: Set<String> = [
+        "about", "above", "across", "along", "among", "around", "atop", "behind", "below", "beside", "beyond",
+        "but", "down", "inside", "like", "near", "next", "off", "onto", "out", "outside", "over", "past",
+        "round", "since", "through", "under", "until", "upon", "up", "via", "well",
+        "and", "for", "from", "into", "than", "that", "the", "then", "this", "with", "within",
+        "can", "could", "might", "must", "shall", "should", "will", "would",
+        "even", "ever", "how", "just", "quite", "still", "too", "very", "when", "where", "yet",
+        "double", "enough", "few", "fewer", "least", "less", "many", "more", "most", "much", "several", "some", "triple",
+        "cent", "dollar", "euro", "euros", "franc", "francs", "pence", "peso", "pesos", "pound", "pounds",
+        "rupee", "rupees", "yen"
     ]
 
     private struct Token {
@@ -222,11 +236,82 @@ public struct TranscriptRevisionQuality: Sendable {
 
     private enum Timing { case ordinary, timedExcerpt, unverifiedExcerpt }
 
+    private static func plainWords(_ text: String, count: Int) -> [Substring]? {
+        let words = text.split(whereSeparator: \.isWhitespace).map { field in
+            // A question and an assertion can carry different instructions.
+            if let last = field.last, ".,".contains(last) { return field.dropLast() }
+            return field
+        }
+        guard words.count == count, words.allSatisfy({ word in
+            !word.isEmpty && word.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) }
+        }) else { return nil }
+        return words
+    }
+
+    /// Sentence punctuation and title case can differ between recognisers.
+    /// Keep acronym and mixed-case spelling distinct. The actual saved text
+    /// and proposed replacement still go through the full protection rules.
+    static func agreementWords(_ full: String) -> String? {
+        guard full.utf8.count <= 4096 else { return nil }
+        let count = full.split(whereSeparator: \.isWhitespace).count
+        guard (6...256).contains(count), let words = plainWords(full, count: count) else { return nil }
+        return words.map { word in
+            word.dropFirst().contains(where: \.isUppercase) ? String(word) : word.lowercased()
+        }.joined(separator: " ")
+    }
+
+    private static func isContentWord(_ word: Substring, in text: String) -> Bool {
+        guard word.count >= 3, word == word.lowercased(),
+              !corroborationProtectedWords.contains(String(word)) else { return false }
+        let tagger = NLTagger(tagSchemes: [.nameTypeOrLexicalClass])
+        func lexicalTag(in text: String, at index: String.Index) -> NLTag? {
+            tagger.string = text
+            tagger.setLanguage(.english, range: text.startIndex..<text.endIndex)
+            return tagger.tag(at: index, unit: .word, scheme: .nameTypeOrLexicalClass).0
+        }
+        let start = word.startIndex
+        let tag = lexicalTag(in: text, at: start)
+        guard tag == .noun || tag == .verb || tag == .adjective || tag == .adverb else { return false }
+
+        // A recogniser can lowercase a name. Preserve likely names even when
+        // the lowercased spelling was classified as an ordinary word.
+        let capitalised = text.replacingCharacters(in: start..<word.index(after: start),
+                                                  with: word.prefix(1).uppercased())
+        let offset = text.distance(from: text.startIndex, to: start)
+        let capitalisedStart = capitalised.index(capitalised.startIndex, offsetBy: offset)
+        guard let capitalisedTag = lexicalTag(in: capitalised, at: capitalisedStart) else { return false }
+        return capitalisedTag != .personalName && capitalisedTag != .placeName && capitalisedTag != .organizationName
+    }
+
+    private static func supportsCorroboratedCorrection(
+        saved: String, candidate: String, wordCount: Int, pairs: [(Int, Int)], confidence: Double?,
+        wordEvidence: [(String, Double?)]
+    ) -> Bool {
+        guard wordCount >= 6, pairs.count == wordCount - 1,
+              pairs.allSatisfy({ $0.0 == $0.1 }),
+              let confidence, (0.90...1).contains(confidence),
+              wordEvidence.count == wordCount,
+              wordEvidence.allSatisfy({ $0.0.split(whereSeparator: \.isWhitespace).count == 1 }),
+              let old = plainWords(saved, count: wordCount), let new = plainWords(candidate, count: wordCount),
+              let index = old.indices.first(where: { old[$0] != new[$0] }), index > 0,
+              pairs.allSatisfy({ old[$0.0] == new[$0.1] }) else { return false }
+
+        let minimum = wordCount <= 7 ? 0.85 : 0.95
+        guard wordCount <= 7 || index == wordCount - 1,
+              let replacementScore = wordEvidence[index].1, (minimum...1).contains(replacementScore),
+              !old.indices.contains(where: { other in
+                  other != index && (old[other].lowercased() == old[index] || old[other].lowercased() == new[index])
+              }) else { return false }
+        return isContentWord(old[index], in: saved) && isContentWord(new[index], in: candidate)
+    }
+
     /// The caller supplies the decoded duration only for a verified original
-    /// whose current text is an explicitly incomplete windowed excerpt.
+    /// whose current text is an explicitly incomplete windowed excerpt. The
+    /// corroboration flag attests that independent unprompted full readings
+    /// agree on this candidate and were made from that same original.
     static func evaluateRecording(stage: Stage, saved: String, candidate: String,
                                   result: DetailedTranscriptionResult, candidateIsClean: Bool,
-                                  verifiedExcerptDuration: Double?) -> Self {
+                                  verifiedExcerptDuration: Double?, corroboratedFullReading: Bool = false) -> Self {
         func hasCompleteTiming() -> Bool {
             guard let duration = verifiedExcerptDuration, duration.isFinite, duration > 0,
                   result.wordTimingCoverage == .complete, (1...256).contains(result.words.count),
@@ -245,12 +330,13 @@ public struct TranscriptRevisionQuality: Sendable {
                         candidateIsClean: candidateIsClean,
                         wordEvidence: result.words.map { ($0.word, $0.confidence) },
                         timing: verifiedExcerptDuration == nil ? .ordinary :
-                            (hasCompleteTiming() ? .timedExcerpt : .unverifiedExcerpt))
+                            (hasCompleteTiming() ? .timedExcerpt : .unverifiedExcerpt),
+                        corroboratedFullReading: corroboratedFullReading && result.language == "en")
     }
 
     private static func evaluate(stage: Stage, saved: String, candidate: String, confidence: Double?,
                                  candidateIsClean: Bool, wordEvidence: [(String, Double?)],
-                                 timing: Timing) -> Self {
+                                 timing: Timing, corroboratedFullReading: Bool = false) -> Self {
         var oldCount = 0, newCount = 0, matched = 0
         let score = confidence.flatMap { (0...1).contains($0) ? Int(($0 * 100).rounded()) : nil }
         func verdict(_ accept: Bool, _ reason: Reason) -> Self {
@@ -325,6 +411,11 @@ public struct TranscriptRevisionQuality: Sendable {
                critical.contains(new[index].value) || isNegativeContraction(new[index].value) {
                 return verdict(false, .protectedTerm)
             }
+        }
+        if corroboratedFullReading, stage == .quality, timing == .timedExcerpt, oldCount == newCount,
+           supportsCorroboratedCorrection(saved: saved, candidate: candidate, wordCount: oldCount, pairs: pairs,
+                                          confidence: confidence, wordEvidence: wordEvidence) {
+            return verdict(true, .corroboratedCorrection)
         }
         guard first.0 == 0, last.0 == oldCount - 1 else { return verdict(false, .loss) }
         // An unanchored rewrite or an omission followed by unrelated additions cannot

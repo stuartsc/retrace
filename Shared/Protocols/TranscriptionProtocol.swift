@@ -75,19 +75,28 @@ public enum TranscriptionWordTimingCoverage: String, Sendable {
     }
 }
 
+/// Provenance from the loaded recogniser. Paths and user-editable model
+/// preferences cannot establish that two readings used different models.
+public enum WhisperModelArchitecture: Sendable {
+    case small, largeV3Turbo
+}
+
 public struct DetailedTranscriptionResult: Sendable {
     public let text: String
     public let words: [TranscriptionWord]
     public let language: String?
     public let duration: Double?
     public let wordTimingCoverage: TranscriptionWordTimingCoverage
+    public let whisperArchitecture: WhisperModelArchitecture?
 
     public init(text: String, words: [TranscriptionWord], language: String? = nil, duration: Double? = nil,
-                wordTimingCoverage: TranscriptionWordTimingCoverage? = nil) {
+                wordTimingCoverage: TranscriptionWordTimingCoverage? = nil,
+                whisperArchitecture: WhisperModelArchitecture? = nil) {
         self.text = text
         self.words = words
         self.language = language
         self.duration = duration
         self.wordTimingCoverage = wordTimingCoverage ?? (words.isEmpty ? .unavailable : .complete)
+        self.whisperArchitecture = whisperArchitecture
     }
 }

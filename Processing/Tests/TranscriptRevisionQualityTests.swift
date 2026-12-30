@@ -184,6 +184,104 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
         )
     }
 
+    func testCorroborationAdmitsOnlySupportedShortOrFinalContentWordCorrections() {
+        let short = ("The painter carried supplies towards camp", "The painter carried canvases towards camp")
+        let misspelling = ("The painter carried suplys towards camp", short.0)
+        let seven = ("The worker packed the green blankets carefully", "The worker packed the green jackets carefully")
+        XCTAssertFalse(corroboratedVerdict(seven.0 + "?", seven.1 + ".").accept)
+        XCTAssertFalse(corroboratedVerdict(seven.0, seven.1 + "?").accept)
+        let final = ("The old maple tree branches sheltered several finches",
+                     "The old maple tree branches sheltered several sparrows")
+
+        for (saved, candidate, changedIndex, replacementScore) in [
+            (short.0, short.1, 3, 0.85), (misspelling.0, misspelling.1, 3, 0.85),
+            (seven.0, seven.1, 5, 0.85), (final.0, final.1, 7, 0.95)
+        ] {
+            let verdict = corroboratedVerdict(saved, candidate, replacement: (changedIndex, replacementScore))
+            XCTAssertTrue(verdict.accept, verdict.diagnostic)
+            XCTAssertTrue(verdict.diagnostic.contains("reason=corroboratedCorrection"), verdict.diagnostic)
+            XCTAssertFalse(corroboratedVerdict(saved, candidate, proof: false).accept)
+            XCTAssertFalse(corroboratedVerdict(saved, candidate,
+                replacement: (changedIndex, replacementScore - 0.001)).accept)
+        }
+
+        XCTAssertFalse(corroboratedVerdict(short.0, short.1, anchorScore: 0.90, replacement: (3, 0.89)).accept)
+        XCTAssertFalse(corroboratedVerdict(final.0, final.1, anchorScore: 0.89, replacement: (7, 0.95)).accept)
+
+        let ordinary = corroboratedVerdict("The quiet worker packed the green blankets carefully",
+                                           "The quiet worker packed the green jackets carefully")
+        XCTAssertTrue(ordinary.accept)
+        XCTAssertTrue(ordinary.diagnostic.contains("reason=correction"), ordinary.diagnostic)
+    }
+
+    func testCorroborationCannotReplaceCleanEnglishQualityStageOrCompleteExcerptTiming() {
+        let saved = "The painter carried supplies towards camp"
+        let candidate = "The painter carried canvases towards camp"
+        for stage in [TranscriptRevisionQuality.Stage.preview, .firstPass, .context] {
+            XCTAssertFalse(corroboratedVerdict(saved, candidate, stage: stage).accept)
+        }
+        XCTAssertFalse(corroboratedVerdict(saved, candidate, duration: nil).accept)
+        XCTAssertFalse(corroboratedVerdict(saved, candidate, duration: 0.25).accept)
+        XCTAssertFalse(corroboratedVerdict(saved, candidate, coverage: .partial).accept)
+        XCTAssertFalse(corroboratedVerdict(saved, candidate, overlappingTimes: true).accept)
+        XCTAssertFalse(corroboratedVerdict(saved, candidate, groupWords: true).accept)
+        XCTAssertFalse(corroboratedVerdict(saved, candidate, language: nil).accept)
+        XCTAssertFalse(corroboratedVerdict(saved, candidate, language: "fr").accept)
+        XCTAssertFalse(corroboratedVerdict(saved, candidate, clean: false).accept)
+    }
+
+    func testCorroborationKeepsCriticalWordsAndAmbiguousEditsProtected() {
+        let changes = [
+            ("The painter carried all supplies home", "The painter carried some supplies home"),
+            ("The painter arrived without supplies yesterday", "The painter arrived carrying supplies yesterday"),
+            ("The painter carried supplies for camp", "The painter carried supplies from camp"),
+            ("The painter handed Marie supplies yesterday", "The painter handed Julie supplies yesterday"),
+            ("The painter handed marie supplies yesterday", "The painter handed julie supplies yesterday"),
+            ("The US painter carried supplies home", "The us painter carried paintings home"),
+            ("The painter carried blue boxes home", "The painter carried red boxes Home"),
+            ("The painter carried eleven samples home", "The painter carried twelve samples home"),
+            ("The painter charged several euros yesterday", "The painter charged several pounds yesterday"),
+            ("The painter watched robins near finches", "The painter watched robins near robins"),
+            ("The painter carried fresh supplies home", "The painter carried supplies fresh home"),
+            ("The painter carried fresh supplies home", "The painter carried supplies home"),
+            ("robins gathered beside the garden shed", "finches gathered beside the garden shed"),
+            ("The coach mentioned ox handling yesterday", "The coach mentioned cow handling yesterday"),
+            ("The painter carried supplies home", "The painter carried canvases home")
+        ]
+        for (saved, candidate) in changes {
+            let verdict = corroboratedVerdict(saved, candidate)
+            XCTAssertFalse(verdict.accept, "\(saved) → \(candidate): \(verdict.diagnostic)")
+        }
+
+        let extensionVerdict = corroboratedVerdict("The painter carried supplies towards camp",
+                                                  "The painter carried supplies towards camp quietly")
+        XCTAssertTrue(extensionVerdict.accept)
+        XCTAssertTrue(extensionVerdict.diagnostic.contains("reason=extensionAccepted"), extensionVerdict.diagnostic)
+    }
+
+    private func corroboratedVerdict(
+        _ saved: String, _ candidate: String, proof: Bool = true, stage: TranscriptRevisionQuality.Stage = .quality,
+        duration: Double? = 4, coverage: TranscriptionWordTimingCoverage = .complete,
+        overlappingTimes: Bool = false, groupWords: Bool = false, language: String? = "en", clean: Bool = true,
+        anchorScore: Double = 0.96, replacement: (index: Int, score: Double)? = nil
+    ) -> TranscriptRevisionQuality {
+        var spoken = candidate.split(whereSeparator: \.isWhitespace).map(String.init)
+        if groupWords {
+            let firstWords = spoken.prefix(2).joined(separator: " ")
+            spoken.replaceSubrange(0..<2, with: [firstWords])
+        }
+        let words = spoken.enumerated().map { index, word in
+            let start = overlappingTimes ? 0 : Double(index) * 0.2
+            let score = replacement.flatMap { $0.index == index ? $0.score : nil } ?? anchorScore
+            return TranscriptionWord(word: word, start: start, end: start + 0.18, confidence: score)
+        }
+        let result = DetailedTranscriptionResult(text: candidate, words: words, language: language,
+                                                 wordTimingCoverage: coverage)
+        return TranscriptRevisionQuality.evaluateRecording(
+            stage: stage, saved: saved, candidate: candidate, result: result, candidateIsClean: clean,
+            verifiedExcerptDuration: duration, corroboratedFullReading: proof)
+    }
+
     private func assertKept(_ saved: String, _ candidate: String, file: StaticString = #filePath, line: UInt = #line) {
         assertRevision(saved, candidate, accept: false, file: file, line: line)
     }
