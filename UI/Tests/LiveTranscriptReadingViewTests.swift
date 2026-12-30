@@ -17,8 +17,10 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         try await db.initialize()
         let connection = await db.getConnection()
         let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
-        let now = Date().addingTimeInterval(-180)
-        let previousDay = now.addingTimeInterval(-86_400)
+        // Keep the passages together on one local day, even when tests run at midnight.
+        let calendar = Calendar(identifier: .gregorian)
+        let now = try XCTUnwrap(calendar.date(from: .init(year: 2025, month: 11, day: 18, hour: 12)))
+        let previousDay = try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: now))
         let prior = try await queries.insertTranscription(sessionID: nil, text: "The ferry leaves from the west pier.",
             startTime: previousDay, endTime: previousDay.addingTimeInterval(10), source: .system,
             confidence: nil, words: [], audioPath: "audio/earlier.m4a", transcriptionPass: 2)
@@ -101,7 +103,25 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         try await surface.wait("the previous day has retained its own playback action") {
             surface.hasControl("live-play-recording:system:\(prior)")
         }
+        let expectedIDs = model.conversationReading.rows(live: []).map(\.id)
+        let settled = try await surface.settledConversationLayout(expectedIDs: expectedIDs)
         try surface.exportIfRequested("conversation-across-quiet-day.png")
+        let layout = try XCTUnwrap(settled.layout, "The expanded conversation has no native geometry")
+        let diagnostics = "Expected IDs: \(expectedIDs). Equal samples: \(settled.samples). \(layout.diagnostics)"
+        XCTAssertEqual(settled.samples, 3, diagnostics)
+        XCTAssertEqual(expectedIDs.count, 11, diagnostics)
+        // At this width, the eleven short passages, their headings and the footer
+        // fit within 760 points. A stale document height cannot decide this check.
+        XCTAssertGreaterThanOrEqual(layout.clipBounds.height, 760, diagnostics)
+        XCTAssertEqual(layout.rows.map(\.id), expectedIDs, diagnostics)
+        XCTAssertEqual(layout.firstVisibleID, expectedIDs.first, diagnostics)
+        XCTAssertTrue(layout.rows.allSatisfy { layout.clipBounds.insetBy(dx: -1, dy: -1).contains($0.clipFrame) },
+                      diagnostics)
+        if let visibleOffset = layout.firstVisibleOffset {
+            XCTAssertEqual(visibleOffset, 16, accuracy: 1, diagnostics)
+        } else {
+            XCTFail("The expanded conversation has no visible passage. \(diagnostics)")
+        }
         try surface.trigger("live-return-to-live", in: window)
         try await surface.wait("the reader can resume following speech") { model.followingLive && model.canLoadEarlierConversation }
         model.setActive(false)
@@ -851,6 +871,61 @@ struct ReadingSurface {
         LiveContextNativeViewTests.nativeDescendants(host)
             .compactMap { $0 as? LiveContextTranscriptRowIdentity.MarkerView }
             .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty }.map(\.rowID)
+    }
+
+    struct ConversationLayout: Equatable {
+        struct Row: Equatable {
+            let id: String
+            let documentFrame: NSRect
+            let clipFrame: NSRect
+        }
+
+        let rows: [Row]
+        let clipBounds: NSRect
+        let documentBounds: NSRect
+        let documentVisibleRect: NSRect
+        let firstVisibleID: String?
+        let firstVisibleOffset: CGFloat?
+
+        var diagnostics: String {
+            let frames = rows.map { "\($0.id): document \($0.documentFrame), clip \($0.clipFrame)" }
+            return "Clip: \(clipBounds). Document: \(documentBounds). Visible: \(documentVisibleRect). " +
+                "First visible: \(firstVisibleID ?? "none"), offset: \(String(describing: firstVisibleOffset)). Rows: \(frames)"
+        }
+    }
+
+    private func conversationLayout() -> ConversationLayout? {
+        guard let scroll = transcriptScroll, let document = scroll.documentView,
+              let rendered = NativeLiveTranscriptGeometry.renderedRows(in: scroll) else { return nil }
+        let clip = scroll.contentView
+        let visible = scroll.documentVisibleRect
+        let anchor = NativeLiveTranscriptGeometry.anchor(in: scroll, expectedIDs: rendered.map(\.id))
+        let rows = rendered.map {
+            ConversationLayout.Row(id: $0.id, documentFrame: $0.frame, clipFrame: clip.convert($0.frame, from: document))
+        }
+        return .init(rows: rows, clipBounds: clip.bounds, documentBounds: document.bounds,
+                     documentVisibleRect: visible, firstVisibleID: anchor?.itemID, firstVisibleOffset: anchor?.offsetY)
+    }
+
+    func settledConversationLayout(expectedIDs: [String]) async throws -> (layout: ConversationLayout?, samples: Int) {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        var latest: ConversationLayout?
+        var samples = 0
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            let current = conversationLayout()
+            if let current {
+                let resized = current.clipBounds.height >= 760 && current.rows.map(\.id) == expectedIDs
+                samples = resized ? (current == latest ? samples + 1 : 1) : 0
+                latest = current
+                if samples == 3 { break }
+            } else {
+                samples = 0
+            }
+            try await Task.sleep(for: .milliseconds(40))
+        } while ContinuousClock.now < deadline
+        return (latest, samples)
     }
 
     func wait(_ description: String, diagnostics: () -> String = { "" }, until condition: () -> Bool) async throws {

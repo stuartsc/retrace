@@ -14,7 +14,15 @@ public struct TranscriptRevisionQuality: Sendable {
     public let measurement: String
     public var diagnostic: String { "\(measurement) gate=\(accept ? "eligible" : "keep")" }
 
-    private static let critical: Set<String> = [
+    // Preserve the existing stricter rules for dates and future commitments.
+    // Previously unguarded "yesterday" and "tonight" may still be recovered
+    // at the outside of a partial, but never substituted inside it.
+    private static let recoverableDays: Set<String> = ["yesterday", "tonight"]
+    private static let relativeDays = recoverableDays.union(["today", "tomorrow"])
+    private static let days = relativeDays.union([
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
+    ])
+    private static let critical: Set<String> = Set([
         "yes", "no", "not", "without", "never", "neither", "nor", "none", "nothing", "cannot",
         "dont", "doesnt", "didnt", "cant", "couldnt", "wont", "wouldnt", "shouldnt", "isnt", "arent",
         "wasnt", "werent", "hasnt", "havent", "hadnt", "mustnt", "unless", "except", "only",
@@ -27,10 +35,9 @@ public struct TranscriptRevisionQuality: Sendable {
         "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
         "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand",
         "million", "billion", "trillion", "plus", "minus", "percent", "dollars", "cents", "am", "pm",
-        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "today", "tomorrow",
         "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
         "november", "december"
-    ]
+    ]).union(days)
 
     // These words can also receive content-word tags. Keep common function
     // words, quantifiers and currency units out of the narrow exception.
@@ -398,14 +405,31 @@ public struct TranscriptRevisionQuality: Sendable {
         // A partial preview can sit inside a longer recording. Compare only the common
         // span for extra identifiers, but never treat a prepended negation as harmless.
         let excerpt = stage == .firstPass || stage == .preview
+        // Check the tail itself even when an opening word was also recovered.
+        // Hold an isolated change of day until there is a continuation. A
+        // separate question or answer can legitimately consist of just a day.
+        if excerpt, matched == oldCount, last.1 == newCount - 2,
+           let previous = old.last?.value, let addition = new.last?.value,
+           relativeDays.contains(previous), relativeDays.contains(addition), previous != addition {
+            let end = candidate.split(whereSeparator: \.isWhitespace).suffix(2)
+            let question = end.first?.last == "?" ||
+                (end.first?.last == "." && end.last?.last == "?")
+            if !question { return verdict(false, .protectedTerm) }
+        }
         let unchanged = Set(pairs.map { $0.1 })
         let retained = Set(pairs.map { $0.0 })
         guard unmatchedProtectedTerms(old, in: saved, matched: retained).isEmpty else {
             return verdict(false, .protectedTerm)
         }
         let recoveringPrefix = !excerpt && (excerptStart ?? 0) > 0
+        // Allow one unopposed day outside the intact words of a partial.
+        // Later passes must still prove unique placement, complete timing
+        // and strong evidence for every word of the longer reading below.
+        let oneDay = new.lazy.filter { days.contains($0.value) }.prefix(2).count == 1
         for index in unmatchedProtectedTerms(new, in: candidate, matched: unchanged,
                                              recoveringPrefix: recoveringPrefix) {
+            if (excerpt || excerptStart != nil), oneDay, recoverableDays.contains(new[index].value),
+               index < first.1 || index > last.1 { continue }
             guard excerpt, index > last.1 || index < first.1 else { return verdict(false, .protectedTerm) }
             if index < first.1, first.1 - index <= 2,
                critical.contains(new[index].value) || isNegativeContraction(new[index].value) {
