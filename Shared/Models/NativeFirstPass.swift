@@ -32,12 +32,17 @@ public struct NativeFirstPassText: Sendable {
     public let batch: NativeFirstPassBatch
     public let text: String
     public let recognisedRanges: [Range<Int64>]
+    /// Complete mixed native results. Match these by exact bounds only, since
+    /// the interval can also include sound labels between the spoken runs.
+    public let nativeUpdateRanges: [Range<Int64>]
     /// Ephemeral permission for this exact draft, checked again at the SQLite
     /// commit boundary. Never persist this grant or infer it from media on disk.
     public private(set) var publicationGrant: NativeFirstPassGrant?
     public var publicationFence: NativeMutationFence? { publicationGrant?.fence }
-    public init(batch: NativeFirstPassBatch, text: String, recognisedRanges: [Range<Int64>] = []) {
+    public init(batch: NativeFirstPassBatch, text: String, recognisedRanges: [Range<Int64>] = [],
+                nativeUpdateRanges: [Range<Int64>] = []) {
         self.batch = batch; self.text = text; self.recognisedRanges = recognisedRanges
+        self.nativeUpdateRanges = nativeUpdateRanges
     }
 
     public func admitted(by fence: NativeMutationFence, until deadline: ContinuousClock.Instant? = nil) -> Self {

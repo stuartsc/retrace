@@ -56,10 +56,48 @@ final class NativeFirstPassCoverageTests: XCTestCase {
             continuityID: source.continuityID, throughSample: 16_000))
         let result = try XCTUnwrap(ledger.result(for: batch))
         XCTAssertEqual(result.text, "Keep these words [music] go go")
-        XCTAssertEqual(result.recognisedRanges, [0..<2_000, 2_000..<4_000, 12_000..<15_000])
+        XCTAssertEqual(result.recognisedRanges, [0..<2_000, 2_000..<4_000])
+        XCTAssertEqual(result.nativeUpdateRanges, [12_000..<15_000])
         XCTAssertThrowsError(try record("[music]", 0..<2_000, final: true),
                              "A changed result after acknowledged coverage still invalidates the ledger")
         XCTAssertNil(ledger.result(for: batch))
+    }
+
+    func testMissingLabelTimingDoesNotProveThatAWholeUpdateIsSpeech() throws {
+        let source = identity()
+        var ledger = NativeFirstPassCoverage()
+        try ledger.receive(.update(.init(source: source, startSample: 0, endSample: 16_000,
+            text: "(music) go", tokens: [
+                .init(text: "go", startSample: 8_000, endSample: 16_000, hasStartBoundary: true, hasEndBoundary: true)
+            ], isFinal: true)))
+        try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000))
+        let result = try XCTUnwrap(ledger.result(for: proof(source)))
+        XCTAssertEqual(result.text, "(music) go")
+        XCTAssertTrue(result.recognisedRanges.isEmpty)
+        XCTAssertEqual(result.nativeUpdateRanges, [0..<16_000])
+        let cut = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: source.continuityID,
+            startSample: 0, sampleCount: 8_000, sampleRate: 16_000, approximateOrigin: source.approximateOrigin)
+        XCTAssertNil(ledger.result(for: try proof(cut)))
+    }
+
+    func testTooManyTimedRunsStillRetainTheCompleteMixedResult() throws {
+        let source = identity()
+        var ledger = NativeFirstPassCoverage()
+        var runs = [VoiceTimedToken(text: "[music] ", startSample: 0, endSample: 3_100, hasStartBoundary: true, hasEndBoundary: true)]
+        for i in 0..<129 {
+            let start = 3_100 + 100 * Int64(i)
+            runs.append(.init(text: "go ", startSample: start, endSample: start + 100, hasStartBoundary: true, hasEndBoundary: true))
+        }
+        let text = runs.map(\.text).joined()
+        try ledger.receive(.update(.init(source: source, startSample: 0, endSample: 16_000,
+            text: text, tokens: runs, isFinal: true)))
+        try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000))
+        let result = try XCTUnwrap(ledger.result(for: proof(source)))
+        XCTAssertEqual(result.text, text.trimmingCharacters(in: .whitespaces))
+        XCTAssertTrue(result.recognisedRanges.isEmpty)
+        XCTAssertEqual(result.nativeUpdateRanges, [0..<16_000])
     }
 
     func testCrossingBatchEdgesRequireCompleteExactTokens() throws {
@@ -103,10 +141,73 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         let cue = try XCTUnwrap(ledger.result(for: batch(0, 8_000)))
         XCTAssertEqual(cue.text, "")
         XCTAssertTrue(cue.recognisedRanges.isEmpty)
+        for part in [0, 4_000] {
+            let half = try XCTUnwrap(ledger.result(for: batch(Int64(part), 4_000)))
+            XCTAssertEqual(half.text, "", "A timed run can be only half of a sound label")
+            XCTAssertTrue(half.recognisedRanges.isEmpty)
+        }
+        let tail = try XCTUnwrap(ledger.result(for: batch(4_000, 8_000)))
+        XCTAssertEqual(tail.text, "go")
+        XCTAssertEqual(tail.recognisedRanges, [8_000..<12_000])
+        let mixed = try XCTUnwrap(ledger.result(for: batch(0, 12_000)))
+        XCTAssertEqual(mixed.text, "[music] go")
+        XCTAssertEqual(mixed.recognisedRanges, [8_000..<12_000])
+        XCTAssertTrue(mixed.nativeUpdateRanges.isEmpty, "A subset cannot retire the entire live update")
+        let whole = try XCTUnwrap(ledger.result(for: batch(0, 16_000)))
+        XCTAssertEqual(whole.text, "[music] go go")
+        XCTAssertEqual(whole.recognisedRanges, [8_000..<12_000, 12_000..<16_000])
+        XCTAssertEqual(whole.nativeUpdateRanges, [0..<16_000])
         let words = try XCTUnwrap(ledger.result(for: batch(8_000, 8_000)))
         XCTAssertEqual(words.text, "go go")
         XCTAssertEqual(words.recognisedRanges, [8_000..<12_000, 12_000..<16_000])
         XCTAssertNil(ledger.result(for: try batch(10_000, 6_000)), "A cut word still needs a fresh read")
+    }
+
+    func testSpokenBracketedTermsRemainIntactBesideASplitCue() throws {
+        let source = identity()
+        var ledger = NativeFirstPassCoverage()
+        try ledger.receive(.update(.init(source: source, startSample: 0, endSample: 16_000,
+            text: "Café [NSW] (water running) again", tokens: [
+                .init(text: "Café [NSW] ", startSample: 0, endSample: 4_000, hasStartBoundary: true, hasEndBoundary: true),
+                .init(text: "(water ", startSample: 4_000, endSample: 8_000, hasStartBoundary: true, hasEndBoundary: true),
+                .init(text: "running) ", startSample: 8_000, endSample: 12_000, hasStartBoundary: true, hasEndBoundary: true),
+                .init(text: "again", startSample: 12_000, endSample: 16_000, hasStartBoundary: true, hasEndBoundary: true)
+            ], isFinal: true)))
+        try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000))
+        let first = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: source.continuityID,
+            startSample: 0, sampleCount: 8_000, sampleRate: 16_000, approximateOrigin: source.approximateOrigin)
+        let result = try XCTUnwrap(ledger.result(for: proof(first)))
+        XCTAssertEqual(result.text, "Café [NSW]")
+        XCTAssertEqual(result.recognisedRanges, [0..<4_000])
+    }
+
+    func testWordSharingATimedRunWithALabelKeepsItsEnclosingAudio() throws {
+        let source = identity()
+        var ledger = NativeFirstPassCoverage()
+        try ledger.receive(.update(.init(source: source, startSample: 0, endSample: 16_000,
+            text: "[music] go [music] (silence) now", tokens: [
+                .init(text: "[mu", startSample: 0, endSample: 4_000, hasStartBoundary: true, hasEndBoundary: true),
+                .init(text: "sic] go ", startSample: 4_000, endSample: 8_000, hasStartBoundary: true, hasEndBoundary: true),
+                .init(text: "[music] (silence) ", startSample: 8_000, endSample: 12_000, hasStartBoundary: true, hasEndBoundary: true),
+                .init(text: "now", startSample: 12_000, endSample: 16_000, hasStartBoundary: true, hasEndBoundary: true)
+            ], isFinal: true)))
+        try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000))
+        func cut(_ start: Int64) throws -> NativeFirstPassText {
+            let slice = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration,
+                continuityID: source.continuityID, startSample: start, sampleCount: 4_000,
+                sampleRate: 16_000, approximateOrigin: source.approximateOrigin)
+            return try XCTUnwrap(ledger.result(for: proof(slice)))
+        }
+        let spoken = try cut(4_000)
+        XCTAssertEqual(spoken.text, "go")
+        XCTAssertEqual(spoken.recognisedRanges, [4_000..<8_000])
+        XCTAssertTrue(try cut(8_000).text.isEmpty)
+        XCTAssertTrue(try cut(8_000).recognisedRanges.isEmpty)
+        let whole = try XCTUnwrap(ledger.result(for: proof(source)))
+        XCTAssertEqual(whole.recognisedRanges, [4_000..<8_000, 12_000..<16_000])
+        XCTAssertEqual(whole.nativeUpdateRanges, [0..<16_000])
     }
 
     func testProofRetainsTrackAndRejectsUnmappedOrPartialCoverage() throws {

@@ -1726,13 +1726,15 @@ public actor AudioProcessingManager {
         try await updatePendingOutcome(persisted, text: result.text, transcriptStatus: "needs_repair",
             detectedLanguage: nil, audioVariant: AudioEnhancementVariant.raw.rawValue,
             qualityFlags: AudioPreparationMetadata.nativeFirstPassPending + "," + AudioPreparationMetadata.firstPassRepairPending,
-            nativeSpeechRanges: result.recognisedRanges, nativePublicationGrant: result.publicationGrant)
+            nativeSpeechRanges: result.recognisedRanges, nativeUpdateRanges: result.nativeUpdateRanges,
+            nativePublicationGrant: result.publicationGrant)
         return true
     }
 
     private func updatePendingOutcome(_ persisted: PersistedAudioBatch, text: String,
         transcriptStatus: String, detectedLanguage: String?, audioVariant: String, qualityFlags: String?,
-        nativeSpeechRanges: [Range<Int64>] = [], nativePublicationGrant: NativeFirstPassGrant? = nil) async throws {
+        nativeSpeechRanges: [Range<Int64>] = [], nativeUpdateRanges: [Range<Int64>] = [],
+        nativePublicationGrant: NativeFirstPassGrant? = nil) async throws {
         try BackgroundProcessingContext.checkCancellation()
         guard let pending = persisted.pendingRecord, let queries = transcriptionQueries else { return }
         guard try await queries.updatePendingRawBatchOutcome(pending, text: text,
@@ -1740,7 +1742,7 @@ public actor AudioProcessingManager {
             audioVariant: audioVariant, qualityFlags: qualityFlags,
             cancellation: BackgroundProcessingContext.permit?.cancellation,
             verifiedExcerptMedia: persisted.verifiedQualityMedia, nativeSpeechRanges: nativeSpeechRanges,
-            nativePublicationGrant: nativePublicationGrant) else {
+            nativeUpdateRanges: nativeUpdateRanges, nativePublicationGrant: nativePublicationGrant) else {
             throw PendingAudioCompletionError.staleRow
         }
         // An uncertain but retained first pass is still evidence. Later repair may improve it.

@@ -180,6 +180,52 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertTrue(lineage.anchors(for: latest.entries, storeID: store).isEmpty, "Conflicting media registration fails closed")
     }
 
+    func testNativePendingOverlapKeepsUpdateAndSpeechRangesSeparate() async throws {
+        let lineage = ConversationAudioLineage()
+        queries = AudioTranscriptionQueries(db: connection, conversationLineage: lineage)
+        let batch = try await makePending()
+        let store = try await database.activityStoreID()
+        let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 77,
+            sampleCount: 160_000, sampleRate: 16_000, approximateOrigin: batch.startTime)
+        let manifest = AudioMediaManifest(nativeStoreID: store, source: batch.source, relativePath: batch.audioPath,
+            sha256: String(repeating: "a", count: 64), frameCount: identity.sampleCount,
+            sourceRanges: [.init(source: identity, batchStartSample: 0)])
+        lineage.register(manifest, rawID: batch.id)
+        let speech: [Range<Int64>] = [7_277..<12_077, 24_077..<31_277]
+        let updates: [Range<Int64>] = [4_077..<19_277, 22_477..<38_477]
+        let flags = AudioPreparationMetadata.nativeFirstPassPending + "," + AudioPreparationMetadata.firstPassRepairPending
+        let committed = try await queries.updatePendingRawBatchOutcome(batch, text: "Please keep both sentences.",
+            transcriptStatus: "needs_repair", detectedLanguage: nil, audioVariant: "raw", qualityFlags: flags,
+            nativeSpeechRanges: speech, nativeUpdateRanges: updates)
+        XCTAssertTrue(committed)
+        let saved = try await queries.getContextEntry(id: batch.id)
+        let draft = try XCTUnwrap(saved)
+        let replay = try await queries.updatePendingRawBatchOutcome(batch, text: draft.text,
+            transcriptStatus: "needs_repair", detectedLanguage: nil, audioVariant: "raw", qualityFlags: flags,
+            nativeSpeechRanges: speech, nativeUpdateRanges: [1_077..<1_677])
+        XCTAssertFalse(replay)
+        let anchor = try XCTUnwrap(lineage.anchors(for: [draft], storeID: store)[batch.id])
+        XCTAssertEqual(anchor.recognisedRanges, speech)
+        XCTAssertEqual(anchor.nativeUpdateRanges, updates)
+
+        try await queries.updateBatchOutcome(id: batch.id, text: "Edited wording.",
+            transcriptStatus: "needs_repair", detectedLanguage: nil, audioVariant: "raw", qualityFlags: flags)
+        let edited = try await queries.getContextEntry(id: batch.id)
+        let editedDraft = try XCTUnwrap(edited)
+        let editedAnchor = try XCTUnwrap(lineage.anchors(for: [editedDraft], storeID: store)[batch.id])
+        XCTAssertTrue(editedAnchor.nativeUpdateRanges.isEmpty)
+
+        let selected = try await queries.getOldestUntranscribedBatch()
+        let repair = try XCTUnwrap(selected)
+        let completed = try await queries.completePendingRawBatch(repair, with: [record(repair)])
+        XCTAssertTrue(completed)
+        let page = try await queries.getContextPage(from: batch.startTime, to: batch.endTime, limit: 10)
+        let sentence = try XCTUnwrap(page.entries.first)
+        let sentenceAnchor = try XCTUnwrap(lineage.anchors(for: [sentence], storeID: store)[sentence.id])
+        XCTAssertTrue(sentenceAnchor.nativeUpdateRanges.isEmpty)
+        XCTAssertNil(lineage.anchors(for: [draft], storeID: store)[draft.id])
+    }
+
     func testDeletionDuringInferenceCannotResurrectAudio() async throws {
         let pending = try await makePending()
         try await queries.deleteTranscription(id: pending.id)

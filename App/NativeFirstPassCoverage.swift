@@ -50,33 +50,104 @@ struct NativeFirstPassCoverage {
         guard let source, sameSource(source, request), start >= lowerBound, end <= finalizedThrough else { return nil }
         var pieces: [String] = []
         var recognisedRanges: [Range<Int64>] = []
+        var nativeUpdates: [Range<Int64>] = []
         for span in spans where span.startSample < end && span.endSample > start {
             // Keep decoder events in the ledger for exact replay checks. Only
             // spoken text can contribute words or coverage to a saved draft.
             guard TranscriptDisplayText.spokenWords(span.text) != nil else { continue }
-            if span.startSample >= start && span.endSample <= end {
+            let whole = span.startSample >= start && span.endSample <= end
+            let cues = Self.soundLabels(in: span.text)
+            if whole && cues.isEmpty {
                 pieces.append(span.text)
                 recognisedRanges.append(span.startSample..<span.endSample)
-            } else {
-                // Cross-window text is usable only when the native token runs
-                // account for all its text and no token is cut at either edge.
-                guard !span.tokens.isEmpty, span.tokens.map(\.text).joined() == span.text,
-                      span.tokens.allSatisfy({ $0.hasStartBoundary && $0.hasEndBoundary &&
-                          $0.startSample >= span.startSample && $0.endSample <= span.endSample && $0.endSample > $0.startSample }) else { return nil }
-                let runs = span.tokens.filter { $0.startSample < end && $0.endSample > start }
-                guard runs.allSatisfy({ $0.startSample >= start && $0.endSample <= end }) else { return nil }
-                // A mixed hypothesis can contain only a sound label on this
-                // side of the cut. Reassemble it before classifying the slice.
-                guard let words = TranscriptDisplayText.spokenWords(runs.map(\.text).joined()) else { continue }
+            } else if Self.hasExactTiming(span) {
+                guard let slice = Self.timedSlice(span, samples: start..<end, cues: cues) else { return nil }
+                guard let words = slice.text else { continue }
                 pieces.append(words)
-                for token in runs where TranscriptDisplayText.spokenWords(token.text) != nil {
-                    recognisedRanges.append(token.startSample..<token.endSample)
-                }
+                if whole { nativeUpdates.append(span.startSample..<span.endSample) }
+                recognisedRanges.append(contentsOf: slice.ranges)
+            } else {
+                // We can replace this exact native update but cannot say
+                // which part was speech, or safely split it across batches.
+                guard whole else { return nil }
+                guard Self.hasSpeech(span.text, at: 0, excluding: cues) else { continue }
+                pieces.append(span.text)
+                nativeUpdates.append(span.startSample..<span.endSample)
             }
         }
         let text = pieces.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.utf8.count <= 32_768 else { return nil }
-        return .init(batch: batch, text: text, recognisedRanges: recognisedRanges.count <= 128 ? recognisedRanges : [])
+        // Complete update identities are bounded by the ledger independently
+        // of the number of timed runs supplied by the recogniser.
+        return .init(batch: batch, text: text, recognisedRanges: recognisedRanges.count <= 128 ? recognisedRanges : [],
+                     nativeUpdateRanges: nativeUpdates)
+    }
+
+    private static func hasExactTiming(_ span: VoiceRecognitionUpdate) -> Bool {
+        guard !span.tokens.isEmpty, span.tokens.count <= 2_048 else { return false }
+        var previous = span.startSample
+        for run in span.tokens {
+            guard run.hasStartBoundary, run.hasEndBoundary, run.startSample >= previous,
+                  run.endSample <= span.endSample, run.endSample > run.startSample else { return false }
+            previous = run.endSample
+        }
+        // Offsets below use the original UTF-16 representation, so canonical
+        // equivalence alone is insufficient.
+        return span.tokens.map(\.text).joined().utf16.elementsEqual(span.text.utf16)
+    }
+
+    private static let brackets = try? NSRegularExpression(pattern: #"\[[^\[\]]*\]|\([^()]*\)"#)
+
+    private static func soundLabels(in text: String) -> IndexSet {
+        var labels = IndexSet()
+        guard text.contains("[") || text.contains("("), let brackets else { return labels }
+        let string = text as NSString
+        for match in brackets.matches(in: text, range: NSRange(location: 0, length: string.length)) {
+            if TranscriptDisplayText.spokenWords(string.substring(with: match.range)) == nil {
+                labels.insert(integersIn: match.range.location..<NSMaxRange(match.range))
+            }
+        }
+        return labels
+    }
+
+    private static func hasSpeech(_ text: String, at start: Int, excluding cues: IndexSet) -> Bool {
+        let bounds = start..<(start + text.utf16.count)
+        guard cues.intersects(integersIn: bounds) else { return TranscriptDisplayText.spokenWords(text) != nil }
+        let characters = IndexSet(integersIn: bounds).subtracting(cues)
+        return characters.rangeView.contains { segment in
+            let range = NSRange(location: segment.lowerBound - start, length: segment.count)
+            return TranscriptDisplayText.spokenWords((text as NSString).substring(with: range)) != nil
+        }
+    }
+
+    /// A single label can occupy several native runs. Find its complete extent
+    /// before slicing so a fragment such as "sic]" never counts as speech.
+    private static func timedSlice(_ span: VoiceRecognitionUpdate, samples: Range<Int64>, cues: IndexSet)
+        -> (text: String?, ranges: [Range<Int64>])? {
+        var offset = 0, first: Int?, last = 0
+        var ranges: [Range<Int64>] = []
+        for run in span.tokens {
+            let start = offset
+            offset += run.text.utf16.count
+            guard run.startSample < samples.upperBound, run.endSample > samples.lowerBound else { continue }
+            guard run.startSample >= samples.lowerBound, run.endSample <= samples.upperBound else { return nil }
+            first = first ?? start
+            last = offset
+            // A run can include the end of a cue and the first spoken word.
+            // Only the enclosing audio is known for that word.
+            if Self.hasSpeech(run.text, at: start, excluding: cues) {
+                ranges.append(run.startSample..<run.endSample)
+            }
+        }
+        guard !ranges.isEmpty, var lower = first else { return (nil, []) }
+        for cue in cues.rangeView {
+            if cue.lowerBound < lower && lower < cue.upperBound { lower = cue.upperBound }
+            if cue.lowerBound < last && last < cue.upperBound { last = cue.lowerBound }
+        }
+        guard lower < last else { return (nil, []) }
+        let text = (span.text as NSString).substring(with: NSRange(location: lower, length: last - lower))
+        guard let words = TranscriptDisplayText.spokenWords(text) else { return (nil, []) }
+        return (words, ranges)
     }
 
     private func sameSource(_ lhs: LiveAudioSampleIdentity, _ rhs: LiveAudioSampleIdentity) -> Bool {

@@ -167,7 +167,7 @@ final class ConversationReading {
             guard let anchor = item.anchor else { continue }
             let key = ConversationBounds(anchor)
             byRecording[key, default: []].append(index)
-            guard !anchor.recognisedRanges.isEmpty else { continue }
+            guard !anchor.recognisedRanges.isEmpty || !anchor.nativeUpdateRanges.isEmpty else { continue }
             for bucket in (anchor.samples.lowerBound / Bucket.size)...((anchor.samples.upperBound - 1) / Bucket.size) {
                 bySample[Bucket(clock: key.clock, number: bucket), default: []].append(index)
             }
@@ -191,7 +191,7 @@ final class ConversationReading {
             if inherited == nil, let anchor = item.anchor {
                 let certain = earlier[index]?.map(\.1) ?? []
                 if certain.count == 1, let preview = certain.first { inherited = preview.id }
-                else if let preview = certain.first(where: { anchor.recognisedRanges.contains($0.span.samples) }) {
+                else if let preview = certain.first(where: { Self.matchesExactPreviewRange($0.span, in: anchor) }) {
                     inherited = preview.id
                 }
             }
@@ -382,12 +382,17 @@ final class ConversationReading {
         outer.lowerBound <= inner.lowerBound && inner.upperBound <= outer.upperBound
     }
 
+    private static func matchesExactPreviewRange(_ span: ConversationSpan, in anchor: ConversationAudioAnchor) -> Bool {
+        anchor.recognisedRanges.contains(span.samples) ||
+            (!span.isWindowedPreview && anchor.nativeUpdateRanges.contains(span.samples))
+    }
+
     private func uniqueSavedIndex(for span: ConversationSpan) -> Int? {
         let bucket = Bucket(clock: span.clock, number: span.samples.lowerBound / Bucket.size)
         let candidates = (bySample[bucket] ?? []).filter { index in
             guard let anchor = saved[index].anchor, PreparedTranscriptProjection.sameClockOrigin(anchor.identity.approximateOrigin, span.origin) else { return false }
+            if Self.matchesExactPreviewRange(span, in: anchor) { return true }
             if !anchor.requiresExactPreviewRange { return anchor.recognisedRanges.contains { Self.encloses($0, span.samples) } }
-            if anchor.recognisedRanges.contains(span.samples) { return true }
             // A saved revision of the same growing fallback input can reach the reader
             // while its shorter live prefix is still on screen. A native utterance or
             // speech in the gap between two saved inputs stays independent.
@@ -395,7 +400,9 @@ final class ConversationReading {
                 anchor.recognisedRanges.contains { $0.lowerBound == span.samples.lowerBound && span.samples.upperBound < $0.upperBound }
         }
         if candidates.count == 1 { return candidates[0] }
-        let exact = candidates.filter { saved[$0].anchor?.recognisedRanges.contains(span.samples) == true }
+        let exact = candidates.filter { index in
+            saved[index].anchor.map { Self.matchesExactPreviewRange(span, in: $0) } == true
+        }
         return exact.count == 1 ? exact[0] : nil
     }
 
@@ -470,10 +477,9 @@ final class ConversationReading {
         // The live publisher has already ordered the tracks by native presentation
         // time. Preserve that ordering even when their approximate wall dates cross.
         for row in pending {
-            if let index = row.covered, let range = row.span?.samples,
+            if let index = row.covered, let span = row.span, let anchor = saved[index].anchor,
                counts[index] == 1 || saved[index].passage.id == row.passage.id ||
-                    saved[index].anchor?.requiresExactPreviewRange == true ||
-                    saved[index].anchor?.recognisedRanges.contains(range) == true { continue }
+                    anchor.requiresExactPreviewRange || Self.matchesExactPreviewRange(span, in: anchor) { continue }
             if let index = row.growing, extending[index] == 1 {
                 var passage = row.passage.identified(by: saved[index].passage.id)
                 passage.liveOriginal = saved[index].passage.item?.recording
