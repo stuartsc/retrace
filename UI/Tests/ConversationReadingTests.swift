@@ -1210,17 +1210,7 @@ final class ConversationReadingTests: XCTestCase {
         let receipt = try anchor(16_000..<32_000)
         let pending = ConversationReading(feed: .init(items: [.recording(input)]), anchors: [input.id: receipt])
         let reference = try CompanionTranscriptSnapshot.reference(for: input, nativeStoreID: store)
-        let job = String(repeating: "a", count: 64), digest = String(repeating: "b", count: 64)
-        let speakerID = job + ":cluster:0"
-        let turn = CompanionSpeakerTurn(start: 1, end: 2, text: "Go to the pier", speakerID: speakerID,
-            speakerLabel: "Speaker 1", speakerStatus: .unknown)
-        let correction = CompanionSpeakerCorrection(nativeStoreID: store, speakerID: speakerID, sourceIdentity: source,
-            revision: UUID(), displayName: "Marian", personID: nil, updatedAt: Date())
-        let speaker = CompanionSpeakerPresentation(jobID: job, nativeStoreID: store, firstPassText: input.text,
-            enhancement: .init(sourceIdentity: source, firstPassSHA256: digest, enhancedText: turn.text,
-                               turns: [turn], automaticNamesCalibrated: false, modelFingerprint: digest),
-            corrections: [correction], firstPassReferences: [reference], turnReferences: [
-                .init(nativeStoreID: store, jobID: job, resultSHA256: digest, turnIndex: 0, correctionRevision: correction.revision)])
+        let speaker = manuallyNamedPresentation(firstPassText: input.text, reference: reference, words: "Go to the pier")
         let items = PreparedTranscriptProjection.make(recordings: [local], speakers: [speaker],
             interval: .init(start: source.approximateOrigin, duration: 16)).items
         let revised = ConversationReading(feed: .init(items: items), anchors: [local.id: receipt], previous: pending).rows(live: [])
@@ -1237,6 +1227,108 @@ final class ConversationReadingTests: XCTestCase {
         let independent = ConversationReading(feed: .init(items: spellingItems), anchors: [spelling.row.id: spelling.anchor]).rows(live: [])
         XCTAssertEqual(independent.count, 2, "Sharing a decoder window does not make a partial correction a timed speaker turn")
         XCTAssertEqual(independent.first(where: { $0.item?.recording != nil })?.actionItem?.recording, spelling.row)
+    }
+
+    func testReviewedExcerptSpeakerTurnKeepsEarlierPassageAndVerifiedWholeAudio() throws {
+        let original = reviewedExcerpt("Leave the brass key by the gate.")
+        let reference = try CompanionTranscriptSnapshot.recordingReference(for: original, nativeStoreID: store)
+        let speaker = manuallyNamedPresentation(firstPassText: original.text, reference: reference, words: original.text)
+        let fallbackInput: Range<Int64> = 12_000..<36_000
+        let receipt = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: source,
+            samples: fallbackInput, requiresExactPreviewRange: true))
+        let before = ConversationReading(feed: .init(items: [.recording(original)]), anchors: [original.id: receipt])
+        let earlierID = try XCTUnwrap(before.rows(live: []).only?.id)
+        let interval = DateInterval(start: source.approximateOrigin, duration: 16)
+        let items = PreparedTranscriptProjection.make(recordings: [original], speakers: [speaker],
+            interval: interval, recordingReferences: [reference]).items
+        let reader = ConversationReading(feed: .init(items: items), anchors: [original.id: receipt], previous: before)
+        let replay = preview(original.text, fallbackInput, windowed: true)
+        let passage = try XCTUnwrap(reader.rows(live: [replay]).only)
+        XCTAssertEqual(passage.id, earlierID)
+        XCTAssertEqual(reader.recordingPassageIDs[original.id], earlierID)
+        XCTAssertEqual(passage.text, original.text)
+        XCTAssertEqual(passage.speaker, "Marian")
+        XCTAssertEqual(passage.actionItem?.turn?.reference, speaker.turnReferences.first)
+        let request = TranscriptAudioRequest(transcription: try XCTUnwrap(passage.retainedExcerpt))
+        XCTAssertTrue(request.requiresVerifiedExcerpt)
+        XCTAssertEqual(request.excerpt, WindowedExcerptAudioSelection(original))
+        XCTAssertEqual(request.id, original.id)
+
+        // The saved turn starts later than its fallback input. An in-flight
+        // prefix of that exact input must not reappear when the turn arrives.
+        let prefix = preview("Leave the brass", 12_000..<22_000, windowed: true)
+        let updated = try XCTUnwrap(reader.rows(live: [prefix]).only)
+        XCTAssertEqual(updated.id, earlierID)
+        XCTAssertEqual(updated.text, original.text)
+        let independent = preview("Still speaking", 12_001..<22_000, windowed: true)
+        XCTAssertEqual(reader.rows(live: [independent]).count, 2)
+        let native = preview("Other speech", 12_000..<22_000, windowed: false)
+        XCTAssertEqual(reader.rows(live: [native]).count, 2)
+
+        let adjacent = preview("The side door is unlocked.", 33_000..<55_000, windowed: true)
+        let rows = reader.rows(live: [adjacent])
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertTrue(rows.contains { $0.isLive && $0.text == adjacent.update.text && $0.actionItem == nil })
+        XCTAssertEqual(rows.first(where: { !$0.isLive })?.retainedExcerpt, original)
+
+        let savedAdjacent = try window(46, at: 24_000, text: adjacent.update.text, excerpts: [33_000..<55_000])
+        let overlapping = PreparedTranscriptProjection.make(recordings: [original, savedAdjacent.row], speakers: [speaker],
+            interval: interval, recordingReferences: [reference]).items
+        let overlappingRows = ConversationReading(feed: .init(items: overlapping),
+            anchors: [original.id: receipt, savedAdjacent.row.id: savedAdjacent.anchor], previous: reader).rows(live: [])
+        XCTAssertEqual(overlappingRows.count, 2)
+        XCTAssertEqual(overlappingRows.first(where: { $0.actionItem?.recording != nil })?.actionItem?.recording, savedAdjacent.row)
+        XCTAssertEqual(overlappingRows.first(where: { $0.actionItem?.turn != nil })?.id, earlierID)
+    }
+
+    func testReviewedExcerptStaysSeparateWithMissingOrChangedSpeakerProof() throws {
+        let original = reviewedExcerpt("Leave the brass key by the gate.")
+        let changed = reviewedExcerpt("Leave the bronze key by the gate.")
+        let originalProof = try CompanionTranscriptSnapshot.recordingReference(for: original, nativeStoreID: store)
+        let changedProof = try CompanionTranscriptSnapshot.recordingReference(for: changed, nativeStoreID: store)
+        let speaker = manuallyNamedPresentation(firstPassText: original.text, reference: originalProof, words: original.text)
+        let receipt = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: source,
+            samples: 12_000..<36_000, requiresExactPreviewRange: true))
+        let interval = DateInterval(start: source.approximateOrigin, duration: 16)
+        for (row, proofs) in [(original, []), (changed, [changedProof])] {
+            let before = ConversationReading(feed: .init(items: [.recording(row)]), anchors: [row.id: receipt])
+            let items = PreparedTranscriptProjection.make(recordings: [row], speakers: [speaker],
+                interval: interval, recordingReferences: proofs).items
+            let rows = ConversationReading(feed: .init(items: items), anchors: [row.id: receipt], previous: before).rows(live: [])
+            XCTAssertEqual(rows.count, 2)
+            XCTAssertEqual(rows.first(where: { $0.actionItem?.recording != nil })?.actionItem?.recording, row)
+            XCTAssertNil(rows.first(where: { $0.actionItem?.turn != nil })?.retainedExcerpt)
+        }
+
+        let sameTurnBounds = try anchor(16_000..<32_000)
+        let changedItems = PreparedTranscriptProjection.make(recordings: [changed], speakers: [speaker],
+            interval: interval, recordingReferences: [changedProof]).items
+        let exactTiming = ConversationReading(feed: .init(items: changedItems), anchors: [changed.id: sameTurnBounds]).rows(live: [])
+        XCTAssertEqual(exactTiming.count, 2, "Even identical timing cannot conceal a changed first-pass row")
+        XCTAssertNil(exactTiming.first(where: { $0.actionItem?.turn != nil })?.retainedExcerpt)
+    }
+
+    private func reviewedExcerpt(_ words: String) -> AudioTranscription {
+        .init(id: 45, sessionID: nil, text: words, startTime: source.approximateOrigin,
+            endTime: source.approximateOrigin.addingTimeInterval(15), source: .microphone, confidence: nil,
+            createdAt: source.approximateOrigin, audioPath: "audio/authored-reviewed-excerpt.m4a",
+            transcriptStatus: "needs_review", audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt, transcriptionPass: 1)
+    }
+
+    private func manuallyNamedPresentation(firstPassText: String, reference: V23TranscriptReference,
+                                           words: String) -> CompanionSpeakerPresentation {
+        let job = String(repeating: "a", count: 64), digest = String(repeating: "b", count: 64)
+        let speakerID = job + ":cluster:0"
+        let turn = CompanionSpeakerTurn(start: 1, end: 2, text: words, speakerID: speakerID,
+            speakerLabel: "Speaker 1", speakerStatus: .unknown)
+        let correction = CompanionSpeakerCorrection(nativeStoreID: store, speakerID: speakerID, sourceIdentity: source,
+            revision: UUID(), displayName: "Marian", personID: nil, updatedAt: source.approximateOrigin)
+        return .init(jobID: job, nativeStoreID: store, firstPassText: firstPassText,
+            enhancement: .init(sourceIdentity: source, firstPassSHA256: digest, enhancedText: words,
+                turns: [turn], automaticNamesCalibrated: false, modelFingerprint: digest),
+            corrections: [correction], firstPassReferences: [reference], turnReferences: [
+                .init(nativeStoreID: store, jobID: job, resultSHA256: digest, turnIndex: 0, correctionRevision: correction.revision)])
     }
 
     private func anchor(_ samples: Range<Int64>, ranges: [Range<Int64>]? = nil) throws -> ConversationAudioAnchor {

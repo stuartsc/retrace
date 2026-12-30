@@ -8,6 +8,7 @@ public struct PreparedTranscriptTurn: Identifiable {
     public let index: Int
     public let reference: CompanionTurnReference
     public let interval: DateInterval
+    public fileprivate(set) var retainedExcerpt: AudioTranscription? = nil
     public var turn: CompanionSpeakerTurn { presentation.enhancement.turns[index] }
     public var id: String { "turn:\(reference.nativeStoreID):\(reference.jobID):\(reference.resultSHA256):\(index)" }
     public var speakerScopeID: String { "\(reference.nativeStoreID):\(reference.jobID):\(turn.speakerID)" }
@@ -39,6 +40,7 @@ public struct PreparedTranscriptOriginal: Identifiable {
     public let id: String
     public let presentation: CompanionSpeakerPresentation
     public let hasDisplayedTurns: Bool
+    public fileprivate(set) var retainedExcerpt: AudioTranscription? = nil
     public var startedAt: Date {
         let source = presentation.firstPassSourceIdentity
         return source.approximateOrigin.addingTimeInterval(Double(source.startSample) / Double(source.sampleRate))
@@ -139,14 +141,32 @@ public struct PreparedTranscriptProjection {
             }
         }
         let proofsByID = Dictionary(recordingReferences.map { ($0.rowID, $0) }, uniquingKeysWith: { first, _ in first })
+        var replacedExcerpts: [Int64: (V23TranscriptReference, AudioTranscription)] = [:]
         let retainedRows = recordings.filter { row in
             // Only an exact saved first-pass proof can be replaced; empty pending audio stays visible.
             guard ["transcribed", "needs_repair", "needs_review"].contains(row.transcriptStatus), row.transcriptionPass == 1 else { return true }
             guard let ownReference = proofsByID[row.id],
-                  (try? CompanionTranscriptSnapshot.matches(ownReference, record: row, nativeStoreID: ownReference.nativeStoreID)) == true else { return true }
-            return !(covered[row.id] ?? []).contains { reference, store in
+                  (try? CompanionTranscriptSnapshot.matchesFirstPass(ownReference, record: row, nativeStoreID: ownReference.nativeStoreID)) == true else { return true }
+            guard (covered[row.id] ?? []).contains(where: { reference, store in
                 reference == ownReference && store == ownReference.nativeStoreID
+            }) else { return true }
+            if AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags), WindowedExcerptAudioSelection(row) != nil {
+                replacedExcerpts[row.id] = (ownReference, row)
             }
+            return false
+        }
+        var excerptsByJob: [String: AudioTranscription] = [:]
+        for index in originals.indices {
+            let presentation = originals[index].presentation
+            guard presentation.firstPassReferences.count == 1, let reference = presentation.firstPassReferences.first,
+                  let (verified, excerpt) = replacedExcerpts[reference.rowID], reference == verified,
+                  Self.coversOriginal(presentation) else { continue }
+            originals[index].retainedExcerpt = excerpt
+            excerptsByJob[presentation.jobID] = excerpt
+        }
+        // A single whole-recording action is enough for all displayed turns in this result.
+        for index in turns.indices {
+            turns[index].retainedExcerpt = excerptsByJob.removeValue(forKey: turns[index].presentation.jobID)
         }
         var items = retainedRows.map(PreparedTranscriptItem.recording) + originals.map(PreparedTranscriptItem.original) + turns.map(PreparedTranscriptItem.turn)
         items.sort {

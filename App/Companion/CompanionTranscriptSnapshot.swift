@@ -11,13 +11,14 @@ public enum CompanionTranscriptSnapshot {
               let path = rows.first.flatMap(firstPassMediaPath), !path.isEmpty, path.utf8.count <= 1024,
               !path.contains("\0"), rows.allSatisfy({ row in
                   source.isNativeCaptureTrack && row.source == source && row.transcriptionPass == 1 && firstPassMediaPath(row) == path &&
-                  ["transcribed", "needs_repair"].contains(row.transcriptStatus)
+                  (["transcribed", "needs_repair"].contains(row.transcriptStatus) ||
+                      (rows.count == 1 && row.isRetainedCompanionDraft))
               }) else { throw CompanionError.invalidPayload }
         return try rows.map { try recordingReference(for: $0, nativeStoreID: nativeStoreID) }
     }
     static func firstPassMediaPath(_ row: AudioTranscription) -> String? {
         if let batch = row.batchAudioPath, !batch.isEmpty { return batch }
-        return isNativeDraft(row) ? row.audioPath : nil
+        return isNativeDraft(row) || row.isRetainedCompanionDraft ? row.audioPath : nil
     }
     private struct Fields: Codable {
         let id: Int64; let sessionID: String?; let text: String; let startTime: Date; let endTime: Date
@@ -56,6 +57,17 @@ public enum CompanionTranscriptSnapshot {
         guard reference.recordingGeneration == nil else { return false }
         return try self.reference(for: record, nativeStoreID: nativeStoreID) == reference
     }
+    /// Only for joining a selected, revalidated speaker job to its own
+    /// first-pass row. Marker context continues to use the narrower matches().
+    public static func matchesFirstPass(_ reference: V23TranscriptReference, record: AudioTranscription,
+                                        nativeStoreID: UUID) throws -> Bool {
+        guard record.transcriptionPass == 1 else { return false }
+        if record.isRetainedCompanionDraft {
+            return try matchesRecording(reference, record: record, nativeStoreID: nativeStoreID)
+        }
+        return try matches(reference, record: record, nativeStoreID: nativeStoreID)
+    }
+
     public static func matchesRecording(_ reference: V23TranscriptReference, record: AudioTranscription, nativeStoreID: UUID) throws -> Bool {
         guard reference.recordingGeneration == nil else { return false }
         return try recordingReference(for: record, nativeStoreID: nativeStoreID) == reference

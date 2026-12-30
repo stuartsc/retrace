@@ -29,11 +29,16 @@ public enum TranscriptDisplayText {
     public static func spokenWords(_ text: String) -> String? {
         guard let words = readableWords(text) else { return nil }
         guard (words.first == "(" && words.last == ")") ||
-              (words.first == "[" && words.last == "]") else { return words }
+              (words.first == "[" && words.last == "]") ||
+              (words.first == "*" && words.last == "*") else { return words }
         let cue = words.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch cue {
         case "silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
-             "background noise", "water running", "clicking", "door closes", "sighs", "music", "applause":
+             "background noise", "fire crackling", "water running", "clicking", "door closes", "sighs", "music", "applause",
+             "alarm", "background", "beep", "bell", "breathing", "chime", "click", "clapping", "cough", "coughing",
+             "crackle", "crackling", "door", "doorbell", "fire", "footstep", "footsteps", "inaudible", "keyboard",
+             "knock", "laugh", "laughter", "mouse", "noise", "notification", "ring", "ringing", "sigh", "sound",
+             "sounds", "static", "typing", "waves", "wind", "笑", "笑い":
             return nil
         default: return words
         }

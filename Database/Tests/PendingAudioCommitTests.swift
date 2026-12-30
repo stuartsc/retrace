@@ -477,6 +477,94 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertEqual(rows.first?.retainedFirstPass?.language, "en")
     }
 
+    func testCompanionFirstPassAdmitsTerminalRawDraftsWithoutWideningContextLookup() async throws {
+        let local = AudioPreparationMetadata.retainedLocalDraft
+        let fixtures: [(path: String, text: String, flags: String, language: String?, source: AudioSource)] = [
+            ("native", "Keep invoice number four seven.", AudioPreparationMetadata.nativeFirstPassPending, nil, .microphone),
+            ("aside", "(I heard footsteps outside.)", AudioPreparationMetadata.nativeFirstPassPending, nil, .microphone),
+            ("mixed", "*cough* Please ring the bell.", local, "en", .microphone),
+            ("window", "Retain the first recorded sentence.", AudioPreparationMetadata.reviewedWindowedExcerpt, nil, .microphone),
+            ("local", "Keep this original wording.", local, "en", .microphone),
+            ("uncertain", "Please keep these recorded words.", "language_uncertain,variant:raw,language_hint:en,attempts:1,\(local)", "nn", .system),
+            ("short", "Seven dollars.", "short_text,variant:raw,language_hint:en,attempts:1,\(local)", "en", .microphone)
+        ]
+        for fixture in fixtures {
+            let path = "audio/\(fixture.path).m4a"
+            let id = try await saveCompanionDraft(path: path, text: fixture.text, flags: fixture.flags,
+                language: fixture.language, source: fixture.source)
+            let companion = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+            let context = try await queries.getContextBatchEntries(batchAudioPath: path)
+            XCTAssertEqual(companion.map(\.id), [id], fixture.path)
+            XCTAssertEqual(companion.first?.text, fixture.text, fixture.path)
+            XCTAssertEqual(companion.first?.qualityFlags, fixture.flags, fixture.path)
+            XCTAssertEqual(companion.first?.source, fixture.source, fixture.path)
+            XCTAssertTrue(context.isEmpty, fixture.path)
+        }
+    }
+
+    func testCompanionFirstPassRejectsCuesAndInvalidDraftReceipts() async throws {
+        let native = AudioPreparationMetadata.nativeFirstPassPending
+        let local = AudioPreparationMetadata.retainedLocalDraft
+        let fixtures: [(name: String, text: String, flags: String)] = [
+            ("cue", "[music]", AudioPreparationMetadata.reviewedWindowedExcerpt),
+            ("room", "[fire crackling]", AudioPreparationMetadata.nativeFirstPassPending),
+            ("sound", "[breathing]", native),
+            ("movement", "(footsteps)", local),
+            ("cough", "*cough*", AudioPreparationMetadata.reviewedWindowedExcerpt),
+            ("unreviewed-window", "These words still await repair.", AudioPreparationMetadata.windowedExcerpt),
+            ("unrelated-review", "A different review tagged these words.", AudioPreparationMetadata.wordReview),
+            ("mixed-state", "These words still await repair.", "\(native),\(AudioPreparationMetadata.firstPassRepairPending)"),
+            ("unknown-flag", "These words have an unexpected flag.", "\(native),unexpected"),
+            ("wrong-attempt", "The raw receipt claims two attempts.", "variant:raw,language_hint:en,attempts:2,\(local)"),
+            ("artifact", "These words have an artifact flag.", "junk_pattern,variant:raw,language_hint:en,attempts:1,\(local)")
+        ]
+        for fixture in fixtures {
+            let path = "audio/\(fixture.name).m4a"
+            _ = try await saveCompanionDraft(path: path, text: fixture.text, flags: fixture.flags)
+            let companion = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+            XCTAssertTrue(companion.isEmpty, fixture.name)
+        }
+
+        let path = "audio/null-in-draft.m4a"
+        let id = try await saveCompanionDraft(path: path, text: "Visible prefix.", flags: native)
+        try PipelineSQL.execute(connection, "UPDATE audio_captures SET text=text || char(0) || 'hidden suffix' WHERE id=?", [.integer(id)])
+        let truncated = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+        XCTAssertTrue(truncated.isEmpty, "A truncated prefix cannot stand in for the saved text")
+    }
+
+    func testCompanionFirstPassFallsBackOnlyForAnUncontestedOriginal() async throws {
+        let path = "audio/contested.m4a"
+        let flags = AudioPreparationMetadata.reviewedWindowedExcerpt
+        let draft = try await saveCompanionDraft(path: path, text: "Keep the original words.", flags: flags)
+        _ = try await saveCompanionDraft(path: "audio/contested.m4a.other", text: "This belongs to another file.", flags: flags)
+        let original = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+        XCTAssertEqual(original.map(\.id), [draft])
+        let row = try XCTUnwrap(original.first)
+
+        for link: String? in [nil, ""] {
+            let competing = try await queries.insertTranscription(sessionID: nil, text: "Competing original.",
+                startTime: row.startTime, endTime: row.endTime, source: .system, confidence: nil, words: [],
+                audioPath: path, batchAudioPath: link, transcriptStatus: "legacy_unclassified")
+            let contested = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+            XCTAssertTrue(contested.isEmpty, "A second original contests the path even with a legacy status or empty batch link")
+            try await queries.deleteTranscription(id: competing)
+        }
+
+        _ = try await queries.insertTranscription(sessionID: nil, text: "A later pass already exists.",
+            startTime: row.startTime, endTime: row.endTime, source: row.source, confidence: 0.9, words: [],
+            audioPath: path, transcriptionPass: 2, batchAudioPath: path)
+        let laterPass = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+        XCTAssertTrue(laterPass.isEmpty, "A linked later pass disqualifies the fallback without becoming first-pass evidence")
+
+        let linked = try await queries.insertTranscription(sessionID: nil, text: "The linked first-pass sentence.",
+            startTime: row.startTime, endTime: row.endTime, source: row.source, confidence: 0.9, words: [],
+            audioPath: path, batchAudioPath: path)
+        let companion = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+        let context = try await queries.getContextBatchEntries(batchAudioPath: path)
+        XCTAssertEqual(companion.map(\.id), [linked])
+        XCTAssertEqual(context, companion)
+    }
+
     func testPreparationMetricsFollowCommittedOutcomesWithoutRecordingContent() async throws {
         _ = try await queries.insertRawBatch(startTime: Date(timeIntervalSince1970: 1_000),
             endTime: Date(timeIntervalSince1970: 1_010), source: .microphone,
@@ -743,6 +831,16 @@ final class PendingAudioCommitTests: XCTestCase {
         let rows = try await queries.getUntranscribedBatches(limit: 1)
         return try XCTUnwrap(rows.first)
     }
+
+    private func saveCompanionDraft(path: String, text: String, flags: String, language: String? = nil,
+                                    source: AudioSource = .microphone) async throws -> Int64 {
+        let id = try await queries.insertRawBatch(startTime: Date(timeIntervalSince1970: 1_000),
+            endTime: Date(timeIntervalSince1970: 1_010), source: source, audioPath: path, audioSize: 100)
+        try await queries.updateBatchOutcome(id: id, text: text, transcriptStatus: "needs_review",
+            detectedLanguage: language, audioVariant: "raw", qualityFlags: flags)
+        return id
+    }
+
     private func record(_ batch: UntranscribedBatch, text: String = "The invoice total is twelve dollars.") -> AudioTranscriptionQueries.TranscriptionBatchRecord {
         (sessionID: nil, text: text, startTime: batch.startTime, endTime: batch.endTime,
          source: batch.source, confidence: 0.9, words: [], audioPath: batch.audioPath,

@@ -39,6 +39,35 @@ final class LiveTranscriptProjectionTests: XCTestCase {
         XCTAssertEqual(crossStore.items.compactMap(\.recording).map(\.id), [original.id], "Equal row fields in another store are not the same recording")
     }
 
+    func testReviewedExcerptRetainsExactOriginalOnlyWithCurrentFirstPassProof() throws {
+        func excerpt(_ text: String) -> AudioTranscription {
+            .init(id: 41, sessionID: nil, text: text, startTime: time, endTime: time.addingTimeInterval(10),
+                source: .microphone, confidence: nil, createdAt: time, audioPath: "audio/authored-excerpt.m4a",
+                transcriptStatus: "needs_review", audioVariant: "raw",
+                qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt, transcriptionPass: 1)
+        }
+        let original = excerpt("Bring the blue lantern.")
+        let presentation = try speaker(original: original, offsets: [(2, 4)])
+        let interval = DateInterval(start: time, duration: 20)
+        let current = try XCTUnwrap(presentation.firstPassReferences.first)
+        let changed = excerpt("Bring the green lantern.")
+        let stale = try CompanionTranscriptSnapshot.recordingReference(for: changed, nativeStoreID: current.nativeStoreID)
+
+        let matched = LiveTranscriptProjection.make(recordings: [original], speakers: [presentation],
+            interval: interval, recordingReferences: [current])
+        XCTAssertTrue(matched.items.compactMap(\.recording).isEmpty)
+        XCTAssertEqual(matched.items.compactMap(\.turn).first?.retainedExcerpt, original)
+        XCTAssertEqual(matched.items.compactMap(\.original).first?.retainedExcerpt, original)
+
+        for (row, proofs) in [(original, []), (original, [stale]), (changed, [stale])] {
+            let independent = LiveTranscriptProjection.make(recordings: [row], speakers: [presentation],
+                interval: interval, recordingReferences: proofs)
+            XCTAssertEqual(independent.items.compactMap(\.recording), [row])
+            XCTAssertNil(independent.items.compactMap(\.turn).first?.retainedExcerpt)
+            XCTAssertNil(independent.items.compactMap(\.original).first?.retainedExcerpt)
+        }
+    }
+
     func testManualLabelWinsWhileSuggestionRemainsExplicitAndTurnBoundsStayWithinItsSource() throws {
         let original = row(1, text: "Original", offset: 0)
         let suggested = try speaker(original: original, offsets: [(2, 4)], suggestion: true)
@@ -180,7 +209,7 @@ final class LiveTranscriptProjectionTests: XCTestCase {
             resultSHA256: String(repeating: "e", count: 64), turnIndex: $0, correctionRevision: corrections.first?.revision) }
         return .init(jobID: jobID, nativeStoreID: store, firstPassText: original.text, enhancement: enhancement,
             corrections: corrections, firstPassSourceIdentity: identity,
-            firstPassReferences: [try CompanionTranscriptSnapshot.reference(for: original, nativeStoreID: store)], turnReferences: references)
+            firstPassReferences: [try CompanionTranscriptSnapshot.recordingReference(for: original, nativeStoreID: store)], turnReferences: references)
     }
 }
 

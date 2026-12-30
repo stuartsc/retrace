@@ -119,8 +119,8 @@ private struct CompanionTurnDetailView: View {
                 }
                 if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
                 Divider()
-                Text("Retained first pass — full original recording").font(.headline)
-                Text("Preserved separately from turn alignment; may include overlapping speech outside this turn.").font(.caption).foregroundStyle(.secondary)
+                Text("Retained first-pass wording").font(.headline)
+                Text("Saved before speaker alignment. It may include words from outside this turn.").font(.caption).foregroundStyle(.secondary)
                 Text(turn.firstPassText).textSelection(.enabled)
                 Divider()
                 Text("Source \(turn.reference.nativeStoreID)\nJob \(turn.reference.jobID)\nResult \(turn.reference.resultSHA256) · turn \(turn.reference.turnIndex)\nSamples \(turn.sourceIdentity.startSample)..<\(turn.sourceIdentity.startSample + turn.sourceIdentity.sampleCount) at \(turn.sourceIdentity.sampleRate) Hz")

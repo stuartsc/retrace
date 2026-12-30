@@ -1,3 +1,4 @@
+import AVFoundation
 @testable import Database
 import Foundation
 import os
@@ -259,6 +260,118 @@ final class WindowedExcerptAudioTests: XCTestCase {
                                     expectedStatus: "pending", replaceAtCommit: true)
         try await rejectedFirstPass(text: "The approved delivery for Monday.", availability: .warming,
                                     expectedStatus: "pending", architecture: .small, replaceAtCommit: true)
+    }
+
+    func testCompanionCanPlanRetainedLiveWordsAfterLossySmallWithoutStandaloneReview() async throws {
+        try await verifyCompanionHandoff(replaceAtCommit: false)
+    }
+
+    func testCompanionCannotPlanPendingLiveWordsWhenSavedAudioChangesAtCommit() async throws {
+        try await verifyCompanionHandoff(replaceAtCommit: true)
+    }
+
+    private func verifyCompanionHandoff(replaceAtCommit: Bool) async throws {
+        let root = try temporaryRoot()
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = try await Store(root)
+        addTeardownBlock { try await store.close() }
+        let activeEnrollment = try await store.markers.setCompanionEnrollment(enabled: true)
+        let enrollment = try XCTUnwrap(activeEnrollment)
+
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let speech = try AVAudioFile(forReading: package.appendingPathComponent("docs/fixtures/live-preview-onset/conversation.wav"),
+                                     commonFormat: .pcmFormatInt16, interleaved: false)
+        XCTAssertEqual(speech.processingFormat.sampleRate, 16_000)
+        XCTAssertEqual(speech.processingFormat.channelCount, 2)
+        // The authored fixture's second microphone utterance occupies frames 57,694..<93,113.
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: speech.processingFormat, frameCapacity: 44_000))
+        speech.framePosition = 52_000
+        try speech.read(into: buffer)
+        XCTAssertEqual(buffer.frameLength, 44_000)
+        let microphone = try XCTUnwrap(buffer.int16ChannelData)[0]
+        let pcm = Data(bytes: microphone, count: Int(buffer.frameLength) * MemoryLayout<Int16>.size)
+        let frameCount = Int64(buffer.frameLength)
+        let draft = "purple banana, remember the courier."
+        let lossy = "Remember the courier."
+        let verdict = TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: draft, candidate: lossy,
+                                                         confidence: nil, candidateIsClean: true)
+        XCTAssertFalse(verdict.accept)
+        XCTAssertTrue(verdict.diagnostic.contains("reason=loss "), verdict.diagnostic)
+        let recording = try await store.write(source: .microphone, draft: draft,
+            liveFragments: [(0..<frameCount, draft)], frameCount: frameCount, fixturePCM: pcm)
+        let path = recording.receipt.relativePath
+        XCTAssertTrue(path.hasSuffix(".m4a"))
+        let bytes = try Data(contentsOf: recording.receipt.fileURL)
+        let expectedPCM = try ExactAudioDecoder.decode(aac: bytes, expectedFrames: frameCount)
+        let savedManifest = try await store.markers.audioManifest(relativePath: path)
+        let manifest = try XCTUnwrap(savedManifest)
+        let enrolledCandidate = try await store.markers.companionBatchCandidate(manifestID: manifest.id)
+        XCTAssertEqual(enrolledCandidate?.enrollmentID, enrollment.id)
+
+        let initialRow = try await store.queries.getRetainedFirstPassEntry(id: recording.receipt.rawBatchID)
+        let provisional = try XCTUnwrap(initialRow)
+        XCTAssertEqual(provisional.transcriptStatus, "pending")
+        XCTAssertEqual(provisional.text, draft)
+        XCTAssertThrowsError(try CompanionTranscriptSnapshot.firstPassReferences(for: [provisional],
+            nativeStoreID: store.storeID, source: .microphone))
+        let initialCompanion = try await store.queries.getCompanionFirstPassEntries(batchAudioPath: path)
+        let initialContext = try await store.queries.getContextBatchEntries(batchAudioPath: path)
+        XCTAssertTrue(initialCompanion.isEmpty)
+        XCTAssertTrue(initialContext.isEmpty)
+
+        let didReplace = OSAllocatedUnfairLock(initialState: false)
+        if replaceAtCommit {
+            await store.queries.setPendingTransactionWillCommitForTesting {
+                do {
+                    try bytes.write(to: recording.receipt.fileURL, options: .atomic)
+                    didReplace.withLock { $0 = true }
+                }
+                catch { XCTFail("The fixture audio replacement failed: \(error)") }
+            }
+        }
+        let model = await runFirstPass(in: store, text: lossy, architecture: .small, availability: .unavailable)
+        let inputs = await model.inputs
+        XCTAssertEqual(inputs, [expectedPCM])
+        XCTAssertEqual(try Data(contentsOf: recording.receipt.fileURL), bytes)
+        let finalRow = try await store.queries.getRetainedFirstPassEntry(id: provisional.id)
+        let finalContext = try await store.queries.getContextBatchEntries(batchAudioPath: path)
+        let finalCompanion = try await store.queries.getCompanionFirstPassEntries(batchAudioPath: path)
+        XCTAssertTrue(finalContext.isEmpty)
+        if replaceAtCommit {
+            XCTAssertTrue(didReplace.withLock { $0 })
+            XCTAssertEqual(finalRow, provisional)
+            XCTAssertTrue(finalCompanion.isEmpty)
+            return
+        }
+
+        let retained = try XCTUnwrap(finalRow)
+        XCTAssertEqual(retained.transcriptStatus, "needs_review")
+        XCTAssertEqual(retained.qualityFlags, AudioPreparationMetadata.reviewedWindowedExcerpt)
+        XCTAssertEqual(retained.text, draft)
+        XCTAssertEqual(retained.audioPath, path)
+        XCTAssertNil(retained.batchAudioPath)
+        XCTAssertEqual(retained.transcriptionPass, 1)
+        XCTAssertEqual(finalCompanion, [retained])
+        let verifiedBytes = try await store.media.verifiedBytes(for: manifest)
+        XCTAssertEqual(verifiedBytes, bytes)
+        let references = try CompanionTranscriptSnapshot.firstPassReferences(for: finalCompanion,
+            nativeStoreID: store.storeID, source: manifest.source)
+        XCTAssertEqual(references, [try CompanionTranscriptSnapshot.recordingReference(for: retained, nativeStoreID: store.storeID)])
+        let plan = try CompanionBatchPlan(manifest: manifest, records: finalCompanion, nativeStoreID: store.storeID,
+                                          enrollmentID: enrollment.id)
+        XCTAssertEqual(plan.identity, manifest.sourceRanges.first?.source)
+        let request = plan.request(window: plan.identity, byteCount: verifiedBytes.count)
+        try request.validate()
+        XCTAssertEqual(request.speaker?.firstPassReferences, references)
+        XCTAssertEqual(request.speaker?.firstPassText, draft)
+        XCTAssertEqual(request.speaker?.media.map(\.sha256), [manifest.sha256])
+
+        try await store.queries.updateTranscriptionText(id: retained.id, text: "purple banana, remember the courier today.")
+        let editedRow = try await store.queries.getRetainedFirstPassEntry(id: retained.id)
+        let edited = try XCTUnwrap(editedRow)
+        let reference = try XCTUnwrap(references.first)
+        XCTAssertFalse(try CompanionTranscriptSnapshot.matchesRecording(reference, record: edited, nativeStoreID: store.storeID))
     }
 
     private func verifySmallRejection(text: String, reason: String) async throws {
@@ -1540,21 +1653,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             }
         }
 
-        let completed = expectation(description: "The first-pass permit was released")
-        let model = QualityFixtureModel(text: text, architecture: architecture) {}
-        let governor = LimitedQualityPermits(released: completed)
-        let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: store.queries,
-            audioWriter: AudioSegmentWriter(storageRoot: root), governor: governor)
-        await manager.setWindowedQualityReader(.init { batch in
-            try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
-                                                       markers: store.markers, media: store.media)
-        })
-        await manager.setStandaloneExcerptReviewAvailability { availability }
-        let input = AsyncStream<CapturedAudio>.makeStream()
-        let worker = Task { await manager.startProcessing(audioStream: input.stream) }
-        await fulfillment(of: [completed], timeout: 5)
-        input.continuation.finish()
-        await worker.value
+        let model = await runFirstPass(in: store, text: text, architecture: architecture, availability: availability)
 
         let retainedRow = try await store.queries.getContextEntry(id: recording.selection.rowID)
         let retained = try XCTUnwrap(retainedRow)
@@ -1625,6 +1724,26 @@ final class WindowedExcerptAudioTests: XCTestCase {
             }
         }
         try await store.close()
+    }
+
+    private func runFirstPass(in store: Store, text: String, architecture: WhisperModelArchitecture?,
+                              availability: StandaloneExcerptReviewAvailability) async -> QualityFixtureModel {
+        let completed = expectation(description: "The first-pass permit was released")
+        let model = QualityFixtureModel(text: text, architecture: architecture) {}
+        let governor = LimitedQualityPermits(released: completed)
+        let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: store.queries,
+            audioWriter: AudioSegmentWriter(storageRoot: store.root), governor: governor)
+        await manager.setWindowedQualityReader(.init { batch in
+            try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
+                                                       markers: store.markers, media: store.media)
+        })
+        await manager.setStandaloneExcerptReviewAvailability { availability }
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let worker = Task { await manager.startProcessing(audioStream: input.stream) }
+        await fulfillment(of: [completed], timeout: 5)
+        input.continuation.finish()
+        await worker.value
+        return model
     }
 
     func testUnreadableOldestExcerptLetsTheNextVerifiedRecordingThrough() async throws {
@@ -1945,16 +2064,22 @@ final class WindowedExcerptAudioTests: XCTestCase {
             media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { id })
         }
 
-        func write(source: AudioSource, rowSource: AudioSource? = nil, frequency: Double,
+        func write(source: AudioSource, rowSource: AudioSource? = nil, frequency: Double = 440,
                    draft: String = "the approved delivery for tomorrow",
                    liveFragments: [(samples: Range<Int64>, text: String)]? = nil, frameCount: Int64 = 32_000,
                    startSample: Int64 = 0, preview: WindowedRecordingExcerpts? = nil,
-                   lane: NativeMutationFence = NativeMutationFence()) async throws
+                   lane: NativeMutationFence = NativeMutationFence(), fixturePCM: Data? = nil) async throws
             -> (selection: WindowedExcerptAudioSelection, receipt: PersistedAudioBatchReceipt) {
             let sampleRange = startSample..<(startSample + frameCount)
             let start = origin.addingTimeInterval(Double(startSample) / 16_000)
-            let samples: [Int16] = sampleRange.map { Int16(8_000 * sin(Double($0) * 2 * .pi * frequency / 16_000)) }
-            let pcm = samples.withUnsafeBytes { Data($0) }
+            let pcm: Data
+            if let fixturePCM {
+                XCTAssertEqual(fixturePCM.count, Int(frameCount) * MemoryLayout<Int16>.size)
+                pcm = fixturePCM
+            } else {
+                let samples: [Int16] = sampleRange.map { Int16(8_000 * sin(Double($0) * 2 * .pi * frequency / 16_000)) }
+                pcm = samples.withUnsafeBytes { Data($0) }
+            }
             let encoded = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(
                 audioData: pcm, timestamp: start, source: source)
             let url = root.appendingPathComponent(encoded.filePath)

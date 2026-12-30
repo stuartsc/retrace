@@ -521,10 +521,11 @@ public actor AudioTranscriptionQueries {
 
     /// Only recogniser drafts kept after the pending/repair owner finished are
     /// eligible here. A raw row alone, or a sound classification, is no proof.
-    private static func retainedDraftSQL(_ alias: String) -> String {
+    private static func retainedDraftSQL(_ alias: String, seekByAudioPath: Bool = false) -> String {
+        let batchColumn = (seekByAudioPath ? "+" : "") + alias + ".batch_audio_path"
         let flags = "(',' || COALESCE(\(alias).quality_flags, '') || ',')"
         return """
-        (\(alias).batch_audio_path IS NULL AND \(alias).transcription_pass=1
+        (\(batchColumn) IS NULL AND \(alias).transcription_pass=1
           AND \(alias).source IN ('microphone','system') AND \(alias).transcript_status='needs_review'
           AND \(alias).audio_path!='' AND \(alias).audio_size>0 AND \(alias).end_time>\(alias).start_time
           AND \(alias).session_id IS NULL AND \(alias).confidence IS NULL
@@ -1657,6 +1658,16 @@ public actor AudioTranscriptionQueries {
     /// Exact retained first-pass rows for one canonical AAC path. This is an internal publication
     /// boundary, not a search endpoint; callers must retain full-row source proofs.
     public func getContextBatchEntries(batchAudioPath: String) throws -> [AudioTranscription] {
+        try batchEntries(path: batchAudioPath, includeRetainedDraft: false)
+    }
+
+    /// Speaker checks use only a manifest from an enabled recording period.
+    /// This does not make a retained draft available to context collection.
+    public func getCompanionFirstPassEntries(batchAudioPath: String) throws -> [AudioTranscription] {
+        try batchEntries(path: batchAudioPath, includeRetainedDraft: true)
+    }
+
+    private func batchEntries(path batchAudioPath: String, includeRetainedDraft: Bool) throws -> [AudioTranscription] {
         try withContextReadBudget {
             guard !batchAudioPath.isEmpty, batchAudioPath.utf8.count <= 1024, !batchAudioPath.contains("\0") else {
                 throw DatabaseError.queryExecutionFailed("Invalid audio batch identity")
@@ -1664,10 +1675,25 @@ public actor AudioTranscriptionQueries {
             let nativeDraft = "transcription_pass = 1 AND (batch_audio_path IS NULL OR batch_audio_path = '') AND transcript_status = 'needs_repair' AND length(trim(text)) > 0 " +
                 "AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.nativeFirstPassPending),') > 0 " +
                 "AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0"
+            // Only a single retained original may stand in for sentence rows.
+            // Repeat the origin and promotion checks in the same SQLite snapshot
+            // on every claim, import and subsequent resolution. Keep the positive
+            // status/path seek separate from the normal first-pass lookup.
+            // Any other recording claiming this file is ambiguous, including
+            // legacy rows where an unlinked batch path was an empty string.
+            let retained = includeRetainedDraft ? " UNION ALL " + Self.contextColumns + """
+                 AS kept WHERE kept.transcript_status='needs_review' AND kept.audio_path=?1
+                    AND \(Self.retainedDraftSQL("kept", seekByAudioPath: true))
+                    AND NOT EXISTS (SELECT 1 FROM audio_captures AS linked
+                                    WHERE linked.batch_audio_path=?1 AND linked.source!='word')
+                    AND NOT EXISTS (SELECT 1 FROM audio_captures AS other
+                                    WHERE other.transcript_status IN (\(Self.recordingStatusesSQL))
+                                      AND other.audio_path=?1 AND other.id<>kept.id AND other.source!='word')
+                """ : ""
             // Separate indexed arms avoid scanning the recording library for an OR over two paths.
             let sql = Self.contextColumns + " WHERE batch_audio_path = ? AND transcription_pass = 1 AND source != 'word'" +
                 " UNION ALL " + Self.contextColumns + " WHERE audio_path = ? AND source IN ('microphone', 'system') AND " + nativeDraft +
-                " ORDER BY start_time,id LIMIT 1025"
+                retained + " ORDER BY start_time,id LIMIT 1025"
             let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
             defer { sqlite3_finalize(statement) }
             sqlite3_bind_text(statement, 1, batchAudioPath, -1, SQLITE_TRANSIENT)
@@ -1678,7 +1704,13 @@ public actor AudioTranscriptionQueries {
                 let code = sqlite3_step(statement)
                 if code == SQLITE_DONE { break }
                 guard code == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Audio batch snapshot unavailable") }
-                rows.append(Self.contextEntry(statement))
+                let row = Self.contextEntry(statement)
+                if row.transcriptStatus == "needs_review", row.batchAudioPath == nil {
+                    guard includeRetainedDraft, row.isRetainedCompanionDraft, let flags = row.qualityFlags,
+                          sqlite3_column_bytes(statement, 2) == row.text.utf8.count,
+                          sqlite3_column_bytes(statement, 12) == flags.utf8.count else { continue }
+                }
+                rows.append(row)
                 guard rows.count <= 1024 else { throw DatabaseError.queryExecutionFailed("Audio batch exceeds publication budget") }
             }
             return rows
@@ -3743,6 +3775,32 @@ public struct AudioContextPage: Sendable {
 }
 
 public struct AudioTranscription: Sendable, Equatable {
+    /// The repair owner has finished and explicitly kept the original words.
+    /// A pending window, an arbitrary note or a local review receipt is not
+    /// evidence of a completed handoff. The query also verifies the raw file.
+    package var isRetainedCompanionDraft: Bool {
+        guard transcriptionPass == 1, transcriptStatus == "needs_review",
+              source.isNativeCaptureTrack, sessionID == nil, confidence == nil, endTime > startTime,
+              audioVariant == "raw", batchAudioPath == nil, let audioPath, !audioPath.isEmpty,
+              let flags = qualityFlags, text.utf8.count <= 128 * 1024,
+              TranscriptDisplayText.spokenWords(text) != nil else { return false }
+        switch flags {
+        case AudioPreparationMetadata.reviewedWindowedExcerpt, AudioPreparationMetadata.nativeFirstPassPending:
+            return detectedLanguage == nil
+        case AudioPreparationMetadata.retainedLocalDraft:
+            return true
+        default:
+            // preserveFirstPassDraft keeps the raw attempt's metadata before
+            // its terminal receipt. Reject every other token and mixed state.
+            var parts = flags.split(separator: ",", omittingEmptySubsequences: false)[...]
+            guard parts.popLast() == Substring(AudioPreparationMetadata.retainedLocalDraft),
+                  parts.popLast() == "attempts:1", let language = parts.popLast(),
+                  language == "language_hint:en" || language == "language_hint:auto",
+                  parts.popLast() == "variant:raw" else { return false }
+            return parts.isEmpty || parts.elementsEqual(["short_text"]) || parts.elementsEqual(["language_uncertain"])
+        }
+    }
+
     public let id: Int64
     public let sessionID: String?
     public let text: String

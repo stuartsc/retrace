@@ -19,6 +19,8 @@ struct ConversationPassage: Identifiable {
     var earlierDraftReadings: [String] = []
     /// A growing draft can still play a verified original that contains all its samples.
     var liveOriginal: AudioTranscription?
+    /// A speaker result has its own turn playback and can retain the earlier whole recording.
+    var retainedExcerpt: AudioTranscription?
     var isLive: Bool { item == nil }
     var actionItem: LiveTranscriptItem? { item ?? liveOriginal.map { .recording($0) } }
     var isRecordingExcerpt: Bool {
@@ -40,7 +42,7 @@ struct ConversationPassage: Identifiable {
               speaker: speaker, item: item, traceID: traceID, alternatives: alternatives,
               originalRecordingWording: originalRecordingWording, earlierDraftEnding: earlierDraftEnding,
               earlierDraftFragment: earlierDraftFragment, earlierDraftReadings: earlierDraftReadings,
-              liveOriginal: liveOriginal)
+              liveOriginal: liveOriginal, retainedExcerpt: retainedExcerpt)
     }
 }
 
@@ -119,6 +121,7 @@ private struct ConversationBounds: Hashable {
 private struct SavedPassage {
     var passage: ConversationPassage
     let anchor: ConversationAudioAnchor?
+    var retainedExcerptAnchor: ConversationAudioAnchor? = nil
     var canonicalID: String { passage.item?.id ?? passage.id }
 }
 
@@ -173,9 +176,12 @@ final class ConversationReading {
             guard let anchor = item.anchor else { continue }
             let key = ConversationBounds(anchor)
             byRecording[key, default: []].append(index)
-            guard !anchor.recognisedRanges.isEmpty || !anchor.nativeUpdateRanges.isEmpty else { continue }
-            for bucket in (anchor.samples.lowerBound / Bucket.size)...((anchor.samples.upperBound - 1) / Bucket.size) {
-                bySample[Bucket(clock: key.clock, number: bucket), default: []].append(index)
+            for indexed in [anchor, item.retainedExcerptAnchor].compactMap({ $0 }) {
+                guard !indexed.recognisedRanges.isEmpty || !indexed.nativeUpdateRanges.isEmpty else { continue }
+                for number in (indexed.samples.lowerBound / Bucket.size)...((indexed.samples.upperBound - 1) / Bucket.size) {
+                    let bucket = Bucket(clock: key.clock, number: number)
+                    if bySample[bucket]?.last != index { bySample[bucket, default: []].append(index) }
+                }
             }
         }
         let earlier = Dictionary(grouping: recentPreviews.compactMap { entry in
@@ -185,7 +191,7 @@ final class ConversationReading {
         for index in saved.indices {
             let item = saved[index]
             var inherited = previous.flatMap { Self.predecessor(of: item, previous: $0, preferred: preferredPassageID) }
-            if let row = item.passage.item?.recording, let restored = restoredPassageIDs[row.id],
+            if let row = item.passage.item?.recording ?? item.passage.retainedExcerpt, let restored = restoredPassageIDs[row.id],
                inherited == nil || inherited != preferredPassageID {
                 inherited = restored
             } else if inherited == nil {
@@ -212,7 +218,7 @@ final class ConversationReading {
         paragraphs = saved.map(\.passage)
         paragraphIndices = Dictionary(uniqueKeysWithValues: paragraphs.indices.map { (paragraphs[$0].id, $0) })
         for passage in paragraphs {
-            if let row = passage.item?.recording { recordingPassageIDs[row.id] = passage.id }
+            if let row = passage.item?.recording ?? passage.retainedExcerpt { recordingPassageIDs[row.id] = passage.id }
             for alternative in passage.alternatives {
                 if let row = alternative.passage.item?.recording { recordingPassageIDs[row.id] = passage.id }
             }
@@ -296,11 +302,15 @@ final class ConversationReading {
                   PreparedTranscriptProjection.sameClockOrigin(a.identity.approximateOrigin, b.identity.approximateOrigin) else { continue }
             if row.transcriptionPass == 1 {
                 guard entry.presentation.firstPassReferences.contains(where: {
-                    (try? CompanionTranscriptSnapshot.matches($0, record: row, nativeStoreID: b.storeID)) == true
+                    (try? CompanionTranscriptSnapshot.matchesFirstPass($0, record: row, nativeStoreID: b.storeID)) == true
                 }) else { continue }
             }
             let speakerPass = entry.presentation.processingStage == .repair ? 3 : 2
             if row.transcriptionPass <= speakerPass {
+                if AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags), WindowedExcerptAudioSelection(row) != nil {
+                    result[turn].passage.retainedExcerpt = row
+                    if a.requiresExactPreviewRange { result[turn].retainedExcerptAnchor = a }
+                }
                 omitted.insert(sentence)
             } else {
                 let chosen = input[sentence].passage
@@ -332,10 +342,20 @@ final class ConversationReading {
         if let preferred, priorSlots.contains(preferred) { return preferred }
         if let primarySlot { return primarySlot }
         if priorSlots.count == 1 { return priorSlots.first }
+        let presentation = item.passage.item?.turn?.presentation ?? item.passage.item?.original?.presentation
         if let anchor = item.anchor, let candidates = previous.byRecording[ConversationBounds(anchor)] {
-            let prior = candidates.filter { previous.saved[$0].anchor.map {
-                PreparedTranscriptProjection.sameClockOrigin($0.identity.approximateOrigin, anchor.identity.approximateOrigin)
-            } == true }
+            let prior = candidates.filter { index in
+                let candidate = previous.saved[index]
+                guard let old = candidate.anchor, PreparedTranscriptProjection.sameClockOrigin(
+                    old.identity.approximateOrigin, anchor.identity.approximateOrigin) else { return false }
+                if let presentation, let row = candidate.passage.item?.recording,
+                   AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags) {
+                    return presentation.firstPassReferences.contains {
+                        (try? CompanionTranscriptSnapshot.matchesFirstPass($0, record: row, nativeStoreID: presentation.nativeStoreID)) == true
+                    }
+                }
+                return true
+            }
             let exact = prior.filter { previous.saved[$0].anchor?.samples == anchor.samples }
             if exact.count == 1 { return previous.saved[exact[0]].passage.id }
             let related = prior.filter { index in
@@ -346,20 +366,18 @@ final class ConversationReading {
             }
             if related.count == 1 { return previous.saved[related[0]].passage.id }
         }
-        // A legacy saved row may have no PCM metadata. A complete, single-turn
-        // replacement still has its exact source row and immutable revision proof.
-        let presentation: CompanionSpeakerPresentation
-        switch item.passage.item {
-        case .turn(let turn) where turn.presentation.enhancement.turns.count == 1: presentation = turn.presentation
-        case .original(let original): presentation = original.presentation
-        default: return nil
-        }
-        guard PreparedTranscriptProjection.coversOriginal(presentation), presentation.firstPassReferences.count == 1,
+        // The exact current first-pass receipt also covers rows without PCM metadata.
+        guard let presentation,
+              item.passage.item?.turn == nil || presentation.enhancement.turns.count == 1,
+              PreparedTranscriptProjection.coversOriginal(presentation), presentation.firstPassReferences.count == 1,
               let reference = presentation.firstPassReferences.first,
-              let index = previous.byItem["recording:\(reference.source.rawValue):\(reference.rowID)"],
-              let row = previous.saved[index].passage.item?.recording,
-              (try? CompanionTranscriptSnapshot.matches(reference, record: row, nativeStoreID: presentation.nativeStoreID)) == true else { return nil }
-        return previous.saved[index].passage.id
+              let index = previous.byItem["recording:\(reference.source.rawValue):\(reference.rowID)"] else { return nil }
+        let prior = previous.saved[index].passage
+        let row = prior.item?.recording?.id == reference.rowID ? prior.item?.recording :
+            prior.alternatives.compactMap { $0.passage.item?.recording }.first { $0.id == reference.rowID }
+        guard let row, (try? CompanionTranscriptSnapshot.matchesFirstPass(reference, record: row,
+            nativeStoreID: presentation.nativeStoreID)) == true else { return nil }
+        return prior.id
     }
 
     private static func passage(_ item: LiveTranscriptItem, anchors: [Int64: ConversationAudioAnchor]) -> SavedPassage? {
@@ -394,8 +412,17 @@ final class ConversationReading {
             }
         }
         guard let words = (item.recording != nil ? spokenWords(text) : LiveTranscriptFeed.readableWords(text)) else { return nil }
+        let retainedExcerpt = item.turn?.retainedExcerpt ?? item.original?.retainedExcerpt
+        let retainedExcerptAnchor = retainedExcerpt.flatMap { row -> ConversationAudioAnchor? in
+            guard let anchor, let original = anchors[row.id], original.requiresExactPreviewRange,
+                  ConversationBounds(original) == ConversationBounds(anchor),
+                  PreparedTranscriptProjection.sameClockOrigin(original.identity.approximateOrigin,
+                    anchor.identity.approximateOrigin) else { return nil }
+            return original
+        }
         return .init(passage: .init(id: item.id, startedAt: item.startedAt, source: source, text: words,
-                                    speaker: speaker, item: item, traceID: nil), anchor: anchor)
+                                    speaker: speaker, item: item, traceID: nil, retainedExcerpt: retainedExcerpt), anchor: anchor,
+                     retainedExcerptAnchor: retainedExcerptAnchor)
     }
 
     private static func encloses(_ outer: Range<Int64>, _ inner: Range<Int64>) -> Bool {
@@ -407,11 +434,20 @@ final class ConversationReading {
             (!span.isWindowedPreview && anchor.nativeUpdateRanges.contains(span.samples))
     }
 
+    private static func matchesExactPreviewRange(_ span: ConversationSpan, in passage: SavedPassage) -> Bool {
+        if let anchor = passage.anchor, matchesExactPreviewRange(span, in: anchor) { return true }
+        return span.isWindowedPreview && passage.retainedExcerptAnchor?.recognisedRanges.contains(span.samples) == true
+    }
+
     private func uniqueSavedIndex(for span: ConversationSpan) -> Int? {
         let bucket = Bucket(clock: span.clock, number: span.samples.lowerBound / Bucket.size)
         let candidates = (bySample[bucket] ?? []).filter { index in
             guard let anchor = saved[index].anchor, PreparedTranscriptProjection.sameClockOrigin(anchor.identity.approximateOrigin, span.origin) else { return false }
-            if Self.matchesExactPreviewRange(span, in: anchor) { return true }
+            if Self.matchesExactPreviewRange(span, in: saved[index]) { return true }
+            if span.isWindowedPreview, let original = saved[index].retainedExcerptAnchor,
+               original.recognisedRanges.contains(where: { $0.lowerBound == span.samples.lowerBound && span.samples.upperBound < $0.upperBound }) {
+                return true
+            }
             if !anchor.requiresExactPreviewRange { return anchor.recognisedRanges.contains { Self.encloses($0, span.samples) } }
             // A saved revision of the same growing fallback input can reach the reader
             // while its shorter live prefix is still on screen. A native utterance or
@@ -420,9 +456,7 @@ final class ConversationReading {
                 anchor.recognisedRanges.contains { $0.lowerBound == span.samples.lowerBound && span.samples.upperBound < $0.upperBound }
         }
         if candidates.count == 1 { return candidates[0] }
-        let exact = candidates.filter { index in
-            saved[index].anchor.map { Self.matchesExactPreviewRange(span, in: $0) } == true
-        }
+        let exact = candidates.filter { Self.matchesExactPreviewRange(span, in: saved[$0]) }
         return exact.count == 1 ? exact[0] : nil
     }
 
@@ -499,7 +533,7 @@ final class ConversationReading {
         for row in pending {
             if let index = row.covered, let span = row.span, let anchor = saved[index].anchor,
                counts[index] == 1 || saved[index].passage.id == row.passage.id ||
-                    anchor.requiresExactPreviewRange || Self.matchesExactPreviewRange(span, in: anchor) { continue }
+                    anchor.requiresExactPreviewRange || Self.matchesExactPreviewRange(span, in: saved[index]) { continue }
             if let index = row.growing, extending[index] == 1 {
                 var passage = row.passage.identified(by: saved[index].passage.id)
                 passage.liveOriginal = saved[index].passage.item?.recording

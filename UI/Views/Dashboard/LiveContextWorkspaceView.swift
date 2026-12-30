@@ -337,13 +337,7 @@ struct LiveContextWorkspaceView: View {
     @ViewBuilder private func readingActions(for passage: ConversationPassage) -> some View {
         switch passage.actionItem {
         case .recording(let recording):
-            let request = TranscriptAudioRequest(transcription: recording)
-            let active = playback.state.request == request && [.playing, .loading].contains(playback.state.phase)
-            if request.hasAudioPath {
-                let playTitle = request.requiresVerifiedExcerpt ? "Play full recording" : "Play recording"
-                passageAction("live-play-\(passage.id)", active ? "Pause recording" : playTitle,
-                              active ? "pause.fill" : "play.fill") { togglePlayback(recording) }
-            }
+            recordingPlaybackAction(recording, id: "live-play-\(passage.id)")
             passageAction("live-screens-\(passage.id)", "Show screens at this time", "rectangle.on.rectangle") {
                 selectRecording(recording, showScreens: true)
             }
@@ -351,6 +345,9 @@ struct LiveContextWorkspaceView: View {
             let active = companion.playingTurn == turn.reference || companion.loadingTurn == turn.reference
             passageAction("live-play-\(passage.id)", active ? "Stop playback" : "Play this speaker",
                           active ? "stop.fill" : "play.fill") { togglePlayback(turn) }
+            if let recording = passage.retainedExcerpt {
+                recordingPlaybackAction(recording, id: "live-play-original-\(passage.id)")
+            }
             Menu {
                 Button("Show screens at this time") { selectTurn(turn, showScreen: true) }
                 Button("Edit words or speaker") { editSpeaker(turn.presentation) }
@@ -358,11 +355,24 @@ struct LiveContextWorkspaceView: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("More actions for this speaker turn")
         case .original(let original):
+            if let recording = passage.retainedExcerpt {
+                recordingPlaybackAction(recording, id: "live-play-original-\(passage.id)")
+            }
             passageAction("live-speaker-\(passage.id)", "Review speakers in this recording", "person.crop.circle") {
                 editSpeaker(original.presentation)
             }
         case nil:
             EmptyView()
+        }
+    }
+
+    @ViewBuilder private func recordingPlaybackAction(_ recording: AudioTranscription, id: String) -> some View {
+        let request = TranscriptAudioRequest(transcription: recording)
+        let active = playback.state.request == request && [.playing, .loading].contains(playback.state.phase)
+        if request.hasAudioPath {
+            let playTitle = request.requiresVerifiedExcerpt ? "Play full recording" : "Play recording"
+            passageAction(id, active ? "Pause recording" : playTitle,
+                          active ? "pause.fill" : "play.fill") { togglePlayback(recording) }
         }
     }
 
@@ -1052,7 +1062,7 @@ struct LiveContextWorkspaceView: View {
     private func originalTranscriptRow(_ original: LiveTranscriptOriginal) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if original.hasDisplayedTurns {
-                DisclosureGroup("Full refined transcript · recording-level timing") {
+                DisclosureGroup("Refined transcript · recording-level timing") {
                     Text(original.presentation.enhancement.enhancedText).textSelection(.enabled).font(.body)
                 }
             } else {
@@ -1061,8 +1071,11 @@ struct LiveContextWorkspaceView: View {
             }
             DisclosureGroup("Original first pass · \(Self.recordingDate(original.startedAt))") {
                 Text(original.presentation.firstPassText).textSelection(.enabled).font(.body)
-                Text("Original words cover the full recording, including any overlap.")
+                Text("Saved wording from the first transcription pass.")
                     .font(.caption2).foregroundStyle(.secondary)
+                if let recording = original.retainedExcerpt {
+                    recordingPlaybackAction(recording, id: "details-play-original-\(original.id)")
+                }
             }
         }.font(.caption)
     }
