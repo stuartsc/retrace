@@ -75,12 +75,13 @@ final class RecoveryReviewReconciliationTests: XCTestCase {
     func testMissingClockAdvancesPageAndRetainedLedgerCannotResurrectDeletedRaw() async throws {
         let manifest = try await seedRetiredWaveReplacement()
         try PipelineSQL.execute(connection, "DELETE FROM retrace_registered_audio_clock WHERE path=?", [.text(manifest.relativePath)])
-        let missingClock = try await database.recoveryReviewReconciliationPage(limit: 1)
+        let missingClock = try await database.recoveryReviewReconciliationPage(limit: 8, prioritizingRecent: true)
         XCTAssertTrue(missingClock.candidates.isEmpty)
-        let cursor = try XCTUnwrap(missingClock.nextRawID)
+        let history = try await database.recoveryReviewReconciliationPage(limit: 1)
+        let cursor = try XCTUnwrap(history.nextRawID)
 
         try await database.registerAudioPrivacyClock(manifest)
-        let restored = try await database.recoveryReviewReconciliationPage(limit: 1)
+        let restored = try await database.recoveryReviewReconciliationPage(after: cursor, prioritizingRecent: true)
         let candidate = try XCTUnwrap(restored.candidates.first)
         try PipelineSQL.execute(connection, "DELETE FROM audio_captures WHERE id=?", [.integer(cursor)])
         let stale = try await database.reconcileRecoveryReviewSource(candidate, manifest: manifest,
@@ -90,8 +91,88 @@ final class RecoveryReviewReconciliationTests: XCTestCase {
         XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT count(*) FROM retrace_recovery_review_sources"), [0])
     }
 
-    private func seedRetiredWaveReplacement() async throws -> AudioMediaManifest {
+    func testFirstManualPageFindsNewestSurvivorBeyondTwoIrrelevantHistoryPages() async throws {
+        let indexed = try await seedRetiredWaveReplacement()
+        let initial = try await database.recoveryReviewReconciliationPage()
+        let checked = try XCTUnwrap(initial.candidates.first)
+        let indexedSuccessfully = try await database.reconcileRecoveryReviewSource(checked, manifest: indexed,
+            originalManifest: nil, privacyFence: .init())
+        XCTAssertTrue(indexedSuccessfully)
+
+        try seedIrrelevantPlaybackRows(count: 24, start: 0)
+        let newest = try await seedRetiredWaveReplacement(clickOffset: 600)
+        let firstHistory = try await database.recoveryReviewReconciliationPage(limit: 8)
+        let secondHistory = try await database.recoveryReviewReconciliationPage(after: try XCTUnwrap(firstHistory.nextRawID), limit: 8)
+        XCTAssertTrue(firstHistory.candidates.isEmpty)
+        XCTAssertTrue(secondHistory.candidates.isEmpty)
+
+        let manual = try await database.recoveryReviewReconciliationPage(prioritizingRecent: true)
+        XCTAssertEqual(manual.candidates.map(\.path), [newest.relativePath])
+        XCTAssertNotNil(manual.nextRawID, "Finding recent audio must still advance the history page")
+        let candidate = try XCTUnwrap(manual.candidates.first)
+        let committed = try await database.reconcileRecoveryReviewSource(candidate, manifest: newest,
+            originalManifest: nil, privacyFence: .init())
+        XCTAssertTrue(committed)
+        let repeated = try await database.recoveryReviewReconciliationPage(prioritizingRecent: true)
+        XCTAssertTrue(repeated.candidates.isEmpty)
+    }
+
+    func testManualProbePrefersRecordingTimeAndFallsBackToInsertionOrder() async throws {
+        let newestTime = try await seedRetiredWaveReplacement(clickOffset: 600)
+        let newestInsertion = try await seedRetiredWaveReplacement()
+        let byTime = try await database.recoveryReviewReconciliationPage(prioritizingRecent: true)
+        XCTAssertEqual(byTime.candidates.map(\.path), [newestTime.relativePath, newestInsertion.relativePath])
+
+        try PipelineSQL.execute(connection, "DROP INDEX idx_audio_captures_time")
+        let byInsertion = try await database.recoveryReviewReconciliationPage(prioritizingRecent: true)
+        XCTAssertEqual(byInsertion.candidates.map(\.path), [newestInsertion.relativePath, newestTime.relativePath])
+    }
+
+    func testManualProbeRemainsBoundedAndLeavesOlderRecordingToHistory() async throws {
+        let old = try await seedRetiredWaveReplacement()
+        try seedIrrelevantPlaybackRows(count: 300, start: 1_900_000_000_000)
+        let history = try await database.recoveryReviewReconciliationPage(limit: 1)
+        let firstRawID = try XCTUnwrap(history.nextRawID)
+        let afterOld = try await database.recoveryReviewReconciliationPage(after: firstRawID, prioritizingRecent: true)
+        XCTAssertTrue(afterOld.candidates.isEmpty, "The recent probe is bounded even when the ledger is sparse")
+        let fromStart = try await database.recoveryReviewReconciliationPage(prioritizingRecent: true)
+        XCTAssertEqual(fromStart.candidates.map(\.path), [old.relativePath])
+    }
+
+    func testManualProbeDefersWithAnOpenReadTransactionAndRetries() async throws {
+        let manifest = try await seedRetiredWaveReplacement()
+        try PipelineSQL.execute(connection, "BEGIN DEFERRED")
+        defer { try? PipelineSQL.execute(connection, "ROLLBACK") }
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT count(*) FROM audio_captures"), [1])
+        do {
+            _ = try await database.recoveryReviewReconciliationPage(prioritizingRecent: true)
+            XCTFail("A manual probe may not borrow the active transaction")
+        } catch AudioContextReadError.connectionBusy {}
+        XCTAssertEqual(sqlite3_get_autocommit(connection), 0)
+        try PipelineSQL.execute(connection, "ROLLBACK")
+
+        let retried = try await database.recoveryReviewReconciliationPage(prioritizingRecent: true)
+        XCTAssertEqual(retried.candidates.map(\.path), [manifest.relativePath])
+    }
+
+    private func seedIrrelevantPlaybackRows(count: Int64, start: Int64) throws {
+        try PipelineSQL.execute(connection, """
+            WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<?1)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status)
+            SELECT '',?2+n,?2+n+1,'microphone','fixture-unrelated-'||n,'pending' FROM rows
+            """, [.integer(count), .integer(start)])
+        try PipelineSQL.execute(connection, """
+            INSERT INTO retrace_audio_erasure_playback
+            SELECT a.id,i.id,'fixture-retired-'||a.id,a.audio_path,'unused',1
+            FROM audio_captures a CROSS JOIN retrace_audio_privacy_interval i
+            WHERE a.audio_path GLOB 'fixture-unrelated-*'
+            """)
+    }
+
+    private func seedRetiredWaveReplacement(clickOffset: UInt64 = 0) async throws -> AudioMediaManifest {
         let id = UUID(), interval = UUID()
+        let click = self.click.addingTimeInterval(Double(clickOffset))
+        let clickNanos = self.clickNanos + clickOffset * 1_000_000_000
         let start = click.addingTimeInterval(-302)
         let frames: Int64 = 64_000, retainedFrames: Int64 = 32_000
         let folder = "audio/2027/01/15/"

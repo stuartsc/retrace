@@ -3,7 +3,8 @@ import Foundation
 import Shared
 
 /// Shared by explicit repair and opportunistic maintenance. Each call owns
-/// one bounded ledger page. No task or database reader survives the call.
+/// one bounded page. Explicit work also checks recent recordings and keeps
+/// a separate history cursor. No task or database reader survives the call.
 actor RecoveryReviewReconciliation {
     enum Mode: Sendable, Equatable { case explicit, automatic }
     enum Deferral: Error { case yield }
@@ -11,7 +12,8 @@ actor RecoveryReviewReconciliation {
     typealias Checkpoint = @Sendable () async throws -> Void
     typealias PageReader = @Sendable (Int64, Int, Checkpoint) async throws -> Int64?
 
-    private var nextRawID: Int64 = 0
+    private var automaticRawID: Int64 = 0
+    private var explicitRawID: Int64 = 0
     private var refreshAfter: ContinuousClock.Instant?
     private var generation: UInt64 = 0
     private var explicitActive = false
@@ -45,11 +47,17 @@ actor RecoveryReviewReconciliation {
             }
         }
         try await checkpoint()
-        let next = try await read(nextRawID, mode == .explicit ? 8 : 4, checkpoint)
+        let next = try await read(mode == .explicit ? explicitRawID : automaticRawID,
+                                  mode == .explicit ? 8 : 4, checkpoint)
         try Task.checkCancellation()
         guard generation == admitted else { return }
-        nextRawID = next ?? 0
-        refreshAfter = next == nil ? clock().advanced(by: .seconds(300)) : nil
+        switch mode {
+        case .explicit:
+            explicitRawID = next ?? 0
+        case .automatic:
+            automaticRawID = next ?? 0
+            refreshAfter = next == nil ? clock().advanced(by: .seconds(300)) : nil
+        }
     }
 
     private func mayContinueAutomatic(_ admitted: UInt64) -> Bool {
@@ -61,15 +69,17 @@ extension ServiceContainer {
     func advanceRecoveryReviewReconciliation(_ owner: RecoveryReviewReconciliation,
         mode: RecoveryReviewReconciliation.Mode, mayRunAutomatically: @Sendable @escaping () async -> Bool = { true }) async throws {
         try await owner.advance(mode, mayRunAutomatically: mayRunAutomatically) { [self] rawID, limit, checkpoint in
-            try await reconcileRecoveryReviewPage(afterRawID: rawID, limit: limit, checkpoint: checkpoint)
+            try await reconcileRecoveryReviewPage(afterRawID: rawID, limit: limit,
+                prioritizingRecent: mode == .explicit, checkpoint: checkpoint)
         }
     }
 
     /// Reconcile one bounded page after the native database and context store are available.
     /// An interrupted page is safe to retry. The writer revalidates each exact receipt.
-    private func reconcileRecoveryReviewPage(afterRawID: Int64, limit: Int,
+    private func reconcileRecoveryReviewPage(afterRawID: Int64, limit: Int, prioritizingRecent: Bool,
                                              checkpoint: RecoveryReviewReconciliation.Checkpoint) async throws -> Int64? {
-        let page = try await database.recoveryReviewReconciliationPage(after: afterRawID, limit: limit)
+        let page = try await database.recoveryReviewReconciliationPage(after: afterRawID, limit: limit,
+            prioritizingRecent: prioritizingRecent)
         guard !page.candidates.isEmpty else { return page.nextRawID }
         try await checkpoint()
         let markers = try timelineMarkers()

@@ -27,10 +27,12 @@ package struct RecoveryReviewReconciliationPage: Sendable {
 }
 
 extension DatabaseManager {
-    /// Page the playback ledger by its primary key before looking for current raw rows.
-    /// Skipped or already indexed rows still advance the cursor.
-    package func recoveryReviewReconciliationPage(after rawID: Int64 = 0, limit: Int = 8) throws
+    /// Explicit work can take up to half a page from the recent probe.
+    /// The remaining slots advance the ledger cursor even when rows are ineligible.
+    package func recoveryReviewReconciliationPage(after rawID: Int64 = 0, limit: Int = 8,
+                                                  prioritizingRecent: Bool = false) throws
         -> RecoveryReviewReconciliationPage {
+        try Task.checkCancellation()
         guard let db = getConnection(), rawID >= 0, (1...16).contains(limit) else {
             throw AudioPrivacyIntervalError.unavailable
         }
@@ -38,14 +40,21 @@ extension DatabaseManager {
             throw AudioContextReadError.connectionBusy
         }
         defer { sqlite3_mutex_leave(mutex) }
+        guard sqlite3_get_autocommit(db) != 0 else { throw AudioContextReadError.connectionBusy }
         guard try RecoveryReviewReconciliationSQL.available(db) else {
             return .init(candidates: [], nextRawID: nil)
         }
+        let recent = prioritizingRecent && limit > 1
+            ? try RecoveryReviewReconciliationSQL.recentCandidates(db, limit: limit / 2) : []
+        try Task.checkCancellation()
+        let historyLimit = limit - recent.count
         let ids = try PipelineSQL.integers(db, """
             SELECT row_id FROM main.retrace_audio_erasure_playback WHERE row_id>? ORDER BY row_id LIMIT ?
-            """, [.integer(rawID), .integer(Int64(limit))])
-        let candidates = try RecoveryReviewReconciliationSQL.candidates(db, ids: ids)
-        return .init(candidates: candidates, nextRawID: ids.count == limit ? ids.last : nil)
+            """, [.integer(rawID), .integer(Int64(historyLimit))])
+        let recentIDs = Set(recent.map(\.rawID))
+        let history = try RecoveryReviewReconciliationSQL.candidates(db, ids: ids.filter { !recentIDs.contains($0) })
+        try Task.checkCancellation()
+        return .init(candidates: recent + history, nextRawID: ids.count == historyLimit ? ids.last : nil)
     }
 
     /// Revalidate the exact durable receipt after the App's separate context-store read.
@@ -58,6 +67,7 @@ extension DatabaseManager {
         }
         guard sqlite3_mutex_try(mutex) == SQLITE_OK else { throw AudioContextReadError.connectionBusy }
         defer { sqlite3_mutex_leave(mutex) }
+        guard sqlite3_get_autocommit(db) != 0 else { throw AudioContextReadError.connectionBusy }
         guard try RecoveryReviewReconciliationSQL.available(db),
               RecoveryReviewReconciliationSQL.matches(candidate, manifest: manifest, original: originalManifest,
                                                      nativeStore: try RecallSQL.nativeStore(db)) else { return false }
@@ -70,7 +80,10 @@ extension DatabaseManager {
         try requireAudioPrivacyAccess(to: manifest)
         try RecoveryReviewSources.record(db, path: candidate.path, rawID: candidate.rawID, start: candidate.start,
             source: candidate.source, digest: candidate.digest, isSuccessor: true)
-        try privacyFence.withJoinedAdmission { try PipelineSQL.execute(db, "COMMIT") }
+        try privacyFence.withJoinedAdmission {
+            try Task.checkCancellation()
+            try PipelineSQL.execute(db, "COMMIT")
+        }
         committed = true
         return true
     }
@@ -83,6 +96,28 @@ private enum RecoveryReviewReconciliationSQL {
                 ('retrace_audio_erasure_playback', 'retrace_audio_erasure_files',
                  'retrace_audio_privacy_interval', 'retrace_registered_audio_clock')
             """) == [4]
+    }
+
+    static func recentCandidates(_ db: OpaquePointer, limit: Int) throws -> [RecoveryReviewReconciliationCandidate] {
+        // Limit each index walk before testing eligibility. The ledger tail also catches older
+        // recordings whose privacy cut was published recently, even during heavy capture.
+        let inserted = try PipelineSQL.integers(db, """
+            SELECT row_id FROM main.retrace_audio_erasure_playback ORDER BY row_id DESC LIMIT 64
+            """)
+        let hasTimeIndex = try PipelineSQL.integers(db, """
+            SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                WHERE type='index' AND name='idx_audio_captures_time' AND tbl_name='audio_captures')
+            """) == [1]
+        if !hasTimeIndex {
+            let byID = try candidates(db, ids: inserted)
+            return Array(byID.reversed().prefix(limit))
+        }
+        let byTime = try PipelineSQL.integers(db, """
+            SELECT id FROM main.audio_captures INDEXED BY idx_audio_captures_time
+            ORDER BY start_time DESC, end_time DESC, id DESC LIMIT 256
+            """)
+        let eligible = try candidates(db, ids: Array(Set(inserted).union(byTime)))
+        return Array(eligible.sorted { ($0.start, $0.end, $0.rawID) > ($1.start, $1.end, $1.rawID) }.prefix(limit))
     }
 
     static func candidates(_ db: OpaquePointer, ids: [Int64]) throws
