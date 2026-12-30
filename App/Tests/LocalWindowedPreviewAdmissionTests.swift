@@ -537,6 +537,20 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
     }
 
     func testPassageEndsInsideTheSampledPauseAndPreservesTheExactFollowingAudioAndClock() async throws {
+        try await assertPauseBoundary(floor: 0, dropout: nil)
+    }
+
+    func testSustainedRoomPauseBeatsBriefDropoutInsideTheNextWord() async throws {
+        // After 200 ms of quiet room noise a word starts, with one silent
+        // ten-millisecond frame. The word belongs to the following passage.
+        try await assertPauseBoundary(floor: 110, dropout: 76_320..<76_480)
+    }
+
+    func testVolumeRampEitherSideOfRoomPauseDoesNotSplitTheFollowingWord() async throws {
+        try await assertPauseBoundary(floor: 110, dropout: 76_320..<76_480, ramp: 160)
+    }
+
+    private func assertPauseBoundary(floor: Int16, dropout: Range<Int>?, ramp: Int = 0) async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
         let model = RecordingWindowModel()
@@ -547,7 +561,12 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         let origin = Date(), generation = UUID(), continuity = UUID()
         let quiet = 72_000..<75_200, length = 112_370, packetFrames = 517
         let samples = (0..<length).map { index -> Int16 in
-            quiet.contains(index) ? 0 : Int16(5_000 + index % 173)
+            if dropout?.contains(index) == true { return 0 }
+            if (quiet.lowerBound - ramp..<quiet.lowerBound).contains(index)
+                || (quiet.upperBound..<(quiet.upperBound + ramp)).contains(index) {
+                return index.isMultiple(of: 2) ? 300 : -300
+            }
+            return quiet.contains(index) ? (index.isMultiple(of: 2) ? floor : -floor) : Int16(5_000 + index % 173)
         }
         let original = samples.withUnsafeBytes { Data($0) }
         let run = Task {

@@ -318,9 +318,15 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             let step = 160 // 10 ms at 16 kHz
             var best = upper
             var energy = Double.greatestFiniteMagnitude
+            var pause: Int?
             pcm.withUnsafeBytes { bytes in
                 let samples = bytes.bindMemory(to: Int16.self)
+                // Scan backwards as before. Prefer a sustained dip between two
+                // audible runs over a single, quieter dropout within a word.
+                // All positions are inside the same unpublished prefix.
                 var end = upper
+                var right = 0, quiet = 0, longest = 0, left = 0
+                var quietEnd = upper, ramp = 0
                 while end >= lower + step {
                     let region = (end - step)..<end
                     let value = region.reduce(0.0) { sum, index in
@@ -331,9 +337,40 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                         energy = value
                         best = end - step / 2
                     }
+                    if value >= 640 * 640 {
+                        if ramp > 0 && quiet == 0 { right = 0 }
+                        ramp = 0
+                        if quiet > 0 {
+                            left += 1
+                            if left == 3 {
+                                if quiet >= 12, quiet > longest {
+                                    longest = quiet
+                                    pause = quietEnd - quiet * step / 2
+                                }
+                                right = left
+                                quiet = 0
+                            }
+                        } else {
+                            right += 1
+                        }
+                    } else if value <= 180 * 180 && right >= 3 && left == 0 && (quiet == 0 || ramp == 0) {
+                        if quiet == 0 { quietEnd = end }
+                        ramp = 0
+                        quiet += 1
+                    } else if value > 180 * 180 && right >= 3 && left == 0 && ramp < 2 {
+                        // Allow up to 20 ms of fade on each shoulder. Neither
+                        // shoulder contributes to the duration of the pause.
+                        ramp += 1
+                    } else {
+                        right = 0
+                        quiet = 0
+                        ramp = 0
+                    }
+                    if quiet == 0 { left = 0 }
                     end -= step
                 }
             }
+            if let pause { return pause }
             // At equal energy a continuous sound has no preferred boundary.
             // Keep the latest endpoint unless there is a suitably quiet trough.
             if energy <= 64 * 64 { return best }
