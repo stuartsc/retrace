@@ -34,6 +34,9 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
     public let identity: LiveAudioSampleIdentity
     public let samples: Range<Int64>
     public let recognisedRanges: [Range<Int64>]
+    /// Only a native update with the same complete bounds can claim a match.
+    /// Speech in gaps between recognised runs has its own identity.
+    public let nativeUpdateRanges: [Range<Int64>]
     public let requiresExactPreviewRange: Bool
     public let excerptGrant: ConversationExcerptGrant?
     /// A saved sentence's millisecond bounds, expanded for timestamp rounding.
@@ -48,7 +51,8 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
     public let recognisedUTF8Lengths: [Int]
 
     public init?(storeID: UUID, source: AudioSource, identity: LiveAudioSampleIdentity, samples: Range<Int64>,
-                 recognisedRanges: [Range<Int64>]? = nil, requiresExactPreviewRange: Bool = false,
+                 recognisedRanges: [Range<Int64>]? = nil, nativeUpdateRanges: [Range<Int64>] = [],
+                 requiresExactPreviewRange: Bool = false,
                  excerptGrant: ConversationExcerptGrant? = nil, recognisedUTF8Lengths: [Int] = [],
                  savedSentenceEnvelope: Range<Int64>? = nil, sentencePosition: SentencePosition = .unknown) {
         guard source.isNativeCaptureTrack, identity.isValid, !samples.isEmpty,
@@ -71,6 +75,17 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
         self.savedSentenceEnvelope = savedSentenceEnvelope
         self.sentencePosition = sentencePosition
         guard ranges.count <= 128, ranges.allSatisfy({ !$0.isEmpty && samples.lowerBound <= $0.lowerBound && $0.upperBound <= samples.upperBound }) else { return nil }
+        if !nativeUpdateRanges.isEmpty {
+            guard !requiresExactPreviewRange, excerptGrant == nil, recognisedUTF8Lengths.isEmpty,
+                  sentencePosition == .unknown, savedSentenceEnvelope == nil, recognisedRanges != nil,
+                  nativeUpdateRanges.count <= 128 else { return nil }
+            var last = samples.lowerBound
+            for update in nativeUpdateRanges {
+                guard !update.isEmpty, last <= update.lowerBound, update.upperBound <= samples.upperBound else { return nil }
+                last = update.upperBound
+            }
+        }
+        self.nativeUpdateRanges = nativeUpdateRanges
         guard recognisedUTF8Lengths.isEmpty || (recognisedUTF8Lengths.count == ranges.count &&
             recognisedUTF8Lengths.allSatisfy { (1...16_384).contains($0) } &&
             recognisedUTF8Lengths.reduce(0, +) + ranges.count - 1 <= 16_384) else { return nil }

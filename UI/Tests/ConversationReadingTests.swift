@@ -73,6 +73,54 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(Set(all.map(\.id)).count, all.count)
     }
 
+    func testSavedNativeUpdateWithSoundCueReplacesOnlyItsExactLiveUpdate() throws {
+        try checkNativeHandover(wordRanges: [8_000..<12_000, 12_000..<16_000])
+        try checkNativeHandover(wordRanges: [])
+    }
+
+    private func checkNativeHandover(wordRanges: [Range<Int64>]) throws {
+        let flags = AudioPreparationMetadata.nativeFirstPassPending + "," + AudioPreparationMetadata.firstPassRepairPending
+        let row = AudioTranscription(id: 46, sessionID: nil, text: "[music] go go", startTime: source.approximateOrigin,
+            endTime: source.approximateOrigin.addingTimeInterval(15), source: .microphone, confidence: nil,
+            createdAt: source.approximateOrigin, audioPath: "audio/native.m4a",
+            transcriptStatus: "needs_repair", qualityFlags: flags)
+        let fullUpdate: Range<Int64> = 0..<16_000
+        let receipt = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: source,
+            samples: 0..<240_000, recognisedRanges: wordRanges, nativeUpdateRanges: [fullUpdate]))
+        let native = preview(row.text, fullUpdate)
+        let gap = preview("Wait here.", 0..<8_000)
+        let windowed = preview(row.text, fullUpdate, windowed: true)
+        let otherTrack = preview(row.text, fullUpdate, track: .system)
+        let otherStore = preview(row.text, fullUpdate, nativeStore: UUID())
+        let otherContinuity = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: UUID(),
+            startSample: source.startSample, sampleCount: source.sampleCount, sampleRate: source.sampleRate,
+            approximateOrigin: source.approximateOrigin)
+        let conflictingOrigin = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: source.continuityID,
+            startSample: source.startSample, sampleCount: source.sampleCount, sampleRate: source.sampleRate,
+            approximateOrigin: source.approximateOrigin.addingTimeInterval(1))
+        let independent = [gap, windowed, otherTrack, otherStore, preview(row.text, fullUpdate, identity: otherContinuity),
+                           preview(row.text, fullUpdate, identity: conflictingOrigin)]
+        let original = ConversationReading()
+        let prior = original.rows(live: [native] + independent)
+        let liveID = try XCTUnwrap(prior.first { $0.traceID == native.update.previewTraceID }?.id)
+        let saved = ConversationReading(feed: .init(items: [.recording(row)]), anchors: [row.id: receipt], previous: original)
+        let confirmed = try XCTUnwrap(saved.rows(live: [native]).only)
+        XCTAssertEqual(confirmed.id, liveID)
+        XCTAssertEqual(confirmed.text, row.text)
+        XCTAssertEqual(confirmed.item?.recording, row)
+
+        let concurrent = saved.rows(live: [native] + independent)
+        XCTAssertEqual(concurrent.count, independent.count + 1)
+        XCTAssertEqual(Set(concurrent.compactMap(\.traceID)), Set(independent.compactMap { $0.update.previewTraceID }))
+
+        let competing = recording(47, "[music] go now")
+        let ambiguous = ConversationReading(feed: .init(items: [.recording(row), .recording(competing)]),
+            anchors: [row.id: receipt, competing.id: receipt], previous: original)
+        let unresolved = ambiguous.rows(live: [native])
+        XCTAssertEqual(unresolved.count, 3)
+        XCTAssertEqual(unresolved.first(where: \.isLive)?.id, liveID)
+    }
+
     func testSavedShortExcerptAndGrowingDraftKeepOneParagraphInEitherArrivalOrder() throws {
         let row = recordingExcerpt("The train", id: 41)
         let receipt = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: source,

@@ -115,6 +115,7 @@ public actor AudioTranscriptionQueries {
         cancellation: BackgroundProcessingCancellation? = nil,
         verifiedExcerptMedia: UntranscribedBatch.VerifiedMedia? = nil,
         nativeSpeechRanges: [Range<Int64>] = [],
+        nativeUpdateRanges: [Range<Int64>] = [],
         nativePublicationGrant: NativeFirstPassGrant? = nil
     ) throws -> Bool {
         // A failed decode did not examine the full recording. The manager's
@@ -144,7 +145,12 @@ public actor AudioTranscriptionQueries {
                     ? "repair_decode_failed" : "repair_completed", source: batch.source)
             }
         }
-        if committed, !nativeSpeechRanges.isEmpty { conversationLineage?.savedNativeRanges(nativeSpeechRanges, for: batch) }
+        if committed, !batch.needsFirstPassRepair, batch.windowedExcerpt == nil,
+           transcriptStatus == "needs_repair",
+           qualityFlags?.split(separator: ",").contains(Substring(AudioPreparationMetadata.nativeFirstPassPending)) == true,
+           !nativeSpeechRanges.isEmpty || !nativeUpdateRanges.isEmpty {
+            conversationLineage?.savedNativeRanges(nativeSpeechRanges, updateRanges: nativeUpdateRanges, text: text, for: batch)
+        }
         return committed
     }
 

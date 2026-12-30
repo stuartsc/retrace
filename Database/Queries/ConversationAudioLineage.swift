@@ -43,6 +43,8 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         var excerptGrant: ConversationExcerptGrant?
         var conflicted = false
         var nativeRanges: [Range<Int64>] = []
+        var nativeUpdateRanges: [Range<Int64>] = []
+        var nativeUpdateSignature: HashedAuthenticationCode<SHA256>?
         var sentencePass = 0
         var sentences = [Int64: Sentence]()
     }
@@ -127,11 +129,25 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         }
     }
 
-    func savedNativeRanges(_ ranges: [Range<Int64>], for batch: UntranscribedBatch) {
+    func savedNativeRanges(_ ranges: [Range<Int64>], updateRanges: [Range<Int64>],
+                           text: String, for batch: UntranscribedBatch) {
+        let updateSignature = !updateRanges.isEmpty && updateRanges.count <= 128 && text.utf8.count <= 32_768
+            ? HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: key) : nil
         lock.withLock {
             guard ranges.count <= 128, let recording = byPath[batch.audioPath], recording.rawID == batch.id,
-                  recording.manifest.source == batch.source else { return }
+                  recording.manifest.source == batch.source, !recording.conflicted, recording.sentencePass == 0 else { return }
             byPath[batch.audioPath]?.nativeRanges = ranges
+            let lower = recording.identity.startSample
+            let upper = lower + recording.identity.sampleCount
+            if let updateSignature, updateRanges.allSatisfy({
+                !$0.isEmpty && $0.lowerBound >= lower && $0.upperBound <= upper
+            }) {
+                byPath[batch.audioPath]?.nativeUpdateRanges = updateRanges
+                byPath[batch.audioPath]?.nativeUpdateSignature = updateSignature
+            } else {
+                byPath[batch.audioPath]?.nativeUpdateRanges = []
+                byPath[batch.audioPath]?.nativeUpdateSignature = nil
+            }
         }
     }
 
@@ -248,6 +264,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             let identity = recording.identity
             let samples: Range<Int64>
             var recognised: [Range<Int64>]?
+            var nativeUpdates: [Range<Int64>] = []
             var requiresExact = false
             var sentencePosition: ConversationAudioAnchor.SentencePosition = .unknown
             if row.batchAudioPath == nil, row.id == recording.rawID, row.transcriptionPass == 1 {
@@ -256,9 +273,16 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                     samples = first.lowerBound..<last.upperBound
                     recognised = recording.sourceWindows
                     requiresExact = true
-                } else if let flags = row.qualityFlags, flags.split(separator: ",").contains(Substring(AudioPreparationMetadata.nativeFirstPassPending)) {
+                } else if recording.sentencePass == 0, let flags = row.qualityFlags,
+                          flags.split(separator: ",").contains(Substring(AudioPreparationMetadata.nativeFirstPassPending)) {
                     samples = identity.startSample..<(identity.startSample + identity.sampleCount)
                     recognised = recording.nativeRanges
+                    // Exact update bounds identify the whole saved recognition result.
+                    // Only the narrower speech ranges can support part of that result.
+                    if let signature = recording.nativeUpdateSignature, row.text.utf8.count <= 32_768,
+                       signature == HMAC<SHA256>.authenticationCode(for: Data(row.text.utf8), using: key) {
+                        nativeUpdates = recording.nativeUpdateRanges
+                    }
                 } else { continue }
             } else if row.batchAudioPath == path, recording.sentencePass == row.transcriptionPass,
                       let sentence = recording.sentences[row.id] {
@@ -267,7 +291,8 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                 sentencePosition = sentence.position
             } else { continue }
             result[row.id] = ConversationAudioAnchor(storeID: storeID, source: row.source, identity: identity,
-                                                    samples: samples, recognisedRanges: recognised, requiresExactPreviewRange: requiresExact,
+                                                    samples: samples, recognisedRanges: recognised,
+                                                    nativeUpdateRanges: nativeUpdates, requiresExactPreviewRange: requiresExact,
                                                     excerptGrant: requiresExact ? recording.excerptGrant : nil,
                                                     recognisedUTF8Lengths: requiresExact ? recording.sourceUTF8Lengths : [],
                                                     sentencePosition: sentencePosition)
