@@ -137,13 +137,14 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         private var inspectedDistance: CGFloat = 0
         private var lastRequestedPage: UInt64?
         private var lastVisibleID: String?
+        private var knownReadingOrigin: ReadingOrigin?
         var shouldInitiallyFollow: (@MainActor () -> Bool)?
         private var monitor: Any?
         private weak var attachedWindow: NSWindow?
         private weak var cachedScroll: NSScrollView?
         private var readingWork: DispatchWorkItem?
         private var pendingEnd = false
-        private var endWork: DispatchWorkItem?
+        private var endJump: EndJump?
         private var initialFollowWork: DispatchWorkItem?
         private var initialFollowGeneration = UUID()
         private var initialFollowAttempts = 0
@@ -263,6 +264,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
                 return max(0, document.isFlipped ? visible.minY - document.bounds.minY : document.bounds.maxY - visible.maxY)
             }
             let before = distanceFromNewest()
+            if endRequested { rememberReadingOrigin(in: scroll, document: document) }
             invalidateInitialFollowWork()
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
@@ -296,7 +298,12 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
             cancelEndJump()
             guard isActive(), onReadingPosition != nil || onApproachOlderEnd != nil,
                   let scroll = transcriptScrollView(), let document = scroll.documentView else { return }
-            if endRequested { alignEnd(scroll, document: document) }
+            if endRequested {
+                if knownReadingOrigin?.document !== document {
+                    rememberReadingOrigin(in: scroll, document: document)
+                }
+                alignEnd(scroll, document: document)
+            }
             let prior = before ?? inspectedDistance
             guard let position = recordPosition(in: scroll, document: document) else { return }
             let approaching = LiveContextScrollInteractionObserver.approachesOlderEnd(
@@ -307,27 +314,44 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
             if lastRequestedPage != olderPageRevision, (approaching || endRequested),
                onApproachOlderEnd?() == true {
                 lastRequestedPage = olderPageRevision
-            } else if endRequested, lastPassageID != nil {
-                settleEnd(scroll, document: document, remaining: 4)
+            } else if endRequested, let lastPassageID {
+                observeEndReflow(in: scroll, document: document, passageID: lastPassageID,
+                                 passageVisible: position.includesLast)
             }
         }
 
         private func recordPosition(in scroll: NSScrollView, document: NSView)
-            -> (end: CGFloat, viewport: CGFloat, includesLast: Bool)? {
+            -> (end: CGFloat, viewport: CGFloat, includesLast: Bool, hasVisiblePassage: Bool)? {
             let visible = scroll.documentVisibleRect
             let distance = document.isFlipped ? visible.minY - document.bounds.minY : document.bounds.maxY - visible.maxY
             let end = document.bounds.height - visible.height
             guard distance.isFinite, end.isFinite, visible.height > 0 else { return nil }
             inspectedDistance = distance
             let rows = visiblePassages(in: scroll, document: document, clip: visible)
-            if let id = rows.first, lastVisibleID != id {
-                lastVisibleID = id
-                onReadingPosition?(id)
+            if let id = rows.first {
+                knownReadingOrigin = ReadingOrigin(document: document, y: visible.minY)
+                if lastVisibleID != id {
+                    lastVisibleID = id
+                    onReadingPosition?(id)
+                }
             }
-            return (end, visible.height, rows.includesLast)
+            return (end, visible.height, rows.includesLast, rows.first != nil)
         }
 
-        private func alignEnd(_ scroll: NSScrollView, document: NSView) {
+        private struct ReadingOrigin {
+            weak var document: NSView?
+            let y: CGFloat
+        }
+
+        private func rememberReadingOrigin(in scroll: NSScrollView, document: NSView) {
+            let clip = scroll.documentVisibleRect
+            guard clip.minY.isFinite, visiblePassages(in: scroll, document: document, clip: clip).first != nil else { return }
+            knownReadingOrigin = ReadingOrigin(document: document, y: clip.minY)
+        }
+
+        @discardableResult
+        private func alignEnd(_ scroll: NSScrollView, document: NSView) -> Bool {
+            let initialOrigin = scroll.documentVisibleRect.minY
             for _ in 0..<2 {
                 let clip = scroll.documentVisibleRect
                 let bottom = document.isFlipped ? document.bounds.maxY - clip.height : document.bounds.minY
@@ -336,42 +360,198 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
                 scroll.reflectScrolledClipView(scroll.contentView)
                 scroll.layoutSubtreeIfNeeded()
             }
+            return abs(scroll.documentVisibleRect.minY - initialOrigin) > 1
         }
 
-        // An explicit End can land on an estimated bottom. Wrapped SwiftUI
-        // rows may change the height on subsequent turns, even when the last
-        // row was briefly visible. Only finish that one jump, never fetch from
-        // a layout callback or keep following the footer as the user reads.
-        private func settleEnd(_ scroll: NSScrollView, document: NSView, remaining: Int) {
-            guard remaining > 0 else { return }
-            let work = DispatchWorkItem { [weak self, weak scroll, weak document, olderPageRevision, lastPassageID] in
-                guard let self, let scroll, let document else { return }
-                self.endWork = nil
-                guard self.window != nil, self.isActive(), self.shouldInitiallyFollow?() != true,
-                      self.olderPageRevision == olderPageRevision, self.lastPassageID == lastPassageID,
-                      scroll.documentView === document, self.transcriptScrollView() === scroll else { return }
-                // The last row may already be visible thousands of points
-                // above the lazy stack's estimated bottom. Never scroll away
-                // from that ID. Allow SwiftUI to resolve an unmounted row
-                // between native corrections when the estimate changes.
-                let position = self.recordPosition(in: scroll, document: document)
-                if remaining == 3, position?.includesLast == false,
-                   let reveal = self.revealLastPassage, let lastPassageID {
-                    reveal(lastPassageID)
-                } else if self.revealLastPassage == nil || position?.includesLast == false {
-                    self.alignEnd(scroll, document: document)
-                    _ = self.recordPosition(in: scroll, document: document)
-                }
-                self.settleEnd(scroll, document: document, remaining: remaining - 1)
+        private func moveEndViewport(_ scroll: NSScrollView, document: NSView, to origin: CGFloat) -> Bool {
+            let visible = scroll.documentVisibleRect
+            let bottom = max(document.bounds.minY, document.bounds.maxY - visible.height)
+            let y = min(bottom, max(document.bounds.minY, origin))
+            guard origin.isFinite, y.isFinite, abs(y - visible.minY) > 1 else { return false }
+            document.scroll(NSPoint(x: visible.minX, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            return abs(scroll.documentVisibleRect.minY - visible.minY) > 1
+        }
+
+        private struct EndGeometry: Equatable {
+            let documentFrame: NSRect
+            let viewportSize: NSSize
+        }
+
+        @MainActor
+        private final class EndJump {
+            weak var scroll: NSScrollView?
+            weak var document: NSView?
+            weak var clip: NSClipView?
+            let revision: UInt64
+            let passageID: String
+            let deadline = DispatchTime.now() + .milliseconds(750)
+            let documentPostedFrameChanges: Bool
+            let clipPostedFrameChanges: Bool
+            var geometry: EndGeometry
+            var observers: [NSObjectProtocol] = []
+            var expiration: DispatchWorkItem?
+            var correction: DispatchWorkItem?
+            var correctionsRemaining = 8
+            var revealsRemaining = 2
+            var checkAfterReveal = false
+            var checkingAboveFooter = false
+
+            init(scroll: NSScrollView, document: NSView, revision: UInt64, passageID: String) {
+                let clip = scroll.contentView
+                self.scroll = scroll
+                self.document = document
+                self.clip = clip
+                self.revision = revision
+                self.passageID = passageID
+                documentPostedFrameChanges = document.postsFrameChangedNotifications
+                clipPostedFrameChanges = clip.postsFrameChangedNotifications
+                geometry = EndGeometry(documentFrame: document.frame, viewportSize: clip.bounds.size)
             }
-            endWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16), execute: work)
+
+            var currentGeometry: EndGeometry? {
+                guard let document, let clip else { return nil }
+                return EndGeometry(documentFrame: document.frame, viewportSize: clip.bounds.size)
+            }
+
+            deinit {
+                expiration?.cancel()
+                correction?.cancel()
+                for observer in observers { NotificationCenter.default.removeObserver(observer) }
+            }
+        }
+
+        // Wrapped lazy rows can change the estimated bottom after End has
+        // already made the last passage visible. During that jump, wait for
+        // native size changes and coalesce them before checking the passage.
+        // A geometry change never requests another page.
+        private func observeEndReflow(in scroll: NSScrollView, document: NSView, passageID: String,
+                                      passageVisible: Bool) {
+            guard window != nil else { return }
+            let jump = EndJump(scroll: scroll, document: document, revision: olderPageRevision, passageID: passageID)
+            let clip = scroll.contentView
+            endJump = jump
+            document.postsFrameChangedNotifications = true
+            clip.postsFrameChangedNotifications = true
+            jump.observers = [document, clip].map { view in
+                NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification,
+                    object: view, queue: .main) { [weak self, weak jump] _ in
+                    MainActor.assumeIsolated {
+                        guard let jump else { return }
+                        self?.scheduleEndCorrection(jump)
+                    }
+                }
+            }
+            let expiration = DispatchWorkItem { [weak self, weak jump] in
+                guard let self, let jump, self.endJump === jump else { return }
+                self.cancelEndJump()
+            }
+            jump.expiration = expiration
+            DispatchQueue.main.asyncAfter(deadline: jump.deadline, execute: expiration)
+            if !passageVisible { scheduleEndCorrection(jump, force: true) }
+        }
+
+        private func scheduleEndCorrection(_ jump: EndJump, force: Bool = false) {
+            guard endJump === jump, jump.correction == nil, let geometry = jump.currentGeometry,
+                  force || geometry != jump.geometry else { return }
+            let correction = DispatchWorkItem { [weak self, weak jump] in
+                guard let jump else { return }
+                self?.correctEnd(jump)
+            }
+            jump.correction = correction
+            // Let the layout that changed the native frame finish making
+            // its row markers before checking the visible passage.
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16), execute: correction)
+        }
+
+        private func correctEnd(_ jump: EndJump) {
+            guard endJump === jump else { return }
+            jump.correction = nil
+            guard DispatchTime.now() < jump.deadline, jump.correctionsRemaining > 0,
+                  let window, let scroll = jump.scroll, let document = jump.document,
+                  let geometry = jump.currentGeometry, scroll.window === window,
+                  ownsEndScroll(scroll),
+                  scroll.documentView === document, scroll.contentView === jump.clip,
+                  isActive(), shouldInitiallyFollow?() != true,
+                  olderPageRevision == jump.revision, lastPassageID == jump.passageID else {
+                cancelEndJump()
+                return
+            }
+            jump.geometry = geometry
+            jump.correctionsRemaining -= 1
+            let checkAfterReveal = jump.checkAfterReveal
+            jump.checkAfterReveal = false
+            let checkedAboveFooter = jump.checkingAboveFooter
+            jump.checkingAboveFooter = false
+            guard let position = recordPosition(in: scroll, document: document), endJump === jump else { return }
+            let fallback = knownReadingOrigin?.document === document ? knownReadingOrigin?.y : nil
+            let retryFailed = checkAfterReveal && jump.revealsRemaining == 0 && !position.includesLast
+            if jump.correctionsRemaining == 0 || retryFailed {
+                if !position.hasVisiblePassage, let fallback {
+                    _ = moveEndViewport(scroll, document: document, to: fallback)
+                    _ = recordPosition(in: scroll, document: document)
+                }
+                cancelEndJump()
+                return
+            }
+            guard !position.includesLast else { return }
+            if checkedAboveFooter && !position.hasVisiblePassage {
+                // No neighbouring paragraph was realised either. Only now
+                // fall back to the last known readable part of this document.
+                if let fallback, moveEndViewport(scroll, document: document, to: fallback) {
+                    scheduleEndCorrection(jump, force: true)
+                    return
+                }
+            }
+            if !checkAfterReveal, jump.revealsRemaining > 0, let revealLastPassage {
+                // SwiftUI can locate an unmounted row by ID even if the
+                // estimated native bottom is several screens away.
+                jump.revealsRemaining -= 1
+                jump.checkAfterReveal = true
+                revealLastPassage(jump.passageID)
+                scheduleEndCorrection(jump, force: true)
+            } else {
+                let movedToEnd = alignEnd(scroll, document: document)
+                if revealLastPassage == nil {
+                    _ = recordPosition(in: scroll, document: document)
+                } else if movedToEnd {
+                    // A proxy can move to a different blank estimate. Inspect
+                    // the newly aligned footer before spending another reveal.
+                    jump.checkAfterReveal = true
+                    scheduleEndCorrection(jump, force: true)
+                } else if !position.hasVisiblePassage {
+                    // A lazy footer can be taller than a whole viewport.
+                    // Give the nearby rows one layout turn before travelling
+                    // hundreds of passages back to the previous reading point.
+                    jump.checkingAboveFooter = true
+                    let clip = scroll.documentVisibleRect
+                    let towardsNewest = document.isFlipped ? -clip.height : clip.height
+                    if moveEndViewport(scroll, document: document, to: clip.minY + towardsNewest) {
+                        scheduleEndCorrection(jump, force: true)
+                    }
+                }
+            }
+        }
+
+        private func ownsEndScroll(_ scroll: NSScrollView) -> Bool {
+            guard cachedScroll === scroll, contains(scroll), !scroll.isHiddenOrHasHiddenAncestor,
+                  let content = window?.contentView else { return false }
+            // A replacement can cover an old reader without changing either
+            // rectangle. Reject a different scroller in front of its clip.
+            let clip = scroll.contentView
+            let centre = NSPoint(x: clip.bounds.midX, y: clip.bounds.midY)
+            let inWindow = clip.convert(centre, to: nil)
+            guard let hit = content.hitTest(content.convert(inWindow, from: nil)),
+                  let frontScroll = (hit as? NSScrollView) ?? hit.enclosingScrollView else { return true }
+            return frontScroll === scroll || frontScroll.isDescendant(of: scroll) || !contains(frontScroll)
         }
 
         func cancelEndJump() {
             pendingEnd = false
-            endWork?.cancel()
-            endWork = nil
+            guard let jump = endJump else { return }
+            endJump = nil
+            jump.document?.postsFrameChangedNotifications = jump.documentPostedFrameChanges
+            jump.clip?.postsFrameChangedNotifications = jump.clipPostedFrameChanges
         }
 
         private func visiblePassages(in scroll: NSScrollView, document: NSView, clip: NSRect) -> (first: String?, includesLast: Bool) {
@@ -398,6 +578,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
             inspectedDistance = 0
             lastRequestedPage = nil
             lastVisibleID = nil
+            knownReadingOrigin = nil
         }
 
         private func hasTranscriptRow(in scroll: NSScrollView) -> Bool {
@@ -490,7 +671,6 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         }
 
         deinit {
-            endWork?.cancel()
             readingWork?.cancel()
             initialFollowWork?.cancel()
             if let monitor { NSEvent.removeMonitor(monitor) }
