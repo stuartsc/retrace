@@ -43,7 +43,7 @@ enum PublicRecordingReviewRun {
         await manager.setWindowedQualityReader(.init(agreement: output.readingAgreement,
             privacyPermit: { try output.permit() }) { batch in
                 guard paths.contains(batch.audioPath) else { throw MarkerAudioMediaError.unavailable }
-                return try await WindowedExcerptAudio.readQuality(batch, storeID: storeID, queries: queries,
+                return try await WindowedExcerptAudio.readRegistered(batch, storeID: storeID, queries: queries,
                     markers: markers, media: media)
             })
         await manager.setStandaloneExcerptReviewAvailability { _ in

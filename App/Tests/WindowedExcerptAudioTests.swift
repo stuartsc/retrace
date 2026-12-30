@@ -1687,11 +1687,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let selection = try XCTUnwrap(WindowedExcerptAudioSelection(retained))
             let retainedAudio = try await store.read(selection)
             XCTAssertEqual(retainedAudio, original)
-            let mediaReader = AudioRefinementMediaReader { path, source in
-                guard let manifest = try await store.markers.audioManifest(relativePath: path),
-                      manifest.source == source else { throw MarkerAudioMediaError.invalidMedia }
-                return (manifest, try await store.media.verifiedBytes(for: manifest))
-            }
+            let mediaReader = store.registeredReviewReader()
             // A prior success is no guarantee that a later model load will work.
             // A failed turn must leave this row eligible for a fresh reviewer.
             for failure in [true, false] {
@@ -1733,10 +1729,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let governor = LimitedQualityPermits(released: completed)
         let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: store.queries,
             audioWriter: AudioSegmentWriter(storageRoot: store.root), governor: governor)
-        await manager.setWindowedQualityReader(.init { batch in
-            try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
-                                                       markers: store.markers, media: store.media)
-        })
+        await manager.setWindowedQualityReader(store.registeredQualityReader())
         await manager.setStandaloneExcerptReviewAvailability { _ in availability }
         let input = AsyncStream<CapturedAudio>.makeStream()
         let worker = Task { await manager.startProcessing(audioStream: input.stream) }
@@ -1761,10 +1754,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             try different.write(to: first.receipt.fileURL, options: .atomic)
 
             let store = try await Store(root)
-            let reader = WindowedExcerptQualityReader { batch in
-                try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
-                                                           markers: store.markers, media: store.media)
-            }
+            let reader = store.registeredQualityReader()
             let writer = AudioSegmentWriter(storageRoot: root)
             let model = QualityFixtureModel {}
             let oldest = try await store.queries.getFreshPendingBatch()
@@ -2123,10 +2113,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
         XCTAssertNotEqual(expected, try ExactAudioDecoder.decode(aac: different, expectedFrames: 32_000))
         try await original.close()
         let store = try await Store(root)
-        let reader = WindowedExcerptQualityReader { batch in
-            try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
-                                                       markers: store.markers, media: store.media)
-        }
+        let reader = store.registeredQualityReader()
         if change == .beforeRead { try different.write(to: picked.receipt.fileURL, options: .atomic) }
         let started = change == .beforeRead ? nil : expectation(description: "First verified model input")
         let gate = QualityFixtureGate()
@@ -2383,6 +2370,40 @@ final class WindowedExcerptAudioTests: XCTestCase {
         func read(_ selection: WindowedExcerptAudioSelection, storeID: UUID? = nil) async throws -> Data {
             try await WindowedExcerptAudio.read(selection, storeID: storeID ?? self.storeID,
                 queries: queries, markers: markers, media: media)
+        }
+
+        // These workers use the provisional transcript's exact media and also
+        // need a current privacy permit when the recording is recovery PCM.
+        func registeredQualityReader() -> WindowedExcerptQualityReader {
+            let privacy = AudioPrivacyOutput()
+            let checkedMedia = checkedReader(privacy)
+            return WindowedExcerptQualityReader(agreement: privacy.readingAgreement,
+                privacyPermit: { try privacy.permit() }) { batch in
+                try await WindowedExcerptAudio.readRegistered(batch, storeID: storeID, queries: queries,
+                    markers: markers, media: checkedMedia)
+            }
+        }
+
+        func registeredReviewReader() -> AudioRefinementMediaReader {
+            let privacy = AudioPrivacyOutput()
+            let checkedMedia = checkedReader(privacy)
+            return AudioRefinementMediaReader(agreement: privacy.readingAgreement,
+                privacyPermit: { try privacy.permit() }) { path, source in
+                guard let manifest = try await markers.audioManifest(relativePath: path, recordMetrics: false),
+                      manifest.source == source else { throw MarkerAudioMediaError.invalidMedia }
+                let bytes = try await checkedMedia.verifiedBytes(for: manifest, recordMetrics: false)
+                if manifest.hasRecoveryPCMOrigin {
+                    guard try await queries.recoveryReviewMediaMatches(manifest) else {
+                        throw MarkerAudioMediaError.invalidMedia
+                    }
+                }
+                return (manifest, bytes)
+            }
+        }
+
+        private func checkedReader(_ privacy: AudioPrivacyOutput) -> MarkerAudioMediaService {
+            MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID },
+                output: privacy, check: { try await database.requireAudioPrivacyAccess(to: $0) })
         }
 
         // Exercise the normal cache registrations without encoding 180 unrelated recordings.

@@ -1256,28 +1256,8 @@ public actor ServiceContainer {
         }
         let queries = AudioTranscriptionQueries(db: connection)
         let markers = try timelineMarkers(), media = try registeredAudioReader()
-        guard batch.requiresVerifiedRecoveryMedia || AudioRecoveryPath.isRecording(batch.audioPath) else {
-            return try await WindowedExcerptAudio.readQuality(batch, storeID: database.activityStoreID(),
-                queries: queries, markers: markers, media: media)
-        }
-        guard let manifest = try await markers.audioManifest(relativePath: batch.audioPath, recordMetrics: false),
-              try await queries.pendingRecoveryMediaMatches(batch, manifest: manifest) else {
-            throw MarkerAudioMediaError.unavailable
-        }
-        let bytes: Data
-        if batch.windowedExcerpt != nil {
-            let verified = try await WindowedExcerptAudio.readQuality(batch, storeID: database.activityStoreID(),
-                queries: queries, markers: markers, media: media)
-            guard verified.manifest == manifest else { throw MarkerAudioMediaError.invalidMedia }
-            bytes = verified.bytes
-        } else {
-            bytes = try await media.verifiedBytes(for: manifest, recordMetrics: false)
-        }
-        try BackgroundProcessingContext.checkCancellation()
-        guard try await queries.pendingRecoveryMediaMatches(batch, manifest: manifest) else {
-            throw MarkerAudioMediaError.unavailable
-        }
-        return (manifest, bytes)
+        return try await WindowedExcerptAudio.readRegistered(batch, storeID: database.activityStoreID(),
+            queries: queries, markers: markers, media: media)
     }
 
     public func markerMedia() async throws -> MarkerAudioMediaService {
