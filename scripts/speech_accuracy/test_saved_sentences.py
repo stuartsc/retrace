@@ -1,6 +1,8 @@
 """Regression checks for the saved sentence score and input gates."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from speech_accuracy import saved_sentences as saved
+
+
+EXIT_LINE = "RETRACE_XCTEST_EXIT status=0"
 
 
 class SavedSentencesTests(unittest.TestCase):
@@ -90,6 +95,149 @@ class SavedSentencesTests(unittest.TestCase):
             os.mkfifo(path)
             with self.assertRaisesRegex(saved.InputError, "regular_file"):
                 saved.read_bounded(path, 100)
+
+    def replay_log(self, results):
+        start = "2026-12-30 04:12:29.490"
+        end = "2026-12-30 04:12:30.512"
+        case = "-[RetraceTests.RecordedSentenceReplayTests testOrdinarySavedSentenceThroughAutomaticReview]"
+        suites = ("Selected tests", "RetracePackageTests.xctest", "RecordedSentenceReplayTests")
+        summary = "\t Executed 1 test, with 0 failures (0 unexpected) in 1.022 (1.022) seconds"
+        return [
+            *(f"Test Suite '{suite}' started at {start}." for suite in suites),
+            f"Test Case '{case}' started.",
+            "Local diagnostic with private words.",
+            f"Test Case '{case}' passed (1.022 seconds).",
+            *(line for suite in reversed(suites) for line in (f"Test Suite '{suite}' passed at {end}.", summary)),
+            "SAVED_REPLAY stages=72 awaiting=0",
+            f"CONVERSATION_PROJECTION stages=72 sha256={hashlib.sha256(results).hexdigest()}",
+        ]
+
+    def complete_log(self, lines, newline="\n"):
+        return newline.join([*lines, EXIT_LINE, ""]).encode()
+
+    def test_accepts_single_direct_pass_with_in_run_or_buffered_receipts(self):
+        raw = json.dumps(self.rows).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        lines = self.replay_log(raw)
+        for ordering in (lines, lines[:4] + lines[-2:] + lines[4:-2]):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(newline=newline):
+                    self.assertEqual(saved.validate_replay_log(self.complete_log(ordering, newline), digest),
+                                     {"xctest_passed": True, "stages": 72, "awaiting": 0})
+
+    def test_rejects_unrelated_incomplete_or_ambiguous_xctest_runs(self):
+        raw = json.dumps(self.rows).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        lines = self.replay_log(raw)
+        failures = {
+            "wrong_test": ([line.replace("testOrdinarySavedSentenceThroughAutomaticReview", "testOther")
+                            for line in lines], "replay_xctest"),
+            "wrong_module": ([line.replace("-[RetraceTests.", "-[AppTests.") for line in lines], "replay_xctest"),
+            "missing_start": (lines[:3] + lines[4:], "replay_xctest"),
+            "missing_pass": (lines[:5] + lines[6:], "replay_xctest"),
+            "missing_summary": (lines[:-3] + lines[-2:], "replay_xctest"),
+            "skipped_case": ([line.replace("passed (1.022 seconds)", "skipped (1.022 seconds)")
+                              for line in lines], "replay_xctest"),
+            "skip_summary": ([line.replace("0 failures", "1 test skipped and 0 failures") for line in lines],
+                             "replay_xctest"),
+            "failing_summary": ([line.replace("0 failures", "1 failure") for line in lines], "replay_xctest"),
+            "duplicate_run": (lines + lines, "replay_xctest"),
+            "two_runs_one_receipt": (lines[:-2] + lines, "replay_xctest"),
+            "abort_after_pass": (lines + ["zsh: abort trap  xcrun xctest"], "replay_interrupted"),
+            "signal_after_pass": (lines + ["error: Exited with unexpected signal code 6"], "replay_interrupted"),
+            "swift_testing": (lines + ["◇ Test run started."], "replay_interrupted"),
+            "pending_requests": (lines + ["PUBLIC_REQUESTS stage=2 count=1"], "replay_interrupted"),
+        }
+        for name, (changed, error) in failures.items():
+            with self.subTest(name=name), self.assertRaisesRegex(saved.InputError, error):
+                saved.validate_replay_log(self.complete_log(changed), digest)
+
+    def test_rejects_stale_or_malformed_replay_receipts(self):
+        raw = json.dumps(self.rows).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        lines = self.replay_log(raw)
+        failures = {
+            "missing_progress": (lines[:-2] + lines[-1:], "replay_completion"),
+            "partial_replay": (lines[:-2] + [lines[-2].replace("awaiting=0", "awaiting=1"), lines[-1]],
+                               "replay_completion"),
+            "duplicate_progress": (lines + [lines[-2]], "replay_completion"),
+            "missing_projection": (lines[:-1], "replay_projection"),
+            "duplicate_projection": (lines + [lines[-1]], "replay_projection"),
+            "wrong_stage_count": (lines[:-1] + [lines[-1].replace("stages=72", "stages=71")], "replay_projection"),
+            "uppercase_digest": (lines[:-1] + [lines[-1].replace(digest, digest.upper())], "replay_projection"),
+            "extra_projection_data": (lines[:-1] + [lines[-1] + " extra"], "replay_projection"),
+            "premature_receipts": (lines[-2:] + lines[:-2], "replay_completion"),
+            "stale_digest": (self.replay_log(raw + b" "), "replay_results_digest"),
+        }
+        for name, (changed, error) in failures.items():
+            with self.subTest(name=name), self.assertRaisesRegex(saved.InputError, error):
+                saved.validate_replay_log(self.complete_log(changed), digest)
+
+    def test_rejects_missing_or_nonfinal_xctest_exit(self):
+        raw = json.dumps(self.rows).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        lines = self.replay_log(raw)
+        failures = {
+            "absent": lines,
+            "repeated": [*lines, EXIT_LINE, EXIT_LINE],
+            "before_projection": [*lines[:-1], EXIT_LINE, lines[-1]],
+            "before_final_summary": [*lines[:-3], EXIT_LINE, *lines[-3:]],
+            "followed_by_output": [*lines, EXIT_LINE, "Private diagnostic"],
+            "nonzero_exit": [*lines, "RETRACE_XCTEST_EXIT status=1"],
+            "malformed": [*lines, EXIT_LINE + " "],
+        }
+        for name, changed in failures.items():
+            with self.subTest(name=name), self.assertRaisesRegex(saved.InputError, "replay_exit"):
+                saved.validate_replay_log("\n".join(changed).encode(), digest)
+
+    def test_cli_requires_log_and_emits_only_content_free_receipt(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            raw = json.dumps(self.rows).encode()
+            results = folder / "results.json"
+            results.write_bytes(raw)
+            log = folder / "direct.log"
+            log.write_bytes(self.complete_log(self.replay_log(raw)))
+            args = ["score", "--inventory", str(folder / "holdout.json"), "--results", str(results)]
+            output, errors = io.StringIO(), io.StringIO()
+            references = [saved.tokens("No, no more.")] * saved.CLIPS
+            with patch.object(saved, "load_references", return_value=references), redirect_stdout(output):
+                with patch.object(saved.sys, "argv", args), redirect_stderr(errors), self.assertRaises(SystemExit) as cm:
+                    saved.main()
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("--log", errors.getvalue())
+                with patch.object(saved.sys, "argv", args + ["--log", str(log)]):
+                    saved.main()
+                summary = json.loads(output.getvalue())
+                self.assertEqual(summary["replay_receipt"], {"xctest_passed": True, "stages": 72, "awaiting": 0})
+                self.assertNotIn("Local diagnostic", output.getvalue())
+                self.assertNotIn("No, no more.", output.getvalue())
+                self.assertNotIn(str(folder), output.getvalue())
+
+    def test_cli_rejects_symlink_oversize_and_mismatched_log(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            raw = json.dumps(self.rows).encode()
+            results = folder / "results.json"
+            results.write_bytes(raw)
+            log = folder / "direct.log"
+            log.write_bytes(self.complete_log(self.replay_log(raw)))
+            link = folder / "link.log"
+            link.symlink_to(log)
+            stale = folder / "stale.log"
+            stale.write_bytes(self.complete_log(self.replay_log(raw + b" ")))
+            for path, limit, error in ((link, saved.REPLAY_LOG_LIMIT, "unreadable_input"),
+                                       (log, 32, "input_size"),
+                                       (stale, saved.REPLAY_LOG_LIMIT, "replay_results_digest")):
+                output, errors = io.StringIO(), io.StringIO()
+                args = ["score", "--inventory", "unused", "--results", str(results), "--log", str(path)]
+                with self.subTest(error=error), patch.object(saved, "REPLAY_LOG_LIMIT", limit):
+                    with patch.object(saved.sys, "argv", args), redirect_stdout(output), redirect_stderr(errors):
+                        with self.assertRaises(SystemExit) as cm:
+                            saved.main()
+                    self.assertEqual(cm.exception.code, 2)
+                    self.assertEqual(output.getvalue(), "")
+                    self.assertEqual(errors.getvalue(), f"Saved-sentence report rejected ({error}).\n")
 
     def test_invalid_result_grid(self):
         for rows in (self.rows[:-1], self.rows[:-1] + self.rows[:1], {}):

@@ -137,7 +137,7 @@ Run the companion's offline tests with `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scr
 
 ## Which words survive the ordinary save and review path?
 
-Use this separate diagnostic for a complete first save. It replays 24 public Australian VCTK 0.92 sentences (p326 and p374, 218 reference words) through AAC, the recording managers, private SQLite and the saved transcript reader. These sentences have been used for diagnosis. Use a fresh, independent corpus for acceptance. The test does not measure live latency, microphone coverage or speaker identity.
+Use this diagnostic for a complete first save. It replays 24 public Australian VCTK 0.92 sentences (p326 and p374, 218 reference words) through AAC, the recording managers, private SQLite and the production Conversation view model. At each stage the saved wording in chronological order must match the text Conversation admits, byte for byte. A hidden guess, a filtered sound label or an order change can therefore stop publication of a misleading score. Each clip has its own recording. This check cannot measure a screen draw, live latency, microphone coverage, cross-recording overlap or speaker identity. These sentences have been used for diagnosis. Use a fresh, independent corpus for acceptance.
 
 Use two new private directories (mode 0700) on a trusted Mac with Apple audio services available. Set `ref` and `run` to their absolute paths. Copy `saved_sentence_sources.json` byte-for-byte to `$ref/holdout.json`. For the text and microphone audio paths in each row, place each original file beside that copy using its basename prefixed by `decoded-`. For example, the first pair is `decoded-p326_361.txt` and `decoded-p326_361_mic1.flac`. The converter checks source and output hashes. FFmpeg 8.0 reproduced the pinned PCM.
 
@@ -146,20 +146,43 @@ umask 077
 export RETRACE_TEST_DISABLE_FILE_LOGGING=1 RETRACE_TEST_NONINTERACTIVE=1
 export RETRACE_RECORDED_PASS_DIR="$run"
 python3 -B scripts/speech_accuracy/prepare_sentences.py --inventory "$ref/holdout.json" --output "$run/holdout.bin"
-swift test --filter RecordedSentenceReplayTests
+swift build --build-tests --jobs 2
+suite="$(swift build --show-bin-path)/RetracePackageTests.xctest"
+```
+
+Run the following function in the same shell. Keep a separate private log for each attempt. Darwin XCTest and the recorder write to different streams. Saving them separately prevents an app diagnostic from splitting a test verdict in half. The scorer expects a direct run of one XCTest case, including its exit status. The extra suite emitted by `swift test` would make that evidence ambiguous.
+
+```sh
+replay_saved_conversation() {
+  attempt=$(mktemp -d "$run/check.XXXXXXXX") || return 1
+  log="$attempt/direct.log"
+  result=0
+  /usr/bin/nice -n 19 /usr/bin/xcrun xctest -XCTest \
+    'RetraceTests.RecordedSentenceReplayTests/testOrdinarySavedSentenceThroughAutomaticReview' \
+    "$suite" > "$attempt/stdout" 2> "$attempt/stderr" || result=$?
+  cat "$attempt/stderr" "$attempt/stdout" > "$log" || return 1
+  printf '\nRETRACE_XCTEST_EXIT status=%d\n' "$result" >> "$log" || return 1
+  grep -E '^(SAVED_REPLAY |CONVERSATION_PROJECTION |PUBLIC_REQUESTS |RETRACE_XCTEST_EXIT )' "$log" || return 1
+  return "$result"
+}
+replay_saved_conversation
 ```
 
 The recording test stops with an explicit skip whenever a model reading is due. For each printed `PUBLIC_REQUESTS` batch, use its stage and SHA-256 as `stage` and `pin`. Set `model` to the local path of the pinned multilingual Small model for stage 1 or Large v3 Turbo for stages 2 and 3. Each request binds the PCM, prompt, language and timing options. The decoder checks the request digest and model bytes before inference. Keep the test data, generated requests, answers and results private. Use only public clips in this exchange.
 
 ```sh
 RETRACE_RECORDED_PASS_STAGE="$stage" RETRACE_RECORDED_REQUEST_SHA256="$pin" \
-  RETRACE_RECORDED_PASS_MODEL="$model" swift test --filter RecordedModelReplayTests
-swift test --filter RecordedSentenceReplayTests
+  RETRACE_RECORDED_PASS_MODEL="$model" /usr/bin/nice -n 19 /usr/bin/xcrun xctest \
+  -XCTest RetraceTests.RecordedModelReplayTests "$suite" &&
+  replay_saved_conversation
 ```
 
-Repeat only for outstanding requests. Keep the same scratch directory for all stages of one run. An intermediate skip, a decoder result or a transcription in the model log cannot establish what the reader saw. Require a final passing recording test with `SAVED_REPLAY stages=72 awaiting=0` and no skips. A selective third pass may legitimately make no request. The score measures the text actually retained at each stage, including cases where earlier wording won.
+Repeat only for outstanding requests. Keep the same scratch directory for all stages of one run. A selective third pass may make no request. Every stage still checks the words that survived. The test publishes a new `results.json` exclusively and refuses to replace an earlier result.
+
+Use the final attempt's `$log`. Require a single passing case, zero skips, `SAVED_REPLAY stages=72 awaiting=0`, `CONVERSATION_PROJECTION stages=72 sha256=…` matching the file and the successful process exit. Keep the original log and file together. This check establishes consistency within a trusted local run. Record the source commit and test executable digest separately before comparing releases. Re-scoring an archived pair cannot establish the behaviour of a newer build.
 
 ```sh
-python3 -B scripts/speech_accuracy/saved_sentences.py --inventory "$ref/holdout.json" --results "$run/results.json"
+python3 -B scripts/speech_accuracy/saved_sentences.py --inventory "$ref/holdout.json" \
+  --results "$run/results.json" --log "$log"
 PYTHONPATH=scripts python3 -B -m unittest discover -s scripts/speech_accuracy -p 'test_*.py'
 ```

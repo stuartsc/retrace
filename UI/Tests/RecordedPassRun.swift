@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Database
 import Foundation
 import Processing
@@ -18,18 +19,22 @@ struct RecordedPassRun: Sendable {
 
     func service(_ stage: Int) -> any TranscriptionProtocol { readers[stage - 1] }
 
-    func record(_ stage: Int, rows: [AudioTranscription], aac: Data, attempts: Int,
+    func record(_ witness: RecordedConversationWitness, aac: Data, attempts: Int,
                 kept: Int, refined: Int, skipped: Int, failed: Int, deferred: Int) async throws -> Bool {
+        let stage = witness.stage
         let reader = readers[stage - 1]
         if await reader.waiting { return false }
-        let words = rows.sorted {
-            $0.startTime == $1.startTime ? $0.id < $1.id : $0.startTime < $1.startTime
-        }.map(\.text).joined(separator: " ")
-        let result = SavedReading(index: index, stage: stage, words: words, attempts: attempts,
+        let result = SavedReading(index: index, stage: stage, words: witness.words, attempts: attempts,
             kept: kept, refined: refined, skipped: skipped, failed: failed, deferred: deferred,
             aacSHA256: digest(aac), modelCalls: await reader.calls)
         try await reader.finish(result)
         return true
+    }
+
+    static func scoringWords(_ rows: [AudioTranscription]) -> String {
+        rows.sorted {
+            ($0.startTime, $0.endTime, $0.id) < ($1.startTime, $1.endTime, $1.id)
+        }.map(\.text).joined(separator: " ")
     }
 
     static func forEachRecording(_ body: (RecordedPassRun) async throws -> Void) async throws {
@@ -82,8 +87,28 @@ struct RecordedPassRun: Sendable {
             }
         }
         guard awaiting == 0 else { throw XCTSkip("Model requests exported. Replay still incomplete.") }
+        // A stage can be saved only by consuming its verified Conversation witness.
         guard saved.count == 72 else { throw ReplayError.missingStage }
-        try JSONEncoder().encode(saved).write(to: exchange.appendingPathComponent("results.json"), options: .withoutOverwriting)
+        let resultBytes = try JSONEncoder().encode(saved)
+        try publish(resultBytes, to: exchange)
+        print("CONVERSATION_PROJECTION stages=\(saved.count) sha256=\(digest(resultBytes))")
+    }
+
+    private static func publish(_ bytes: Data, to directory: URL) throws {
+        let files = FileManager.default
+        let staging = directory.appendingPathComponent("results-\(UUID())", isDirectory: true)
+        let staged = staging.appendingPathComponent("results.json")
+        let result = directory.appendingPathComponent("results.json")
+        do {
+            try files.createDirectory(at: staging, withIntermediateDirectories: false,
+                                      attributes: [.posixPermissions: 0o700])
+            defer { try? files.removeItem(at: staging) }
+            try bytes.write(to: staged, options: .withoutOverwriting)
+            // Linking the closed file atomically publishes it and refuses an existing destination.
+            guard Darwin.link(staged.path, result.path) == 0 else { throw ReplayError.publication }
+        } catch {
+            throw ReplayError.publication
+        }
     }
 }
 
@@ -95,7 +120,7 @@ private struct SavedReading: Encodable, Sendable {
     let modelCalls: Int
 }
 
-private enum ReplayError: Error { case input, model, missingStage, changedRequest, unexpectedCall }
+private enum ReplayError: Error { case input, model, missingStage, changedRequest, unexpectedCall, publication }
 
 private func digest(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()

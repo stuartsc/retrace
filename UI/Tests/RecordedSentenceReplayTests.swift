@@ -12,7 +12,18 @@ final class RecordedSentenceReplayTests: XCTestCase {
         case source, audio, missingCompletion, unexpectedPage
     }
 
-    private typealias Reading = (rows: [AudioTranscription], bytes: Data)
+    private struct Reading {
+        let rows: [AudioTranscription]
+        let bytes: Data
+        let interval: DateInterval
+
+        func record(_ stage: Int, for job: RecordedPassRun, attempts: Int, kept: Int, refined: Int,
+                    skipped: Int, failed: Int, deferred: Int) async throws -> Bool {
+            let witness = try await RecordedConversationProjection.verify(rows, within: interval, stage: stage)
+            return try await job.record(witness, aac: bytes, attempts: attempts, kept: kept,
+                                        refined: refined, skipped: skipped, failed: failed, deferred: deferred)
+        }
+    }
 
     func testOrdinarySavedSentenceThroughAutomaticReview() async throws {
         try await RecordedPassRun.forEachRecording { job in
@@ -72,8 +83,9 @@ final class RecordedSentenceReplayTests: XCTestCase {
             }
 
             func savedRows(after stage: Int) async throws -> Reading {
-                let page = try await queries.getContextPage(from: start, to: end.addingTimeInterval(1), limit: 256)
-                guard page.nextCursor == nil else { throw IntegrityError.unexpectedPage }
+                let interval = DateInterval(start: start, end: end.addingTimeInterval(1))
+                let page = try await queries.getContextPage(from: interval.start, to: interval.end, limit: 256)
+                guard page.nextCursor == nil, !page.scanIncomplete else { throw IntegrityError.unexpectedPage }
                 for row in page.entries {
                     guard row.audioPath == path, row.source == receipt.source,
                           (1...stage).contains(row.transcriptionPass),
@@ -82,7 +94,7 @@ final class RecordedSentenceReplayTests: XCTestCase {
                 }
                 let registeredBytes = try await media.verifiedBytes(for: manifest, recordMetrics: false)
                 guard registeredBytes == bytes else { throw IntegrityError.audio }
-                return (page.entries, registeredBytes)
+                return Reading(rows: page.entries, bytes: registeredBytes, interval: interval)
             }
 
             let released = expectation(description: "The saved first-pass turn released its permit")
@@ -102,7 +114,7 @@ final class RecordedSentenceReplayTests: XCTestCase {
             let failed = attempts != 1 || (!ready && raw == nil) ||
                 raw?.transcriptStatus == "pending" || raw?.transcriptStatus == AudioTranscriptStatus.decodeFailed.rawValue
             let unready = raw?.transcriptStatus == "needs_repair"
-            if try await job.record(1, rows: firstRows.rows, aac: firstRows.bytes, attempts: attempts, kept: ready ? 1 : 0,
+            if try await firstRows.record(1, for: job, attempts: attempts, kept: ready ? 1 : 0,
                 refined: 0, skipped: !ready && !unready && !failed ? 1 : 0, failed: failed ? 1 : 0,
                 deferred: unready ? 1 : 0) {
                 guard !failed && !unready else { throw IntegrityError.missingCompletion }
@@ -131,7 +143,7 @@ final class RecordedSentenceReplayTests: XCTestCase {
                 await quality.processAllPendingRefinements(maxBatches: 1, recentSince: since, freshOnly: true)
             }
             let secondRows = try await savedRows(2)
-            if try await job.record(2, rows: secondRows.rows, aac: secondRows.bytes, attempts: second.attemptedCount,
+            if try await secondRows.record(2, for: job, attempts: second.attemptedCount,
                 kept: second.keptCount, refined: second.refinedCount, skipped: second.skippedCount,
                 failed: second.failedCount, deferred: second.deferredCount) {
                 guard second.failedCount == 0, second.deferredCount == 0 else { throw IntegrityError.missingCompletion }
@@ -144,7 +156,7 @@ final class RecordedSentenceReplayTests: XCTestCase {
                                                               freshOnly: true)
                 }
                 let thirdRows = try await savedRows(3)
-                if try await job.record(3, rows: thirdRows.rows, aac: thirdRows.bytes, attempts: third.attemptedCount,
+                if try await thirdRows.record(3, for: job, attempts: third.attemptedCount,
                     kept: third.keptCount, refined: third.refinedCount, skipped: third.skippedCount,
                     failed: third.failedCount, deferred: third.deferredCount) {
                     guard third.failedCount == 0, third.deferredCount == 0 else { throw IntegrityError.missingCompletion }

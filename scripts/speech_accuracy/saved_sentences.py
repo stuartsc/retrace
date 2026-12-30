@@ -26,6 +26,19 @@ COUNTS = ("attempts", "kept", "refined", "skipped", "failed", "deferred", "model
 RESULT_FIELDS = {"index", "stage", "words", "aacSHA256", *COUNTS}
 EDITS = ("substitutions", "deletions", "insertions")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+REPLAY_LOG_LIMIT = 8 * 1024 * 1024
+REPLAY_CASE = "-[RetraceTests.RecordedSentenceReplayTests testOrdinarySavedSentenceThroughAutomaticReview]"
+REPLAY_CLASS = "RecordedSentenceReplayTests"
+REPLAY_STAGES = CLIPS * len(STAGES)
+XCTEST_TIME = r"[0-9]+(?:\.[0-9]+)?"
+XCTEST_STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+"
+XCTEST_SUMMARY = rf"Executed 1 test, with 0 failures \(0 unexpected\) in {XCTEST_TIME} \({XCTEST_TIME}\) seconds"
+XCTEST_INTERRUPTION = re.compile(
+    r"^(?:PUBLIC_REQUESTS |◇ Test run started|[✔✘] Test run with |\*\* TEST FAILED|"
+    r"\*\*\* (?:Terminating app|Program crashed|Signal [0-9])|error: Exited with unexpected signal|"
+    r"(?:[^:]+: )?(?i:abort trap|aborted|segmentation fault|illegal instruction|killed|"
+    r"trace/bpt trap|test crashed|test aborted)(?:[\s:(.]|$))"
+)
 
 
 def read_bounded(path, limit):
@@ -34,6 +47,51 @@ def read_bounded(path, limit):
         data = stream.read(limit + 1)
     require(len(data) <= limit, "input_size")
     return data
+
+
+def validate_replay_log(log, results_sha256):
+    """Require a single passing Darwin XCTest trace bound to these exact result bytes."""
+    records, replay, projection, exits = [], [], [], []
+    lines = log.decode("utf-8").removesuffix("\n").split("\n")
+    for position, line in enumerate(lines):
+        line = line.removesuffix("\r")
+        stripped = line.lstrip(" \t")
+        require(not XCTEST_INTERRUPTION.match(stripped), "replay_interrupted")
+        if stripped.startswith(("Test Suite ", "Test Case ", "Executed ")):
+            records.append(stripped)
+            require(len(records) <= 11, "replay_xctest")
+        elif stripped.startswith("SAVED_REPLAY"):
+            replay.append((len(records), line))
+        elif stripped.startswith("CONVERSATION_PROJECTION"):
+            projection.append((len(records), line))
+        elif stripped.startswith("RETRACE_XCTEST_EXIT"):
+            exits.append((position, line))
+
+    require(len(records) == 11, "replay_xctest")
+    bundle = re.fullmatch(r"Test Suite '([A-Za-z0-9_.-]+\.xctest)' started at " + XCTEST_STAMP + r"\.",
+                          records[1])
+    require(bundle is not None, "replay_xctest")
+    outer, inner = "Selected tests", re.escape(bundle[1])
+    case = re.escape(REPLAY_CASE)
+    expected = (
+        *(rf"Test Suite '{suite}' started at {XCTEST_STAMP}\." for suite in (outer, inner, REPLAY_CLASS)),
+        rf"Test Case '{case}' started\.",
+        rf"Test Case '{case}' passed \({XCTEST_TIME} seconds\)\.",
+        *(pattern for suite in (REPLAY_CLASS, inner, outer)
+          for pattern in (rf"Test Suite '{suite}' passed at {XCTEST_STAMP}\.", XCTEST_SUMMARY)),
+    )
+    require(all(re.fullmatch(pattern, record) for pattern, record in zip(expected, records)), "replay_xctest")
+
+    # Standard output may flush after XCTest prints the final suite summary.
+    require(len(replay) == 1 and replay[0][0] >= 4
+            and replay[0][1] == f"SAVED_REPLAY stages={REPLAY_STAGES} awaiting=0", "replay_completion")
+    require(len(projection) == 1 and projection[0][0] >= 4, "replay_projection")
+    receipt = re.fullmatch(rf"CONVERSATION_PROJECTION stages={REPLAY_STAGES} sha256=({SHA256.pattern})",
+                           projection[0][1])
+    require(receipt is not None, "replay_projection")
+    require(receipt[1] == results_sha256, "replay_results_digest")
+    require(exits == [(len(lines) - 1, "RETRACE_XCTEST_EXIT status=0")], "replay_exit")
+    return {"xctest_passed": True, "stages": REPLAY_STAGES, "awaiting": 0}
 
 
 def decode_json(data):
@@ -208,17 +266,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument("--log", type=Path, required=True, help="log from the single passing direct XCTest replay")
     args = parser.parse_args()
     try:
-        references = load_references(args.inventory)
         raw = read_bounded(args.results, 1024 * 1024)
+        results_sha256 = hashlib.sha256(raw).hexdigest()
+        receipt = validate_replay_log(read_bounded(args.log, REPLAY_LOG_LIMIT), results_sha256)
+        references = load_references(args.inventory)
         results = validate_results(decode_json(raw))
         summary = report(references, results)
     except InputError as error:
         parser.exit(2, f"Saved-sentence report rejected ({error}).\n")
     except (OSError, ValueError, RecursionError):
         parser.exit(2, "Saved-sentence report rejected (unreadable_input).\n")
-    summary["results_sha256"] = hashlib.sha256(raw).hexdigest()
+    summary["results_sha256"] = results_sha256
+    summary["replay_receipt"] = receipt
     print(json.dumps(summary, indent=2, sort_keys=True))
 
 
