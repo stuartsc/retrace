@@ -393,7 +393,9 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
             var expiration: DispatchWorkItem?
             var correction: DispatchWorkItem?
             var correctionsRemaining = 8
+            var totalCorrectionsRemaining = 16
             var revealsRemaining = 2
+            var canRetryRevealAfterReflow = true
             var checkAfterReveal = false
             var checkingAboveFooter = false
 
@@ -452,8 +454,9 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         }
 
         private func scheduleEndCorrection(_ jump: EndJump, force: Bool = false) {
-            guard endJump === jump, jump.correction == nil, let geometry = jump.currentGeometry,
-                  force || geometry != jump.geometry else { return }
+            guard endJump === jump, jump.correction == nil, jump.totalCorrectionsRemaining > 0,
+                  DispatchTime.now() < jump.deadline, let geometry = jump.currentGeometry,
+                  geometry != jump.geometry || (force && jump.correctionsRemaining > 0) else { return }
             let correction = DispatchWorkItem { [weak self, weak jump] in
                 guard let jump else { return }
                 self?.correctEnd(jump)
@@ -467,7 +470,7 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
         private func correctEnd(_ jump: EndJump) {
             guard endJump === jump else { return }
             jump.correction = nil
-            guard DispatchTime.now() < jump.deadline, jump.correctionsRemaining > 0,
+            guard DispatchTime.now() < jump.deadline,
                   let window, let scroll = jump.scroll, let document = jump.document,
                   let geometry = jump.currentGeometry, scroll.window === window,
                   ownsEndScroll(scroll),
@@ -477,24 +480,46 @@ struct LiveContextScrollInteractionObserver: NSViewRepresentable {
                 cancelEndJump()
                 return
             }
-            jump.geometry = geometry
+            let reflowed = geometry != jump.geometry
+            if reflowed {
+                jump.geometry = geometry
+                jump.correctionsRemaining = 4
+                jump.checkAfterReveal = false
+                jump.checkingAboveFooter = false
+                // A fresh layout gives the ID a chance to resolve. Reserve at
+                // most one extra reveal over the entire End jump.
+                if jump.canRetryRevealAfterReflow {
+                    jump.canRetryRevealAfterReflow = false
+                    jump.revealsRemaining += 1
+                }
+            }
+            guard jump.correctionsRemaining > 0, jump.totalCorrectionsRemaining > 0 else { return }
             jump.correctionsRemaining -= 1
+            jump.totalCorrectionsRemaining -= 1
             let checkAfterReveal = jump.checkAfterReveal
             jump.checkAfterReveal = false
             let checkedAboveFooter = jump.checkingAboveFooter
             jump.checkingAboveFooter = false
             guard let position = recordPosition(in: scroll, document: document), endJump === jump else { return }
+            guard !position.includesLast else { return }
+            if reflowed && jump.totalCorrectionsRemaining > 0 && alignEnd(scroll, document: document) {
+                // Read the rows at the new native bottom after layout has had
+                // a turn to mount them before trying the ID again.
+                scheduleEndCorrection(jump, force: true)
+                return
+            }
             let fallback = knownReadingOrigin?.document === document ? knownReadingOrigin?.y : nil
-            let retryFailed = checkAfterReveal && jump.revealsRemaining == 0 && !position.includesLast
-            if jump.correctionsRemaining == 0 || retryFailed {
+            let retryFailed = checkAfterReveal && jump.revealsRemaining == 0
+            if jump.correctionsRemaining == 0 || jump.totalCorrectionsRemaining == 0 || retryFailed {
+                jump.correctionsRemaining = 0
                 if !position.hasVisiblePassage, let fallback {
                     _ = moveEndViewport(scroll, document: document, to: fallback)
                     _ = recordPosition(in: scroll, document: document)
                 }
-                cancelEndJump()
+                // Wait for a different layout within the original deadline.
+                // Exhausting this layout's checks cannot strand End in a gap.
                 return
             }
-            guard !position.includesLast else { return }
             if checkedAboveFooter && !position.hasVisiblePassage {
                 // No neighbouring paragraph was realised either. Only now
                 // fall back to the last known readable part of this document.

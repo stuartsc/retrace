@@ -54,7 +54,7 @@ protocol BackgroundActivityScheduling: Sendable {
 
 /// One owner for automatic expensive work. Initialization starts no observers or tasks.
 /// Durable queues remain in their source owners; this queue holds at most 64 suspended callers.
-public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
+public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTranscriptionProgressReporting {
     private struct Waiter {
         let id: UUID
         let kind: BackgroundProcessingKind
@@ -87,6 +87,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         let startedAt: TimeInterval
         let admission: Admission
         let usedShortRest: Bool
+        let recoveringQuietTurn: Bool
         var needsMainsForContext = false
         var checkedRecentRecording = false
         var revoked = false
@@ -122,9 +123,18 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     private var savedAudioMayResumeAt: TimeInterval = 0
     private var nextConversationOverlapAdmission: TimeInterval = 0
     private var nextLocalRefinementAdmission: TimeInterval = 0
-    // Short-pause work and a review holding up a saved recording get a single
-    // budget from admission, regardless of new requests or native grants.
+    // New saved speech normally gets the model back within 15 s. When that
+    // repeatedly interrupts a slow decoder, the queue would never make a
+    // durable review. After serving fresh work, let ONE quiet turn finish.
+    // This is a deadline only. It cannot admit a job or override macOS.
     private static let reviewTurnBudget: TimeInterval = 15
+    private static let quietCatchUpBudget: TimeInterval = 60
+    private struct InterruptedReview {
+        let at: TimeInterval
+        var committed: UUID?
+        var servedFresh = false
+    }
+    private var interruptedReview: InterruptedReview?
     /// Whisper's helper threads ignore the caller's utility priority and run level with the
     /// apps in front, spinning while they wait. One thread is the caller's own, so it has none.
     private static let nativeThreads = 1
@@ -243,6 +253,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     public func livePreviewSpeechWindowArrived() {
         followUp = nil
+        interruptedReview = nil
         guard !processNow, mayProcess(kind: .livePreview, explicitRequest: false) else { return }
         savedAudioMayResumeAt = monotonicNow() + Self.liveSpeechQuietSeconds
         if !activeExplicitRequest, activeKind?.isFirstPass == true || activeKind == .conversationOverlap || activeKind == .localAudioRefinement {
@@ -254,8 +265,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     /// Stop saved-audio inference now and keep it off the model until dictation has reached it.
     public func yieldToDictation() {
         followUp = nil
+        interruptedReview = nil
         dictationYieldUntil = monotonicNow() + Self.liveSpeechQuietSeconds
-        if !activeExplicitRequest, let activeKind, Self.sharesDictationModel(activeKind) {
+        if !activeExplicitRequest, let activeKind,
+           Self.sharesDictationModel(activeKind) || activeKind == .localAudioRefinement {
             revokeActive(reason: .input)
         }
     }
@@ -348,6 +361,13 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         return .seconds(followUp == nil ? Self.ordinaryReviewRest : Self.shortReviewRest)
     }
 
+    public func noteFreshTranscriptionCommitted(_ permit: BackgroundProcessingPermit) {
+        guard interruptedReview != nil, activeMeasuresFreshTranscriptionCost, !closed, !processNow,
+              active?.id == permit.id, active?.cancellation === permit.cancellation,
+              !permit.cancellation.isCancelled, !Task.isCancelled else { return }
+        interruptedReview?.committed = permit.id
+    }
+
     public func release(_ permit: BackgroundProcessingPermit) async {
         guard active?.id == permit.id else { return }
         // Explicit/manual probes and fresh OCR never consume the native quiet-
@@ -356,6 +376,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         let usedScheduledWindow = activeUsesScheduledWindow
         if activeKind?.isPacedTranscription == true { recordPacedTranscriptionRest(permit) }
         if activeMeasuresFreshTranscriptionCost && !Task.isCancelled && !permit.cancellation.isCancelled {
+            if interruptedReview?.committed == permit.id, active?.cancellation === permit.cancellation {
+                interruptedReview?.servedFresh = true
+            }
             let now = monotonicNow()
             let duration = now - activeSince
             // A stale-row recheck can return in microseconds. Making the next
@@ -419,6 +442,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     public func updateEnvironment(_ value: BackgroundProcessingEnvironment) {
         environment = value
+        if !value.idleSeconds.isFinite || value.idleSeconds < 300 ||
+            !value.pressureAllowsProcessing || value.heldBackByHeat {
+            interruptedReview = nil
+        }
         if let sample = value.resourceUsage {
             resourcePolicy.update(sample, idleSeconds: value.idleSeconds)
             latestAppCPUIsHigh = (sample.oneMinute.cpuPercent ?? 0) >= 50
@@ -444,10 +471,12 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     public func setProcessNow(_ enabled: Bool) {
         guard !closed else { return }
+        interruptedReview = nil
         followUp = nil
         processNow = enabled
         if enabled {
             activeMeasuresFreshTranscriptionCost = false
+            if automaticReview?.recoveringQuietTurn == true { revokeActive(reason: .explicit) }
             if activeKind == .conversationOverlap { active?.cancellation.cancel() }
         }
         if !enabled && !activeExplicitRequest && activeKind?.isFresh != true && activeKind != .conversationOverlap {
@@ -482,6 +511,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     public func setOriginalSpoolPressure(_ underPressure: Bool) {
         originalSpoolUnderPressure = underPressure
+        if underPressure { interruptedReview = nil }
         if underPressure && activeKind == .localAudioRefinement && !activeExplicitRequest {
             revokeActive(reason: .spool)
         }
@@ -546,6 +576,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
     /// the observer and native permits. This method alone does not establish shutdown completion.
     public func cancelAutomaticWork() {
         closed = true
+        interruptedReview = nil
         processNow = false
         revokeActive(reason: .shutdown)
         let pending = waiters
@@ -677,7 +708,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         }
         guard environment.idleSeconds.isFinite else { return .activityMeasurement }
         let now = monotonicNow()
-        if now < savedAudioMayResumeAt { return .liveSpeech }
+        if now < savedAudioMayResumeAt || now < dictationYieldUntil { return .liveSpeech }
         if now < nextLocalRefinementAdmission && !canUseShortReviewRest { return .cooldown }
         if environment.idleSeconds < 300 {
             if environment.lowPowerMode { return .lowPowerMode }
@@ -755,17 +786,22 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
             let admission: AutomaticReviewTurn.Admission
             if processNow { admission = .processNow }
             else { admission = environment.idleSeconds < 300 ? .shortPause : .quietWindow }
+            let shortRest = !processNow && activeSince < nextLocalRefinementAdmission
+            let recovering = admission == .quietWindow && activeUsesScheduledWindow && !shortRest &&
+                interruptedReview.map { $0.servedFresh && (0..<300).contains(reviewSampleTime() - $0.at) } == true &&
+                reviewOnMains()
+            interruptedReview = nil
             automaticReview = .init(startedAt: activeSince, admission: admission,
-                                    usedShortRest: !processNow && activeSince < nextLocalRefinementAdmission)
+                                    usedShortRest: shortRest, recoveringQuietTurn: recovering)
             reviewLog(.started)
         }
     }
 
     private var reviewDeadlineReached: Bool {
-        guard let review = automaticReview, monotonicNow() - review.startedAt >= Self.reviewTurnBudget else {
-            return false
-        }
-        return review.admission == .shortPause ||
+        guard let review = automaticReview else { return false }
+        let budget = review.recoveringQuietTurn ? Self.quietCatchUpBudget : Self.reviewTurnBudget
+        guard monotonicNow() - review.startedAt >= budget else { return false }
+        return review.recoveringQuietTurn || review.admission == .shortPause ||
             waiters.contains { $0.kind == .freshTranscription && !$0.cancellation.isCancelled }
     }
 
@@ -775,7 +811,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         if originalSpoolUnderPressure { return .spool }
         guard let review = automaticReview else { return nil }
         if review.usedShortRest && (environment.lowPowerMode || !reviewOnMains()) { return .deferral }
-        if review.needsMainsForContext && !reviewOnMains() { return .deferral }
+        if (review.needsMainsForContext || review.recoveringQuietTurn) && !reviewOnMains() { return .deferral }
         if !processNow || review.admission == .quietWindow {
             if resourcePolicy.reason == .measurementsUnavailable { return .measurement }
             if resourcePolicy.reason == .systemBusy { return .systemBusy }
@@ -802,6 +838,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
 
     private func recordRevocation(_ reason: AutomaticReviewEndReason) {
         guard let review = automaticReview, !review.revoked else { return }
+        if reason == .timeout, review.admission == .quietWindow, activeUsesScheduledWindow,
+           !review.usedShortRest, !review.recoveringQuietTurn, !processNow, reviewOnMains(), quietWindowAvailable {
+            interruptedReview = .init(at: reviewSampleTime())
+        }
         automaticReview?.revoked = true
         reviewLog(.revoked(reason: reason, elapsedMs: elapsedMilliseconds(since: review.startedAt)))
     }

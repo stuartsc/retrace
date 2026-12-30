@@ -261,11 +261,11 @@ public actor AudioContextualRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting(_, let snapshot, let legacyFence, _):
+                case .keptExisting(_, let snapshot, let legacyFence, _, _):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
-                            expected: recording, expectedContext: snapshot,
+                            expected: recording, expectedContext: snapshot?.text, contextProof: snapshot,
                             privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
                                 mediaIsCurrent() && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
                             })
@@ -359,24 +359,24 @@ public actor AudioContextualRefinementManager {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
         let prompt: String
-        let contextSnapshot: String?
+        let contextSnapshot: AudioTranscriptionQueries.RefinementContext?
         do {
             // Manual and automatic reads need the same track, origin and
             // freshness checks. A closer row can belong to another conversation.
-            let nearby: String?
+            let nearby: AudioTranscriptionQueries.RefinementContext?
             if scoped {
                 nearby = try await AutomaticRefinementProgression.retryBusyRead(until: lookupDeadline) { [automaticReader] in
-                    try await automaticReader().automaticNearbyRefinementText(forBatchPath: batchPath, recording: recording)
+                    try await automaticReader().automaticRefinementContext(forBatchPath: batchPath, recording: recording)
                 }
             } else {
-                nearby = try await transcriptionQueries.getNearbyRefinementText(forBatchPath: batchPath, recording: recording)
+                nearby = try await transcriptionQueries.refinementContext(forBatchPath: batchPath, recording: recording)
             }
             try BackgroundProcessingContext.checkCancellation()
             guard let nearby else { return .skipped(reason: "no_context") }
             contextSnapshot = nearby
             // Prompting with the five seconds shared by adjacent files can
             // make Whisper skip the opening.
-            prompt = Self.independentContext(nearby, saved: recording.inputText)
+            prompt = Self.independentContext(nearby.text, saved: recording.inputText)
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .context) }
             if scoped, let reason = AutomaticRefinementProgression.deferralReason(error) {
@@ -420,6 +420,19 @@ public actor AudioContextualRefinementManager {
 
         let windows = LocalAudioRefinementDecode.excerptWindows(for: recording, manifest: originalManifest,
                                                                 queries: transcriptionQueries)
+        // Decoding releases the actor. A neighbour can change or lose access
+        // before inference. Recheck here and under the final write transaction.
+        if scoped, recording.isRetainedWindowedExcerpt {
+            do {
+                guard let contextSnapshot,
+                      let stillAvailable = try await automaticReader().automaticRefinementContext(
+                        forBatchPath: batchPath, recording: recording),
+                      stillAvailable == contextSnapshot
+                else { return .deferred(phase: .context, reason: "context_changed") }
+            } catch {
+                return .deferred(phase: .context, reason: "context_unavailable")
+            }
+        }
         // 4. Re-read the original recording with a text hint.
         // Media and model work can each outlast a power-source change. Check
         // here as well as on the governor's next environment observation.
@@ -429,7 +442,10 @@ public actor AudioContextualRefinementManager {
             try privacyFence?.withAdmission {}
             try legacyFence?.withAdmission {}
             if scoped {
-                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: prompt)
+                decision = try await LocalAudioRefinementDecode.$promptSource.withValue(contextSnapshot) {
+                    try LocalAudioRefinementDecode.checkPromptSource()
+                    return try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: prompt)
+                }
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
                     audioData: decoded.data, sampleRate: decoded.sampleRate, channels: 1,
@@ -524,12 +540,14 @@ public actor AudioContextualRefinementManager {
                 // Never pass the rejected sentence or borrowed times to the writer.
                 guard let privacyFence, let contextSnapshot else { return .deferred(phase: .commit) }
                 inserted = try await transcriptionQueries.saveSpellingReview(repair, expected: recording,
-                    context: contextSnapshot, privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent)
+                    context: contextSnapshot.text, contextProof: contextSnapshot,
+                    privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent)
             } else {
                 let records = makeRecords()
                 guard !records.isEmpty else { return .skipped(reason: "empty_replacement_batch") }
                 inserted = try await transcriptionQueries.replacePass2RecordsForBatch(
-                    batchAudioPath: batchPath, with: records, expectedRecording: recording, expectedContext: contextSnapshot,
+                    batchAudioPath: batchPath, with: records, expectedRecording: recording,
+                    expectedContext: contextSnapshot?.text, contextProof: contextSnapshot,
                     privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: mediaIsCurrent)
             }
             guard !inserted.isEmpty else {

@@ -1818,12 +1818,12 @@ private actor ScriptedRecordingLevelReviewReader: AutomaticAudioReviewReading {
 
     func recordMediaRead(_ path: String) { mediaReads.append(path) }
 
-    func automaticNearbyRefinementText(forBatchPath: String,
-        recording: AudioTranscriptionQueries.RefinementRecording) async throws -> String? {
+    func automaticRefinementContext(forBatchPath: String, recording: AudioTranscriptionQueries.RefinementRecording)
+        async throws -> AudioTranscriptionQueries.RefinementContext? {
         let index = neighbourDeadlines.count
         neighbourDeadlines.append(AudioTranscriptionQueries.reviewSelectionDeadline)
         if index == neighbourBudgetExceededAt { throw AudioContextReadError.budgetExceeded }
-        return try await queries.automaticNearbyRefinementText(forBatchPath: forBatchPath, recording: recording)
+        return try await queries.automaticRefinementContext(forBatchPath: forBatchPath, recording: recording)
     }
 }
 

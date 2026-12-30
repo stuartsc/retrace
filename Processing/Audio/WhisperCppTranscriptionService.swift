@@ -571,7 +571,8 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             guard let pointer else { return false }
             return !Unmanaged<BackgroundProcessingCancellation>.fromOpaque(pointer).takeUnretainedValue().isCancelled
         }
-        let result = await withTaskCancellationHandler {
+        let result = try await withTaskCancellationHandler {
+            if initialPrompt != nil { try LocalAudioRefinementDecode.checkPromptSource() }
             #if DEBUG
             nativeInferenceStartedForTesting?()
             #endif

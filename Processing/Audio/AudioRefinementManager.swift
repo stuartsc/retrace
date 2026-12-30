@@ -128,6 +128,12 @@ public enum AudioRefinementMediaError: Error {
 }
 
 enum LocalAudioRefinementDecode {
+    @TaskLocal static var promptSource: AudioTranscriptionQueries.RefinementContext?
+
+    static func checkPromptSource() throws {
+        if promptSource?.admitsMedia() == false { throw CancellationError() }
+    }
+
     static func comparableText(_ value: String) -> String {
         AudioRefinementHint.comparableText(value)
     }
@@ -552,8 +558,10 @@ enum AudioRefinementBatchResult {
     case deferred(phase: AudioRefinementPhase, reason: String = "cancelled")
     case refined(sentenceCount: Int)
     case skipped(reason: String)
-    case keptExisting(reason: String, contextSnapshot: String? = nil, legacyFence: NativeMutationFence? = nil,
-                      timing: ExcerptReadingAgreement.PartialTiming? = nil)
+    case keptExisting(reason: String, contextSnapshot: AudioTranscriptionQueries.RefinementContext? = nil,
+                      legacyFence: NativeMutationFence? = nil,
+                      timing: ExcerptReadingAgreement.PartialTiming? = nil,
+                      checkedHint: AudioTranscriptionQueries.CheckedHint? = nil)
     case failed(phase: AudioRefinementPhase, reason: String)
 
     /// fileExists alone cannot distinguish a missing file from denied access.
@@ -594,7 +602,7 @@ enum AudioRefinementBatchResult {
             return "phase=commit outcome=committed sentences=\(count)"
         case .skipped(let reason):
             return "phase=quality reason=\(reason) outcome=skipped"
-        case .keptExisting(let reason, _, _, _):
+        case .keptExisting(let reason, _, _, _, _):
             return "phase=quality reason=\(reason) outcome=kept_existing"
         case .failed(let phase, let reason):
             return "phase=\(phase.rawValue) reason=\(reason) outcome=failed"
@@ -697,8 +705,8 @@ public protocol AutomaticAudioReviewReading: Sendable {
         requireNearbyContext: Bool) async throws -> AudioTranscriptionQueries.AutomaticRefinementSelection
     func automaticRecordingForRefinement(batchAudioPath: String, inputPass: Int) async throws
         -> AudioTranscriptionQueries.RefinementRecording?
-    func automaticNearbyRefinementText(forBatchPath: String,
-        recording: AudioTranscriptionQueries.RefinementRecording) async throws -> String?
+    func automaticRefinementContext(forBatchPath: String, recording: AudioTranscriptionQueries.RefinementRecording)
+        async throws -> AudioTranscriptionQueries.RefinementContext?
 }
 
 extension AutomaticAudioReviewReading {
@@ -936,11 +944,12 @@ public actor AudioRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting(let reason, _, let legacyFence, let timing):
+                case .keptExisting(let reason, _, let legacyFence, let timing, let checkedHint):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
                             expected: recording, needsContext: reason != "no_local_improvement",
+                            checkedHint: checkedHint,
                             privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
                                 mediaIsCurrent() && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
                             })
@@ -1112,7 +1121,16 @@ public actor AudioRefinementManager {
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
         }
         guard quality.accept else {
-            return .keptExisting(reason: "revision_quality", legacyFence: legacyFence, timing: partialTiming)
+            var hint: AudioTranscriptionQueries.CheckedHint?
+            if scoped, !manual, decision.status == .transcribed, decision.qualityFlags.isEmpty,
+               decision.audioVariant == .raw, decision.attempts == 1, privacyFence != nil, let originalManifest,
+               let id = recording.retainedWindowedExcerptID,
+               let bounds = transcriptionQueries.excerptWindows(rowID: id, manifest: originalManifest, saved: saved) {
+                hint = .init(manifest: originalManifest, runs: CheckedContextWords.runs(saved: saved,
+                    windows: bounds, reading: transcription, frameCount: originalManifest.frameCount))
+            }
+            return .keptExisting(reason: "revision_quality", legacyFence: legacyFence, timing: partialTiming,
+                                 checkedHint: hint)
         }
         if scoped, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)

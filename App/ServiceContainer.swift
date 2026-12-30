@@ -908,7 +908,8 @@ public actor ServiceContainer {
         guard !markerAccessClosed, !liveAudioContextClosing else { throw AudioContextReadError.closed }
         if let automaticRefinementSelectionReader { return automaticRefinementSelectionReader }
         // Let automatic work defer instead of blocking on SQLite's busy timeout.
-        let reader = LiveAudioContextReader(database: database, busyTimeoutMilliseconds: 0)
+        let reader = LiveAudioContextReader(database: database, busyTimeoutMilliseconds: 0,
+                                            conversationLineage: conversationLineage)
         automaticRefinementSelectionReader = reader
         return reader
     }

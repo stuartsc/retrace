@@ -443,6 +443,108 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         await governor.close()
     }
 
+    func testLostQuietTurnCanFinishOneSlowReviewAfterServingFreshSpeech() async throws {
+        enum Change: CaseIterable {
+            case uninterrupted, live, user, macOS, unplug, pressure, lowPower, dictation
+            case freshCancelled, expired, sleep, noMainsAtStart, hostBusy, spool, processNow
+            case staleRelease, wrongPermit, waiterLeaves
+        }
+        for change in Change.allCases {
+            let clock = QuietGrantClock()
+            let grant = ConsumableBackgroundGrant()
+            let unplugged = BackgroundProcessingCancellation()
+            let governor = BackgroundProcessingGovernor(scheduler: grant, monotonicNow: { clock.now },
+                reviewSampleTime: { clock.now + (change == .sleep && clock.now > 20 ? 3_600 : 0) },
+                reviewOnMains: { !unplugged.isCancelled })
+            let lowPower = change == .lowPower
+            func sample(idle: Double = 600, host: Double = 25) -> BackgroundProcessingEnvironment {
+                quietReviewEnvironment(clock.now, idle: idle, host: host, lowPower: lowPower)
+            }
+            clock.advance(1)
+            await governor.updateEnvironment(sample())
+            let ordinary = try await governor.acquire(.localAudioRefinement)
+            clock.advance(10)
+            let saved = Task { try await governor.acquire(.freshTranscription) }
+            try await waitForQueue(governor, count: 1)
+            clock.advance(5)
+            await governor.updateEnvironment(sample())
+            XCTAssertTrue(ordinary.cancellation.isCancelled)
+            await governor.release(ordinary)
+            let speech = try await saved.value
+            clock.advance(1)
+            if change == .wrongPermit {
+                await governor.noteFreshTranscriptionCommitted(.init(id: speech.id, threadCount: 1))
+            } else if change != .staleRelease {
+                await governor.noteFreshTranscriptionCommitted(speech)
+            }
+            if change == .freshCancelled { speech.cancellation.cancel() }
+            await governor.release(speech)
+            clock.advance(change == .expired ? 301 : 15)
+            grant.grant()
+            if change == .noMainsAtStart { unplugged.cancel() }
+            await governor.updateEnvironment(sample())
+            let turn = try await governor.tryAcquire(.localAudioRefinement)
+            let retry = try XCTUnwrap(turn, "\(change)")
+            clock.advance(10)
+            let next = Task { try await governor.acquire(.freshTranscription) }
+            try await waitForQueue(governor, count: 1)
+            clock.advance(40)
+            await governor.updateEnvironment(sample())
+            let normal = [Change.freshCancelled, .staleRelease, .wrongPermit, .expired, .sleep, .noMainsAtStart].contains(change)
+            XCTAssertEqual(retry.cancellation.isCancelled, normal, "\(change)")
+            let ready = await governor.canVouchForShortReview(retry)
+            XCTAssertFalse(ready, "A slow result never authorises a short pause")
+            switch change {
+            case .uninterrupted, .lowPower, .waiterLeaves:
+                if change == .waiterLeaves {
+                    next.cancel()
+                    _ = try? await next.value
+                }
+                clock.advance(10)
+                await governor.updateEnvironment(sample())
+            case .user: await governor.updateEnvironment(sample(idle: 0))
+            case .live: await governor.livePreviewSpeechWindowArrived()
+            case .macOS:
+                grant.finish(deferred: true)
+                await governor.updateEnvironment(sample())
+            case .unplug:
+                unplugged.cancel()
+                await governor.updateEnvironment(sample())
+            case .dictation: await governor.yieldToDictation()
+            case .processNow: await governor.setProcessNow(true)
+            case .pressure: await governor.updateEnvironment(.init(idleSeconds: 600,
+                pressureAllowsProcessing: false, memoryUnderPressure: true))
+            case .spool: await governor.setOriginalSpoolPressure(true)
+            case .hostBusy: await governor.updateEnvironment(sample(host: 99))
+            case .expired, .sleep, .freshCancelled, .staleRelease, .wrongPermit, .noMainsAtStart: break
+            }
+            XCTAssertTrue(retry.cancellation.isCancelled, "\(change)")
+            if change == .uninterrupted {
+                await governor.release(retry)
+                let another = try await next.value
+                await governor.noteFreshTranscriptionCommitted(another)
+                await governor.release(another)
+                clock.advance(15)
+                grant.grant()
+                await governor.updateEnvironment(sample())
+                let regular = try await governor.tryAcquire(.localAudioRefinement)
+                let third = try XCTUnwrap(regular)
+                let waiting = Task { try await governor.acquire(.freshTranscription) }
+                try await waitForQueue(governor, count: 1)
+                clock.advance(15)
+                await governor.updateEnvironment(sample())
+                XCTAssertTrue(third.cancellation.isCancelled, "Recovery must not buy a second long turn")
+                await governor.release(third)
+                await governor.release(try await waiting.value)
+            } else {
+                next.cancel()
+                _ = try? await next.value
+                await governor.release(retry)
+            }
+            await governor.close()
+        }
+    }
+
     func testTurningOnProcessNowDuringReviewKeepsPressureProtection() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 6))

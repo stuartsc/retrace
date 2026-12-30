@@ -59,3 +59,10 @@ public extension BackgroundProcessingProtocol {
 public protocol LivePreviewSpeechScheduling: BackgroundProcessingProtocol {
     func livePreviewSpeechWindowArrived() async
 }
+
+/// A successful write on the fresh lane is distinct from releasing a permit
+/// after a stale selection, failed decode or rollback. No audio or text leaves
+/// the processing worker.
+public protocol FreshTranscriptionProgressReporting: BackgroundProcessingProtocol {
+    func noteFreshTranscriptionCommitted(_ permit: BackgroundProcessingPermit) async
+}

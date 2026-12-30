@@ -334,6 +334,111 @@ final class ConversationReadingTests: XCTestCase {
         }
     }
 
+    func testShortDisputedGrowthKeepsBothOriginalsAndOnlyDisclosesTheEarlierDraft() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let oldInput: Range<Int64> = 178_000..<222_000, grownInput: Range<Int64> = 178_000..<232_000
+        let opening = "Keep the folded map."
+        for (draft, extensionText, disputed) in [
+            ("After careful review, the depot KS is not entirely ready to report. We’re…",
+             "After careful review, the depot case is not entirely ready report for... We are already working.",
+             ["KS", "to report. We’re…"]),
+            ("After careful review the harbour colour looked unusually bright yesterday.",
+             "After careful review the harbour color looked unusually bright yesterday beneath the floodlights.",
+             ["colour"]),
+            ("After careful review engineers discovered the plans were missing from the secured hangar yesterday.",
+             "After careful review engineers discovered the planes were missing from the secured hangar yesterday after a complete inspection.",
+             ["plans"])
+        ] {
+            let earlier = try window(593, at: 0, text: opening + " " + draft,
+                excerpts: [12_000..<170_000, oldInput], grant: grant, lengths: [opening.utf8.count, draft.utf8.count])
+            let later = try window(594, at: 160_080, text: extensionText,
+                excerpts: [grownInput], grant: grant, lengths: [extensionText.utf8.count])
+            let original = readWindows([earlier])
+            let originalID = try XCTUnwrap(original.rows(live: []).only?.id)
+            let reader = readWindows([later, earlier], previous: original)
+            let reloaded = readWindows([later, earlier], previous: reader)
+            let oldPreview = preview(draft, oldInput, identity: earlier.anchor.identity, windowed: true, grant: grant)
+            let latest = preview(extensionText, grownInput, identity: later.anchor.identity, windowed: true, grant: grant)
+            let liveOnly = reader.rows(live: [latest], includeSaved: false)
+            XCTAssertEqual(liveOnly.only?.text, extensionText)
+            XCTAssertTrue(liveOnly.only?.isLive == true)
+            for cached in [reader, reloaded] {
+                XCTAssertTrue(cached.overlapCandidates.isEmpty)
+                for live in [[], [oldPreview], [latest, oldPreview]] {
+                    let rows = cached.rows(live: live)
+                    XCTAssertEqual(rows.map(\.text), [extensionText, opening])
+                    XCTAssertEqual(rows.last?.id, originalID)
+                    XCTAssertEqual(rows.last?.earlierDraftFragment, draft)
+                    XCTAssertEqual(rows.last?.earlierDraftReadings, disputed)
+                    XCTAssertNil(rows.last?.earlierDraftEnding)
+                    XCTAssertEqual(rows.last?.originalRecordingWording, earlier.row.text)
+                    XCTAssertEqual(rows.compactMap { $0.actionItem?.recording }, [later.row, earlier.row])
+                    XCTAssertNil(rows.first?.earlierDraftFragment)
+                }
+            }
+            let restored = readWindows([earlier], previous: reloaded).rows(live: [])
+            XCTAssertEqual(restored.only?.text, earlier.row.text)
+            XCTAssertEqual(restored.only?.id, originalID)
+            XCTAssertNil(restored.only?.earlierDraftFragment)
+
+            let changedText = extensionText.replacingOccurrences(of: "After careful review", with: "After a meeting")
+            let changed = try window(594, at: 160_080, text: changedText,
+                excerpts: [grownInput], grant: grant, lengths: [changedText.utf8.count])
+            let revised = readWindows([changed, earlier], previous: reloaded).rows(live: [])
+            XCTAssertEqual(revised.map(\.text), [changedText, earlier.row.text])
+            XCTAssertNil(revised.last?.earlierDraftFragment)
+        }
+    }
+
+    func testDisputedGrowthRejectsRepeatedAnchorsChangedMeaningAndUnprovenInputs() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let unrelatedGrant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let oldInput: Range<Int64> = 178_000..<222_000, grownInput: Range<Int64> = 178_000..<232_000
+        let opening = "Keep the folded map."
+        let tail = "After careful review the depot KS is not entirely ready to report. We’re…"
+        let newer = "After careful review the depot case is not entirely ready report for... We are already working."
+        func older(_ tail: String, prefix: String = "Keep the folded map.") throws -> Window {
+            try window(595, at: 0, text: prefix + " " + tail,
+                excerpts: [12_000..<170_000, oldInput], grant: grant, lengths: [prefix.utf8.count, tail.utf8.count])
+        }
+        func later(_ text: String, input: Range<Int64> = 178_000..<232_000,
+                   grant: ConversationExcerptGrant, proven: Bool = true, start: Int64 = 160_080) throws -> Window {
+            try window(596, at: start, text: text, excerpts: [input], grant: grant, lengths: proven ? [text.utf8.count] : [])
+        }
+        let earlier = try older(tail, prefix: opening)
+        let current = try later(newer, input: grownInput, grant: grant)
+        let cases: [(Window, Window)] = [
+            (try older(tail, prefix: "After careful review the depot called."), current),
+            (earlier, try later(newer + " Is not entirely ready.", grant: grant)),
+            (earlier, try later(newer.replacingOccurrences(of: "not entirely", with: "very nearly"), grant: grant)),
+            (try older(tail.replacingOccurrences(of: "to report", with: "to pay $20")),
+             try later(newer.replacingOccurrences(of: "report for", with: "pay $25"), grant: grant)),
+            (try older(tail.replacingOccurrences(of: "to report", with: "to approve")),
+             try later(newer.replacingOccurrences(of: "report for", with: "reject it"), grant: grant)),
+            (try older(tail.replacingOccurrences(of: "to report", with: "to dismantle")), current),
+            (earlier, try later(newer.replacingOccurrences(of: "case", with: "folder"), grant: grant)),
+            (try older("After careful review the harbour colours looked unusually bright yesterday."),
+             try later("After careful review the harbour collars looked unusually bright yesterday beneath the floodlights.", grant: grant)),
+            (earlier, try later(newer, grant: unrelatedGrant)),
+            (earlier, try later(newer, grant: grant, proven: false)),
+            (earlier, try later(newer, input: 178_001..<232_000, grant: grant)),
+            (earlier, try later(newer, input: oldInput, grant: grant)),
+            (earlier, try later(newer, input: 178_000..<239_000, grant: grant)),
+            (earlier, try later(newer, input: 178_000..<245_000, grant: grant)),
+            (earlier, try later(newer, grant: grant, start: 160_081))
+        ]
+        for (old, new) in cases {
+            let rows = readWindows([new, old]).rows(live: [])
+            XCTAssertEqual(rows.map(\.text), [new.row.text, old.row.text])
+            XCTAssertTrue(rows.allSatisfy { $0.earlierDraftFragment == nil })
+        }
+        let competitor = try window(597, at: 160_080, text: newer,
+            excerpts: [grownInput], grant: grant, lengths: [newer.utf8.count])
+        let ambiguous = readWindows([competitor, current, earlier]).rows(live: [])
+        XCTAssertEqual(ambiguous.count, 3)
+        XCTAssertTrue(ambiguous.allSatisfy { $0.earlierDraftFragment == nil })
+    }
+
     func testDifferentGrantsClocksAndUnrelatedInputRangesKeepBothOriginalTexts() throws {
         let lane = NativeMutationFence(), feature = NativeMutationFence()
         let grant = ConversationExcerptGrant(lane: lane, output: nil, feature: feature)

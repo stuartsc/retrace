@@ -394,10 +394,21 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
             }
             if let original = passage.originalRecordingWording {
                 DisclosureGroup {
-                    Text(original).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let fragment = passage.earlierDraftFragment, original.hasSuffix(fragment) {
+                        let prefix = String(original.dropLast(fragment.count))
+                        Text("\(prefix)\(Text(fragment).bold())")
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(original).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 } label: {
-                    if let ending = passage.earlierDraftEnding {
+                    if !passage.earlierDraftReadings.isEmpty {
+                        let words = passage.earlierDraftReadings.map { "“\($0)”" }.joined(separator: " … ")
+                        Text("Earlier draft · \(words)")
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help("Show the original wording. The part Live revised appears in bold.")
+                    } else if let ending = passage.earlierDraftEnding {
                         Text("Earlier ending · “\(ending)”")
                     } else {
                         Text("Original wording")

@@ -11,6 +11,9 @@ public struct TranscriptRevisionQuality: Sendable {
         case bounds, empty, flagged, confidence, repetition, protectedTerm, loss, unsupported, masking, localSpelling
     }
     public let accept: Bool
+    /// A clean full read can still drop speech or change a protected word.
+    /// Keep this decision typed and separate from the diagnostic string.
+    let rejectsLossOrProtectedTerm: Bool
     public let measurement: String
     public var diagnostic: String { "\(measurement) gate=\(accept ? "eligible" : "keep")" }
 
@@ -696,7 +699,8 @@ public struct TranscriptRevisionQuality: Sendable {
         let event = "stage=\(stage.rawValue) reason=\(reason.rawValue)" +
             " before=\(oldCount) after=\(newCount) matched=\(matched) coveragePct=\(coverage)" +
             " modelConfidencePct=\(score.map(String.init) ?? "na")"
-        return Self(accept: accept, measurement: event)
+        return Self(accept: accept, rejectsLossOrProtectedTerm: !accept && (reason == .loss || reason == .protectedTerm),
+                    measurement: event)
     }
 
     private static func evaluate(stage: Stage, saved: String, candidate: String, confidence: Double?,

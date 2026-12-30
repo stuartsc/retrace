@@ -213,8 +213,12 @@ final class LiveContextScrollInteractionTests: XCTestCase {
         try await assertEndRecoversFromBlankTail(revealSucceeds: false, nearby: true, proxyMoves: true)
     }
 
+    func testEndRecoversWhenTheLastPassageReflowsAfterBothProxyRevealsFail() async throws {
+        try await assertEndRecoversFromBlankTail(revealSucceeds: false, reflowsAfterFailedReveal: true)
+    }
+
     private func assertEndRecoversFromBlankTail(revealSucceeds: Bool, nearby: Bool = false,
-                                               proxyMoves: Bool = false) async throws {
+                                               proxyMoves: Bool = false, reflowsAfterFailedReveal: Bool = false) async throws {
         _ = NSApplication.shared
         let bounds = NSRect(x: 0, y: 0, width: 360, height: 240)
         let window = HiddenTranscriptWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -228,6 +232,8 @@ final class LiveContextScrollInteractionTests: XCTestCase {
         scroll.documentView = document
         observer.lastPassageID = finalMarker.rowID
         observer.onReadingPosition = { _ in }
+        var olderPageChecks = 0
+        observer.onApproachOlderEnd = { olderPageChecks += 1; return false }
         content.addSubview(scroll)
         content.addSubview(observer)
         defer {
@@ -280,6 +286,23 @@ final class LiveContextScrollInteractionTests: XCTestCase {
             XCTAssertEqual(scroll.documentVisibleRect.minY, readingOrigin, accuracy: 1)
             XCTAssertTrue(document.subviews.contains { $0.frame.intersects(scroll.documentVisibleRect) })
         }
+        guard reflowsAfterFailedReveal else { return }
+
+        // The lazy estimates finally settle after both reveals came back
+        // blank. AppKit retains the fallback clip while the document grows.
+        let realisedHeight = document.frame.height + 300
+        document.setFrameSize(.init(width: document.frame.width, height: realisedHeight))
+        finalRow.setFrameOrigin(.init(x: finalRow.frame.minX, y: realisedHeight - finalRow.frame.height))
+        scroll.contentView.scroll(to: .init(x: 0, y: readingOrigin))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        XCTAssertFalse(document.convert(finalMarker.bounds, from: finalMarker).intersects(scroll.documentVisibleRect))
+        await settleNativeLayout()
+
+        XCTAssertTrue(document.convert(finalMarker.bounds, from: finalMarker).intersects(scroll.documentVisibleRect),
+            "A new native layout must complete the remaining End intent")
+        XCTAssertEqual(revealTargets, [finalMarker.rowID, finalMarker.rowID],
+            "A reachable native bottom needs no further proxy reveals")
+        XCTAssertEqual(olderPageChecks, 1, "Layout recovery must not request older pages")
     }
 
     func testGenericReadingOwnerSurvivesSameWindowReparentAndStopsOnDetach() async throws {

@@ -726,12 +726,14 @@ public actor AudioTranscriptionQueries {
         batchAudioPath: String,
         with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording? = nil,
         expectedContext: String? = nil,
+        contextProof: RefinementContext? = nil,
         privacyFence: NativeMutationFence? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> [Int64] {
         try insertVersionedRecordsForBatch(
             batchAudioPath: batchAudioPath,
             with: transcriptions, expectedRecording: expectedRecording, expectedContext: expectedContext,
+            contextProof: contextProof,
             privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent
         )
     }
@@ -740,6 +742,7 @@ public actor AudioTranscriptionQueries {
         batchAudioPath: String,
         with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording?,
         expectedContext: String? = nil,
+        contextProof: RefinementContext? = nil,
         privacyFence: NativeMutationFence?,
         mediaIsCurrent: (@Sendable () -> Bool)?
     ) throws -> [Int64] {
@@ -762,13 +765,8 @@ public actor AudioTranscriptionQueries {
             }) else { return [] }
         }
         let inserted: [Int64] = try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expectedRecording,
-            privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent, stale: []) {
-            if let expectedContext {
-                guard let expectedRecording,
-                      try getNearbyRefinementText(forBatchPath: batchAudioPath, recording: expectedRecording) == expectedContext else {
-                    return []
-                }
-            }
+            privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent, stale: [], context: expectedContext,
+            contextProof: contextProof) {
             var insertedIDs: [Int64] = []
             for transcription in transcriptions {
                 let id = try insertTranscription(
@@ -814,7 +812,7 @@ public actor AudioTranscriptionQueries {
     }
 
     package func saveSpellingReview(_ review: SpellingReview, expected: RefinementRecording,
-                                    context: String, privacyFence: NativeMutationFence,
+                                    context: String, contextProof: RefinementContext? = nil, privacyFence: NativeMutationFence,
                                     mediaIsCurrent: @escaping @Sendable () -> Bool) throws -> [Int64] {
         let manifest = review.media.manifest
         let batchAudioPath = manifest.relativePath
@@ -830,15 +828,13 @@ public actor AudioTranscriptionQueries {
         var proof: ConversationAudioLineage.SpellingRevision?
         return try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expected, privacyFence: privacyFence,
             mediaIsCurrent: { mediaIsCurrent() && review.media.isCurrent() && review.isCurrent() },
-            stale: [], committing: { (ids: [Int64], commit) in
+            stale: [], context: context, contextProof: contextProof, committing: { (ids: [Int64], commit) in
                 // A stale operation changed nothing and can commit its empty transaction.
                 guard let id = ids.first else { return try commit() }
                 guard let proof else { return false }
                 return try lineage.commitSpellingRevision(proof, id: id, commit: commit)
             }) {
-                guard try getNearbyRefinementText(forBatchPath: batchAudioPath, recording: expected)?.utf8
-                          .elementsEqual(context.utf8) == true,
-                      let rebound = lineage.prepareSpellingRevision(original: original, revised: row.text,
+                guard let rebound = lineage.prepareSpellingRevision(original: original, revised: row.text,
                           storeID: try RecallSQL.nativeStore(db)), rebound.manifest == manifest else { return [] }
                 // Copy the integer endpoints. A Date round trip can truncate a
                 // fractional millisecond and detach the replacement from its original.
@@ -868,6 +864,8 @@ public actor AudioTranscriptionQueries {
     private func withCurrentRefinement<Result>(batchAudioPath: String, recording: RefinementRecording?,
                                                privacyFence: NativeMutationFence?,
                                                mediaIsCurrent: (@Sendable () -> Bool)?, stale: Result,
+                                               context: String? = nil,
+                                               contextProof: RefinementContext? = nil,
                                                committing: ((Result, () throws -> Bool) throws -> Bool)? = nil,
                                                _ operation: () throws -> Result) throws -> Result {
         guard let mutex = sqlite3_db_mutex(db) else { throw DatabaseError.queryExecutionFailed("Refinement requires a serialised connection") }
@@ -879,10 +877,27 @@ public actor AudioTranscriptionQueries {
                 try executeStatement("ROLLBACK;")
                 return stale
             }
+            // Reopen both rows under the same writer transaction. A provisional
+            // neighbour needs its own file and privacy proof through COMMIT.
+            var pair: ConversationAudioLineage.HintPair?
+            if context != nil || contextProof != nil {
+                guard let context, let recording,
+                      let current = try nearbyContext(path: batchAudioPath, recording: recording),
+                      current.proof.text.utf8.elementsEqual(context.utf8),
+                      contextProof.map({ $0 == current.proof }) ?? (current.pair == nil),
+                      current.pair == nil || (current.pair?.target.fence === privacyFence && mediaIsCurrent != nil)
+                else {
+                    try executeStatement("ROLLBACK;")
+                    return stale
+                }
+                pair = current.pair
+            }
             let result = try operation()
             let commit = { try self.commitAudioTransaction(privacyFence: privacyFence) }
             guard !Task.isCancelled, BackgroundProcessingContext.permit?.cancellation.isCancelled != true,
-                  mediaIsCurrent?() != false, try (committing?(result, commit) ?? commit()) else {
+                  mediaIsCurrent?() != false,
+                  pair.map({ conversationLineage?.stillCurrent($0) == true }) != false,
+                  try (committing?(result, commit) ?? commit()) else {
                 try executeStatement("ROLLBACK;")
                 return stale
             }
@@ -2724,10 +2739,22 @@ public actor AudioTranscriptionQueries {
         let maximum = ContinuousClock.now.advanced(by: .milliseconds(250))
         let deadline = min(Self.reviewSelectionDeadline ?? maximum, maximum)
         guard ContinuousClock.now < deadline else { throw AudioContextReadError.budgetExceeded }
-        let page = try withContextReadDeadline(automaticRefinement: true, until: deadline) { _ in
-            try readRefinementSelection(inputPass: inputPass, scope: scope, cursor: cursor,
+        let page = try withContextReadDeadline(automaticRefinement: true, until: deadline) { expires in
+            let ordinary = try readRefinementSelection(inputPass: inputPass, scope: scope, cursor: cursor,
                 excluding: paths, requireNearbyContext: requireNearbyContext,
                 includeReviewedFirstPass: includeReviewedFirstPass)
+            guard case .newestSince(let cutoff) = scope, inputPass == 2,
+                  includeReviewedFirstPass, requireNearbyContext, let conversationLineage else { return ordinary }
+            // Check the portion of the queue this page just crossed. Waiting
+            // for the last page can leave a recent draft above every cursor.
+            let lower: AutomaticRefinementCandidate?
+            switch ordinary {
+            case .exhausted: lower = nil
+            case .scanIncomplete(let edge), .candidate(let edge): lower = edge
+            }
+            if let checked = try checkedContextSelection(lineage: conversationLineage, since: cutoff, before: cursor,
+                through: lower, excluding: paths, until: expires) { return .candidate(checked) }
+            return ordinary
         }
         // A night of completed empty rows can otherwise spend several grants
         // before the first missed sentence. Never extend a successful search.
@@ -3063,19 +3090,18 @@ public actor AudioTranscriptionQueries {
     /// input before LIMIT without changing its status, text, speaker or search rank.
     public func markWordingReviewed(batchAudioPath: String, expected: RefinementRecording,
                                     expectedContext: String? = nil,
+                                    contextProof: RefinementContext? = nil,
                                     needsContext: Bool = true,
+                                    checkedHint: CheckedHint? = nil,
                                     privacyFence: NativeMutationFence? = nil,
                                     mediaIsCurrent: @Sendable @escaping () -> Bool) throws -> Bool {
         let retained = expected.inputPass == 1 && expectedContext != nil
         guard !retained || expected.awaitingContext else { return false }
         let flag = retained ? Self.contextReviewedFlag : Self.reviewedWordingFlag
         let contextRequest = !retained && expected.inputPass == 1 && needsContext ? "," + Self.disagreementFlag : ""
-        return try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expected,
-            privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent, stale: false) {
-            if let expectedContext,
-               try getNearbyRefinementText(forBatchPath: batchAudioPath, recording: expected) != expectedContext {
-                return false
-            }
+        let committed = try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expected,
+            privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent, stale: false, context: expectedContext,
+            contextProof: contextProof) {
             // Keep the raw recording itself untimed. Update exactly the row
             // verified above rather than attaching a synthetic sentence to it.
             let target = expected.retainedDraftID == nil ? "batch_audio_path = ?2" : "id = ?2"
@@ -3100,6 +3126,13 @@ public actor AudioTranscriptionQueries {
             }
             return sqlite3_changes(db) > 0
         }
+        if committed, !retained, needsContext, let checkedHint, let privacyFence,
+           let id = expected.retainedWindowedExcerptID, checkedHint.manifest.relativePath == batchAudioPath,
+           checkedHint.manifest.source == expected.source {
+            conversationLineage?.rememberReview(checkedHint, rowID: id, start: expected.startTime,
+                saved: expected.inputText, fence: privacyFence, currentFile: mediaIsCurrent)
+        }
+        return committed
     }
 
     /// Mark a failed/skipped refinement candidate so it is not selected repeatedly.
@@ -3407,9 +3440,109 @@ public actor AudioTranscriptionQueries {
         """
     }
 
-    /// Recent, confirmed text on the same original track for automatic pass 3.
+    /// Attached to one unprompted review. Empty runs still prove the target
+    /// was checked, but can never supply words to another recording.
+    public struct CheckedHint: Sendable {
+        let manifest: AudioMediaManifest
+        let runs: [Range<Int>]
+
+        public init(manifest: AudioMediaManifest, runs: [Range<Int>]) {
+            self.manifest = manifest
+            self.runs = runs
+        }
+    }
+
+    private func checkedHintText(_ pair: ConversationAudioLineage.HintPair,
+                                 recording: RefinementRecording,
+                                 lineage: ConversationAudioLineage) throws -> String? {
+        let earlier = pair.earlier, target = pair.target
+        guard recording.awaitingContext, recording.retainedWindowedExcerptID == target.rowID,
+              recording.source == target.manifest.source, recording.startTime == target.start,
+              try RecallSQL.nativeStore(db) == target.manifest.nativeStoreID,
+              let previous = try recordingForRefinement(batchAudioPath: earlier.path, inputPass: 1),
+              previous.retainedWindowedExcerptID == earlier.rowID,
+              previous.startTime == earlier.start, previous.source == earlier.manifest.source,
+              previous.orderedInput.first?.qualityFlags?.split(separator: ",")
+                .contains(Substring(Self.reviewedWordingFlag)) == true,
+              lineage.excerptWindows(rowID: target.rowID, manifest: target.manifest, saved: recording.inputText) != nil,
+              lineage.excerptWindows(rowID: earlier.rowID, manifest: earlier.manifest, saved: previous.inputText) != nil
+        else { return nil }
+        let words = previous.inputText.split(whereSeparator: \.isWhitespace)
+        guard pair.words.lowerBound >= 0, pair.words.upperBound <= words.count else { return nil }
+        let snippet = words[pair.words].joined(separator: " ")
+        guard !AudioRefinementHint.independentContext(snippet, saved: recording.inputText).isEmpty,
+              lineage.stillCurrent(pair) else { return nil }
+        return snippet
+    }
+
+    private func checkedContextSelection(lineage: ConversationAudioLineage, since cutoff: Date,
+        before cursor: AutomaticRefinementCandidate?, through lower: AutomaticRefinementCandidate?,
+        excluding paths: [String], until deadline: ContinuousClock.Instant) throws -> AutomaticRefinementCandidate? {
+        for pair in lineage.checkedPairs() {
+            let item = pair.target
+            try BackgroundProcessingContext.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw AudioContextReadError.budgetExceeded }
+            if let cursor, item.start > Schema.timestampToDate(cursor.start) { continue }
+            if let lower, item.start < Schema.timestampToDate(lower.start) { break }
+            guard item.start >= cutoff, !paths.contains(item.path),
+                  let recording = try recordingForRefinement(batchAudioPath: item.path, inputPass: 1),
+                  recording.awaitingContext, let row = recording.orderedInput.first else { continue }
+            let start = recording.startMilliseconds, end = Schema.dateToTimestamp(row.endTime)
+            if let cursor, (start, end, item.rowID) >= (cursor.start, cursor.end, cursor.rowID) { continue }
+            if let lower, (start, end, item.rowID) < (lower.start, lower.end, lower.rowID) { continue }
+            if item.path == lower?.path { continue }
+            guard try checkedHintText(pair, recording: recording, lineage: lineage) != nil else { continue }
+            return .init(path: item.path, inputPass: 1, start: start, end: end, rowID: item.rowID)
+        }
+        return nil
+    }
+
+    /// Even a byte-identical prompt cannot switch recordings while a model
+    /// is running. Keep only the source rows and transient review identities.
+    public struct RefinementContext: Equatable, Sendable {
+        public let text: String
+        fileprivate let rows: [Int64]
+        fileprivate let reviews: [UUID]
+        fileprivate var mediaCheck: (@Sendable () -> Bool)? = nil
+
+        // Synchronous. Safe immediately before native inference, which must
+        // never suspend an actor while it owns the model pointer.
+        public func admitsMedia() -> Bool { mediaCheck?() ?? true }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.rows == rhs.rows && lhs.reviews == rhs.reviews && lhs.text.utf8.elementsEqual(rhs.text.utf8)
+        }
+    }
+
+    /// Prefer confirmed speech. Retained drafts can only offer a previously
+    /// corroborated, disjoint excerpt on the same live recording clock.
     public func getNearbyRefinementText(forBatchPath path: String, recording: RefinementRecording) throws -> String? {
-        let sql = "SELECT nearby.text " + Self.nearbyRefinementSQL(start: "?1", source: "?2", excluding: "?3")
+        try refinementContext(forBatchPath: path, recording: recording)?.text
+    }
+
+    public func refinementContext(forBatchPath path: String, recording: RefinementRecording) throws -> RefinementContext? {
+        try nearbyContext(path: path, recording: recording)?.proof
+    }
+
+    private func nearbyContext(path: String, recording: RefinementRecording) throws
+        -> (proof: RefinementContext, pair: ConversationAudioLineage.HintPair?)? {
+        let confirmed = try transcribedContext(path: path, recording: recording)
+        if let confirmed, !recording.awaitingContext ||
+            !AudioRefinementHint.independentContext(confirmed.text, saved: recording.inputText).isEmpty {
+            return (confirmed, nil)
+        }
+        guard recording.awaitingContext, let lineage = conversationLineage,
+              let pair = lineage.checkedPairs(for: path).first,
+              try recordingForRefinement(batchAudioPath: path, inputPass: 1) == recording,
+              let text = try checkedHintText(pair, recording: recording, lineage: lineage)
+        else { return confirmed.map { ($0, nil) } }
+        return (.init(text: text, rows: [pair.earlier.rowID, pair.target.rowID],
+                      reviews: [pair.earlier.token, pair.target.token],
+                      mediaCheck: { [weak lineage] in lineage?.stillCurrent(pair) == true }), pair)
+    }
+
+    private func transcribedContext(path: String, recording: RefinementRecording) throws -> RefinementContext? {
+        let sql = "SELECT nearby.text, nearby.id " + Self.nearbyRefinementSQL(start: "?1", source: "?2", excluding: "?3")
             + " ORDER BY nearby.start_time DESC, nearby.id DESC LIMIT 6;"
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
         defer { sqlite3_finalize(statement) }
@@ -3417,23 +3550,24 @@ public actor AudioTranscriptionQueries {
         sqlite3_bind_text(statement, 2, recording.source.rawValue, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(statement, 3, path, -1, SQLITE_TRANSIENT)
         let saved = recording.inputText
-        var nearest: String?
-        var pair: String?
+        var nearest: RefinementContext?
+        var pair: RefinementContext?
         while true {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { break }
             guard step == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Unable to read refinement context") }
             let part = String(String(cString: sqlite3_column_text(statement, 0)).suffix(240))
-            guard let newest = nearest else { nearest = part; continue }
+            let single = RefinementContext(text: part, rows: [sqlite3_column_int64(statement, 1)], reviews: [])
+            guard let newest = nearest else { nearest = single; continue }
             if pair == nil {
-                let combined = part + " " + newest
-                if !AudioRefinementHint.independentContext(combined, saved: saved).isEmpty { return combined }
-                if AudioRefinementHint.canUseNewerRow(older: part, newer: newest, saved: saved) { return newest }
+                let combined = RefinementContext(text: part + " " + newest.text, rows: single.rows + newest.rows, reviews: [])
+                if !AudioRefinementHint.independentContext(combined.text, saved: saved).isEmpty { return combined }
+                if AudioRefinementHint.canUseNewerRow(older: part, newer: newest.text, saved: saved) { return newest }
                 pair = combined
             } else if !AudioRefinementHint.independentContext(part, saved: saved).isEmpty {
                 // Two overlap-only rows can mask real earlier speech. Use a
                 // single earlier hint, never splice over the repeated words.
-                return part
+                return single
             }
         }
         // Preserve the overlap-only result when the bounded lookback runs out.
@@ -3441,8 +3575,12 @@ public actor AudioTranscriptionQueries {
     }
 
     public func automaticNearbyRefinementText(forBatchPath path: String, recording: RefinementRecording) throws -> String? {
+        try automaticRefinementContext(forBatchPath: path, recording: recording)?.text
+    }
+
+    public func automaticRefinementContext(forBatchPath path: String, recording: RefinementRecording) throws -> RefinementContext? {
         try withContextReadDeadline(automaticRefinement: true) { _ in
-            try getNearbyRefinementText(forBatchPath: path, recording: recording)
+            try refinementContext(forBatchPath: path, recording: recording)
         }
     }
 

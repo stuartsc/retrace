@@ -108,6 +108,8 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         await restartedGovernor.grantOne()
         let speechCompleted = await eventually { await restartedGovernor.releaseCount == 1 }
         XCTAssertTrue(speechCompleted)
+        let writes = await restartedGovernor.freshCommits
+        XCTAssertEqual(writes, 1, "A fresh grant needs evidence of a durable result")
         let remaining = try await queries.getUntranscribedBatches(limit: 10)
         XCTAssertEqual(remaining.map(\.id), [quietRow.id])
         let freshAfterSpeech = try await queries.getFreshPendingBatch(now: now)
@@ -117,6 +119,8 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         await restartedGovernor.grantOne()
         let quietCompleted = await eventually { await restartedGovernor.releaseCount == 2 }
         XCTAssertTrue(quietCompleted, "Quiet audio still receives its admitted catch-up turn")
+        let afterQuiet = await restartedGovernor.freshCommits
+        XCTAssertEqual(afterQuiet, 1, "Older work cannot signal fresh progress")
         await stop(restarted)
         let remainingCount = try await queries.getUntranscribedBatchCount()
         XCTAssertEqual(remainingCount, 0)
@@ -1006,6 +1010,22 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.id), [saved])
     }
 
+    func testFreshSelectionInvalidatedWhileWaitingDoesNotReportProgress() async throws {
+        let id = try await seed(at: Date().addingTimeInterval(-30))
+        let governor = FreshnessTestGovernor()
+        let run = start(service: FreshnessTestTranscriber(), governor: governor)
+        let requested = await eventually { await governor.requestedKinds.last == .freshTranscription }
+        XCTAssertTrue(requested)
+        try await queries.updateBatchOutcome(id: id, text: "", transcriptStatus: "pending",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.lowEnergyPending)
+        await governor.grantOne()
+        let released = await eventually { await governor.releaseCount == 1 }
+        XCTAssertTrue(released)
+        await stop(run)
+        let writes = await governor.freshCommits
+        XCTAssertEqual(writes, 0)
+    }
+
     func testRecentSpeechLosesItsPriorityWhenItsPendingRowIsReclassifiedAsQuiet() async throws {
         let now = Date()
         let speech = try await seed(at: now.addingTimeInterval(-12 * 60))
@@ -1476,7 +1496,12 @@ private actor AcknowledgedFreshnessCapture {
     }
 }
 
-private actor FreshnessTestGovernor: BackgroundProcessingProtocol {
+private actor FreshnessTestGovernor: FreshTranscriptionProgressReporting {
+    private(set) var freshCommits = 0
+    func noteFreshTranscriptionCommitted(_ permit: BackgroundProcessingPermit) {
+        XCTAssertEqual(current?.id, permit.id)
+        freshCommits += 1
+    }
     private var grants = 0
     private var current: BackgroundProcessingPermit?
     private(set) var releaseCount = 0
