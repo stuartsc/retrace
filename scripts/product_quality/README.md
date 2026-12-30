@@ -157,10 +157,19 @@ recognition accuracy or distinct recordings. Run one queue profile at a time.
 The repair profile returns `sqlite_upgrade_required` on SQLite older than 3.43,
 which lacks the required byte-size check.
 
-The last hour of `revision_checks` separates second-pass (`quality`) and
-third-pass (`context`) reasons for keeping the draft from eligible candidates.
-An eligible equivalent can still leave the words unchanged. A decision in
-the log does not prove a committed change. Compare the database counts,
+The last hour of `initial_readings` counts first readings without existing
+words to compare. The app can flag a reading before it saves it. The
+`revision_checks` counters separate updates to a preview, first-save
+comparisons, quality checks and context checks. The four keys are
+`preview`, `firstPass`, `quality` and `context`. Only logged comparisons
+appear. A zero preview count is possible while live words are arriving.
+Preview comparisons carry no model confidence score.
+
+Within each stage, `kept` groups the reasons the earlier words won.
+`eligible` includes unchanged wording (`equivalent`) and corrections,
+including `corroboratedCorrection` for independent readings that agree
+during the quality pass. These counts measure choices before saving.
+Check the database for actual changes to the words. Compare the database counts,
 `review_receipt_errors`, log coverage and source ages. A failed write needs
 investigation. A deferred write or a protected term alone does not show a
 database failure. No hypothesis, source path or transcript is reported.

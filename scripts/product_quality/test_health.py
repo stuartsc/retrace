@@ -891,6 +891,59 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(result["microphone"]["windows"]["15m"]["words_awaiting_quality"], 0)
         self.assertEqual(result["system"]["windows"]["15m"]["words_awaiting_quality"], 1)
 
+    def test_measures_initial_reading_and_early_gates_separately(self):
+        def event(stage, reason, gate="", before=4):
+            confidence = "na" if stage == "preview" else "93"
+            return (f"[AudioRevision] stage={stage} reason={reason} before={before} after=5 matched={before} "
+                    f"coveragePct={'100' if before else 'na'} modelConfidencePct={confidence}{gate}")
+
+        self.write_logs("retrace.log",
+                        (3700, event("firstPass", "initial", before=0)),
+                        (2300, event("firstPass", "initial", before=0)),
+                        (2200, event("firstPass", "flagged", before=0)),
+                        (2100, event("firstPass", "protectedTerm", " gate=keep")),
+                        (2000, event("preview", "extensionAccepted", " gate=eligible")),
+                        (1800, "[AudioRevision] stage=quality reason=corroboratedCorrection before=7 after=7 "
+                               "matched=6 coveragePct=85 modelConfidencePct=96 gate=eligible"))
+        logs = self.collect()["logs"]
+        self.assertEqual(logs["gaps"], [])
+        self.assertEqual(logs["initial_readings"], {"initial": 1, "flagged": 1})
+        self.assertEqual(logs["revision_checks"]["firstPass"], {"kept": {"protectedTerm": 1}, "eligible": {}})
+        self.assertEqual(logs["revision_checks"]["preview"], {"kept": {}, "eligible": {"extensionAccepted": 1}})
+        self.assertEqual(logs["revision_checks"]["quality"]["eligible"], {"corroboratedCorrection": 1})
+        self.assertEqual(logs["review_receipt_errors"], {"failed": 0, "deferred": 0})
+
+    def test_impossible_revision_events_never_enter_diagnostics(self):
+        for stage, reason, rest in (
+            ("quality", "corroboratedCorrection", " gate=keep"),
+            ("context", "corroboratedCorrection", " gate=eligible"),
+            ("firstPass", "correction", " gate=eligible"),
+            ("firstPass", "privateWords", ""),
+            ("firstPass", "initial", " personal text"),
+            ("firstPass", "loss", ""),
+            ("preview", "initial", ""),
+            ("preview", "confidence", " gate=keep"),
+            ("preview", "flagged", " gate=keep"),
+        ):
+            with self.subTest(stage=stage, reason=reason, rest=rest):
+                self.write_logs("retrace.log", (3700, "earlier"),
+                                (2000, f"[AudioRevision] stage={stage} reason={reason} before=0 after=5 "
+                                       f"matched=0 coveragePct=na modelConfidencePct=na{rest}"))
+                logs = self.collect()["logs"]
+                self.assertEqual(logs["gaps"], ["malformed_event"])
+                self.assertEqual(logs["initial_readings"], {})
+                self.assertNotIn("personal", json.dumps(logs))
+                self.assertNotIn("privateWords", json.dumps(logs))
+                self.assertTrue(all(not any(row.values()) for row in logs["revision_checks"].values()))
+
+    def test_preview_never_claims_model_confidence(self):
+        self.write_logs("retrace.log", (3700, "earlier"),
+                        (1800, "[AudioRevision] stage=preview reason=extensionAccepted before=4 after=5 "
+                               "matched=4 coveragePct=100 modelConfidencePct=93 gate=eligible"))
+        logs = self.collect()["logs"]
+        self.assertEqual(logs["gaps"], ["malformed_event"])
+        self.assertEqual(logs["revision_checks"]["preview"]["eligible"], {})
+
     def test_revision_reasons_are_separate_from_receipts_and_never_contain_words(self):
         def event(stage, reason, gate):
             return (f"[AudioRevision] stage={stage} reason={reason} before=4 after=4 matched=3 "
@@ -909,6 +962,8 @@ class HealthTests(unittest.TestCase):
                         (1700, "private " + event("quality", "loss", "keep")))
         logs = self.collect()["logs"]
         self.assertEqual(logs["revision_checks"], {
+            "preview": {"kept": {}, "eligible": {}},
+            "firstPass": {"kept": {}, "eligible": {}},
             "quality": {"kept": {"protectedTerm": 1}, "eligible": {"equivalent": 1}},
             "context": {"kept": {}, "eligible": {"correction": 1}},
         })

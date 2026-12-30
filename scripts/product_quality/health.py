@@ -883,15 +883,19 @@ REVIEW_REVOCATION_REASONS = (
 REVIEW_TURN_BUDGET_MS = 15_000
 # Only a fixed vocabulary survives. A gate decision is made before the
 # transaction that either stores new wording or records a retained reading.
+INITIAL_READING = re.compile(
+    rb"\[AudioRevision\] stage=firstPass reason=(initial|flagged|empty|bounds) "
+    rb"before=0 after=\d{1,4} matched=0 coveragePct=na modelConfidencePct=(?:na|100|\d\d?)"
+)
 REVISION_CHECK = re.compile(
-    rb"\[AudioRevision\] stage=(quality|context) reason=([a-zA-Z]{1,24}) "
+    rb"\[AudioRevision\] stage=(preview|firstPass|quality|context) reason=([a-zA-Z]{1,24}) "
     rb"before=\d{1,4} after=\d{1,4} matched=\d{1,4} "
-    rb"coveragePct=(?:na|100|\d\d?) modelConfidencePct=(?:na|100|\d\d?) gate=(keep|eligible)"
+    rb"coveragePct=(?:na|100|\d\d?) modelConfidencePct=(?P<confidence>na|100|\d\d?) gate=(?P<gate>keep|eligible)"
 )
 REVISION_REASONS = {
     b"keep": {b"bounds", b"empty", b"flagged", b"confidence", b"repetition", b"protectedTerm",
               b"loss", b"unsupported", b"masking"},
-    b"eligible": {b"initial", b"equivalent", b"extensionAccepted", b"correction"},
+    b"eligible": {b"initial", b"equivalent", b"extensionAccepted", b"correction", b"corroboratedCorrection"},
 }
 RECEIPT_ERROR = re.compile(rb"\[AudioRevision\] outcome=review_receipt_(failed|deferred)")
 READ_BUDGET = re.compile(
@@ -954,12 +958,26 @@ def _record_log_event(line: bytes, prefix: re.Match[bytes], counts: dict, age: f
         return _record_audio_manager_error(line, start + len(AUDIO_MANAGER_MESSAGE), counts["audio_persistence"])
     if line.startswith(b"[Governor] Automatic audio review ", start):
         return _record_review_permit(line, start, counts)
-    if line.startswith((b"[AudioRevision] stage=quality", b"[AudioRevision] stage=context"), start):
+    if line.startswith(b"[AudioRevision] stage=", start):
+        # The first reading with no earlier wording is measured, never gated.
+        # These observations cannot prove that a database write succeeded.
+        initial = INITIAL_READING.fullmatch(line, start)
+        if initial:
+            reason = initial[1].decode("ascii")
+            readings = counts["initial_readings"]
+            readings[reason] = readings.get(reason, 0) + 1
+            return True
         check = REVISION_CHECK.fullmatch(line, start)
-        if not check or check[2] not in REVISION_REASONS[check[3]]:
+        if not check or check[2] not in REVISION_REASONS[check["gate"]]:
+            return False
+        if check[1] == b"preview" and (check["confidence"] != b"na" or check[2] in (b"confidence", b"flagged")):
+            return False
+        if check[2] == b"corroboratedCorrection" and check[1] != b"quality":
+            return False
+        if check[2] == b"correction" and check[1] not in (b"quality", b"context"):
             return False
         stage = counts["revision_checks"][check[1].decode("ascii")]
-        reasons = stage["kept" if check[3] == b"keep" else "eligible"]
+        reasons = stage["kept" if check["gate"] == b"keep" else "eligible"]
         reason = check[2].decode("ascii")
         reasons[reason] = reasons.get(reason, 0) + 1
         return True
@@ -1064,7 +1082,9 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
         "review_revocations_by_reason": dict.fromkeys(REVIEW_REVOCATION_REASONS, 0),
         "review_turn_budget_exhaustions": 0,
         "review_release_elapsed_ms": {"samples": 0, "at_least_15s": 0, "max": None},
-        "revision_checks": {stage: {"kept": {}, "eligible": {}} for stage in ("quality", "context")},
+        "initial_readings": {},
+        "revision_checks": {stage: {"kept": {}, "eligible": {}}
+                            for stage in ("preview", "firstPass", "quality", "context")},
         "review_receipt_errors": {"failed": 0, "deferred": 0},
     }
     gaps: set[str] = set()
