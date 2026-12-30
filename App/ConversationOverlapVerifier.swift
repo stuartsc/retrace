@@ -11,18 +11,94 @@ public enum ConversationOverlapVerificationError: Error, Sendable {
 
 /// A single, local reader-side job. Its cache holds verdicts and immutable identities only.
 actor ConversationOverlapVerifier {
-    private struct Evidence: Equatable, Sendable {
+    struct Evidence: Equatable, Sendable {
         let earlier: AudioTranscription
         let later: AudioTranscription
         let earlierMedia: AudioMediaManifest
         let laterMedia: AudioMediaManifest
     }
 
-    private struct Verdict {
-        let candidate: ConversationOverlapCandidate
-        let earlierMediaID: UUID
-        let laterMediaID: UUID
-        let proof: ConversationOverlapProof?
+    enum CachedResult {
+        case verified(ConversationOverlapProof)
+        case rejected
+
+        var proof: ConversationOverlapProof? {
+            if case .verified(let proof) = self { return proof }
+            return nil
+        }
+    }
+
+    struct Verdict {
+        private struct RowRevision: Equatable {
+            let createdAt: Date
+            let pass: Int
+            let status: String
+            let language: String?
+            let confidence: Double?
+            let flagsDigest: String?
+            let isFullBatch: Bool
+
+            init(_ row: AudioTranscription) {
+                createdAt = row.createdAt
+                pass = row.transcriptionPass
+                status = row.transcriptStatus
+                language = row.detectedLanguage
+                confidence = row.confidence
+                flagsDigest = row.qualityFlags.map(ConversationOverlapCandidate.textSHA256)
+                isFullBatch = row.batchAudioPath != nil
+            }
+        }
+
+        private let candidate: ConversationOverlapCandidate
+        private let earlierMedia: AudioMediaManifest
+        private let laterMedia: AudioMediaManifest
+        private let earlierBounds: (Date, Date)
+        private let laterBounds: (Date, Date)
+        private let language: String?
+        private let fence: NativeMutationFence
+        private let proof: ConversationOverlapProof?
+        private let negativeRevisions: [RowRevision]?
+
+        init(candidate: ConversationOverlapCandidate, evidence: Evidence,
+             proof: ConversationOverlapProof?, fence: NativeMutationFence) {
+            self.candidate = candidate
+            earlierMedia = evidence.earlierMedia
+            laterMedia = evidence.laterMedia
+            earlierBounds = (evidence.earlier.startTime, evidence.earlier.endTime)
+            laterBounds = (evidence.later.startTime, evidence.later.endTime)
+            language = ConversationOverlapVerifier.trustedLanguage(earlier: evidence.earlier, later: evidence.later)
+            self.fence = fence
+            self.proof = proof
+            negativeRevisions = proof == nil ? [RowRevision(evidence.earlier), RowRevision(evidence.later)] : nil
+        }
+
+        func reuse(for current: ConversationOverlapCandidate, evidence: Evidence,
+                   fence: NativeMutationFence) throws -> CachedResult? {
+            guard self.fence === fence,
+                  current.storeID == candidate.storeID, current.source == candidate.source,
+                  current.earlierFile == candidate.earlierFile, current.laterFile == candidate.laterFile,
+                  current.earlierTextSHA256 == candidate.earlierTextSHA256, current.laterTextSHA256 == candidate.laterTextSHA256,
+                  current.samples == candidate.samples, current.words == candidate.words,
+                  current.earlierWords == candidate.earlierWords, current.laterWords == candidate.laterWords,
+                  earlierMedia == evidence.earlierMedia, laterMedia == evidence.laterMedia,
+                  earlierBounds == (evidence.earlier.startTime, evidence.earlier.endTime),
+                  laterBounds == (evidence.later.startTime, evidence.later.endTime),
+                  language == ConversationOverlapVerifier.trustedLanguage(earlier: evidence.earlier, later: evidence.later) else { return nil }
+
+            if let proof {
+                // Replacing either row requires both new rows to have agreed on a supported language.
+                guard current == candidate || language != nil else { return nil }
+                return try fence.withAdmission {
+                    ConversationOverlapProof(candidate: current, recognisedSamples: proof.recognisedSamples,
+                        checkedEarlierExclusive: proof.checkedEarlierExclusive,
+                        checkedLaterExclusive: proof.checkedLaterExclusive).map(CachedResult.verified)
+                }
+            }
+            // Negative results belong to the specific rows, even when a later pass repeats their words.
+            guard current == candidate,
+                  negativeRevisions == [RowRevision(evidence.earlier), RowRevision(evidence.later)] else { return nil }
+            return try fence.withAdmission { .rejected }
+        }
     }
 
     private struct Decoder {
@@ -41,6 +117,7 @@ actor ConversationOverlapVerifier {
 
     private var active: Request?
     private var cache: [Verdict] = []
+    private var cacheGeneration = UUID()
     private var ownedDecoder: Decoder?
     private var metalFailure: (url: URL, retryAfter: ContinuousClock.Instant)?
     private var closed = false
@@ -50,6 +127,7 @@ actor ConversationOverlapVerifier {
         try fence.withAdmission {}
         guard !closed else { throw CancellationError() }
         let caller = UUID()
+        let generation = cacheGeneration
         let request: Request
         if var current = active {
             guard current.candidate == candidate, current.fence === fence, !current.task.isCancelled else {
@@ -71,6 +149,7 @@ actor ConversationOverlapVerifier {
         } onCancel: {
             Task { await self.removeWaiter(caller, from: request.id) }
         }
+        guard generation == cacheGeneration, !request.task.isCancelled else { throw CancellationError() }
         return try fence.withAdmission { proof }
     }
 
@@ -88,6 +167,7 @@ actor ConversationOverlapVerifier {
 
     func invalidate(close: Bool = false) async {
         closed = closed || close
+        cacheGeneration = UUID()
         cache.removeAll()
         let request = active
         request?.task.cancel()
@@ -105,13 +185,12 @@ actor ConversationOverlapVerifier {
               let current = try await evidence(for: candidate, services: services) else { return nil }
         try fence.withAdmission {}
         let media = try await services.registeredAudioReader()
-        if let verdict = cache.last(where: {
-            $0.candidate == candidate && $0.earlierMediaID == current.earlierMedia.id && $0.laterMediaID == current.laterMedia.id
-        }) {
+        for verdict in cache.reversed() {
+            guard let result = try verdict.reuse(for: candidate, evidence: current, fence: fence) else { continue }
             _ = try await media.verifiedBytes(for: current.earlierMedia, recordMetrics: false)
             _ = try await media.verifiedBytes(for: current.laterMedia, recordMetrics: false)
             guard try await evidence(for: candidate, services: services) == current else { return nil }
-            return try fence.withAdmission { verdict.proof }
+            return try fence.withAdmission { result.proof }
         }
 
         let governor = services.backgroundProcessing
@@ -142,10 +221,10 @@ actor ConversationOverlapVerifier {
         _ = try await media.verifiedBytes(for: current.earlierMedia, recordMetrics: false)
         _ = try await media.verifiedBytes(for: current.laterMedia, recordMetrics: false)
         guard try await evidence(for: candidate, services: services) == current else { return nil }
+        let verdict = Verdict(candidate: candidate, evidence: current, proof: proof, fence: fence)
         return try fence.withAdmission {
             if cache.count == 24 { cache.removeFirst() }
-            cache.append(.init(candidate: candidate, earlierMediaID: current.earlierMedia.id,
-                               laterMediaID: current.laterMedia.id, proof: proof))
+            cache.append(verdict)
             return proof
         }
     }
@@ -175,16 +254,10 @@ actor ConversationOverlapVerifier {
     }
 
     static func recordingPath(_ row: AudioTranscription, candidate: ConversationOverlapCandidate,
-                                      earlier: Bool) -> String? {
-        guard row.source == candidate.source, row.transcriptionPass == 1, row.audioVariant == "raw",
-              row.sessionID == nil, let path = row.audioPath, path.hasPrefix("audio/"), path.hasSuffix(".m4a"),
-              path.utf8.count <= 1_024, row.text.utf8.count <= 2_048, row.endTime >= row.startTime else { return nil }
-        if row.batchAudioPath == nil {
-            guard WindowedExcerptAudioSelection(row) != nil,
-                  ["pending", "needs_repair", "needs_review"].contains(row.transcriptStatus) else { return nil }
-        } else {
-            guard row.batchAudioPath == path, ["transcribed", "needs_review"].contains(row.transcriptStatus) else { return nil }
-        }
+                              earlier: Bool) -> String? {
+        guard row.id == (earlier ? candidate.earlierRowID : candidate.laterRowID),
+              row.source == candidate.source, row.isConversationOverlapRecording,
+              let path = row.audioPath, row.text.utf8.count <= 2_048 else { return nil }
         let textSHA = earlier ? candidate.earlierTextSHA256 : candidate.laterTextSHA256
         let interval = earlier ? candidate.earlierWords : candidate.laterWords
         let text = ConversationOverlapCandidate.normalisedWords(row.text)

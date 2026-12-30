@@ -676,14 +676,8 @@ extension ContextDatabase {
                   let range = manifest.sourceRanges.first, range.batchStartSample == 0,
                   range.source.isValid, range.source.sampleRate == manifest.sampleRate,
                   range.source.sampleCount == manifest.frameCount else { continue }
-            let identity = range.source
-            let duration = Double(manifest.frameCount) / Double(manifest.sampleRate)
-            let samples = identity.startSample..<(identity.startSample + identity.sampleCount)
             for request in grouped[manifest.relativePath] ?? [] where request.source == manifest.source {
-                // Both database endpoints were truncated to integer milliseconds.
-                guard abs(request.duration - duration) <= 0.001_001 else { continue }
-                result[request.id] = ConversationAudioAnchor(storeID: nativeStoreID, source: request.source,
-                    identity: identity, samples: samples, recognisedRanges: [])
+                result[request.id] = request.restoredAnchor(storeID: nativeStoreID, identity: range.source)
             }
         }
         return result

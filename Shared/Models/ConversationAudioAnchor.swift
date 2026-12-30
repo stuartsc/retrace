@@ -28,16 +28,28 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
     public let recognisedRanges: [Range<Int64>]
     public let requiresExactPreviewRange: Bool
     public let excerptGrant: ConversationExcerptGrant?
+    /// A saved sentence's millisecond bounds, expanded for timestamp rounding.
+    /// They can rule out an overlap. They cannot prove identical input, replace
+    /// a live draft or anchor an individual word after a restart.
+    public let savedSentenceEnvelope: Range<Int64>?
     /// Lengths of the decoder results joined with one space when the draft was saved.
     public let recognisedUTF8Lengths: [Int]
 
     public init?(storeID: UUID, source: AudioSource, identity: LiveAudioSampleIdentity, samples: Range<Int64>,
                  recognisedRanges: [Range<Int64>]? = nil, requiresExactPreviewRange: Bool = false,
-                 excerptGrant: ConversationExcerptGrant? = nil, recognisedUTF8Lengths: [Int] = []) {
+                 excerptGrant: ConversationExcerptGrant? = nil, recognisedUTF8Lengths: [Int] = [],
+                 savedSentenceEnvelope: Range<Int64>? = nil) {
         guard source.isNativeCaptureTrack, identity.isValid, !samples.isEmpty,
               samples.lowerBound >= identity.startSample,
               samples.upperBound <= identity.startSample + identity.sampleCount else { return nil }
         let ranges = recognisedRanges ?? [samples]
+        if let envelope = savedSentenceEnvelope {
+            guard ranges.isEmpty, !requiresExactPreviewRange, excerptGrant == nil,
+                  samples.lowerBound == identity.startSample, samples.count == identity.sampleCount,
+                  !envelope.isEmpty, samples.lowerBound <= envelope.lowerBound,
+                  envelope.upperBound <= samples.upperBound else { return nil }
+        }
+        self.savedSentenceEnvelope = savedSentenceEnvelope
         guard ranges.count <= 128, ranges.allSatisfy({ !$0.isEmpty && samples.lowerBound <= $0.lowerBound && $0.upperBound <= samples.upperBound }) else { return nil }
         guard recognisedUTF8Lengths.isEmpty || (recognisedUTF8Lengths.count == ranges.count &&
             recognisedUTF8Lengths.allSatisfy { (1...16_384).contains($0) } &&

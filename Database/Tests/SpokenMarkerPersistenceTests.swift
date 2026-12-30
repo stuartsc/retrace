@@ -46,15 +46,38 @@ final class SpokenMarkerPersistenceTests: XCTestCase {
         let lineage = ConversationAudioLineage()
         let requests = lineage.missingRecordingRequests(for: [
             row(1), row(2, duration: 5), row(3, offset: 2), row(4, track: .system), row(5, pass: 2),
-            row(6, file: "audio/2026/12/08/batch_1800000000000_microphone_B2_22222222.m4a")
+            row(6, file: "audio/2026/12/08/batch_1800000000000_microphone_B2_22222222.m4a"),
+            row(7, pass: 3), row(8, pass: 4), row(9, offset: 2, pass: 2), row(10, duration: 5, pass: 3),
+            row(11, offset: 11.2, duration: 0.75, pass: 2), row(12, offset: -0.01, duration: 1, pass: 3),
+            row(13, offset: 14.8, duration: 0.5, pass: 2),
+            .init(id: 14, sessionID: nil, text: "A rolling preview.", startTime: start, endTime: start + 5,
+                  source: .microphone, confidence: nil, createdAt: start, audioPath: path,
+                  transcriptStatus: "pending", qualityFlags: AudioPreparationMetadata.windowedExcerpt)
         ])
         let result = try await database.conversationRecordingAnchors(requests)
-        XCTAssertEqual(Set(result.keys), [1])
+        XCTAssertEqual(Set(result.keys), [1, 2, 5, 7, 10, 11])
         let anchor = try XCTUnwrap(result[1])
         XCTAssertEqual(anchor.storeID, nativeID)
         XCTAssertEqual(anchor.identity, samples)
         XCTAssertEqual(anchor.samples, 80_000..<320_005)
         XCTAssertTrue(anchor.recognisedRanges.isEmpty)
+        XCTAssertEqual(result[5], anchor)
+        XCTAssertEqual(result[7], anchor)
+        XCTAssertNil(anchor.savedSentenceEnvelope)
+        for id: Int64 in [2, 10, 11] {
+            let restored = try XCTUnwrap(result[id])
+            XCTAssertEqual(restored.identity, samples)
+            XCTAssertEqual(restored.samples, anchor.samples)
+            XCTAssertTrue(restored.recognisedRanges.isEmpty)
+            XCTAssertNil(restored.excerptGrant)
+        }
+        XCTAssertEqual(result[2]?.savedSentenceEnvelope, 80_000..<160_016)
+        XCTAssertEqual(result[10]?.savedSentenceEnvelope, result[2]?.savedSentenceEnvelope)
+        XCTAssertEqual(result[11]?.savedSentenceEnvelope, 259_184..<271_216)
+        XCTAssertNil(ConversationAudioAnchor(storeID: nativeID, source: .microphone, identity: samples,
+            samples: anchor.samples, recognisedRanges: [anchor.samples], savedSentenceEnvelope: 259_184..<271_216))
+        XCTAssertNil(ConversationAudioAnchor(storeID: nativeID, source: .microphone, identity: samples,
+            samples: anchor.samples, recognisedRanges: [], savedSentenceEnvelope: 79_999..<271_216))
         lineage.register(original, rawID: 123)
         XCTAssertTrue(lineage.missingRecordingRequests(for: [row(1)]).isEmpty,
                       "Current or conflicted live registrations must take precedence over recovered whole-file ranges")

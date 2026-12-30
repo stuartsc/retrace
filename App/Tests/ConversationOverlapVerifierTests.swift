@@ -7,6 +7,105 @@ import XCTest
 @testable import App
 
 final class ConversationOverlapVerifierTests: XCTestCase {
+    func testRevisedRawRecordingsRequireTheCurrentRowAndUnchangedWords() throws {
+        let candidate = try makeCandidate(["silver", "lantern"])
+        let time = candidate.earlierFile.approximateOrigin
+        let path = "audio/batch_1800000000000_microphone_A3_11111111.m4a"
+        func checked(_ pass: Int, id: Int64 = 1, text: String = "silver lantern",
+                     variant: String = "raw", batch: String? = nil, status: String = "transcribed",
+                     excerpt: Bool = false, session: String? = nil) -> String? {
+            let row = AudioTranscription(id: id, sessionID: session, text: text, startTime: time,
+                endTime: time + 15, source: .microphone, confidence: nil, createdAt: time,
+                audioPath: path, batchAudioPath: excerpt ? nil : (batch ?? path), transcriptStatus: status,
+                audioVariant: variant, qualityFlags: excerpt ? AudioPreparationMetadata.windowedExcerpt : nil,
+                transcriptionPass: pass)
+            return ConversationOverlapVerifier.recordingPath(row, candidate: candidate, earlier: true)
+        }
+        XCTAssertEqual(checked(1), path)
+        XCTAssertEqual(checked(2), path)
+        XCTAssertEqual(checked(3, status: "needs_review"), path)
+        XCTAssertEqual(checked(1, status: "pending", excerpt: true), path)
+        XCTAssertNil(checked(1, id: 2))
+        XCTAssertNil(checked(2, id: 3))
+        XCTAssertNil(checked(2, text: "silver lanterns"))
+        XCTAssertNil(checked(2, batch: "audio/different.m4a"))
+        XCTAssertNil(checked(3, status: "pending", excerpt: true))
+        XCTAssertNil(checked(3, variant: "enhanced"))
+        XCTAssertNil(checked(2, session: "authored"))
+        XCTAssertNil(checked(4))
+    }
+
+    func testPositiveVerdictRebindsOnlyToTheSameAcousticEvidence() throws {
+        let original = try makeCandidate(["silver", "lantern"])
+        let replacement = try makeCandidate(original.words, replacing: original, rowIDs: (71, 72))
+        let fence = NativeMutationFence()
+        let proof = try XCTUnwrap(ConversationOverlapProof(candidate: original, recognisedSamples: original.samples,
+            checkedEarlierExclusive: original.earlierExclusive, checkedLaterExclusive: original.laterExclusive))
+        let verdict = ConversationOverlapVerifier.Verdict(candidate: original, evidence: evidence(original),
+            proof: proof, fence: fence)
+        let current = evidence(replacement, pass: 2)
+        let reused = try verdict.reuse(for: replacement, evidence: current, fence: fence)?.proof
+        XCTAssertEqual(reused?.candidate, replacement)
+        XCTAssertEqual(reused?.recognisedSamples, proof.recognisedSamples)
+        XCTAssertEqual(reused?.checkedEarlierExclusive, proof.checkedEarlierExclusive)
+        XCTAssertEqual(reused?.checkedLaterExclusive, proof.checkedLaterExclusive)
+
+        XCTAssertNil(try verdict.reuse(for: replacement, evidence: evidence(replacement, language: "es"), fence: fence))
+        XCTAssertNil(try verdict.reuse(for: replacement, evidence: evidence(replacement, language: nil), fence: fence))
+        XCTAssertNil(try verdict.reuse(for: replacement, evidence: evidence(replacement, alternateFile: true), fence: fence))
+        XCTAssertNil(try verdict.reuse(for: replacement, evidence: evidence(replacement, alternateArchive: true), fence: fence))
+        XCTAssertNil(try verdict.reuse(for: replacement, evidence: evidence(replacement, alternatePrivacyClock: true), fence: fence))
+        XCTAssertNil(try verdict.reuse(for: replacement, evidence: evidence(replacement, startOffset: 0.125), fence: fence))
+        XCTAssertNil(try verdict.reuse(for: replacement, evidence: current, fence: NativeMutationFence()))
+
+        let changedSource = try makeCandidate(original.words, replacing: original, source: .system)
+        let changedClock = try makeCandidate(original.words, replacing: original, originOffset: 0.125)
+        let changedSamples = try makeCandidate(original.words, replacing: original, sampleOffset: 16)
+        let changedWords = try makeCandidate(["silver", "lamp"], replacing: original)
+        for changed in [changedSource, changedClock, changedSamples, changedWords] {
+            XCTAssertNil(try verdict.reuse(for: changed, evidence: evidence(changed), fence: fence))
+        }
+        let changedText = try makeCandidate(original.words, replacing: original, earlierText: "silver lantern.")
+        XCTAssertNil(try verdict.reuse(for: changedText, evidence: evidence(changedText, earlierText: "silver lantern."), fence: fence))
+
+        let automatic = evidence(original, language: nil)
+        let automaticVerdict = ConversationOverlapVerifier.Verdict(candidate: original, evidence: automatic,
+            proof: proof, fence: fence)
+        XCTAssertEqual(try automaticVerdict.reuse(for: original, evidence: automatic, fence: fence)?.proof, proof)
+        XCTAssertNil(try automaticVerdict.reuse(for: replacement, evidence: evidence(replacement, pass: 2, language: nil),
+            fence: fence))
+
+        fence.invalidate()
+        XCTAssertThrowsError(try verdict.reuse(for: replacement, evidence: current, fence: fence)) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+    }
+
+    func testPositiveVerdictDoesNotMoveToAnotherOccurrenceInTheSameText() throws {
+        let text = "silver lantern beside another silver lantern"
+        let original = try makeCandidate(["silver", "lantern"], earlierText: text)
+        let changedIndices = try makeCandidate(original.words, replacing: original, earlierText: text, earlierIndex: 4)
+        let fence = NativeMutationFence()
+        let proof = try XCTUnwrap(ConversationOverlapProof(candidate: original, recognisedSamples: original.samples,
+            checkedEarlierExclusive: original.earlierExclusive, checkedLaterExclusive: original.laterExclusive))
+        let current = evidence(original, earlierText: text)
+        let verdict = ConversationOverlapVerifier.Verdict(candidate: original, evidence: current, proof: proof, fence: fence)
+        XCTAssertNil(try verdict.reuse(for: changedIndices, evidence: current, fence: fence))
+    }
+
+    func testNegativeVerdictDoesNotSurviveReplacementOrRevision() throws {
+        let original = try makeCandidate(["silver", "lantern"])
+        let fence = NativeMutationFence()
+        let current = evidence(original)
+        let verdict = ConversationOverlapVerifier.Verdict(candidate: original, evidence: current, proof: nil, fence: fence)
+        let negative = try verdict.reuse(for: original, evidence: current, fence: fence)
+        XCTAssertNotNil(negative)
+        XCTAssertNil(negative?.proof)
+        let replacement = try makeCandidate(original.words, replacing: original, rowIDs: (71, 72))
+        XCTAssertNil(try verdict.reuse(for: replacement, evidence: evidence(replacement, pass: 2), fence: fence))
+        XCTAssertNil(try verdict.reuse(for: original, evidence: evidence(original, status: "needs_review"), fence: fence))
+    }
+
     func testShortPassageNeedsOneExactOccurrence() {
         XCTAssertTrue(ConversationOverlapVerifier.corroborates(["silver", "lantern"], in: ["a", "silver", "lantern", "glowed"]))
         XCTAssertFalse(ConversationOverlapVerifier.corroborates(["silver", "lantern"], in: ["silver", "lamp"]))
@@ -126,16 +225,52 @@ final class ConversationOverlapVerifierTests: XCTestCase {
 
     private func words(_ text: String) -> [String] { ConversationOverlapCandidate.normalisedWords(text) }
 
-    private func makeCandidate(_ words: [String]) throws -> ConversationOverlapCandidate {
-        let generation = UUID(), continuity = UUID(), origin = Date(timeIntervalSince1970: 1_800_000_000)
-        let a = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: 0,
+    private func makeCandidate(_ words: [String], replacing prior: ConversationOverlapCandidate? = nil,
+                               rowIDs: (Int64, Int64) = (1, 2), source: AudioSource = .microphone,
+                               originOffset: Double = 0, sampleOffset: Int64 = 0,
+                               earlierText: String? = nil, earlierIndex: Int = 0) throws -> ConversationOverlapCandidate {
+        let generation = prior?.earlierFile.recordingGeneration ?? UUID()
+        let continuity = prior?.earlierFile.continuityID ?? UUID()
+        let origin = Date(timeIntervalSince1970: 1_800_000_000 + originOffset)
+        let a = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: sampleOffset,
             sampleCount: 240_085, sampleRate: 16_000, approximateOrigin: origin)
-        let b = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: 160_085,
+        let b = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: 160_085 + sampleOffset,
             sampleCount: 240_086, sampleRate: 16_000, approximateOrigin: origin)
-        let digest = ConversationOverlapCandidate.textSHA256(words.joined(separator: " "))
-        return try XCTUnwrap(.init(storeID: UUID(), source: .microphone, earlierRowID: 1, laterRowID: 2,
-            earlierFile: a, laterFile: b, earlierTextSHA256: digest, laterTextSHA256: digest,
-            samples: 160_085..<240_085, words: words, earlierWords: 0..<words.count, laterWords: 0..<words.count))
+        let text = words.joined(separator: " ")
+        return try XCTUnwrap(.init(storeID: prior?.storeID ?? UUID(), source: source, earlierRowID: rowIDs.0, laterRowID: rowIDs.1,
+            earlierFile: a, laterFile: b, earlierTextSHA256: ConversationOverlapCandidate.textSHA256(earlierText ?? text),
+            laterTextSHA256: ConversationOverlapCandidate.textSHA256(text), samples: b.startSample..<(a.startSample + a.sampleCount),
+            words: words, earlierWords: earlierIndex..<(earlierIndex + words.count), laterWords: 0..<words.count))
+    }
+
+    private func evidence(_ candidate: ConversationOverlapCandidate, pass: Int = 1,
+                          language: String? = "en", status: String = "transcribed", alternateFile: Bool = false,
+                          alternateArchive: Bool = false, alternatePrivacyClock: Bool = false,
+                          startOffset: Double = 0, earlierText: String? = nil) -> ConversationOverlapVerifier.Evidence {
+        func make(earlier: Bool) -> (AudioTranscription, AudioMediaManifest) {
+            let file = earlier ? candidate.earlierFile : candidate.laterFile
+            let id = earlier ? candidate.earlierRowID : candidate.laterRowID
+            let prefix = earlier && alternateArchive ? "other-original" : "batch"
+            let start = file.approximateOrigin.addingTimeInterval(Double(file.startSample) / Double(file.sampleRate) + startOffset)
+            let path = "audio/\(prefix)_\(earlier ? "earlier" : "later").m4a"
+            let hash = String(repeating: earlier ? (alternateFile ? "b" : "a") : "c", count: 64)
+            let sharedText = candidate.words.joined(separator: " ")
+            let row = AudioTranscription(id: id, sessionID: nil, text: earlier ? (earlierText ?? sharedText) : sharedText,
+                startTime: start, endTime: start.addingTimeInterval(Double(file.sampleCount) / Double(file.sampleRate)),
+                source: candidate.source, confidence: 0.9, createdAt: start + 20,
+                audioPath: path, batchAudioPath: path, transcriptStatus: status, detectedLanguage: language,
+                transcriptionPass: pass)
+            let privacyClock = earlier && alternatePrivacyClock ? AudioPrivacySampleMap(boot: UUID(),
+                packets: [.init(frame: 0, count: file.sampleCount, nanos: 0, uncertainty: 0)]) : nil
+            let manifest = AudioMediaManifest(
+                id: MarkerAudioMediaService.manifestID(storeID: candidate.storeID, path: path, hash: hash),
+                nativeStoreID: candidate.storeID, source: candidate.source, relativePath: path, sha256: hash,
+                frameCount: file.sampleCount, sourceRanges: [.init(source: file, batchStartSample: 0)],
+                privacySampleMap: privacyClock)
+            return (row, manifest)
+        }
+        let earlier = make(earlier: true), later = make(earlier: false)
+        return .init(earlier: earlier.0, later: later.0, earlierMedia: earlier.1, laterMedia: later.1)
     }
 
     private func tone(_ frequency: Double, count: Int) -> Data {

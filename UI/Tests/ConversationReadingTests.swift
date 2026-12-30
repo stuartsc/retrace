@@ -410,6 +410,225 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(readWindows([later, earlier], previous: page).rows(live: []).first?.id, laterID)
     }
 
+    func testReplacementRowsNeedTheirOwnOverlapProofEvenWhenTheirFilesAndWordsAreUnchanged() throws {
+        let earlier = try window(101, at: 0, text: "Take the blue umbrella by the garden gate.", sampleCount: 240_000)
+        let later = try window(102, at: 160_000, text: "By the garden gate. Watch for the puddles.", sampleCount: 240_000)
+        let firstPass = readWindows([later, earlier])
+        let oldProof = try proof(XCTUnwrap(firstPass.overlapCandidates.only))
+        let shown = readWindows([later, earlier], previous: firstPass, proofs: [oldProof])
+        XCTAssertEqual(shown.rows(live: []).map(\.text), ["Watch for the puddles.", earlier.row.text])
+
+        for (earlierPass, laterPass) in [(2, 2), (3, 3), (1, 2), (2, 1), (2, 3), (3, 2)] {
+            let revisedEarlier = earlierPass == 1 ? earlier : try window(103, at: 0, text: earlier.row.text,
+                pass: earlierPass, sampleCount: 240_000, path: earlier.row.audioPath)
+            let revisedLater = laterPass == 1 ? later : try window(104, at: 160_000, text: later.row.text,
+                pass: laterPass, sampleCount: 240_000, path: later.row.audioPath)
+            let revisions = [revisedLater, revisedEarlier]
+            let awaitingProof = readWindows(revisions, previous: shown, proofs: [oldProof])
+            XCTAssertEqual(awaitingProof.rows(live: []).map(\.text), revisions.map(\.row.text))
+            let candidate = try XCTUnwrap(awaitingProof.overlapCandidates.only, "Passes \(earlierPass) and \(laterPass)")
+            XCTAssertEqual(candidate.earlierRowID, revisedEarlier.row.id)
+            XCTAssertEqual(candidate.laterRowID, revisedLater.row.id)
+            XCTAssertNotEqual(candidate, oldProof.candidate)
+
+            let currentProof = try proof(candidate)
+            let rows = readWindows(revisions, previous: awaitingProof, proofs: [oldProof, currentProof]).rows(live: [])
+            XCTAssertEqual(rows.map(\.text), ["Watch for the puddles.", revisedEarlier.row.text])
+            XCTAssertEqual(rows.compactMap { $0.actionItem?.recording }, revisions.map(\.row))
+            XCTAssertEqual(rows.first?.originalRecordingWording, revisedLater.row.text)
+        }
+    }
+
+    func testRevisedRecordingTimingOnlyGroupsIdenticalWordsAtTheSameSamples() throws {
+        let shared: Range<Int64> = 180_000..<195_000
+        let phrase = "Please collect the papers."
+        let earlier = try window(105, at: 0, text: phrase, pass: 2, timed: shared, sampleCount: 240_000)
+        let same = try window(106, at: 160_000, text: phrase, pass: 3, timed: shared, sampleCount: 240_000)
+        let projected = readWindows([same, earlier])
+        XCTAssertTrue(projected.overlapCandidates.isEmpty)
+        let primary = try XCTUnwrap(projected.rows(live: []).only)
+        XCTAssertEqual(primary.actionItem?.recording, earlier.row)
+        XCTAssertEqual(primary.alternatives.only?.passage.actionItem?.recording, same.row)
+
+        for later in [
+            try window(107, at: 160_000, text: phrase, pass: 3, timed: 195_000..<210_000, sampleCount: 240_000),
+            try window(107, at: 160_000, text: "Please collect the keys.", pass: 3, timed: shared, sampleCount: 240_000),
+            try window(107, at: 160_000, text: "Please collect the keys.", pass: 1, timed: shared, sampleCount: 240_000)
+        ] {
+            let unmerged = readWindows([later, earlier])
+            XCTAssertTrue(unmerged.overlapCandidates.isEmpty)
+            XCTAssertEqual(unmerged.rows(live: []).map(\.text), [later.row.text, phrase])
+            XCTAssertTrue(unmerged.rows(live: []).allSatisfy { $0.alternatives.isEmpty })
+        }
+    }
+
+    func testIneligibleSavedRowsCannotSupplyOverlapEvidenceOrFoldEvenWithEqualTiming() throws {
+        let shared: Range<Int64> = 180_000..<195_000
+        let phrase = "Please collect the papers."
+        let earlier = try window(108, at: 0, text: phrase, timed: shared, sampleCount: 240_000)
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: NativeMutationFence())
+        for later in [
+            try window(109, at: 160_000, text: phrase, pass: 4, timed: shared, sampleCount: 240_000),
+            try window(109, at: 160_000, text: phrase, timed: shared, sampleCount: 240_000, audioVariant: "enhanced"),
+            try window(109, at: 160_000, text: phrase, timed: shared, sampleCount: 240_000, sessionID: "authored-session"),
+            try window(109, at: 160_000, text: phrase, timed: shared, sampleCount: 240_000, path: "audio/../invalid.m4a"),
+            try window(109, at: 160_000, text: phrase, pass: 2, excerpts: [shared], grant: grant, sampleCount: 240_000)
+        ] {
+            let unmerged = readWindows([later, earlier])
+            XCTAssertTrue(unmerged.overlapCandidates.isEmpty)
+            XCTAssertEqual(unmerged.rows(live: []).compactMap { $0.actionItem?.recording }, [later.row, earlier.row])
+            XCTAssertTrue(unmerged.rows(live: []).allSatisfy { $0.alternatives.isEmpty })
+        }
+    }
+
+    func testMultipleSentenceRowsRequireOneOriginalPathAndUnambiguousTiming() throws {
+        let phrase = "Please collect the papers."
+        let shared: Range<Int64> = 180_000..<195_000
+        let olderPath = "audio/authored-original-a.m4a", newerPath = "audio/authored-original-b.m4a"
+        let first = try window(111, at: 0, text: "Send a copy tomorrow.", pass: 2, timed: 20_000..<80_000,
+                               sampleCount: 240_000, path: olderPath)
+        let tail = try window(110, at: 0, text: phrase, pass: 2, timed: shared, sampleCount: 240_000, path: olderPath)
+        let head = try window(113, at: 160_000, text: phrase, pass: 3, timed: shared, sampleCount: 240_000, path: newerPath)
+        let last = try window(112, at: 160_000, text: "Keep the receipt.", pass: 3, timed: 260_000..<280_000,
+                              sampleCount: 240_000, path: newerPath)
+        let allRows = [last, head, tail, first]
+        let projection = readWindows(allRows)
+        let rows = projection.rows(live: [])
+        XCTAssertEqual(rows.compactMap { $0.actionItem?.recording }, [last.row, tail.row, first.row])
+        let alternative = try XCTUnwrap(rows.first { $0.actionItem?.recording == tail.row }?.alternatives.only)
+        XCTAssertEqual(alternative.passage.actionItem?.recording, head.row)
+        XCTAssertEqual(projection.recordingPassageIDs[tail.row.id], projection.recordingPassageIDs[head.row.id])
+
+        for otherTail in [
+            try window(114, at: 0, text: "Another candidate.", pass: 2, timed: shared, sampleCount: 240_000, path: olderPath),
+            try window(114, at: 0, text: "Another candidate.", pass: 2, timed: 175_000..<182_000,
+                       sampleCount: 240_000, path: olderPath),
+            try window(114, at: 0, text: "Different pass.", pass: 3, timed: 90_000..<130_000,
+                       sampleCount: 240_000, path: olderPath),
+            try window(114, at: 0, text: "Different clock.", clockShift: 1, pass: 2, timed: 90_000..<130_000,
+                       sampleCount: 240_000, path: olderPath),
+            try window(114, at: 0, text: "Different path.", pass: 2, timed: 90_000..<130_000, sampleCount: 240_000),
+            try window(114, at: 0, text: "Missing sentence timing.", pass: 2, sampleCount: 240_000, path: olderPath)
+        ] {
+            let unmerged = readWindows(allRows + [otherTail])
+            XCTAssertTrue(unmerged.overlapCandidates.isEmpty)
+            XCTAssertEqual(unmerged.rows(live: []).count, 5)
+            XCTAssertTrue(unmerged.rows(live: []).allSatisfy { $0.alternatives.isEmpty })
+        }
+    }
+
+    func testFindsBothSharedSentencesEvenWhenNeitherIsAtBothRecordingEdges() throws {
+        let firstText = "Please sign right here."
+        let secondText = "Take your copy home."
+        let first: Range<Int64> = 168_000..<190_000
+        let second: Range<Int64> = 192_000..<218_000
+        let older = "audio/authored-older.m4a", newer = "audio/authored-newer.m4a"
+        let earlierFirst = try window(115, at: 0, text: firstText, pass: 2, timed: first, sampleCount: 240_000, path: older)
+        let earlierSecond = try window(116, at: 0, text: secondText, pass: 2, timed: second, sampleCount: 240_000, path: older)
+        let laterFirst = try window(117, at: 160_000, text: firstText, pass: 3, timed: first, sampleCount: 240_000, path: newer)
+        let laterSecond = try window(118, at: 160_000, text: secondText, pass: 3, timed: second, sampleCount: 240_000, path: newer)
+        let projection = readWindows([laterSecond, earlierSecond, laterFirst, earlierFirst])
+        let rows = projection.rows(live: [])
+        XCTAssertTrue(projection.overlapCandidates.isEmpty)
+        XCTAssertEqual(rows.compactMap { $0.actionItem?.recording }, [earlierSecond.row, earlierFirst.row])
+        XCTAssertEqual(rows.compactMap { $0.alternatives.only?.passage.actionItem?.recording }, [laterSecond.row, laterFirst.row])
+
+        let uncertain = try window(119, at: 160_000, text: secondText, pass: 3, timed: 168_000..<218_000,
+                                   sampleCount: 240_000, path: newer)
+        let split = readWindows([uncertain, earlierSecond, earlierFirst])
+        XCTAssertTrue(split.overlapCandidates.isEmpty)
+        XCTAssertEqual(split.rows(live: []).count, 3, "A sentence overlapping both opposing rows lacks a unique counterpart")
+    }
+
+    func testRestoredSentenceEnvelopesNeedFreshProofAndRejectDisjointOrRepeatedSpeech() throws {
+        let firstText = "Please sign right here."
+        let secondText = "Take your copy home."
+        let first: Range<Int64> = 168_000..<190_000
+        let second: Range<Int64> = 192_000..<218_000
+        let older = "audio/authored-older.m4a", newer = "audio/authored-newer.m4a"
+        let earlierFirst = try window(120, at: 0, text: firstText, pass: 2, sampleCount: 240_000, path: older, savedEnvelope: first)
+        let earlierSecond = try window(121, at: 0, text: secondText, pass: 2, sampleCount: 240_000, path: older, savedEnvelope: second)
+        let laterFirst = try window(122, at: 160_000, text: firstText, pass: 3, sampleCount: 240_000, path: newer, savedEnvelope: first)
+        let laterSecond = try window(123, at: 160_000, text: secondText, pass: 3, sampleCount: 240_000, path: newer, savedEnvelope: second)
+        let originals = [laterSecond, earlierSecond, laterFirst, earlierFirst]
+        let unverified = readWindows(originals)
+        XCTAssertEqual(unverified.rows(live: []).count, originals.count)
+        XCTAssertEqual(unverified.overlapCandidates.map(\.laterRowID), [laterFirst.row.id, laterSecond.row.id])
+        let verified = readWindows(originals, previous: unverified, proofs: try unverified.overlapCandidates.map(proof))
+        let rows = verified.rows(live: [])
+        XCTAssertEqual(rows.compactMap { $0.actionItem?.recording }, [earlierSecond.row, earlierFirst.row])
+        XCTAssertEqual(rows.compactMap { $0.alternatives.only?.passage.actionItem?.recording }, [laterSecond.row, laterFirst.row])
+
+        let repeatedElsewhere = try window(124, at: 160_000, text: firstText, pass: 3, sampleCount: 240_000, path: newer,
+                                           savedEnvelope: 220_000..<237_000)
+        for separate in [[repeatedElsewhere, earlierFirst], [repeatedElsewhere, laterFirst, earlierFirst]] {
+            let unchanged = readWindows(separate)
+            XCTAssertEqual(unchanged.rows(live: []).count, separate.count)
+            XCTAssertTrue(unchanged.overlapCandidates.isEmpty)
+        }
+    }
+
+    func testSplitPassageCanStillJoinTheMiddleOfASentenceOnlyAfterProof() throws {
+        let old = "audio/authored-older.m4a", new = "audio/authored-newer.m4a"
+        let first = try window(131, at: 0, text: "It will rain tonight.", pass: 2,
+                               timed: 31_000..<75_000, sampleCount: 240_000, path: old)
+        let tail = try window(132, at: 0, text: "Leave the bag beside the garden gate", pass: 2,
+                              timed: 150_000..<205_000, sampleCount: 240_000, path: old)
+        let head = try window(133, at: 160_000, text: "Beside the garden gate before we leave.", pass: 3,
+                              timed: 170_000..<235_000, sampleCount: 240_000, path: new)
+        let last = try window(134, at: 160_000, text: "Turn off the light.", pass: 3,
+                              timed: 250_000..<300_000, sampleCount: 240_000, path: new)
+        let originals = [last, head, tail, first]
+        let page = readWindows(originals)
+        XCTAssertEqual(page.rows(live: []).map(\.text), originals.map(\.row.text))
+        let candidate = try XCTUnwrap(page.overlapCandidates.only)
+        XCTAssertEqual(candidate.words, ["beside", "the", "garden", "gate"])
+        let revised = readWindows(originals, previous: page, proofs: [try proof(candidate)]).rows(live: [])
+        XCTAssertEqual(revised.map(\.text), [last.row.text, "before we leave.", tail.row.text, first.row.text])
+        XCTAssertEqual(revised.compactMap { $0.actionItem?.recording }, originals.map(\.row))
+    }
+
+    func testTimestampRoundingAloneCannotBlockOrEstablishAnOverlap() throws {
+        let old = "audio/authored-older.m4a", new = "audio/authored-newer.m4a"
+        let first = try window(141, at: 0, text: "Please put it there.", pass: 2,
+                               sampleCount: 240_000, path: old, savedEnvelope: 15_984..<32_016)
+        let second = try window(142, at: 0, text: "Everything is in order.", pass: 2,
+                                sampleCount: 240_000, path: old, savedEnvelope: 31_984..<48_016)
+        let phrase = "Bring your blue folder."
+        let older = try window(143, at: 0, text: phrase, pass: 2,
+                               sampleCount: 240_000, path: old, savedEnvelope: 175_984..<192_016)
+        let newer = try window(144, at: 160_000, text: phrase, pass: 3,
+                               sampleCount: 240_000, path: new, savedEnvelope: 175_984..<192_016)
+        let repeated = try window(145, at: 160_000, text: phrase, pass: 3,
+                                  sampleCount: 240_000, path: new, savedEnvelope: 191_984..<208_016)
+        let page = readWindows([newer, older, second, first])
+        XCTAssertEqual(page.overlapCandidates.map(\.laterRowID), [144])
+        XCTAssertEqual(page.rows(live: []).count, 4)
+        XCTAssertTrue(readWindows([repeated, older]).overlapCandidates.isEmpty)
+    }
+
+    func testRevisedSentencePunctuationNegativesAndAmountsStaySeparateWhenMeaningDiffers() throws {
+        let shared: Range<Int64> = 175_000..<224_000
+        for (older, newer) in [("We should file the form?", "We should file the form."),
+                               ("Please apply a 20% discount.", "Please apply a 20 discount."),
+                               ("The balance equals -20 euros.", "The balance equals 20 euros."),
+                               ("Do not send the invoice.", "Do send the invoice.")] {
+            let earlier = try window(125, at: 0, text: older, pass: 2, timed: shared, sampleCount: 240_000)
+            let later = try window(126, at: 160_000, text: newer, pass: 3, timed: shared, sampleCount: 240_000)
+            let projection = readWindows([later, earlier])
+            XCTAssertEqual(projection.rows(live: []).map(\.text), [newer, older])
+            XCTAssertTrue(projection.overlapCandidates.isEmpty)
+        }
+    }
+
+    func testRevisedSharedPrefixCannotRemoveAConflictingReadingAfterANegation() throws {
+        let earlier = try window(127, at: 0, text: "Please do not send the invoice.", pass: 2, sampleCount: 240_000)
+        let later = try window(128, at: 160_000, text: "Send the invoice. Keep the receipt.", pass: 3, sampleCount: 240_000)
+        let projection = readWindows([later, earlier])
+        XCTAssertEqual(projection.rows(live: []).map(\.text), [later.row.text, earlier.row.text])
+        XCTAssertTrue(projection.overlapCandidates.isEmpty)
+    }
+
     func testSuccessiveOverlapsLeaveAllThreeOriginalsReachable() throws {
         let earlier = try window(80, at: 0,
             text: "The kettle is ready when the lanterns flicker beside the empty garden gate.", sampleCount: 240_000)
@@ -497,22 +716,26 @@ final class ConversationReadingTests: XCTestCase {
     private func window(_ id: Int64, at start: Int64, text: String, track: AudioSource = .microphone,
                         storeID: UUID? = nil, continuity: UUID? = nil, clockShift: TimeInterval = 0,
                         pass: Int = 1, timed: Range<Int64>? = nil, excerpts: [Range<Int64>]? = nil,
-                        grant: ConversationExcerptGrant? = nil, lengths: [Int] = [], sampleCount: Int64 = 240_080) throws -> Window {
+                        grant: ConversationExcerptGrant? = nil, lengths: [Int] = [], sampleCount: Int64 = 240_080,
+                        path: String? = nil, audioVariant: String = "raw", sessionID: String? = nil,
+                        savedEnvelope: Range<Int64>? = nil) throws -> Window {
         let clip = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: continuity ?? source.continuityID,
             startSample: start, sampleCount: sampleCount, sampleRate: source.sampleRate,
             approximateOrigin: source.approximateOrigin.addingTimeInterval(clockShift))
         let recorded = timed ?? start..<(start + clip.sampleCount)
-        let at = clip.approximateOrigin.addingTimeInterval(Double(recorded.lowerBound) / Double(clip.sampleRate))
-        let end = clip.approximateOrigin.addingTimeInterval(Double(recorded.upperBound) / Double(clip.sampleRate))
-        let path = "audio/authored-window-\(id).m4a"
-        let row = AudioTranscription(id: id, sessionID: nil, text: text, startTime: at, endTime: end, source: track,
-                                     confidence: nil, createdAt: at, audioPath: path, batchAudioPath: excerpts == nil ? path : nil,
-                                     transcriptStatus: excerpts == nil ? "transcribed" : "pending",
+        let filed = savedEnvelope ?? recorded
+        let at = clip.approximateOrigin.addingTimeInterval(Double(filed.lowerBound) / Double(clip.sampleRate))
+        let end = clip.approximateOrigin.addingTimeInterval(Double(filed.upperBound) / Double(clip.sampleRate))
+        let originalPath = path ?? "audio/authored-window-\(id).m4a"
+        let row = AudioTranscription(id: id, sessionID: sessionID, text: text, startTime: at, endTime: end, source: track,
+                                     confidence: nil, createdAt: at, audioPath: originalPath,
+                                     batchAudioPath: excerpts == nil ? originalPath : nil,
+                                     transcriptStatus: excerpts == nil ? "transcribed" : "pending", audioVariant: audioVariant,
                                      qualityFlags: excerpts == nil ? nil : AudioPreparationMetadata.windowedExcerpt, transcriptionPass: pass)
         let range = (excerpts?.first?.lowerBound ?? recorded.lowerBound)..<(excerpts?.last?.upperBound ?? recorded.upperBound)
         let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: storeID ?? store, source: track, identity: clip,
             samples: range, recognisedRanges: excerpts ?? timed.map { [$0] } ?? [], requiresExactPreviewRange: excerpts != nil,
-            excerptGrant: grant, recognisedUTF8Lengths: lengths))
+            excerptGrant: grant, recognisedUTF8Lengths: lengths, savedSentenceEnvelope: savedEnvelope))
         return (row, anchor)
     }
 
