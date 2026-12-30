@@ -87,7 +87,7 @@ delay line fails validation.
 
 A replay qualifies for timing at up to 200 ms of feed delay, 10% of the
 two-second goal. Above that ceiling, late input can distort controller
-latency. The report omits `controller_preview_timing` and still scores word
+latency. The report omits both preview timing sections and still scores word
 accuracy and any automatic review. Older digest-linked replays with no
 delay in the presentation input still score accuracy and report
 `missing_bound_feed_delay`. Legacy unlinked receipts produce no timing fields.
@@ -123,6 +123,43 @@ eligible clips and all reference clips as separate denominators. Boundary
 ambiguity and misses stay in both denominators and exactly two seconds falls
 outside the threshold. The timing fields are independent of word error rate
 and the automatic review gates.
+
+### Estimated acoustic onset
+
+Eligible replays also report `acoustic_onset_preview_timing`. It uses the
+same first contained opening-word and opening-phrase matches and measures
+from a band of estimated acoustic onset times within each verified PCM clip.
+The per-clip rows use the one-based inventory order and emit no wording or
+audio. Joins, leading replay silence and trailing replay silence are excluded
+from the analysis of each clip.
+
+The estimate finds the first 60 ms of consecutive 20 ms windows at each of
+−48, −42 and −36 dBFS using RMS energy after removing the mean of each
+window. The bands span the earliest threshold crossing through the end of
+the latest crossing window. A sustained run beginning at the clip edge,
+disagreement above 120 ms, or a response at only some thresholds makes the
+onset ambiguous. A clip with no sustained response has no estimate. Each
+threshold's candidate time is included so that sensitivity remains visible.
+The band expresses threshold spread and window resolution. Background
+sounds can trigger the estimate and quiet consonants can precede it.
+Independent speech landmarks are required for word-level validation.
+
+The supplement keeps ineligible, missed and boundary-ambiguous observations
+in its counts. It withholds latency when onset is unresolved, when the
+matching wording was already present by the earliest candidate, or when the
+matching input ends before or within the onset band. Growth or a rewrite
+that removes a repeated opening cannot turn already observed wording into
+a first match. Wholly wrapped text such as a
+standalone sound cue has uncertain presentation and also contributes no
+latency. Each remaining provisional match reports a band from the latest
+and earliest onset candidates to the same controller poll. The p50 and p95
+bands rank the two endpoints separately over provisional matches. Read the
+counts alongside these estimates.
+
+The early polls model Live wording before the test's final Conversation
+projection. They provide no historical view updates or visible pixel times.
+Provisional words can change later. The supplement introduces no pass
+threshold and leaves the existing two-second and word-accuracy results intact.
 
 ## Follow the recordings through automatic review
 

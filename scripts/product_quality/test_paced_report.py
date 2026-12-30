@@ -13,8 +13,9 @@ import unittest
 from unittest.mock import patch
 
 from paced_report import (
-    DraftWindow, ExcerptLink, InputError, ObservedGrowth, PRESENTATION_TEST, RATE, REPLAY_TEST,
-    ReferenceClip, SavedRow, Span, evaluate, load_reference, main, passage_texts, preview_timing,
+    DraftWindow, ExcerptLink, InputError, ObservedGrowth, ONSET_WINDOW_FRAMES, PRESENTATION_TEST, RATE, REPLAY_TEST,
+    ReferenceClip, SavedRow, Span, estimate_onset, evaluate, load_reference, main, onset_timing,
+    passage_texts, preview_openings, preview_timing,
     reconstruct_live, replay_records, review_report, score_layers,
     validate_recordings, verify_linkage, verify_test_receipts, verify_xctest, wire,
 )
@@ -30,6 +31,11 @@ def snapshot(seen, *spans):
 
 def encoded(obj):
     return base64.b64encode(json.dumps(obj).encode()).decode()
+
+
+def pcm_windows(*amplitudes):
+    return b"".join(struct.pack("<hh", amplitude, -amplitude) * (ONSET_WINDOW_FRAMES // 2)
+                    for amplitude in amplitudes)
 
 
 class PacedLiveTests(unittest.TestCase):
@@ -73,7 +79,7 @@ class PacedTimingTests(unittest.TestCase):
     def timing(self, clips, changes):
         observations = []
         reconstruct_live(changes, clips[-1].end, observations=observations)
-        return preview_timing(clips, observations)
+        return preview_timing(preview_openings(clips, observations))
 
     def test_adjacent_clips_reject_a_shared_word_in_a_cross_boundary_span(self):
         clips = [
@@ -212,6 +218,132 @@ class PacedTimingTests(unittest.TestCase):
             self.assertEqual(result["under_2_seconds_clips"], 1)
             self.assertEqual(result["under_2_seconds_fraction_of_eligible_clips"], 1 / 3)
             self.assertEqual(result["under_2_seconds_fraction_of_all_clips"], 1 / 3)
+
+
+class PacedOnsetTests(unittest.TestCase):
+    def setUp(self):
+        self.start = RATE
+        self.words = ("amber", "owls", "gather")
+        self.text = " ".join(self.words)
+        pcm = pcm_windows(0, 0, 0, 1000, 1000, 1000, *([0] * 14))
+        self.clip = ReferenceClip(self.start, self.start + len(pcm) // 2, self.words, estimate_onset(pcm))
+
+    def report(self, *changes, clip=None):
+        clip = self.clip if clip is None else clip
+        observations = []
+        reconstruct_live([snapshot(1), *changes], clip.end, observations=observations)
+        openings = preview_openings([clip], observations)
+        return preview_timing(openings), onset_timing(openings)
+
+    def test_estimate_rejects_malformed_sample_bytes_and_empty_or_short_energy(self):
+        with self.assertRaisesRegex(InputError, "pcm_record"):
+            estimate_onset(b"\xff")
+        for pcm in (b"", pcm_windows(0, 1000, 1000), struct.pack("<h", 2000) * 10 * ONSET_WINDOW_FRAMES):
+            with self.subTest(pcm_bytes=len(pcm)):
+                result = estimate_onset(pcm)
+                self.assertEqual(result.status, "unavailable_no_sustained_energy")
+                self.assertEqual(result.threshold_starts, (None, None, None))
+                self.assertIsNone(result.bounds)
+
+    def test_sustained_weak_signal_counts_at_its_threshold_but_spikes_do_not(self):
+        result = estimate_onset(pcm_windows(0, 2000, 0, 170, 170, 170, 0))
+        self.assertEqual(result.threshold_starts, (3 * ONSET_WINDOW_FRAMES, None, None))
+        self.assertEqual(result.status, "ambiguous_threshold_disagreement")
+        self.assertIsNone(result.bounds)
+
+    def test_reports_threshold_sensitivity_and_refuses_to_pick_the_later_candidate(self):
+        estimate = estimate_onset(pcm_windows(0, 170, 170, 170, 0, 0, 0, 0, 1000, 1000, 1000))
+        self.assertEqual(estimate.threshold_starts, tuple(index * ONSET_WINDOW_FRAMES for index in (1, 8, 8)))
+        self.assertEqual(estimate.status, "ambiguous_threshold_disagreement")
+        self.assertIsNone(estimate.bounds)
+        self.assertEqual(estimate_onset(pcm_windows(1000, 1000, 1000, 0)).status, "ambiguous_clip_starts_active")
+
+    def test_contained_match_reports_band_and_preserves_clip_boundary_timing(self):
+        pcm = pcm_windows(0, 2000, 0, 0, 170, 170, 170, 450, 450, 450, 1050, 1050, 1050, *([0] * 7))
+        clip = replace(self.clip, onset=estimate_onset(pcm))
+        shown = span(self.start, self.start + 13 * ONSET_WINDOW_FRAMES, self.text)
+        timing, onset = self.report(snapshot(self.start + RATE // 2, shown), clip=clip)
+        row = onset["clips"][0]
+        self.assertEqual(row["onset_status"], "estimated")
+        self.assertEqual(row["onset_seconds_by_threshold"], [0.08, 0.14, 0.20])
+        self.assertEqual(row["estimated_onset_band_seconds"], [0.08, 0.22])
+        for criterion in ("opening_word_match", "unique_opening_phrase"):
+            self.assertEqual(timing[criterion]["matched_seconds_p95_nearest_rank"], 0.50)
+            self.assertEqual(row[criterion], {"status": "provisional_match",
+                                              "modelled_poll_latency_band_seconds": (0.28, 0.42)})
+            self.assertEqual(onset[criterion]["clip_status_counts"], {"provisional_match": 1})
+            self.assertEqual(onset[criterion]["provisional_seconds_p50_nearest_rank_band"], [0.28, 0.42])
+        self.assertNotIn(self.text, json.dumps(onset))
+
+    def test_pre_existing_first_word_cannot_get_a_later_latency_by_growing(self):
+        timing, onset = self.report(
+            snapshot(self.start + 2 * ONSET_WINDOW_FRAMES,
+                     span(self.start, self.start + 2 * ONSET_WINDOW_FRAMES, self.text)),
+            snapshot(self.start + 9 * ONSET_WINDOW_FRAMES,
+                     span(self.start, self.start + 8 * ONSET_WINDOW_FRAMES, self.text + " quietly")),
+        )
+        for criterion in ("opening_word_match", "unique_opening_phrase"):
+            self.assertEqual(timing[criterion]["matched_clips"], 1)
+            self.assertEqual(onset["clips"][0][criterion]["status"], "pre_existing")
+            self.assertIsNone(onset[criterion]["provisional_seconds_p50_nearest_rank_band"])
+
+    def test_reducing_a_repeated_opening_does_not_create_a_post_onset_match(self):
+        later_end = self.start + 9 * ONSET_WINDOW_FRAMES
+        for early_frames, status in (
+            (2 * ONSET_WINDOW_FRAMES, "pre_existing"),
+            (3 * ONSET_WINDOW_FRAMES + 1, "onset_overlap"),
+        ):
+            with self.subTest(status=status):
+                early_end = self.start + early_frames
+                timing, onset = self.report(
+                    snapshot(early_end, span(self.start, early_end, f"{self.text} {self.text}")),
+                    snapshot(later_end, span(self.start, later_end, self.text)),
+                )
+                for criterion in ("opening_word_match", "unique_opening_phrase"):
+                    self.assertEqual(timing[criterion]["matched_seconds_p50_nearest_rank"], 0.18)
+                    self.assertEqual(onset["clips"][0][criterion]["status"], status)
+                    self.assertIsNone(onset[criterion]["provisional_seconds_p50_nearest_rank_band"])
+
+    def test_delayed_poll_of_duplicate_never_counts_purely_pre_onset_input(self):
+        initial_end = self.start + 2 * ONSET_WINDOW_FRAMES
+        later_end = self.start + 10 * ONSET_WINDOW_FRAMES
+        timing, onset = self.report(
+            snapshot(self.start + 5 * ONSET_WINDOW_FRAMES, span(self.start, initial_end, f"{self.text} {self.text}")),
+            snapshot(later_end, span(self.start, later_end, self.text)),
+        )
+        for criterion in ("opening_word_match", "unique_opening_phrase"):
+            self.assertEqual(timing[criterion]["matched_seconds_p50_nearest_rank"], 0.2)
+            self.assertEqual(onset["clips"][0][criterion]["status"], "pre_onset_input")
+            self.assertIsNone(onset[criterion]["provisional_seconds_p50_nearest_rank_band"])
+
+    def test_withholds_pre_onset_or_uncertain_input_and_uncertain_presentation(self):
+        for end_frames, text, status in (
+            (2 * ONSET_WINDOW_FRAMES, self.text, "pre_onset_input"),
+            (3 * ONSET_WINDOW_FRAMES + 1, self.text, "onset_overlap"),
+            (8 * ONSET_WINDOW_FRAMES, f"[{self.text}]", "presentation_uncertain"),
+        ):
+            with self.subTest(status=status):
+                timing, onset = self.report(snapshot(self.start + 9 * ONSET_WINDOW_FRAMES,
+                    span(self.start, self.start + end_frames, text)))
+                self.assertEqual(timing["opening_word_match"]["matched_clips"], 1)
+                self.assertEqual(onset["clips"][0]["opening_word_match"]["status"], status)
+                self.assertIsNone(onset["opening_word_match"]["provisional_seconds_p95_nearest_rank_band"])
+
+    def test_preserves_missing_and_ambiguous_attribution(self):
+        silence = replace(self.clip, onset=estimate_onset(pcm_windows(*([0] * 20))))
+        end = self.start + 8 * ONSET_WINDOW_FRAMES
+        for changes, status, clip in (
+            ((snapshot(end, span(self.start, end, "unrelated words")),), "missed", self.clip),
+            ((snapshot(end, span(self.start - 1, end, self.text)),
+              snapshot(end + 1, span(self.start, end, self.text))), "boundary_ambiguous", self.clip),
+            ((snapshot(end, span(self.start, end, self.text)),), "onset_unresolved", silence),
+            ((snapshot(end, span(self.start, end, self.text)),), "onset_unresolved", replace(self.clip, onset=None)),
+        ):
+            with self.subTest(status=status):
+                _, onset = self.report(*changes, clip=clip)
+                for criterion in ("opening_word_match", "unique_opening_phrase"):
+                    self.assertEqual(onset[criterion]["clip_status_counts"], {status: 1})
+                    self.assertIsNone(onset[criterion]["provisional_seconds_p50_nearest_rank_band"])
 
 
 class PacedReceiptTests(unittest.TestCase):
@@ -861,6 +993,7 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertNotIn(self.draft, json.dumps(timing))
         legacy = self.evaluate([], legacy=True, with_envelopes=False)
         self.assertNotIn("controller_preview_timing", legacy)
+        self.assertNotIn("acoustic_onset_preview_timing", legacy)
         self.assertNotIn("controller_preview_timing_eligibility", legacy)
         self.assertEqual(legacy["layers"], report["layers"])
         self.assertEqual(review["automatic_review"]["context_status"], "promoted")
@@ -1018,6 +1151,7 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                     "reason": None if eligible else "feed_delay_exceeds_ceiling",
                 })
                 self.assertEqual("controller_preview_timing" in report, eligible)
+                self.assertEqual("acoustic_onset_preview_timing" in report, eligible)
                 self.assertEqual(report["layers"], baseline["layers"])
                 self.assertEqual(report["automatic_quality_replay"], baseline["automatic_quality_replay"])
 
@@ -1040,6 +1174,7 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual(report["layers"], baseline["layers"])
         self.assertEqual(report["automatic_quality_replay"], baseline["automatic_quality_replay"])
         self.assertNotIn("controller_preview_timing", report)
+        self.assertNotIn("acoustic_onset_preview_timing", report)
         self.assertEqual(report["controller_preview_timing_eligibility"], {
             "max_feed_delay_ns": None,
             "max_allowed_feed_delay_ns": 200_000_000,
@@ -1239,10 +1374,13 @@ class PacedScoringTests(unittest.TestCase):
         records = []
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            for index, (words, frames) in enumerate(((b"amber owls gather", 100), (b"birch birds sing", 75))):
+            fixtures = ((b"amber owls gather", pcm_windows(0, 1000, 1000, 1000)),
+                        (b"birch birds sing", pcm_windows(0, 0, 0)))
+            for index, (words, samples) in enumerate(fixtures):
+                frames = len(samples) // 2
                 name = f"fixture-{index}.txt"
                 (root / f"decoded-{name}").write_bytes(words)
-                record = struct.pack("<I", frames) + bytes(2 * frames)
+                record = struct.pack("<I", frames) + samples
                 records.append(record)
                 rows.append([name, "", digest(words), "", frames, 3, digest(record)])
             inventory = root / "inventory.json"
@@ -1254,9 +1392,12 @@ class PacedScoringTests(unittest.TestCase):
                     "speech_accuracy.saved_sentences", CLIPS=2, INVENTORY_SHA256=digest(inventory.read_bytes())):
                 words, totals, clips = load_reference(inventory, pcm)
             self.assertEqual(words, "amber owls gather birch birds sing".split())
-            self.assertEqual([(clip.start, clip.end) for clip in clips["adjacent"]], [(6400, 6500), (6500, 6575)])
-            self.assertEqual([(clip.start, clip.end) for clip in clips["room"]], [(6400, 6500), (12900, 12975)])
-            self.assertEqual(totals, {"adjacent": 54575, "room": 60975})
+            self.assertEqual([(clip.start, clip.end) for clip in clips["adjacent"]], [(6400, 7680), (7680, 8640)])
+            self.assertEqual([(clip.start, clip.end) for clip in clips["room"]], [(6400, 7680), (14080, 15040)])
+            self.assertEqual(totals, {"adjacent": 56640, "room": 63040})
+            for first, second in clips.values():
+                self.assertEqual(first.onset.bounds, (320, 640))
+                self.assertEqual(second.onset.status, "unavailable_no_sustained_energy")
 
     def test_cli_reports_only_a_category_for_unreadable_input(self):
         script = Path(__file__).with_name("paced_report.py")

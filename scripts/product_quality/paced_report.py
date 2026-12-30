@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import hashlib
 import json
@@ -31,6 +31,11 @@ TRAILING_FRAMES = 48_000
 JOIN_FRAMES = {"adjacent": 0, "room": LEADING_FRAMES}
 OPENING_PHRASE_WORDS = 3
 MAX_FEED_DELAY_NS = 200_000_000
+ONSET_WINDOW_FRAMES = RATE // 50
+ONSET_SUSTAINED_WINDOWS = 3
+ONSET_THRESHOLD_DBFS = (-48, -42, -36)
+MAX_ONSET_SPREAD_FRAMES = 6 * ONSET_WINDOW_FRAMES
+ONSET_PCM_WINDOW = struct.Struct(f"<{ONSET_WINDOW_FRAMES}h")
 MARKER = re.compile(r"PACED_([A-Z_]+) ")
 PROOF = re.compile(r"indexed=([0-9]+) verified=([0-9]+) recovery=([0-9]+) covered=([0-9]+)")
 ROW_COUNTS = re.compile(r"([0-9]+) PENDING ([0-9]+)")
@@ -76,10 +81,49 @@ REVIEW_END = re.compile(r"PUBLIC_REVIEW stage=automatic status=(?P<status>exhaus
 
 
 @dataclass(frozen=True)
+class AcousticOnset:
+    threshold_starts: tuple[int | None, ...]
+    status: str
+    bounds: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
 class ReferenceClip:
     start: int
     end: int
     words: tuple[str, ...]
+    onset: AcousticOnset | None = None
+
+
+def estimate_onset(pcm):
+    require(len(pcm) % 2 == 0, "pcm_record")
+    powers = []
+    for offset in range(0, len(pcm) - ONSET_PCM_WINDOW.size + 1, ONSET_PCM_WINDOW.size):
+        samples = ONSET_PCM_WINDOW.unpack_from(pcm, offset)
+        mean = sum(samples) / ONSET_WINDOW_FRAMES
+        powers.append(sum(sample * sample for sample in samples) / ONSET_WINDOW_FRAMES - mean ** 2)
+
+    def first_sustained_frame(dbfs):
+        minimum_power = 32768 ** 2 * 10 ** (dbfs / 10)
+        run = 0
+        for index, power in enumerate(powers):
+            run = run + 1 if power >= minimum_power else 0
+            if run == ONSET_SUSTAINED_WINDOWS:
+                return (index + 1 - run) * ONSET_WINDOW_FRAMES
+        return None
+
+    starts = tuple(first_sustained_frame(dbfs) for dbfs in ONSET_THRESHOLD_DBFS)
+    detected = [start for start in starts if start is not None]
+    if not detected:
+        return AcousticOnset(starts, "unavailable_no_sustained_energy")
+    if 0 in detected:
+        return AcousticOnset(starts, "ambiguous_clip_starts_active")
+    first, last = min(detected), max(detected)
+    if len(detected) != len(starts) or last - first > MAX_ONSET_SPREAD_FRAMES:
+        return AcousticOnset(starts, "ambiguous_threshold_disagreement")
+    # The first active window is located on a 20 ms grid. The main
+    # uncertainty is the disagreement between thresholds, plus one window.
+    return AcousticOnset(starts, "estimated", (first, last + ONSET_WINDOW_FRAMES))
 
 
 def load_reference(inventory, pcm):
@@ -99,9 +143,10 @@ def load_reference(inventory, pcm):
         end = offset + 4 + 2 * frames
         require(end <= len(pack) and struct.unpack_from("<I", pack, offset)[0] == frames
                 and hashlib.sha256(pack[offset:end]).hexdigest() == record_sha, "pcm_record")
+        onset = estimate_onset(memoryview(pack)[offset + 4:end])
         for spacing, join in JOIN_FRAMES.items():
             start = LEADING_FRAMES + samples + index * join
-            clips[spacing].append(ReferenceClip(start, start + frames, clip_words))
+            clips[spacing].append(ReferenceClip(start, start + frames, clip_words, onset))
         samples += frames
         offset = end
     require(offset == len(pack) and len(words) == REFERENCE_WORDS, "reference_coverage")
@@ -218,11 +263,21 @@ def occurrences(words, phrase):
     return sum(words[index:index + size] == phrase for index in range(len(words) - size + 1))
 
 
+@dataclass(frozen=True)
+class OpeningMatch:
+    seen: int
+    span: Span
+    earlier_repeated_at: int | None
+    earliest_input_end: int
+
+
 def opening_observation(clip, opening, updates):
     earlier_match_end = 0
     left_carry_end = clip.start
     right_carry_start = clip.end
     boundary_match = False
+    earlier_repeated_at = None
+    earliest_input_end = clip.end
     for seen, span, words in updates:
         if span.start >= clip.end:
             continue
@@ -241,14 +296,20 @@ def opening_observation(clip, opening, updates):
             if span.end > clip.end:
                 right_carry_start = min(right_carry_start, span.start)
             continue
-        if count == 1 and left_carry_end <= span.start and span.end <= right_carry_start:
-            return seen - clip.start, boundary_match
+        if left_carry_end <= span.start and span.end <= right_carry_start:
+            # A late poll can include a duplicate produced entirely from
+            # pre-onset sound. A longer rewrite must not turn it into a hit.
+            earliest_input_end = min(earliest_input_end, span.end)
+            if count == 1:
+                return OpeningMatch(seen, span, earlier_repeated_at, earliest_input_end), boundary_match
+            if earlier_repeated_at is None:
+                earlier_repeated_at = seen
     return None, boundary_match
 
 
 def timing_summary(results, total):
-    observed = sorted(frames for frames, _ in results if frames is not None)
-    ambiguous = sum(frames is None and boundary_match for frames, boundary_match in results)
+    observed = sorted(match.seen - clip.start for clip, (match, _) in results if match is not None)
+    ambiguous = sum(match is None and boundary_match for _, (match, boundary_match) in results)
     under_two = sum(frames < 2 * RATE for frames in observed)
     return {
         "eligible_clips": len(results),
@@ -266,7 +327,7 @@ def timing_summary(results, total):
     }
 
 
-def preview_timing(clips, observations):
+def preview_openings(clips, observations):
     updates = []
     observed = set()
     for seen, spans in observations:
@@ -274,24 +335,97 @@ def preview_timing(clips, observations):
             if span not in observed:
                 observed.add(span)
                 updates.append((seen, span, tuple(tokens(span.text))))
-    first_word = []
-    early_phrase = []
+    openings = []
     reference = tuple(word for clip in clips for word in clip.words)
     for clip in clips:
+        word, phrase = None, None
         opening_word = clip.words[:1]
         if opening_word and occurrences(clip.words, opening_word) == 1:
-            first_word.append(opening_observation(clip, opening_word, updates))
+            word = opening_observation(clip, opening_word, updates)
         opening_phrase = clip.words[:OPENING_PHRASE_WORDS]
         if (len(opening_phrase) == OPENING_PHRASE_WORDS
                 and occurrences(reference, opening_phrase) == 1):
-            early_phrase.append(opening_observation(clip, opening_phrase, updates))
+            phrase = opening_observation(clip, opening_phrase, updates)
+        openings.append((clip, {"opening_word_match": word, "unique_opening_phrase": phrase}))
+    return openings
+
+
+def preview_timing(openings):
+    total = len(openings)
     return {
         "basis": "controller_poll_elapsed_from_public_clip_boundary",
-        "reference_clips": len(clips),
+        "reference_clips": total,
         "opening_phrase_words": OPENING_PHRASE_WORDS,
-        "opening_word_match": timing_summary(first_word, len(clips)),
-        "unique_opening_phrase": timing_summary(early_phrase, len(clips)),
+        **{
+            key: timing_summary(
+                [(clip, results[key]) for clip, results in openings if results[key] is not None], total
+            )
+            for key in ("opening_word_match", "unique_opening_phrase")
+        },
     }
+
+
+def onset_latency(clip, observation):
+    if observation is None:
+        return "ineligible", None
+    match, boundary = observation
+    if match is None:
+        return ("boundary_ambiguous" if boundary else "missed"), None
+    # Earlier polls carry raw spans. A wholly wrapped span can be an excluded
+    # sound cue in Conversation, so do not time it as a displayed match.
+    text = match.span.text.strip()
+    if text[:1] + text[-1:] in {"[]", "()", "**"}:
+        return "presentation_uncertain", None
+    if clip.onset is None or clip.onset.bounds is None:
+        return "onset_unresolved", None
+    first, last = (clip.start + frame for frame in clip.onset.bounds)
+    first_wording_poll = match.earlier_repeated_at if match.earlier_repeated_at is not None else match.seen
+    if first_wording_poll <= first:
+        return "pre_existing", None
+    if match.earliest_input_end <= first:
+        return "pre_onset_input", None
+    if first_wording_poll <= last or match.earliest_input_end <= last:
+        return "onset_overlap", None
+    return "provisional_match", ((match.seen - last) / RATE, (match.seen - first) / RATE)
+
+
+def onset_timing(openings):
+    criteria = ("opening_word_match", "unique_opening_phrase")
+    clips = []
+    for index, (clip, results) in enumerate(openings, 1):
+        onset = clip.onset
+        row = {
+            "clip_index": index,
+            "onset_status": onset.status if onset else "unavailable_pcm",
+            "onset_seconds_by_threshold": [
+                value / RATE if value is not None else None for value in onset.threshold_starts
+            ] if onset else None,
+            "estimated_onset_band_seconds": [value / RATE for value in onset.bounds] if onset and onset.bounds else None,
+        }
+        for key in criteria:
+            status, band = onset_latency(clip, results[key])
+            row[key] = {"status": status, "modelled_poll_latency_band_seconds": band}
+        clips.append(row)
+
+    report = {
+        "basis": "modelled_live_wording_at_controller_poll_from_estimated_acoustic_onset",
+        "onset_threshold_dbfs": ONSET_THRESHOLD_DBFS,
+        "analysis_window_ms": ONSET_WINDOW_FRAMES * 1000 // RATE,
+        "minimum_sustained_ms": ONSET_WINDOW_FRAMES * ONSET_SUSTAINED_WINDOWS * 1000 // RATE,
+        "max_threshold_spread_ms": MAX_ONSET_SPREAD_FRAMES * 1000 // RATE,
+        "clips": clips,
+    }
+    for key in criteria:
+        bands = [row[key]["modelled_poll_latency_band_seconds"] for row in clips
+                 if row[key]["status"] == "provisional_match"]
+        endpoints = [sorted(values) for values in zip(*bands)]
+        report[key] = {"clip_status_counts": dict(Counter(row[key]["status"] for row in clips))}
+        for label, quantile in (("p50", 0.5), ("p95", 0.95)):
+            rank = math.ceil(quantile * len(bands)) - 1
+            report[key][f"provisional_seconds_{label}_nearest_rank_band"] = (
+                [values[rank] for values in endpoints] if bands else None
+            )
+    return report
 
 
 def replay_records(log):
@@ -1353,7 +1487,9 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
             "reason": timing_exclusion,
         }
     if observations is not None:
-        report["controller_preview_timing"] = preview_timing(clips[spacing], observations)
+        openings = preview_openings(clips[spacing], observations)
+        report["controller_preview_timing"] = preview_timing(openings)
+        report["acoustic_onset_preview_timing"] = onset_timing(openings)
     if review:
         report["automatic_quality_replay"] = review_report(
             review, linkage=linkage, sequence=handoff.get("sequenceSHA256"), recording_count=rows,
