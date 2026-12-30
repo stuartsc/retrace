@@ -3,6 +3,7 @@ import Foundation
 import os
 @testable import Processing
 import Shared
+import SQLCipher
 import Storage
 import XCTest
 @testable import App
@@ -65,9 +66,11 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let timed = (words ?? full).split(separator: " ").enumerated().map { index, word in
                 TranscriptionWord(word: String(word), start: Double(index) / 5, end: Double(index) / 5 + 0.1)
             }
-            return cache.confirms(rowID: id, start: at ?? start, saved: old ?? saved, manifest: audio ?? manifest,
+            let windows = Array(repeating: Int64(0)..<32_000, count: 7)
+            return cache.confirmation(rowID: id, start: at ?? start, saved: old ?? saved, manifest: audio ?? manifest,
                 privacyFence: privacy ?? permit, reading: .init(text: words ?? full, words: timed, language: "en",
-                    whisperArchitecture: .largeV3Turbo))
+                    whisperArchitecture: .largeV3Turbo), windows: windows.map(Optional.some),
+                currentWindows: { windows }) != nil
         }
         XCTAssertFalse(matches())
         func pending(text: String? = nil, windowEnd: Int64 = 32_000,
@@ -142,25 +145,39 @@ final class WindowedExcerptAudioTests: XCTestCase {
         XCTAssertFalse(matches())
     }
 
-    func testTwoFullReadingsCanCorroborateOneCorrectionOnlyForTheSameLiveAuthority() async throws {
-        enum Scenario: CaseIterable, Sendable {
-            case agree, differentWords, sameModel, changedPrivacy, revokeDuringRead, anotherUtterance, missingRanges
-            case continuation, continuationWrongWindow, differentContinuation, prefixAndContinuation
-            case reviewerBecomesReady, reviewerBecomesReadyAfterPrivacyChange, readyReviewerHasNoTiming
-            case reviewerStillWarming, reviewWasDisabled, reviewWasDisabledWhileWaiting, reviewerStartsOnThisRow
-            case evidenceLostAtCommit
+    private enum AgreementScenario: CaseIterable, Sendable {
+        case agree, differentWords, sameModel, changedPrivacy, revokeDuringRead, anotherUtterance, missingRanges
+        case continuation, continuationWrongWindow, differentContinuation, prefixAndContinuation
+        case reviewerBecomesReady, reviewerBecomesReadyAfterPrivacyChange, readyReviewerHasNoTiming
+        case reviewerStillWarming, reviewWasDisabled, reviewWasDisabledWhileWaiting, reviewerStartsOnThisRow
+        case evidenceLostAtCommit, protectedCorrectionLosesAgreementAtCommit, ordinaryCorrectionLosesAgreementAtCommit
+
+        var clearsAgreementOnPassTwoInsert: Bool {
+            self == .protectedCorrectionLosesAgreementAtCommit || self == .ordinaryCorrectionLosesAgreementAtCommit
         }
-        for scenario in Scenario.allCases {
+    }
+
+    func testTwoFullReadingsCanCorroborateOneCorrectionOnlyForTheSameLiveAuthority() async throws {
+        try await verifyTwoFullReadings(AgreementScenario.allCases.filter { !$0.clearsAgreementOnPassTwoInsert })
+    }
+
+    func testAutomaticPassTwoRequiresAgreementAtCommitOnlyForProtectedCorrection() async throws {
+        try await verifyTwoFullReadings([.protectedCorrectionLosesAgreementAtCommit, .ordinaryCorrectionLosesAgreementAtCommit])
+    }
+
+    private func verifyTwoFullReadings(_ scenarios: [AgreementScenario]) async throws {
+        for scenario in scenarios {
             let root = try temporaryRoot()
             defer { try? FileManager.default.removeItem(at: root) }
             let store = try await Store(root)
-            let extends = [Scenario.continuation, .continuationWrongWindow, .differentContinuation,
+            let extends = [AgreementScenario.continuation, .continuationWrongWindow, .differentContinuation,
                            .prefixAndContinuation].contains(scenario)
             let prefix = scenario == .prefixAndContinuation
             let opening = prefix ? "the painter carried" : "The painter carried"
-            let saved = "\(opening) suplys towards camp"
-            let full = (prefix ? "Quietly " : "") + "\(opening) supplies towards camp"
-                + (extends ? " singing softly" : "")
+            let ordinary = scenario == .ordinaryCorrectionLosesAgreementAtCommit
+            let saved = ordinary ? "\(opening) extra suplys safely towards camp" : "\(opening) suplys towards camp"
+            let corrected = ordinary ? "\(opening) extra supplies safely towards camp" : "\(opening) supplies towards camp"
+            let full = (prefix ? "Quietly " : "") + corrected + (extends ? " singing softly" : "")
             let fragments: [(samples: Range<Int64>, text: String)]
             let timing: [Range<Double>]?
             if extends {
@@ -183,7 +200,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 // The fourth word occurs at 0.60–0.78 s. The other utterance's
                 // second fragment starts after 1.3 s in the same AAC.
                 fragments = [(0..<9_600, opening),
-                             ((scenario == .anotherUtterance ? 21_000 : 9_600)..<32_000, "suplys towards camp")]
+                             ((scenario == .anotherUtterance ? 21_000 : 9_600)..<32_000,
+                              ordinary ? "extra suplys safely towards camp" : "suplys towards camp")]
                 timing = nil
             }
             let item = try await store.write(source: .microphone, frequency: 440, draft: saved,
@@ -220,9 +238,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 input.continuation.finish()
                 await worker.value
             }
-            let mustRepeat = [Scenario.reviewerBecomesReadyAfterPrivacyChange, .reviewerStillWarming,
+            let mustRepeat = [AgreementScenario.reviewerBecomesReadyAfterPrivacyChange, .reviewerStillWarming,
                               .reviewWasDisabled, .reviewWasDisabledWhileWaiting, .evidenceLostAtCommit].contains(scenario)
-            if [Scenario.reviewerBecomesReady, .reviewerBecomesReadyAfterPrivacyChange,
+            if [AgreementScenario.reviewerBecomesReady, .reviewerBecomesReadyAfterPrivacyChange,
                 .readyReviewerHasNoTiming, .reviewerStillWarming, .reviewWasDisabled,
                 .reviewWasDisabledWhileWaiting, .reviewerStartsOnThisRow, .evidenceLostAtCommit].contains(scenario) {
                 await runFirstPass(scenario == .reviewWasDisabled ? .unavailable : .warming)
@@ -292,11 +310,31 @@ final class WindowedExcerptAudioTests: XCTestCase {
             }
             let reviewer = AudioRefinementManager(transcriptionService: second, transcriptionQueries: store.queries,
                 audioWriter: AudioSegmentWriter(storageRoot: root), storageRoot: root, mediaReader: reader)
+            let probe = AgreementCommitProbe(privacy.readingAgreement)
+            if scenario.clearsAgreementOnPassTwoInsert {
+                let connection = await store.database.getConnection()
+                try probe.install(on: XCTUnwrap(connection))
+            }
             let stats = await reviewer.processAllPendingRefinements(maxBatches: 1,
                 recentSince: item.receipt.startTimestamp.addingTimeInterval(-1))
-            let agreed = [Scenario.agree, .continuation, .prefixAndContinuation, .reviewerBecomesReady,
-                          .reviewerStartsOnThisRow].contains(scenario)
+            if scenario.clearsAgreementOnPassTwoInsert {
+                XCTAssertTrue(probe.didRevoke.withLock { $0 }, "\(scenario)")
+            }
+            let agreed = [AgreementScenario.agree, .continuation, .prefixAndContinuation, .reviewerBecomesReady,
+                          .reviewerStartsOnThisRow, .ordinaryCorrectionLosesAgreementAtCommit].contains(scenario)
             XCTAssertEqual(stats.refinedCount, agreed ? 1 : 0, "\(scenario)")
+            if scenario == .protectedCorrectionLosesAgreementAtCommit {
+                XCTAssertEqual(stats.deferredCount, 1)
+                XCTAssertEqual(stats.failedCount, 0)
+                XCTAssertEqual(stats.keptCount, 0)
+                let after = try await store.queries.getContextEntry(id: item.selection.rowID)
+                XCTAssertEqual(after?.transcriptStatus, before?.transcriptStatus)
+                XCTAssertEqual(after?.qualityFlags, before?.qualityFlags)
+                let oldWords = try await store.queries.searchTranscriptions(query: "suplys")
+                let newWords = try await store.queries.searchTranscriptions(query: "supplies")
+                XCTAssertEqual(oldWords.map(\.id), [item.selection.rowID])
+                XCTAssertTrue(newWords.isEmpty)
+            }
             let hits = try await store.queries.searchTranscriptions(query: "painter")
             XCTAssertEqual(hits.map(\.text), [agreed ? full : saved], "\(scenario)")
             XCTAssertEqual(hits.map(\.audioPath), [item.receipt.relativePath])
@@ -1353,6 +1391,37 @@ final class WindowedExcerptAudioTests: XCTestCase {
         func close() async throws {
             try await markers.close()
             try await database.close()
+        }
+    }
+}
+
+private final class AgreementCommitProbe {
+    let didRevoke = OSAllocatedUnfairLock(initialState: false)
+    private let agreement: ExcerptReadingAgreement
+
+    init(_ agreement: ExcerptReadingAgreement) {
+        self.agreement = agreement
+    }
+
+    func install(on db: OpaquePointer) throws {
+        // Leave production connection observers in place. SQLite invokes this only
+        // for a real pass-two insert, before the writer's final freshness check.
+        let context = Unmanaged.passRetained(self).toOpaque()
+        guard sqlite3_create_function_v2(db, "revoke_excerpt_agreement", 0, SQLITE_UTF8, context,
+            { context, _, _ in
+                guard let context, let stored = sqlite3_user_data(context) else { return }
+                let probe = Unmanaged<AgreementCommitProbe>.fromOpaque(stored).takeUnretainedValue()
+                probe.agreement.clear()
+                probe.didRevoke.withLock { $0 = true }
+                sqlite3_result_null(context)
+            }, nil, nil, { context in
+                if let context { Unmanaged<AgreementCommitProbe>.fromOpaque(context).release() }
+            }) == SQLITE_OK,
+            sqlite3_exec(db, """
+                CREATE TEMP TRIGGER revoke_excerpt_agreement_after_insert AFTER INSERT ON main.audio_captures
+                WHEN NEW.transcription_pass = 2 BEGIN SELECT revoke_excerpt_agreement(); END;
+                """, nil, nil, nil) == SQLITE_OK else {
+            throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
         }
     }
 }

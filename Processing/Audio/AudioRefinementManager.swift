@@ -139,7 +139,11 @@ enum LocalAudioRefinementDecode {
                                queries: AudioTranscriptionQueries) -> [Range<Double>?]? {
         guard let manifest, manifest.sampleRate > 0,
               let windows = queries.liveReadingWindows(for: recording, manifest: manifest) else { return nil }
-        let rate = Double(manifest.sampleRate)
+        return windowTimes(windows, sampleRate: manifest.sampleRate)
+    }
+
+    static func windowTimes(_ windows: [Range<Int64>?], sampleRate: Int) -> [Range<Double>?] {
+        let rate = Double(sampleRate)
         return windows.map { window in
             window.map { Double($0.lowerBound) / rate ..< Double($0.upperBound) / rate }
         }
@@ -1029,8 +1033,12 @@ public actor AudioRefinementManager {
             return .mediaFailure(error, automatic: scoped, requiresManifest: requiresManifest, privacy: privacyFence)
         }
 
-        let windows = LocalAudioRefinementDecode.excerptWindows(for: recording, manifest: originalManifest,
-                                                                queries: transcriptionQueries)
+        let sampleWindows = originalManifest.flatMap {
+            transcriptionQueries.liveReadingWindows(for: recording, manifest: $0)
+        }
+        let windows = originalManifest.flatMap { manifest in
+            sampleWindows.map { LocalAudioRefinementDecode.windowTimes($0, sampleRate: manifest.sampleRate) }
+        }
         // This is the independent reading of the target audio. Neighbour
         // prompts belong to pass three, which verifies them again at commit.
         let decision: AudioTranscriptionDecision
@@ -1065,26 +1073,33 @@ public actor AudioRefinementManager {
 
         let saved = recording.inputText
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
-        let corroborated: Bool
+        func assessQuality(corroborated: Bool = false) -> TranscriptRevisionQuality {
+            TranscriptRevisionQuality.evaluateRecording(stage: .quality, saved: saved, candidate: candidate,
+                result: transcription, candidateIsClean: decision.status == .transcribed,
+                verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
+                corroboratedFullReading: corroborated, excerptWindows: windows,
+                liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
+        }
+        let ordinaryQuality = assessQuality()
+        let agreementIsCurrent: (@Sendable () -> Bool)?
         var partialTiming: ExcerptReadingAgreement.PartialTiming?
-        if scoped, !manual, decision.status == .transcribed, decision.qualityFlags.isEmpty,
+        if !ordinaryQuality.accept, scoped, !manual, decision.status == .transcribed, decision.qualityFlags.isEmpty,
            decision.audioVariant == .raw, decision.attempts == 1, let privacyFence, let originalManifest,
            let rowID = recording.retainedWindowedExcerptID, let agreement = mediaReader?.agreement {
-            corroborated = agreement.confirms(rowID: rowID, start: recording.startTime, saved: saved,
-                manifest: originalManifest, privacyFence: privacyFence, reading: transcription)
+            let currentWindows: @Sendable () -> [Range<Int64>]? = { [transcriptionQueries] in
+                transcriptionQueries.excerptWindows(rowID: rowID, manifest: originalManifest, saved: saved)
+            }
+            agreementIsCurrent = agreement.confirmation(rowID: rowID, start: recording.startTime, saved: saved,
+                manifest: originalManifest, privacyFence: privacyFence, reading: transcription,
+                windows: sampleWindows, currentWindows: currentWindows)
             if transcription.wordTimingCoverage == .partial, candidate == transcription.text {
                 partialTiming = agreement.partialTiming(rowID: rowID, start: recording.startTime, saved: saved,
-                    manifest: originalManifest, privacyFence: privacyFence, reading: transcription,
-                    windows: transcriptionQueries.excerptWindows(rowID: rowID, manifest: originalManifest, saved: saved))
+                    manifest: originalManifest, privacyFence: privacyFence, reading: transcription, windows: currentWindows())
             }
         } else {
-            corroborated = false
+            agreementIsCurrent = nil
         }
-        let quality = TranscriptRevisionQuality.evaluateRecording(stage: .quality, saved: saved, candidate: candidate,
-            result: transcription, candidateIsClean: decision.status == .transcribed,
-            verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
-            corroboratedFullReading: corroborated, excerptWindows: windows,
-            liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
+        let quality = agreementIsCurrent == nil ? ordinaryQuality : assessQuality(corroborated: true)
         Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
         if scoped, recording.hasLiveWordOrigin, !recording.isRetainedWindowedExcerpt,
            decision.status == .transcribed, decision.qualityFlags.isEmpty, !saved.isEmpty, saved == candidate {
@@ -1154,11 +1169,13 @@ public actor AudioRefinementManager {
                 with: transcriptionsBatch, expectedRecording: recording,
                 privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
                     SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
+                        && agreementIsCurrent?() != false
                 }
             )
             guard !inserted.isEmpty else {
                 // The writer also returns an empty receipt when it rolls back a revoked permit.
                 if BackgroundProcessingContext.isCancelled { return .deferred(phase: .commit) }
+                if agreementIsCurrent != nil { return .deferred(phase: .commit, reason: "corroborated_revision_stale") }
                 return .unavailableSource(phase: .commit)
             }
             NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)

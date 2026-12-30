@@ -92,7 +92,7 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
 
     /// When the independent reader was warming, only skip a redundant raw
     /// attempt for this exact repair, still inside its original privacy grant.
-    /// Check disk and privacy outside the cache lock, as in confirms().
+    /// Check disk and privacy outside the cache lock, as in confirmation().
     func waitingID(media: UntranscribedBatch.VerifiedMedia, start: Date, saved: String,
                    windows: [Range<Int64>]) -> UUID? {
         guard !BackgroundProcessingContext.isCancelled, !saved.isEmpty, saved.utf8.count <= 4096,
@@ -128,10 +128,15 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         return prior
     }
 
-    func confirms(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
-                  privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult) -> Bool {
+    /// A protected revision must carry the specific evidence it used through the writer wait.
+    /// currentWindows reads the in-memory lineage; the writer checks the saved row in SQLite.
+    func confirmation(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
+                      privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult,
+                      windows: [Range<Int64>?]?,
+                      currentWindows: @escaping @Sendable () -> [Range<Int64>]?) -> (@Sendable () -> Bool)? {
         guard let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
-                                      privacyFence: privacyFence, reading: reading) else { return false }
+                                      privacyFence: privacyFence, reading: reading),
+              prior.windows.map(Optional.some) == windows else { return nil }
         // The fingerprint still covers the *entire* unprompted reading.
         // Only the original fragment has Live input windows to match against.
         let excerpt: Range<Int>
@@ -140,15 +145,26 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         } else {
             guard let span = TranscriptRevisionQuality.correctionSpan(
                 saved: saved, full: reading.text, fieldCount: reading.words.count
-            ), span.count == prior.windows.count else { return false }
+            ), span.count == prior.windows.count else { return nil }
             excerpt = span
         }
         let rate = Double(manifest.sampleRate)
         for (word, window) in zip(reading.words[excerpt], prior.windows) {
             guard word.start >= Double(window.lowerBound) / rate, word.start < word.end,
-                  word.end <= Double(window.upperBound) / rate else { return false }
+                  word.end <= Double(window.upperBound) / rate else { return nil }
         }
-        return (try? privacyFence.withAdmission { true }) == true
+        // The writer invokes this before it joins privacy admission for COMMIT.
+        // Do not hold the cache lock while checking the media or lineage.
+        let (id, expires, media, inputWindows) = (prior.id, prior.expires, prior.media, prior.windows)
+        let isCurrent: @Sendable () -> Bool = { [self] in
+            guard !BackgroundProcessingContext.isCancelled, media.isCurrent(),
+                  inputWindows == currentWindows() else { return false }
+            return lock.withLock {
+                recent[rowID]?.id == id && expires > now() && !BackgroundProcessingContext.isCancelled
+            }
+        }
+        guard (try? privacyFence.withAdmission { true }) == true, isCurrent() else { return nil }
+        return isCurrent
     }
 
     /// Two unprompted recognisers agreed on every word. Turbo omitted a
