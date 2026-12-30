@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.31.2"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.31.3"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "3eb4593ce4e1be7249f22e735ef33c05ec990cf36dccfe3a25a68a3651e3c4b9"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "99da94e4286fa2d22ba9b502e23fe69cc9fc72c81fa2b892c511d8cbf53a7e9d"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioPrivacyManagedStores.swift",
@@ -592,6 +592,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Shared/Models/RecoveryRecording.swift",
     "Shared/Models/ResourceUsage.swift",
     "Shared/Models/SpokenMarker.swift",
+    "Shared/Models/WindowedRecordingExcerpt.swift",
     "Shared/Protocols/BackgroundProcessingProtocol.swift",
     "Shared/Protocols/TranscriptionProtocol.swift",
     "Storage/Audio/AudioFileDecoder.swift",
