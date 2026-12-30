@@ -369,6 +369,90 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertEqual(historical.attemptedCount, 0)
     }
 
+    func testScheduledHistoricalQualityRetriesLookupTimeoutAfterMissingAudio() async throws {
+        try await assertScheduledHistoricalReviewRetriesLookupTimeout(inputPass: 1)
+    }
+
+    func testScheduledHistoricalContextRetriesLookupTimeoutAfterMissingAudio() async throws {
+        try await assertScheduledHistoricalReviewRetriesLookupTimeout(inputPass: 2)
+    }
+
+    func testScheduledHistoricalContextRetriesNearbyTextTimeoutAfterMissingAudio() async throws {
+        try await assertScheduledHistoricalReviewRetriesLookupTimeout(inputPass: 2, timeoutOnNearbyText: true)
+    }
+
+    private func assertScheduledHistoricalReviewRetriesLookupTimeout(
+        inputPass: Int, timeoutOnNearbyText: Bool = false
+    ) async throws {
+        let signal = Self.signal()
+        let playableDate = start.addingTimeInterval(60)
+        let playable = try await writer.writeFullBatch(audioData: signal, timestamp: playableDate, source: .system)
+        let missing = "audio/batch_1800000000000_system_missing.m4a"
+        let context = "Previous system conversation."
+        for (path, date) in [(missing, start), (playable.filePath, playableDate)] {
+            _ = try await seed(path: path, source: .system, pass: 1, date: date)
+            if inputPass == 2 {
+                let preceding = date.addingTimeInterval(-10)
+                let precedingPath = "audio/batch_\(Int64(preceding.timeIntervalSince1970 * 1000))_system_preceding.m4a"
+                _ = try await seed(path: precedingPath, source: .system, pass: 1, date: preceding, text: context)
+                _ = try await seed(path: path, source: .system, pass: 2, date: date, confidence: 0.5)
+            }
+        }
+        let reader = ScriptedRecordingLevelReviewReader(queries: queries,
+            steps: [.readSQLite, .readSQLite, .readSQLite],
+            recordingBudgetExceededAt: timeoutOnNearbyText ? nil : 1,
+            neighbourBudgetExceededAt: timeoutOnNearbyText ? 1 : nil)
+        let media = try refinementMedia(path: playable.filePath, frames: signal.count / 2)
+        let model = RecordingLevelFixtureModel()
+        let before = playableDate.addingTimeInterval(30)
+        let runTurn: () async -> (attempted: Int, failed: Int, deferred: Int, refined: Int)
+        if inputPass == 1 {
+            let manager = AudioRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                audioWriter: writer, storageRoot: root, mediaReader: media, automaticReader: { reader })
+            runTurn = {
+                let result = await manager.processAllPendingRefinements(maxBatches: 1, historicalBefore: before)
+                return (result.attemptedCount, result.failedCount, result.deferredCount, result.refinedCount)
+            }
+        } else {
+            let manager = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                audioWriter: writer, storageRoot: root, mediaReader: media, automaticReader: { reader },
+                power: { (onAC: true, lowPower: false) })
+            runTurn = {
+                await BackgroundProcessingContext.$permit.withValue(BackgroundProcessingPermit(threadCount: 1)) {
+                    let result = await manager.processAllPendingRefinements(runMode: .automatic, maxBatches: 1,
+                        historicalBefore: before)
+                    return (result.attemptedCount, result.failedCount, result.deferredCount, result.refinedCount)
+                }
+            }
+        }
+
+        let deferred = await runTurn()
+        let firstReads = await reader.recordingReads
+        let firstNeighbourReads = await reader.neighbourDeadlines
+        let firstCalls = await model.calls
+        XCTAssertEqual(firstReads, [missing, playable.filePath])
+        XCTAssertEqual(firstNeighbourReads.count, inputPass == 1 ? 0 : (timeoutOnNearbyText ? 2 : 1))
+        XCTAssertEqual(deferred.attempted, 0)
+        XCTAssertEqual(deferred.failed, 1)
+        XCTAssertEqual(deferred.deferred, 1)
+        XCTAssertEqual(deferred.refined, 0)
+        XCTAssertTrue(firstCalls.isEmpty)
+
+        let resumed = await runTurn()
+        let resumedReads = await reader.recordingReads
+        let resumedCalls = await model.calls
+        XCTAssertEqual(resumedReads, [missing, playable.filePath, playable.filePath])
+        XCTAssertEqual(resumed.attempted, 1)
+        XCTAssertEqual(resumed.failed, 0)
+        XCTAssertEqual(resumed.deferred, 0)
+        XCTAssertEqual(resumed.refined, 1)
+        XCTAssertEqual(resumedCalls.count, 1)
+        XCTAssertEqual(resumedCalls.first?.prompt, inputPass == 2 ? context : nil)
+        let hits = try await queries.searchTranscriptions(query: "invoices")
+        XCTAssertEqual(hits.map(\.batchAudioPath), [playable.filePath])
+        XCTAssertEqual(hits.map(\.transcriptionPass), [inputPass + 1])
+    }
+
     func testFreshQualityReviewsOldestRecentRecordingDespiteNewArrivals() async throws {
         try await assertFreshReviewMakesRoomForOldestRecent(inputPass: 1)
     }
@@ -1690,15 +1774,20 @@ private actor ScriptedRecordingLevelReviewReader: AutomaticAudioReviewReading {
 
     private let queries: AudioTranscriptionQueries
     private let steps: [Step]
+    private let recordingBudgetExceededAt: Int?
+    private let neighbourBudgetExceededAt: Int?
     private(set) var reads: [(cursor: Candidate?, deadline: ContinuousClock.Instant?)] = []
     private(set) var recordingReads: [String] = []
     private(set) var mediaReads: [String] = []
     private(set) var recordingDeadlines: [ContinuousClock.Instant?] = []
     private(set) var neighbourDeadlines: [ContinuousClock.Instant?] = []
 
-    init(queries: AudioTranscriptionQueries, steps: [Step]) {
+    init(queries: AudioTranscriptionQueries, steps: [Step], recordingBudgetExceededAt: Int? = nil,
+         neighbourBudgetExceededAt: Int? = nil) {
         self.queries = queries
         self.steps = steps
+        self.recordingBudgetExceededAt = recordingBudgetExceededAt
+        self.neighbourBudgetExceededAt = neighbourBudgetExceededAt
     }
 
     func selectAutomaticRefinement(inputPass: Int, scope: AudioTranscriptionQueries.AutomaticRefinementScope,
@@ -1720,8 +1809,10 @@ private actor ScriptedRecordingLevelReviewReader: AutomaticAudioReviewReading {
 
     func automaticRecordingForRefinement(batchAudioPath: String, inputPass: Int) async throws
         -> AudioTranscriptionQueries.RefinementRecording? {
+        let index = recordingReads.count
         recordingReads.append(batchAudioPath)
         recordingDeadlines.append(AudioTranscriptionQueries.reviewSelectionDeadline)
+        if index == recordingBudgetExceededAt { throw AudioContextReadError.budgetExceeded }
         return try await queries.automaticRecordingForRefinement(batchAudioPath: batchAudioPath, inputPass: inputPass)
     }
 
@@ -1729,7 +1820,9 @@ private actor ScriptedRecordingLevelReviewReader: AutomaticAudioReviewReading {
 
     func automaticNearbyRefinementText(forBatchPath: String,
         recording: AudioTranscriptionQueries.RefinementRecording) async throws -> String? {
+        let index = neighbourDeadlines.count
         neighbourDeadlines.append(AudioTranscriptionQueries.reviewSelectionDeadline)
+        if index == neighbourBudgetExceededAt { throw AudioContextReadError.budgetExceeded }
         return try await queries.automaticNearbyRefinementText(forBatchPath: forBatchPath, recording: recording)
     }
 }

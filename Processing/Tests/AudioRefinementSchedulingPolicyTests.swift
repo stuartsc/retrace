@@ -4,6 +4,62 @@ import Shared
 @testable import Processing
 
 final class AudioRefinementSchedulingPolicyTests: XCTestCase {
+    func testExtraMediaAndOverlapChecksShareThreeSelectionsAndOneDeadline() {
+        let start = ContinuousClock.now
+        var screening = RefinementScreening(now: start)
+        let end = start.advanced(by: .milliseconds(250))
+        XCTAssertEqual(screening.selectionDeadline, end)
+        XCTAssertNil(screening.lookupDeadline)
+        for _ in 0..<2 {
+            XCTAssertTrue(screening.canSelect(at: start))
+            screening.select()
+            screening.skipBeforeInference()
+            XCTAssertEqual(screening.lookupDeadline, end)
+            XCTAssertEqual(screening.attempts, 0)
+        }
+        XCTAssertTrue(screening.canSelect(at: start.advanced(by: .milliseconds(249))))
+        XCTAssertFalse(screening.canSelect(at: end))
+        screening.select()
+        XCTAssertEqual(screening.attempts, 1)
+        screening.skipBeforeInference()
+        XCTAssertFalse(screening.canSelect(at: start))
+
+        let shorter = start.advanced(by: .milliseconds(50))
+        AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(shorter) {
+            var bounded = RefinementScreening(now: start)
+            bounded.select()
+            bounded.skipBeforeInference()
+            XCTAssertEqual(bounded.selectionDeadline, shorter)
+            XCTAssertEqual(bounded.lookupDeadline, shorter)
+            XCTAssertFalse(bounded.canSelect(at: shorter))
+        }
+    }
+
+    func testMissingManifestCannotContinueAfterRevocationOrDuringAnExplicitRead() {
+        let fence = NativeMutationFence()
+        let failure = AudioRefinementMediaError.missingManifest(fence)
+        func verdict(privacy: NativeMutationFence?) -> AudioRefinementBatchResult {
+            .mediaFailure(failure, automatic: true, requiresManifest: true, privacy: privacy)
+        }
+        guard case .absentInput(.manifest) = verdict(privacy: nil) else {
+            return XCTFail("A registered automatic search can check the next recording")
+        }
+        BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            guard case .failed(.media, _) = verdict(privacy: nil) else {
+                return XCTFail("Keep explicit review failure semantics")
+            }
+        }
+        let closed = NativeMutationFence()
+        closed.invalidate()
+        guard case .deferred(.media, _) = verdict(privacy: closed) else {
+            return XCTFail("The outer authorisation was withdrawn")
+        }
+        fence.invalidate()
+        guard case .deferred(.media, _) = verdict(privacy: nil) else {
+            return XCTFail("The manifest authorisation was withdrawn")
+        }
+    }
+
     func testMissedDayGetsBothChecksAndStillReservesOldestWork() async {
         var policy = AudioReviewPriority()
         let expected: [AudioReviewPriority.Lane] = [

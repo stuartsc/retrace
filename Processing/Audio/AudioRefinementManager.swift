@@ -28,6 +28,7 @@ public struct AudioRefinementMediaReader: Sendable {
         do {
             (manifest, bytes) = try await read(path, source)
         } catch AudioRefinementMediaError.missingManifest(let fence) {
+            guard SavedAACVersion(file) == version else { throw AudioRefinementMediaError.changed }
             guard let legacy else { throw AudioRefinementMediaError.missingManifest(fence) }
             let audio = try await decodeLegacy(path: path, source: source, version: version, legacy: legacy, fence: fence)
             return (audio, fence, nil)
@@ -479,7 +480,37 @@ enum AudioRefinementPhase: String {
     case commit
 }
 
+/// One scheduled lane may look past two unusable candidates, never past a
+/// model call. The extra data reads share the original selection deadline.
+struct RefinementScreening {
+    private let inherited = AudioTranscriptionQueries.reviewSelectionDeadline
+    private let deadline: ContinuousClock.Instant
+    private(set) var selected = 0
+    private var screened = 0
+
+    init(now: ContinuousClock.Instant = .now) {
+        let limit = now.advanced(by: .milliseconds(250))
+        deadline = min(inherited ?? limit, limit)
+    }
+
+    var attempts: Int { selected - screened }
+    var isExtraAutomaticLookup: Bool { screened > 0 && !BackgroundProcessingContext.explicitRequest }
+    var selectionDeadline: ContinuousClock.Instant? {
+        BackgroundProcessingContext.explicitRequest && screened == 0 ? inherited : deadline
+    }
+    var lookupDeadline: ContinuousClock.Instant? { screened == 0 ? inherited : deadline }
+
+    func canSelect(at now: ContinuousClock.Instant = .now) -> Bool {
+        screened == 0 || (selected < 3 && now < deadline)
+    }
+
+    mutating func select() { selected += 1 }
+    mutating func skipBeforeInference() { screened += 1 }
+}
+
 enum AudioRefinementBatchResult {
+    enum AbsentInput: String { case file = "missing_file", manifest = "missing_manifest" }
+    case absentInput(AbsentInput)
     case unavailableSource(phase: AudioRefinementPhase)
     case deferred(phase: AudioRefinementPhase, reason: String = "cancelled")
     case refined(sentenceCount: Int)
@@ -487,8 +518,36 @@ enum AudioRefinementBatchResult {
     case keptExisting(reason: String, contextSnapshot: String? = nil, legacyFence: NativeMutationFence? = nil)
     case failed(phase: AudioRefinementPhase, reason: String)
 
+    /// fileExists alone cannot distinguish a missing file from denied access.
+    /// A file disappearing between checks is a changed source, not a stable gap.
+    static func missingFile(_ url: URL, version: SavedAACVersion?, automatic: Bool,
+                            privacy: NativeMutationFence?) -> Self {
+        var info = stat()
+        guard automatic, !BackgroundProcessingContext.explicitRequest, version == nil,
+              lstat(url.path, &info) != 0, errno == ENOENT else {
+            return .failed(phase: .media, reason: "missing_file")
+        }
+        guard !BackgroundProcessingContext.isCancelled, AudioRefinementMediaReader.accessIsCurrent(privacy)
+        else { return .deferred(phase: .media) }
+        return .absentInput(.file)
+    }
+
+    static func mediaFailure(_ error: Error, automatic: Bool, requiresManifest: Bool,
+                             privacy: NativeMutationFence?) -> Self {
+        if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .media) }
+        if automatic, !BackgroundProcessingContext.explicitRequest,
+           case AudioRefinementMediaError.missingManifest(let fence) = error {
+            guard AudioRefinementMediaReader.accessIsCurrent(privacy), AudioRefinementMediaReader.accessIsCurrent(fence)
+            else { return .deferred(phase: .media) }
+            return .absentInput(.manifest)
+        }
+        return .failed(phase: .media, reason: requiresManifest ? "unverified_refinement_media" : "decode_failed")
+    }
+
     var diagnostic: String {
         switch self {
+        case .absentInput(let reason):
+            return "phase=media reason=\(reason.rawValue) outcome=screened"
         case .unavailableSource(let phase):
             return "phase=\(phase.rawValue) reason=source_unavailable"
         case .deferred(let phase, let reason):
@@ -702,10 +761,12 @@ public actor AudioRefinementManager {
         var totalSentences = 0
         var batchesInCycle = 0
         var attemptedBatchPaths = Set<String>()
-        var attemptedBatches = 0
+        var screening = RefinementScreening()
+        var attemptedBatches: Int { screening.attempts }
 
         processingLoop: while !Task.isCancelled {
             if let batchLimit, attemptedBatches >= batchLimit { break }
+            guard screening.canSelect() else { break }
             if scope == nil, await yieldToPass1IfNeeded() {
                 continue
             }
@@ -716,15 +777,21 @@ public actor AudioRefinementManager {
                 break
             }
 
+            // Only a supplementary read shares the remainder of the selection
+            // budget. A timeout there must not cool down an untouched recording.
+            let retryPoint = screening.isExtraAutomaticLookup ? automaticProgress : nil
             let batchPaths: [String]
             var automaticCandidate: AutomaticRefinementProgression.Candidate? = nil
             do {
                 if let scope {
                     var progress = automaticProgress
                     defer { automaticProgress = progress }
-                    guard let candidate = try await progress.selectForReview(inputPass: 1, scope: scope,
-                        freshOnly: freshOnly, requireNearbyContext: false, component: "AudioRefinement",
-                        reader: automaticReader) else { break }
+                    let selected = try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(screening.selectionDeadline) {
+                        try await progress.selectForReview(inputPass: 1, scope: scope,
+                            freshOnly: freshOnly, requireNearbyContext: false, component: "AudioRefinement",
+                            reader: automaticReader)
+                    }
+                    guard let candidate = selected else { break }
                     automaticCandidate = candidate
                     batchPaths = [candidate.path]
                 } else {
@@ -758,11 +825,15 @@ public actor AudioRefinementManager {
                 }
 
                 attemptedBatchPaths.insert(batchPath)
-                attemptedBatches += 1
+                screening.select()
                 var committed = false
+                var retryUnattempted = false
                 // Release the turn even when a read or inference is interrupted.
                 defer {
-                    if let automaticCandidate {
+                    if retryUnattempted, let retryPoint {
+                        automaticProgress = retryPoint
+                        screening.skipBeforeInference()
+                    } else if let automaticCandidate {
                         automaticProgress.advance(automaticCandidate, needsCooldown: !committed,
                                                   moveCursor: !freshOnly && historicalBefore == nil)
                     }
@@ -774,7 +845,7 @@ public actor AudioRefinementManager {
                     privacyFence = try mediaReader?.privacyPermit()
                     let original: AudioTranscriptionQueries.RefinementRecording?
                     if automaticCandidate != nil {
-                        original = try await AutomaticRefinementProgression.retryBusyRead { [automaticReader] in
+                        original = try await AutomaticRefinementProgression.retryBusyRead(until: screening.lookupDeadline) { [automaticReader] in
                             try await automaticReader().automaticRecordingForRefinement(batchAudioPath: batchPath, inputPass: 1)
                         }
                         try BackgroundProcessingContext.checkCancellation()
@@ -793,6 +864,7 @@ public actor AudioRefinementManager {
                         totalDeferred += 1
                         Log.info("[AudioRefinement] phase=recording reason=cancelled", category: .processing)
                     } else if automaticCandidate != nil, let reason = AutomaticRefinementProgression.deferralReason(error) {
+                        if case AudioContextReadError.budgetExceeded = error { retryUnattempted = true }
                         totalDeferred += 1
                         Log.info("[AudioRefinement] phase=recording reason=\(reason) outcome=deferred", category: .processing)
                     } else {
@@ -812,6 +884,10 @@ public actor AudioRefinementManager {
                     Log.info("[AudioRefinement] \(result.diagnostic)", category: .processing)
                 }
                 switch result {
+                case .absentInput:
+                    totalFailed += 1
+                    screening.skipBeforeInference()
+                    continue
                 case .unavailableSource(let phase):
                     if phase == .commit, BackgroundProcessingContext.explicitRequest { totalDeferred += 1 }
                     else { totalFailed += 1 }
@@ -866,7 +942,7 @@ public actor AudioRefinementManager {
             }
         }
 
-        if attemptedBatches > 0 {
+        if screening.selected > 0 {
             Log.info("[AudioRefinement] Complete: attempted=\(attemptedBatches) deferred=\(totalDeferred) kept=\(totalKept) skipped=\(totalSkipped) \(totalRefined) refined, \(totalFailed) failed, \(totalSentences) sentences", category: .processing)
         }
         return RefinementResult(
@@ -892,7 +968,7 @@ public actor AudioRefinementManager {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Resolve batch audio path
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return .failed(phase: .media, reason: "missing_file")
+            return .missingFile(fileURL, version: fileVersion, automatic: scoped && mediaReader != nil, privacy: privacyFence)
         }
 
         // 2. Decode M4A → PCM
@@ -916,8 +992,7 @@ public actor AudioRefinementManager {
             }
             guard SavedAACVersion(fileURL) == fileVersion else { return .unavailableSource(phase: .media) }
         } catch {
-            if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .media) }
-            return .failed(phase: .media, reason: requiresManifest ? "unverified_refinement_media" : "decode_failed")
+            return .mediaFailure(error, automatic: scoped, requiresManifest: requiresManifest, privacy: privacyFence)
         }
 
         // This is the independent reading of the target audio. Neighbour

@@ -106,21 +106,15 @@ public actor AudioContextualRefinementManager {
         var totalSentences = 0
         var batchesInCycle = 0
         var attemptedBatchPaths = Set<String>()
-        // An adjacent recording can repeat the exact words we're checking.
-        // Reserve the reading slot for a recording with independent context.
-        // Each scheduled lane can inspect at most three recordings, with the
-        // extra lookups sharing the original quarter-second selection window.
+        // Missing originals and neighbours that repeat the same words share
+        // one bounded allowance. Neither can supply an independent reading.
         let requireNearbyContext = runMode == .automatic || BackgroundProcessingContext.explicitRequest
-        let limit = ContinuousClock.now.advanced(by: .milliseconds(250))
-        let inherited = AudioTranscriptionQueries.reviewSelectionDeadline
-        let screeningDeadline = min(inherited ?? limit, limit)
-        var selectedBatches = 0
-        var sharedOnly = 0
-        var attemptedBatches: Int { selectedBatches - sharedOnly }
+        var screening = RefinementScreening()
+        var attemptedBatches: Int { screening.attempts }
 
         processingLoop: while !Task.isCancelled {
             if let batchLimit, attemptedBatches >= batchLimit { break }
-            if sharedOnly > 0 && (selectedBatches >= 3 || ContinuousClock.now >= screeningDeadline) { break }
+            guard screening.canSelect() else { break }
             // A deferred third pass gives the next scheduling turn back to pass 2.
             if runMode == .automatic && !allowsAutomaticTurn(scheduled: scope != nil, idleLowPowerPermitID: idleLowPowerPermitID) {
                 let reason = BackgroundProcessingContext.isCancelled ? "cancelled" : "idle_or_power_gate"
@@ -133,16 +127,16 @@ public actor AudioContextualRefinementManager {
                 break
             }
 
+            // Only a supplementary read shares the remainder of the selection
+            // budget. A timeout there must not cool down an untouched recording.
+            let retryPoint = screening.isExtraAutomaticLookup ? automaticProgress : nil
             let batchPaths: [String]
             var automaticCandidate: AutomaticRefinementProgression.Candidate? = nil
             do {
                 if let scope {
                     var progress = automaticProgress
                     defer { automaticProgress = progress }
-                    // Keep the first explicit search's usual multi-page allowance.
-                    let initialExplicit = BackgroundProcessingContext.explicitRequest && sharedOnly == 0
-                    let deadline = initialExplicit ? inherited : screeningDeadline
-                    let selected = try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(deadline) {
+                    let selected = try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(screening.selectionDeadline) {
                         try await progress.selectForReview(inputPass: 2, scope: scope,
                             freshOnly: freshOnly, requireNearbyContext: requireNearbyContext,
                             component: "ContextualRefinement", reader: automaticReader)
@@ -181,11 +175,15 @@ public actor AudioContextualRefinementManager {
                 if Task.isCancelled, automaticCandidate == nil { break }
 
                 attemptedBatchPaths.insert(batchPath)
-                selectedBatches += 1
+                screening.select()
                 var committed = false
+                var retryUnattempted = false
                 // Release the turn even when a read or inference is interrupted.
                 defer {
-                    if let automaticCandidate {
+                    if retryUnattempted, let retryPoint {
+                        automaticProgress = retryPoint
+                        screening.skipBeforeInference()
+                    } else if let automaticCandidate {
                         automaticProgress.advance(automaticCandidate, needsCooldown: !committed,
                                                   moveCursor: !freshOnly && historicalBefore == nil)
                     }
@@ -199,7 +197,7 @@ public actor AudioContextualRefinementManager {
                     break processingLoop
                 }
 
-                let lookupDeadline = sharedOnly == 0 ? inherited : screeningDeadline
+                let lookupDeadline = screening.lookupDeadline
                 let recording: AudioTranscriptionQueries.RefinementRecording
                 let privacyFence: NativeMutationFence?
                 do {
@@ -227,6 +225,7 @@ public actor AudioContextualRefinementManager {
                         totalDeferred += 1
                         Log.info("[ContextualRefinement] phase=recording reason=cancelled", category: .processing)
                     } else if automaticCandidate != nil, let reason = AutomaticRefinementProgression.deferralReason(error) {
+                        if case AudioContextReadError.budgetExceeded = error { retryUnattempted = true }
                         totalDeferred += 1
                         Log.info("[ContextualRefinement] phase=recording reason=\(reason) outcome=deferred", category: .processing)
                     } else {
@@ -239,7 +238,7 @@ public actor AudioContextualRefinementManager {
                 let version = SavedAACVersion(fileURL)
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
-                    fileVersion: version, privacyFence: privacyFence, scoped: scope != nil, manual: runMode == .manual && BackgroundProcessingContext.explicitRequest,
+                    fileVersion: version, privacyFence: privacyFence, scoped: scope != nil, runMode: runMode,
                     lookupDeadline: lookupDeadline, needsMains: runMode == .automatic && idleLowPowerPermitID != nil)
                 if case .failed = result {
                     Log.error("[ContextualRefinement] \(result.diagnostic)", category: .processing)
@@ -247,10 +246,15 @@ public actor AudioContextualRefinementManager {
                     Log.info("[ContextualRefinement] \(result.diagnostic)", category: .processing)
                 }
                 switch result {
+                case .absentInput:
+                    totalFailed += 1
+                    screening.skipBeforeInference()
+                    continue
                 case .unavailableSource(let phase):
                     if phase == .commit, BackgroundProcessingContext.explicitRequest { totalDeferred += 1 }
                     else { totalFailed += 1 }
-                case .deferred:
+                case .deferred(let phase, let reason):
+                    retryUnattempted = phase == .context && reason == "read_budget_exceeded"
                     totalDeferred += 1
                     break processingLoop
                 case .refined(let sentenceCount):
@@ -283,7 +287,7 @@ public actor AudioContextualRefinementManager {
                     if automaticCandidate != nil, requireNearbyContext, reason == "overlap_only" {
                         // Keep the old words untouched. The existing defer advances
                         // the cursor and cools this path before the next selection.
-                        sharedOnly += 1
+                        screening.skipBeforeInference()
                         continue
                     }
                     if automaticCandidate == nil, reason != "overlap_only", reason != "no_context" {
@@ -306,7 +310,7 @@ public actor AudioContextualRefinementManager {
             }
         }
 
-        if selectedBatches > 0 {
+        if screening.selected > 0 {
             Log.info("[ContextualRefinement] Complete: attempted=\(attemptedBatches) deferred=\(totalDeferred) kept=\(totalKept) \(totalRefined) refined, \(totalSkipped) skipped, \(totalFailed) failed, \(totalSentences) sentences", category: .processing)
         }
         return RefinementResult(
@@ -351,7 +355,7 @@ public actor AudioContextualRefinementManager {
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
                                     fileURL: URL, fileVersion: SavedAACVersion?,
                                     privacyFence: NativeMutationFence?, scoped: Bool,
-                                    manual: Bool, lookupDeadline: ContinuousClock.Instant?, needsMains: Bool) async -> AudioRefinementBatchResult {
+                                    runMode: RunMode, lookupDeadline: ContinuousClock.Instant?, needsMains: Bool) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
         let prompt: String
@@ -386,8 +390,10 @@ public actor AudioContextualRefinementManager {
         guard !prompt.isEmpty else { return .skipped(reason: "overlap_only") }
 
         // 3. Resolve and decode batch audio
+        let automatic = scoped && runMode == .automatic && mediaReader != nil
+        let manual = runMode == .manual && BackgroundProcessingContext.explicitRequest
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return .failed(phase: .media, reason: "missing_file")
+            return .missingFile(fileURL, version: fileVersion, automatic: automatic, privacy: privacyFence)
         }
 
         guard let fileVersion else { return .unavailableSource(phase: .media) }
@@ -407,8 +413,7 @@ public actor AudioContextualRefinementManager {
             }
             guard SavedAACVersion(fileURL) == fileVersion else { return .unavailableSource(phase: .media) }
         } catch {
-            if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .media) }
-            return .failed(phase: .media, reason: requiresManifest ? "unverified_refinement_media" : "decode_failed")
+            return .mediaFailure(error, automatic: automatic, requiresManifest: requiresManifest, privacy: privacyFence)
         }
 
         // 4. Re-read the original recording with a text hint.

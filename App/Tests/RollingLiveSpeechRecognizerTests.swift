@@ -268,6 +268,61 @@ final class RollingLiveSpeechRecognizerTests: XCTestCase {
         XCTAssertNotNil(gate.acquire(), "Closing the overlapped session must release the global warm slot")
     }
 
+    func testFirstRolloverFlagWaitsForSpeechAndKeepsCueEvents() async throws {
+        let cues = ["…", "[blank_audio]", "(applause)"]
+        let engines = HandoffEngines(cuesAfterHandoff: cues)
+        let recognizer = RollingLiveSpeechRecognizer(warmup: LiveSpeechWarmupGate(), intervalFrames: 320,
+            makeRecognizer: { engines.next() })
+        let recorder = HandoffReceipt(), source = (UUID(), UUID(), Date())
+        let pair = AsyncStream<CapturedAudio>.makeStream()
+        let run = Task { try await recognizer.run(input: pair.stream) { await recorder.record($0) } }
+        defer { pair.continuation.finish(); run.cancel() }
+        try await wait { await recorder.ready }
+        pair.continuation.yield(packet(0, ids: source))
+        try await wait { await recorder.values.count == 1 }
+        pair.continuation.yield(packet(160, ids: source))
+        try await wait { engines.count == 2 && engines.firstStopped }
+        pair.continuation.yield(packet(320, ids: source))
+        try await wait { await recorder.values.count == 3 + cues.count }
+        pair.continuation.finish()
+        try await run.value
+        let afterHandoff = Array((await recorder.values).dropFirst(2))
+        XCTAssertEqual(afterHandoff.map(\.text), cues + ["[music] go go"])
+        XCTAssertEqual(afterHandoff.map(\.afterRollover), [false, false, false, true])
+    }
+
+    func testBufferedCuesRetractOnlyTheMatchingProvisionalHandoffDraft() async throws {
+        let engines = HandoffEngines(bufferedRevisions: [
+            .init("Keep this draft", 320..<340),
+            .init("[music]", 330..<346, final: true),
+            .init("Withdraw by final cue", 350..<370),
+            .init("(silence)", 350..<370, final: true),
+            .init("Withdraw by empty revision", 375..<390),
+            .init("", 375..<390),
+            .init("Settled words", 400..<420, final: true),
+            .init("[blank_audio]", 400..<420, final: true)
+        ])
+        let recognizer = RollingLiveSpeechRecognizer(warmup: LiveSpeechWarmupGate(), intervalFrames: 320,
+            makeRecognizer: { engines.next() })
+        let recorder = HandoffReceipt(), source = (UUID(), UUID(), Date())
+        let pair = AsyncStream<CapturedAudio>.makeStream()
+        let run = Task { try await recognizer.run(input: pair.stream) { await recorder.record($0) } }
+        defer { pair.continuation.finish(); run.cancel() }
+        try await wait { await recorder.ready }
+        pair.continuation.yield(packet(0, ids: source))
+        try await wait { await recorder.values.count == 1 }
+        pair.continuation.yield(packet(160, ids: source))
+        try await wait { engines.count == 2 }
+        XCTAssertFalse(engines.firstStopped)
+        pair.continuation.yield(packet(320, ids: source))
+        try await wait { engines.firstStopped }
+        pair.continuation.finish()
+        try await run.value
+        let words = (await recorder.values).filter { $0.startSample >= 320 && TranscriptDisplayText.spokenWords($0.text) != nil }
+        XCTAssertEqual(words.map(\.text), ["Keep this draft", "Settled words"])
+        XCTAssertEqual(words.map(\.afterRollover), [true, false])
+    }
+
     func testGlobalWarmSlotLeavesPrimaryStreamingWhenAnotherTrackIsWarming() async throws {
         let engines = HandoffEngines()
         let gate = LiveSpeechWarmupGate(), held = UUID()
@@ -398,15 +453,34 @@ private actor WarmupRecognizer: VoiceRecognitionProtocol {
     }
 }
 
+private struct HandoffRevision: Sendable {
+    let text: String
+    let range: Range<Int64>
+    let final: Bool
+
+    init(_ text: String, _ range: Range<Int64>, final: Bool = false) {
+        self.text = text
+        self.range = range
+        self.final = final
+    }
+}
+
 private final class HandoffEngines: @unchecked Sendable {
     private let lock = NSLock()
     private var made = 0
     private var stoppedPrimary = false
+    private let cuesAfterHandoff: [String]
+    private let bufferedRevisions: [HandoffRevision]?
+    init(cuesAfterHandoff: [String] = [], bufferedRevisions: [HandoffRevision]? = nil) {
+        self.cuesAfterHandoff = cuesAfterHandoff
+        self.bufferedRevisions = bufferedRevisions
+    }
     var count: Int { lock.withLock { made } }
     var firstStopped: Bool { lock.withLock { stoppedPrimary } }
     func next() -> HandoffRecognizer {
         let index = lock.withLock { made += 1; return made }
-        return HandoffRecognizer(label: "engine \(index)", stopped: { [self] in
+        return HandoffRecognizer(label: "engine \(index)", cuesAfterHandoff: index == 2 ? cuesAfterHandoff : [],
+            bufferedRevisions: bufferedRevisions.map { index == 2 ? $0 : [] }, stopped: { [self] in
             if index == 1 { lock.withLock { stoppedPrimary = true } }
         })
     }
@@ -414,11 +488,20 @@ private final class HandoffEngines: @unchecked Sendable {
 
 private actor HandoffRecognizer: VoiceRecognitionProtocol {
     let label: String
+    let cuesAfterHandoff: [String]
+    let bufferedRevisions: [HandoffRevision]?
     let stopped: @Sendable () -> Void
     private var last: LiveAudioSampleIdentity?
     private var deliver: (@Sendable (VoiceRecognitionEvent) async throws -> Void)?
-    init(label: String, stopped: @escaping @Sendable () -> Void) { self.label = label; self.stopped = stopped }
+    init(label: String, cuesAfterHandoff: [String], bufferedRevisions: [HandoffRevision]?, stopped: @escaping @Sendable () -> Void) {
+        self.label = label
+        self.cuesAfterHandoff = cuesAfterHandoff
+        self.bufferedRevisions = bufferedRevisions
+        self.stopped = stopped
+    }
     func requestFinalization(source: LiveAudioSampleIdentity, throughSample: Int64) async throws {
+        // The held fixture acknowledges after the overlapping revisions arrive.
+        guard bufferedRevisions == nil else { return }
         guard let last, last.startSample + last.sampleCount >= throughSample else { throw VoiceRecognitionError.invalidInput }
         try await deliver?(.finalized(recordingGeneration: source.recordingGeneration, continuityID: source.continuityID,
                                       throughSample: throughSample))
@@ -430,8 +513,19 @@ private actor HandoffRecognizer: VoiceRecognitionProtocol {
         for await frame in input {
             try Task.checkCancellation()
             guard let id = frame.sampleIdentity else { throw VoiceRecognitionError.invalidInput }
-            try await receive(.update(.init(source: id, startSample: id.startSample, endSample: id.startSample + id.sampleCount,
-                                            text: label, tokens: [], isFinal: true)))
+            if let bufferedRevisions, id.startSample == 320 {
+                for revision in bufferedRevisions {
+                    try await receive(.update(.init(source: id, startSample: revision.range.lowerBound, endSample: revision.range.upperBound,
+                        text: revision.text, tokens: [], isFinal: revision.final)))
+                }
+                try await receive(.finalized(recordingGeneration: id.recordingGeneration, continuityID: id.continuityID, throughSample: 320))
+                continue
+            }
+            let texts = id.startSample == 320 && !cuesAfterHandoff.isEmpty ? cuesAfterHandoff + ["[music] go go"] : [label]
+            for text in texts {
+                try await receive(.update(.init(source: id, startSample: id.startSample, endSample: id.startSample + id.sampleCount,
+                                                text: text, tokens: [], isFinal: true)))
+            }
             last = id
         }
     }

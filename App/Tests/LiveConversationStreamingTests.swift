@@ -246,6 +246,66 @@ final class LiveConversationStreamingTests: XCTestCase {
         await owner.close()
     }
 
+    func testFirstSpokenWordsOwnTimingAndIdentityAcrossRevisionsAndWithdrawal() async throws {
+        let owner = LiveTranscriptionController(changed: {}, makeRecognizer: { CuePreviewFixture() })
+        await owner.setRecording(true)
+        await owner.setEnabled(true)
+        try await until { await owner.snapshot().state == .listening }
+        let ids = (UUID(), UUID(), Date())
+        owner.input.offer(packet(.microphone, 0, 160, ids: ids))
+        try await until { await owner.snapshot().spans.last?.text == "[music] go go" }
+        let first = await owner.snapshot()
+        let initialTraces = await owner.measuredTraces()
+        let spoken = try XCTUnwrap(first.spans.last)
+        let trace = try XCTUnwrap(initialTraces.last)
+        XCTAssertEqual(first.spans.map(\.text), ["[music] go go"])
+        XCTAssertEqual(first.sources[.microphone]?.firstUpdateMilliseconds, 4)
+        XCTAssertEqual(initialTraces.count, 1)
+        XCTAssertEqual(trace.run, .cold)
+        XCTAssertEqual(trace.id, spoken.previewTraceID)
+        XCTAssertEqual(trace.timing?.partialContinuousNanos, 5_000_000)
+
+        owner.input.offer(packet(.microphone, 160, 160, ids: ids))
+        try await until { await owner.snapshot().spans.last?.text == "[music] go go now" }
+        let revised = await owner.snapshot()
+        let revisedTraces = await owner.measuredTraces()
+        XCTAssertEqual(revised.spans.map(\.previewTraceID), [spoken.previewTraceID])
+        XCTAssertEqual(revised.spans.last?.timing, spoken.timing)
+        XCTAssertEqual(revisedTraces, initialTraces)
+
+        owner.input.offer(packet(.microphone, 320, 160, ids: ids))
+        try await until { await owner.snapshot().spans.last?.text == "go go" }
+        let withdrawn = await owner.snapshot()
+        let resultingTraces = await owner.measuredTraces()
+        XCTAssertEqual(withdrawn.spans.map(\.text), ["go go"])
+        XCTAssertNotEqual(withdrawn.spans.last?.previewTraceID, spoken.previewTraceID)
+        XCTAssertEqual(resultingTraces.map(\.run), [.cold, .warm])
+        await owner.close()
+    }
+
+    func testCuesKeepUnrelatedWordsAndEmptyNativeRevisionRetractsOnlyItsDraft() async throws {
+        let owner = LiveTranscriptionController(changed: {}, makeRecognizer: { CueWithdrawalFixture() })
+        await owner.setRecording(true)
+        await owner.setEnabled(true)
+        try await until { await owner.snapshot().state == .listening }
+        let ids = (UUID(), UUID(), Date())
+        owner.input.offer(packet(.microphone, 0, 160, ids: ids))
+        try await until { await owner.snapshot().spans.count == 3 }
+        let opening = await owner.snapshot()
+
+        owner.input.offer(packet(.microphone, 160, 160, ids: ids))
+        try await until { await owner.snapshot().spans.last?.text == "First checkpoint" }
+        let afterCues = await owner.snapshot()
+        XCTAssertEqual(Array(afterCues.spans.dropLast()), opening.spans)
+
+        owner.input.offer(packet(.microphone, 320, 160, ids: ids))
+        try await until { await owner.snapshot().spans.last?.text == "Second checkpoint" }
+        let afterEmpty = await owner.snapshot()
+        XCTAssertEqual(afterEmpty.spans.map(\.text), ["Settled", "Other provisional", "First checkpoint", "Second checkpoint"])
+        XCTAssertEqual(Array(afterEmpty.spans.prefix(2)), opening.spans.filter { $0.text != "Provisional" })
+        await owner.close()
+    }
+
     func testFourHundredMillisecondLookbackIsClippedAndDeliveredExactlyOnce() async throws {
         let q = LiveDraftPacketQueue(source: .microphone)
         let ids = (UUID(), UUID(), Date())
@@ -342,6 +402,71 @@ private actor TimedPreviewFixture: VoiceRecognitionProtocol {
                     text: text, tokens: [], isFinal: final, timing: timing)))
             }
         }
+    }
+}
+
+private actor CuePreviewFixture: VoiceRecognitionProtocol {
+    func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        try await receive(.ready)
+        var opening: LiveAudioSampleIdentity?
+        for await packet in input {
+            guard let source = packet.sampleIdentity else { throw VoiceRecognitionError.invalidInput }
+            if source.startSample == 0 { opening = source }
+            guard let opening else { throw VoiceRecognitionError.invalidInput }
+            switch source.startSample {
+            case 0:
+                try await receive(event("…", source: opening, range: 0..<20, partial: 2_000_000))
+                try await receive(event("[_tt_12]", source: opening, range: 20..<40, partial: 3_000_000))
+                try await receive(event("[applause]", source: opening, range: 40..<60, partial: 4_000_000))
+                try await receive(event("[music] go go", source: opening, range: 60..<160, partial: 5_000_000))
+            case 160:
+                try await receive(event("[music] go go now", source: opening, range: 60..<160, partial: 6_000_000))
+            case 320:
+                try await receive(event("(silence)", source: opening, range: 60..<160, partial: 7_000_000, final: true))
+                try await receive(event("go go", source: source, range: 320..<480, partial: 8_000_000))
+            default: throw VoiceRecognitionError.invalidInput
+            }
+        }
+    }
+
+    private func event(_ text: String, source: LiveAudioSampleIdentity, range: Range<Int64>, partial: UInt64,
+                       final: Bool = false) -> VoiceRecognitionEvent {
+        .update(.init(source: source, startSample: range.lowerBound, endSample: range.upperBound,
+            text: text, tokens: [], isFinal: final,
+            timing: .init(tapContinuousNanos: 1_000_000, callbackContinuousNanos: 1_100_000,
+                appendContinuousNanos: 1_200_000, partialContinuousNanos: partial, uncertaintyNanos: 10)))
+    }
+}
+
+private actor CueWithdrawalFixture: VoiceRecognitionProtocol {
+    func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        try await receive(.ready)
+        var opening: LiveAudioSampleIdentity?
+        for await packet in input {
+            guard let source = packet.sampleIdentity else { throw VoiceRecognitionError.invalidInput }
+            if source.startSample == 0 { opening = source }
+            guard let opening else { throw VoiceRecognitionError.invalidInput }
+            switch source.startSample {
+            case 0:
+                try await receive(event("Settled", source: opening, range: 0..<40, final: true))
+                try await receive(event("Provisional", source: opening, range: 40..<80))
+                try await receive(event("Other provisional", source: opening, range: 80..<120))
+            case 160:
+                try await receive(event("[music]", source: opening, range: 60..<100, final: true))
+                try await receive(event("…", source: opening, range: 40..<80))
+                try await receive(event("[blank_audio]", source: opening, range: 0..<40, final: true))
+                try await receive(event("First checkpoint", source: source, range: 160..<320))
+            case 320:
+                try await receive(event("", source: opening, range: 40..<80))
+                try await receive(event("Second checkpoint", source: source, range: 320..<480))
+            default: throw VoiceRecognitionError.invalidInput
+            }
+        }
+    }
+
+    private func event(_ text: String, source: LiveAudioSampleIdentity, range: Range<Int64>, final: Bool = false) -> VoiceRecognitionEvent {
+        .update(.init(source: source, startSample: range.lowerBound, endSample: range.upperBound,
+            text: text, tokens: [], isFinal: final))
     }
 }
 

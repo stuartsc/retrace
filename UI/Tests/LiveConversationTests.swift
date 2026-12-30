@@ -29,6 +29,20 @@ final class LiveConversationTests: XCTestCase {
         observation.cancel()
     }
 
+    func testCaptionsReserveSpaceForSpokenWordsAndKeepMixedCuesAndRepetitions() {
+        let mic = identity(at: Date()), mac = identity(at: Date())
+        let mixed = update("[music] go go", start: 0, tap: 10, identity: mic, id: UUID())
+        let playback = update("Playback words", start: 0, tap: 15, identity: mac, id: UUID())
+        var snapshot = LiveTranscriptionSnapshot()
+        snapshot.enabled = true
+        snapshot.sources[.microphone] = .init(source: .microphone, state: .listening, spans: [mixed,
+            update("…", start: 80, tap: 20, identity: mic, id: UUID()),
+            update("[decode_error]", start: 160, tap: 30, identity: mic, id: UUID()),
+            update(" (music) ", start: 240, tap: 40, identity: mic, id: UUID())])
+        snapshot.sources[.system] = .init(source: .system, state: .listening, spans: [playback])
+        XCTAssertEqual(LiveConversationLine.recent(in: snapshot).map(\.update), [playback, mixed])
+    }
+
     func testFloatingWordsHaveNoAccessibilityOrTooltipCopy() {
         let identity = identity(at: Date())
         let canvas = LiveCaptionWordsView(frame: .init(x: 0, y: 0, width: 480, height: 115))

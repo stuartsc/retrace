@@ -190,7 +190,7 @@ struct LiveConversationLine: Identifiable, Equatable {
         let lines = sources.flatMap { source -> [Self] in
             guard let track = snapshot.sources[source] else { return [] }
             return track.spans.compactMap { update in
-                guard update.source.isValid, !update.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                guard update.source.isValid, TranscriptDisplayText.spokenWords(update.text) != nil else { return nil }
                 return Self(source: source, update: update, storeID: snapshot.nativeStoreID,
                             isWindowedPreview: track.state == .windowedPreview || track.state == .resourcePressure)
             }
