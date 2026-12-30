@@ -37,6 +37,11 @@ struct SavedAACVersion: Equatable, Sendable {
     }
 }
 
+/// Only a running, opted-in local owner may stage a handoff while warming.
+public enum StandaloneExcerptReviewAvailability: Sendable {
+    case unavailable, warming, ready
+}
+
 /// Both automatic and explicit work use the same original file for tagged excerpts.
 /// The App supplies the durable registration, including its source and digest.
 public struct WindowedExcerptQualityReader: Sendable {
@@ -251,7 +256,7 @@ public actor AudioProcessingManager {
     private let blankStorageEnabledSince: @Sendable () -> Double
     private var audioWriter: AudioSegmentWriter?
     private var windowedQualityReader: WindowedExcerptQualityReader?
-    private var standaloneExcerptReviewAvailable: (@Sendable () async -> Bool)?
+    private var standaloneExcerptReviewAvailable: (@Sendable () async -> StandaloneExcerptReviewAvailability)?
     private var isProcessing = false
     private let governor: (any BackgroundProcessingProtocol)?
     private var ingestionTask: Task<Void, Never>?
@@ -402,7 +407,9 @@ public actor AudioProcessingManager {
     }
 
     /// The App checks the current standalone review owner and opt-in.
-    public func setStandaloneExcerptReviewAvailability(_ available: @escaping @Sendable () async -> Bool) {
+    public func setStandaloneExcerptReviewAvailability(
+        _ available: @escaping @Sendable () async -> StandaloneExcerptReviewAvailability
+    ) {
         standaloneExcerptReviewAvailable = available
     }
 
@@ -1357,6 +1364,47 @@ public actor AudioProcessingManager {
         liveTranscriptionQueue.removeAll()
     }
 
+    private func queueRetainedExcerpt(_ pending: UntranscribedBatch, queries: AudioTranscriptionQueries,
+                                      media: UntranscribedBatch.VerifiedMedia) async throws -> Bool {
+        try BackgroundProcessingContext.checkCancellation()
+        guard let excerpt = pending.windowedExcerpt else { throw PendingAudioCompletionError.staleRow }
+        return try await queries.updatePendingRawBatchOutcome(pending, text: excerpt.text,
+                  transcriptStatus: AudioTranscriptStatus.needsReview.rawValue, detectedLanguage: nil,
+                  audioVariant: AudioEnhancementVariant.raw.rawValue,
+                  qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt,
+                  cancellation: BackgroundProcessingContext.permit?.cancellation,
+                  verifiedExcerptMedia: media)
+    }
+
+    private func resumeExcerptReview(_ batch: PersistedAudioBatch) async throws -> Bool {
+        guard let pending = batch.pendingRecord, let excerpt = pending.windowedExcerpt, excerpt.rawAttempted,
+              let media = batch.verifiedQualityMedia, let agreement = windowedQualityReader?.agreement,
+              let queries = transcriptionQueries, let standaloneExcerptReviewAvailable,
+              let windows = queries.excerptWindows(rowID: pending.id, manifest: media.manifest, saved: excerpt.text),
+              let id = agreement.waitingID(media: media, start: pending.startTime, saved: excerpt.text, windows: windows),
+              await standaloneExcerptReviewAvailable() == .ready else { return false }
+        try BackgroundProcessingContext.checkCancellation()
+        // The writer can be busy long enough to lose the comparison. Its
+        // existing media fence runs inside the transaction and again before
+        // commit. The lineage lookup is memory-only and does not enter SQLite.
+        let proof = UntranscribedBatch.VerifiedMedia(rowID: pending.id, manifest: media.manifest,
+            privacyFence: media.privacyFence, isCurrent: {
+                guard let current = queries.excerptWindows(rowID: pending.id, manifest: media.manifest,
+                                                           saved: excerpt.text) else { return false }
+                return agreement.waitingID(media: media, start: pending.startTime,
+                                           saved: excerpt.text, windows: current) == id
+            })
+        guard try await queueRetainedExcerpt(pending, queries: queries, media: proof) else {
+            try BackgroundProcessingContext.checkCancellation()
+            guard !proof.isCurrent(), media.isCurrent(), try await queries.pendingRawBatchMatches(pending)
+            else { throw PendingAudioCompletionError.staleRow }
+            return false
+        }
+        agreement.activate(rowID: pending.id, waitingID: id)
+        NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
+        return true
+    }
+
     /// Process a single persisted batch of accumulated audio (~30s)
     private func processPersistedBatch(_ original: PersistedAudioBatch) async throws {
         var persistedBatch = original
@@ -1416,6 +1464,7 @@ public actor AudioProcessingManager {
             throw PendingAudioCompletionError.modelUnavailable
         }
         if governor != nil {
+            if try await resumeExcerptReview(persistedBatch) { return }
             try await service.initialize()
             try BackgroundProcessingContext.checkCancellation()
             if awaitWindowedExcerpt != nil, let row = persistedBatch.pendingRecord {
@@ -1473,28 +1522,36 @@ public actor AudioProcessingManager {
                       decision.rejectsFirstPassRevision(of: pending, candidate: candidate, confidence: confidence) else {
                     return false
                 }
-                if allowDirectReview, profile == .liveFirstPass, decision.attempts == 1,
+                if allowDirectReview, governor != nil, decision.attempts == 1,
                    decision.status == .transcribed, decision.audioVariant == .raw, decision.qualityFlags.isEmpty,
                    TranscriptDisplayText.spokenWords(candidate) != nil,
-                   let excerpt = pending.windowedExcerpt, !excerpt.rawAttempted,
+                   let excerpt = pending.windowedExcerpt,
+                   profile == .liveFirstPass || (profile == .deferredFirstPassRepair && excerpt.rawAttempted),
                    let words = TranscriptDisplayText.spokenWords(excerpt.text),
                    AudioTranscriptQualityPolicy.canReviewRetainedWords(words, flags: []),
-                   let media = persistedBatch.verifiedQualityMedia, let standaloneExcerptReviewAvailable,
-                   await standaloneExcerptReviewAvailable() {
-                    // The full recording was already examined. Keep the excerpt's
-                    // exact wording and move to the independent recogniser.
-                    guard try await queries.updatePendingRawBatchOutcome(pending, text: excerpt.text,
-                        transcriptStatus: AudioTranscriptStatus.needsReview.rawValue, detectedLanguage: nil,
-                        audioVariant: AudioEnhancementVariant.raw.rawValue,
-                        qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt,
-                        cancellation: BackgroundProcessingContext.permit?.cancellation,
-                        verifiedExcerptMedia: media) else { throw PendingAudioCompletionError.staleRow }
-                    if let agreement = windowedQualityReader?.agreement,
+                   let media = persistedBatch.verifiedQualityMedia, let standaloneExcerptReviewAvailable {
+                    let state = await standaloneExcerptReviewAvailable()
+                    let direct = !excerpt.rawAttempted && state == .ready
+                    if direct {
+                        guard try await queueRetainedExcerpt(pending, queries: queries, media: media)
+                        else { throw PendingAudioCompletionError.staleRow }
+                    } else {
+                        // Ordinary repair remains available on a cold start. If we
+                        // just completed that repair, the row itself can supply the
+                        // first usable independent reading. Only use the latest
+                        // clean, unprompted result as evidence for that comparison.
+                        guard try await preserveFirstPassDraft(pending, queries: queries, media: media)
+                        else { throw PendingAudioCompletionError.staleRow }
+                    }
+                    if state != .unavailable, let agreement = windowedQualityReader?.agreement,
                        let windows = queries.excerptWindows(rowID: pending.id, manifest: media.manifest, saved: excerpt.text) {
                         agreement.remember(media: media, start: pending.startTime, saved: excerpt.text,
-                                           windows: windows, reading: transcription)
+                                           windows: windows, reading: transcription,
+                                           waiting: !excerpt.rawAttempted && state == .warming)
                     }
-                    NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
+                    if direct {
+                        NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
+                    }
                     return true
                 }
                 guard try await preserveFirstPassDraft(pending, queries: queries, media: persistedBatch.verifiedQualityMedia) else {

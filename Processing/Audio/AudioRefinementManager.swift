@@ -139,7 +139,11 @@ enum LocalAudioRefinementDecode {
                                queries: AudioTranscriptionQueries) -> [Range<Double>?]? {
         guard let manifest, manifest.sampleRate > 0,
               let windows = queries.liveReadingWindows(for: recording, manifest: manifest) else { return nil }
-        let rate = Double(manifest.sampleRate)
+        return windowTimes(windows, sampleRate: manifest.sampleRate)
+    }
+
+    static func windowTimes(_ windows: [Range<Int64>?], sampleRate: Int) -> [Range<Double>?] {
+        let rate = Double(sampleRate)
         return windows.map { window in
             window.map { Double($0.lowerBound) / rate ..< Double($0.upperBound) / rate }
         }
@@ -547,7 +551,8 @@ enum AudioRefinementBatchResult {
     case deferred(phase: AudioRefinementPhase, reason: String = "cancelled")
     case refined(sentenceCount: Int)
     case skipped(reason: String)
-    case keptExisting(reason: String, contextSnapshot: String? = nil, legacyFence: NativeMutationFence? = nil)
+    case keptExisting(reason: String, contextSnapshot: String? = nil, legacyFence: NativeMutationFence? = nil,
+                      timing: ExcerptReadingAgreement.PartialTiming? = nil)
     case failed(phase: AudioRefinementPhase, reason: String)
 
     /// fileExists alone cannot distinguish a missing file from denied access.
@@ -588,7 +593,7 @@ enum AudioRefinementBatchResult {
             return "phase=commit outcome=committed sentences=\(count)"
         case .skipped(let reason):
             return "phase=quality reason=\(reason) outcome=skipped"
-        case .keptExisting(let reason, _, _):
+        case .keptExisting(let reason, _, _, _):
             return "phase=quality reason=\(reason) outcome=kept_existing"
         case .failed(let phase, let reason):
             return "phase=\(phase.rawValue) reason=\(reason) outcome=failed"
@@ -930,7 +935,7 @@ public actor AudioRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting(let reason, _, let legacyFence):
+                case .keptExisting(let reason, _, let legacyFence, let timing):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
@@ -938,6 +943,7 @@ public actor AudioRefinementManager {
                             privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
                                 mediaIsCurrent() && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
                             })
+                        if committed, let timing { mediaReader?.agreement?.didRetain(timing) }
                     } catch {
                         if !BackgroundProcessingContext.isCancelled, !(error is CancellationError),
                            AutomaticRefinementProgression.deferralReason(error) == nil {
@@ -1027,8 +1033,12 @@ public actor AudioRefinementManager {
             return .mediaFailure(error, automatic: scoped, requiresManifest: requiresManifest, privacy: privacyFence)
         }
 
-        let windows = LocalAudioRefinementDecode.excerptWindows(for: recording, manifest: originalManifest,
-                                                                queries: transcriptionQueries)
+        let sampleWindows = originalManifest.flatMap {
+            transcriptionQueries.liveReadingWindows(for: recording, manifest: $0)
+        }
+        let windows = originalManifest.flatMap { manifest in
+            sampleWindows.map { LocalAudioRefinementDecode.windowTimes($0, sampleRate: manifest.sampleRate) }
+        }
         // This is the independent reading of the target audio. Neighbour
         // prompts belong to pass three, which verifies them again at commit.
         let decision: AudioTranscriptionDecision
@@ -1063,20 +1073,33 @@ public actor AudioRefinementManager {
 
         let saved = recording.inputText
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
-        let corroborated: Bool
-        if scoped, !manual, decision.status == .transcribed, decision.qualityFlags.isEmpty,
+        func assessQuality(corroborated: Bool = false) -> TranscriptRevisionQuality {
+            TranscriptRevisionQuality.evaluateRecording(stage: .quality, saved: saved, candidate: candidate,
+                result: transcription, candidateIsClean: decision.status == .transcribed,
+                verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
+                corroboratedFullReading: corroborated, excerptWindows: windows,
+                liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
+        }
+        let ordinaryQuality = assessQuality()
+        let agreementIsCurrent: (@Sendable () -> Bool)?
+        var partialTiming: ExcerptReadingAgreement.PartialTiming?
+        if !ordinaryQuality.accept, scoped, !manual, decision.status == .transcribed, decision.qualityFlags.isEmpty,
            decision.audioVariant == .raw, decision.attempts == 1, let privacyFence, let originalManifest,
            let rowID = recording.retainedWindowedExcerptID, let agreement = mediaReader?.agreement {
-            corroborated = agreement.confirms(rowID: rowID, start: recording.startTime, saved: saved,
-                manifest: originalManifest, privacyFence: privacyFence, reading: transcription)
+            let currentWindows: @Sendable () -> [Range<Int64>]? = { [transcriptionQueries] in
+                transcriptionQueries.excerptWindows(rowID: rowID, manifest: originalManifest, saved: saved)
+            }
+            agreementIsCurrent = agreement.confirmation(rowID: rowID, start: recording.startTime, saved: saved,
+                manifest: originalManifest, privacyFence: privacyFence, reading: transcription,
+                windows: sampleWindows, currentWindows: currentWindows)
+            if transcription.wordTimingCoverage == .partial, candidate == transcription.text {
+                partialTiming = agreement.partialTiming(rowID: rowID, start: recording.startTime, saved: saved,
+                    manifest: originalManifest, privacyFence: privacyFence, reading: transcription, windows: currentWindows())
+            }
         } else {
-            corroborated = false
+            agreementIsCurrent = nil
         }
-        let quality = TranscriptRevisionQuality.evaluateRecording(stage: .quality, saved: saved, candidate: candidate,
-            result: transcription, candidateIsClean: decision.status == .transcribed,
-            verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
-            corroboratedFullReading: corroborated, excerptWindows: windows,
-            liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
+        let quality = agreementIsCurrent == nil ? ordinaryQuality : assessQuality(corroborated: true)
         Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
         if scoped, recording.hasLiveWordOrigin, !recording.isRetainedWindowedExcerpt,
            decision.status == .transcribed, decision.qualityFlags.isEmpty, !saved.isEmpty, saved == candidate {
@@ -1084,7 +1107,9 @@ public actor AudioRefinementManager {
             // finish this review without queuing a fictional disagreement.
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
         }
-        guard quality.accept else { return .keptExisting(reason: "revision_quality", legacyFence: legacyFence) }
+        guard quality.accept else {
+            return .keptExisting(reason: "revision_quality", legacyFence: legacyFence, timing: partialTiming)
+        }
         if scoped, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
         }
@@ -1144,11 +1169,13 @@ public actor AudioRefinementManager {
                 with: transcriptionsBatch, expectedRecording: recording,
                 privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
                     SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
+                        && agreementIsCurrent?() != false
                 }
             )
             guard !inserted.isEmpty else {
                 // The writer also returns an empty receipt when it rolls back a revoked permit.
                 if BackgroundProcessingContext.isCancelled { return .deferred(phase: .commit) }
+                if agreementIsCurrent != nil { return .deferred(phase: .commit, reason: "corroborated_revision_stale") }
                 return .unavailableSource(phase: .commit)
             }
             NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
