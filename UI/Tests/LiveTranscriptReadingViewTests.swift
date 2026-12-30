@@ -621,9 +621,9 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         await model.refresh(forceAfterJoin: true)
         let surface = ReadingSurface(host: controller.view)
         try await surface.wait("quiet microphone capture and its independent worker state") {
-            model.presentationReady && conversation.snapshot?.enabled == true &&
-                conversation.health?.pendingBySource[.microphone] == 500 &&
-                (try? surface.words().contains("listening for words")) == true
+            guard model.presentationReady, conversation.snapshot?.enabled == true,
+                  conversation.health?.pendingBySource[.microphone] == 500 else { return false }
+            return try surface.words().contains("listening for words")
         }
         let quiet = try surface.words()
         XCTAssertTrue(quiet.contains("listening for words"), quiet)
@@ -633,10 +633,9 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
         await health.failWorker()
         var fault = ""
         try await surface.wait("only a real quality-worker fault surfaces in the reader") {
-            guard conversation.health?.qualityWorkerNeedsAttention == true,
-                  let painted = try? surface.words() else { return false }
-            fault = painted
-            return painted.contains("transcription needs attention")
+            guard conversation.health?.qualityWorkerNeedsAttention == true else { return false }
+            fault = try surface.words()
+            return fault.contains("transcription needs attention")
         }
         XCTAssertLessThan(ContinuousClock.now - failureStart, .seconds(5), "Measure rendered words, including UI delivery")
         XCTAssertTrue(fault.contains("transcription needs attention"), fault)
@@ -928,12 +927,12 @@ struct ReadingSurface {
         return (latest, samples)
     }
 
-    func wait(_ description: String, diagnostics: () -> String = { "" }, until condition: () -> Bool) async throws {
+    func wait(_ description: String, diagnostics: () -> String = { "" }, until condition: () throws -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         repeat {
             host.layoutSubtreeIfNeeded()
             host.displayIfNeeded()
-            if condition() { return }
+            if try condition() { return }
             try await Task.sleep(for: .milliseconds(40))
         } while ContinuousClock.now < deadline
         XCTFail("Timed out waiting for \(description). \(diagnostics()) Rendered words: \((try? words()) ?? "unavailable")")
@@ -942,8 +941,8 @@ struct ReadingSurface {
 
     func expectPassage(_ id: String, containing words: String, excluding oldWords: String) async throws {
         try await wait("revised words on \(id)") {
-            guard let scroll = transcriptScroll, let row = conversationRows.first(where: { $0.id == id }),
-                  let rendered = try? self.words(in: row, scroll: scroll) else { return false }
+            guard let scroll = transcriptScroll, let row = conversationRows.first(where: { $0.id == id }) else { return false }
+            let rendered = try self.words(in: row, scroll: scroll)
             return rendered.contains(words) && !rendered.contains(oldWords)
         }
     }
@@ -967,10 +966,38 @@ struct ReadingSurface {
 
     // Read the actual pixels of the offscreen NSHostingController. Native controls stay inert.
     private func recognisedWords(in bitmap: NSBitmapImageRep) throws -> String {
+        let image = try XCTUnwrap(bitmap.cgImage)
+        do {
+            return try recognise(image)
+        } catch {
+            // Never turn an OCR failure into a "microphone timeout". Check
+            // the same request on a static authored image, then fail the test
+            // regardless of the control result. Do not log screenshot text.
+            let failure = error as NSError
+            let control = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("docs/fixtures/progressive-recall/phase2d/04-cedar-approved.jpeg")
+            var result = "control image unavailable"
+            if let source = CGImageSourceCreateWithURL(control as CFURL, nil),
+               let known = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                do { result = try recognise(known).isEmpty ? "no text" : "recognised text" }
+                catch {
+                    let other = error as NSError
+                    result = "\(other.domain) \(other.code)"
+                }
+            }
+            // XCTest can attribute the throw to a later framework cleanup.
+            // Leave the two content-free outcomes together before unwinding.
+            print("READING_OCR_ERROR surface=\(failure.domain) \(failure.code) control=\(result)")
+            throw error
+        }
+    }
+
+    private func recognise(_ image: CGImage) throws -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
-        try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([request])
+        try VNImageRequestHandler(cgImage: image).perform([request])
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
             .joined(separator: " ").lowercased()
     }
