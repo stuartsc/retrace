@@ -468,6 +468,14 @@ extension AudioPrivacySQL {
         }
     }
 
+    static func installRegisteredClockStorage(_ db: OpaquePointer) throws {
+        try PipelineSQL.execute(db, """
+            CREATE TABLE IF NOT EXISTS retrace_registered_audio_clock(path TEXT PRIMARY KEY,boot TEXT NOT NULL,
+                lo INTEGER NOT NULL,hi INTEGER NOT NULL,sha TEXT NOT NULL) WITHOUT ROWID
+            """)
+        try PipelineSQL.execute(db, "CREATE INDEX IF NOT EXISTS retrace_audio_clock_lookup ON retrace_registered_audio_clock(boot,lo,hi)")
+    }
+
     /// Called inside the native writer transaction that owns the recording or its verified media registration.
     static func registerClock(_ db: OpaquePointer, map: AudioPrivacySampleMap, frames: Int64, path: String, digest: String) throws {
         guard let first = map.packets.first, let last = map.packets.last,
@@ -475,11 +483,7 @@ extension AudioPrivacySQL {
               first.nanos >= first.uncertainty, last.nanos <= UInt64(Int64.max)-last.uncertainty-UInt64(last.count)*62_500 else {
             throw AudioPrivacyIntervalError.conflict
         }
-        try PipelineSQL.execute(db, """
-            CREATE TABLE IF NOT EXISTS retrace_registered_audio_clock(path TEXT PRIMARY KEY,boot TEXT NOT NULL,
-                lo INTEGER NOT NULL,hi INTEGER NOT NULL,sha TEXT NOT NULL) WITHOUT ROWID
-            """)
-        try PipelineSQL.execute(db, "CREATE INDEX IF NOT EXISTS retrace_audio_clock_lookup ON retrace_registered_audio_clock(boot,lo,hi)")
+        try installRegisteredClockStorage(db)
         let values: [PipelineSQL.Value] = [.text(path), .text(map.boot.uuidString), .integer(Int64(first.nanos-first.uncertainty)),
             .integer(Int64(last.nanos+last.uncertainty+UInt64(last.count)*62_500)), .text(digest)]
         try PipelineSQL.execute(db,"INSERT OR IGNORE INTO retrace_registered_audio_clock VALUES(?,?,?,?,?)", values)

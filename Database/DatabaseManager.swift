@@ -142,6 +142,12 @@ public actor DatabaseManager: DatabaseProtocol {
         try await migrationRunner.runMigrations()
         Log.debug("[DatabaseManager] Migrations complete", category: .database)
 
+        // Provision the recovery support tables before opening readers. The
+        // legacy audio privacy statement must invalidate on privacy schema changes.
+        guard let writer = db else { throw DatabaseError.connectionFailed(underlying: "Database closed during setup") }
+        try AudioTranscriptionQueries.installRecoveryRecordingReceipts(writer)
+        try AudioPrivacySQL.installRegisteredClockStorage(writer)
+
         // Offset AUTOINCREMENT to avoid collision with Rewind's frozen data
         Log.debug("[DatabaseManager] Setting AUTOINCREMENT offset...", category: .database)
         try await offsetAutoincrementFromRewind()

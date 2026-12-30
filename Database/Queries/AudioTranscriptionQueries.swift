@@ -1137,6 +1137,24 @@ public actor AudioTranscriptionQueries {
         return rawID
     }
 
+    /// A missing private journal is not proof of recovery. This bounded
+    /// status-index lookup provides only a health bit, never words or paths.
+    package func hasOutstandingRecoveryRegistration() throws -> Bool {
+        try PipelineSQL.integers(db, """
+            SELECT EXISTS(SELECT 1 FROM main.audio_captures WHERE transcript_status='awaiting_media')
+            """) == [1]
+    }
+
+    static func installRecoveryRecordingReceipts(_ db: OpaquePointer) throws {
+        // Deliberately retain no source metadata, and do not cascade row retirement
+        // into receipt removal. The recording database allocates non-reused row IDs.
+        try PipelineSQL.execute(db, """
+            CREATE TABLE IF NOT EXISTS main.retrace_recovery_recording(
+                id TEXT PRIMARY KEY, commitment TEXT NOT NULL, raw_id INTEGER NOT NULL UNIQUE
+            ) WITHOUT ROWID
+            """)
+    }
+
     /// Register one verified fallback recording. A committed receipt survives
     /// completion and deletion. Mapped audio can wait for its media manifest.
     public func commitRecoveryRecording(_ recording: RecoveryRecording, awaitingManifest: Bool = false) async throws -> Int64? {
@@ -1193,13 +1211,7 @@ public actor AudioTranscriptionQueries {
         }
         defer { if sqlite3_get_autocommit(db) == 0 { try? executeStatement("ROLLBACK") } }
 
-        // Deliberately retain no source metadata, and do not cascade row retirement
-        // into receipt removal. The recording database allocates non-reused row IDs.
-        try PipelineSQL.execute(db, """
-            CREATE TABLE IF NOT EXISTS main.retrace_recovery_recording(
-                id TEXT PRIMARY KEY, commitment TEXT NOT NULL, raw_id INTEGER NOT NULL UNIQUE
-            ) WITHOUT ROWID
-            """)
+        try Self.installRecoveryRecordingReceipts(db)
         let id = PipelineSQL.Value.text(recording.id.uuidString)
         let receipt = try PipelineSQL.query(db, """
             SELECT commitment,raw_id FROM main.retrace_recovery_recording WHERE id=?

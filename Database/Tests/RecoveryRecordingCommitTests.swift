@@ -138,6 +138,29 @@ final class RecoveryRecordingCommitTests: XCTestCase {
         XCTAssertNil(retired)
     }
 
+    func testFirstRecoveryCommitPreservesPreparedPrivacyRead() async throws {
+        let retainedID = try await queries.insertRawBatch(startTime: click.addingTimeInterval(-2), endTime: click,
+            source: .microphone, audioPath: "audio/batch_prior.m4a", audioSize: 100)
+        let reader = try await database.makeRecallReadConnection()
+        let readDB = try XCTUnwrap(reader.getConnection())
+        let statement = try NativeAudioPrivacyRead.prepare(readDB, sql: "SELECT id FROM audio_captures WHERE id=?")
+        defer { reader.finalize(statement) }
+        XCTAssertEqual(sqlite3_bind_int64(statement, 1, retainedID), SQLITE_OK)
+
+        let rawID = try await queries.commitRecoveryRecording(makeRecording())
+        XCTAssertNotNil(rawID)
+
+        // The first step is intentionally ordered after the independent writer's
+        // first recovery commit. Legacy preparation must still fail on an actual
+        // privacy schema change, as covered in AudioPrivacyIntervalTests.
+        let result = sqlite3_step(statement)
+        XCTAssertEqual(result, SQLITE_ROW, "Recovery registration must preserve a prepared audio read")
+        if result == SQLITE_ROW {
+            XCTAssertEqual(sqlite3_column_int64(statement, 0), retainedID)
+            XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
+        }
+    }
+
     func testHeldWriterReleasesBeforeRecoveryCommit() async throws {
         var handle: OpaquePointer?
         let opened = sqlite3_open_v2(databasePath, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
@@ -151,7 +174,7 @@ final class RecoveryRecordingCommitTests: XCTestCase {
         let attempt = Task { try await queries.commitRecoveryRecording(recording) }
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(try PipelineSQL.integers(writer, "SELECT COUNT(*) FROM audio_captures"), [0])
-        XCTAssertEqual(try PipelineSQL.integers(writer, "SELECT COUNT(*) FROM sqlite_schema WHERE name='retrace_recovery_recording'"), [0])
+        XCTAssertEqual(try PipelineSQL.integers(writer, "SELECT COUNT(*) FROM retrace_recovery_recording"), [0])
         try PipelineSQL.execute(writer, "ROLLBACK")
         let committed = try await attempt.value
         let rawID = try XCTUnwrap(committed)
@@ -177,9 +200,8 @@ final class RecoveryRecordingCommitTests: XCTestCase {
         } catch DatabaseError.queryExecutionFailed {}
         XCTAssertEqual(sqlite3_get_autocommit(connection), 1)
         XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT id FROM audio_captures"), [])
-        XCTAssertEqual(try PipelineSQL.integers(connection, """
-            SELECT count(*) FROM sqlite_schema WHERE name IN ('retrace_recovery_recording','retrace_registered_audio_clock')
-            """), [0])
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT count(*) FROM retrace_recovery_recording"), [0])
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT count(*) FROM retrace_registered_audio_clock"), [0])
         try PipelineSQL.execute(connection, "DROP TRIGGER recovery_veto")
         let retry = try await queries.commitRecoveryRecording(recording)
         let rawID = try XCTUnwrap(retry)
