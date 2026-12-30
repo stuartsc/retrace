@@ -61,7 +61,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
     private let lock = NSLock()
     private let key = SymmetricKey(size: .bits256)
     private var byPath = [String: Recording]()
-    private var order = [String]()
+    private var pathsByTrack = [AudioSource: [String]]()
 
     public init() {}
 
@@ -125,7 +125,8 @@ public final class ConversationAudioLineage: @unchecked Sendable {
     }
 
     public func register(_ manifest: AudioMediaManifest, rawID: Int64) {
-        guard rawID > 0, manifest.source.isNativeCaptureTrack, manifest.sourceRanges.count == 1,
+        let source = manifest.source
+        guard rawID > 0, source.isNativeCaptureTrack, manifest.sourceRanges.count == 1,
               let slice = manifest.sourceRanges.first, slice.batchStartSample == 0, slice.source.isValid,
               slice.source.sampleCount == manifest.frameCount, slice.source.sampleRate == manifest.sampleRate else { return }
         lock.withLock {
@@ -133,8 +134,11 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                 if prior.rawID != rawID || prior.manifest != manifest { byPath[manifest.relativePath]?.conflicted = true }
                 return
             }
-            if order.count == 128 { byPath.removeValue(forKey: order.removeFirst()) }
-            order.append(manifest.relativePath)
+            if pathsByTrack[source, default: []].count == 128 {
+                let oldest = pathsByTrack[source, default: []].removeFirst()
+                byPath.removeValue(forKey: oldest)
+            }
+            pathsByTrack[source, default: []].append(manifest.relativePath)
             byPath[manifest.relativePath] = Recording(rawID: rawID, manifest: manifest, identity: slice.source)
         }
     }

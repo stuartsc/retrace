@@ -53,8 +53,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
             sha256: String(repeating: "0", count: 64), frameCount: 32_000, sourceRanges: [])
         let start = Date(timeIntervalSince1970: 100)
         let current = OSAllocatedUnfairLock(initialState: true)
-        func remember(_ id: Int64, waiting: Bool = false) {
-            let media = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: manifest, privacyFence: permit,
+        func remember(_ id: Int64, waiting: Bool = false, audio: AudioMediaManifest? = nil) {
+            let media = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: audio ?? manifest, privacyFence: permit,
                 isCurrent: { current.withLock { $0 } })
             cache.remember(media: media, start: start, saved: saved,
                 windows: Array(repeating: Int64(0)..<32_000, count: 7),
@@ -118,11 +118,24 @@ final class WindowedExcerptAudioTests: XCTestCase {
         current.withLock { $0 = true }
         clock.withLock { $0 = $0.advanced(by: .seconds(899)) }
         XCTAssertTrue(matches())
+        let systemAudio = AudioMediaManifest(nativeStoreID: manifest.nativeStoreID, source: .system,
+            relativePath: "audio/system.m4a", sha256: manifest.sha256, frameCount: 32_000, sourceRanges: [])
+        for id in 201...328 { remember(Int64(id), audio: systemAudio) }
+        let legacyAudio = AudioMediaManifest(nativeStoreID: manifest.nativeStoreID, source: .zoom,
+            relativePath: "audio/legacy.m4a", sha256: manifest.sha256, frameCount: 32_000, sourceRanges: [])
+        remember(400, audio: legacyAudio)
+        XCTAssertFalse(matches(400, audio: legacyAudio))
+        XCTAssertTrue(matches())
+        XCTAssertTrue(matches(328, audio: systemAudio))
         for id in 2...129 { remember(Int64(id)) }
         XCTAssertFalse(matches())
         XCTAssertTrue(matches(129))
-        clock.withLock { $0 = $0.advanced(by: .seconds(900)) }
+        XCTAssertTrue(matches(328, audio: systemAudio))
+        remember(129, audio: systemAudio)
         XCTAssertFalse(matches(129))
+        XCTAssertTrue(matches(129, audio: systemAudio))
+        clock.withLock { $0 = $0.advanced(by: .seconds(900)) }
+        XCTAssertFalse(matches(129, audio: systemAudio))
         remember(1)
         XCTAssertTrue(matches())
         permit.invalidate()
@@ -348,7 +361,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
 
     func testAutomaticContextRequiresIndependentAgreementAndTimingForFinalWordCorrection() async throws {
         enum Scenario: CaseIterable {
-            case aligned, differentOccurrence, differentQualityWords, missingCorrectionTiming, changedPrivacy
+            case aligned, interleavedNativeTracks, differentOccurrence, differentQualityWords, missingCorrectionTiming
+            case changedPrivacy
             case straddlesTwoWords, hintContainsReplacement, movedWithinWindow, gapOutsideEarlierWords
             case weakQuality, qualityOutsideInput, missingAdjacentTiming
         }
@@ -403,6 +417,13 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let beforeQuality = try await store.queries.getContextEntry(id: recording.rawBatchID)
             XCTAssertEqual(beforeQuality?.text, saved, "\(scenario)")
             XCTAssertEqual(beforeQuality?.transcriptStatus, "needs_review", "\(scenario)")
+
+            if scenario == .interleavedNativeTracks {
+                try store.fillRecentTrackWindows(agreement: privacy.readingAgreement, fence: privacy.permit(),
+                    after: recording.rawBatchID, digest: manifest.sha256)
+                XCTAssertEqual(store.queries.excerptWindows(rowID: recording.rawBatchID, manifest: manifest, saved: saved),
+                               expectedWindows)
+            }
 
             let mediaReader = AudioRefinementMediaReader(agreement: privacy.readingAgreement,
                 privacyPermit: { try privacy.permit() }) { path, source in
@@ -474,7 +495,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             }
             let contextInputs = await contextModel.inputs
             XCTAssertEqual(contextInputs, [expectedPCM], "\(scenario)")
-            let accepted = scenario == .aligned || scenario == .movedWithinWindow
+            let accepted = scenario == .aligned || scenario == .interleavedNativeTracks || scenario == .movedWithinWindow
             XCTAssertEqual(third.attemptedCount, 1, "\(scenario)")
             XCTAssertEqual(third.refinedCount, accepted ? 1 : 0, "\(scenario)")
             XCTAssertEqual(third.keptCount, accepted ? 0 : 1, "\(scenario)")
@@ -1294,6 +1315,39 @@ final class WindowedExcerptAudioTests: XCTestCase {
         func read(_ selection: WindowedExcerptAudioSelection, storeID: UUID? = nil) async throws -> Data {
             try await WindowedExcerptAudio.read(selection, storeID: storeID ?? self.storeID,
                 queries: queries, markers: markers, media: media)
+        }
+
+        // Exercise the normal cache registrations without encoding 180 unrelated recordings.
+        func fillRecentTrackWindows(agreement: ExcerptReadingAgreement, fence: NativeMutationFence,
+                                    after rawID: Int64, digest: String) throws {
+            let systemContinuity = UUID()
+            let format = try XCTUnwrap(OriginalZeroPCMFormat(sampleRate: 16_000, channels: 1))
+            let frameCount: Int64 = 240_000
+            let windows = Array(repeating: Int64(0)..<frameCount, count: 7)
+            let reading = DetailedTranscriptionResult(text: "The worker packed the green jackets carefully",
+                words: [], language: "en", whisperArchitecture: .small)
+            for offset in 1...90 {
+                let start = origin.addingTimeInterval(Double(offset * 10))
+                for source in [AudioSource.microphone, .system] {
+                    let id = rawID + Int64(offset * 2) - (source == .microphone ? 1 : 0)
+                    let identity = LiveAudioSampleIdentity(recordingGeneration: generation,
+                        continuityID: source == .microphone ? continuity : systemContinuity,
+                        startSample: Int64(offset * 160_000), sampleCount: frameCount,
+                        sampleRate: 16_000, approximateOrigin: origin)
+                    let silent = source == .system && offset.isMultiple(of: 10)
+                    let manifest = AudioMediaManifest(nativeStoreID: storeID, source: source,
+                        relativePath: "audio/later_\(id).m4a", sha256: digest, frameCount: frameCount,
+                        sourceRanges: [.init(source: identity, batchStartSample: 0)],
+                        originalZeroCoverage: silent ? .init(track: source, samples: identity, originalFormat: format) : nil)
+                    lineage.register(manifest, rawID: id)
+                    if !silent {
+                        let media = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: manifest, privacyFence: fence,
+                            isCurrent: { true })
+                        agreement.remember(media: media, start: start, saved: "The worker packed the green blankets carefully",
+                            windows: windows, reading: reading)
+                    }
+                }
+            }
         }
 
         func close() async throws {

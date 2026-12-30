@@ -66,7 +66,8 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
     /// Only called after committing the exact retained row, before notifying readers.
     func remember(media: UntranscribedBatch.VerifiedMedia, start: Date, saved: String,
                   windows: [Range<Int64>], reading: DetailedTranscriptionResult, waiting: Bool = false) {
-        guard reading.whisperArchitecture == .small, reading.language == "en",
+        let source = media.manifest.source
+        guard source.isNativeCaptureTrack, reading.whisperArchitecture == .small, reading.language == "en",
               (6...256).contains(windows.count), media.manifest.sampleRate == 16_000,
               windows.allSatisfy({ !$0.isEmpty && $0.lowerBound >= 0 && $0.upperBound <= media.manifest.frameCount }),
               media.manifest.sourceRanges.count <= 1024, let fence = media.privacyFence,
@@ -77,7 +78,10 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         try? fence.withAdmission {
             lock.withLock {
                 recent = recent.filter { $0.value.expires > time }
-                if recent.count >= 128, let oldest = recent.min(by: { $0.value.expires < $1.value.expires }) {
+                // Keep row identity unique across tracks while budgeting each native track independently.
+                recent[media.rowID] = nil
+                let track = recent.lazy.filter { $0.value.media.manifest.source == source }
+                if track.count >= 128, let oldest = track.min(by: { $0.value.expires < $1.value.expires }) {
                     recent[oldest.key] = nil
                 }
                 recent[media.rowID] = Evidence(expires: time.advanced(by: .seconds(900)), start: start,
