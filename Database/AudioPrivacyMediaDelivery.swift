@@ -7,6 +7,9 @@ public struct AudioPrivacyPlaybackSpan: Sendable {
     public let path: String
     public let digest: String
     public let frames: Int64
+    /// 16 kHz offsets within the verified replacement. A raw row covers
+    /// the full file, while each later sentence owns only its saved span.
+    public let playbackFrames: Range<Int64>
 }
 
 public struct AudioPrivacyMediaWork: Sendable {
@@ -183,17 +186,40 @@ extension DatabaseManager {
             guard lowerMS < upperMS else { throw AudioPrivacyIntervalError.conflict }
             let prior = try PipelineSQL.integers(db, "SELECT row_id FROM retrace_audio_erasure_playback WHERE interval_id=? AND old_path=?",
                                                  [.text(id.uuidString),.text(original.relativePath)])
-            if prior.isEmpty {
+            let rawID: Int64
+            if let existing = prior.first {
+                rawID = existing
+            } else {
                 let blank = replacement.originalZeroCoverage?.covers(track: replacement.source, frames: replacement.frameCount, ranges: replacement.sourceRanges) == true
                 try PipelineSQL.execute(db, """
                     INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcription_pass,pipeline_version,transcript_status,audio_variant,quality_flags)
                     VALUES('',?,?,?,?,1,?,?,'raw',nullif(?,''))
                     """,[.integer(lowerMS),.integer(upperMS),.text(original.source.rawValue),.text(replacement.relativePath),.integer(Int64(CURRENT_PIPELINE_VERSION)),
                          .text(blank ? "transcribed" : "pending"),.text(blank ? AudioPreparationMetadata.verifiedBlank : "")])
-                let rowID = sqlite3_last_insert_rowid(db)
+                rawID = sqlite3_last_insert_rowid(db)
                 try PipelineSQL.execute(db,"INSERT INTO retrace_audio_erasure_playback VALUES(?,?,?,?,?,?)",
-                                        [.integer(rowID),.text(id.uuidString),.text(original.relativePath),.text(replacement.relativePath),
+                                        [.integer(rawID),.text(id.uuidString),.text(original.relativePath),.text(replacement.relativePath),
                                          .text(replacement.sha256),.integer(replacement.frameCount)])
+            }
+            guard replacement.hasRecoveryPCMOrigin == original.hasRecoveryPCMOrigin else {
+                throw AudioPrivacyIntervalError.conflict
+            }
+            if replacement.hasRecoveryPCMOrigin {
+                let folder = (original.relativePath as NSString).deletingLastPathComponent
+                let expected = folder + "/" + replacement.id.uuidString.lowercased() + ".m4a"
+                guard replacement.relativePath == expected, RecoveryReviewSources.isSuccessorPath(expected),
+                      try PipelineSQL.integers(db, """
+                        SELECT EXISTS(SELECT 1 FROM main.retrace_audio_erasure_playback
+                            WHERE row_id=? AND interval_id=? AND old_path=? AND new_path=? AND sha=? AND frames=?)
+                        """, [.integer(rawID), .text(id.uuidString), .text(original.relativePath),
+                              .text(expected), .text(replacement.sha256), .integer(replacement.frameCount)]) == [1] else {
+                    throw AudioPrivacyIntervalError.conflict
+                }
+                guard try RecallSQL.nativeStore(db) == original.nativeStoreID else {
+                    throw AudioPrivacyIntervalError.conflict
+                }
+                try RecoveryReviewSources.record(db, path: expected, rawID: rawID, start: lowerMS,
+                    source: replacement.source, digest: replacement.sha256, isSuccessor: true)
             }
         }
         try PipelineSQL.execute(db, """
@@ -203,6 +229,7 @@ extension DatabaseManager {
         """, [.text(original.sha256),.text(result[0]),.text(result[1]),.text(id.uuidString),.text(work.original),
               .text(work.newID.uuidString),.text(original.sha256),.text(result[0]),.text(result[1])])
         guard sqlite3_changes(db)==1 else { throw AudioPrivacyIntervalError.conflict }
+        if original.hasRecoveryPCMOrigin { try RecoveryReviewSources.retire(db, path: original.relativePath) }
     }
 
     /// File removal holds BEGIN IMMEDIATE. The unlink callback verifies the old inode and bytes. Retrying
@@ -289,16 +316,45 @@ extension DatabaseManager {
     public func privacyPlaybackSpan(rowID: Int64, path: String) throws -> AudioPrivacyPlaybackSpan? {
         guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
         guard try PipelineSQL.integers(db, "SELECT count(*) FROM sqlite_schema WHERE name='retrace_audio_erasure_playback'") == [1] else { return nil }
+        let sentences = try RecoveryReviewSources.installed(db) ? """
+            UNION ALL
+            SELECT r.sha, r.frames, m.start_time, a.start_time, a.end_time
+            FROM audio_captures a
+            JOIN retrace_recovery_review_sources m ON m.path=a.batch_audio_path AND m.source=a.source
+            JOIN retrace_audio_erasure_playback r ON r.row_id=m.raw_id AND r.new_path=m.path AND r.sha=m.digest
+            WHERE a.id=?1 AND a.audio_path=?2 AND a.batch_audio_path=?2 AND m.is_successor=1
+              AND a.id != r.row_id AND a.transcription_pass >= 1
+            """ : ""
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: """
-            SELECT r.sha,r.frames FROM audio_captures a JOIN retrace_audio_erasure_playback r ON a.id=r.row_id AND a.audio_path=r.new_path
-            WHERE a.id=? AND r.new_path=?
+            SELECT r.sha, r.frames, NULL, NULL, NULL
+            FROM audio_captures a JOIN retrace_audio_erasure_playback r ON a.id=r.row_id AND a.audio_path=r.new_path
+            WHERE a.id=?1 AND r.new_path=?2
+            \(sentences)
             """)
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt,1,rowID)
-        sqlite3_bind_text(stmt,2,path,-1,unsafeBitCast(-1,to:sqlite3_destructor_type.self))
+        guard sqlite3_bind_int64(stmt, 1, rowID) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 2, path, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK
+        else { throw AudioPrivacyIntervalError.unavailable }
         switch sqlite3_step(stmt) {
         case SQLITE_DONE: return nil
-        case SQLITE_ROW: return .init(rowID: rowID,path: path,digest: String(cString: sqlite3_column_text(stmt,0)),frames: sqlite3_column_int64(stmt,1))
+        case SQLITE_ROW:
+            let frames = sqlite3_column_int64(stmt, 1)
+            guard frames > 0, let sha = sqlite3_column_text(stmt, 0) else { return nil }
+            var range: Range<Int64> = 0..<frames
+            if sqlite3_column_type(stmt, 2) != SQLITE_NULL {
+                let origin = sqlite3_column_int64(stmt, 2)
+                let lower = sqlite3_column_int64(stmt, 3).subtractingReportingOverflow(origin)
+                let upper = sqlite3_column_int64(stmt, 4).subtractingReportingOverflow(origin)
+                // Saved sentence clocks are integer milliseconds. Do not
+                // shift a bad anchor into range or substitute the whole file.
+                guard !lower.overflow, !upper.overflow,
+                      lower.partialValue >= 0, upper.partialValue > lower.partialValue,
+                      upper.partialValue <= Int64.max / 16,
+                      upper.partialValue <= (frames - 1) / 16 + 1,
+                      lower.partialValue * 16 < frames else { return nil }
+                range = lower.partialValue * 16..<min(frames, upper.partialValue * 16)
+            }
+            return .init(rowID: rowID, path: path, digest: String(cString: sha), frames: frames, playbackFrames: range)
         default: throw AudioPrivacyIntervalError.unavailable
         }
     }

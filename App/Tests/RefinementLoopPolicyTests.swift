@@ -216,6 +216,25 @@ final class RefinementLoopPolicyTests: XCTestCase {
         XCTAssertEqual(actual, expected, file: file, line: line)
     }
 
+    func testCompanionStateKeepsRecoveryOnThisMacWithoutTakingOverOtherAudio() throws {
+        func manifest(_ name: String, successor: Bool = false) -> AudioMediaManifest {
+            .init(nativeStoreID: UUID(), relativePath: "audio/2026/12/31/" + name, sha256: String(repeating: "b", count: 64),
+                  frameCount: 240_000, sourceRanges: [], recoveryPCMSuccessor: successor)
+        }
+        let recorded = manifest("batch_1800000000000_microphone_12345678-1234-1234-1234-123456789abc_recovery.wav")
+        let registered = manifest("batch_1800000000000_microphone_A3_11111111.m4a")
+        let successor = manifest("12345678-1234-1234-1234-123456789abc.m4a", successor: true)
+        let ordinaryReplacement = manifest("12345678-1234-1234-1234-123456789abc.m4a")
+        for route in [LocalReviewRoute.standalone, .recoveryOnly] {
+            XCTAssertTrue(route.allows(recorded))
+            XCTAssertTrue(route.allows(successor))
+            let standalone = route == .standalone
+            XCTAssertEqual(route.allows(registered), standalone)
+            XCTAssertEqual(route.allows(ordinaryReplacement), standalone)
+            XCTAssertEqual(route.allows(manifest("foreign_recovery.wav")), standalone)
+        }
+    }
+
     func testAutomaticLocalRefinementLoopIsEnabledByDefault() {
         XCTAssertTrue(AppCoordinator.shouldStartAutomaticRefinementLoop(
             defaultsValue: nil,

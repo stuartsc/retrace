@@ -81,6 +81,10 @@ public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioRev
             includeActivityRows: includeActivityRows)
     }
 
+    func hasRecoveryRecordingsForReview() async throws -> Bool {
+        try await automaticRead { try await $0.hasRecoveryRecordingsForReview() }
+    }
+
     /// Automatic refinement uses a separate instance so it never queues behind
     /// transcript browsing or the canonical writer's connection mutex.
     public func selectAutomaticRefinement(inputPass: Int, scope: AudioTranscriptionQueries.AutomaticRefinementScope,

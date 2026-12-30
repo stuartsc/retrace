@@ -29,15 +29,25 @@ public struct AudioRefinementMediaReader: Sendable {
             (manifest, bytes) = try await read(path, source)
         } catch AudioRefinementMediaError.missingManifest(let fence) {
             guard SavedAACVersion(file) == version else { throw AudioRefinementMediaError.changed }
-            guard let legacy else { throw AudioRefinementMediaError.missingManifest(fence) }
+            guard !AudioTranscriptionQueries.automaticRecoveryOnly, let legacy else {
+                throw AudioRefinementMediaError.missingManifest(fence)
+            }
             let audio = try await decodeLegacy(path: path, source: source, version: version, legacy: legacy, fence: fence)
             return (audio, fence, nil)
         }
         guard manifest.relativePath == path, manifest.source == source, manifest.sampleRate == 16_000,
+              !AudioTranscriptionQueries.automaticRecoveryOnly || manifest.hasRecoveryPCMOrigin,
               SavedAACVersion(file) == version else {
             throw AudioRefinementMediaError.changed
         }
-        let audio = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: manifest.frameCount)
+        let audio: AudioFileDecoder.DecodedAudio
+        if AudioRecoveryPath.isRecording(path) {
+            audio = try AudioFileDecoder.decodeRecoveryPCM(bytes, expectedFrames: manifest.frameCount)
+        } else if manifest.hasRecoveryPCMOrigin {
+            audio = try AudioFileDecoder.decodeVerifiedALAC(bytes, expectedFrames: manifest.frameCount)
+        } else {
+            audio = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: manifest.frameCount)
+        }
         try BackgroundProcessingContext.checkCancellation()
         return (audio, nil, manifest)
     }
@@ -243,6 +253,7 @@ struct AutomaticRefinementProgression {
     private var scanTurns = 0
     private var cooldown: [String: ContinuousClock.Instant] = [:]
     private var selectionIncomplete = false
+    private var recoveryOnly = false
 
     var before: Candidate? { scanTurns >= 3 ? nil : cursor }
 
@@ -265,6 +276,13 @@ struct AutomaticRefinementProgression {
     mutating func selectForReview(inputPass: Int, scope: AudioTranscriptionQueries.AutomaticRefinementScope,
                                   freshOnly: Bool, requireNearbyContext: Bool,
                                   component: String, reader: AutomaticAudioReviewReader) async throws -> Candidate? {
+        // A cursor on the narrower queue can cross unexamined ordinary audio.
+        // Discard it when the companion configuration changes or a manual
+        // request temporarily opens the full set.
+        if recoveryOnly != AudioTranscriptionQueries.automaticRecoveryOnly {
+            self = Self()
+            recoveryOnly = AudioTranscriptionQueries.automaticRecoveryOnly
+        }
         // An explicit review may follow a few screened pages in one turn.
         // Leave the cursor for the next request when its bounded scan ends.
         let explicit = BackgroundProcessingContext.explicitRequest

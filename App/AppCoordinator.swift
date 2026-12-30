@@ -1160,8 +1160,8 @@ public actor AppCoordinator {
         // AudioProcessingManager preserves them across natural stream drains.
         let voiceMarkers = try? await services.voiceMarkers()
         _ = try? await companion()
-        await services.audioProcessing.setStandaloneExcerptReviewAvailability { [weak self] in
-            await self?.standaloneExcerptReviewAvailability() ?? .unavailable
+        await services.audioProcessing.setStandaloneExcerptReviewAvailability { [weak self] manifest in
+            await self?.standaloneExcerptReviewAvailability(for: manifest) ?? .unavailable
         }
         guard !commandAccessClosed, masterCaptureRequested, audioTask == nil else { throw AudioSessionError.closed }
         try await services.audioCapture.startCapture(config: config)
@@ -1651,19 +1651,20 @@ public actor AppCoordinator {
         Log.info("Capture pipeline started successfully", category: .app)
     }
 
-    private func standaloneExcerptReviewAvailability() async -> StandaloneExcerptReviewAvailability {
+    private func standaloneExcerptReviewAvailability(for manifest: AudioMediaManifest) async -> StandaloneExcerptReviewAvailability {
         guard masterCaptureRequested, !commandAccessClosed,
               let loop = refinementLoopTask, !loop.isCancelled,
-              await Self.standaloneAudioReviewManagers(services: services) != nil else { return .unavailable }
+              let authority = await services.localReviewAuthority(), authority.route.allows(manifest),
+              await Self.localAudioReviewManagers(services: services) != nil else { return .unavailable }
         let ready = await services.hasRecentStandaloneQualityResult()
-        guard await services.usesStandaloneAudioReview(), masterCaptureRequested, !commandAccessClosed,
+        guard await services.localReviewAuthority() === authority, masterCaptureRequested, !commandAccessClosed,
               !loop.isCancelled, Self.shouldStartAutomaticRefinementLoop() else { return .unavailable }
         return ready ? .ready : .warming
     }
 
-    private static func standaloneAudioReviewManagers(services: ServiceContainer) async
+    private static func localAudioReviewManagers(services: ServiceContainer) async
         -> (quality: AudioRefinementManager, context: AudioContextualRefinementManager)? {
-        guard shouldStartAutomaticRefinementLoop(), await services.usesStandaloneAudioReview(),
+        guard shouldStartAutomaticRefinementLoop(),
               let quality = await services.audioRefinement,
               let context = await services.audioContextualRefinement else { return nil }
         return (quality, context)
@@ -1672,13 +1673,31 @@ public actor AppCoordinator {
     private static func runLocalAudioRefinement(services: ServiceContainer) async {
         let governor = await services.backgroundProcessing
         var priority = AudioReviewPriority()
+        var recoveryCursor: Int64? = 0
+        var reportedRetry = false
         while !Task.isCancelled {
             var interval = localRefinementInterval
-            if let managers = await standaloneAudioReviewManagers(services: services) {
-                interval = await runLocalAudioRefinementTurn(priority: &priority, governor: governor,
-                    quality: managers.quality, context: managers.context) {
-                    guard shouldStartAutomaticRefinementLoop() else { return false }
-                    return await services.usesStandaloneAudioReview()
+            if let cursor = recoveryCursor, shouldStartAutomaticRefinementLoop() {
+                do {
+                    recoveryCursor = try await services.reconcileRecoveryReviewPage(afterRawID: cursor)
+                    reportedRetry = false
+                } catch is CancellationError {
+                    if Task.isCancelled { return }
+                } catch {
+                    if !reportedRetry {
+                        Log.warning("Older recovery recordings will be checked again on the next review turn", category: .app)
+                        reportedRetry = true
+                    }
+                }
+            }
+            if shouldStartAutomaticRefinementLoop(), let authority = await services.localReviewAuthority() {
+                let eligible = authority.route == .standalone ? true : await services.hasRecoveryRecordingsForReview(authority)
+                if eligible, let managers = await localAudioReviewManagers(services: services) {
+                    interval = await runLocalAudioRefinementTurn(priority: &priority, governor: governor,
+                        quality: managers.quality, context: managers.context, authority: authority) {
+                        guard shouldStartAutomaticRefinementLoop() else { return false }
+                        return await services.localReviewAuthority() === authority
+                    }
                 }
             }
             do { try await Task.sleep(for: interval) } catch { return }
@@ -1693,37 +1712,44 @@ public actor AppCoordinator {
         quality: AudioRefinementManager,
         context: AudioContextualRefinementManager,
         now: @Sendable () -> Date = { Date() },
+        authority: LocalReviewAuthority,
         stillEnabled: @Sendable () async -> Bool
     ) async -> Duration {
-        guard let permit = try? await governor.acquire(.localAudioRefinement) else { return localRefinementInterval }
+        guard let permit = try? await authority.acquire(from: governor) else { return localRefinementInterval }
         await withTaskCancellationHandler {
             await BackgroundProcessingContext.$permit.withValue(permit) {
+                guard authority.begin(permit) else { return }
+                defer { authority.finish(permit) }
                 // A queued turn may outlive the setting or the local worker's ownership.
                 guard !Task.isCancelled, !permit.cancellation.isCancelled, await stillEnabled(),
                       !Task.isCancelled, !permit.cancellation.isCancelled else { return }
                 let recentSince = now().addingTimeInterval(-recentSpeechWindow)
                 let recentOnly = await governor.reviewIsRecentOnly(permit)
-                await priority.runTurn(recentOnly: recentOnly) { lane in
-                    let bounds = lane.bounds(recentSince: recentSince)
-                    let fresh = bounds.before == nil
-                    let attempted: Bool
-                    let committed: Bool
-                    switch lane {
-                    case .recentQuality, .missedQuality, .historicalQuality:
-                        let result = await quality.processAllPendingRefinements(maxBatches: 1,
-                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
-                        attempted = result.attemptedCount > 0
-                        committed = result.refinedCount > 0 || result.keptCount > 0
-                    case .recentContext, .missedContext, .historicalContext:
-                        let lowPowerGrant = await governor.idleLowPowerContextPermitID(permit)
-                        let result = await context.processAllPendingRefinements(maxBatches: 1,
-                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
-                            idleLowPowerPermitID: lowPowerGrant)
-                        attempted = result.attemptedCount > 0
-                        committed = result.refinedCount > 0 || result.keptCount > 0
+                await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(authority.admission) {
+                    await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(authority.route == .recoveryOnly) {
+                        await priority.runTurn(recentOnly: recentOnly) { lane in
+                            let bounds = lane.bounds(recentSince: recentSince)
+                            let fresh = bounds.before == nil
+                            let attempted: Bool
+                            let committed: Bool
+                            switch lane {
+                            case .recentQuality, .missedQuality, .historicalQuality:
+                                let result = await quality.processAllPendingRefinements(maxBatches: 1,
+                                    recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
+                                attempted = result.attemptedCount > 0
+                                committed = result.refinedCount > 0 || result.keptCount > 0
+                            case .recentContext, .missedContext, .historicalContext:
+                                let lowPowerGrant = await governor.idleLowPowerContextPermitID(permit)
+                                let result = await context.processAllPendingRefinements(maxBatches: 1,
+                                    recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
+                                    idleLowPowerPermitID: lowPowerGrant)
+                                attempted = result.attemptedCount > 0
+                                committed = result.refinedCount > 0 || result.keptCount > 0
+                            }
+                            if committed && bounds.since != nil { await governor.noteRecentReviewCommitted(permit) }
+                            return attempted
+                        }
                     }
-                    if committed && bounds.since != nil { await governor.noteRecentReviewCommitted(permit) }
-                    return attempted
                 }
             }
         } onCancel: { permit.cancellation.cancel() }

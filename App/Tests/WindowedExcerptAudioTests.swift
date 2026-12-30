@@ -572,7 +572,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 let manager = AudioProcessingManager(transcriptionService: first, transcriptionQueries: store.queries,
                     audioWriter: AudioSegmentWriter(storageRoot: root), governor: LimitedQualityPermits(released: complete))
                 await manager.setWindowedQualityReader(qualityReader)
-                await manager.setStandaloneExcerptReviewAvailability { availability }
+                await manager.setStandaloneExcerptReviewAvailability { _ in availability }
                 let input = AsyncStream<CapturedAudio>.makeStream()
                 let worker = Task { await manager.startProcessing(audioStream: input.stream) }
                 await fulfillment(of: [complete], timeout: 5)
@@ -1044,7 +1044,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
                                                            markers: store.markers, media: store.media)
             })
-            await manager.setStandaloneExcerptReviewAvailability { .ready }
+            await manager.setStandaloneExcerptReviewAvailability { _ in .ready }
             let input = AsyncStream<CapturedAudio>.makeStream()
             let worker = Task { await manager.startProcessing(audioStream: input.stream) }
             await fulfillment(of: [completed], timeout: 5)
@@ -1214,7 +1214,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
                                                            markers: store.markers, media: store.media)
             })
-            await manager.setStandaloneExcerptReviewAvailability { .ready }
+            await manager.setStandaloneExcerptReviewAvailability { _ in .ready }
             let input = AsyncStream<CapturedAudio>.makeStream()
             let worker = Task { await manager.startProcessing(audioStream: input.stream) }
             await fulfillment(of: [completed], timeout: 5)
@@ -1477,7 +1477,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             try await WindowedExcerptAudio.readQuality(batch, storeID: initialStore.storeID, queries: initialStore.queries,
                                                        markers: initialStore.markers, media: initialStore.media)
         })
-        await manager.setStandaloneExcerptReviewAvailability { .ready }
+        await manager.setStandaloneExcerptReviewAvailability { _ in .ready }
         let input = AsyncStream<CapturedAudio>.makeStream()
         let worker = Task { await manager.startProcessing(audioStream: input.stream) }
         await fulfillment(of: [completed], timeout: 5)
@@ -1737,7 +1737,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
                                                        markers: store.markers, media: store.media)
         })
-        await manager.setStandaloneExcerptReviewAvailability { availability }
+        await manager.setStandaloneExcerptReviewAvailability { _ in availability }
         let input = AsyncStream<CapturedAudio>.makeStream()
         let worker = Task { await manager.startProcessing(audioStream: input.stream) }
         await fulfillment(of: [completed], timeout: 5)
@@ -1874,6 +1874,163 @@ final class WindowedExcerptAudioTests: XCTestCase {
         XCTAssertNil(after)
         try await services.shutdown()
     }
+
+    #if DEBUG
+    func testRegisteredWavePublishesNativeWordsWithoutAnyBacklogPermit() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try await Store(root)
+        let writer = AudioSegmentWriter(storageRoot: root)
+        await writer.simulateUnsupportedAACForTesting()
+        let never = expectation(description: "Native publication does not need a quality worker")
+        never.isInverted = true
+        let permits = LimitedQualityPermits(released: never, limit: 0)
+        let capture = AudioProcessingManager(transcriptionService: MockTranscriptionService(),
+            transcriptionQueries: store.queries, audioWriter: writer, governor: permits,
+            config: .init(maxBufferDuration: 3))
+        let installed = await capture.setPersistedBatchRegistration { try await store.media.register($0) }
+        XCTAssertTrue(installed)
+        let privacy = AudioPrivacyOutput()
+        await capture.setWindowedQualityReader(.init(privacyPermit: { try privacy.permit() }) { row in
+            guard let manifest = try await store.markers.audioManifest(relativePath: row.audioPath),
+                  try await store.queries.pendingRecoveryMediaMatches(row, manifest: manifest)
+            else { throw MarkerAudioMediaError.invalidMedia }
+            return (manifest, try await store.media.verifiedBytes(for: manifest))
+        })
+        let lane = NativeMutationFence()
+        let usesNative = await capture.setNativeFirstPassProvider { batch in
+            NativeFirstPassText(batch: batch, text: "Listening without a worker.").admitted(by: lane)
+        }
+        XCTAssertTrue(usesNative)
+        let samples = (0..<48_000).map { Int16(truncatingIfNeeded: $0 * 591) }
+        let packet = CapturedAudio(timestamp: store.origin, audioData: samples.withUnsafeBytes { Data($0) },
+            duration: 3, source: .microphone, sampleIdentity: .init(recordingGeneration: store.generation,
+                continuityID: store.continuity, startSample: 0, sampleCount: 48_000, sampleRate: 16_000,
+                approximateOrigin: store.origin))
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let work = Task { await capture.startProcessing(audioStream: input.stream) }
+        input.continuation.yield(packet)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while ContinuousClock.now < deadline {
+            if (try? await store.queries.getOldestRepairBatch()) != nil { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        input.continuation.finish()
+        await work.value
+        await fulfillment(of: [never], timeout: 0.02)
+        let saved = try await store.queries.searchTranscriptions(query: "Listening")
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertEqual(saved.first?.transcriptStatus, "needs_repair")
+        let repair = try await store.queries.getOldestRepairBatch()
+        XCTAssertTrue(repair?.requiresVerifiedRecoveryPCM == true)
+        try await store.close()
+    }
+
+    func testManualAndAutomaticFirstPassVerifyALACPrivacySurvivorAndSavePlayableSentence() async throws {
+        for route in Route.allCases {
+            let root = try temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let seed = try await Store(root)
+            let fixture = try await ConfirmedAudioBoundaryTests.makeRecoveryQualitySurvivor(root: root, database: seed.database)
+            try await seed.close()
+
+            let services = ServiceContainer(databasePath: root.appendingPathComponent("recordings.db").path,
+                storageConfig: .init(storageRootPath: root.path))
+            await services.setInitializationBoundaryForTesting(remainder: {})
+            try await services.initialize()
+            let database = await services.database
+            let adapter = DataAdapter(retraceConnection: try await database.makeRecallReadConnection(),
+                retraceConfig: .init(dateFormatter: nil, storageRoot: root.path, source: .native, cutoffDate: nil),
+                retraceImageExtractor: HEVCStorageExtractor(storageRoot: root.path), database: database)
+            try await adapter.initialize()
+            await services.installTranscriptCommandTestAdapter(adapter)
+            let connection = await database.getConnection()
+            let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+            let reader = await services.windowedQualityReader()
+            let manifest = fixture.manifest
+            let selected = try await queries.getOldestUntranscribedBatch()
+            let pending = try XCTUnwrap(selected)
+            XCTAssertEqual(pending.audioPath, manifest.relativePath)
+            XCTAssertEqual(pending.audioSize, 0)
+            XCTAssertTrue(pending.requiresVerifiedRecoveryMedia)
+            XCTAssertNil(pending.windowedExcerpt)
+
+            let file = root.appendingPathComponent(manifest.relativePath)
+            var substitute = fixture.bytes
+            XCTAssertEqual(substitute.subdata(in: 4..<8), Data("ftyp".utf8))
+            // Change only the container's minor version. The altered file remains
+            // a correctly shaped ALAC, with the same size, frames and PCM.
+            substitute[15] ^= 1
+            XCTAssertEqual(substitute.count, fixture.bytes.count)
+            XCTAssertNotEqual(MarkerAudioMediaService.hash(substitute), manifest.sha256)
+            XCTAssertEqual(try AudioFileDecoder.decodeVerifiedALAC(substitute, expectedFrames: manifest.frameCount).data,
+                           fixture.pcm)
+            try substitute.write(to: file, options: .atomic)
+            let rejected = QualityFixtureModel {}
+            await tryRecoveryFirstPass(route, root: root, queries: queries, reader: reader, model: rejected)
+            let rejectedInputs = await rejected.inputs
+            XCTAssertTrue(rejectedInputs.isEmpty)
+            let retained = try await queries.getContextEntry(id: pending.id)
+            XCTAssertEqual(retained?.transcriptStatus, "pending")
+            XCTAssertEqual(retained?.text, "")
+
+            try fixture.bytes.write(to: file, options: .atomic)
+            let timings = (0..<7).map { index in
+                let start = 0.5 + Double(index) * 0.125
+                return start..<(start + 0.125)
+            }
+            // Automatic preview requests text only. The manual reader
+            // requests timed words and should seek inside the same file.
+            let accepted = QualityFixtureModel(response: route == .manual ? .timed : .untimed, timing: timings) {}
+            await tryRecoveryFirstPass(route, root: root, queries: queries, reader: reader, model: accepted)
+            let acceptedInputs = await accepted.inputs
+            XCTAssertEqual(acceptedInputs.first, fixture.pcm)
+            XCTAssertEqual(acceptedInputs.first?.count, Int(manifest.frameCount) * 2)
+            let raw = try await queries.getContextEntry(id: pending.id)
+            XCTAssertNil(raw)
+            let records = try await queries.getContextBatchEntries(batchAudioPath: manifest.relativePath)
+            XCTAssertEqual(records.count, 1)
+            let sentence = try XCTUnwrap(records.first)
+            XCTAssertEqual(sentence.text, "We confirm the approved delivery for tomorrow.")
+            XCTAssertEqual(sentence.source, .microphone)
+            XCTAssertEqual(sentence.transcriptionPass, 1)
+
+            let span = try await database.privacyPlaybackSpan(rowID: sentence.id, path: manifest.relativePath)
+            let playback = try XCTUnwrap(span)
+            XCTAssertEqual(playback.path, manifest.relativePath)
+            XCTAssertEqual(playback.digest, manifest.sha256)
+            XCTAssertEqual(playback.frames, 48_000)
+            XCTAssertEqual(playback.playbackFrames, route == .manual ? 8_000..<22_000 : 0..<48_000)
+            let asset = AVURLAsset(url: file)
+            let (playable, duration) = try await asset.load(.isPlayable, .duration)
+            XCTAssertTrue(playable)
+            XCTAssertEqual(duration.seconds, 3, accuracy: 0.001)
+            XCTAssertLessThanOrEqual(Double(playback.playbackFrames.upperBound) / 16_000, duration.seconds)
+            try await services.shutdown()
+        }
+    }
+
+    private func tryRecoveryFirstPass(_ route: Route, root: URL, queries: AudioTranscriptionQueries,
+                                      reader: WindowedExcerptQualityReader, model: QualityFixtureModel) async {
+        let writer = AudioSegmentWriter(storageRoot: root)
+        if route == .manual {
+            let manager = AudioBackfillManager(transcriptionService: model, transcriptionQueries: queries,
+                audioWriter: writer, storageRoot: root, windowedQualityReader: reader)
+            _ = await manager.processAllPendingBatches(maxBatches: 1)
+        } else {
+            let released = expectation(description: "One automatic recovery first-pass attempt completes")
+            let governor = LimitedQualityPermits(released: released)
+            let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: queries,
+                audioWriter: writer, governor: governor)
+            await manager.setWindowedQualityReader(reader)
+            let input = AsyncStream<CapturedAudio>.makeStream()
+            let task = Task { await manager.startProcessing(audioStream: input.stream) }
+            await fulfillment(of: [released], timeout: 5)
+            input.continuation.finish()
+            await task.value
+        }
+    }
+    #endif
 
     private func quality(_ route: Route, change: Change) async throws {
         let root = try temporaryRoot()

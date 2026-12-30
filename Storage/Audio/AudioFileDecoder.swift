@@ -18,6 +18,12 @@ public enum AudioFileDecoder {
         return .init(data: pcm, sampleRate: 16_000, duration: Double(expectedFrames) / 16_000)
     }
 
+    /// Decode a registered privacy replacement without admitting a different codec.
+    package static func decodeVerifiedALAC(_ bytes: Data, expectedFrames: Int64) throws -> DecodedAudio {
+        let pcm = try ExactAudioDecoder.decodeRegisteredALAC(bytes, expectedFrames: expectedFrames)
+        return .init(data: pcm, sampleRate: 16_000, duration: Double(expectedFrames) / 16_000)
+    }
+
     /// Native legacy AAC carries its frame count in the container when no registration exists.
     public static func decodeLegacyAAC(_ bytes: Data) throws -> DecodedAudio {
         let pcm = try ExactAudioDecoder.decodeLegacyAAC(bytes)
@@ -26,7 +32,11 @@ public enum AudioFileDecoder {
 
     /// Decode tagged recovery PCM for a caller that has independently verified its file identity.
     public static func decodeRecoveryPCM(_ bytes: Data) throws -> DecodedAudio {
-        let pcm = try RecordingPCM.decode(bytes)
+        try decodeRecoveryPCM(bytes, expectedFrames: nil)
+    }
+
+    package static func decodeRecoveryPCM(_ bytes: Data, expectedFrames: Int64?) throws -> DecodedAudio {
+        let pcm = try RecordingPCM.decode(bytes, expectedFrames: expectedFrames)
         return .init(data: pcm, sampleRate: 16_000, duration: Double(pcm.count) / 32_000)
     }
 

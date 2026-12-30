@@ -553,9 +553,14 @@ public actor ServiceContainer {
                 try fence.withAdmission {}
                 throw AudioRefinementMediaError.missingManifest(fence)
             }
-            guard manifest.source == source else { throw MarkerAudioMediaError.invalidMedia }
             let reader = try await self.registeredAudioReader()
-            return (manifest, try await reader.verifiedBytes(for: manifest, recordMetrics: false))
+            let bytes = try await Self.verifiedReviewBytes(for: manifest, source: source, reader: reader)
+            if manifest.hasRecoveryPCMOrigin {
+                guard let connection = await self.database.getConnection(),
+                      try await AudioTranscriptionQueries(db: connection).recoveryReviewMediaMatches(manifest)
+                else { throw MarkerAudioMediaError.invalidMedia }
+            }
+            return (manifest, bytes)
         }
         let automaticReader: AutomaticAudioReviewReader = { [weak self] in
             guard let self else { throw CancellationError() }
@@ -1033,11 +1038,33 @@ public actor ServiceContainer {
         await liveTranscriptionOwner?.didPaint(id, continuousNanos: continuousNanos)
     }
 
-    /// Configured hosts keep their own transport, execution leases and outage policy.
-    /// An offline or suspended companion is still configured.
-    func usesStandaloneAudioReview() async -> Bool {
-        guard let companionOwner else { return true }
-        return await companionOwner.status().state == .unconfigured
+    static func verifiedReviewBytes(for manifest: AudioMediaManifest, source: AudioSource,
+                                    reader: MarkerAudioMediaService) async throws -> Data {
+        guard manifest.source == source,
+              !AudioTranscriptionQueries.automaticRecoveryOnly || manifest.hasRecoveryPCMOrigin else {
+            throw MarkerAudioMediaError.invalidMedia
+        }
+        try BackgroundProcessingContext.checkCancellation()
+        return try await reader.verifiedBytes(for: manifest, recordMetrics: false)
+    }
+
+    func localReviewAuthority() -> LocalReviewAuthority? {
+        guard !liveAudioContextClosing, !markerAccessClosed else { return nil }
+        return companionOwner?.localReviewAuthority
+    }
+
+    /// The background loop alone checks the store. Live reads this snapshot
+    /// even when a newer AAC save has cleared the recording format banner.
+    private weak var recoveryWorkOwner: LocalReviewAuthority?
+    private var recoveryWorkAvailable: Bool?
+
+    func hasRecoveryRecordingsForReview(_ authority: LocalReviewAuthority) async -> Bool {
+        guard authority === localReviewAuthority(), authority.route == .recoveryOnly else { return false }
+        let available = try? await getAutomaticRefinementSelectionReader().hasRecoveryRecordingsForReview()
+        guard authority === localReviewAuthority(), !Task.isCancelled else { return false }
+        recoveryWorkOwner = authority
+        recoveryWorkAvailable = available
+        return available == true
     }
 
     func hasRecentStandaloneQualityResult() async -> Bool {
@@ -1059,7 +1086,15 @@ public actor ServiceContainer {
             notices.append("An interrupted recording still needs to be linked to its audio. Retrace will retry.")
             attention = true
         }
-        if companion == nil || companion?.state == .unconfigured {
+        let authority = localReviewAuthority()
+        let checkedRecovery = authority?.route == .recoveryOnly && authority === recoveryWorkOwner
+        let localRecovery = checkedRecovery && recoveryWorkAvailable == true
+        if checkedRecovery && recoveryWorkAvailable == nil {
+            notices.append("Couldn’t check this Mac’s recovery recordings. Retrying.")
+            attention = true
+        }
+        if authority?.route == .standalone || localRecovery {
+            if localRecovery { notices.append("Recovery recordings are waiting for review on this Mac.") }
             if !AppCoordinator.shouldStartAutomaticRefinementLoop() {
                 notices.append("Automatic transcript review is off.")
             } else if audioRefinement == nil || audioContextualRefinement == nil {
@@ -1214,8 +1249,29 @@ public actor ServiceContainer {
             throw MarkerAudioMediaError.unavailable
         }
         let queries = AudioTranscriptionQueries(db: connection)
-        return try await WindowedExcerptAudio.readQuality(batch, storeID: database.activityStoreID(),
-            queries: queries, markers: timelineMarkers(), media: registeredAudioReader())
+        let markers = try timelineMarkers(), media = try registeredAudioReader()
+        guard batch.requiresVerifiedRecoveryMedia || batch.requiresVerifiedRecoveryPCM else {
+            return try await WindowedExcerptAudio.readQuality(batch, storeID: database.activityStoreID(),
+                queries: queries, markers: markers, media: media)
+        }
+        guard let manifest = try await markers.audioManifest(relativePath: batch.audioPath, recordMetrics: false),
+              try await queries.pendingRecoveryMediaMatches(batch, manifest: manifest) else {
+            throw MarkerAudioMediaError.unavailable
+        }
+        let bytes: Data
+        if batch.windowedExcerpt != nil {
+            let verified = try await WindowedExcerptAudio.readQuality(batch, storeID: database.activityStoreID(),
+                queries: queries, markers: markers, media: media)
+            guard verified.manifest == manifest else { throw MarkerAudioMediaError.invalidMedia }
+            bytes = verified.bytes
+        } else {
+            bytes = try await media.verifiedBytes(for: manifest, recordMetrics: false)
+        }
+        try BackgroundProcessingContext.checkCancellation()
+        guard try await queries.pendingRecoveryMediaMatches(batch, manifest: manifest) else {
+            throw MarkerAudioMediaError.unavailable
+        }
+        return (manifest, bytes)
     }
 
     public func markerMedia() async throws -> MarkerAudioMediaService {

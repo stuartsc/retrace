@@ -253,7 +253,9 @@ final class TranscriptAudioPlayback: ObservableObject {
                 }
                 let asset = AVURLAsset(url: url)
                 guard try await asset.load(.isPlayable) else { throw TranscriptAudioError.unreadable }
-                return TranscriptAudioClip(url: url,asset: asset,startTime: 0,endTime: Double(saved.frames)/16_000)
+                return TranscriptAudioClip(url: url, asset: asset,
+                    startTime: Double(saved.playbackFrames.lowerBound) / 16_000,
+                    endTime: Double(saved.playbackFrames.upperBound) / 16_000)
             }
             return try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: coordinator.getAudioStorageDirectory())
         }, resolveExcerpt: { selection in

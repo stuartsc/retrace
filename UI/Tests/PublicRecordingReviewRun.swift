@@ -46,7 +46,7 @@ enum PublicRecordingReviewRun {
                 return try await WindowedExcerptAudio.readQuality(batch, storeID: storeID, queries: queries,
                     markers: markers, media: media)
             })
-        await manager.setStandaloneExcerptReviewAvailability {
+        await manager.setStandaloneExcerptReviewAvailability { _ in
             await inference.hasRecentUsableQualityResult() ? .ready : .warming
         }
 
@@ -248,7 +248,7 @@ enum PublicRecordingReviewRun {
             group.addTask {
                 var priority = initial
                 await AppCoordinator.runLocalAudioRefinementTurn(priority: &priority, governor: governor,
-                    quality: quality, context: context, now: { now }, stillEnabled: { !Task.isCancelled })
+                    quality: quality, context: context, now: { now }, authority: .init(.standalone), stillEnabled: { !Task.isCancelled })
                 return priority
             }
             group.addTask {

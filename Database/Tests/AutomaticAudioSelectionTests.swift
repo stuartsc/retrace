@@ -707,6 +707,148 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertLessThan(reads.reduce(0) { $0 + $1.steps }, 50_000)
     }
 
+    func testRecoveryOnlyRefinementPagesThroughAACAndChecksCompleteCandidateNames() async throws {
+        let start = Schema.dateToTimestamp(now.addingTimeInterval(-60))
+        let id = "aa3dbaf2-29d4-4b54-96b7-7f12b081c7ee"
+        let recovery = "audio/2027/01/15/batch_\(start + 1)_microphone_\(id)_recovery.wav"
+        let wrongFolder = "audio/other/01/15/batch_\(start + 1)_microphone_\(id)_recovery.wav"
+        let invalidUUID = "audio/2027/01/15/batch_\(start + 1)_microphone_not-a-uuid_recovery.wav"
+        let successor = "audio/2027/01/15/\(id).m4a"
+        let fakeSuccessor = "audio/2027/01/15/\(id.uppercased()).m4a"
+        try exec("""
+            WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM rows WHERE i < 384)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,transcript_status)
+            SELECT 'Completed ordinary AAC',\(start),\(start + 1),'microphone',1,
+                   'audio/2027/01/15/batch_\(start)_microphone_' || i || '.m4a','transcribed' FROM rows;
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,audio_path,transcript_status)
+            VALUES ('Wrong folder',\(start + 1),\(start + 2),'microphone',1,'\(wrongFolder)',NULL,'transcribed'),
+                   ('Invalid identifier',\(start + 1),\(start + 2),'microphone',1,'\(invalidUUID)',NULL,'transcribed'),
+                   ('Embedded NUL',\(start + 1),\(start + 2),'microphone',1,'\(recovery)' || char(0) || '.other',NULL,'transcribed'),
+                   ('Recovered recording',\(start + 1),\(start + 2),'microphone',1,'\(recovery)',NULL,'transcribed'),
+                   ('',\(start + 3),\(start + 4),'microphone',1,NULL,'\(fakeSuccessor)','transcribed'),
+                   ('Malformed successor',\(start + 3),\(start + 4),'microphone',1,'\(fakeSuccessor)',NULL,'transcribed'),
+                   ('',\(start + 3),\(start + 4),'microphone',1,NULL,'\(successor)','transcribed'),
+                   ('Potential successor',\(start + 3),\(start + 4),'microphone',1,'\(successor)',NULL,'transcribed')
+            """)
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.oldestBefore(now)
+        let ordinary = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil, excluding: [])
+        guard case .candidate(let ordinaryCandidate) = ordinary else { return XCTFail("Expected an ordinary AAC recording") }
+        XCTAssertTrue(ordinaryCandidate.path.hasSuffix(".m4a"))
+        XCTAssertNotEqual(ordinaryCandidate.path, successor)
+
+        try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+            var cursor: AudioTranscriptionQueries.AutomaticRefinementCandidate?
+            for _ in 0..<3 {
+                let page = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: cursor, excluding: [])
+                guard case .scanIncomplete(let boundary) = page else { return XCTFail("Expected a bounded AAC-only page") }
+                XCTAssertTrue(boundary.path.isEmpty)
+                cursor = boundary
+            }
+            let page = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: cursor, excluding: [])
+            guard case .candidate(let candidate) = page else { return XCTFail("Expected the recovered recording") }
+            XCTAssertEqual(candidate.path, recovery)
+            let exhausted = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: candidate, excluding: [])
+            guard case .exhausted = exhausted else { return XCTFail("UUID names alone must fail review eligibility") }
+        }
+    }
+
+    func testRecoveryReviewAvailabilityContinuesHistoryAndStopsAfterDeletion() async throws {
+        let start = Schema.dateToTimestamp(now.addingTimeInterval(-3600))
+        let path = "audio/2027/01/15/batch_\(start + 1)_microphone_\(UUID().uuidString.lowercased())_recovery.wav"
+        try exec("""
+            INSERT INTO retrace_recovery_recording VALUES('legacy-fixture','fixture-commitment',1);
+            WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM rows WHERE i < 1024)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,transcript_status)
+            SELECT 'Earlier ordinary recording', \(start), \(start + 1), 'microphone', 1,
+                   'audio/batch_\(start)_microphone_' || i || '.m4a', 'transcribed' FROM rows
+            """)
+        let sentenceStart = Schema.timestampToDate(start + 1)
+        let recovered = try await queries.insertTranscription(sessionID: nil, text: "A previously recovered recording", startTime: sentenceStart,
+            endTime: sentenceStart.addingTimeInterval(0.5), source: .microphone, confidence: 0.5, words: [],
+            audioPath: path, batchAudioPath: path)
+        let first = try await queries.hasRecoveryRecordingsForReview(now: now)
+        let second = try await queries.hasRecoveryRecordingsForReview(now: now)
+        let third = try await queries.hasRecoveryRecordingsForReview(now: now)
+        XCTAssertFalse(first)
+        XCTAssertFalse(second)
+        XCTAssertTrue(third)
+        let fromProbe = try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+            try await queries.automaticRefinementSelection(inputPass: 1, scope: .oldestBefore(now.addingTimeInterval(-900)),
+                cursor: nil, excluding: [])
+        }
+        guard case .candidate(let historical) = fromProbe else { return XCTFail("Expected the earlier read's rechecked WAVE") }
+        XCTAssertEqual(historical.path, path)
+        _ = try await queries.deleteTranscription(id: recovered)
+        let afterDeletion = try await queries.hasRecoveryRecordingsForReview(now: now)
+        XCTAssertFalse(afterDeletion, "A historical receipt cannot keep admission active")
+    }
+
+    func testRegisteredRecoveryReviewSeeksUnderDenseAACInBothDirections() async throws {
+        let historicalStart = Schema.dateToTimestamp(now.addingTimeInterval(-3600))
+        let recentStart = Schema.dateToTimestamp(now.addingTimeInterval(-20))
+        try exec("""
+            WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM rows WHERE i < 100000)
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,batch_audio_path,transcript_status)
+            SELECT 'Ordinary AAC', \(historicalStart) - 100001 + i, \(historicalStart) - 100000 + i, 'microphone', 1,
+                   'audio/batch_' || (\(historicalStart) - 100001 + i) || '_microphone_fixture.m4a', 'transcribed' FROM rows
+            UNION ALL
+            SELECT 'Ordinary AAC', \(recentStart) + i, \(recentStart) + i + 1, 'microphone', 1,
+                   'audio/batch_' || (\(recentStart) + i) || '_microphone_fixture.m4a', 'transcribed' FROM rows
+            """)
+        let digest = String(repeating: "a", count: 64)
+        for i in 1...24 {
+            let timestamp = historicalStart - Int64(120_000 + i)
+            let path = "audio/2027/01/15/batch_\(timestamp)_microphone_\(UUID().uuidString.lowercased())_recovery.wav"
+            let rawID = 300_000 + Int64(i)
+            try PipelineSQL.execute(connection, """
+                INSERT INTO audio_captures(id,text,start_time,end_time,source,transcription_pass,audio_path,transcript_status)
+                VALUES(?, '', ?, ?, 'microphone', 0, ?, 'pending')
+                """, [.integer(rawID), .integer(timestamp), .integer(timestamp + 1), .text(path)])
+            try RecoveryReviewSources.record(connection, path: path, rawID: rawID, start: timestamp,
+                source: .microphone, digest: digest, isSuccessor: false)
+        }
+        var expectedPaths: [String] = []
+        for timestamp in [historicalStart, recentStart] {
+            let path = "audio/2027/01/15/batch_\(timestamp)_microphone_\(UUID().uuidString.lowercased())_recovery.wav"
+            let start = Schema.timestampToDate(timestamp)
+            let row = try await queries.insertTranscription(sessionID: nil, text: "Recovered speech", startTime: start,
+                endTime: start.addingTimeInterval(0.5), source: .microphone, confidence: 0.55, words: [],
+                audioPath: path, batchAudioPath: path)
+            try RecoveryReviewSources.record(connection, path: path, rawID: row, start: timestamp,
+                source: .microphone, digest: digest, isSuccessor: false)
+            expectedPaths.append(path)
+        }
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+
+        try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+            let cutoff = now.addingTimeInterval(-900)
+            let recent = try await queries.automaticRefinementSelection(inputPass: 1, scope: .newestSince(cutoff),
+                cursor: nil, excluding: [])
+            guard case .candidate(let current) = recent else { return XCTFail("Expected a direct recent catalogue seek") }
+            XCTAssertEqual(current.path, expectedPaths[1])
+            let firstHistory = try await queries.automaticRefinementSelection(inputPass: 1, scope: .oldestBefore(cutoff),
+                cursor: nil, excluding: [])
+            guard case .scanIncomplete(let boundary) = firstHistory else { return XCTFail("Expected one screened catalogue page") }
+            XCTAssertTrue(boundary.path.isEmpty)
+            let secondHistory = try await queries.automaticRefinementSelection(inputPass: 1, scope: .oldestBefore(cutoff),
+                cursor: boundary, excluding: [])
+            guard case .candidate(let historical) = secondHistory else { return XCTFail("Expected the next catalogue recording") }
+            XCTAssertEqual(historical.path, expectedPaths[0])
+            let missed = try await queries.automaticRefinementSelection(inputPass: 1,
+                scope: .missed(since: now.addingTimeInterval(-4000), before: cutoff),
+                cursor: nil, excluding: [])
+            guard case .candidate(let recovered) = missed else { return XCTFail("Expected a direct missed-window seek") }
+            XCTAssertEqual(recovered.path, expectedPaths[0])
+        }
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        let selectionReads = trace.entries.filter { $0.sql.contains("pass_probe") }
+        XCTAssertEqual(selectionReads.count, 4)
+        XCTAssertTrue(selectionReads.allSatisfy { $0.sql.contains("source.path IN") })
+        XCTAssertLessThan(selectionReads.reduce(0) { $0 + $1.steps }, 60_000)
+    }
+
     func testAutomaticRefinementResolvesVerboseLegacyRecordingOncePerPage() async throws {
         let scopeStart = now.addingTimeInterval(-60)
         let start = Schema.dateToTimestamp(scopeStart)

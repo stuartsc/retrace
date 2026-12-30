@@ -45,8 +45,13 @@ public actor CompanionSettingsService {
     public func restore() async throws {
         guard !terminal else { throw CompanionError.closed }
         guard !persistenceSuspended else { throw CompanionError.unavailable }
-        try load()
-        try await apply(stored, reservation: controller.reserveConfiguration())
+        let reservation = controller.reserveConfiguration()
+        do { try load() }
+        catch {
+            controller.unresolvedLocalReview(reservation)
+            throw error
+        }
+        try await apply(stored, reservation: reservation)
     }
     public func configure(endpoint: URL?, bearerToken: String?) async throws {
         try Task.checkCancellation()

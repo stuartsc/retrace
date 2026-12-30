@@ -32,28 +32,9 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
         try await db.initialize()
         let store = try await db.activityStoreID()
         let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000, date: Date(timeIntervalSince1970: 1_800_000_000))
-        let start = click.date.addingTimeInterval(-300 - Double(leadingFrames) / 16_000)
-        let frameCount = leadingFrames + 48_000
-        let recordingID = UUID()
-        let relative = "audio/2027/01/15/batch_\(Int64(start.timeIntervalSince1970 * 1000))_microphone_\(recordingID.uuidString.lowercased())_recovery.wav"
-        let originalURL = root.appendingPathComponent(relative)
-        try fm.createDirectory(at: originalURL.deletingLastPathComponent(), withIntermediateDirectories: true,
-                               attributes: [.posixPermissions: 0o700])
-        let samples = (0..<frameCount).map { Int16(truncatingIfNeeded: $0 * 919) }
-        let pcm = samples.withUnsafeBytes { Data($0) }
-        let wav = try RecordingPCM.encode(pcm)
-        try wav.write(to: originalURL)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: originalURL.path)
-        let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
-            sampleCount: frameCount, sampleRate: 16_000, approximateOrigin: start)
-        let recording = RecoveryRecording(id: recordingID, relativePath: relative, bytes: Int64(wav.count), start: start,
-            end: start.addingTimeInterval(Double(frameCount) / 16_000), source: .microphone, frameCount: frameCount,
-            sha256: MarkerAudioMediaService.hash(wav), sourceRanges: [.init(source: source, batchStartSample: 0)],
-            sourceMappingIncomplete: false, privacySampleMap: .init(boot: click.boot,
-                packets: [.init(frame: 0, count: frameCount, nanos: 600_000_000_000 - UInt64(leadingFrames) * 62_500, uncertainty: 0)]),
-            deferForLowEnergy: false)
-        let writer = AudioSegmentWriter(storageRoot: root)
-        try await writer.beginRecoveryRecordingForTesting(recording)
+        let stagedWAVE = try await Self.stageWAVE(root: root, click: click, leadingFrames: leadingFrames)
+        let (recording, originalURL, pcm, wav, writer) = stagedWAVE
+        let relative = recording.relativePath
         let connection = await db.getConnection()
         let recordingSQL = try XCTUnwrap(connection)
         let query = AudioTranscriptionQueries(db: recordingSQL)
@@ -198,6 +179,66 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
         }
         try await reopenedMarkers.close()
         try await reopenedDB.close()
+    }
+    /// The transcript tests use the same staged WAVE and confirmed privacy-cut owner.
+    static func makeRecoveryQualitySurvivor(root: URL, database: DatabaseManager) async throws
+        -> (manifest: AudioMediaManifest, bytes: Data, pcm: Data) {
+        let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000,
+            date: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)))
+        let leadingFrames: Int64 = 48_000
+        let (recording, original, pcm, _, writer) = try await stageWAVE(root: root, click: click, leadingFrames: leadingFrames)
+        let store = try await database.activityStoreID()
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store },
+            output: AudioPrivacyOutput(), check: { try await database.requireAudioPrivacyAccess(to: $0) })
+        let interval = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: interval, clickedAt: click.date, clock: click)
+        _ = try await database.prepareAudioPrivacyMedia(id: interval)
+        _ = try await database.confirmAudioErasure(id: interval, peer: nil)
+        let retired = try await media.reconcileStagedRecovery(recording, interval: interval, click: click, database: database)
+        XCTAssertTrue(retired)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+        try await writer.finishRecoveryRecording(recording)
+        let directory = original.deletingLastPathComponent()
+        let children = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertEqual(children.count, 1)
+        let name = try XCTUnwrap(children.first)
+        let path = (recording.relativePath as NSString).deletingLastPathComponent + "/" + name
+        let saved = try await markers.audioManifest(relativePath: path)
+        let manifest = try XCTUnwrap(saved)
+        XCTAssertTrue(manifest.hasRecoveryPCMOrigin)
+        XCTAssertEqual(manifest.frameCount, leadingFrames)
+        let bytes = try await media.verifiedBytes(for: manifest)
+        try await markers.close()
+        return (manifest, bytes, Data(pcm.prefix(Int(leadingFrames) * 2)))
+    }
+
+    private static func stageWAVE(root: URL, click: AudioPrivacyInstant, leadingFrames: Int64) async throws
+        -> (RecoveryRecording, URL, Data, Data, AudioSegmentWriter) {
+        let fm = FileManager.default
+        let start = click.date.addingTimeInterval(-300 - Double(leadingFrames) / 16_000)
+        let frameCount = leadingFrames + 48_000
+        let recordingID = UUID()
+        let relative = "audio/2027/01/15/batch_\(Int64(start.timeIntervalSince1970 * 1000))_microphone_\(recordingID.uuidString.lowercased())_recovery.wav"
+        let originalURL = root.appendingPathComponent(relative)
+        try fm.createDirectory(at: originalURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        let samples = (0..<frameCount).map { Int16(truncatingIfNeeded: $0 * 919) }
+        let pcm = samples.withUnsafeBytes { Data($0) }
+        let wav = try RecordingPCM.encode(pcm)
+        try wav.write(to: originalURL)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: originalURL.path)
+        let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: frameCount, sampleRate: 16_000, approximateOrigin: start)
+        let recording = RecoveryRecording(id: recordingID, relativePath: relative, bytes: Int64(wav.count), start: start,
+            end: start.addingTimeInterval(Double(frameCount) / 16_000), source: .microphone, frameCount: frameCount,
+            sha256: MarkerAudioMediaService.hash(wav), sourceRanges: [.init(source: source, batchStartSample: 0)],
+            sourceMappingIncomplete: false, privacySampleMap: .init(boot: click.boot,
+                packets: [.init(frame: 0, count: frameCount, nanos: 600_000_000_000 - UInt64(leadingFrames) * 62_500, uncertainty: 0)]),
+            deferForLowEnergy: false)
+        let writer = AudioSegmentWriter(storageRoot: root)
+        try await writer.beginRecoveryRecordingForTesting(recording)
+        return (recording, originalURL, pcm, wav, writer)
     }
     #endif
 
