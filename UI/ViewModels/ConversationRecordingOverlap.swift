@@ -125,14 +125,7 @@ enum ConversationRecordingOverlap {
         fileprivate func words(at index: Int) -> [String]? {
             guard let text = anchor.recognisedRanges.count == 1
                 ? row.text : anchor.recognisedText(at: index, in: row.text) else { return nil }
-            // Search normalisation folds ordinals and strips punctuation. That
-            // loses e.g. a minus sign or a percentage when deciding which words
-            // the reader can safely replace. Ignore only closing prose marks.
-            return text.split(whereSeparator: \.isWhitespace).map { token in
-                var end = token
-                while let mark = end.last, ".,;:?!…".contains(mark) { end.removeLast() }
-                return (end.isEmpty ? token : end).lowercased()
-            }
+            return ConversationRecordingOverlap.draftWords(text)
         }
     }
 
@@ -154,13 +147,20 @@ enum ConversationRecordingOverlap {
         }
     }
 
-    /// Same-start, same-grant model-input growth is a revision of one decoder
-    /// input. A unique prefix can retain a final-word correction as the input grows.
+    struct Tail {
+        let next: Int
+        let suffix: String
+        var earlierEnding: String? = nil
+        var earlierFragment: String? = nil
+        var earlierReadings: [String] = []
+    }
+
+    /// Same-start, same-grant model-input growth is a revision of one decoder input.
     struct Growth {
         var alternatives = [Int: [Alternative]]()
         // A row may contain other speech before a provisional last window.
         // Only that window can be covered by the growing input of its neighbour.
-        var tails = [Int: (next: Int, suffix: String, earlierEnding: String?)]()
+        var tails = [Int: Tail]()
     }
 
     static func groups(of excerpts: [Excerpt]) -> Growth {
@@ -193,9 +193,27 @@ enum ConversationRecordingOverlap {
                   match.index == 0, !shorter.row.isSpellingRevision, !longer.row.isSpellingRevision,
                   let tail = shorter.anchor.recognisedText(at: last, in: shorter.row.text) else { continue }
             if longWords.starts(with: shortWords), hasUniqueMatch(shortWords, in: longWords) {
-                result.tails[shorter.index] = (longer.index, " " + tail, nil)
+                result.tails[shorter.index] = Tail(next: longer.index, suffix: " " + tail)
             } else if let ending = earlierEnding(shortWords, in: longWords, tail: tail) {
-                result.tails[shorter.index] = (longer.index, " " + tail, ending)
+                result.tails[shorter.index] = Tail(next: longer.index, suffix: " " + tail, earlierEnding: ending)
+            } else if supportsDisputedGrowth(shorter, longer, earlierInput: range, longerInput: match.samples,
+                                             tail: tail, short: shortWords, long: longWords) {
+                // A matching clock identifies one utterance, not the right
+                // spelling. Keep disputed words visible with their own audio.
+                let fields = tail.split(whereSeparator: \.isWhitespace)
+                guard fields.count == shortWords.count, longWords.count > fields.count else { continue }
+                var readings = [String]()
+                var start = 0
+                while start < shortWords.count {
+                    if shortWords[start] == longWords[start] { start += 1; continue }
+                    var end = start + 1
+                    while end < shortWords.count, shortWords[end] != longWords[end] { end += 1 }
+                    readings.append(String(tail[fields[start].startIndex..<fields[end - 1].endIndex]))
+                    start = end
+                }
+                guard !readings.isEmpty, readings.count <= 2, readings.allSatisfy({ $0.utf8.count <= 80 }) else { continue }
+                result.tails[shorter.index] = Tail(next: longer.index, suffix: " " + tail, earlierFragment: tail,
+                                                  earlierReadings: readings)
             }
         }
         return result
@@ -220,6 +238,143 @@ enum ConversationRecordingOverlap {
         guard unfinished || changedEdge else { return nil }
         return String(raw)
     }
+
+    private static func draftWords(_ text: String) -> [String] {
+        // Search normalisation folds ordinals and strips important signs.
+        // Here only closing prose punctuation can be ignored.
+        text.split(whereSeparator: \.isWhitespace).map { token in
+            var end = token
+            while let mark = end.last, ".,;:?!…".contains(mark) { end.removeLast() }
+            return (end.isEmpty ? token : end).lowercased()
+        }
+    }
+
+    /// A draft can disagree with a longer decode of the same input. Require
+    /// both full input windows in the physical overlap and independent, unique
+    /// word anchors on either side of the uncertain spelling. The older words
+    /// remain an explicit alternative and cannot be used as new transcript text.
+    private static func supportsDisputedGrowth(_ earlier: Excerpt, _ later: Excerpt,
+                                              earlierInput: Range<Int64>, longerInput: Range<Int64>,
+                                              tail: String, short: [String], long: [String]) -> Bool {
+        let a = earlier.anchor.identity, b = later.anchor.identity
+        let earlierEnd = a.startSample + a.sampleCount
+        guard earlierEnd - b.startSample == 5 * Int64(a.sampleRate),
+              earlierEnd < b.startSample + b.sampleCount,
+              longerInput.lowerBound >= b.startSample, longerInput.upperBound <= earlierEnd,
+              longerInput.upperBound - earlierInput.upperBound <= Int64(a.sampleRate),
+              earlier.row.text.utf8.count <= 2_048, later.row.text.utf8.count <= 2_048,
+              later.anchor.recognisedText(at: 0, in: later.row.text) != nil,
+              (8...16).contains(short.count), long.count > short.count, long.count <= 24,
+              long.last?.allSatisfy(\.isLetter) == true,
+              short.filter(isProtectedDraftWord) == long.filter(isProtectedDraftWord) else { return false }
+        let raw = tail.split(whereSeparator: \.isWhitespace)
+        let leadingCount = zip(short, long).prefix { $0 == $1 }.count
+        guard leadingCount >= 4, leadingCount < short.count - 1,
+              supportedDraftSpelling(raw[leadingCount], old: short[leadingCount], new: long[leadingCount]) else { return false }
+        let followingStart = leadingCount + 1
+        let followingCount = zip(short.dropFirst(followingStart), long.dropFirst(followingStart)).prefix { $0 == $1 }.count
+        let boundary = followingStart + followingCount
+        guard followingCount >= 3 else { return false }
+        let matchedWords = leadingCount + followingCount
+        if boundary < short.count {
+            guard (matchedWords + 1) * 10 >= 7 * short.count,
+                  let last = raw.last, last.hasSuffix("...") || last.hasSuffix("…"),
+                  let final = short.last else { return false }
+            let ending = expandedDraftContraction(final) ?? [final]
+            guard let end = long.indices.dropFirst(boundary).first(where: { long[$0...].starts(with: ending) }),
+                  end + ending.count < long.count, hasUniqueMatch(ending, in: long),
+                  supportsDraftBoundary(short[boundary..<(short.count - 1)], long[boundary..<end]) else { return false }
+        }
+        let leading = Array(short[..<leadingCount]), following = Array(short[followingStart..<boundary])
+        let meaningfulWords = Set((leading + following).filter { $0.count >= 5 && $0.allSatisfy(\.isLetter) })
+        let originals = [draftWords(earlier.row.text), draftWords(later.row.text)]
+        return meaningfulWords.count >= 3 && originals.allSatisfy {
+            hasUniqueMatch(leading, in: $0) && hasUniqueMatch(following, in: $0)
+        }
+    }
+
+    // Keep the internal disagreement small. An initialism and a spelled word
+    // may have the same consonants. For two ordinary words require a common
+    // beginning and end as well, so a similar-sounding word alone cannot match.
+    private static func supportedDraftSpelling(_ raw: Substring, old: String, new: String) -> Bool {
+        let letters = raw.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:?!…"))
+        let initialism = (2...4).contains(letters.utf8.count) && letters.utf8.allSatisfy { (65...90).contains($0) }
+        guard (4...12).contains(new.utf8.count), new.utf8.allSatisfy({ (97...122).contains($0) }),
+              initialism || hasSingleVowelDifference(old, new) else { return false }
+        func consonants(_ word: String) -> String {
+            let letters = Array(word)
+            var result = ""
+            for index in letters.indices {
+                let letter = letters[index]
+                if "aeiou".contains(letter) { continue }
+                let next = index + 1 < letters.count ? letters[index + 1] : " "
+                let sound = switch letter {
+                case "x": "ks"
+                case "c": "eiy".contains(next) ? "s" : "k"
+                default: String(letter)
+                }
+                for consonant in sound where result.last != consonant { result.append(consonant) }
+            }
+            return result
+        }
+        let key = consonants(old)
+        return key.count >= 2 && key == consonants(new)
+    }
+
+    private static func hasSingleVowelDifference(_ old: String, _ new: String) -> Bool {
+        guard (4...12).contains(old.utf8.count), old.utf8.allSatisfy({ (97...122).contains($0) }),
+              old.prefix(3) == new.prefix(3), old.last == new.last, abs(old.count - new.count) == 1 else { return false }
+        let shorter = old.count < new.count ? old : new
+        let longer = old.count < new.count ? new : old
+        let shared = zip(old, new).prefix { $0 == $1 }.count
+        guard let added = longer.dropFirst(shared).first, "aeiou".contains(added) else { return false }
+        return shorter.dropFirst(shared) == longer.dropFirst(shared + 1)
+    }
+
+    private static func expandedDraftContraction(_ word: String) -> [String]? {
+        let parts = word.replacingOccurrences(of: "’", with: "'").split(separator: "'", omittingEmptySubsequences: false)
+        guard parts.count == 2, ["i", "you", "we", "they"].contains(parts[0]) else { return nil }
+        let auxiliary = ["m": "am", "re": "are", "ve": "have", "ll": "will"]
+        guard let expanded = auxiliary[String(parts[1])] else { return nil }
+        return [String(parts[0]), expanded]
+    }
+
+    /// An unfinished clause can split the same initial sound across different
+    /// words. Allow only one content word with an intact stem and at most one
+    /// connecting word on each side of the comparison.
+    private static func supportsDraftBoundary(_ old: ArraySlice<String>, _ new: ArraySlice<String>) -> Bool {
+        if old == new { return true }
+        guard old.count <= 2, new.count <= 2 else { return false }
+        let connectors: Set<String> = ["a", "an", "the", "to", "of", "for", "in", "on", "at", "by", "from", "and", "or", "as"]
+        let oldContent = old.filter { !connectors.contains($0) }, newContent = new.filter { !connectors.contains($0) }
+        guard oldContent.count == 1, newContent.count == 1, let a = oldContent.first, let b = newContent.first,
+              min(a.count, b.count) >= 4, abs(a.count - b.count) <= 3,
+              a.allSatisfy(\.isLetter), b.allSatisfy(\.isLetter) else { return false }
+        return a.hasPrefix(b) || b.hasPrefix(a)
+    }
+
+    private static func isProtectedDraftWord(_ word: String) -> Bool {
+        if word.contains(where: { $0.isNumber || "%‰+±−-".contains($0) }) ||
+            word.unicodeScalars.contains(where: { $0.properties.generalCategory == .currencySymbol }) { return true }
+        let plain = word.trimmingCharacters(in: .punctuationCharacters).replacingOccurrences(of: "’", with: "'")
+        return plain.hasSuffix("n't") || protectedDraftWords.contains(plain)
+    }
+
+    private static let protectedDraftWords: Set<String> = [
+        "no", "not", "never", "neither", "nor", "without", "cannot", "none", "nothing", "nobody", "nowhere", "hardly",
+        "dont", "doesnt", "didnt", "cant", "couldnt", "wont", "wouldnt", "shouldnt", "isnt", "arent", "wasnt", "werent",
+        "hasnt", "havent", "hadnt", "mustnt",
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+        "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
+        "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion", "trillion",
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "half", "quarter",
+        "minus", "negative", "plus", "percent", "percentage", "dollar", "dollars", "cents", "pound", "pounds", "euros",
+        "euro", "yen", "rupee", "rupees", "usd", "aud", "cad", "nzd", "eur", "gbp", "jpy", "inr",
+        "accept", "allow", "approve", "arm", "authorise", "authorize", "block", "cancel", "charge", "close", "decline",
+        "delete", "deny", "disable", "disarm", "enable", "erase", "execute", "grant", "halt", "hold", "kill", "lock",
+        "open", "pause", "pay", "publish", "reject", "release", "remove", "reset", "resume", "revoke", "send", "shut",
+        "start", "stop", "submit", "transfer", "unlock", "upload", "withdraw"
+    ]
 
     private static func isGrowingInputReading(_ earlier: [String], in later: [String]) -> Bool {
         guard later.count >= earlier.count else { return false }
