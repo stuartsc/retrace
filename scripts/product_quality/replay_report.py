@@ -29,8 +29,9 @@ COLD_CASE = "testColdOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTrack
 COLD_RECEIPT = "PREVIEW_COLD unprimed=true"
 MAX_STAGE_MS = 60_000
 MAX_TAIL_DRAIN_MS = 500
-PINNED_TAIL_TARGET = 96_000
-PINNED_FEED_SAMPLES = {"microphone": 86_274 + 32_000, "system": 78_047 + 32_000}
+# Original 16 kHz WAV frame counts. The replay appends two seconds of silence.
+PINNED_WAV_FRAMES = {"microphone": 86_274, "system": 78_047}
+PINNED_SILENCE_FRAMES = 32_000
 CASES = (
     "testProductionStartupWithAuthoredPCM",
     "testWarmedOnDeviceFallbackKeepsSentenceInteriorsAndEndingsOnBothTracks",
@@ -96,11 +97,11 @@ class TailDelivery(NamedTuple):
     measured: int
     drain_ms: int
 
-    def has_valid_offsets(self, pinned_sample_count: int | None) -> bool:
+    def has_valid_offsets(self, pinned_wav_frames: int | None) -> bool:
         if self.target == 0 or self.at_feed_end > self.measured:
             return False
-        return pinned_sample_count is None or (
-            self.target == PINNED_TAIL_TARGET and self.measured <= pinned_sample_count
+        return pinned_wav_frames is None or (
+            self.target == pinned_wav_frames and self.measured <= pinned_wav_frames + PINNED_SILENCE_FRAMES
         )
 
 
@@ -287,7 +288,7 @@ def tail_summary(trials: list[tuple[Trial, int | None]], source: str, expected: 
             continue
         receipt = trial.tail_delivery[source]
         pinned = trial.identity is not None and trial.identity[1] == "pinned"
-        if receipt is None or not receipt.has_valid_offsets(PINNED_FEED_SAMPLES[source] if pinned else None):
+        if receipt is None or not receipt.has_valid_offsets(PINNED_WAV_FRAMES[source] if pinned else None):
             invalid += 1
         else:
             receipts.append(receipt)
@@ -393,6 +394,10 @@ def make_report(directory: Path, expected: int, *, cold: bool = False) -> dict:
     failed_runs = sum(dispositions[trial_id] != 0 for trial_id in complete_statuses)
     measured_runs = sum(trial.measured for trial, _ in trials)
     tracks = {source: track_summary(trials, source, expected) for source in SOURCES}
+    incomplete_tail_receipts = "invalid_tail_delivery_receipts" in problems or any(
+        summary["missing_tail_delivery_receipt_trials"] or summary["invalid_tail_delivery_receipt_trials"]
+        for summary in tracks.values()
+    )
 
     gate_failures = set(problems)
     backlog_trials = sum(trial.backlog_exercised for trial, _ in trials)
@@ -437,7 +442,7 @@ def make_report(directory: Path, expected: int, *, cold: bool = False) -> dict:
         "test_executable_sha256": identity[0] if identity else None,
         "fixture_mode": identity[1] if identity else None,
         "requests_metal_during_replay": identity[2] if identity else None,
-        "diagnostic_only": expected < EXPECTED_TRIALS or rendered,
+        "diagnostic_only": expected < EXPECTED_TRIALS or rendered or incomplete_tail_receipts,
         "private_queue_and_absent_quality_model": {
             "trials_with_500_pending_and_no_changes": backlog_trials,
             "pending_fixtures_are_metadata_only": True,

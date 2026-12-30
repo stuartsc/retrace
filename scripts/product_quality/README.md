@@ -245,16 +245,20 @@ and one governed recheck during the paced feed. It verifies that no rows
 changed. This exercises the actual queue and a local model failure. A remote
 worker outage and native speech session rollover need separate checks.
 
-The final word and the final audio range are separate checks. A late audio
-callback can leave a partial word in the reader when the feed ends. For each
-source the test derives the last active block from the input waveform. On the
-pinned pair that block ends at sample 96,000. The test records the published
-range at the end of the feed, then allows up to 500 ms for an outstanding
-result to reach the controller. It never waits for particular words or gives
-the first word more time. A late, missing or incorrect ending fails the run.
+The final word and the final audio range are separate checks. The test uses
+the full length of each original WAV, including quiet endings. The microphone
+has 86,274 frames and Mac audio has 78,047. The extra two seconds of zeros
+on each track give the decoder time to finish. A split in those zeros can
+leave the final spoken passage shorter than a padded decoder block.
+The test records the published range at the end of the feed, then allows up
+to 500 ms for an outstanding result. It never waits for particular words or
+gives the first word more time. The passage containing the last source sample
+must have the right recording and continuity, and end in the expected word.
+A late, missing, duplicated or incorrect ending fails the run.
 The report requires one `TAIL_DELIVERY` line per source and distinguishes
 results delivered by feed end from those arriving during the drain. Older
-logs still yield timing statistics but cannot pass the new delivery check.
+logs, including the former shared target of 96,000 frames, still yield
+timing statistics but cannot pass the new delivery check.
 
 The offline quality replay uses the fixed 32-word recording in
 `Processing/Tests/Fixtures/WhisperTimedWords` and a separate in-memory
