@@ -12,6 +12,7 @@ enum ConversationRecordingOverlap {
         fileprivate let row: AudioTranscription
         fileprivate let anchor: ConversationAudioAnchor
         fileprivate let file: Range<Int64>
+        private let isExcerpt: Bool
         fileprivate let words: [String]
         fileprivate let text: String
         fileprivate let wordRanges: [Range<String.Index>]
@@ -25,7 +26,7 @@ enum ConversationRecordingOverlap {
                 return
             }
             guard row.isConversationOverlapRecording else { return nil }
-            let isExcerpt = row.batchAudioPath == nil
+            let isExcerpt = row.batchAudioPath == nil || row.isSpellingRevision
             guard isExcerpt || !anchor.requiresExactPreviewRange else { return nil }
             let source = anchor.identity
             let rate = Int64(source.sampleRate)
@@ -43,13 +44,14 @@ enum ConversationRecordingOverlap {
             self.row = row
             self.anchor = anchor
             self.file = file
+            self.isExcerpt = isExcerpt
             self.text = text
             words = tokens.map(\.0)
             wordRanges = tokens.map(\.1)
         }
 
         fileprivate var sentenceSamples: Range<Int64>? {
-            guard row.batchAudioPath != nil else { return nil }
+            guard !isExcerpt else { return nil }
             if anchor.recognisedRanges == [anchor.samples] { return anchor.samples }
             // The outer millisecond on each side only accounts for timestamp
             // rounding. It cannot create a match or make consecutive rows clash.
@@ -59,7 +61,7 @@ enum ConversationRecordingOverlap {
         }
 
         fileprivate var isWholeRecordingReading: Bool {
-            row.batchAudioPath == nil || anchor.sentencePosition == .only
+            isExcerpt || anchor.sentencePosition == .only
         }
 
         fileprivate func spelling(of range: Range<Int>) -> [Substring] {

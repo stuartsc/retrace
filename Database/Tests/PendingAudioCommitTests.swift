@@ -143,6 +143,189 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertEqual(afterStatus, second)
     }
 
+    func testSpellingRevisionKeepsOriginalAndRebindsOneFragmentToItsNewRow() async throws {
+        let fixture = try await makeSpellingRevisionFixture()
+        let raw = fixture.original
+        let originalAnchor = try XCTUnwrap(fixture.lineage.anchors(for: [raw], storeID: fixture.store)[raw.id])
+        XCTAssertEqual(originalAnchor.recognisedRanges, fixture.windows)
+        let fence = NativeMutationFence()
+        let inserted = try await queries.saveSpellingReview(fixture.proof(fence), expected: fixture.recording,
+            context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        let id = try XCTUnwrap(inserted.first)
+        XCTAssertEqual(inserted.count, 1)
+        XCTAssertNotEqual(id, raw.id)
+
+        let latest = try await queries.getContextEntry(id: id)
+        let revised = try XCTUnwrap(latest)
+        XCTAssertTrue(revised.isSpellingRevision)
+        XCTAssertEqual(revised.text, "The café kept its original wording intact.")
+        XCTAssertEqual(revised.startTime, raw.startTime)
+        XCTAssertEqual(revised.endTime, raw.endTime)
+        let retained = try await queries.getRetainedFirstPassEntry(id: raw.id)
+        XCTAssertEqual(retained, raw)
+        let previousVisible = try await queries.getContextEntry(id: raw.id)
+        XCTAssertNil(previousVisible)
+
+        let anchor = try XCTUnwrap(fixture.lineage.anchors(for: [revised], storeID: fixture.store)[id])
+        XCTAssertEqual(anchor.identity, originalAnchor.identity)
+        XCTAssertEqual(anchor.samples, originalAnchor.samples)
+        XCTAssertEqual(anchor.recognisedRanges, fixture.windows)
+        XCTAssertEqual(anchor.excerptGrant, originalAnchor.excerptGrant)
+        XCTAssertTrue(anchor.requiresExactPreviewRange)
+        XCTAssertEqual(anchor.recognisedUTF8Lengths,
+                       [originalAnchor.recognisedUTF8Lengths[0], originalAnchor.recognisedUTF8Lengths[1] + 1])
+        XCTAssertEqual(anchor.recognisedText(at: 0, in: revised.text), "The café kept its")
+        XCTAssertEqual(anchor.recognisedText(at: 1, in: revised.text), "original wording intact.")
+        XCTAssertNil(fixture.lineage.anchors(for: [raw], storeID: fixture.store)[raw.id])
+
+        let fresh = ConversationAudioLineage()
+        let reopenedQueries = AudioTranscriptionQueries(db: connection, conversationLineage: fresh)
+        let matchesRetained = try await reopenedQueries.matchesRetainedSpellingRevision(revised)
+        XCTAssertTrue(matchesRetained)
+        let restored = try XCTUnwrap(fresh.missingRecordingRequests(for: [revised]).first?
+            .restoredAnchor(storeID: fixture.store, identity: originalAnchor.identity))
+        XCTAssertFalse(restored.requiresExactPreviewRange)
+        XCTAssertNil(restored.excerptGrant)
+        XCTAssertTrue(restored.recognisedRanges.isEmpty)
+        XCTAssertTrue(restored.recognisedUTF8Lengths.isEmpty)
+        XCTAssertEqual(restored.samples, 77..<160_077)
+    }
+
+    func testSpellingRevisionRejectsUncheckedEditsAndRechecksEvidenceAtCommit() async throws {
+        let fixture = try await makeSpellingRevisionFixture()
+        let path = fixture.batch.audioPath
+        let noExpected = try await queries.replacePass2RecordsForBatch(batchAudioPath: path, with: [fixture.revised])
+        XCTAssertTrue(noExpected.isEmpty)
+        // Neither the marker alone nor a caller-supplied freshness check
+        // stands in for the independent reading receipt.
+        let ordinary = try await queries.replacePass2RecordsForBatch(batchAudioPath: path, with: [fixture.revised],
+            expectedRecording: fixture.recording, expectedContext: fixture.context,
+            privacyFence: NativeMutationFence(), mediaIsCurrent: { true })
+        XCTAssertTrue(ordinary.isEmpty)
+        guard ordinary.isEmpty else { return }
+        var invalid = fixture.revised
+        invalid.text += " Extra words."
+        let invalidEdit = try await queries.replacePass2RecordsForBatch(batchAudioPath: path, with: [invalid],
+            expectedRecording: fixture.recording, expectedContext: fixture.context, privacyFence: NativeMutationFence(),
+            mediaIsCurrent: { true })
+        XCTAssertTrue(invalidEdit.isEmpty)
+        invalid = fixture.revised
+        invalid.confidence = 0.99
+        let invalidShape = try await queries.replacePass2RecordsForBatch(batchAudioPath: path, with: [invalid],
+            expectedRecording: fixture.recording, expectedContext: fixture.context, privacyFence: NativeMutationFence(),
+            mediaIsCurrent: { true })
+        XCTAssertTrue(invalidShape.isEmpty)
+        do {
+            _ = try await queries.insertTranscriptionsBatch([fixture.revised])
+            XCTFail("An ordinary insert must refuse the reserved marker")
+        } catch DatabaseError.queryExecutionFailed {}
+
+        let revoked = NativeMutationFence()
+        let staleFence = try await queries.saveSpellingReview(fixture.proof(revoked), expected: fixture.recording,
+            context: fixture.context, privacyFence: NativeMutationFence(), mediaIsCurrent: { true })
+        XCTAssertTrue(staleFence.isEmpty)
+        let wrongBytes = try await queries.saveSpellingReview(fixture.proof(revoked, saved: "stale"),
+            expected: fixture.recording, context: fixture.context, privacyFence: revoked, mediaIsCurrent: { true })
+        XCTAssertTrue(wrongBytes.isEmpty)
+        let expired = PendingAudioCompletionFlag()
+        let staleReview = try await queries.saveSpellingReview(fixture.proof(revoked, valid: { !expired.value }),
+            expected: fixture.recording, context: fixture.context, privacyFence: revoked,
+            mediaIsCurrent: { expired.set(); return true })
+        XCTAssertTrue(expired.value)
+        XCTAssertTrue(staleReview.isEmpty)
+        let reachedCommit = PendingAudioCompletionFlag()
+        let rolledBack = try await queries.saveSpellingReview(fixture.proof(revoked),
+            expected: fixture.recording, context: fixture.context, privacyFence: revoked, mediaIsCurrent: {
+                reachedCommit.set()
+                revoked.invalidate()
+                return true
+            })
+        XCTAssertTrue(reachedCommit.value)
+        XCTAssertTrue(rolledBack.isEmpty)
+        let retained = try await queries.getContextEntry(id: fixture.original.id)
+        XCTAssertEqual(retained, fixture.original)
+
+        // A newly selected row whose current bytes no longer match the
+        // authenticated preview must never grant the correction its ranges.
+        try await queries.updateTranscriptionText(id: fixture.original.id, text: "The café kept its orignal wording alive.")
+        let changed = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let edited = try XCTUnwrap(changed)
+        let fence = NativeMutationFence()
+        let forged = fixture.proof(fence, saved: edited.inputText, corrected: "The café kept its original wording alive.")
+        let badProof = try await queries.saveSpellingReview(forged, expected: edited, context: fixture.context,
+            privacyFence: fence, mediaIsCurrent: { true })
+        XCTAssertTrue(badProof.isEmpty)
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT COUNT(*) FROM audio_captures WHERE transcription_pass=3"), [0])
+    }
+
+    private struct SpellingRevisionFixture {
+        let lineage: ConversationAudioLineage
+        let store: UUID
+        let original: AudioTranscription
+        let batch: UntranscribedBatch
+        let recording: AudioTranscriptionQueries.RefinementRecording
+        let revised: AudioTranscriptionQueries.TranscriptionBatchRecord
+        let context: String
+        let windows: [Range<Int64>]
+        let manifest: AudioMediaManifest
+
+        func proof(_ fence: NativeMutationFence, saved: String? = nil, corrected: String? = nil,
+                   valid: @escaping @Sendable () -> Bool = { true }) -> AudioTranscriptionQueries.SpellingReview {
+            .init(saved: saved ?? original.text, corrected: corrected ?? revised.text,
+                  media: .init(rowID: original.id, manifest: manifest, privacyFence: fence, isCurrent: { true }),
+                  isCurrent: valid)
+        }
+    }
+
+    private func makeSpellingRevisionFixture() async throws -> SpellingRevisionFixture {
+        let lineage = ConversationAudioLineage()
+        queries = AudioTranscriptionQueries(db: connection, conversationLineage: lineage)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_fixture.m4a"
+        _ = try await queries.insertRawBatch(startTime: start, endTime: start + 10, source: .microphone,
+            audioPath: path, audioSize: 100)
+        let pending = try await queries.getOldestUntranscribedBatch()
+        let batch = try XCTUnwrap(pending)
+        let earlier = "audio/batch_1799999990000_microphone_context.m4a"
+        let context = "We finished reviewing the orchard proposal."
+        _ = try await queries.insertTranscription(sessionID: nil, text: context, startTime: start - 10,
+            endTime: start - 8, source: .microphone, confidence: nil, words: [], audioPath: earlier, batchAudioPath: earlier)
+
+        let store = try await database.activityStoreID()
+        let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 77,
+            sampleCount: 160_000, sampleRate: 16_000, approximateOrigin: start)
+        let digest = String(repeating: "a", count: 64)
+        let manifest = AudioMediaManifest(nativeStoreID: store, source: batch.source, relativePath: path, sha256: digest,
+            frameCount: identity.sampleCount, sourceRanges: [.init(source: identity, batchStartSample: 0)])
+        lineage.register(manifest, rawID: batch.id)
+        let native = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: batch.id, relativePath: path, encodedSHA256: digest,
+            frameCount: identity.sampleCount, source: batch.source, sampleRate: 16_000, channels: 1,
+            ranges: manifest.sourceRanges, mappingIncomplete: false))
+        let fragments = ["The café kept its", "orignal wording intact."]
+        let windows: [Range<Int64>] = [4_077..<24_077, 40_077..<60_077]
+        let excerpt = try XCTUnwrap(WindowedRecordingExcerpt(storeID: store, recording: native,
+            text: fragments.joined(separator: " "), expiresAt: Date() + 120, lane: NativeMutationFence(), output: nil,
+            sourceWindows: windows, sourceUTF8Lengths: fragments.map { $0.utf8.count }))
+        let published = try await queries.publishWindowedExcerpt(excerpt, for: batch, registeredMedia: manifest,
+            mediaIsCurrent: { true })
+        XCTAssertTrue(published)
+        try await queries.updateBatchOutcome(id: batch.id, text: excerpt.text, transcriptStatus: "needs_review",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags:
+                [AudioPreparationMetadata.reviewedWindowedExcerpt, AudioPreparationMetadata.wordReview,
+                 AudioPreparationMetadata.contextRequested].joined(separator: ","))
+        let original = try await queries.getContextEntry(id: batch.id)
+        let raw = try XCTUnwrap(original)
+        let selected = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let recording = try XCTUnwrap(selected)
+        let nearby = try await queries.getNearbyRefinementText(forBatchPath: path, recording: recording)
+        XCTAssertEqual(nearby, context)
+        let revision: AudioTranscriptionQueries.TranscriptionBatchRecord = (nil,
+            "The café kept its original wording intact.", raw.startTime, raw.endTime, batch.source, nil, [],
+            path, 3, path, "needs_review", nil, "raw", AudioPreparationMetadata.spellingRevision)
+        return .init(lineage: lineage, store: store, original: raw, batch: batch, recording: recording,
+                     revised: revision, context: context, windows: windows, manifest: manifest)
+    }
+
     func testReadingLineagePublishesCommittedSpeechOffsetsAndFencesOtherStores() async throws {
         let lineage = ConversationAudioLineage()
         queries = AudioTranscriptionQueries(db: connection, conversationLineage: lineage)

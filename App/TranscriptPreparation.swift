@@ -6,6 +6,10 @@ import Shared
 public enum TranscriptPreparation {
     public static func revision(_ row: AudioTranscription) -> AudioTranscriptRevision? {
         guard row.transcriptionPass > 0, !row.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if row.qualityFlags?.split(separator: ",").contains(Substring(AudioPreparationMetadata.spellingRevisionToken)) == true {
+            guard row.isSpellingRevision else { return nil }
+            return .init(stage: .preview, provisional: true)
+        }
         let stage: AudioTranscriptPassStage
         switch row.transcriptionPass {
         case 1: stage = .preview

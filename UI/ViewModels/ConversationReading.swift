@@ -262,7 +262,9 @@ final class ConversationReading {
     private static func highestRevisions(_ input: [SavedPassage]) -> [SavedPassage] {
         var buckets = [LocatedPassage: [Int]]()
         for index in input.indices {
-            guard let anchor = input[index].anchor, anchor.recognisedRanges == [anchor.samples] else { continue }
+            // Spelling revisions retain a decoder input window without sentence timing.
+            guard input[index].passage.item?.recording?.isSpellingRevision != true,
+                  let anchor = input[index].anchor, anchor.recognisedRanges == [anchor.samples] else { continue }
             let key = LocatedPassage(recording: ConversationBounds(anchor), samples: anchor.samples)
             buckets[key, default: []].append(index)
         }

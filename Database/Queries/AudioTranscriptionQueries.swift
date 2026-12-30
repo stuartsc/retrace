@@ -84,6 +84,10 @@ public actor AudioTranscriptionQueries {
         qualityFlags: String?
     )
 
+    private static func hasSpellingRevisionFlag(_ flags: String?) -> Bool {
+        flags?.split(separator: ",").contains(Substring(AudioPreparationMetadata.spellingRevisionToken)) == true
+    }
+
     /// Replace an exact, still-pending raw row once. No transaction suspension or schema change.
     public func completePendingRawBatch(
         _ batch: UntranscribedBatch,
@@ -353,6 +357,17 @@ public actor AudioTranscriptionQueries {
         qualityFlags: String? = nil,
         pipelineVersion: Int = CURRENT_PIPELINE_VERSION
     ) throws -> Int64 {
+        guard !Self.hasSpellingRevisionFlag(qualityFlags) else {
+            throw DatabaseError.queryExecutionFailed("Spelling revision requires guarded publication")
+        }
+        return try insertTranscriptionRecord((sessionID, text, startTime, endTime, source, confidence, words,
+            audioPath, transcriptionPass, batchAudioPath, transcriptStatus, detectedLanguage, audioVariant, qualityFlags),
+            pipelineVersion: pipelineVersion)
+    }
+
+    private func insertTranscriptionRecord(_ row: TranscriptionBatchRecord,
+                                           pipelineVersion: Int = CURRENT_PIPELINE_VERSION,
+                                           timestamps: (start: Int64, end: Int64)? = nil) throws -> Int64 {
         // Insert the full transcription segment
         let sql = """
             INSERT INTO audio_captures (
@@ -369,39 +384,39 @@ public actor AudioTranscriptionQueries {
         defer { sqlite3_finalize(stmt) }
 
         // Bind parameters
-        if let sessionID = sessionID {
+        if let sessionID = row.sessionID {
             sqlite3_bind_text(stmt, 1, sessionID, -1, SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 1)
         }
-        sqlite3_bind_text(stmt, 2, text, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int64(stmt, 3, Schema.dateToTimestamp(startTime))
-        sqlite3_bind_int64(stmt, 4, Schema.dateToTimestamp(endTime))
-        sqlite3_bind_text(stmt, 5, source.rawValue, -1, SQLITE_TRANSIENT)
-        if let confidence = confidence {
+        sqlite3_bind_text(stmt, 2, row.text, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(stmt, 3, timestamps?.start ?? Schema.dateToTimestamp(row.startTime))
+        sqlite3_bind_int64(stmt, 4, timestamps?.end ?? Schema.dateToTimestamp(row.endTime))
+        sqlite3_bind_text(stmt, 5, row.source.rawValue, -1, SQLITE_TRANSIENT)
+        if let confidence = row.confidence {
             sqlite3_bind_double(stmt, 6, confidence)
         } else {
             sqlite3_bind_null(stmt, 6)
         }
-        if let audioPath = audioPath {
+        if let audioPath = row.audioPath {
             sqlite3_bind_text(stmt, 7, audioPath, -1, SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 7)
         }
-        sqlite3_bind_int(stmt, 8, Int32(transcriptionPass))
-        if let batchAudioPath = batchAudioPath {
+        sqlite3_bind_int(stmt, 8, Int32(row.transcriptionPass))
+        if let batchAudioPath = row.batchAudioPath {
             sqlite3_bind_text(stmt, 9, batchAudioPath, -1, SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 9)
         }
-        sqlite3_bind_text(stmt, 10, transcriptStatus, -1, SQLITE_TRANSIENT)
-        if let detectedLanguage {
+        sqlite3_bind_text(stmt, 10, row.transcriptStatus, -1, SQLITE_TRANSIENT)
+        if let detectedLanguage = row.detectedLanguage {
             sqlite3_bind_text(stmt, 11, detectedLanguage, -1, SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 11)
         }
-        sqlite3_bind_text(stmt, 12, audioVariant, -1, SQLITE_TRANSIENT)
-        if let qualityFlags {
+        sqlite3_bind_text(stmt, 12, row.audioVariant, -1, SQLITE_TRANSIENT)
+        if let qualityFlags = row.qualityFlags {
             sqlite3_bind_text(stmt, 13, qualityFlags, -1, SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 13)
@@ -415,9 +430,9 @@ public actor AudioTranscriptionQueries {
         let transcriptionID = sqlite3_last_insert_rowid(db)
 
         // Raw audio plus sentence boundaries are canonical and can regenerate word
-        // timing. Production transcript/search queries exclude source='word', so
+        // timing. Production transcript/search queries exclude row.source='word', so
         // persisting those rows only multiplies database and FTS storage.
-        _ = words
+        _ = row.words
 
         return transcriptionID
     }
@@ -733,6 +748,8 @@ public actor AudioTranscriptionQueries {
             throw DatabaseError.queryExecutionFailed("Replacement records must use the target batch audio path")
         }
 
+        guard !transcriptions.contains(where: { Self.hasSpellingRevisionFlag($0.qualityFlags) }) else { return [] }
+
         if let expectedRecording {
             if expectedRecording.retainedDraftID != nil {
                 guard mediaIsCurrent != nil, transcriptions.allSatisfy({ $0.audioPath == batchAudioPath }) else { return [] }
@@ -779,11 +796,79 @@ public actor AudioTranscriptionQueries {
         return inserted
     }
 
+    /// Issued by the independent reading check. Keep the two immutable byte
+    /// sequences together with the exact media, privacy and expiry checks.
+    /// A generic revision writer cannot opt into this path using a marker.
+    package struct SpellingReview: Sendable {
+        package let text: String
+        fileprivate let original: Data
+        fileprivate let media: UntranscribedBatch.VerifiedMedia
+        fileprivate let isCurrent: @Sendable () -> Bool
+        package init(saved: String, corrected: String, media: UntranscribedBatch.VerifiedMedia,
+                     isCurrent: @escaping @Sendable () -> Bool) {
+            self.text = corrected
+            self.original = Data(saved.utf8)
+            self.media = media
+            self.isCurrent = isCurrent
+        }
+    }
+
+    package func saveSpellingReview(_ review: SpellingReview, expected: RefinementRecording,
+                                    context: String, privacyFence: NativeMutationFence,
+                                    mediaIsCurrent: @escaping @Sendable () -> Bool) throws -> [Int64] {
+        let manifest = review.media.manifest
+        let batchAudioPath = manifest.relativePath
+        guard !context.isEmpty, let lineage = conversationLineage,
+              expected.isRetainedWindowedExcerpt, expected.awaitingContext,
+              let original = expected.rows.first, original.isConversationOverlapRecording,
+              review.media.privacyFence === privacyFence, review.media.rowID == original.id,
+              original.text.utf8.elementsEqual(review.original), original.source == manifest.source,
+              let originalPath = original.audioPath, originalPath.utf8.elementsEqual(batchAudioPath.utf8),
+              original.endTime > original.startTime, review.isCurrent() else { return [] }
+        let row: TranscriptionBatchRecord = (nil, review.text, original.startTime, original.endTime, original.source,
+            nil, [], batchAudioPath, 3, batchAudioPath, "needs_review", nil, "raw", AudioPreparationMetadata.spellingRevision)
+        var proof: ConversationAudioLineage.SpellingRevision?
+        return try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expected, privacyFence: privacyFence,
+            mediaIsCurrent: { mediaIsCurrent() && review.media.isCurrent() && review.isCurrent() },
+            stale: [], committing: { (ids: [Int64], commit) in
+                // A stale operation changed nothing and can commit its empty transaction.
+                guard let id = ids.first else { return try commit() }
+                guard let proof else { return false }
+                return try lineage.commitSpellingRevision(proof, id: id, commit: commit)
+            }) {
+                guard try getNearbyRefinementText(forBatchPath: batchAudioPath, recording: expected)?.utf8
+                          .elementsEqual(context.utf8) == true,
+                      let rebound = lineage.prepareSpellingRevision(original: original, revised: row.text,
+                          storeID: try RecallSQL.nativeStore(db)), rebound.manifest == manifest else { return [] }
+                // Copy the integer endpoints. A Date round trip can truncate a
+                // fractional millisecond and detach the replacement from its original.
+                let originalRow = try NativeAudioPrivacyRead.prepare(db, sql:
+                    Self.contextColumns + " WHERE id = ? AND transcription_pass = 1")
+                defer { sqlite3_finalize(originalRow) }
+                sqlite3_bind_int64(originalRow, 1, original.id)
+                guard sqlite3_step(originalRow) == SQLITE_ROW,
+                      sqlite3_column_bytes(originalRow, 2) == original.text.utf8.count,
+                      Self.contextEntry(originalRow).text.utf8.elementsEqual(original.text.utf8) else { return [] }
+                proof = rebound
+                let id = try insertTranscriptionRecord(row, timestamps: (
+                    start: sqlite3_column_int64(originalRow, 3), end: sqlite3_column_int64(originalRow, 4)))
+                guard id > 0, id != original.id, sqlite3_changes(db) == 1,
+                      let saved = try readContextEntry(id: id), saved.isSpellingRevision, saved.source == original.source,
+                      saved.audioPath?.utf8.elementsEqual(originalPath.utf8) == true,
+                      saved.startTime == original.startTime, saved.endTime == original.endTime,
+                      saved.text.utf8.elementsEqual(row.text.utf8) else {
+                    throw DatabaseError.queryExecutionFailed("Spelling revision was not inserted")
+                }
+                return [id]
+            }
+    }
+
     /// Compare and commit both successful and unsuccessful outcomes against the
     /// exact same visible recording rows and file, without yielding the writer.
     private func withCurrentRefinement<Result>(batchAudioPath: String, recording: RefinementRecording?,
                                                privacyFence: NativeMutationFence?,
                                                mediaIsCurrent: (@Sendable () -> Bool)?, stale: Result,
+                                               committing: ((Result, () throws -> Bool) throws -> Bool)? = nil,
                                                _ operation: () throws -> Result) throws -> Result {
         guard let mutex = sqlite3_db_mutex(db) else { throw DatabaseError.queryExecutionFailed("Refinement requires a serialised connection") }
         sqlite3_mutex_enter(mutex)
@@ -795,8 +880,9 @@ public actor AudioTranscriptionQueries {
                 return stale
             }
             let result = try operation()
+            let commit = { try self.commitAudioTransaction(privacyFence: privacyFence) }
             guard !Task.isCancelled, BackgroundProcessingContext.permit?.cancellation.isCancelled != true,
-                  mediaIsCurrent?() != false, try commitAudioTransaction(privacyFence: privacyFence) else {
+                  mediaIsCurrent?() != false, try (committing?(result, commit) ?? commit()) else {
                 try executeStatement("ROLLBACK;")
                 return stale
             }
@@ -1309,6 +1395,34 @@ public actor AudioTranscriptionQueries {
         try withContextReadBudget { try readContextEntry(id: id, latestOnly: false) }
     }
 
+    /// Reopen a spelling-only revision as whole audio using its retained original.
+    /// The caller still verifies the registered original media and current policy.
+    public func matchesRetainedSpellingRevision(_ row: AudioTranscription) throws -> Bool {
+        try withContextReadBudget {
+            guard row.isSpellingRevision, let path = row.audioPath,
+                  let current = try readContextEntry(id: row.id), current == row,
+                  current.isSpellingRevision, current.audioPath?.utf8.elementsEqual(path.utf8) == true,
+                  current.text.utf8.elementsEqual(row.text.utf8) else { return false }
+            let sql = Self.contextColumns + " AS raw WHERE " + Self.rawOriginalPredicate(path: "?1") + " LIMIT 2"
+            let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
+            defer { sqlite3_finalize(statement) }
+            sqlite3_bind_text(statement, 1, path, -1, SQLITE_TRANSIENT)
+            guard sqlite3_step(statement) == SQLITE_ROW else { return false }
+            let original = Self.contextEntry(statement)
+            guard sqlite3_column_bytes(statement, 2) == original.text.utf8.count, sqlite3_step(statement) == SQLITE_DONE,
+                  original.isConversationOverlapRecording,
+                  original.transcriptStatus == "needs_review",
+                  AudioPreparationMetadata.isReviewedWindowedExcerpt(original.qualityFlags),
+                  original.source == row.source, original.startTime == row.startTime, original.endTime == row.endTime,
+                  ConversationAudioLineage.spellingInsertion(in: original.text, revised: row.text) != nil else { return false }
+            let retained = try NativeAudioPrivacyRead.prepare(db, sql:
+                "SELECT 1 FROM audio_captures AS r WHERE r.id=? AND " + Self.retainedDraftSQL("r"))
+            defer { sqlite3_finalize(retained) }
+            sqlite3_bind_int64(retained, 1, original.id)
+            return sqlite3_step(retained) == SQLITE_ROW
+        }
+    }
+
     /// Exact retained first-pass rows for one canonical AAC path. This is an internal publication
     /// boundary, not a search endpoint; callers must retain full-row source proofs.
     public func getContextBatchEntries(batchAudioPath: String) throws -> [AudioTranscription] {
@@ -1741,6 +1855,9 @@ public actor AudioTranscriptionQueries {
         audioVariant: String,
         qualityFlags: String?
     ) throws {
+        guard !Self.hasSpellingRevisionFlag(qualityFlags) else {
+            throw DatabaseError.queryExecutionFailed("Spelling revision requires guarded publication")
+        }
         let sql = """
             UPDATE audio_captures
             SET text = ?,
@@ -2780,6 +2897,7 @@ public actor AudioTranscriptionQueries {
         privacyFence: NativeMutationFence? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> Int {
+        guard !Self.hasSpellingRevisionFlag(qualityFlag) else { return 0 }
         func update() throws -> Int {
             let sql = """
                 UPDATE audio_captures

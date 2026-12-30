@@ -3,6 +3,7 @@ import AppKit
 import Foundation
 import Processing
 import Shared
+import SQLCipher
 import Storage
 import SwiftUI
 import XCTest
@@ -119,6 +120,114 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
             } catch { XCTAssertEqual(error as? TranscriptAudioError, .unverifiedExcerpt) }
         }
         try await fixture.close()
+    }
+
+    func testSpellingRevisionRemainsAnUntimedDraftWithVerifiedWholeOriginalActions() async throws {
+        let fixture = try await Fixture.make()
+        addTeardownBlock {
+            try await fixture.close()
+            try FileManager.default.removeItem(at: fixture.root)
+        }
+        let (raw, revision) = try await fixture.seedSpellingRevision()
+        let reader = await fixture.coordinator.getAudioTranscriptionQueries()
+        let queries = try XCTUnwrap(reader)
+        let retained = try await queries.getRetainedFirstPassEntry(id: raw.id)
+        let latestRaw = try await queries.getContextEntry(id: raw.id)
+        XCTAssertEqual(retained, raw)
+        XCTAssertNil(latestRaw)
+
+        let presentation = try XCTUnwrap(TranscriptPresentationPolicy.presentationRows(from: [revision]).first)
+        XCTAssertEqual(presentation.displayText, "We kept the original wording here.")
+        XCTAssertEqual(presentation.textPreparationLabel, "Draft excerpt · no full transcript available")
+        let saved = LiveTranscriptFeed.savedWords(in: .recording(revision))
+        XCTAssertEqual(saved?.stage, .preview)
+        XCTAssertEqual(saved?.isProvisional, true)
+
+        let request = TranscriptAudioRequest(transcription: revision)
+        XCTAssertTrue(request.requiresVerifiedExcerpt)
+        XCTAssertNotNil(request.excerpt)
+        for surface in [TranscriptAudioPlayback.Surface.live, .timeline] {
+            let playback = TranscriptAudioPlayback(coordinator: fixture.coordinator, surface: surface, isMuted: true)
+            playback.toggle(request)
+            await playback.preparationTask?.value
+            XCTAssertEqual(playback.state.phase, .playing, playback.state.message ?? "")
+            XCTAssertEqual(playback.excerptPlayer?.data, fixture.original)
+            XCTAssertEqual(playback.excerptPlayer?.duration ?? 0, 4, accuracy: 0.1)
+            XCTAssertNil(playback.player)
+            playback.stop(reason: .closed)
+        }
+        let finder = try await TranscriptFinderSelection.resolve(request, coordinator: fixture.coordinator)
+        try finder.select { url in
+            XCTAssertTrue(url.isFileReferenceURL())
+            XCTAssertEqual(try? Data(contentsOf: url as URL), fixture.original)
+        }
+
+        try await queries.updateTranscriptionText(id: revision.id, text: "We kept the orignal wordings here.")
+        XCTAssertThrowsError(try finder.select { _ in XCTFail("The spelling revision changed before Finder dispatch") })
+        let playback = TranscriptAudioPlayback(coordinator: fixture.coordinator, surface: .live, isMuted: true)
+        playback.toggle(request)
+        await playback.preparationTask?.value
+        XCTAssertEqual(playback.state.phase, .failed)
+        XCTAssertNil(playback.excerptPlayer)
+        do {
+            _ = try await TranscriptFinderSelection.resolve(request, coordinator: fixture.coordinator)
+            XCTFail("A stale spelling revision reached Finder")
+        } catch { XCTAssertEqual(error as? TranscriptAudioError, .unverifiedExcerpt) }
+    }
+
+    func testSpellingRevisionWithWrongRecordingRangeCannotPlayThroughVerifiedOrLegacyRoutes() async throws {
+        let fixture = try await Fixture.make()
+        addTeardownBlock {
+            try await fixture.close()
+            try FileManager.default.removeItem(at: fixture.root)
+        }
+        let (_, revision) = try await fixture.seedSpellingRevision(endOffsetMilliseconds: -100)
+        let request = TranscriptAudioRequest(transcription: revision)
+        XCTAssertTrue(request.requiresVerifiedExcerpt)
+        let playback = TranscriptAudioPlayback(coordinator: fixture.coordinator, surface: .timeline, isMuted: true)
+        playback.toggle(request)
+        await playback.preparationTask?.value
+        XCTAssertEqual(playback.state.phase, .failed)
+        XCTAssertNil(playback.excerptPlayer)
+        XCTAssertNil(playback.player)
+        do {
+            _ = try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: fixture.root)
+            XCTFail("The legacy player opened a spelling revision")
+        } catch { XCTAssertEqual(error as? TranscriptAudioError, .unverifiedExcerpt) }
+        do {
+            _ = try await TranscriptFinderSelection.resolve(request, coordinator: fixture.coordinator)
+            XCTFail("The incorrect range reached Finder")
+        } catch { XCTAssertNotNil(error as? MarkerAudioMediaError) }
+    }
+
+    func testMalformedSpellingFlagsCannotFallBackToLegacyPlaybackOrFinder() async throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_test.m4a"
+        for (flags, pass, status) in [
+            (AudioPreparationMetadata.spellingRevisionToken, 3, "transcribed"),
+            (AudioPreparationMetadata.spellingRevision + ",extra", 3, "needs_review"),
+            (AudioPreparationMetadata.spellingRevision, 1, "needs_review")
+        ] {
+            let row = AudioTranscription(id: 1, sessionID: nil, text: "Authored words", startTime: date,
+                endTime: date.addingTimeInterval(3), source: .system, confidence: nil, createdAt: date,
+                audioPath: path, batchAudioPath: pass == 3 ? path : nil, transcriptStatus: status,
+                qualityFlags: flags, transcriptionPass: pass)
+            let request = TranscriptAudioRequest(transcription: row)
+            XCTAssertNil(LiveTranscriptFeed.savedWords(in: .recording(row)))
+            XCTAssertTrue(request.requiresVerifiedExcerpt)
+            XCTAssertNil(request.excerpt)
+            let playback = TranscriptAudioPlayback(resolve: { _ in
+                XCTFail("Unrecognized spelling flags reached legacy playback")
+                throw TranscriptAudioError.unavailable
+            }, isMuted: true)
+            playback.toggle(request)
+            await playback.preparationTask?.value
+            XCTAssertEqual(playback.state.message, TranscriptAudioError.unverifiedExcerpt.message)
+            do {
+                _ = try await TranscriptAudioFileResolver.resolveURL(request: request, storageRoot: FileManager.default.temporaryDirectory)
+                XCTFail("Unrecognized spelling flags reached legacy Finder resolution")
+            } catch { XCTAssertEqual(error as? TranscriptAudioError, .excerptReveal) }
+        }
     }
 
     func testRevealHandsTheActualFileReferenceToFinderAndRefusesMissingOrReplacedRecordings() async throws {
@@ -328,6 +437,29 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
                         sampleCount: 64_000, sampleRate: 16_000, approximateOrigin: origin), batchStartSample: 0)]))
             return Self(root: root, database: database, services: services, coordinator: coordinator, row: row, manifest: manifest, url: url,
                         original: try Data(contentsOf: url), replacement: try Data(contentsOf: root.appendingPathComponent(other.filePath)))
+        }
+
+        func seedSpellingRevision(endOffsetMilliseconds: Int = 0) async throws -> (AudioTranscription, AudioTranscription) {
+            let reader = await coordinator.getAudioTranscriptionQueries()
+            let queries = try XCTUnwrap(reader)
+            try await queries.updateBatchOutcome(id: row.id, text: "We kept the orignal wording here.",
+                transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
+                qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+            let current = try await queries.getContextEntry(id: row.id)
+            let raw = try XCTUnwrap(current)
+            // Seed a persisted pass for the read-side test, including malformed historical rows.
+            let connection = await database.getConnection()
+            let pointer = try XCTUnwrap(connection)
+            XCTAssertEqual(sqlite3_exec(pointer, """
+                INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcription_pass,batch_audio_path,
+                    transcript_status,audio_variant,quality_flags)
+                SELECT 'We kept the original wording here.',start_time,end_time+\(endOffsetMilliseconds),source,audio_path,3,audio_path,
+                    'needs_review','raw','\(AudioPreparationMetadata.spellingRevision)'
+                FROM audio_captures WHERE id=\(raw.id)
+                """, nil, nil, nil), SQLITE_OK)
+            let id = sqlite3_last_insert_rowid(pointer)
+            let revised = try await queries.getContextEntry(id: id)
+            return (raw, try XCTUnwrap(revised))
         }
 
         func close() async throws { try await services.shutdown() }

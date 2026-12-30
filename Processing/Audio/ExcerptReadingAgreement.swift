@@ -18,7 +18,8 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         let start: Date
         let media: UntranscribedBatch.VerifiedMedia
         let windows: [Range<Int64>]
-        let fingerprint: HashedAuthenticationCode<SHA256>
+        let fingerprint: HashedAuthenticationCode<SHA256>?
+        let spelling: HashedAuthenticationCode<SHA256>?
         var waiting: Waiting?
         var timing: PartialTiming?
     }
@@ -32,12 +33,15 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         fileprivate let rowID: Int64
         fileprivate let words: [Range<Double>?]
         fileprivate let scores: [Double?]
+        fileprivate let spellingOnly: Bool
     }
 
     struct Completion: Sendable {
         let reading: DetailedTranscriptionResult
         let isCurrent: @Sendable () -> Bool
     }
+
+    typealias Spelling = AudioTranscriptionQueries.SpellingReview
 
     private let lock = NSLock()
     private let key = SymmetricKey(size: .bits256)
@@ -52,9 +56,10 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         lock.withLock { recent.removeAll() }
     }
 
-    private func fingerprint(saved: String, full: String) -> HashedAuthenticationCode<SHA256>? {
+    private func fingerprint(saved: String, full: String, spelling: Bool = false) -> HashedAuthenticationCode<SHA256>? {
         guard !saved.isEmpty, saved.utf8.count <= 4096,
-              let words = TranscriptRevisionQuality.agreementWords(full) else { return nil }
+              let words = spelling ? TranscriptRevisionQuality.spellingAgreementWords(full)?.joined(separator: " ")
+                                   : TranscriptRevisionQuality.agreementWords(full) else { return nil }
         // Keep the saved draft byte-exact. Use all words of the independent
         // reading, including any words in the overlapping recording interval.
         var message = withUnsafeBytes(of: UInt32(saved.utf8.count).bigEndian) { Data($0) }
@@ -71,8 +76,13 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
               (6...256).contains(windows.count), media.manifest.sampleRate == 16_000,
               windows.allSatisfy({ !$0.isEmpty && $0.lowerBound >= 0 && $0.upperBound <= media.manifest.frameCount }),
               media.manifest.sourceRanges.count <= 1024, let fence = media.privacyFence,
-              !BackgroundProcessingContext.isCancelled, media.isCurrent(),
-              let fingerprint = fingerprint(saved: saved, full: reading.text) else { return }
+              !BackgroundProcessingContext.isCancelled, media.isCurrent() else { return }
+        let ordinary = fingerprint(saved: saved, full: reading.text)
+        // A punctuated reading can support one spelling check. It cannot
+        // skip an ordinary review or authorise a full replacement.
+        let spelling = windows.count <= 32 && saved.utf8.count <= 1024
+            ? fingerprint(saved: saved, full: reading.text, spelling: true) : nil
+        guard ordinary != nil || (spelling != nil && !waiting) else { return }
         let handoff = waiting ? Waiting(draft: HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key)) : nil
         let time = now()
         try? fence.withAdmission {
@@ -85,7 +95,8 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
                     recent[oldest.key] = nil
                 }
                 recent[media.rowID] = Evidence(expires: time.advanced(by: .seconds(900)), start: start,
-                                              media: media, windows: windows, fingerprint: fingerprint, waiting: handoff)
+                                              media: media, windows: windows, fingerprint: ordinary,
+                                              spelling: spelling, waiting: handoff)
             }
         }
     }
@@ -117,14 +128,15 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
     }
 
     private func sameReading(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
-                             privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult) -> Evidence? {
+                             privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult,
+                             spelling: Bool = false) -> Evidence? {
         guard reading.whisperArchitecture == .largeV3Turbo, reading.language == "en",
               !BackgroundProcessingContext.isCancelled,
               let prior = lock.withLock({ recent[rowID] }), prior.waiting == nil,
               prior.expires > now(), prior.start == start, prior.media.privacyFence === privacyFence,
               prior.media.manifest == manifest, prior.media.isCurrent(),
-              let fingerprint = fingerprint(saved: saved, full: reading.text),
-              prior.fingerprint == fingerprint else { return nil }
+              let fingerprint = fingerprint(saved: saved, full: reading.text, spelling: spelling),
+              (spelling ? prior.spelling : prior.fingerprint) == fingerprint else { return nil }
         return prior
     }
 
@@ -195,7 +207,84 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
             scores[index] = score
             previous = word.end
         }
-        return PartialTiming(evidenceID: prior.id, rowID: rowID, words: positions, scores: scores)
+        return PartialTiming(evidenceID: prior.id, rowID: rowID, words: positions, scores: scores, spellingOnly: false)
+    }
+
+    // Validate the timing labels against this exact reading. A contextual
+    // pass may lack one distant label. Never infer its time from a neighbour.
+    private func spellingPositions(_ reading: DetailedTranscriptionResult, prior: Evidence,
+                                   rowID: Int64, contextual: Bool) -> PartialTiming? {
+        let count = prior.windows.count
+        guard (6...32).contains(count), reading.text.utf8.count <= 1024,
+              (count - 1...count).contains(reading.words.count),
+              reading.words.allSatisfy({ $0.word.utf8.count <= 128 }),
+              let mean = LocalAudioRefinementDecode.revisionConfidence(reading.words), mean >= 0.90 else { return nil }
+        let fields = reading.text.split(whereSeparator: \.isWhitespace)
+        guard fields.count == count else { return nil }
+        let timed = reading.words.map { $0.word.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var skipped = count
+        if contextual, reading.wordTimingCoverage == .partial, timed.count == count - 1 {
+            let matches = fields.indices.filter { skipped in
+                fields.indices.lazy.filter { $0 != skipped }.map { String(fields[$0]) }.elementsEqual(timed)
+            }
+            guard matches.count == 1 else { return nil }
+            skipped = matches[0]
+        } else {
+            guard reading.wordTimingCoverage == .complete, fields.map(String.init) == timed else { return nil }
+        }
+        let duration = Double(prior.media.manifest.frameCount) / Double(prior.media.manifest.sampleRate)
+        var positions = [Range<Double>?](repeating: nil, count: count)
+        var scores = [Double?](repeating: nil, count: count)
+        var previous = 0.0
+        for (offset, word) in reading.words.enumerated() {
+            let index = offset < skipped ? offset : offset + 1
+            guard previous <= word.start, word.start < word.end, word.end <= duration,
+                  let score = word.confidence, (0.65...1).contains(score) else { return nil }
+            positions[index] = word.start..<word.end
+            scores[index] = score
+            previous = word.end
+        }
+        return PartialTiming(evidenceID: prior.id, rowID: rowID, words: positions, scores: scores, spellingOnly: true)
+    }
+
+    func spellingTiming(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
+                        privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult,
+                        windows: [Range<Int64>]?) -> PartialTiming? {
+        guard reading.wordTimingCoverage == .complete,
+              let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
+                                      privacyFence: privacyFence, reading: reading, spelling: true),
+              windows == prior.windows else { return nil }
+        return spellingPositions(reading, prior: prior, rowID: rowID, contextual: false)
+    }
+
+    /// Only the edit and its immediate, unchanged neighbours supply position
+    /// evidence. Other words keep the draft spelling and remain untimed.
+    func spelling(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
+                  privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult,
+                  prompt: String, queries: AudioTranscriptionQueries) -> Spelling? {
+        guard prompt.utf8.count <= 4096,
+              let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
+                                      privacyFence: privacyFence, reading: reading, spelling: true),
+              let timing = prior.timing, timing.spellingOnly,
+              let next = spellingPositions(reading, prior: prior, rowID: rowID, contextual: true),
+              let change = TranscriptRevisionQuality.localSpelling(saved: saved, full: reading.text),
+              let fields = TranscriptRevisionQuality.spellingAgreementWords(reading.text),
+              !prompt.lowercased().split(whereSeparator: { !$0.isLetter }).contains(where: { $0 == fields[change.index] })
+        else { return nil }
+        let rate = Double(manifest.sampleRate)
+        for index in (change.index - 2)...min(change.index + 1, prior.windows.count - 1) {
+            let window = prior.windows[index]
+            guard let a = timing.words[index], let b = next.words[index],
+                  (timing.scores[index] ?? 0) >= 0.90, (next.scores[index] ?? 0) >= 0.90,
+                  min(a.lowerBound, b.lowerBound) >= Double(window.lowerBound) / rate,
+                  max(a.upperBound, b.upperBound) <= Double(window.upperBound) / rate,
+                  abs(a.lowerBound - b.lowerBound) <= 0.04, abs(a.upperBound - b.upperBound) <= 0.04
+            else { return nil }
+            let shared = min(a.upperBound, b.upperBound) - max(a.lowerBound, b.lowerBound)
+            guard shared >= 0.8 * max(a.upperBound - a.lowerBound, b.upperBound - b.lowerBound) else { return nil }
+        }
+        let current = revalidation(prior, timing, saved, queries)
+        return current() ? Spelling(saved: saved, corrected: change.corrected, media: prior.media, isCurrent: current) : nil
     }
 
     func didRetain(_ timing: PartialTiming) {
@@ -214,7 +303,7 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         guard reading.wordTimingCoverage == .complete,
               let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
                                       privacyFence: privacyFence, reading: reading),
-              let timing = prior.timing, timing.words.count == reading.words.count,
+              let timing = prior.timing, !timing.spellingOnly, timing.words.count == reading.words.count,
               let last = TranscriptRevisionQuality.agreementWords(reading.text)?.split(separator: " ").last,
               prompt.utf8.count <= 4096,
               !prompt.lowercased().split(whereSeparator: { !$0.isLetter }).contains(where: { $0 == last.lowercased() })
@@ -250,15 +339,20 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
             previous = word.end
             previousIndependent = chosen.upperBound
         }
-        let current: @Sendable () -> Bool = { [self] in
-            guard !BackgroundProcessingContext.isCancelled, prior.expires > now(), prior.media.isCurrent(),
-                  prior.windows == queries.excerptWindows(rowID: rowID, manifest: manifest, saved: saved)
-            else { return false }
-            return lock.withLock { recent[rowID]?.timing?.id == timing.id }
-        }
+        let current = revalidation(prior, timing, saved, queries)
         guard current() else { return nil }
         return Completion(reading: .init(text: reading.text, words: completed, language: reading.language,
             duration: reading.duration, wordTimingCoverage: .complete, whisperArchitecture: reading.whisperArchitecture),
             isCurrent: current)
+    }
+
+    private func revalidation(_ prior: Evidence, _ timing: PartialTiming, _ saved: String,
+                              _ queries: AudioTranscriptionQueries) -> @Sendable () -> Bool {
+        { [self] in
+            guard !BackgroundProcessingContext.isCancelled, prior.expires > now(), prior.media.isCurrent(),
+                  prior.windows == queries.excerptWindows(rowID: timing.rowID, manifest: prior.media.manifest, saved: saved)
+            else { return false }
+            return lock.withLock { recent[timing.rowID]?.timing?.id == timing.id }
+        }
     }
 }
