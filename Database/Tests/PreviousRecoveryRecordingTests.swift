@@ -60,6 +60,30 @@ final class PreviousRecoveryRecordingTests: XCTestCase {
         try await fixture.database.close()
     }
 
+    func testRawPlaybackUsesAuthenticatedFramesWhenPacketTimestampsIncludeAGap() async throws {
+        let fixture = try await makeOlderWAVE()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let selection = try await fixture.queries.getOldestUntranscribedBatch()
+        let batch = try XCTUnwrap(selection)
+        let registered = makeManifest(for: batch, store: fixture.store, clock: false)
+        let handle = await fixture.database.getConnection()
+        let db = try XCTUnwrap(handle)
+        try PipelineSQL.execute(db, "UPDATE audio_captures SET end_time=end_time+250 WHERE id=?", [.integer(batch.id)])
+        func read() async throws -> Range<Int64>? {
+            try await fixture.database.originalWavePlaybackSpan(rowID: batch.id, path: batch.audioPath, source: batch.source,
+                manifest: registered, frames: registered.frameCount)?.playbackFrames
+        }
+        let whole = try await read()
+        XCTAssertEqual(whole, 0..<16_000)
+        try PipelineSQL.execute(db, "UPDATE audio_captures SET start_time=start_time+1 WHERE id=?", [.integer(batch.id)])
+        let wrongStart = try await read()
+        XCTAssertNil(wrongStart)
+        try PipelineSQL.execute(db, "UPDATE audio_captures SET batch_audio_path=audio_path WHERE id=?", [.integer(batch.id)])
+        let outOfRange = try await read()
+        XCTAssertNil(outOfRange, "A sentence still requires valid recording-relative bounds")
+        try await fixture.database.close()
+    }
+
     private func makeOlderWAVE() async throws
         -> (root: URL, database: DatabaseManager, queries: AudioTranscriptionQueries, store: UUID) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

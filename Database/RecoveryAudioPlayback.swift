@@ -66,11 +66,19 @@ extension DatabaseManager {
         case SQLITE_DONE: return nil
         case SQLITE_ROW:
             let start = sqlite3_column_int64(stmt, 0)
-            let raw = sqlite3_column_int(stmt, 2) != 0
-            guard !raw || start == origin,
-                  let interval = AudioPrivacyPlaybackSpan.interval(origin: origin, start: start,
-                      end: sqlite3_column_int64(stmt, 1), frames: frames) else { return nil }
-            return .init(rowID: rowID, path: path, digest: digest, frames: frames, playbackFrames: raw ? 0..<frames : interval)
+            let end = sqlite3_column_int64(stmt, 1)
+            let range: Range<Int64>
+            if sqlite3_column_int(stmt, 2) != 0 {
+                // A raw row measures elapsed packet time, including any gap.
+                // The verified file owns exactly the samples that arrived.
+                guard start == origin, end > start else { return nil }
+                range = 0..<frames
+            } else {
+                guard let interval = AudioPrivacyPlaybackSpan.interval(origin: origin, start: start,
+                    end: end, frames: frames) else { return nil }
+                range = interval
+            }
+            return .init(rowID: rowID, path: path, digest: digest, frames: frames, playbackFrames: range)
         default: throw AudioPrivacyIntervalError.unavailable
         }
     }

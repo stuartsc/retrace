@@ -74,12 +74,15 @@ enum RecordingPCM {
         let end = pcm.startIndex + Int(range.upperBound) * bytesPerSample
         var bytes = header(pcmBytes: end - start, bytesPerSample: bytesPerSample, tagged: false)
         bytes.append(pcm[start..<end])
+        // RIFF chunks are word aligned. Padding belongs to the container,
+        // never to the data chunk or the verified sample count.
+        if !(end - start).isMultiple(of: 2) { bytes.append(0) }
         return bytes
     }
 
     private static func header(pcmBytes: Int, bytesPerSample: Int = 2, tagged: Bool = true) -> Data {
         var bytes = riff
-        appendLE(UInt32((tagged ? headerBytes : 44) + pcmBytes - 8), to: &bytes)
+        appendLE(UInt32((tagged ? headerBytes : 44) + pcmBytes + pcmBytes % 2 - 8), to: &bytes)
         bytes.append(wave)
         bytes.append(contentsOf: "fmt ".utf8)
         appendLE(UInt32(16), to: &bytes) // PCM format chunk size
