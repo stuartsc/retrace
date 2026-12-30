@@ -27,6 +27,12 @@ extension AudioTranscription {
 /// Recent capture-to-text joins for the Live reader. No PCM, recognised words or
 /// SQLite work are retained here. Old recordings still read through normal history.
 public final class ConversationAudioLineage: @unchecked Sendable {
+    private struct Sentence {
+        let samples: Range<Int64>
+        let timed: Bool
+        var position: ConversationAudioAnchor.SentencePosition = .unknown
+    }
+
     private struct Recording {
         let rawID: Int64
         let manifest: AudioMediaManifest
@@ -38,7 +44,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         var conflicted = false
         var nativeRanges: [Range<Int64>] = []
         var sentencePass = 0
-        var sentences = [Int64: (Int, Range<Int64>, Bool)]()
+        var sentences = [Int64: Sentence]()
     }
     private let lock = NSLock()
     private let key = SymmetricKey(size: .bits256)
@@ -93,7 +99,8 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                 envelope = lower..<upper
             }
             return ConversationAudioAnchor(storeID: storeID, source: source, identity: identity,
-                samples: whole, recognisedRanges: [], savedSentenceEnvelope: envelope)
+                samples: whole, recognisedRanges: [], savedSentenceEnvelope: envelope,
+                sentencePosition: isSentence && envelope == nil ? .only : .unknown)
         }
     }
 
@@ -180,7 +187,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let pass = first.transcriptionPass
         // Advance whole passes together. The history reader also selects the latest
         // pass atomically; a stale UI page cannot borrow its replacement's ranges.
-        var current: [Int64: (Int, Range<Int64>, Bool)] = [:]
+        var current: [Int64: Sentence] = [:]
         for (id, row) in zip(ids, records) {
             guard row.batchAudioPath == path, row.audioPath == path,
                   row.source == recording.manifest.source, row.transcriptionPass == pass else { return }
@@ -204,7 +211,25 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                 // Untimed full-pass fallback opens the recording, never a guessed word.
                 samples = source.startSample..<(source.startSample + source.sampleCount)
             } else { continue }
-            current[id] = (row.transcriptionPass, samples, !row.words.isEmpty)
+            current[id] = Sentence(samples: samples, timed: !row.words.isEmpty)
+        }
+        // A filtered read cannot establish these positions. Only classify the
+        // complete commit, and leave ambiguous or incompletely timed passes unknown.
+        if current.count == records.count {
+            let ordered = current.sorted { $0.value.samples.lowerBound < $1.value.samples.lowerBound }
+            if zip(ordered, ordered.dropFirst()).allSatisfy({ $0.value.samples.upperBound <= $1.value.samples.lowerBound }) {
+                for (index, entry) in ordered.enumerated() {
+                    let position: ConversationAudioAnchor.SentencePosition
+                    switch index {
+                    case 0:
+                        position = ordered.count == 1 ? .only : .first(followingStart: ordered[1].value.samples.lowerBound)
+                    case ordered.count - 1:
+                        position = .last(precedingEnd: ordered[index - 1].value.samples.upperBound)
+                    default: position = .interior
+                    }
+                    current[entry.key]?.position = position
+                }
+            }
         }
         lock.withLock {
             guard let latest = byPath[path], latest.manifest == recording.manifest,
@@ -224,6 +249,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             let samples: Range<Int64>
             var recognised: [Range<Int64>]?
             var requiresExact = false
+            var sentencePosition: ConversationAudioAnchor.SentencePosition = .unknown
             if row.batchAudioPath == nil, row.id == recording.rawID, row.transcriptionPass == 1 {
                 if AudioPreparationMetadata.isWindowedExcerpt(row.qualityFlags),
                    let first = recording.sourceWindows.first, let last = recording.sourceWindows.last {
@@ -234,16 +260,17 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                     samples = identity.startSample..<(identity.startSample + identity.sampleCount)
                     recognised = recording.nativeRanges
                 } else { continue }
-            } else if row.batchAudioPath == path, let (pass, range, timed) = recording.sentences[row.id],
-                      pass == row.transcriptionPass {
-                samples = range
-                if !timed { recognised = [] }
-            }
-            else { continue }
+            } else if row.batchAudioPath == path, recording.sentencePass == row.transcriptionPass,
+                      let sentence = recording.sentences[row.id] {
+                samples = sentence.samples
+                if !sentence.timed { recognised = [] }
+                sentencePosition = sentence.position
+            } else { continue }
             result[row.id] = ConversationAudioAnchor(storeID: storeID, source: row.source, identity: identity,
                                                     samples: samples, recognisedRanges: recognised, requiresExactPreviewRange: requiresExact,
                                                     excerptGrant: requiresExact ? recording.excerptGrant : nil,
-                                                    recognisedUTF8Lengths: requiresExact ? recording.sourceUTF8Lengths : [])
+                                                    recognisedUTF8Lengths: requiresExact ? recording.sourceUTF8Lengths : [],
+                                                    sentencePosition: sentencePosition)
         }
         return result
     }

@@ -1367,7 +1367,7 @@ final class LiveContextWorkspaceTests: XCTestCase {
             let identity = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
                 startSample: samples.lowerBound, sampleCount: 240_000, sampleRate: 16_000, approximateOrigin: origin)
             anchors[id] = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: identity,
-                                                              samples: samples, recognisedRanges: []))
+                                                              samples: samples, recognisedRanges: [], sentencePosition: .only))
             rows.append(row)
         }
         return (store, rows.reversed(), anchors)

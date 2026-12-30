@@ -58,6 +58,10 @@ enum ConversationRecordingOverlap {
             return (envelope.lowerBound + margin)..<(envelope.upperBound - margin)
         }
 
+        fileprivate var isWholeRecordingReading: Bool {
+            row.batchAudioPath == nil || anchor.sentencePosition == .only
+        }
+
         fileprivate func spelling(of range: Range<Int>) -> [Substring] {
             let start = range.lowerBound == 0 ? text.startIndex : wordRanges[range.lowerBound - 1].upperBound
             let end = range.upperBound == words.count ? text.endIndex : wordRanges[range.upperBound].lowerBound
@@ -302,9 +306,8 @@ enum ConversationRecordingOverlap {
                   earlier.file.lowerBound < later.file.lowerBound, earlier.file.upperBound < later.file.upperBound,
                   PreparedTranscriptProjection.sameClockOrigin(earlier.anchor.identity.approximateOrigin,
                                                                later.anchor.identity.approximateOrigin) else { continue }
-            if earlyRows.count == 1, laterRows.count == 1 {
-                let restoredSentence = earlier.anchor.savedSentenceEnvelope != nil || later.anchor.savedSentenceEnvelope != nil
-                neighbours.append(Neighbour(earlier, later, kind: restoredSentence ? .boundarySentence : .recording))
+            if earlyRows.count == 1, laterRows.count == 1, earlier.isWholeRecordingReading, later.isWholeRecordingReading {
+                neighbours.append(Neighbour(earlier, later, kind: .recording))
                 continue
             }
             let first = earlyRows.count == 1 ? orderedSentences(earlyRows, original: earlier) : splitRecordings[start]
@@ -356,7 +359,26 @@ enum ConversationRecordingOverlap {
                 guard earlyPhrases[a.recording.words] == 1, latePhrases[b.recording.words] == 1 else { return nil }
             }
             let boundary = pair.earlier == earlier.count - 1 && pair.later == 0
+                && hasUnambiguousBoundary(a, b, shared: shared)
             return Neighbour(a.recording, b.recording, kind: boundary ? .boundarySentence : .sentence)
+        }
+    }
+
+    private static func hasUnambiguousBoundary(_ earlier: LocatedSentence, _ later: LocatedSentence,
+                                               shared: Range<Int64>) -> Bool {
+        // The committed pass can rule out overlapping siblings missing from
+        // the page. Since its sentences are disjoint, only the closest matters.
+        let laterStart = max(later.samples.lowerBound, shared.lowerBound)
+        switch earlier.recording.anchor.sentencePosition {
+        case .only: break
+        case .last(let precedingEnd) where precedingEnd <= laterStart: break
+        default: return false
+        }
+        let earlierEnd = min(earlier.samples.upperBound, shared.upperBound)
+        switch later.recording.anchor.sentencePosition {
+        case .only: return true
+        case .first(let followingStart): return followingStart >= earlierEnd
+        default: return false
         }
     }
 

@@ -734,7 +734,7 @@ final class LiveTranscriptReadingViewTests: XCTestCase {
                                     confidence: nil, createdAt: end, audioPath: path, batchAudioPath: path))
             let ranges = index < 2 ? [exactInput] : []
             anchors[id] = try XCTUnwrap(ConversationAudioAnchor(storeID: store, source: .microphone, identity: clip,
-                samples: ranges.first ?? start..<(start + count), recognisedRanges: ranges))
+                samples: ranges.first ?? start..<(start + count), recognisedRanges: ranges, sentencePosition: .only))
         }
         let page = AudioContextPage(entries: recordings.reversed(), nextCursor: nil)
         let byID = Dictionary(uniqueKeysWithValues: recordings.map { ($0.id, $0) }), savedAnchors = anchors

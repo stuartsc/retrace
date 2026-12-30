@@ -21,6 +21,14 @@ public struct ConversationExcerptGrant: Sendable, Equatable {
 /// Presentation lineage only. Navigation still resolves the original action reference.
 /// A range may enclose unaligned speech; it never establishes individual word timing.
 public struct ConversationAudioAnchor: Equatable, Sendable {
+    public enum SentencePosition: Equatable, Sendable {
+        case unknown
+        case only
+        case first(followingStart: Int64)
+        case interior
+        case last(precedingEnd: Int64)
+    }
+
     public let storeID: UUID
     public let source: AudioSource
     public let identity: LiveAudioSampleIdentity
@@ -32,24 +40,36 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
     /// They can rule out an overlap. They cannot prove identical input, replace
     /// a live draft or anchor an individual word after a restart.
     public let savedSentenceEnvelope: Range<Int64>?
+    /// Position in the committed recording transcript, including the adjacent
+    /// sample boundary needed to rule out a second overlap. A restored partial
+    /// envelope cannot supply this information.
+    public let sentencePosition: SentencePosition
     /// Lengths of the decoder results joined with one space when the draft was saved.
     public let recognisedUTF8Lengths: [Int]
 
     public init?(storeID: UUID, source: AudioSource, identity: LiveAudioSampleIdentity, samples: Range<Int64>,
                  recognisedRanges: [Range<Int64>]? = nil, requiresExactPreviewRange: Bool = false,
                  excerptGrant: ConversationExcerptGrant? = nil, recognisedUTF8Lengths: [Int] = [],
-                 savedSentenceEnvelope: Range<Int64>? = nil) {
+                 savedSentenceEnvelope: Range<Int64>? = nil, sentencePosition: SentencePosition = .unknown) {
         guard source.isNativeCaptureTrack, identity.isValid, !samples.isEmpty,
               samples.lowerBound >= identity.startSample,
               samples.upperBound <= identity.startSample + identity.sampleCount else { return nil }
+        switch sentencePosition {
+        case .first(let followingStart):
+            guard (samples.upperBound..<(identity.startSample + identity.sampleCount)).contains(followingStart) else { return nil }
+        case .last(let precedingEnd):
+            guard precedingEnd > identity.startSample, precedingEnd <= samples.lowerBound else { return nil }
+        default: break
+        }
         let ranges = recognisedRanges ?? [samples]
         if let envelope = savedSentenceEnvelope {
-            guard ranges.isEmpty, !requiresExactPreviewRange, excerptGrant == nil,
+            guard ranges.isEmpty, !requiresExactPreviewRange, excerptGrant == nil, sentencePosition == .unknown,
                   samples.lowerBound == identity.startSample, samples.count == identity.sampleCount,
                   !envelope.isEmpty, samples.lowerBound <= envelope.lowerBound,
                   envelope.upperBound <= samples.upperBound else { return nil }
         }
         self.savedSentenceEnvelope = savedSentenceEnvelope
+        self.sentencePosition = sentencePosition
         guard ranges.count <= 128, ranges.allSatisfy({ !$0.isEmpty && samples.lowerBound <= $0.lowerBound && $0.upperBound <= samples.upperBound }) else { return nil }
         guard recognisedUTF8Lengths.isEmpty || (recognisedUTF8Lengths.count == ranges.count &&
             recognisedUTF8Lengths.allSatisfy { (1...16_384).contains($0) } &&
