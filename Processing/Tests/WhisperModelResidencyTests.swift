@@ -1,4 +1,5 @@
 import AVFoundation
+import CWhisper
 import CryptoKit
 import Darwin
 import Foundation
@@ -7,6 +8,30 @@ import Shared
 @testable import Processing
 
 final class WhisperModelResidencyTests: XCTestCase {
+    func testOnlyShortTinyPreviewAvoidsRepeatedTemperatureRetries() {
+        typealias Service = WhisperCppTranscriptionService
+        func configuration(frames: Int, width: Int32 = 384) -> whisper_full_params {
+            var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
+            Service.configureRecallFirstDecoding(&params)
+            Service.configurePreview(&params, sampleCount: frames, modelContext: 1_500, audioLayers: 4, audioWidth: width)
+            return params
+        }
+        for frames in [9_600, 19_200, 80_000] {
+            let preview = configuration(frames: frames)
+            XCTAssertEqual(preview.audio_ctx, 352)
+            XCTAssertEqual(preview.temperature_inc, 0)
+            XCTAssertEqual(preview.no_speech_thold, Service.recallFirstNoSpeechThreshold)
+            XCTAssertEqual(preview.logprob_thold, Service.recallFirstLogprobThreshold)
+        }
+        var ordinary = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
+        Service.configureRecallFirstDecoding(&ordinary)
+        XCTAssertGreaterThan(ordinary.temperature_inc, 0)
+        for other in [configuration(frames: 80_001), configuration(frames: 19_200, width: 768)] {
+            XCTAssertEqual(other.temperature_inc, ordinary.temperature_inc)
+            XCTAssertEqual(other.audio_ctx, ordinary.audio_ctx)
+        }
+    }
+
     func testShortCPUPreviewIncludesAllSamplesAndRetainsPaddingOnTheTestedModelOnly() {
         func context(_ count: Int, width: Int32 = 384, layers: Int32 = 4, capacity: Int32 = 1_500) -> Int32 {
             WhisperCppTranscriptionService.previewAudioContext(sampleCount: count, modelContext: capacity,

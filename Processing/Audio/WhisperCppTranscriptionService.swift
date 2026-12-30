@@ -212,6 +212,19 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         return 352
     }
 
+    /// A high-temperature retry can block several fresher updates. Limit
+    /// cumulative Tiny preview to one temperature, including the last prefix
+    /// that can become a saved draft. Independent reads of the original
+    /// recording and timestamped recognition keep their normal retries.
+    static func configurePreview(_ params: inout whisper_full_params, sampleCount: Int,
+                                 modelContext: Int32, audioLayers: Int32, audioWidth: Int32) {
+        let size = previewAudioContext(sampleCount: sampleCount, modelContext: modelContext,
+                                       audioLayers: audioLayers, audioWidth: audioWidth)
+        guard size > 0 else { return }
+        params.audio_ctx = size
+        params.temperature_inc = 0
+    }
+
     /// Transcribe with word-level timestamps
     public func transcribeWithTimestamps(_ audioData: Data, wordLevel: Bool = false, initialPrompt: String? = nil) async throws -> DetailedTranscriptionResult {
         try await transcribeWithTimestamps(
@@ -241,7 +254,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         params.print_timestamps = wordLevel
         params.token_timestamps = wordLevel
         if livePreview, !useGPU, !wordLevel, case .greedy = samplingStrategy {
-            params.audio_ctx = Self.previewAudioContext(sampleCount: samples.count,
+            Self.configurePreview(&params, sampleCount: samples.count,
                 modelContext: whisper_model_n_audio_ctx(ctx), audioLayers: whisper_model_n_audio_layer(ctx),
                 audioWidth: whisper_model_n_audio_state(ctx))
         }
