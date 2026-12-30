@@ -5,6 +5,7 @@ import hashlib
 from io import StringIO
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -12,9 +13,9 @@ import unittest
 from unittest.mock import patch
 
 from paced_report import (
-    DraftWindow, InputError, PRESENTATION_TEST, REPLAY_TEST, SavedRow, evaluate, load_reference, main, passage_texts,
-    reconstruct_live, replay_records, score_layers, validate_recordings, verify_linkage, verify_test_receipts,
-    verify_xctest, wire,
+    DraftWindow, InputError, PRESENTATION_TEST, RATE, REPLAY_TEST, ReferenceClip, SavedRow, evaluate,
+    load_reference, main, passage_texts, preview_timing, reconstruct_live, replay_records, score_layers,
+    validate_recordings, verify_linkage, verify_test_receipts, verify_xctest, wire,
 )
 
 
@@ -65,6 +66,151 @@ class PacedLiveTests(unittest.TestCase):
         for changes, category in cases:
             with self.subTest(category=category), self.assertRaisesRegex(InputError, category):
                 reconstruct_live(changes, 100)
+
+
+class PacedTimingTests(unittest.TestCase):
+    def timing(self, clips, changes):
+        observations = []
+        reconstruct_live(changes, clips[-1].end, observations=observations)
+        return preview_timing(clips, observations)
+
+    def test_adjacent_clips_reject_a_shared_word_in_a_cross_boundary_span(self):
+        clips = [
+            ReferenceClip(10, 100, ("amber", "foxes", "sleep")),
+            ReferenceClip(100, 200, ("amber", "owls", "gather")),
+        ]
+        report = self.timing(clips, [
+            snapshot(1),
+            snapshot(40, span(20, 35, "amber foxes sleep")),
+            snapshot(110, span(45, 100, "amber owls gather")),
+            snapshot(150, span(45, 140, "amber owls gather")),
+            snapshot(170, span(140, 160, "amber owls gather")),
+        ])
+        first_word = report["opening_word_match"]
+        phrase = report["unique_opening_phrase"]
+        self.assertEqual(first_word["matched_clips"], 2)
+        self.assertEqual(first_word["matched_seconds_p95_nearest_rank"], 70 / RATE)
+        self.assertEqual(phrase["matched_clips"], 2)
+        self.assertEqual(phrase["matched_seconds_p95_nearest_rank"], 70 / RATE)
+
+    def test_one_sample_overlap_is_ambiguous_even_with_a_unique_phrase(self):
+        clips = [
+            ReferenceClip(10, 100, ("amber", "foxes", "sleep")),
+            ReferenceClip(100, 200, ("amber", "owls", "gather")),
+        ]
+        report = self.timing(clips, [
+            snapshot(1),
+            snapshot(50, span(10, 40, "amber foxes sleep")),
+            snapshot(120, span(55, 101, "foxes sleep amber owls gather")),
+        ])
+        first_word = report["opening_word_match"]
+        phrase = report["unique_opening_phrase"]
+        for result in (first_word, phrase):
+            self.assertEqual(result["matched_clips"], 1)
+            self.assertEqual(result["boundary_ambiguous_only_clips"], 1)
+            self.assertEqual(result["missed_eligible_clips"], 0)
+            self.assertEqual(result["matched_seconds_p50_nearest_rank"], 40 / RATE)
+
+    def test_clipping_an_ambiguous_update_does_not_make_its_wording_attributable(self):
+        clips = [
+            ReferenceClip(10, 100, ("brass", "foxes", "sleep")),
+            ReferenceClip(100, 200, ("violet", "birds", "travel")),
+            ReferenceClip(200, 300, ("amber", "owls", "gather")),
+        ]
+        for crossing, clipped in (
+            (span(80, 120, "violet birds travel"), span(100, 120, "violet birds travel")),
+            (span(180, 220, "violet birds travel"), span(180, 200, "violet birds travel")),
+        ):
+            with self.subTest(crossing=crossing):
+                report = self.timing(clips, [snapshot(1), snapshot(230, crossing), snapshot(240, clipped)])
+                for key in ("opening_word_match", "unique_opening_phrase"):
+                    result = report[key]
+                    self.assertEqual(result["matched_clips"], 0)
+                    self.assertEqual(result["boundary_ambiguous_only_clips"], 1)
+                    self.assertEqual(result["missed_eligible_clips"], 2)
+
+    def test_retained_and_growing_updates_do_not_move_earlier_text_to_a_new_clip(self):
+        clips = [
+            ReferenceClip(10, 100, ("brass", "foxes", "sleep")),
+            ReferenceClip(100, 200, ("violet", "birds", "travel")),
+        ]
+        inherited = span(20, 80, "violet birds travel")
+        changes = [
+            snapshot(1),
+            snapshot(90, inherited),
+            snapshot(120, inherited, span(102, 110, "other")),
+            snapshot(135, span(40, 121, "other violet birds travel")),
+            snapshot(170, span(125, 159, "violet birds travel")),
+        ]
+        stale = self.timing(clips, changes[:-1])
+        report = self.timing(clips, changes)
+        for key in ("opening_word_match", "unique_opening_phrase"):
+            self.assertEqual(stale[key]["matched_clips"], 0)
+            self.assertEqual(stale[key]["boundary_ambiguous_only_clips"], 0)
+            self.assertEqual(stale[key]["missed_eligible_clips"], 2)
+            result = report[key]
+            self.assertEqual(result["matched_clips"], 1)
+            self.assertEqual(result["matched_seconds_p50_nearest_rank"], 70 / RATE)
+
+    def test_ambiguous_matches_and_ineligible_openings_remain_separate(self):
+        clips = [
+            ReferenceClip(10, 50, ("amber", "owls", "gather", "amber")),
+            ReferenceClip(50, 100, ("birch", "birds", "sing")),
+            ReferenceClip(100, 150, ("birch", "birds", "sing")),
+            ReferenceClip(150, 200, ("fern", "grows")),
+        ]
+        report = self.timing(clips, [
+            snapshot(1),
+            snapshot(151, span(120, 150, "birch birch")),
+        ])
+        first_word = report["opening_word_match"]
+        phrase = report["unique_opening_phrase"]
+        self.assertEqual(first_word["eligible_clips"], 3)
+        self.assertEqual(first_word["ineligible_clips"], 1)
+        self.assertEqual(first_word["missed_eligible_clips"], 3)
+        self.assertEqual(phrase["eligible_clips"], 1)
+        self.assertEqual(phrase["ineligible_clips"], 3)
+        self.assertEqual(phrase["missed_eligible_clips"], 1)
+        for result in (first_word, phrase):
+            self.assertIsNone(result["matched_seconds_p50_nearest_rank"])
+            self.assertIsNone(result["matched_seconds_p95_nearest_rank"])
+
+    def test_phrase_repeated_across_a_different_join_is_ineligible(self):
+        clips = [
+            ReferenceClip(10, 50, ("old", "amber", "owls")),
+            ReferenceClip(50, 100, ("gather", "at", "night")),
+            ReferenceClip(100, 150, ("amber", "owls", "gather")),
+        ]
+        report = self.timing(clips, [
+            snapshot(1),
+            snapshot(121, span(101, 120, "amber owls gather")),
+        ])
+        self.assertEqual(report["opening_word_match"]["matched_clips"], 1)
+        phrase = report["unique_opening_phrase"]
+        self.assertEqual(phrase["eligible_clips"], 2)
+        self.assertEqual(phrase["ineligible_clips"], 1)
+        self.assertEqual(phrase["matched_clips"], 0)
+
+    def test_two_second_fraction_includes_misses_and_uses_a_strict_cutoff(self):
+        interval = 4 * RATE
+        clips = [
+            ReferenceClip(10, interval, ("amber", "owls", "gather")),
+            ReferenceClip(interval, 2 * interval, ("birch", "birds", "sing")),
+            ReferenceClip(2 * interval, 3 * interval, ("fern", "grows", "quickly")),
+        ]
+        report = self.timing(clips, [
+            snapshot(1),
+            snapshot(10 + RATE, span(100, RATE, "amber owls gather")),
+            snapshot(interval + 2 * RATE, span(interval + 100, interval + RATE, "birch birds sing")),
+        ])
+        for key in ("opening_word_match", "unique_opening_phrase"):
+            result = report[key]
+            self.assertEqual(result["matched_seconds_p50_nearest_rank"], 1)
+            self.assertEqual(result["matched_seconds_p95_nearest_rank"], 2)
+            self.assertEqual(result["matched_fraction_of_eligible_clips"], 2 / 3)
+            self.assertEqual(result["under_2_seconds_clips"], 1)
+            self.assertEqual(result["under_2_seconds_fraction_of_eligible_clips"], 1 / 3)
+            self.assertEqual(result["under_2_seconds_fraction_of_all_clips"], 1 / 3)
 
 
 class PacedReceiptTests(unittest.TestCase):
@@ -478,7 +624,8 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                 replay_err.write_text("\n".join(test_envelope(test)) + "\n")
                 view_err.write_text("\n".join(test_envelope(PRESENTATION_TEST)) + "\n")
                 kwargs = {"replay_stderr": replay_err, "presentation_stderr": view_err}
-            with patch("paced_report.load_reference", return_value=(self.reference, {"adjacent": 50})):
+            clips = {"adjacent": [ReferenceClip(2, 50, tuple(self.reference))]}
+            with patch("paced_report.load_reference", return_value=(self.reference, {"adjacent": 50}, clips)):
                 if cli:
                     options = ["paced_report.py", "--inventory", folder, "--pcm", folder,
                                "--replay-log", str(replay), "--presentation", str(presentation)]
@@ -494,6 +641,13 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         report = self.evaluate(self.receipts)
         review = report.pop("automatic_quality_replay")
         self.assertEqual(report, self.evaluate([]))
+        timing = report["controller_preview_timing"]
+        self.assertEqual(timing["reference_clips"], 1)
+        self.assertEqual(timing["opening_word_match"]["matched_seconds_p50_nearest_rank"], 28 / RATE)
+        self.assertNotIn(self.draft, json.dumps(timing))
+        legacy = self.evaluate([], legacy=True, with_envelopes=False)
+        self.assertNotIn("controller_preview_timing", legacy)
+        self.assertEqual(legacy["layers"], report["layers"])
         self.assertEqual(review["automatic_review"]["context_status"], "promoted")
         self.assertTrue(review["automatic_review"]["last_observed_turn"]["ready"])
         self.assertTrue(review["worker_gate"]["passed"])
@@ -688,6 +842,33 @@ class PacedScoringTests(unittest.TestCase):
             pcm.write_bytes(b"not the public fixture")
             with self.assertRaisesRegex(InputError, "pcm_digest"):
                 load_reference(Path(folder) / "inventory", pcm)
+
+    def test_reference_bounds_preserve_exact_pcm_order_and_spacing(self):
+        def digest(value):
+            return hashlib.sha256(value).hexdigest()
+
+        rows = []
+        records = []
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for index, (words, frames) in enumerate(((b"amber owls gather", 100), (b"birch birds sing", 75))):
+                name = f"fixture-{index}.txt"
+                (root / f"decoded-{name}").write_bytes(words)
+                record = struct.pack("<I", frames) + bytes(2 * frames)
+                records.append(record)
+                rows.append([name, "", digest(words), "", frames, 3, digest(record)])
+            inventory = root / "inventory.json"
+            inventory.write_text(json.dumps(rows))
+            pcm = root / "fixture.bin"
+            pcm.write_bytes(b"".join(records))
+            with patch.multiple("paced_report", REFERENCE_WORDS=6, PCM_SIZE=pcm.stat().st_size,
+                                PCM_SHA256=digest(pcm.read_bytes())), patch.multiple(
+                    "speech_accuracy.saved_sentences", CLIPS=2, INVENTORY_SHA256=digest(inventory.read_bytes())):
+                words, totals, clips = load_reference(inventory, pcm)
+            self.assertEqual(words, "amber owls gather birch birds sing".split())
+            self.assertEqual([(clip.start, clip.end) for clip in clips["adjacent"]], [(6400, 6500), (6500, 6575)])
+            self.assertEqual([(clip.start, clip.end) for clip in clips["room"]], [(6400, 6500), (12900, 12975)])
+            self.assertEqual(totals, {"adjacent": 54575, "room": 60975})
 
     def test_cli_reports_only_a_category_for_unreadable_input(self):
         script = Path(__file__).with_name("paced_report.py")

@@ -25,7 +25,10 @@ from speech_accuracy.score import InputError, PrivateArgumentParser, align, requ
 
 RATE = 16_000
 REFERENCE_WORDS = 218
-JOIN_FRAMES = {"adjacent": 0, "room": 6_400}
+LEADING_FRAMES = 6_400
+TRAILING_FRAMES = 48_000
+JOIN_FRAMES = {"adjacent": 0, "room": LEADING_FRAMES}
+OPENING_PHRASE_WORDS = 3
 MARKER = re.compile(r"PACED_([A-Z_]+) ")
 PROOF = re.compile(r"indexed=([0-9]+) verified=([0-9]+) recovery=([0-9]+) covered=([0-9]+)")
 ROW_COUNTS = re.compile(r"([0-9]+) PENDING ([0-9]+)")
@@ -64,28 +67,38 @@ REVIEW_TURN = re.compile(
 REVIEW_END = re.compile(r"PUBLIC_REVIEW stage=automatic status=(?P<status>exhausted|deferred|timedOut)")
 
 
+@dataclass(frozen=True)
+class ReferenceClip:
+    start: int
+    end: int
+    words: tuple[str, ...]
+
+
 def load_reference(inventory, pcm):
     pack = read_bounded(pcm, PCM_SIZE)
     require(len(pack) == PCM_SIZE and hashlib.sha256(pack).hexdigest() == PCM_SHA256, "pcm_digest")
     words = []
+    clips = {spacing: [] for spacing in JOIN_FRAMES}
     offset = 0
     samples = 0
     rows = load_inventory(inventory)
-    for name, _, reference_sha, _, frames, word_count, record_sha in rows:
+    for index, (name, _, reference_sha, _, frames, word_count, record_sha) in enumerate(rows):
         reference = read_bounded(inventory.parent / ("decoded-" + Path(name).name), 4096)
         require(hashlib.sha256(reference).hexdigest() == reference_sha, "reference_digest")
-        clip_words = tokens(reference.decode("utf-8"))
+        clip_words = tuple(tokens(reference.decode("utf-8")))
         require(len(clip_words) == word_count, "reference_word_count")
         words.extend(clip_words)
         end = offset + 4 + 2 * frames
         require(end <= len(pack) and struct.unpack_from("<I", pack, offset)[0] == frames
                 and hashlib.sha256(pack[offset:end]).hexdigest() == record_sha, "pcm_record")
+        for spacing, join in JOIN_FRAMES.items():
+            start = LEADING_FRAMES + samples + index * join
+            clips[spacing].append(ReferenceClip(start, start + frames, clip_words))
         samples += frames
         offset = end
     require(offset == len(pack) and len(words) == REFERENCE_WORDS, "reference_coverage")
-    totals = {spacing: samples + 6_400 + (len(rows) - 1) * join + 48_000
-              for spacing, join in JOIN_FRAMES.items()}
-    return words, totals
+    totals = {spacing: sequence[-1].end + TRAILING_FRAMES for spacing, sequence in clips.items()}
+    return words, totals, clips
 
 
 def wire_bytes(payload):
@@ -136,7 +149,7 @@ class Span:
         return cls(start, end, word_text(obj["text"]))
 
 
-def reconstruct_live(changes, limit, *, growth=None):
+def reconstruct_live(changes, limit, *, growth=None, observations=None):
     require(2 <= len(changes) <= 2048, "snapshot_count")
     archived = []
     previous = []
@@ -162,8 +175,91 @@ def reconstruct_live(changes, limit, *, growth=None):
             archived.extend(span for span in previous if span.end <= current[0].start)
         if archived:
             require(archived[-1].end <= current[0].start, "evicted_span_overlap")
+        if observations is not None:
+            observations.append((seen, current))
         previous = current
     return archived + previous, previous
+
+
+def occurrences(words, phrase):
+    size = len(phrase)
+    return sum(words[index:index + size] == phrase for index in range(len(words) - size + 1))
+
+
+def opening_observation(clip, opening, updates):
+    earlier_match_end = 0
+    left_carry_end = clip.start
+    right_carry_start = clip.end
+    boundary_match = False
+    for seen, span, words in updates:
+        if span.start >= clip.end:
+            continue
+        count = occurrences(words, opening)
+        if not count:
+            continue
+        if span.end <= clip.start:
+            earlier_match_end = max(earlier_match_end, span.end)
+            continue
+        if span.start < clip.start or span.end > clip.end:
+            boundary_match = boundary_match or span.start >= earlier_match_end
+            # A later range cut from this input cannot establish where the
+            # already-observed wording came from.
+            if span.start < clip.start:
+                left_carry_end = max(left_carry_end, span.end)
+            if span.end > clip.end:
+                right_carry_start = min(right_carry_start, span.start)
+            continue
+        if count == 1 and left_carry_end <= span.start and span.end <= right_carry_start:
+            return seen - clip.start, boundary_match
+    return None, boundary_match
+
+
+def timing_summary(results, total):
+    observed = sorted(frames for frames, _ in results if frames is not None)
+    ambiguous = sum(frames is None and boundary_match for frames, boundary_match in results)
+    under_two = sum(frames < 2 * RATE for frames in observed)
+    return {
+        "eligible_clips": len(results),
+        "ineligible_clips": total - len(results),
+        "matched_clips": len(observed),
+        "boundary_ambiguous_only_clips": ambiguous,
+        "missed_eligible_clips": len(results) - len(observed) - ambiguous,
+        "matched_fraction_of_eligible_clips": len(observed) / len(results) if results else None,
+        "matched_fraction_of_all_clips": len(observed) / total,
+        "matched_seconds_p50_nearest_rank": observed[math.ceil(0.5 * len(observed)) - 1] / RATE if observed else None,
+        "matched_seconds_p95_nearest_rank": observed[math.ceil(0.95 * len(observed)) - 1] / RATE if observed else None,
+        "under_2_seconds_clips": under_two,
+        "under_2_seconds_fraction_of_eligible_clips": under_two / len(results) if results else None,
+        "under_2_seconds_fraction_of_all_clips": under_two / total,
+    }
+
+
+def preview_timing(clips, observations):
+    updates = []
+    observed = set()
+    for seen, spans in observations:
+        for span in spans:
+            if span not in observed:
+                observed.add(span)
+                updates.append((seen, span, tuple(tokens(span.text))))
+    first_word = []
+    early_phrase = []
+    reference = tuple(word for clip in clips for word in clip.words)
+    for clip in clips:
+        opening_word = clip.words[:1]
+        if opening_word and occurrences(clip.words, opening_word) == 1:
+            first_word.append(opening_observation(clip, opening_word, updates))
+        opening_phrase = clip.words[:OPENING_PHRASE_WORDS]
+        if (len(opening_phrase) == OPENING_PHRASE_WORDS
+                and occurrences(reference, opening_phrase) == 1):
+            early_phrase.append(opening_observation(clip, opening_phrase, updates))
+    return {
+        "basis": "controller_poll_elapsed_from_public_clip_boundary",
+        "reference_clips": len(clips),
+        "opening_phrase_words": OPENING_PHRASE_WORDS,
+        "opening_word_match": timing_summary(first_word, len(clips)),
+        "unique_opening_phrase": timing_summary(early_phrase, len(clips)),
+    }
 
 
 def replay_records(log):
@@ -855,7 +951,7 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
 
 
 def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, presentation_stderr=None):
-    reference, totals = load_reference(inventory, pcm)
+    reference, totals, clips = load_reference(inventory, pcm)
     records = replay_records(read_bounded(replay_log, REPLAY_LIMIT))
     handoff_bytes = wire_bytes(records["PRESENTATION_INPUT"][0])
     handoff = decode_json(handoff_bytes)
@@ -886,7 +982,9 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
     completed = integer(metrics.get("inferenceCompleted"), least=submitted)
     integer(metrics.get("inferenceStarted"), least=completed)
     growth = set()
-    live, final = reconstruct_live([wire(payload) for payload in records["PUBLIC"]], limit, growth=growth)
+    observations = [] if linkage == "verified" else None
+    live, final = reconstruct_live([wire(payload) for payload in records["PUBLIC"]], limit,
+                                   growth=growth, observations=observations)
     recordings, saved_rows, clock = validate_recordings(handoff["rows"], saved, limit)
     require(rows == len(recordings), "recording_count")
     preview = validate_preview(handoff["preview"], final, clock, limit)
@@ -908,6 +1006,8 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
         "reference_words": len(reference),
         "layers": scores,
     }
+    if observations is not None:
+        report["controller_preview_timing"] = preview_timing(clips[spacing], observations)
     if review:
         report["automatic_quality_replay"] = review_report(
             review, linkage=linkage, sequence=handoff.get("sequenceSHA256"), recording_count=rows,

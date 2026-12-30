@@ -64,14 +64,51 @@ For newer diagnostics, `receipt_linkage: verified` means the report checked the
 ordered Live snapshot count and digest, matched the dashboard to the exact
 replay handoff bytes, and confirmed both named XCTest cases and their selected
 suites passed with exit status zero. Each stderr file must be supplied
-explicitly. Older receipts without any digest produce
-`receipt_linkage: legacy_unlinked` and can be scored without stderr files.
+explicitly. The exit and XCTest receipts cannot establish that a separately
+supplied stderr file came from the stdout capture's process. Retain the
+matching stdout and stderr pair from each invocation. Older receipts without
+any digest produce `receipt_linkage: legacy_unlinked` and can be scored
+without stderr files.
 If a legacy projection omitted a conflicting final word from a verified
 overlapping input, the report counts the hidden ending separately and
 preserves the scoring of the primary displayed words.
 
 This reports what the test diagnostics delivered. It does not exercise the
 installed app or measure pixels drawn on screen.
+
+## Timing of the Live preview
+
+`controller_preview_timing` uses only verified, digest-linked replays. It
+subtracts each public clip's exact PCM start frame from the first matching
+controller poll's `seenFrames` and converts the result at 16 kHz. Clip bounds
+come from the verified inventory and pack, including the replay's leading
+silence and the selected spacing. The clock starts at the file clip boundary,
+which can include silence. It measures the first poll that observed the
+wording and can include feed, processing and polling delay. The receipts
+provide neither word-level audio timestamps nor screen paint times.
+
+* An opening word is eligible when it occurs once in that clip's reference.
+  A preview span must sit entirely within that clip's samples and contain
+  one occurrence of the word.
+* An opening phrase is eligible when the first three consecutive reference
+  words occur once in the ordered corpus, including across clip joins.
+  The same full containment rule applies to a single occurrence of that
+  exact phrase in the preview.
+* Each exact preview span is evaluated at its first poll. A span that crosses
+  the boundary, even by one sample, can only provide ambiguous evidence.
+  A later contained range that overlaps the input carrying that wording
+  cannot earn a timing match by cutting off the outside portion. A crossing
+  update whose wording was previously seen in overlapping input wholly
+  before the clip is excluded as inherited. A match may still be provisional
+  and later change.
+
+Each eligible clip ends as a contained match, an ambiguous boundary-only
+observation or a miss. Ineligible clips are counted separately. The nearest-rank
+p50 and p95 describe contained matches. Under-two-second fractions use all
+eligible clips and all reference clips as separate denominators. Boundary
+ambiguity and misses stay in both denominators and exactly two seconds falls
+outside the threshold. The timing fields are independent of word error rate
+and the automatic review gates.
 
 ## Follow the recordings through automatic review
 
