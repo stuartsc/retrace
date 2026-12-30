@@ -393,9 +393,15 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     .foregroundStyle(.secondary)
             }
             if let original = passage.originalRecordingWording {
-                DisclosureGroup("Original wording") {
+                DisclosureGroup {
                     Text(original).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
+                } label: {
+                    if let ending = passage.earlierDraftEnding {
+                        Text("Earlier ending · “\(ending)”")
+                    } else {
+                        Text("Original wording")
+                    }
                 }
                 .font(.callout).padding(.top, 3)
             }

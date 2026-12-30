@@ -160,7 +160,7 @@ enum ConversationRecordingOverlap {
         var alternatives = [Int: [Alternative]]()
         // A row may contain other speech before a provisional last window.
         // Only that window can be covered by the growing input of its neighbour.
-        var tails = [Int: (next: Int, suffix: String)]()
+        var tails = [Int: (next: Int, suffix: String, earlierEnding: String?)]()
     }
 
     static func groups(of excerpts: [Excerpt]) -> Growth {
@@ -191,11 +191,34 @@ enum ConversationRecordingOverlap {
             // can be shortened. Revised and untimed text needs its own evidence.
             guard shorter.anchor.identity.startSample < longer.anchor.identity.startSample,
                   match.index == 0, !shorter.row.isSpellingRevision, !longer.row.isSpellingRevision,
-                  let tail = shorter.anchor.recognisedText(at: last, in: shorter.row.text),
-                  longWords.starts(with: shortWords), hasUniqueMatch(shortWords, in: longWords) else { continue }
-            result.tails[shorter.index] = (longer.index, " " + tail)
+                  let tail = shorter.anchor.recognisedText(at: last, in: shorter.row.text) else { continue }
+            if longWords.starts(with: shortWords), hasUniqueMatch(shortWords, in: longWords) {
+                result.tails[shorter.index] = (longer.index, " " + tail, nil)
+            } else if let ending = earlierEnding(shortWords, in: longWords, tail: tail) {
+                result.tails[shorter.index] = (longer.index, " " + tail, ending)
+            }
         }
         return result
+    }
+
+    /// Only display a changed ending separately when all the preceding words
+    /// of that exact decoder input have a single, unambiguous position. Never
+    /// silently replace an amount or an initial. Both raw readings stay linked.
+    private static func earlierEnding(_ short: [String], in long: [String], tail: String) -> String? {
+        guard (6...32).contains(short.count), long.count > short.count,
+              let old = short.last, let raw = tail.split(whereSeparator: \.isWhitespace).last,
+              raw.first?.isLowercase == true, old.allSatisfy(\.isLetter) else { return nil }
+        let prefix = Array(short.dropLast())
+        guard Set(prefix).count >= 4, long.starts(with: prefix),
+              hasUniqueMatch(prefix, in: long) else { return nil }
+        let current = long[prefix.count]
+        guard current != old, current.allSatisfy(\.isLetter), !long.dropFirst(prefix.count).contains(old) else { return nil }
+        let unfinished = old.count == 1 && (raw.hasSuffix("...") || raw.hasSuffix("…")) &&
+            current.count >= 3 && current.hasPrefix(old)
+        let changedEdge = min(current.count, old.count) >= 5 && abs(current.count - old.count) == 1 &&
+            (old.hasSuffix(current) || current.hasSuffix(old))
+        guard unfinished || changedEdge else { return nil }
+        return String(raw)
     }
 
     private static func isGrowingInputReading(_ earlier: [String], in later: [String]) -> Bool {
