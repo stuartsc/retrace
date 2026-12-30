@@ -318,6 +318,17 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling {
         active?.id != permit.id || automaticReview?.usedShortRest == true
     }
 
+    /// A long quiet turn and Process now can finish jobs that would time out
+    /// in an ordinary pause. Count the whole turn, including model warm-up.
+    func canVouchForShortReview(_ permit: BackgroundProcessingPermit) -> Bool {
+        guard !closed, !processNow, !activeExplicitRequest,
+              active?.id == permit.id, active?.cancellation === permit.cancellation,
+              !permit.cancellation.isCancelled, activeKind == .localAudioRefinement,
+              let review = automaticReview, !review.revoked, review.admission != .processNow else { return false }
+        let elapsed = monotonicNow() - review.startedAt
+        return elapsed >= 0 && elapsed < Self.reviewTurnBudget
+    }
+
     /// A normal review can start during a short pause. In Low Power Mode
     /// contextual inference needs an actual quiet grant and the full rest.
     func idleLowPowerContextPermitID(_ permit: BackgroundProcessingPermit) -> UUID? {

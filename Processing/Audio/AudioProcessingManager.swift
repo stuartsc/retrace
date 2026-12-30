@@ -238,6 +238,7 @@ public actor AudioProcessingManager {
     private let blankStorageEnabledSince: @Sendable () -> Double
     private var audioWriter: AudioSegmentWriter?
     private var windowedQualityReader: WindowedExcerptQualityReader?
+    private var standaloneExcerptReviewAvailable: (@Sendable () async -> Bool)?
     private var isProcessing = false
     private let governor: (any BackgroundProcessingProtocol)?
     private var ingestionTask: Task<Void, Never>?
@@ -385,6 +386,11 @@ public actor AudioProcessingManager {
 
     public func setWindowedQualityReader(_ reader: WindowedExcerptQualityReader) {
         windowedQualityReader = reader
+    }
+
+    /// The App checks the current standalone review owner and opt-in.
+    public func setStandaloneExcerptReviewAvailability(_ available: @escaping @Sendable () async -> Bool) {
+        standaloneExcerptReviewAvailable = available
     }
 
     @discardableResult
@@ -1448,10 +1454,30 @@ public actor AudioProcessingManager {
                 if let preflightReader, try await !preflightReader.pendingRawBatchMatches(row) { return }
             }
 
-            func preserveDraftIfNeeded(_ candidate: String, confidence: Double? = nil) async throws -> Bool {
+            func preserveDraftIfNeeded(_ candidate: String, confidence: Double? = nil,
+                                       allowDirectReview: Bool = false) async throws -> Bool {
                 guard let pending = persistedBatch.pendingRecord, let queries = transcriptionQueries,
                       decision.rejectsFirstPassRevision(of: pending, candidate: candidate, confidence: confidence) else {
                     return false
+                }
+                if allowDirectReview, profile == .liveFirstPass, decision.attempts == 1,
+                   decision.status == .transcribed, decision.audioVariant == .raw, decision.qualityFlags.isEmpty,
+                   TranscriptDisplayText.spokenWords(candidate) != nil,
+                   let excerpt = pending.windowedExcerpt, !excerpt.rawAttempted,
+                   let words = TranscriptDisplayText.spokenWords(excerpt.text),
+                   AudioTranscriptQualityPolicy.canReviewRetainedWords(words, flags: []),
+                   let media = persistedBatch.verifiedQualityMedia, let standaloneExcerptReviewAvailable,
+                   await standaloneExcerptReviewAvailable() {
+                    // The full recording was already examined. Keep the excerpt's
+                    // exact wording and move to the independent recogniser.
+                    guard try await queries.updatePendingRawBatchOutcome(pending, text: excerpt.text,
+                        transcriptStatus: AudioTranscriptStatus.needsReview.rawValue, detectedLanguage: nil,
+                        audioVariant: AudioEnhancementVariant.raw.rawValue,
+                        qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt,
+                        cancellation: BackgroundProcessingContext.permit?.cancellation,
+                        verifiedExcerptMedia: media) else { throw PendingAudioCompletionError.staleRow }
+                    NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
+                    return true
                 }
                 guard try await preserveFirstPassDraft(pending, queries: queries, media: persistedBatch.verifiedQualityMedia) else {
                     throw PendingAudioCompletionError.staleRow
@@ -1540,7 +1566,7 @@ public actor AudioProcessingManager {
             }
 
             if try await preserveDraftIfNeeded(sentences.map(\.text).joined(separator: " "),
-                confidence: firstPassRevisionConfidence(sentences)) { return }
+                confidence: firstPassRevisionConfidence(sentences), allowDirectReview: true) { return }
 
             // Step 3: Save to database
             guard let queries = transcriptionQueries else {

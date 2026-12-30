@@ -25,6 +25,122 @@ final class WindowedExcerptAudioTests: XCTestCase {
         }
     }
 
+    func testRejectedCleanRawDraftSurvivesReviewerFailureAndLaterBecomesSearchableWithTiming() async throws {
+        try await rejectedFirstPass(text: "We settled the monthly budget before lunch.", reviewEnabled: true,
+                                    expectedStatus: "needs_review")
+    }
+
+    func testDisabledReviewAndUncertainOrBlankRawOutputKeepOrdinaryRepair() async throws {
+        try await rejectedFirstPass(text: "We settled the monthly budget before lunch.", reviewEnabled: false,
+                                    expectedStatus: "needs_repair")
+        try await rejectedFirstPass(text: "Unclear", reviewEnabled: true, expectedStatus: "needs_repair")
+        try await rejectedFirstPass(text: "", reviewEnabled: true, expectedStatus: "needs_repair")
+    }
+
+    func testDirectReviewHandoffDoesNotCommitAfterVerifiedAudioChanges() async throws {
+        try await rejectedFirstPass(text: "We settled the monthly budget before lunch.", reviewEnabled: true,
+                                    expectedStatus: "pending", replaceAtCommit: true)
+    }
+
+    private func rejectedFirstPass(text: String, reviewEnabled: Bool, expectedStatus: String,
+                                   replaceAtCommit: Bool = false) async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try await Store(root)
+        let recording = try await store.write(source: .microphone, frequency: 440)
+        try await store.media.register(recording.receipt)
+        let original = try Data(contentsOf: recording.receipt.fileURL)
+        let expectedPCM = try ExactAudioDecoder.decode(aac: original, expectedFrames: 32_000)
+        if replaceAtCommit {
+            await store.queries.setPendingTransactionWillCommitForTesting {
+                do { try original.write(to: recording.receipt.fileURL, options: .atomic) }
+                catch { XCTFail("The fixture audio replacement failed: \(error)") }
+            }
+        }
+
+        let completed = expectation(description: "The first-pass permit was released")
+        let model = QualityFixtureModel(text: text) {}
+        let governor = LimitedQualityPermits(released: completed)
+        let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: store.queries,
+            audioWriter: AudioSegmentWriter(storageRoot: root), governor: governor)
+        await manager.setWindowedQualityReader(.init { batch in
+            try await WindowedExcerptAudio.readQuality(batch, storeID: store.storeID, queries: store.queries,
+                                                       markers: store.markers, media: store.media)
+        })
+        await manager.setStandaloneExcerptReviewAvailability { reviewEnabled }
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let worker = Task { await manager.startProcessing(audioStream: input.stream) }
+        await fulfillment(of: [completed], timeout: 5)
+        input.continuation.finish()
+        await worker.value
+
+        let retainedRow = try await store.queries.getContextEntry(id: recording.selection.rowID)
+        let retained = try XCTUnwrap(retainedRow)
+        XCTAssertEqual(retained.transcriptStatus, expectedStatus)
+        XCTAssertEqual(retained.text, "the approved delivery for tomorrow")
+        XCTAssertEqual(retained.audioPath, recording.receipt.relativePath)
+        XCTAssertEqual(retained.source, recording.receipt.source)
+        XCTAssertEqual(retained.transcriptionPass, 1)
+        XCTAssertNil(retained.batchAudioPath)
+        let reviewed = expectedStatus == "needs_review"
+        XCTAssertEqual(retained.qualityFlags, reviewed ? AudioPreparationMetadata.reviewedWindowedExcerpt
+                                                       : AudioPreparationMetadata.windowedExcerpt)
+        XCTAssertEqual(try Data(contentsOf: recording.receipt.fileURL), original)
+        let calls = await model.inputs
+        XCTAssertEqual(calls, [expectedPCM])
+        let pending = try await store.queries.getUntranscribedBatchCount()
+        XCTAssertEqual(pending, reviewed ? 0 : 1)
+        let reader = LiveAudioContextReader(database: store.database)
+        let quality = try await reader.selectAutomaticRefinement(inputPass: 1,
+            scope: .newestSince(recording.receipt.startTimestamp.addingTimeInterval(-1)),
+            cursor: nil, excluding: [], requireNearbyContext: false)
+        await reader.close()
+        if reviewed {
+            guard case .candidate(let candidate) = quality else {
+                return XCTFail("The retained excerpt did not reach independent quality review")
+            }
+            XCTAssertEqual(candidate.path, recording.receipt.relativePath)
+            let selection = try XCTUnwrap(WindowedExcerptAudioSelection(retained))
+            let retainedAudio = try await store.read(selection)
+            XCTAssertEqual(retainedAudio, original)
+            let mediaReader = AudioRefinementMediaReader { path, source in
+                guard let manifest = try await store.markers.audioManifest(relativePath: path),
+                      manifest.source == source else { throw MarkerAudioMediaError.invalidMedia }
+                return (manifest, try await store.media.verifiedBytes(for: manifest))
+            }
+            // A prior success is no guarantee that a later model load will work.
+            // A failed turn must leave this row eligible for a fresh reviewer.
+            for failure in [true, false] {
+                let sentence = "Please check the approved delivery for tomorrow morning."
+                let reviewer = QualityFixtureModel(text: sentence, response: failure ? .failed : .timed) {}
+                let review = AudioRefinementManager(transcriptionService: reviewer,
+                    transcriptionQueries: store.queries, audioWriter: AudioSegmentWriter(storageRoot: root),
+                    storageRoot: root, mediaReader: mediaReader)
+                let stats = await review.processAllPendingRefinements(maxBatches: 1,
+                    recentSince: recording.receipt.startTimestamp.addingTimeInterval(-1))
+                XCTAssertEqual(stats.attemptedCount, 1)
+                XCTAssertEqual(stats.failedCount, failure ? 1 : 0)
+                XCTAssertEqual(stats.refinedCount, failure ? 0 : 1)
+                let received = await reviewer.inputs
+                XCTAssertEqual(received, [expectedPCM])
+                let hits = try await store.queries.searchTranscriptions(query: "delivery")
+                XCTAssertEqual(hits.map(\.text), [failure ? retained.text : sentence])
+                XCTAssertEqual(hits.map(\.transcriptionPass), [failure ? 1 : 2])
+                XCTAssertEqual(hits.map(\.audioPath), [recording.receipt.relativePath])
+                let draft = try await store.queries.getRetainedFirstPassEntry(id: retained.id)
+                XCTAssertEqual(draft?.text, retained.text)
+                XCTAssertEqual(try Data(contentsOf: recording.receipt.fileURL), original)
+            }
+            let finalCalls = await model.inputs
+            XCTAssertEqual(finalCalls.count, 1)
+        } else {
+            guard case .exhausted = quality else {
+                return XCTFail("The excerpt became reviewable before its ordinary repair finished")
+            }
+        }
+        try await store.close()
+    }
+
     func testUnreadableOldestExcerptLetsTheNextVerifiedRecordingThrough() async throws {
         for route in Route.allCases {
             let root = try temporaryRoot()
@@ -395,19 +511,34 @@ private actor QualityFixtureGate {
 }
 
 private actor QualityFixtureModel: TranscriptionProtocol {
+    enum Response { case untimed, timed, failed }
+    let response: Response
     let text: String
     let onFirst: @Sendable () async -> Void
     private(set) var inputs: [Data] = []
-    init(text: String = "We confirm the approved delivery for tomorrow.", onFirst: @escaping @Sendable () async -> Void) {
+    init(text: String = "We confirm the approved delivery for tomorrow.", response: Response = .untimed,
+         onFirst: @escaping @Sendable () async -> Void) {
+        self.response = response
         self.text = text
         self.onFirst = onFirst
     }
     func initialize() {}
     func cleanup() {}
     func transcribe(_ audioData: Data) throws -> TranscriptionResult { throw MarkerAudioMediaError.unavailable }
-    func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?) async -> DetailedTranscriptionResult {
+    func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?) async throws -> DetailedTranscriptionResult {
         inputs.append(pcm)
         if inputs.count == 1 { await onFirst() }
+        if response == .failed { throw TranscriptionError.modelLoadFailed("fixture") }
+        if response == .timed {
+            XCTAssertTrue(wordLevel)
+            XCTAssertNil(initialPrompt)
+            let words = text.split(separator: " ").enumerated().map { index, word in
+                TranscriptionWord(word: String(word), start: Double(index) * 0.2,
+                                  end: Double(index) * 0.2 + 0.18, confidence: 0.97)
+            }
+            return .init(text: text, words: words, language: "en", duration: Double(pcm.count) / 32_000,
+                         wordTimingCoverage: .complete)
+        }
         return .init(text: text, words: [], language: "en",
                      duration: Double(pcm.count) / 32_000)
     }

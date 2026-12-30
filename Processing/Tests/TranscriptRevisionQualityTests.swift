@@ -19,6 +19,21 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
                     result: result, candidateIsClean: true, verifiedExcerptDuration: duration).accept
             }
             XCTAssertTrue(accepts(whole))
+            // A complete reading normally capitalises its opening word.
+            XCTAssertTrue(accepts("Please share \(saved) during lunch."))
+            XCTAssertTrue(accepts("The team shared \(saved) during lunch."))
+            XCTAssertTrue(accepts("review the notes then share \(saved) at lunch."))
+            XCTAssertFalse(accepts("review the notes then share \(saved) at lunch.", weakIndex: 6))
+            XCTAssertFalse(accepts("review the notes then share \(saved) at lunch.", coverage: .partial))
+            XCTAssertFalse(accepts("The meeting was about \(saved) and \(saved)."))
+            XCTAssertFalse(accepts("the manager did not share \(saved) at lunch."))
+            XCTAssertFalse(accepts("Please share \(saved) during lunch.", weakIndex: 0))
+            XCTAssertFalse(accepts("Please share \(saved) during lunch.", coverage: .partial))
+            XCTAssertFalse(accepts("Please never share \(saved) during lunch."))
+            XCTAssertFalse(accepts("Please tell Elizabeth about \(saved) during lunch."))
+            XCTAssertFalse(accepts("The Smith firm shared \(saved) during lunch."))
+            XCTAssertFalse(accepts("Please share \(saved) including \(saved)."))
+            XCTAssertFalse(accepts("An extra copy of \(saved) at 4:00."))
             // A suffix goes through the ordinary short-prefix rule, and a
             // one-word addition through the generic correction rule. Neither
             // may silently upgrade an incomplete excerpt with dubious timing.

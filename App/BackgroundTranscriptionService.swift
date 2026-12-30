@@ -1,5 +1,29 @@
+import Darwin
 import Foundation
 import Shared
+
+/// Metadata only. A new file at the same path cannot vouch for an already loaded model.
+private struct QualityModelFileIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let changedSeconds: Int
+    let changedNanos: Int
+    let modifiedSeconds: Int
+    let modifiedNanos: Int
+
+    init?(_ url: URL) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanos = info.st_mtimespec.tv_nsec
+    }
+}
 
 /// Optional accelerator for the two quality passes. The surrounding governor
 /// owns the permit for both attempts. The CPU model stays unloaded until needed.
@@ -62,33 +86,134 @@ actor LocalQualityBackend: TranscriptionProtocol {
 actor BackgroundTranscriptionService: TranscriptionProtocol {
     private let service: any TranscriptionProtocol
     private let governor: any BackgroundProcessingProtocol
+    private let qualityModelURL: URL?
+    private let qualityModelIdentity: QualityModelFileIdentity?
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private var lastQualityResult: (at: ContinuousClock.Instant, cancellation: BackgroundProcessingCancellation)?
+    private var qualityGeneration: UInt64 = 0
+    private var qualityFileChanged = false
+    private var cleanupsInFlight = 0
 
-    init(service: any TranscriptionProtocol, governor: any BackgroundProcessingProtocol) {
-        self.service = service; self.governor = governor
+    init(service: any TranscriptionProtocol, governor: any BackgroundProcessingProtocol,
+         qualityModelURL: URL? = nil, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+        self.service = service
+        self.governor = governor
+        self.qualityModelURL = qualityModelURL
+        self.qualityModelIdentity = qualityModelURL.flatMap(QualityModelFileIdentity.init)
+        self.now = now
     }
-    func initialize() async throws { try await service.initialize() }
-    func cleanup() async { await service.cleanup() }
-    func transcribe(_ data: Data) async throws -> TranscriptionResult {
-        if BackgroundProcessingContext.permit != nil {
+
+    /// A cached receipt and one metadata check. Never enters the native model actor.
+    func hasRecentUsableQualityResult() -> Bool {
+        guard !Task.isCancelled, BackgroundProcessingContext.permit?.cancellation.isCancelled != true,
+              cleanupsInFlight == 0, let result = lastQualityResult,
+              !result.cancellation.isCancelled, result.at.duration(to: now()) < .seconds(15 * 60) else { return false }
+        return qualityModelFileIsCurrent()
+    }
+
+    private func qualityModelFileIsCurrent() -> Bool {
+        guard !qualityFileChanged, let qualityModelURL, let qualityModelIdentity else { return false }
+        guard QualityModelFileIdentity(qualityModelURL) == qualityModelIdentity else {
+            // The native service can retain a loaded instance after the path changes.
+            qualityFileChanged = true
+            invalidateQualityResult()
+            return false
+        }
+        return true
+    }
+
+    private func invalidateQualityResult() {
+        lastQualityResult = nil
+        qualityGeneration &+= 1
+    }
+
+    private func observingQuality<Value: Sendable>(
+        provesQuality: (@Sendable (Value) -> Bool)? = nil,
+        operation: @Sendable () async throws -> Value
+    ) async throws -> Value {
+        guard qualityModelURL != nil else { return try await operation() }
+        try BackgroundProcessingContext.checkCancellation()
+        let generation = qualityGeneration
+        let canProve = provesQuality != nil && cleanupsInFlight == 0 && qualityModelFileIsCurrent()
+        do {
+            let value = try await operation()
             try BackgroundProcessingContext.checkCancellation()
-            return try await service.transcribe(data)
-        }
-        return try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) { [service] in
-            try await service.transcribe(data)
+            if canProve, provesQuality?(value) == true, let permit = BackgroundProcessingContext.permit,
+               let owner = governor as? BackgroundProcessingGovernor {
+                let timely = await owner.canVouchForShortReview(permit)
+                try BackgroundProcessingContext.checkCancellation()
+                if generation == qualityGeneration, qualityModelFileIsCurrent() {
+                    if timely && !BackgroundProcessingContext.explicitRequest {
+                        lastQualityResult = (now(), permit.cancellation)
+                    } else {
+                        invalidateQualityResult()
+                    }
+                }
+            }
+            return value
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch TranscriptionError.audioFormatError {
+            try BackgroundProcessingContext.checkCancellation()
+            throw TranscriptionError.audioFormatError
+        } catch {
+            try BackgroundProcessingContext.checkCancellation()
+            invalidateQualityResult()
+            throw error
         }
     }
+
+    private static func hasTimedSpeech(_ result: DetailedTranscriptionResult) -> Bool {
+        result.wordTimingCoverage == .complete &&
+            TranscriptDisplayText.spokenWords(result.text) != nil &&
+            TranscriptionWordTimingCoverage.comparing(result.text, with: result.words) == .complete &&
+            result.words.allSatisfy {
+                $0.start.isFinite && $0.end.isFinite && $0.start >= 0 && $0.end > $0.start
+            }
+    }
+
+    func initialize() async throws {
+        try await observingQuality { [service] in try await service.initialize() }
+    }
+
+    func cleanup() async {
+        cleanupsInFlight += 1
+        invalidateQualityResult()
+        await service.cleanup()
+        cleanupsInFlight -= 1
+    }
+
+    func transcribe(_ data: Data) async throws -> TranscriptionResult {
+        try await run { [service] in try await service.transcribe(data) }
+    }
+
     func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?) async throws -> DetailedTranscriptionResult {
         try await transcribeWithTimestamps(data, wordLevel: wordLevel, initialPrompt: initialPrompt, languageHint: nil)
     }
+
     func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?, languageHint: String?) async throws -> DetailedTranscriptionResult {
-        if BackgroundProcessingContext.permit != nil {
-            try BackgroundProcessingContext.checkCancellation()
-            return try await service.transcribeWithTimestamps(data, wordLevel: wordLevel,
-                initialPrompt: initialPrompt, languageHint: languageHint)
+        let provesQuality: (@Sendable (DetailedTranscriptionResult) -> Bool)?
+        if wordLevel && initialPrompt == nil {
+            provesQuality = { Self.hasTimedSpeech($0) }
+        } else {
+            provesQuality = nil
         }
-        return try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) { [service] in
+        return try await run(provesQuality: provesQuality) { [service] in
             try await service.transcribeWithTimestamps(data, wordLevel: wordLevel,
                 initialPrompt: initialPrompt, languageHint: languageHint)
+        }
+    }
+
+    private func run<Value: Sendable>(
+        provesQuality: (@Sendable (Value) -> Bool)? = nil,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        if BackgroundProcessingContext.permit != nil {
+            try BackgroundProcessingContext.checkCancellation()
+            return try await observingQuality(provesQuality: provesQuality, operation: operation)
+        }
+        return try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) { [self] in
+            try await observingQuality(provesQuality: provesQuality, operation: operation)
         }
     }
 }
