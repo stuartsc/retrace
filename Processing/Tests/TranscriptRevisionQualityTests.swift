@@ -113,6 +113,39 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
                    "They planned the event tonight and told us")
     }
 
+    func testSupportedSeparateSentenceCanMentionADifferentDay() {
+        for saved in ["we sent the parcel yesterday.", "we sent the parcel Monday."] {
+            let text = saved + " we expect rain tonight."
+            let words = text.split(separator: " ").enumerated().map { index, word in
+                let start = Double(index) * 0.25
+                return TranscriptionWord(word: String(word), start: start, end: start + 0.2, confidence: 0.96)
+            }
+            let result = DetailedTranscriptionResult(text: text, words: words, wordTimingCoverage: .complete)
+            for stage in [TranscriptRevisionQuality.Stage.quality, .context] {
+                let verdict = TranscriptRevisionQuality.evaluateRecording(stage: stage, saved: saved, candidate: text,
+                    result: result, candidateIsClean: true, verifiedExcerptDuration: 4)
+                XCTAssertTrue(verdict.accept, verdict.diagnostic)
+            }
+        }
+    }
+
+    func testCorroboratedCompanionTailCanStillRecoverWhenTheEventHappened() {
+        let saved = "we sent the parcel"
+        func accepts(_ tail: String) -> Bool {
+            let text = saved + " " + tail
+            let words = text.split(separator: " ").enumerated().map { index, word in
+                let start = Double(index) * 0.25
+                return CompanionTimedWord(start: start, end: start + 0.2, text: String(word), asrProbability: 0.96)
+            }
+            return TranscriptRevisionQuality.admitsCompanionTail(saved: saved, candidate: text,
+                                                                  words: words, prefixWordCount: 4)
+        }
+        XCTAssertTrue(accepts("during lunch yesterday"))
+        XCTAssertTrue(accepts("during dinner tonight"))
+        XCTAssertFalse(accepts("during lunch tomorrow"))
+        XCTAssertFalse(accepts("but not yesterday"))
+    }
+
     func testLaterPassesKeepNegationAndQuantifierScopeDespiteHighConfidence() {
         assertKept(
             "We didnʼt receive the signed copy during the review",
