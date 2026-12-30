@@ -1,6 +1,7 @@
 import Database
 import Foundation
 import Shared
+import Storage
 import XCTest
 @testable import App
 
@@ -107,6 +108,130 @@ final class CompanionDeliveryRecoveryTests: XCTestCase {
         try await run(resumed)
         let stillOne = try await service.status(); XCTAssertEqual(stillOne.count, 1)
         try await service.close(); try await resumed.close(); try await fixture.close()
+    }
+
+    func testRetainedWindowedDraftPublishesOneSpeakerQualityJobAcrossRecovery() async throws {
+        enum PublicationInterruption: Error { case receiptLost }
+
+        let fixture = try await Fixture.make(source: .system)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let manifest = fixture.manifest
+        let path = manifest.relativePath
+        let source = manifest.sourceRanges[0].source
+        let draft = "Marigold wording from a retained local draft."
+        let adapter = DataAdapter(retraceConnection: try await fixture.database.makeRecallReadConnection(),
+            retraceConfig: .init(dateFormatter: nil, storageRoot: fixture.root.path, source: .native, cutoffDate: nil),
+            retraceImageExtractor: HEVCStorageExtractor(storageRoot: fixture.root.path), database: fixture.database)
+        try await adapter.initialize()
+        let recall = ProgressiveRecallService(database: fixture.database, adapter: adapter, configuration: { CaptureConfig() },
+            imageReader: { _ in throw EvidenceUnavailableReason.recordingMissing })
+        let reader = CompanionEvidenceReader(databasePath: fixture.root.appendingPathComponent("recording.db").path,
+            nativeStoreID: fixture.native, adapter: adapter, recall: recall, admission: {}, validateSpeaker: { _, _ in })
+
+        func markerService() -> TimelineMarkerService {
+            TimelineMarkerService(factory: {
+                ContextDatabase(databasePath: fixture.root.appendingPathComponent("context.db").path, nativeStoreID: fixture.native)
+            })
+        }
+        func deliveryService() -> CompanionEnrichmentService {
+            CompanionEnrichmentService(root: fixture.root.appendingPathComponent("delivery"), nativeStoreID: fixture.native,
+                transport: RecoveryTransport(), revalidate: { try await reader.revalidate($0) }, importResult: { _, _, _, _ in })
+        }
+        func reconcile(_ markers: TimelineMarkerService, _ delivery: CompanionEnrichmentService, loseReceipt: Bool = false) async throws {
+            try await CompanionBatchReconciler.run(markers: markers, readFirstPass: { try await reader.firstPassRecords(manifest: $0) },
+                publish: { candidate, rows in
+                    let plan = try CompanionBatchPlan(manifest: candidate.manifest, records: rows,
+                        nativeStoreID: fixture.native, enrollmentID: candidate.enrollmentID)
+                    let receipt = try await delivery.publishGroup(semanticPayload: plan.planPayload(dependencyIDs: []),
+                        requests: [plan.request(window: plan.identity, byteCount: fixture.bytes.count)],
+                        objects: [.init(sha256: manifest.sha256, data: fixture.bytes)], batchKey: plan.key)
+                    if loseReceipt { throw PublicationInterruption.receiptLost }
+                    return receipt
+                }, checkAdmission: {}, terminalSourceFailure: { _ in false })
+        }
+
+        let markers = markerService()
+        let delivery = deliveryService()
+        _ = try await markers.setCompanionEnrollment(enabled: true)
+        _ = try await markers.registerAudioManifest(manifest)
+        let id = try await fixture.audio.insertRawBatch(startTime: source.approximateOrigin,
+            endTime: source.approximateOrigin.addingTimeInterval(4), source: manifest.source,
+            audioPath: path, audioSize: Int64(fixture.bytes.count))
+        let pending = try await fixture.audio.getFirstPassPendingBatch(preferRecent: false)
+        let raw = try XCTUnwrap(pending)
+        XCTAssertEqual(raw.id, id)
+        let pendingRows = try await fixture.audio.getCompanionFirstPassEntries(batchAudioPath: path)
+        XCTAssertTrue(pendingRows.isEmpty)
+        try await reconcile(markers, delivery)
+        let empty = try await delivery.status()
+        XCTAssertTrue(empty.isEmpty)
+
+        let updated = try await fixture.audio.updatePendingRawBatchOutcome(raw, text: draft,
+            transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+        XCTAssertTrue(updated)
+        let retainedRows = try await fixture.audio.getCompanionFirstPassEntries(batchAudioPath: path)
+        XCTAssertEqual(retainedRows.map(\.id), [id])
+        let row = try XCTUnwrap(retainedRows.first)
+        XCTAssertEqual(row.transcriptionPass, 1)
+        XCTAssertEqual(row.transcriptStatus, "needs_review")
+        XCTAssertEqual(row.qualityFlags, AudioPreparationMetadata.reviewedWindowedExcerpt)
+        XCTAssertNil(row.batchAudioPath)
+        let legacyRows = try await fixture.audio.getContextBatchEntries(batchAudioPath: path)
+        XCTAssertTrue(legacyRows.isEmpty)
+        XCTAssertThrowsError(try CompanionTranscriptSnapshot.reference(for: row, nativeStoreID: fixture.native))
+        let marker = try await markers.createManualMarker(.init(anchoredAt: source.approximateOrigin))
+        let context = try await reader.contextRequest(marker: marker, query: "marigold", verbatimExplanation: "")
+        XCTAssertEqual(context.context?.evidence, [])
+
+        try await makeDue(markers, manifest: manifest)
+        do {
+            try await reconcile(markers, delivery, loseReceipt: true)
+            XCTFail("The delivery receipt should be lost after the job commits")
+        } catch PublicationInterruption.receiptLost {}
+        let queued = try await delivery.status()
+        XCTAssertEqual(queued.count, 1)
+        let job = try XCTUnwrap(queued.first)
+        XCTAssertEqual(job.kind, .speaker)
+        XCTAssertEqual(job.state, .queued)
+        let stored = try await delivery.request(jobID: job.jobID)
+        let request = try XCTUnwrap(stored)
+        XCTAssertEqual(request.processingStage ?? .quality, .quality)
+        XCTAssertEqual(request.sourceStoreID, fixture.native)
+        XCTAssertEqual(job.jobID, CompanionWire.digest(try CompanionWire.encode(request)))
+        let speaker = try XCTUnwrap(request.speaker)
+        XCTAssertEqual(speaker.captureTrack, .system)
+        XCTAssertEqual(speaker.sourceIdentity, source)
+        XCTAssertEqual(speaker.firstPassSourceIdentity, source)
+        XCTAssertEqual(speaker.firstPassText, draft)
+        let proof = try CompanionTranscriptSnapshot.recordingReference(for: row, nativeStoreID: fixture.native)
+        XCTAssertEqual(speaker.firstPassReferences, [proof])
+        XCTAssertEqual(speaker.media.map(\.sha256), [CompanionWire.digest(fixture.bytes)])
+        XCTAssertEqual(speaker.media.map(\.mediaID), [CompanionController.mediaID(manifest)])
+        try await delivery.close()
+        try await markers.close()
+
+        let resumedMarkers = markerService()
+        let resumedDelivery = deliveryService()
+        try await makeDue(resumedMarkers, manifest: manifest)
+        try await reconcile(resumedMarkers, resumedDelivery)
+        let recovered = try await resumedDelivery.status()
+        XCTAssertEqual(recovered.map(\.jobID), [job.jobID])
+        let due = try await resumedMarkers.companionBatchCandidates(now: Date().addingTimeInterval(60), limit: 8)
+        XCTAssertTrue(due.isEmpty)
+
+        _ = try await fixture.audio.deleteTranscription(id: id)
+        do {
+            try await reader.revalidate(request)
+            XCTFail("Deleting the retained first pass must revoke the queued job's source proof")
+        } catch {
+            XCTAssertEqual(error as? CompanionError, .staleEvidence)
+        }
+        try await resumedDelivery.close()
+        try await resumedMarkers.close()
+        await reader.close()
+        await adapter.shutdown()
+        try await fixture.close()
     }
 
     func testAcknowledgementCollectsOnlyUnreferencedStagedCopyAndKeepsOriginalAndHistory() async throws {
@@ -262,16 +387,17 @@ final class CompanionDeliveryRecoveryTests: XCTestCase {
     private struct Fixture: Sendable {
         let root: URL, native: UUID, database: DatabaseManager, audio: AudioTranscriptionQueries
         let manifest: AudioMediaManifest, bytes: Data
-        static func make() async throws -> Fixture {
+        static func make(source track: AudioSource = .microphone) async throws -> Fixture {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let database = DatabaseManager(databasePath: root.appendingPathComponent("recording.db").path)
             try await database.initialize()
             let connection = await database.getConnection(), audio = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
-            let native = UUID(), bytes = Data("Authored staged bytes; original recording is untouched".utf8)
+            let native = try await database.activityStoreID()
+            let bytes = Data("Authored staged bytes; original recording is untouched".utf8)
             let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
                 sampleCount: 64000, sampleRate: 16000, approximateOrigin: Date(timeIntervalSince1970: 1_800_000_000))
-            let manifest = AudioMediaManifest(nativeStoreID: native, relativePath: "audio/batch_authored.m4a", sha256: CompanionWire.digest(bytes), frameCount: 64000,
+            let manifest = AudioMediaManifest(nativeStoreID: native, source: track, relativePath: "audio/batch_authored.m4a", sha256: CompanionWire.digest(bytes), frameCount: 64000,
                 sourceRanges: [.init(source: identity, batchStartSample: 0)])
             return .init(root: root, native: native, database: database, audio: audio, manifest: manifest, bytes: bytes)
         }

@@ -143,6 +143,14 @@ public actor CompanionController {
         evidenceAdmission.invalidate(); presentationHolder.invalidate(); signal.cancel()
         return reservation
     }
+    nonisolated var localReviewAuthority: LocalReviewAuthority? { gate.reviewAuthority }
+
+    /// The credentials store can be unavailable at launch. Enrolment might
+    /// still be active, so only audio that can never leave this host is safe.
+    nonisolated func unresolvedLocalReview(_ reservation: UUID) {
+        try? gate.establishLocalReview(.recoveryOnly, reservation: reservation)
+    }
+
     public nonisolated func textCommitted() { signal.refreshAll() }
     /// Call synchronously for source deletion/hiding, before acknowledging that mutation.
     /// Unlike a policy/configuration revocation, this keeps unrelated work available.
@@ -218,7 +226,8 @@ public actor CompanionController {
         try gate.checkReservation(generation)
         guard let configuration else {
             _ = try await markers.setCompanionEnrollment(enabled: false)
-            try gate.checkReservation(generation)
+            try Task.checkCancellation()
+            try gate.establishLocalReview(.standalone, reservation: generation)
             signal.reset(); cached = .init(state: .unconfigured, pendingCount: 0, partialDeliveryPossible: false); return
         }
         try await policy(); try Task.checkCancellation()
@@ -229,7 +238,9 @@ public actor CompanionController {
             try Task.checkCancellation(); try gate.checkReservation(generation)
         }
         _ = try await markers.setCompanionEnrollment(enabled: true)
-        try Task.checkCancellation(); try gate.activate(generation)
+        try Task.checkCancellation()
+        try gate.establishLocalReview(.recoveryOnly, reservation: generation)
+        try gate.activate(generation)
         let gate = self.gate, policy = self.policy
         let markers = self.markers, native = nativeStoreID, verified = verifiedBytes
         let admission: @Sendable () async throws -> Void = {
@@ -268,7 +279,8 @@ public actor CompanionController {
                 if result.contextProposal != nil {
                     try await Self.importContext(request: request, result: result, requestData: requestData,
                         resultData: resultData, importer: importer, markers: markers)
-                } else if result.speakerEnrichment != nil {
+                } else if result.speakerEnrichment != nil, let speaker = request.speaker,
+                          try await reader.permitsMarkerRecovery(speaker) {
                     try await QualityVoiceMarkerRecovery.apply(request: request, result: result,
                         jobID: CompanionWire.digest(requestData), markers: markers)
                 }

@@ -385,7 +385,7 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
             let sample = clock == nil ? 0 : Int64(offset * 16000)
             let identity = LiveAudioSampleIdentity(recordingGeneration: clock?.0 ?? UUID(), continuityID: clock?.1 ?? UUID(),
                 startSample: sample, sampleCount: 32000, sampleRate: 16000, approximateOrigin: clock == nil ? start : time)
-            let manifest = try await media.register(.init(rawBatchID: rowID, relativePath: saved.filePath,
+            let manifest = try await media.registerAuthoredBatch(.init(rawBatchID: rowID, relativePath: saved.filePath,
                 fileURL: root.appendingPathComponent(saved.filePath), fileSize: saved.fileSize, frameCount: 32000,
                 sampleRate: 16000, channels: 1, source: .microphone, startTimestamp: start,
                 endTimestamp: start.addingTimeInterval(2), sourceRanges: [.init(source: identity, batchStartSample: 0)]))

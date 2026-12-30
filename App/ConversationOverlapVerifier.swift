@@ -79,6 +79,7 @@ actor ConversationOverlapVerifier {
                   current.earlierFile == candidate.earlierFile, current.laterFile == candidate.laterFile,
                   current.earlierTextSHA256 == candidate.earlierTextSHA256, current.laterTextSHA256 == candidate.laterTextSHA256,
                   current.samples == candidate.samples, current.words == candidate.words,
+                  current.laterFinalSpelling == candidate.laterFinalSpelling,
                   current.earlierWords == candidate.earlierWords, current.laterWords == candidate.laterWords,
                   earlierMedia == evidence.earlierMedia, laterMedia == evidence.laterMedia,
                   earlierBounds == (evidence.earlier.startTime, evidence.earlier.endTime),
@@ -261,8 +262,12 @@ actor ConversationOverlapVerifier {
         let textSHA = earlier ? candidate.earlierTextSHA256 : candidate.laterTextSHA256
         let interval = earlier ? candidate.earlierWords : candidate.laterWords
         let text = ConversationOverlapCandidate.normalisedWords(row.text)
+        var expected = candidate.words
+        if !earlier, let ending = candidate.laterFinalSpelling {
+            expected[expected.count - 1] = ending
+        }
         guard ConversationOverlapCandidate.textSHA256(row.text) == textSHA,
-              interval.upperBound <= text.count, text[interval].elementsEqual(candidate.words) else { return nil }
+              interval.upperBound <= text.count, text[interval].elementsEqual(expected) else { return nil }
         return path
     }
 
@@ -359,7 +364,7 @@ actor ConversationOverlapVerifier {
             let recognition = try await recognise(pcm)
             guard recognition.hasConfidentSpeech else { continue }
             let words = ConversationOverlapCandidate.normalisedWords(recognition.text)
-            switch sharedOccurrence(of: candidate.words, in: words) {
+            switch sharedOccurrence(of: candidate.words, in: words, alternate: candidate.laterFinalSpelling) {
             case .ambiguous: return nil
             case .confirmed: sharedConfirmed = true
             case .uncertain: continue
@@ -411,7 +416,22 @@ actor ConversationOverlapVerifier {
         sharedOccurrence(of: target, in: words) == .confirmed
     }
 
-    private static func sharedOccurrence(of target: [String], in words: [String]) -> SharedOccurrence {
+    /// For a long phrase, a short article can change on a fresh decode. Keep
+    /// both saved readings exact, require both ends and every content word, and
+    /// check for a second occurrence before accepting any shorter anchor.
+    private static func matchesLongPhrase(_ target: [String], in words: ArraySlice<String>, alternate: String?) -> Bool {
+        let articles = ["a", "an", "the"]
+        var changedArticle = false
+        for (offset, observed) in words.enumerated() where target[offset] != observed {
+            if offset == target.count - 1, observed == alternate { continue }
+            guard !changedArticle, offset >= 3, offset < target.count - 3,
+                  articles.contains(target[offset]), articles.contains(observed) else { return false }
+            changedArticle = true
+        }
+        return true
+    }
+
+    private static func sharedOccurrence(of target: [String], in words: [String], alternate: String? = nil) -> SharedOccurrence {
         guard (2...24).contains(target.count), (target.count - 4...128).contains(words.count) else { return .uncertain }
         if target.count <= 6 {
             switch matches(target, in: words).count {
@@ -420,6 +440,19 @@ actor ConversationOverlapVerifier {
             default: return .ambiguous
             }
         }
+        if target.count >= 10, words.count >= target.count, hasDistinctiveWords(target) {
+            var found = false
+            for index in 0...(words.count - target.count) where words[index] == target[0] {
+                let phrase = words[index..<(index + target.count)]
+                guard matchesLongPhrase(target, in: phrase, alternate: alternate) else { continue }
+                if found { return .ambiguous }
+                found = true
+            }
+            if found, words.count == target.count { return .confirmed }
+        }
+        // A new spelling must be heard at the end of the complete, isolated
+        // utterance. A match against just its prefix cannot remove a word.
+        if alternate != nil { return .uncertain }
         // At seven words a four-token anchor is still distinctive when at least six words agree in order.
         let minimum = target.count == 7 ? 4 : (7 * target.count + 9) / 10
         let anchors = target.indices.dropLast(minimum - 1).flatMap { index -> [Range<Int>] in

@@ -73,15 +73,22 @@ struct RecoveryRecordingStore {
     }
 
     func contains(_ relativePath: String) throws -> Bool {
+        try stagedRecording(relativePath) != nil
+    }
+
+    /// Resolve only the named journal entry. Registration must check its
+    /// original track and clock before publishing an immutable manifest.
+    func stagedRecording(_ relativePath: String) throws -> RecoveryRecording? {
         guard AudioRecoveryPath.isRecording(relativePath),
               let name = relativePath.split(separator: "/").last,
-              let id = UUID(uuidString: String(name.split(separator: "_")[3])) else { return false }
-        return try withJournal(create: false) { dir -> Bool in
+              let id = UUID(uuidString: String(name.split(separator: "_")[3])) else { return nil }
+        return try withJournal(create: false) { dir -> RecoveryRecording? in
             var info = stat()
-            if fstatat(dir, id.uuidString, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT { return false }
-            guard try load(id, in: dir).relativePath == relativePath else { throw Failure.unsafe }
-            return true
-        } ?? false
+            if fstatat(dir, id.uuidString, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT { return nil }
+            let value = try load(id, in: dir)
+            guard value.relativePath == relativePath else { throw Failure.unsafe }
+            return value
+        } ?? nil
     }
 
     func begin(_ value: RecoveryRecording) throws {

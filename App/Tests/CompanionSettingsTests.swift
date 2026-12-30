@@ -6,6 +6,55 @@ import Storage
 @testable import App
 
 final class CompanionSettingsTests: XCTestCase {
+    func testUnavailableCredentialsNeverGrantStandaloneOwnershipOnLaunch() async throws {
+        let fixture = try await Fixture.make()
+        let old = try await fixture.markers.setCompanionEnrollment(enabled: true)
+        let settings = CompanionSettingsService(controller: fixture.owner, credentials: .init(
+            read: { throw CompanionError.unsafeStorage }, write: { _ in XCTFail("Must not persist a read failure") }))
+        XCTAssertNil(fixture.owner.localReviewAuthority)
+        do {
+            try await settings.restore()
+            XCTFail("An unreadable credential must not look like a disconnected companion")
+        } catch CompanionError.unsafeStorage {}
+        let current = try await fixture.markers.companionEnrollment()
+        XCTAssertEqual(current?.id, old?.id)
+        let authority = try XCTUnwrap(fixture.owner.localReviewAuthority)
+        XCTAssertEqual(authority.route, .recoveryOnly)
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        XCTAssertTrue(authority.begin(permit))
+        try await settings.close()
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        XCTAssertNil(fixture.owner.localReviewAuthority)
+        XCTAssertThrowsError(try authority.admission.withAdmission {})
+        try await fixture.close()
+    }
+
+    func testReconfiguringTheSameEndpointRetiresThePreviousLocalReview() async throws {
+        let fixture = try await Fixture.make()
+        let settings = CompanionSettingsService(controller: fixture.owner, credentials: MemoryCredentials().operations)
+        try await settings.restore()
+        let first = try XCTUnwrap(fixture.owner.localReviewAuthority)
+        XCTAssertEqual(first.route, .standalone)
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        XCTAssertTrue(first.begin(permit))
+        let endpoint = try XCTUnwrap(URL(string: "http://127.0.0.1:9013/retrace-companion"))
+        try await settings.configure(endpoint: endpoint, bearerToken: String(repeating: "b", count: 48))
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        XCTAssertThrowsError(try first.admission.withAdmission {})
+        let active = try XCTUnwrap(fixture.owner.localReviewAuthority)
+        XCTAssertEqual(active.route, .recoveryOnly)
+        _ = await fixture.owner.status()
+        XCTAssertTrue(active === fixture.owner.localReviewAuthority)
+        try await settings.configure(endpoint: endpoint, bearerToken: nil)
+        XCTAssertFalse(active === fixture.owner.localReviewAuthority)
+        XCTAssertEqual(fixture.owner.localReviewAuthority?.route, .recoveryOnly)
+        try await settings.configure(endpoint: nil, bearerToken: nil)
+        XCTAssertEqual(fixture.owner.localReviewAuthority?.route, .standalone)
+        XCTAssertFalse(first === fixture.owner.localReviewAuthority)
+        try await settings.close()
+        try await fixture.close()
+    }
+
     func testSupersededHeldEnrollmentResetCannotCloseNewerConfiguration() async throws {
         let entered = expectation(description: "Older enrollment reset reaches submitted metric")
         let held = HeldEnrollmentMetric(entered: { entered.fulfill() })

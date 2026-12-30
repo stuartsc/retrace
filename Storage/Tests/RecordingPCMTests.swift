@@ -6,6 +6,20 @@ final class RecordingPCMTests: XCTestCase {
     private let pcm = Data([0, 0x80, 0xff, 0xff, 0, 0, 1, 0, 0xff, 0x7f])
     private let frameCount: Int64 = 5
 
+    func testPlaybackWavePadsOdd24BitSelectionsWithoutSynthesisingASample() throws {
+        let pcm24 = Data(1...15)
+        for range: Range<Int64> in [0..<5, 1..<4, 3..<5] {
+            let wav = try RecordingPCM.playbackWave(pcm24, bytesPerSample: 3, frames: 5, range: range)
+            let dataSize = range.count * 3
+            let riffSize = 36 + dataSize + dataSize % 2
+            XCTAssertEqual(wav.count, riffSize + 8)
+            XCTAssertEqual(Array(wav[4..<8]), [UInt8(riffSize), 0, 0, 0])
+            XCTAssertEqual(Array(wav[40..<44]), [UInt8(dataSize), 0, 0, 0])
+            XCTAssertEqual(wav[44..<(44 + dataSize)], pcm24.dropFirst(Int(range.lowerBound) * 3).prefix(dataSize))
+            if !dataSize.isMultiple(of: 2) { XCTAssertEqual(wav.last, 0) }
+        }
+    }
+
     func testTaggedWavePreservesSignedSamplesInAllRecordingDecoders() throws {
         let wave = try RecordingPCM.encode(pcm)
         let header = Data([

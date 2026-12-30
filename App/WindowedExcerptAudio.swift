@@ -33,6 +33,37 @@ public struct WindowedExcerptAudioSelection: Equatable, Sendable {
 }
 
 enum WindowedExcerptAudio {
+    /// A pending recovery recording needs the same registered bytes even when
+    /// the full reader gets there before a late draft. Check its queue identity
+    /// both sides of the file read. The writer checks it again after inference.
+    static func readRegistered(_ batch: UntranscribedBatch, storeID: UUID, queries: AudioTranscriptionQueries,
+                               markers: TimelineMarkerService, media: MarkerAudioMediaService) async throws
+        -> (manifest: AudioMediaManifest, bytes: Data) {
+        guard batch.requiresVerifiedRecoveryMedia || AudioRecoveryPath.isRecording(batch.audioPath) else {
+            return try await WindowedExcerptAudio.readQuality(batch, storeID: storeID,
+                queries: queries, markers: markers, media: media)
+        }
+        guard let manifest = try await markers.audioManifest(relativePath: batch.audioPath, recordMetrics: false),
+              manifest.nativeStoreID == storeID, manifest.source == batch.source,
+              try await queries.pendingRecoveryMediaMatches(batch, manifest: manifest) else {
+            throw MarkerAudioMediaError.unavailable
+        }
+        let bytes: Data
+        if batch.windowedExcerpt != nil {
+            let verified = try await WindowedExcerptAudio.readQuality(batch, storeID: storeID,
+                queries: queries, markers: markers, media: media)
+            guard verified.manifest == manifest else { throw MarkerAudioMediaError.invalidMedia }
+            bytes = verified.bytes
+        } else {
+            bytes = try await media.verifiedBytes(for: manifest, recordMetrics: false)
+        }
+        try BackgroundProcessingContext.checkCancellation()
+        guard try await queries.pendingRecoveryMediaMatches(batch, manifest: manifest) else {
+            throw MarkerAudioMediaError.unavailable
+        }
+        return (manifest, bytes)
+    }
+
     static func readQuality(_ batch: UntranscribedBatch, storeID: UUID, queries: AudioTranscriptionQueries,
                             markers: TimelineMarkerService, media: MarkerAudioMediaService) async throws
         -> (manifest: AudioMediaManifest, bytes: Data) {

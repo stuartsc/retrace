@@ -30,6 +30,11 @@ public enum ExactAudioDecoder {
         try read(media: bytes, expectedFrames: expectedFrames, format: .registeredAAC)
     }
 
+    /// Privacy replacements must be the 24-bit ALAC geometry that the writer verified.
+    static func decodeRegisteredALAC(_ bytes: Data, expectedFrames: Int64) throws -> Data {
+        try read(media: bytes, expectedFrames: expectedFrames, format: .registeredALAC)
+    }
+
     /// Validate every decoded, priming-adjusted frame against a conservative
     /// bound of zero at 24-bit resolution, including speech far below the VAD threshold.
     public static func hasDigitalZeroPCM(_ media: Data, expectedFrames: Int64) throws -> Bool {
@@ -37,7 +42,7 @@ public enum ExactAudioDecoder {
         return pcm.count == Int(expectedFrames) * 3 && pcm.allSatisfy { $0 == 0 }
     }
 
-    private enum Output { case playback, legacyAAC, registeredAAC, canonical24, verifyALAC24 }
+    private enum Output { case playback, legacyAAC, registeredAAC, registeredALAC, canonical24, verifyALAC24 }
 
     /// Little-endian, packed, clamped signed 24-bit PCM. Verification additionally
     /// requires the M4A container to identify a 24-bit Apple Lossless source.
@@ -93,7 +98,7 @@ public enum ExactAudioDecoder {
               format.mChannelsPerFrame == 1 else { throw ExactAudioDecodeError.unsupportedFormat }
         let isALAC24 = format.mFormatID == kAudioFormatAppleLossless && format.mFormatFlags == kAppleLosslessFormatFlag_24BitSourceData
         guard format.mFormatID == kAudioFormatMPEG4AAC || isALAC24,
-              output != .verifyALAC24 || isALAC24,
+              (output != .registeredALAC && output != .verifyALAC24) || isALAC24,
               (output != .registeredAAC && output != .legacyAAC) || format.mFormatID == kAudioFormatMPEG4AAC else {
             throw ExactAudioDecodeError.unsupportedFormat
         }
@@ -114,7 +119,7 @@ public enum ExactAudioDecoder {
         var lengthSize = UInt32(MemoryLayout<Int64>.size)
         guard ExtAudioFileGetProperty(reader, kExtAudioFileProperty_FileLengthFrames, &lengthSize, &length) == noErr,
               (1...maximumFrames).contains(length), length == (expectedFrames ?? length) else { throw ExactAudioDecodeError.frameCountMismatch }
-        if output == .playback || output == .legacyAAC || output == .registeredAAC {
+        if output == .playback || output == .legacyAAC || output == .registeredAAC || output == .registeredALAC {
             return try playbackPCM(reader, expectedFrames: length, cancellation: cancellation)
         }
         return try canonicalPCM(reader, expectedFrames: length, cancellation: cancellation)

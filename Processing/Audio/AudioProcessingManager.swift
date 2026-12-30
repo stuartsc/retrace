@@ -5,7 +5,7 @@ import Shared
 import Database
 import Storage
 
-private enum PendingAudioCompletionError: Error { case staleRow, modelUnavailable, unreadableExcerpt(Int64) }
+private enum PendingAudioCompletionError: Error { case staleRow, modelUnavailable, unreadableVerifiedMedia(Int64) }
 
 public protocol PendingAudioQueueReading: Sendable {
     func automaticPendingRawBatchMatches(_ batch: UntranscribedBatch, isRepair: Bool) async throws -> Bool
@@ -42,32 +42,74 @@ public enum StandaloneExcerptReviewAvailability: Sendable {
     case unavailable, warming, ready
 }
 
-/// Both automatic and explicit work use the same original file for tagged excerpts.
-/// The App supplies the durable registration, including its source and digest.
+extension UntranscribedBatch {
+    var requiresRegisteredFirstPassMedia: Bool {
+        windowedExcerpt != nil || requiresVerifiedRecoveryMedia || requiresVerifiedRecoveryPCM
+    }
+}
+
+/// Read registered media for a tagged excerpt, an original recovery recording or a
+/// privacy replacement. The App supplies bytes checked against its durable digest.
 public struct WindowedExcerptQualityReader: Sendable {
     public typealias Read = @Sendable (UntranscribedBatch) async throws -> (manifest: AudioMediaManifest, bytes: Data)
     private let read: Read
+    private let registeredOriginal: (@Sendable (String) async throws -> Bool)?
     private let privacyPermit: @Sendable () throws -> NativeMutationFence?
     let agreement: ExcerptReadingAgreement?
 
     public init(agreement: ExcerptReadingAgreement? = nil,
                 privacyPermit: @escaping @Sendable () throws -> NativeMutationFence? = { nil },
+                registeredOriginal: (@Sendable (String) async throws -> Bool)? = nil,
                 read: @escaping Read) {
+        self.registeredOriginal = registeredOriginal
         self.agreement = agreement
         self.privacyPermit = privacyPermit
         self.read = read
     }
 
+    /// Some early fallbacks have a context-store manifest but predate
+    /// both the main database catalogue and the host clock. A lookup error
+    /// must leave them pending, never authorise an unverified path read.
+    func shouldVerify(_ batch: UntranscribedBatch) async throws -> Bool {
+        if batch.requiresRegisteredFirstPassMedia { return true }
+        guard AudioRecoveryPath.isRecording(batch.audioPath), let registeredOriginal else { return false }
+        try BackgroundProcessingContext.checkCancellation()
+        return try await registeredOriginal(batch.audioPath)
+    }
+
     func decode(_ batch: UntranscribedBatch, at url: URL) async throws
         -> (audio: AudioFileDecoder.DecodedAudio, media: UntranscribedBatch.VerifiedMedia) {
         try BackgroundProcessingContext.checkCancellation()
-        guard batch.windowedExcerpt != nil, let before = SavedAACVersion(url) else { throw PendingAudioCompletionError.staleRow }
+        let isRecoverySuccessor = batch.requiresVerifiedRecoveryMedia
+        let originalPCM = AudioRecoveryPath.isRecording(batch.audioPath)
+        guard batch.requiresRegisteredFirstPassMedia || originalPCM, let before = SavedAACVersion(url) else {
+            throw PendingAudioCompletionError.staleRow
+        }
         let fence = try privacyPermit()
+        if isRecoverySuccessor || originalPCM, fence == nil {
+            throw PendingAudioCompletionError.staleRow
+        }
         let (manifest, bytes) = try await read(batch)
+        try BackgroundProcessingContext.checkCancellation()
         try fence?.withAdmission {}
-        guard manifest.source == batch.source, manifest.relativePath == batch.audioPath,
-              Int64(bytes.count) == batch.audioSize, SavedAACVersion(url) == before else { throw PendingAudioCompletionError.staleRow }
-        let audio = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: manifest.frameCount)
+        guard manifest.source == batch.source, manifest.relativePath.utf8.elementsEqual(batch.audioPath.utf8),
+              Int64(bytes.count) == (isRecoverySuccessor ? before.size : batch.audioSize),
+              SavedAACVersion(url) == before else { throw PendingAudioCompletionError.staleRow }
+        let audio: AudioFileDecoder.DecodedAudio
+        if isRecoverySuccessor || originalPCM {
+            guard manifest.hasRecoveryPCMOrigin, manifest.sampleRate == 16_000 else {
+                throw PendingAudioCompletionError.staleRow
+            }
+            if isRecoverySuccessor {
+                audio = try AudioFileDecoder.decodeVerifiedALAC(bytes, expectedFrames: manifest.frameCount)
+            } else {
+                let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                guard digest == manifest.sha256 else { throw PendingAudioCompletionError.staleRow }
+                audio = try AudioFileDecoder.decodeRecoveryPCM(bytes, expectedFrames: manifest.frameCount)
+            }
+        } else {
+            audio = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: manifest.frameCount)
+        }
         try BackgroundProcessingContext.checkCancellation()
         let media = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: manifest, privacyFence: fence,
             isCurrent: {
@@ -261,7 +303,7 @@ public actor AudioProcessingManager {
     private let blankStorageEnabledSince: @Sendable () -> Double
     private var audioWriter: AudioSegmentWriter?
     private var windowedQualityReader: WindowedExcerptQualityReader?
-    private var standaloneExcerptReviewAvailable: (@Sendable () async -> StandaloneExcerptReviewAvailability)?
+    private var standaloneExcerptReviewAvailable: (@Sendable (AudioMediaManifest) async -> StandaloneExcerptReviewAvailability)?
     private var isProcessing = false
     private let governor: (any BackgroundProcessingProtocol)?
     private var ingestionTask: Task<Void, Never>?
@@ -417,7 +459,7 @@ public actor AudioProcessingManager {
 
     /// The App checks the current standalone review owner and opt-in.
     public func setStandaloneExcerptReviewAvailability(
-        _ available: @escaping @Sendable () async -> StandaloneExcerptReviewAvailability
+        _ available: @escaping @Sendable (AudioMediaManifest) async -> StandaloneExcerptReviewAvailability
     ) {
         standaloneExcerptReviewAvailable = available
     }
@@ -732,6 +774,9 @@ public actor AudioProcessingManager {
                 do { try await resumeRecording(item, writer: writer, queries: queries) }
                 catch { needsRetry = true }
             }
+            if !needsRetry {
+                needsRetry = try await queries.hasOutstandingRecoveryRegistration()
+            }
         } catch { needsRetry = true }
         if needsRetry || epoch != recoveryRegistrationEpoch {
             if !recoveryRegistrationPending {
@@ -741,6 +786,15 @@ public actor AudioProcessingManager {
         } else {
             recoveryRegistrationPending = false
         }
+    }
+
+    /// Both the fresh and restarted writer require the very same audio.
+    /// The catalogue may omit a fragmented clock, never substitute a different one.
+    private static func matchesRecovery(_ manifest: AudioMediaManifest, _ item: RecoveryRecording) -> Bool {
+        manifest.sha256 == item.sha256 && manifest.relativePath == item.relativePath &&
+        manifest.source == item.source && manifest.frameCount == item.frameCount && manifest.sampleRate == 16_000 &&
+        manifest.sourceRanges == item.sourceRanges && manifest.originalZeroCoverage == nil &&
+        (manifest.privacySampleMap == nil || (!item.sourceMappingIncomplete && manifest.privacySampleMap == item.privacySampleMap))
     }
 
     private func resumeRecording(_ item: RecoveryRecording, writer: AudioSegmentWriter,
@@ -756,9 +810,7 @@ public actor AudioProcessingManager {
                     sourceRanges: item.sourceRanges, sourceMappingIncomplete: item.sourceMappingIncomplete,
                     privacySampleMap: item.privacySampleMap)
                 guard let manifest = try await registerPersistedBatch(receipt),
-                      manifest.sha256 == item.sha256, manifest.relativePath == item.relativePath,
-                      manifest.source == item.source, manifest.frameCount == item.frameCount,
-                      manifest.sourceRanges == item.sourceRanges else { throw PendingAudioCompletionError.staleRow }
+                      Self.matchesRecovery(manifest, item) else { throw PendingAudioCompletionError.staleRow }
                 try await queries.acknowledgeRecoveryManifest(item, rawID: id)
             }
             pendingGeneration &+= 1
@@ -804,8 +856,21 @@ public actor AudioProcessingManager {
                           let url = saved.savedBatchURL,
                           Self.nativeFileDigest(url) == proof.encodedSHA256 else { throw PendingAudioCompletionError.staleRow }
                     let version = saved.windowedExcerpt == nil ? nil : SavedAACVersion(url)
-                    let decoded = try self.loadBatchForTranscription(saved)
-                    if try await !self.reuseNativeFirstPass(saved, decoded: decoded),
+                    // A capture-time native result can arrive before any quality
+                    // permit. Carry the same verified media into its short commit
+                    // that a first pass after restart would need.
+                    var publicationBatch = saved
+                    let decoded: AudioBatch
+                    if let row = saved.pendingRecord, row.requiresVerifiedRecoveryPCM,
+                       self.nativeFirstPassBatches[id] != nil {
+                        guard let reader = self.windowedQualityReader else { throw PendingAudioCompletionError.staleRow }
+                        let verified = try await reader.decode(row, at: url)
+                        publicationBatch.verifiedQualityMedia = verified.media
+                        decoded = AudioBatch(audioData: verified.audio.data, source: row.source,
+                            startTimestamp: row.startTime, endTimestamp: row.endTime, duration: verified.audio.duration,
+                            sampleRate: verified.audio.sampleRate, channels: 1)
+                    } else { decoded = try self.loadBatchForTranscription(saved) }
+                    if try await !self.reuseNativeFirstPass(publicationBatch, decoded: decoded),
                        let publication = saved.windowedExcerpt, let row = saved.pendingRecord,
                        let queries = self.transcriptionQueries, self.windowedDraftsRequested(),
                        decoded.source == proof.source, decoded.sampleRate == proof.range.source.sampleRate,
@@ -995,7 +1060,8 @@ public actor AudioProcessingManager {
                             }
                             pendingRecord = UntranscribedBatch(id: rawBatchID,
                                 startTime: batch.startTimestamp, endTime: batch.endTimestamp,
-                                source: batch.source, audioPath: batchPath, audioSize: batchSize)
+                                source: batch.source, audioPath: batchPath, audioSize: batchSize,
+                                requiresVerifiedRecoveryPCM: recovery?.sourceRanges.isEmpty == false)
                         }
                     } catch {
                         Log.error("[AudioProcessingManager] Failed to insert raw batch DB record: \(error)", category: .processing)
@@ -1039,8 +1105,7 @@ public actor AudioProcessingManager {
                 try await onPersistedBatch?(receipt)
                 let media = try await registerPersistedBatch?(receipt)
                 if let interruptedSave, let media {
-                    guard media.sha256 == interruptedSave.sha256, media.relativePath == interruptedSave.relativePath
-                    else { throw PendingAudioCompletionError.staleRow }
+                    guard Self.matchesRecovery(media, interruptedSave) else { throw PendingAudioCompletionError.staleRow }
                     registered = true
                 }
                 // Use the digest already computed at registration. A missing or
@@ -1427,7 +1492,7 @@ public actor AudioProcessingManager {
                 } onCancel: { permit.cancellation.cancel() }
             } catch is CancellationError {
                 retryDelay = .milliseconds(100)
-            } catch PendingAudioCompletionError.unreadableExcerpt(let id) {
+            } catch PendingAudioCompletionError.unreadableVerifiedMedia(let id) {
                 if activeRepairRowID == id {
                     noteRepairFailure(id)
                 } else {
@@ -1534,7 +1599,7 @@ public actor AudioProcessingManager {
               let queries = transcriptionQueries, let standaloneExcerptReviewAvailable,
               let windows = queries.excerptWindows(rowID: pending.id, manifest: media.manifest, saved: excerpt.text),
               let id = agreement.waitingID(media: media, start: pending.startTime, saved: excerpt.text, windows: windows),
-              await standaloneExcerptReviewAvailable() == .ready else { return false }
+              await standaloneExcerptReviewAvailable(media.manifest) == .ready else { return false }
         try BackgroundProcessingContext.checkCancellation()
         // The writer can be busy long enough to lose the comparison. Its
         // existing media fence runs inside the transaction and again before
@@ -1567,13 +1632,15 @@ public actor AudioProcessingManager {
         defer { isTranscribing = false }
         let startTime = Date()
         let batch: AudioBatch
-        if persistedBatch.pendingRecord?.windowedExcerpt == nil, let id = persistedBatch.rawBatchID,
+        let requiresVerifiedMedia = persistedBatch.pendingRecord?.requiresRegisteredFirstPassMedia == true
+        if !requiresVerifiedMedia, let id = persistedBatch.rawBatchID,
            let proof = nativeFirstPassBatches[id],
            let url = persistedBatch.savedBatchURL, Self.nativeFileDigest(url) != proof.encodedSHA256 {
             nativeFirstPassBatches[id] = nil; nativeFirstPassOrder.removeAll { $0 == id }
         }
         do {
-            if let pending = persistedBatch.pendingRecord, pending.windowedExcerpt != nil {
+            if let pending = persistedBatch.pendingRecord,
+               try await windowedQualityReader?.shouldVerify(pending) ?? requiresVerifiedMedia {
                 guard let windowedQualityReader, let url = persistedBatch.savedBatchURL else {
                     throw PendingAudioCompletionError.staleRow
                 }
@@ -1585,11 +1652,11 @@ public actor AudioProcessingManager {
             } else { batch = try loadBatchForTranscription(persistedBatch) }
         } catch is CancellationError { throw CancellationError() }
         catch {
-            // A read failure proves nothing about speech. Preserve tagged text and
-            // let the existing automatic worker defer its next retry.
-            if let row = persistedBatch.pendingRecord, row.windowedExcerpt != nil {
+            // A failed verified read leaves the same pending row for a later permit.
+            if let row = persistedBatch.pendingRecord,
+               requiresVerifiedMedia || AudioRecoveryPath.isRecording(row.audioPath) {
                 try BackgroundProcessingContext.checkCancellation()
-                throw PendingAudioCompletionError.unreadableExcerpt(row.id)
+                throw PendingAudioCompletionError.unreadableVerifiedMedia(row.id)
             }
             Log.error("[AudioProcessingManager] Failed to load queued batch audio: \(error)", category: .processing)
             if persistedBatch.pendingRecord != nil {
@@ -1604,6 +1671,7 @@ public actor AudioProcessingManager {
             return
         }
         let nativeRange: LiveAudioSampleIdentity? = {
+            guard persistedBatch.pendingRecord?.requiresVerifiedRecoveryMedia != true else { return nil }
             if let id = persistedBatch.rawBatchID, let proof = nativeFirstPassBatches[id],
                proof.source == batch.source, proof.frameCount * 2 == batch.audioData.count { return proof.range.source }
             guard !persistedBatch.isSpooledToDisk, !batch.sourceMappingIncomplete, batch.sourceRanges.count == 1,
@@ -1642,6 +1710,9 @@ public actor AudioProcessingManager {
            current.text == pending.retainedFirstPass?.text {
             nativeFirstPassNeedsCPU = current.qualityFlags?.split(separator: ",")
                 .contains(Substring(AudioPreparationMetadata.nativeFirstPassPending)) == true
+        }
+        if let media = persistedBatch.verifiedQualityMedia, !media.isCurrent() {
+            throw PendingAudioCompletionError.unreadableVerifiedMedia(media.rowID)
         }
         do {
             // Step 1: Always attempt transcription. Silence/junk detection is metadata,
@@ -1684,7 +1755,7 @@ public actor AudioProcessingManager {
                    let words = TranscriptDisplayText.spokenWords(excerpt.text),
                    AudioTranscriptQualityPolicy.canReviewRetainedWords(words, flags: []),
                    let media = persistedBatch.verifiedQualityMedia, let standaloneExcerptReviewAvailable {
-                    let state = await standaloneExcerptReviewAvailable()
+                    let state = await standaloneExcerptReviewAvailable(media.manifest)
                     // Deferred repair starts with the very same unprompted English
                     // samples and exits on a clean result, before enhancement.
                     // A disagreement about missing or protected words needs an
@@ -1909,7 +1980,7 @@ public actor AudioProcessingManager {
         } catch {
             try BackgroundProcessingContext.checkCancellation()
             if let media = persistedBatch.verifiedQualityMedia, !media.isCurrent() {
-                throw PendingAudioCompletionError.unreadableExcerpt(media.rowID)
+                throw PendingAudioCompletionError.unreadableVerifiedMedia(media.rowID)
             }
             throw error
         }
@@ -1925,7 +1996,8 @@ public actor AudioProcessingManager {
     }
 
     private func reuseNativeFirstPass(_ persisted: PersistedAudioBatch, decoded: AudioBatch) async throws -> Bool {
-        guard governor != nil, let pending = persisted.pendingRecord, pending.windowedExcerpt == nil, !pending.needsFirstPassRepair,
+        guard governor != nil, let pending = persisted.pendingRecord, pending.windowedExcerpt == nil,
+              !pending.requiresVerifiedRecoveryMedia, !pending.needsFirstPassRepair,
               let proof = nativeFirstPassBatches.removeValue(forKey: pending.id) else { return false }
         nativeFirstPassOrder.removeAll { $0 == pending.id }
         guard let provider = nativeFirstPassProvider, let url = persisted.savedBatchURL,

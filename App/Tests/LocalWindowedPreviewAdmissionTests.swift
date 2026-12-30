@@ -46,8 +46,35 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         }
     }
 
+    func testRunawayWiderDecodeCannotOverwriteLiveOrSupplyAnExcerpt() async throws {
+        for loop in [
+            "We saw " + String(repeating: "a little bit of ", count: 53) + "that.",
+            String(repeating: "Wait, wait. WAIT! wait? ", count: 4),
+        ] {
+            let result = try await widenSpokenPrefix(with: loop)
+            XCTAssertTrue(result.liveText == ["Review the quote"])
+            XCTAssertTrue(result.excerpt == nil)
+            XCTAssertEqual(result.metrics.submittedResults, 1)
+            XCTAssertEqual(result.metrics.blankResults, 0)
+            XCTAssertEqual(result.metrics.rejectedDecoderLoops, 1)
+        }
+    }
+
+    func testOnlySustainedRepetitionAtAnImpossibleRateCountsAsALoop() {
+        let repeated = String(repeating: "one two three four ", count: 4)
+        XCTAssertTrue(LocalWindowedPreviewRecognizer.isDecoderLoop(repeated, frames: 19_200, sampleRate: 16_000))
+        XCTAssertFalse(LocalWindowedPreviewRecognizer.isDecoderLoop(repeated, frames: 80_000, sampleRate: 16_000))
+        XCTAssertFalse(LocalWindowedPreviewRecognizer.isDecoderLoop(repeated, frames: 25_600, sampleRate: 16_000))
+        let punctuated = repeated + "... !!! ? . ,"
+        XCTAssertFalse(LocalWindowedPreviewRecognizer.isDecoderLoop(punctuated, frames: 32_000, sampleRate: 16_000))
+        let varied = (1...32).map(String.init).joined(separator: " ")
+        XCTAssertFalse(LocalWindowedPreviewRecognizer.isDecoderLoop(varied, frames: 19_200, sampleRate: 16_000))
+    }
+
     func testWideningDecodeWithSpeechStillUpdatesLiveAndTheSavedDraft() async throws {
-        for widerText in ["(music) keep this", "Review the revised quote"] {
+        for widerText in ["(music) keep this", "Review the revised quote",
+                          "Check one two, check one two, check one two.",
+                          "Peter Piper picked a peck of pickled peppers. Peter Piper picked a peck of pickled peppers."] {
             let result = try await widenSpokenPrefix(with: widerText)
             XCTAssertEqual(result.liveText.count, 2, widerText)
             XCTAssertEqual(result.liveText.first, "Review the quote", widerText)
@@ -510,6 +537,20 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
     }
 
     func testPassageEndsInsideTheSampledPauseAndPreservesTheExactFollowingAudioAndClock() async throws {
+        try await assertPauseBoundary(floor: 0, dropout: nil)
+    }
+
+    func testSustainedRoomPauseBeatsBriefDropoutInsideTheNextWord() async throws {
+        // After 200 ms of quiet room noise a word starts, with one silent
+        // ten-millisecond frame. The word belongs to the following passage.
+        try await assertPauseBoundary(floor: 110, dropout: 76_320..<76_480)
+    }
+
+    func testVolumeRampEitherSideOfRoomPauseDoesNotSplitTheFollowingWord() async throws {
+        try await assertPauseBoundary(floor: 110, dropout: 76_320..<76_480, ramp: 160)
+    }
+
+    private func assertPauseBoundary(floor: Int16, dropout: Range<Int>?, ramp: Int = 0) async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
         let model = RecordingWindowModel()
@@ -520,7 +561,12 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         let origin = Date(), generation = UUID(), continuity = UUID()
         let quiet = 72_000..<75_200, length = 112_370, packetFrames = 517
         let samples = (0..<length).map { index -> Int16 in
-            quiet.contains(index) ? 0 : Int16(5_000 + index % 173)
+            if dropout?.contains(index) == true { return 0 }
+            if (quiet.lowerBound - ramp..<quiet.lowerBound).contains(index)
+                || (quiet.upperBound..<(quiet.upperBound + ramp)).contains(index) {
+                return index.isMultiple(of: 2) ? 300 : -300
+            }
+            return quiet.contains(index) ? (index.isMultiple(of: 2) ? floor : -floor) : Int16(5_000 + index % 173)
         }
         let original = samples.withUnsafeBytes { Data($0) }
         let run = Task {

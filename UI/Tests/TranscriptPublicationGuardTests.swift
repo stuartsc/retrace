@@ -91,7 +91,7 @@ final class TranscriptPublicationGuardTests: XCTestCase {
     }
 }
 
-private final class TranscriptPublicationEvents: @unchecked Sendable {
+final class TranscriptPublicationEvents: @unchecked Sendable {
     private let lock = NSLock()
     private var callbacks: [UUID: @Sendable (CompanionSpeakerChange) -> Void] = [:]
     var count: Int { lock.lock(); defer { lock.unlock() }; return callbacks.count }

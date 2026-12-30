@@ -111,7 +111,7 @@ public actor AudioBackfillManager {
                 case .deferred:
                     totalDeferred += 1
                     break processingLoop
-                case .unreadableExcerpt:
+                case .unreadableVerifiedMedia:
                     totalFailed += 1
                     resumeAfterUnreadable = cursor
                 case .transcribed(let sentenceCount):
@@ -150,7 +150,7 @@ public actor AudioBackfillManager {
 
     private enum BatchResult {
         case deferred
-        case unreadableExcerpt
+        case unreadableVerifiedMedia
         case transcribed(sentenceCount: Int)
         case retainedDraft
         case silence
@@ -167,21 +167,21 @@ public actor AudioBackfillManager {
         var verifiedMedia: UntranscribedBatch.VerifiedMedia?
         func lostSelection() -> BatchResult {
             do { try BackgroundProcessingContext.checkCancellation() } catch { return .deferred }
-            if let verifiedMedia, !verifiedMedia.isCurrent() { return .unreadableExcerpt }
+            if let verifiedMedia, !verifiedMedia.isCurrent() { return .unreadableVerifiedMedia }
             return .deferred
         }
         do {
-            if batch.windowedExcerpt != nil {
-                guard let windowedQualityReader else { return .unreadableExcerpt }
+            if try await windowedQualityReader?.shouldVerify(batch) ?? batch.requiresRegisteredFirstPassMedia {
+                guard let windowedQualityReader else { return .unreadableVerifiedMedia }
                 let verified = try await windowedQualityReader.decode(batch, at: fileURL)
                 decoded = verified.audio
                 verifiedMedia = verified.media
             } else { decoded = try AudioFileDecoder.decodeToPCM(fileURL: fileURL) }
         } catch is CancellationError { return .deferred }
         catch {
-            if batch.windowedExcerpt != nil {
+            if batch.requiresRegisteredFirstPassMedia || AudioRecoveryPath.isRecording(batch.audioPath) {
                 do { try BackgroundProcessingContext.checkCancellation() } catch { return .deferred }
-                return .unreadableExcerpt
+                return .unreadableVerifiedMedia
             }
             Log.error("[AudioBackfill] Failed to decode \(batch.audioPath): \(error)", category: .processing)
             do {
@@ -199,6 +199,7 @@ public actor AudioBackfillManager {
         }
 
         // 3. Always transcribe; silence/junk is classified after the attempt.
+        if let verifiedMedia, !verifiedMedia.isCurrent() { return lostSelection() }
         let decision: AudioTranscriptionDecision
         do {
             decision = try await AudioTranscriptionRetryPipeline.transcribeBest(

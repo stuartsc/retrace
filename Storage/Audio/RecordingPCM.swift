@@ -63,20 +63,39 @@ enum RecordingPCM {
         return result
     }
 
-    private static func header(pcmBytes: Int) -> Data {
+    // Playback buffers are ordinary untagged WAVs. They cannot be mistaken
+    // for the writer's tagged 16-bit recovery files.
+    static func playbackWave(_ pcm: Data, bytesPerSample: Int, frames: Int64, range: Range<Int64>) throws -> Data {
+        try Task.checkCancellation()
+        guard (2...3).contains(bytesPerSample), (1...1_920_000).contains(frames),
+              !range.isEmpty, range.lowerBound >= 0, range.upperBound <= frames,
+              pcm.count == Int(frames) * bytesPerSample else { throw ExactAudioDecodeError.invalidInput }
+        let start = pcm.startIndex + Int(range.lowerBound) * bytesPerSample
+        let end = pcm.startIndex + Int(range.upperBound) * bytesPerSample
+        var bytes = header(pcmBytes: end - start, bytesPerSample: bytesPerSample, tagged: false)
+        bytes.append(pcm[start..<end])
+        // RIFF chunks are word aligned. Padding belongs to the container,
+        // never to the data chunk or the verified sample count.
+        if !(end - start).isMultiple(of: 2) { bytes.append(0) }
+        return bytes
+    }
+
+    private static func header(pcmBytes: Int, bytesPerSample: Int = 2, tagged: Bool = true) -> Data {
         var bytes = riff
-        appendLE(UInt32(headerBytes + pcmBytes - 8), to: &bytes)
+        appendLE(UInt32((tagged ? headerBytes : 44) + pcmBytes + pcmBytes % 2 - 8), to: &bytes)
         bytes.append(wave)
         bytes.append(contentsOf: "fmt ".utf8)
         appendLE(UInt32(16), to: &bytes) // PCM format chunk size
         appendLE(UInt16(1), to: &bytes) // Integer PCM
         appendLE(UInt16(1), to: &bytes) // Mono
         appendLE(UInt32(16_000), to: &bytes)
-        appendLE(UInt32(32_000), to: &bytes) // Bytes per second
-        appendLE(UInt16(2), to: &bytes) // Bytes per frame
-        appendLE(UInt16(16), to: &bytes) // Bits per sample
-        bytes.append(marker)
-        appendLE(UInt32(0), to: &bytes) // Marker needs no payload
+        appendLE(UInt32(16_000 * bytesPerSample), to: &bytes)
+        appendLE(UInt16(bytesPerSample), to: &bytes)
+        appendLE(UInt16(8 * bytesPerSample), to: &bytes)
+        if tagged {
+            bytes.append(marker)
+            appendLE(UInt32(0), to: &bytes) // Marker needs no payload
+        }
         bytes.append(contentsOf: "data".utf8)
         appendLE(UInt32(pcmBytes), to: &bytes)
         return bytes

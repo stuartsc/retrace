@@ -12,6 +12,7 @@ public struct LocalWindowedPreviewMetrics: Encodable, Sendable {
     public fileprivate(set) var inferenceStarted = 0
     public fileprivate(set) var inferenceCompleted = 0
     public fileprivate(set) var blankResults = 0
+    public fileprivate(set) var rejectedDecoderLoops = 0
     public fileprivate(set) var submittedResults = 0
     public fileprivate(set) var governorCancelled = 0
     public fileprivate(set) var privacyRevoked = 0
@@ -317,9 +318,15 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             let step = 160 // 10 ms at 16 kHz
             var best = upper
             var energy = Double.greatestFiniteMagnitude
+            var pause: Int?
             pcm.withUnsafeBytes { bytes in
                 let samples = bytes.bindMemory(to: Int16.self)
+                // Scan backwards as before. Prefer a sustained dip between two
+                // audible runs over a single, quieter dropout within a word.
+                // All positions are inside the same unpublished prefix.
                 var end = upper
+                var right = 0, quiet = 0, longest = 0, left = 0
+                var quietEnd = upper, ramp = 0
                 while end >= lower + step {
                     let region = (end - step)..<end
                     let value = region.reduce(0.0) { sum, index in
@@ -330,9 +337,40 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                         energy = value
                         best = end - step / 2
                     }
+                    if value >= 640 * 640 {
+                        if ramp > 0 && quiet == 0 { right = 0 }
+                        ramp = 0
+                        if quiet > 0 {
+                            left += 1
+                            if left == 3 {
+                                if quiet >= 12, quiet > longest {
+                                    longest = quiet
+                                    pause = quietEnd - quiet * step / 2
+                                }
+                                right = left
+                                quiet = 0
+                            }
+                        } else {
+                            right += 1
+                        }
+                    } else if value <= 180 * 180 && right >= 3 && left == 0 && (quiet == 0 || ramp == 0) {
+                        if quiet == 0 { quietEnd = end }
+                        ramp = 0
+                        quiet += 1
+                    } else if value > 180 * 180 && right >= 3 && left == 0 && ramp < 2 {
+                        // Allow up to 20 ms of fade on each shoulder. Neither
+                        // shoulder contributes to the duration of the pause.
+                        ramp += 1
+                    } else {
+                        right = 0
+                        quiet = 0
+                        ramp = 0
+                    }
+                    if quiet == 0 { left = 0 }
                     end -= step
                 }
             }
+            if let pause { return pause }
             // At equal energy a continuous sound has no preferred boundary.
             // Keep the latest endpoint unless there is a suitably quiet trough.
             if energy <= 64 * 64 { return best }
@@ -660,8 +698,38 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         metrics.inferenceCompleted += 1
         let milliseconds = Double(AudioCaptureClock.nowNanos() - began) / 1_000_000
         metrics.maximumInferenceMilliseconds = max(milliseconds, metrics.maximumInferenceMilliseconds ?? 0)
-        if update == nil { metrics.blankResults += 1 }
+        guard let update else { metrics.blankResults += 1; return nil }
+        if Self.isDecoderLoop(update.text, frames: audible.pcm.count / 2, sampleRate: audible.identity.sampleRate) {
+            metrics.rejectedDecoderLoops += 1
+            return nil
+        }
         return update
+    }
+
+    /// Reject only a physically implausible burst from ONE decode. Normal rates,
+    /// short stutters, and repeated words from distinct windows never qualify.
+    /// Keep the existing Live prefix and leave the original available for review.
+    static func isDecoderLoop(_ text: String, frames: Int, sampleRate: Int) -> Bool {
+        guard frames > 0, sampleRate > 0 else { return false }
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard words.count >= 16, Double(words.count) * Double(sampleRate) > 10 * Double(frames) else { return false }
+        let tokens = words.map { word -> String in
+            let token = word.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            return token.rangeOfCharacter(from: .alphanumerics) != nil ? token : ""
+        }
+        // Punctuation-only tokens can break a phrase, but cannot raise the speech rate.
+        let spoken = tokens.reduce(0) { $0 + ($1.isEmpty ? 0 : 1) }
+        guard spoken >= 16, Double(spoken) * Double(sampleRate) > 10 * Double(frames) else { return false }
+        for period in 1...8 {
+            var matched = 0
+            for i in period..<tokens.count {
+                guard !tokens[i].isEmpty, tokens[i] == tokens[i - period] else { matched = 0; continue }
+                matched += 1
+                // The initial phrase plus at least three exact consecutive copies.
+                if matched + period >= max(16, 4 * period) { return true }
+            }
+        }
+        return false
     }
 
     private func acquireForPreview() async throws -> BackgroundProcessingPermit? {
