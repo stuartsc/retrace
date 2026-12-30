@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.31.1"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.31.2"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "7d99ec2db05ad216e24b1f52ef38e00392336fe85eb9f721c2180db04a58fc66"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "3eb4593ce4e1be7249f22e735ef33c05ec990cf36dccfe3a25a68a3651e3c4b9"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioPrivacyManagedStores.swift",
@@ -577,6 +577,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Processing/Audio/AudioRefinementManager.swift",
     "Processing/Audio/AudioSpeechActivityPolicy.swift",
     "Processing/Audio/AudioTranscriptQualityPolicy.swift",
+    "Processing/Audio/CheckedContextWords.swift",
     "Processing/Audio/ExcerptReadingAgreement.swift",
     "Processing/Audio/NativeStreamingSpeechService.swift",
     "Processing/Audio/TranscriptRevisionQuality.swift",
@@ -652,6 +653,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "Processing/Tests/AudioProcessingGovernorTests.swift",
     "Processing/Tests/AudioRefinementSchedulingPolicyTests.swift",
     "Processing/Tests/AudioSpeechActivityPolicyTests.swift",
+    "Processing/Tests/CheckedContextWordsTests.swift",
     "Processing/Tests/NativeFirstPassPersistenceTests.swift",
     "Processing/Tests/PublicTranscriptReplayTests.swift",
     "Processing/Tests/RecordingLevelTimingTests.swift",
@@ -683,7 +685,9 @@ VERIFIED_TRANSCRIPTION_NEW_FILES = {
     "App/Tests/AutomaticReviewBacklogTests.swift",
     "App/Tests/CompanionTranscriptSelectionTests.swift",
     "Database/Tests/RecoveryRecordingCommitTests.swift",
+    "Processing/Audio/CheckedContextWords.swift",
     "Processing/Audio/ExcerptReadingAgreement.swift",
+    "Processing/Tests/CheckedContextWordsTests.swift",
     "Processing/Tests/PublicTranscriptReplayTests.swift",
     "Processing/Tests/RecoveryRecordingRestartTests.swift",
     "Processing/Tests/RetainedDraftReviewIntegrationTests.swift",
