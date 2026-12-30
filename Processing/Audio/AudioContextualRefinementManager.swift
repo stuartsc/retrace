@@ -397,7 +397,7 @@ public actor AudioContextualRefinementManager {
         }
 
         guard let fileVersion else { return .unavailableSource(phase: .media) }
-        let requiresManifest = scoped || recording.isRetainedWindowedExcerpt
+        let requiresManifest = scoped || recording.hasLiveWordOrigin
         let decoded: AudioFileDecoder.DecodedAudio
         let legacyFence: NativeMutationFence?
         let originalManifest: AudioMediaManifest?
@@ -405,7 +405,7 @@ public actor AudioContextualRefinementManager {
             try privacyFence?.withAdmission {}
             if requiresManifest {
                 guard let mediaReader else { return .deferred(phase: .media, reason: "reader_unavailable") }
-                let legacy = manual && !recording.isRetainedWindowedExcerpt ? (storageRoot, recording.startTime) : nil
+                let legacy = manual && !recording.hasLiveWordOrigin ? (storageRoot, recording.startTime) : nil
                 (decoded, legacyFence, originalManifest) = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL,
                     version: fileVersion, legacy: legacy)
             } else {
@@ -458,7 +458,9 @@ public actor AudioContextualRefinementManager {
         let quality = TranscriptRevisionQuality.evaluateRecording(stage: .context, saved: saved, candidate: candidate,
             result: transcription, candidateIsClean: decision.status == .transcribed,
             verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
-            excerptWindows: windows)
+            excerptWindows: windows,
+            liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
+            previousWordTimings: recording.inputPass == 2)
         Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
         guard quality.accept else {
             return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
@@ -490,7 +492,8 @@ public actor AudioContextualRefinementManager {
             qualityFlags: String?
         )] = []
 
-        for sentence in sentences {
+        for sentence in LocalAudioRefinementDecode.playbackSentences(sentences, candidate: candidate,
+            for: recording, windows: windows, duration: decoded.duration) {
             transcriptionsBatch.append((
                 sessionID: nil,
                 text: sentence.text,

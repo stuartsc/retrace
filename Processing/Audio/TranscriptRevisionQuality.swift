@@ -270,7 +270,7 @@ public struct TranscriptRevisionQuality: Sendable {
                  candidateIsClean: candidateIsClean, wordEvidence: wordEvidence, timing: .ordinary)
     }
 
-    private enum Timing { case ordinary, timedExcerpt, unverifiedExcerpt }
+    private enum Timing { case ordinary, timedExcerpt, timedFullReading, unverifiedExcerpt }
 
     private static func plainWords(_ text: String, count: Int) -> [Substring]? {
         let words = text.split(whereSeparator: \.isWhitespace).map { field in
@@ -346,23 +346,37 @@ public struct TranscriptRevisionQuality: Sendable {
     /// other occurrence. Without those windows (e.g. after restart), a
     /// later reading must keep all the saved excerpt words in order.
     private struct ExcerptPosition {
-        let windows: [Range<Double>]
+        let windows: [Range<Double>?]
         let words: [TranscriptionWord]
+        let previousWordTimings: Bool
+
+        private func supportsCorrection(_ prior: Range<Double>?, _ proposed: Range<Double>) -> Bool {
+            guard let prior else { return false }
+            if !previousWordTimings {
+                // An input window is a hard limit on what could have been heard.
+                return prior.lowerBound <= proposed.lowerBound && proposed.upperBound <= prior.upperBound
+            }
+            // Independent word estimates can differ by a frame. Require the
+            // same occurrence, with at most 40 ms drift and 80% mutual overlap.
+            let intersection = min(prior.upperBound, proposed.upperBound) - max(prior.lowerBound, proposed.lowerBound)
+            let longer = max(prior.upperBound - prior.lowerBound, proposed.upperBound - proposed.lowerBound)
+            return abs(prior.lowerBound - proposed.lowerBound) <= 0.04 &&
+                abs(prior.upperBound - proposed.upperBound) <= 0.04 && intersection >= longer * 0.80
+        }
 
         func supports(saved: String, old: [Token], new: [Token], pairs: [(Int, Int)]) -> Bool {
             let fields = saved.split(whereSeparator: \.isWhitespace)
             guard fields.count == windows.count else { return false }
             // Use the same lexical alignment as the revision check. A
             // separately timed comma must not shift all subsequent words.
-            func expand(_ text: String, range: Range<Double>, into bounds: inout [Range<Double>],
-                        matching expected: [Token]) -> Bool {
+            func expand<T>(_ text: String, range: T, into bounds: inout [T], matching expected: [Token]) -> Bool {
                 for token in TranscriptRevisionQuality.tokens(text) {
                     guard bounds.count < expected.count, token.value == expected[bounds.count].value else { return false }
                     bounds.append(range)
                 }
                 return true
             }
-            var before = [Range<Double>](), after = [Range<Double>]()
+            var before = [Range<Double>?](), after = [Range<Double>]()
             for (field, window) in zip(fields, windows) {
                 guard expand(String(field), range: window, into: &before, matching: old) else { return false }
             }
@@ -370,28 +384,27 @@ public struct TranscriptRevisionQuality: Sendable {
                 guard expand(word.word, range: word.start..<word.end, into: &after, matching: new) else { return false }
             }
             guard before.count == old.count, after.count == new.count,
-                  pairs.allSatisfy({ before[$0.0].overlaps(after[$0.1]) }) else { return false }
+                  pairs.allSatisfy({ before[$0.0]?.overlaps(after[$0.1]) ?? true }) else { return false }
             if pairs.count == old.count { return true }
-            // A substitution must itself be inside the original fragment,
-            // even when all the surrounding words line up.
+            // A word added without timing may stay unchanged, but it cannot
+            // support a substitution merely because its neighbours line up.
             guard old.count == new.count, pairs.allSatisfy({ $0.0 == $0.1 }) else { return false }
             return old.indices.allSatisfy {
-                old[$0].value == new[$0].value ||
-                    (before[$0].lowerBound <= after[$0].lowerBound && after[$0].upperBound <= before[$0].upperBound)
+                old[$0].value == new[$0].value || supportsCorrection(before[$0], after[$0])
             }
         }
     }
 
-    /// The caller supplies the decoded duration only for a verified original
-    /// whose current text is an explicitly incomplete windowed excerpt. The
-    /// corroboration flag attests that independent unprompted full readings
-    /// agree on this candidate and were made from that same original.
+    /// The caller distinguishes a verified incomplete excerpt from a full
+    /// reading of the same original. Only an excerpt may use the agreement of
+    /// independent unprompted full readings to support a correction.
     static func evaluateRecording(stage: Stage, saved: String, candidate: String,
                                   result: DetailedTranscriptionResult, candidateIsClean: Bool,
                                   verifiedExcerptDuration: Double?, corroboratedFullReading: Bool = false,
-                                  excerptWindows: [Range<Double>]? = nil) -> Self {
+                                  excerptWindows: [Range<Double>?]? = nil,
+                                  liveReadingDuration: Double? = nil, previousWordTimings: Bool = false) -> Self {
         func hasCompleteTiming() -> Bool {
-            guard let duration = verifiedExcerptDuration, duration.isFinite, duration > 0,
+            guard let duration = verifiedExcerptDuration ?? liveReadingDuration, duration.isFinite, duration > 0,
                   result.wordTimingCoverage == .complete, (1...256).contains(result.words.count),
                   candidate.utf8.count <= 4096,
                   result.words.allSatisfy({ $0.word.utf8.count <= 256 }),
@@ -403,14 +416,26 @@ public struct TranscriptRevisionQuality: Sendable {
             }
             return true
         }
+        let timing: Timing
+        if verifiedExcerptDuration != nil {
+            timing = hasCompleteTiming() ? .timedExcerpt : .unverifiedExcerpt
+        } else if liveReadingDuration != nil {
+            // A full reading must not acquire an excerpt's permission to grow
+            // on both sides just because it inherited the same live words.
+            timing = hasCompleteTiming() ? .timedFullReading : .unverifiedExcerpt
+        } else {
+            timing = .ordinary
+        }
         return evaluate(stage: stage, saved: saved, candidate: candidate,
                         confidence: LocalAudioRefinementDecode.revisionConfidence(result.words),
                         candidateIsClean: candidateIsClean,
                         wordEvidence: result.words.map { ($0.word, $0.confidence) },
-                        timing: verifiedExcerptDuration == nil ? .ordinary :
-                            (hasCompleteTiming() ? .timedExcerpt : .unverifiedExcerpt),
+                        timing: timing,
                         corroboratedFullReading: corroboratedFullReading && result.language == "en",
-                        position: excerptWindows.map { ExcerptPosition(windows: $0, words: result.words) })
+                        position: excerptWindows.map {
+                            ExcerptPosition(windows: $0, words: result.words,
+                                            previousWordTimings: previousWordTimings && timing == .timedFullReading)
+                        })
     }
 
     private static func evaluate(stage: Stage, saved: String, candidate: String, confidence: Double?,
@@ -460,11 +485,11 @@ public struct TranscriptRevisionQuality: Sendable {
         // An equivalent reading can still retime the saved words when an
         // older caller republishes it. Check its positions before that exit.
         if let position {
-            guard timing == .timedExcerpt,
+            guard timing == .timedExcerpt || timing == .timedFullReading,
                   position.supports(saved: saved, old: old, new: new, pairs: pairs) else {
                 return verdict(false, .unsupported)
             }
-        } else if timing == .timedExcerpt && matched < oldCount {
+        } else if (timing == .timedExcerpt || timing == .timedFullReading) && matched < oldCount {
             // A restart or eviction can leave us with the original file but
             // no position for its preview. Even two readers of the whole file
             // cannot place a replacement then. Keep additions eligible if the

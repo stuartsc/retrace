@@ -49,6 +49,9 @@ public enum AudioPreparationMetadata {
     public static let windowedExcerpt = "windowed_recording_excerpt_v1"
     /// A completed quality attempt found no readable replacement for the excerpt.
     public static let reviewedWindowedExcerpt = "windowed_excerpt_without_full_text_v1"
+    /// A complete first reading replaced a live excerpt without supplying word
+    /// positions. It opens the whole recording. This is not an incomplete draft.
+    public static let untimedLiveOrigin = "untimed_live_origin_v1"
     public static func isReviewedWindowedExcerpt(_ flags: String?) -> Bool {
         // A completed recheck can append a review receipt. The retained
         // excerpt is still untimed and still needs verified whole-file playback.

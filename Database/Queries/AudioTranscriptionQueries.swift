@@ -44,6 +44,16 @@ public actor AudioTranscriptionQueries {
     public nonisolated func excerptWindows(rowID: Int64, manifest: AudioMediaManifest, saved: String) -> [Range<Int64>]? {
         conversationLineage?.excerptWindows(rowID: rowID, manifest: manifest, saved: saved)
     }
+
+    public nonisolated func liveReadingWindows(for recording: RefinementRecording,
+                                              manifest: AudioMediaManifest) -> [Range<Int64>?]? {
+        guard recording.hasLiveWordOrigin, recording.source == manifest.source else { return nil }
+        if let rawID = recording.retainedWindowedExcerptID {
+            return excerptWindows(rowID: rawID, manifest: manifest, saved: recording.inputText)?.map(Optional.some)
+        }
+        return conversationLineage?.readingWindows(ids: recording.orderedInput.map(\.id), pass: recording.inputPass,
+                                                    manifest: manifest, saved: recording.inputText)
+    }
     private let contextReaderID = UUID()
     #if DEBUG
     private var pendingTransactionWillCommitForTesting: (@Sendable () -> Void)?
@@ -88,15 +98,24 @@ public actor AudioTranscriptionQueries {
         }) else {
             throw DatabaseError.queryExecutionFailed("Pending audio completion must retain its canonical media/source")
         }
+        // Completing a full untimed reading can retire the raw row. Preserve
+        // the need to check the location of its live words, including after
+        // the in-memory source windows expire. The marker grants no access.
+        let inheritedLiveWords = batch.windowedExcerpt != nil &&
+            transcriptions.count == 1 && transcriptions[0].words.isEmpty
         var inserted = [Int64]()
         let committed = try mutatePendingRawBatch(batch, cancellation: cancellation, verifiedExcerptMedia: verifiedExcerptMedia) {
             for item in transcriptions {
+                let flags = inheritedLiveWords
+                    ? [item.qualityFlags, AudioPreparationMetadata.untimedLiveOrigin]
+                        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ",")
+                    : item.qualityFlags
                 let id = try insertTranscription(sessionID: item.sessionID, text: item.text,
                     startTime: item.startTime, endTime: item.endTime, source: item.source,
                     confidence: item.confidence, words: item.words, audioPath: item.audioPath,
                     transcriptionPass: item.transcriptionPass, batchAudioPath: item.batchAudioPath,
                     transcriptStatus: item.transcriptStatus, detectedLanguage: item.detectedLanguage,
-                    audioVariant: item.audioVariant, qualityFlags: item.qualityFlags)
+                    audioVariant: item.audioVariant, qualityFlags: flags)
                 inserted.append(id)
             }
             try deleteTranscription(id: batch.id)
@@ -104,7 +123,7 @@ public actor AudioTranscriptionQueries {
                 recordPreparationMetric(outcome: "repair_completed", source: batch.source)
             }
         }
-        if committed { conversationLineage?.savedSentences(inserted, transcriptions) }
+        if committed { conversationLineage?.savedSentences(inserted, transcriptions, replacing: batch) }
         return committed
     }
 
@@ -566,6 +585,19 @@ public actor AudioTranscriptionQueries {
             isRetainedWindowedExcerpt ? retainedDraftID : nil
         }
 
+        /// Both forms require position checks. Only the retained, incomplete
+        /// excerpt is eligible for two-sided recovery and corroboration.
+        public var hasLiveWordOrigin: Bool {
+            // Keep the original requirement even when the current input is
+            // a successful second reading and the first is no longer visible.
+            rows.contains { row in
+                guard row.transcriptionPass == 1 else { return false }
+                return AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags) ||
+                    row.qualityFlags?.split(separator: ",").contains(
+                        Substring(AudioPreparationMetadata.untimedLiveOrigin)) == true
+            }
+        }
+
         private var inputRows: [AudioTranscription] {
             if retainedDraftID != nil { return rows }
             return rows.filter { $0.batchAudioPath != nil && $0.transcriptionPass == inputPass }
@@ -582,11 +614,11 @@ public actor AudioTranscriptionQueries {
             }
         }
 
-        public var inputText: String {
-            inputRows
-                .sorted { ($0.startTime, $0.id) < ($1.startTime, $1.id) }
-                .map(\.text).joined(separator: " ")
+        fileprivate var orderedInput: [AudioTranscription] {
+            inputRows.sorted { ($0.startTime, $0.id) < ($1.startTime, $1.id) }
         }
+
+        public var inputText: String { orderedInput.map(\.text).joined(separator: " ") }
     }
 
     /// Keep the exact visible first-pass and input rows until the replacement commits.
