@@ -40,6 +40,7 @@ public actor ServiceContainer {
     public var audioBackfill: AudioBackfillManager?
     public var audioRefinement: AudioRefinementManager?
     public var audioContextualRefinement: AudioContextualRefinementManager?
+    private var standaloneQualityService: BackgroundTranscriptionService?
     private var transcriptionService: (any TranscriptionProtocol)?
     private var markerService: TimelineMarkerService?
     private var voiceMarkerOwner: VoiceMarkerController?
@@ -531,7 +532,14 @@ public actor ServiceContainer {
         } else {
             turboNativeService = makeTurbo(useGPU: false)
         }
-        let turboService = BackgroundTranscriptionService(service: turboNativeService, governor: backgroundProcessing)
+        let turboService: BackgroundTranscriptionService
+        if let standaloneQualityService {
+            turboService = standaloneQualityService
+        } else {
+            turboService = BackgroundTranscriptionService(service: turboNativeService, governor: backgroundProcessing,
+                qualityModelURL: turboPath)
+            standaloneQualityService = turboService
+        }
         let refinementMedia = AudioRefinementMediaReader(authorizeLegacy: { [database] interval in
             try await database.requireAudioPrivacyAccess(from: interval.start.timeIntervalSince1970,
                 to: interval.end.timeIntervalSince1970)
@@ -841,6 +849,7 @@ public actor ServiceContainer {
         Log.info("✓ Processing queue drained", category: .app)
 
         await backgroundProcessing.close()
+        await standaloneQualityService?.cleanup()
         await storageUsage.close()
         await resourceUsage.close()
 
@@ -1026,6 +1035,12 @@ public actor ServiceContainer {
     func usesStandaloneAudioReview() async -> Bool {
         guard let companionOwner else { return true }
         return await companionOwner.status().state == .unconfigured
+    }
+
+    func hasRecentStandaloneQualityResult() async -> Bool {
+        guard !liveAudioContextClosing, let standaloneQualityService,
+              await standaloneQualityService.hasRecentUsableQualityResult() else { return false }
+        return !liveAudioContextClosing
     }
 
     public func liveAudioHealth() async -> LiveAudioHealthSnapshot {

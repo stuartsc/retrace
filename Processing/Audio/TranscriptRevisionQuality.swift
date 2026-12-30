@@ -146,7 +146,7 @@ public struct TranscriptRevisionQuality: Sendable {
     /// Only an unmatched title-cased opener needs lexical classification. Keep
     /// ambiguous nouns and unclassified words protected along with recognised names.
     private static func unmatchedProtectedTerms(_ words: [Token], in text: String,
-                                                matched: Set<Int>) -> [Int] {
+                                                matched: Set<Int>, recoveringPrefix: Bool = false) -> [Int] {
         var tagger: NLTagger?
         return words.indices.filter { index in
             guard !matched.contains(index) else { return false }
@@ -159,6 +159,13 @@ public struct TranscriptRevisionQuality: Sendable {
             }
             let start = text.index(text.startIndex, offsetBy: offset)
             let tag = tagger?.tag(at: start, unit: .word, scheme: .nameTypeOrLexicalClass).0
+            // A partial recording often starts after "Please check" or "The team".
+            // Only the opening article or request is eligible. The complete
+            // timed extension still needs its own confidence and uniqueness checks.
+            if recoveringPrefix, index == 0 {
+                if tag == .determiner && (word.value == "the" || word.value == "an") { return false }
+                if tag == .interjection && word.value == "please" { return false }
+            }
             return tag != .verb && tag != .adjective && tag != .adverb
         }
     }
@@ -258,7 +265,19 @@ public struct TranscriptRevisionQuality: Sendable {
         oldCount = old.count
         newCount = new.count
         guard oldCount <= 256, newCount <= 256 else { return verdict(false, .bounds) }
-        let pairs = alignment(old, new)
+        // In "the team shared the folder ...", the subsequence alignment
+        // otherwise takes the first "the" and splits an intact excerpt. A
+        // unique full occurrence is stronger evidence than scattered words.
+        var excerptStart: Int?
+        let extra = newCount - oldCount
+        if timing == .timedExcerpt, (4...32).contains(oldCount), extra >= 2,
+           extra <= min(oldCount * 2, 12) {
+            for start in 0...extra where old.indices.allSatisfy({ old[$0].value == new[start + $0].value }) {
+                guard excerptStart == nil else { return verdict(false, .repetition) }
+                excerptStart = start
+            }
+        }
+        let pairs = excerptStart.map { start in old.indices.map { ($0, start + $0) } } ?? alignment(old, new)
         matched = pairs.count
         guard newCount > 0 else { return verdict(false, .empty) }
         guard candidateIsClean else { return verdict(false, .flagged) }
@@ -298,7 +317,9 @@ public struct TranscriptRevisionQuality: Sendable {
         guard unmatchedProtectedTerms(old, in: saved, matched: retained).isEmpty else {
             return verdict(false, .protectedTerm)
         }
-        for index in unmatchedProtectedTerms(new, in: candidate, matched: unchanged) {
+        let recoveringPrefix = !excerpt && (excerptStart ?? 0) > 0
+        for index in unmatchedProtectedTerms(new, in: candidate, matched: unchanged,
+                                             recoveringPrefix: recoveringPrefix) {
             guard excerpt, index > last.1 || index < first.1 else { return verdict(false, .protectedTerm) }
             if index < first.1, first.1 - index <= 2,
                critical.contains(new[index].value) || isNegativeContraction(new[index].value) {
@@ -361,11 +382,7 @@ public struct TranscriptRevisionQuality: Sendable {
             // A saved window can be in the middle of a recording. Recover
             // its surrounding speech only if the entire fragment occurs
             // exactly once, unbroken and strongly timed on the same audio.
-            if timing == .timedExcerpt, (4...32).contains(oldCount), added >= 2,
-               added <= min(oldCount * 2, 12), last.1 - first.1 + 1 == oldCount,
-               !(0...added).contains(where: { start in
-                   start != first.1 && old.indices.allSatisfy { old[$0].value == new[start + $0].value }
-               }), supportedChange(minimum: 0.90, requireEachWord: true) {
+            if excerptStart != nil, supportedChange(minimum: 0.90, requireEachWord: true) {
                 return verdict(true, .extensionAccepted)
             }
             // A later full reading can recover a modest continuation of a clear

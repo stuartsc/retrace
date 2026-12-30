@@ -1160,6 +1160,9 @@ public actor AppCoordinator {
         // AudioProcessingManager preserves them across natural stream drains.
         let voiceMarkers = try? await services.voiceMarkers()
         _ = try? await companion()
+        await services.audioProcessing.setStandaloneExcerptReviewAvailability { [weak self] in
+            await self?.standaloneExcerptReviewIsAvailable() == true
+        }
         guard !commandAccessClosed, masterCaptureRequested, audioTask == nil else { throw AudioSessionError.closed }
         try await services.audioCapture.startCapture(config: config)
         // Bind before any further await so a cancelled start still drains every
@@ -1648,15 +1651,31 @@ public actor AppCoordinator {
         Log.info("Capture pipeline started successfully", category: .app)
     }
 
+    private func standaloneExcerptReviewIsAvailable() async -> Bool {
+        guard masterCaptureRequested, !commandAccessClosed,
+              let loop = refinementLoopTask, !loop.isCancelled,
+              await Self.standaloneAudioReviewManagers(services: services) != nil,
+              await services.hasRecentStandaloneQualityResult() else { return false }
+        return masterCaptureRequested && !commandAccessClosed && !loop.isCancelled &&
+            Self.shouldStartAutomaticRefinementLoop()
+    }
+
+    private static func standaloneAudioReviewManagers(services: ServiceContainer) async
+        -> (quality: AudioRefinementManager, context: AudioContextualRefinementManager)? {
+        guard shouldStartAutomaticRefinementLoop(), await services.usesStandaloneAudioReview(),
+              let quality = await services.audioRefinement,
+              let context = await services.audioContextualRefinement else { return nil }
+        return (quality, context)
+    }
+
     private static func runLocalAudioRefinement(services: ServiceContainer) async {
         let governor = await services.backgroundProcessing
         var priority = AudioReviewPriority()
         while !Task.isCancelled {
             var interval = localRefinementInterval
-            if shouldStartAutomaticRefinementLoop(),
-               await services.usesStandaloneAudioReview(),
-               let pass2 = await services.audioRefinement, let pass3 = await services.audioContextualRefinement {
-                interval = await runLocalAudioRefinementTurn(priority: &priority, governor: governor, quality: pass2, context: pass3) {
+            if let managers = await standaloneAudioReviewManagers(services: services) {
+                interval = await runLocalAudioRefinementTurn(priority: &priority, governor: governor,
+                    quality: managers.quality, context: managers.context) {
                     guard shouldStartAutomaticRefinementLoop() else { return false }
                     return await services.usesStandaloneAudioReview()
                 }

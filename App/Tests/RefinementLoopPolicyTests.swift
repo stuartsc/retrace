@@ -1,5 +1,6 @@
 import XCTest
 import Metal
+import os
 import Processing
 import Shared
 @testable import App
@@ -66,6 +67,155 @@ final class RefinementLoopPolicyTests: XCTestCase {
         XCTAssertTrue(cpuEvents.isEmpty)
     }
 
+    private func readinessTurn(manual: Bool = false, clock: QuietGrantClock = QuietGrantClock()) async throws
+        -> (BackgroundProcessingGovernor, BackgroundProcessingPermit) {
+        clock.advance(1)
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let sample = ResourceUsageSnapshot(observedAt: Date(), sampleUptime: 1, cpuPercent: 12,
+            systemCPUPercent: 25, systemFiveSecondCPUPercent: 25, logicalCoreCount: 10,
+            oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)
+        await governor.updateEnvironment(.init(idleSeconds: 600, resourceUsage: sample))
+        if manual { await governor.setProcessNow(true) }
+        let admitted = try await governor.tryAcquire(.localAudioRefinement)
+        let permit = try XCTUnwrap(admitted)
+        addTeardownBlock {
+            await governor.release(permit)
+            await governor.close()
+        }
+        return (governor, permit)
+    }
+
+    private func readQuality(_ worker: BackgroundTranscriptionService, on permit: BackgroundProcessingPermit,
+                             wordLevel: Bool = true, prompt: String? = nil) async throws {
+        _ = try await BackgroundProcessingContext.$permit.withValue(permit) {
+            try await worker.transcribeWithTimestamps(Data(), wordLevel: wordLevel, initialPrompt: prompt)
+        }
+    }
+
+    func testManualAndSlowTurnsCannotProveAutomaticQualityReadiness() async throws {
+        let model = try readinessModelFile()
+        let backend = QualityReadinessBackend()
+        let (manual, grant) = try await readinessTurn(manual: true)
+        let manualWorker = BackgroundTranscriptionService(service: backend, governor: manual, qualityModelURL: model)
+        try await readQuality(manualWorker, on: grant)
+        await assertReadiness(manualWorker, false)
+
+        let clock = QuietGrantClock()
+        let (automatic, permit) = try await readinessTurn(clock: clock)
+        let worker = BackgroundTranscriptionService(service: backend, governor: automatic, qualityModelURL: model)
+        try await readQuality(worker, on: grant)
+        await assertReadiness(worker, false)
+        try await readQuality(worker, on: permit)
+        await assertReadiness(worker, true)
+        clock.advance(15)
+        try await readQuality(worker, on: permit)
+        await assertReadiness(worker, false)
+    }
+
+    func testTurboReadinessRequiresRecentUnpromptedTimedSpeechFromThisService() async throws {
+        let model = try readinessModelFile()
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let backend = QualityReadinessBackend()
+        let (governor, turn) = try await readinessTurn()
+        let worker = BackgroundTranscriptionService(service: backend, governor: governor,
+            qualityModelURL: model, now: { clock.withLock { $0 } })
+        let other = BackgroundTranscriptionService(service: QualityReadinessBackend(), governor: governor,
+            qualityModelURL: model)
+        try await worker.initialize()
+        await assertReadiness(worker, false)
+        try await readQuality(worker, on: turn, prompt: "A previous sentence")
+        try await readQuality(worker, on: turn, wordLevel: false)
+        await backend.setReply(.blank)
+        try await readQuality(worker, on: turn)
+        await backend.setReply(.partial)
+        try await readQuality(worker, on: turn)
+        await backend.setReply(.untimed)
+        try await readQuality(worker, on: turn)
+        await assertReadiness(worker, false)
+        await backend.setReply(.speech)
+        try await readQuality(worker, on: turn)
+        await assertReadiness(worker, true)
+        await assertReadiness(other, false)
+        clock.withLock { $0 = $0.advanced(by: .seconds(900)) }
+        await assertReadiness(worker, false)
+    }
+
+    func testTurboReadinessClearsAfterBackendFailureAndCleanupAndRejectsCancelledEvidence() async throws {
+        let model = try readinessModelFile()
+        let backend = QualityReadinessBackend()
+        let (governor, turn) = try await readinessTurn()
+        let worker = BackgroundTranscriptionService(service: backend, governor: governor,
+            qualityModelURL: model)
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        await backend.setReply(.cancel(permit.cancellation))
+        do {
+            _ = try await BackgroundProcessingContext.$permit.withValue(permit) {
+                try await worker.transcribeWithTimestamps(Data(), wordLevel: true, initialPrompt: nil)
+            }
+            XCTFail("A revoked permit produced a result")
+        } catch is CancellationError {}
+        await assertReadiness(worker, false)
+
+        await backend.setReply(.speech)
+        try await readQuality(worker, on: turn)
+        await assertReadiness(worker, true)
+        await backend.setReply(.invalidAudio)
+        do {
+            try await readQuality(worker, on: turn)
+            XCTFail("Expected a recording format error")
+        } catch TranscriptionError.audioFormatError {}
+        await assertReadiness(worker, true)
+        await backend.setReply(.failure)
+        do {
+            try await readQuality(worker, on: turn, prompt: "A previous sentence")
+            XCTFail("Expected a backend failure")
+        } catch TranscriptionError.transcriptionFailed {}
+        await assertReadiness(worker, false)
+
+        await backend.setReply(.speech)
+        try await readQuality(worker, on: turn)
+        await assertReadiness(worker, true)
+        await worker.cleanup()
+        await assertReadiness(worker, false)
+    }
+
+    func testTurboReadinessRejectsReplacementBeforeAndDuringInference() async throws {
+        for replaceDuringInference in [false, true] {
+            let model = try readinessModelFile()
+            let backend = QualityReadinessBackend()
+            let (governor, turn) = try await readinessTurn()
+            let worker = BackgroundTranscriptionService(service: backend, governor: governor,
+                qualityModelURL: model)
+            if replaceDuringInference {
+                await backend.setReply(.replaceFile(model))
+            }
+            try await readQuality(worker, on: turn)
+            if !replaceDuringInference {
+                await assertReadiness(worker, true)
+                try Data([1, 2, 3]).write(to: model, options: .atomic)
+            }
+            await assertReadiness(worker, false)
+            await backend.setReply(.speech)
+            try await readQuality(worker, on: turn)
+            await assertReadiness(worker, false)
+        }
+    }
+
+    private func readinessModelFile() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+        let model = folder.appendingPathComponent("model.bin")
+        try Data([1, 2, 3]).write(to: model)
+        return model
+    }
+
+    private func assertReadiness(_ worker: BackgroundTranscriptionService, _ expected: Bool,
+                                 file: StaticString = #filePath, line: UInt = #line) async {
+        let actual = await worker.hasRecentUsableQualityResult()
+        XCTAssertEqual(actual, expected, file: file, line: line)
+    }
+
     func testAutomaticLocalRefinementLoopIsEnabledByDefault() {
         XCTAssertTrue(AppCoordinator.shouldStartAutomaticRefinementLoop(
             defaultsValue: nil,
@@ -120,6 +270,31 @@ final class RefinementLoopPolicyTests: XCTestCase {
             LiveFrameReadPolicy.orderedSources(frameSource: .rewind, isVideoFinalized: true),
             [.video]
         )
+    }
+}
+
+private actor QualityReadinessBackend: TranscriptionProtocol {
+    enum Reply: Sendable {
+        case speech, blank, partial, untimed, invalidAudio, failure, cancel(BackgroundProcessingCancellation), replaceFile(URL)
+    }
+    private var reply: Reply = .speech
+
+    func setReply(_ reply: Reply) { self.reply = reply }
+    func initialize() async throws {}
+    func cleanup() async {}
+    func transcribe(_ data: Data) async throws -> TranscriptionResult { .init(text: "Delivery") }
+    func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?) async throws -> DetailedTranscriptionResult {
+        switch reply {
+        case .speech: break
+        case .blank: return .init(text: "", words: [])
+        case .partial: return .init(text: "Early delivery", words: [.init(word: "Early", start: 0, end: 0.2)], wordTimingCoverage: .partial)
+        case .untimed: return .init(text: "Delivery", words: [.init(word: "Delivery", start: 0, end: 0)])
+        case .invalidAudio: throw TranscriptionError.audioFormatError
+        case .failure: throw TranscriptionError.transcriptionFailed
+        case .cancel(let permit): permit.cancel()
+        case .replaceFile(let path): try Data([1, 2, 3]).write(to: path, options: .atomic)
+        }
+        return .init(text: "Delivery", words: [.init(word: "Delivery", start: 0, end: 0.2)])
     }
 }
 
