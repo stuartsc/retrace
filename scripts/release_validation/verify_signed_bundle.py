@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.30.16"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.30.17"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "940dc8d3ae11709fc98840b6b90a814a900ddef500ca1c348456b1b5ea432c85"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "bffcfbad6d74817c29fcb0a142d13a7b5aa99234287dc1eb815b0bd742243fc0"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioPrivacyOutput.swift",
@@ -548,6 +548,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/LocalWindowedPreviewRecognizer.swift",
     "App/ManualAudioWorkOwner.swift",
     "App/ManualTranscriptReviews.swift",
+    "App/NativeFirstPassCoverage.swift",
     "App/PreparedAudioSearch.swift",
     "App/RecognitionEchoFilter.swift",
     "App/ResourceProcessingPolicy.swift",
@@ -587,6 +588,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "UI/ViewModels/ConversationReading.swift",
     "UI/ViewModels/ConversationRecordingOverlap.swift",
     "UI/ViewModels/LiveContextWorkspaceModel.swift",
+    "UI/ViewModels/LiveConversationModel.swift",
     "UI/ViewModels/LiveTranscriptProjection.swift",
     "UI/Views/Audio/TranscriptContentView.swift",
     "UI/Views/Dashboard/CompanionSpeakerView.swift",
@@ -603,12 +605,14 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "App/Tests/ConversationOverlapVerifierTests.swift",
     "App/Tests/InstalledManualRefinementTests.swift",
     "App/Tests/LiveAudioContextReaderTests.swift",
+    "App/Tests/LiveConversationStreamingTests.swift",
     "App/Tests/LivePreviewDecoderSelectionTests.swift",
     "App/Tests/LiveTranscriptionControllerTests.swift",
     "App/Tests/LiveTranscriptionNativeTests.swift",
     "App/Tests/LiveVideoWriterFailureTests.swift",
     "App/Tests/LocalQualityReplayTests.swift",
     "App/Tests/LocalWindowedPreviewAdmissionTests.swift",
+    "App/Tests/NativeFirstPassCoverageTests.swift",
     "App/Tests/ProgressiveRecallSearchTests.swift",
     "App/Tests/RecognitionEchoFilterTests.swift",
     "App/Tests/RefinementLoopPolicyTests.swift",
@@ -640,6 +644,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "UI/Tests/LiveContextNativeViewTests.swift",
     "UI/Tests/LiveContextScrollInteractionTests.swift",
     "UI/Tests/LiveContextWorkspaceTests.swift",
+    "UI/Tests/LiveConversationTests.swift",
     "UI/Tests/LiveTranscriptReadingViewTests.swift",
     "UI/Tests/ManualRefinementPresentationTests.swift",
     "UI/Tests/SearchQueryPreservationTests.swift",
