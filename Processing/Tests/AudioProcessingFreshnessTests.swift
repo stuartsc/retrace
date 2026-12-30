@@ -1,3 +1,5 @@
+import AudioToolbox
+import AVFoundation
 import CryptoKit
 import XCTest
 import Database
@@ -51,18 +53,47 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         if let root { try? FileManager.default.removeItem(at: root) }
     }
 
-    func testIngestionPersistsQuietHintAndRestartProcessesSpeechBeforeRetainedQuietAAC() async throws {
-        try await assertSpeechPrecedesRetainedQuietAAC(speech: paddedSpeechPCM())
+    func testIngestionPersistsQuietHintAndRestartProcessesSpeechBeforeRetainedQuietRecording() async throws {
+        try await assertSpeechPrecedesRetainedQuietRecording(speech: paddedSpeechPCM())
     }
 
-    func testIngestionPersistsFaintVoicePriorityAndRestartProcessesItBeforeRetainedQuietAAC() async throws {
+    func testIngestionPersistsFaintVoicePriorityAndRestartProcessesItBeforeRetainedQuietRecording() async throws {
         let speech = try faintVoicedPCM()
         let activity = AudioSpeechActivityPolicy.evaluate(speech, sampleRate: 16_000, channels: 1)
         XCTAssertTrue(activity.isProbablySilence, "Ordinary low-energy classification still applies to the faint signal")
-        try await assertSpeechPrecedesRetainedQuietAAC(speech: speech)
+        try await assertSpeechPrecedesRetainedQuietRecording(speech: speech)
     }
 
-    private func assertSpeechPrecedesRetainedQuietAAC(speech: Data) async throws {
+    /// Independent of the production encoder. A broken setting in the writer
+    /// must not make the same bad setting look like a missing native codec.
+    private func checkNativeRefusal(for pcm: Data) throws {
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1, AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
+        ]
+        let file = root.appendingPathComponent("control-\(UUID()).m4a")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let frames = AVAudioFrameCount(pcm.count / 2)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        buffer.frameLength = frames
+        let channel = try XCTUnwrap(buffer.floatChannelData)[0]
+        pcm.withUnsafeBytes { bytes in
+            for (index, sample) in bytes.bindMemory(to: Int16.self).enumerated() {
+                channel[index] = Float(sample) / 32_768
+            }
+        }
+        do {
+            let encoder = try AVAudioFile(forWriting: file, settings: settings)
+            try encoder.write(from: buffer)
+            XCTFail("A working AAC encoder must produce an AAC recording")
+        } catch {
+            let native = error as NSError
+            guard native.domain == NSOSStatusErrorDomain || native.domain == "com.apple.coreaudio.avfaudio",
+                  native.code == Int(kAudioConverterErr_FormatNotSupported) else { throw error }
+        }
+    }
+
+    private func assertSpeechPrecedesRetainedQuietRecording(speech: Data) async throws {
         let service = FreshnessTestTranscriber()
         let governor = FreshnessTestGovernor()
         let run = start(service: service, governor: governor)
@@ -88,10 +119,23 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         var hashes: [String: SHA256.Digest] = [:]
         for row in originals {
             let url = root.appendingPathComponent(row.audioPath)
-            XCTAssertEqual(url.pathExtension, "m4a")
+            let bytes = try Data(contentsOf: url)
+            let pcm = row.source == .microphone ? quiet : speech
+            let frames = Int64(pcm.count / 2)
+            if AudioRecoveryPath.isRecording(row.audioPath) {
+                // The opt-in AAC acceptance run still requires genuine AAC.
+                XCTAssertNotEqual(fixtureExtension, "m4a")
+                try checkNativeRefusal(for: pcm)
+                let restored = try ExactAudioDecoder.decodeRecording(bytes, expectedFrames: frames)
+                XCTAssertEqual(restored, pcm, "Every recovery sample must survive the encoder refusal")
+            } else {
+                XCTAssertEqual(url.pathExtension, "m4a")
+                let restored = try ExactAudioDecoder.decodeRegisteredAAC(bytes, expectedFrames: frames)
+                XCTAssertEqual(restored.count, pcm.count)
+            }
             let decoded = try AudioFileDecoder.decodeToPCM(fileURL: url)
             XCTAssertEqual(decoded.duration, row.endTime.timeIntervalSince(row.startTime), accuracy: 0.1)
-            hashes[row.audioPath] = SHA256.hash(data: try Data(contentsOf: url))
+            hashes[row.audioPath] = SHA256.hash(data: bytes)
         }
         let fresh = try await queries.getFreshPendingBatch(now: now)
         XCTAssertEqual(fresh?.id, speechRow.id)
@@ -126,7 +170,7 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(remainingCount, 0)
         for row in originals {
             XCTAssertEqual(SHA256.hash(data: try Data(contentsOf: root.appendingPathComponent(row.audioPath))),
-                           hashes[row.audioPath], "Processing must preserve both canonical AAC files")
+                           hashes[row.audioPath], "Processing must preserve both canonical recordings")
         }
     }
 
