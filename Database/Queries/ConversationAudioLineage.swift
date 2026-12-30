@@ -33,6 +33,15 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         var position: ConversationAudioAnchor.SentencePosition = .unknown
     }
 
+    /// Bounds for judging a proposed correction, never for seeking or joining
+    /// sentences. Bind them to the exact committed rows and wording of one pass.
+    private struct Reading {
+        let ids: [Int64]
+        let signature: HashedAuthenticationCode<SHA256>
+        // A word added by an untimed full reading has no local position.
+        let windows: [Range<Int64>?]
+    }
+
     private struct Recording {
         let rawID: Int64
         let manifest: AudioMediaManifest
@@ -47,6 +56,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         var nativeUpdateSignature: HashedAuthenticationCode<SHA256>?
         var sentencePass = 0
         var sentences = [Int64: Sentence]()
+        var reading: Reading?
     }
     private let lock = NSLock()
     private let key = SymmetricKey(size: .bits256)
@@ -196,7 +206,73 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         return offset == bytes.count ? ranges : nil
     }
 
-    func savedSentences(_ ids: [Int64], _ records: [AudioTranscriptionQueries.TranscriptionBatchRecord]) {
+    func readingWindows(ids: [Int64], pass: Int, manifest: AudioMediaManifest, saved: String) -> [Range<Int64>?]? {
+        guard saved.utf8.count <= 4096, let item = lock.withLock({ byPath[manifest.relativePath] }),
+              !item.conflicted, item.manifest == manifest, item.sentencePass == pass,
+              let reading = item.reading, reading.ids == ids,
+              reading.signature == HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key)
+        else { return nil }
+        return reading.windows
+    }
+
+    private func reading(_ ids: [Int64], _ records: [AudioTranscriptionQueries.TranscriptionBatchRecord],
+                         recording: Recording, replacing batch: UntranscribedBatch?) -> Reading? {
+        guard !recording.sourceWindows.isEmpty, let first = records.first,
+              first.transcriptionPass < 3, records.reduce(0, { $0 + $1.text.utf8.count + 1 }) <= 4097
+        else { return nil }
+        let saved = records.map(\.text).joined(separator: " ")
+        let fields = saved.split(whereSeparator: \.isWhitespace)
+        guard (1...256).contains(fields.count) else { return nil }
+        var windows: [Range<Int64>?] = []
+        if first.words.isEmpty {
+            // The full recogniser often changes sentence punctuation. Only
+            // transfer bounds if each old word has one unambiguous counterpart.
+            func spelling(_ field: Substring) -> String {
+                let word = field.last.map { ".,".contains($0) } == true ? field.dropLast() : field
+                return word.dropFirst().contains(where: \.isUppercase) ? String(word) : word.lowercased()
+            }
+            guard first.transcriptionPass == 1, records.count == 1, let batch,
+                  let excerpt = batch.windowedExcerpt, batch.audioPath == recording.manifest.relativePath,
+                  let original = excerptWindows(rowID: batch.id, manifest: recording.manifest, saved: excerpt.text),
+                  !original.isEmpty, original.count <= fields.count
+            else { return nil }
+            let phrase = excerpt.text.split(whereSeparator: \.isWhitespace).map(spelling)
+            let full = fields.map(spelling)
+            guard phrase.count == original.count, !phrase.contains("") else { return nil }
+            var location: Int?
+            for offset in 0...(full.count - phrase.count)
+            where full[offset...].starts(with: phrase) {
+                guard location == nil else { return nil }
+                location = offset
+            }
+            guard let location else { return nil }
+            windows = Array(repeating: nil, count: fields.count)
+            for index in original.indices { windows[location + index] = original[index] }
+        } else {
+            // savedSentences has checked the complete ordered commit, word
+            // coverage and recording bounds. A later pass gets the accepted
+            // word positions, never the raw preview's broader input windows.
+            let rate = Double(recording.identity.sampleRate)
+            var previousEnd = 0.0
+            for record in records {
+                for word in record.words {
+                    guard word.start >= previousEnd else { return nil }
+                    previousEnd = word.end
+                    let samples = Int64(floor(word.start * rate))..<Int64(ceil(word.end * rate))
+                    for _ in word.word.split(whereSeparator: \.isWhitespace) {
+                        guard windows.count < fields.count else { return nil }
+                        windows.append(samples)
+                    }
+                }
+            }
+            guard windows.count == fields.count else { return nil }
+        }
+        return Reading(ids: ids, signature: HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key),
+                       windows: windows)
+    }
+
+    func savedSentences(_ ids: [Int64], _ records: [AudioTranscriptionQueries.TranscriptionBatchRecord],
+                        replacing batch: UntranscribedBatch? = nil) {
         guard ids.count == records.count, records.count <= 128, let first = records.first,
               let path = first.batchAudioPath, first.transcriptionPass > 0,
               let recording = lock.withLock({ byPath[path] }), !recording.conflicted else { return }
@@ -231,7 +307,11 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         }
         // A filtered read cannot establish these positions. Only classify the
         // complete commit, and leave ambiguous or incompletely timed passes unknown.
+        var acceptedReading: Reading?
         if current.count == records.count {
+            // Compare the original times inside reading(). A shared boundary
+            // can round outwards to a one-sample overlap in the UI envelopes.
+            acceptedReading = reading(ids, records, recording: recording, replacing: batch)
             let ordered = current.sorted { $0.value.samples.lowerBound < $1.value.samples.lowerBound }
             if zip(ordered, ordered.dropFirst()).allSatisfy({ $0.value.samples.upperBound <= $1.value.samples.lowerBound }) {
                 for (index, entry) in ordered.enumerated() {
@@ -248,10 +328,11 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             }
         }
         lock.withLock {
-            guard let latest = byPath[path], latest.manifest == recording.manifest,
+            guard let latest = byPath[path], latest.manifest == recording.manifest, latest.rawID == recording.rawID,
                   !latest.conflicted, pass >= latest.sentencePass else { return }
             byPath[path]?.sentences = current
             byPath[path]?.sentencePass = pass
+            byPath[path]?.reading = acceptedReading
         }
     }
 

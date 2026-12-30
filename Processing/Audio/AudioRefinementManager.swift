@@ -131,17 +131,27 @@ enum LocalAudioRefinementDecode {
         AudioRefinementHint.comparableText(value)
     }
 
-    /// Copy the live fragment bounds before inference. The bounded lineage
-    /// cache may evict them during a long read. These are recording-relative
-    /// input windows, never individual word times or playback destinations.
+    /// Copy the live fragment or accepted reading bounds before inference.
+    /// A long read can outlive the cache. These are recording-relative checks,
+    /// never playback destinations.
     static func excerptWindows(for recording: AudioTranscriptionQueries.RefinementRecording,
                                manifest: AudioMediaManifest?,
-                               queries: AudioTranscriptionQueries) -> [Range<Double>]? {
-        guard let rowID = recording.retainedWindowedExcerptID, let manifest, manifest.sampleRate > 0,
-              let windows = queries.excerptWindows(rowID: rowID, manifest: manifest,
-                                                   saved: recording.inputText) else { return nil }
+                               queries: AudioTranscriptionQueries) -> [Range<Double>?]? {
+        guard let manifest, manifest.sampleRate > 0,
+              let windows = queries.liveReadingWindows(for: recording, manifest: manifest) else { return nil }
         let rate = Double(manifest.sampleRate)
-        return windows.map { Double($0.lowerBound) / rate ..< Double($0.upperBound) / rate }
+        return windows.map { window in
+            window.map { Double($0.lowerBound) / rate ..< Double($0.upperBound) / rate }
+        }
+    }
+
+    static func playbackSentences(_ sentences: [SentenceSegmenter.Sentence], candidate: String,
+                                  for recording: AudioTranscriptionQueries.RefinementRecording,
+                                  windows: [Range<Double>?]?, duration: TimeInterval) -> [SentenceSegmenter.Sentence] {
+        // After restart, additions that preserve the existing words can still
+        // help. Without their original positions, open the whole recording.
+        guard recording.hasLiveWordOrigin, windows?.contains(nil) != false else { return sentences }
+        return SentenceSegmenter.segment(words: [], fullText: candidate, fallbackDuration: duration)
     }
 
     static func run(_ audio: AudioFileDecoder.DecodedAudio, service: any TranscriptionProtocol,
@@ -995,7 +1005,7 @@ public actor AudioRefinementManager {
 
         // 2. Decode M4A → PCM
         guard let fileVersion else { return .unavailableSource(phase: .media) }
-        let requiresManifest = scoped || recording.isRetainedWindowedExcerpt
+        let requiresManifest = scoped || recording.hasLiveWordOrigin
         let manual = BackgroundProcessingContext.explicitRequest
         let decoded: AudioFileDecoder.DecodedAudio
         let legacyFence: NativeMutationFence?
@@ -1004,7 +1014,7 @@ public actor AudioRefinementManager {
             try privacyFence?.withAdmission {}
             if requiresManifest {
                 guard let mediaReader else { return .deferred(phase: .media, reason: "reader_unavailable") }
-                let legacy = manual && !recording.isRetainedWindowedExcerpt ? (storageRoot, recording.startTime) : nil
+                let legacy = manual && !recording.hasLiveWordOrigin ? (storageRoot, recording.startTime) : nil
                 (decoded, legacyFence, originalManifest) = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL,
                     version: fileVersion, legacy: legacy)
             } else {
@@ -1065,8 +1075,15 @@ public actor AudioRefinementManager {
         let quality = TranscriptRevisionQuality.evaluateRecording(stage: .quality, saved: saved, candidate: candidate,
             result: transcription, candidateIsClean: decision.status == .transcribed,
             verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
-            corroboratedFullReading: corroborated, excerptWindows: windows)
+            corroboratedFullReading: corroborated, excerptWindows: windows,
+            liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
         Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
+        if scoped, recording.hasLiveWordOrigin, !recording.isRetainedWindowedExcerpt,
+           decision.status == .transcribed, decision.qualityFlags.isEmpty, !saved.isEmpty, saved == candidate {
+            // Agreement needs no new timestamp. Keep the current link and
+            // finish this review without queuing a fictional disagreement.
+            return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
+        }
         guard quality.accept else { return .keptExisting(reason: "revision_quality", legacyFence: legacyFence) }
         if scoped, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
@@ -1095,7 +1112,8 @@ public actor AudioRefinementManager {
             qualityFlags: String?
         )] = []
 
-        for sentence in sentences {
+        for sentence in LocalAudioRefinementDecode.playbackSentences(sentences, candidate: candidate,
+            for: recording, windows: windows, duration: decoded.duration) {
             transcriptionsBatch.append((
                 sessionID: nil,
                 text: sentence.text,
