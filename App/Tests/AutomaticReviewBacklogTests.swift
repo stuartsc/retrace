@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Shared
 import Storage
@@ -22,6 +23,178 @@ final class AutomaticReviewBacklogTests: XCTestCase {
 
     func testQuietLowPowerGrantReviewsMissedContextAtOrdinaryPace() async throws {
         try await checkBacklog(lowPowerDuringCatchUp: true)
+    }
+
+    func testOrdinaryGrantReviewsPlayableDraftAfterMissingQualityMedia() async throws {
+        try await checkMissingMedia(.missingFile, needsContext: false)
+    }
+
+    func testOrdinaryGrantReviewsPlayableDraftAfterMissingContextMedia() async throws {
+        try await checkMissingMedia(.missingFile, needsContext: true)
+    }
+
+    func testOrdinaryGrantReviewsPlayableDraftAfterMissingQualityManifest() async throws {
+        try await checkMissingMedia(.missingManifest, needsContext: false)
+    }
+
+    func testOrdinaryGrantReviewsPlayableDraftAfterMissingContextManifest() async throws {
+        try await checkMissingMedia(.missingManifest, needsContext: true)
+    }
+
+    func testOrdinaryGrantStopsQualityReviewWhenMediaChanges() async throws {
+        try await checkMissingMedia(.changed, needsContext: false)
+    }
+
+    func testOrdinaryGrantStopsContextReviewWhenMediaChanges() async throws {
+        try await checkMissingMedia(.changed, needsContext: true)
+    }
+
+    func testOrdinaryGrantStopsQualityReviewWhenUnregisteredAudioIsReplaced() async throws {
+        try await checkMissingMedia(.replacedDuringManifestLookup, needsContext: false)
+    }
+
+    func testOrdinaryGrantStopsContextReviewWhenUnregisteredAudioIsReplaced() async throws {
+        try await checkMissingMedia(.replacedDuringManifestLookup, needsContext: true)
+    }
+
+    private enum ReviewMediaIssue {
+        case missingFile
+        case missingManifest
+        case changed
+        case replacedDuringManifestLookup
+    }
+
+    private func checkMissingMedia(_ issue: ReviewMediaIssue, needsContext: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("automatic-review-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                               attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+
+        let database = DatabaseManager(testingUnencryptedDatabasePath: root.appendingPathComponent("recordings.db").path)
+        try await database.initialize()
+        addTeardownBlock { try await database.close() }
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let reader = LiveAudioContextReader(database: database)
+        addTeardownBlock { await reader.close() }
+
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let playable = try await saveFinishedDraft(start: now.addingTimeInterval(-40), writer: writer,
+            queries: queries, root: root)
+        let newest = try await saveFinishedDraft(start: now.addingTimeInterval(-30), writer: writer,
+            queries: queries, root: root, frames: 64_000)
+        let newestAAC = try Data(contentsOf: newest.fileURL)
+
+        let storeID = try await database.activityStoreID()
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
+        addTeardownBlock { try await markers.close() }
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID })
+        let manifest = try await media.register(playable)
+        if issue != .missingManifest && issue != .replacedDuringManifestLookup {
+            _ = try await media.register(newest)
+        }
+        let stagedReplacement = newest.fileURL.appendingPathExtension("replacement")
+        let replacementInode: UInt64?
+        if issue == .replacedDuringManifestLookup {
+            try newestAAC.write(to: stagedReplacement)
+            let stagedInode = try inode(at: stagedReplacement)
+            XCTAssertNotEqual(try inode(at: newest.fileURL), stagedInode)
+            replacementInode = stagedInode
+        } else {
+            replacementInode = nil
+        }
+        let decoded = try AudioFileDecoder.decodeVerified(Data(contentsOf: playable.fileURL),
+            expectedFrames: manifest.frameCount)
+        let mediaReader = verifiedMediaReader(markers: markers, media: media,
+            changedPath: issue == .changed ? newest.relativePath : nil,
+            replaceOnMissingManifest: replacementInode == nil ? nil : (newest.relativePath, newest.fileURL, stagedReplacement))
+
+        if needsContext {
+            try await saveContext(start: playable.startTimestamp.addingTimeInterval(-10), writer: writer, queries: queries)
+            for receipt in [playable, newest] {
+                let input = try await reader.automaticRecordingForRefinement(batchAudioPath: receipt.relativePath, inputPass: 1)
+                let recording = try XCTUnwrap(input)
+                let marked = try await queries.markWordingReviewed(batchAudioPath: receipt.relativePath,
+                    expected: recording, mediaIsCurrent: { true })
+                XCTAssertTrue(marked)
+                let nearby = try await reader.automaticNearbyRefinementText(forBatchPath: receipt.relativePath,
+                    recording: recording)
+                XCTAssertEqual(nearby, Self.neighbour)
+            }
+        }
+        if issue == .missingFile {
+            // Leave the transcript and its media manifest in place when the file goes missing.
+            try FileManager.default.removeItem(at: newest.fileURL)
+        }
+        let initialNewest = try await reader.getRetainedFirstPassEntry(id: newest.rawBatchID)
+        let newestBefore = try XCTUnwrap(initialNewest)
+        let initialPlayable = try await reader.getRetainedFirstPassEntry(id: playable.rawBatchID)
+        let playableBefore = try XCTUnwrap(initialPlayable)
+        let recentSince = now.addingTimeInterval(-15 * 60)
+        let inputPass = needsContext ? 2 : 1
+        let first = try await reader.selectAutomaticRefinement(inputPass: inputPass, recentSince: recentSince,
+            before: nil, excluding: [], requireNearbyContext: needsContext)
+        guard case .candidate(let firstCandidate) = first else { return XCTFail("The newest draft must be selected first") }
+        XCTAssertEqual(firstCandidate.path, newest.relativePath)
+        let next = try await reader.selectAutomaticRefinement(inputPass: inputPass, recentSince: recentSince,
+            before: nil, excluding: [newest.relativePath], requireNearbyContext: needsContext)
+        guard case .candidate(let nextCandidate) = next else { return XCTFail("The playable draft must be eligible") }
+        XCTAssertEqual(nextCandidate.path, playable.relativePath)
+        if needsContext {
+            let qualityCandidate = try await reader.selectAutomaticRefinement(inputPass: 1, recentSince: recentSince,
+                before: nil, excluding: [], requireNearbyContext: false)
+            guard case .exhausted = qualityCandidate else { return XCTFail("Only context review should be eligible") }
+        }
+
+        let clock = QuietGrantClock()
+        let grant = ConsumableBackgroundGrant()
+        let governor = BackgroundProcessingGovernor(scheduler: grant, monotonicNow: { clock.now })
+        addTeardownBlock { await governor.close() }
+        let sample = ResourceUsageSnapshot(observedAt: now, sampleUptime: 1, cpuPercent: 12,
+            systemFiveSecondCPUPercent: 25, oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60),
+            isCurrent: true)
+        await governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: sample))
+        let model = BacklogReviewTranscriber(text: Self.regression, governor: governor)
+        let inference = BackgroundTranscriptionService(service: model, governor: governor)
+        let automaticReader: AutomaticAudioReviewReader = { reader }
+        let quality = AudioRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: automaticReader)
+        let context = AudioContextualRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: automaticReader,
+            power: { (true, false) })
+
+        _ = try await runTurn(priority: AudioReviewPriority(), governor: governor, quality: quality, context: context, now: now)
+
+        let newestAfter = try await reader.getRetainedFirstPassEntry(id: newest.rawBatchID)
+        XCTAssertEqual(newestAfter, newestBefore)
+        if issue == .missingFile {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: newest.fileURL.path))
+        } else {
+            XCTAssertEqual(try Data(contentsOf: newest.fileURL), newestAAC)
+        }
+        if let replacementInode {
+            XCTAssertEqual(try inode(at: newest.fileURL), replacementInode,
+                "The manifest lookup must have installed the staged inode")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stagedReplacement.path))
+        }
+        let calls = await model.calls
+        let playableAfter = try await reader.getRetainedFirstPassEntry(id: playable.rawBatchID)
+        if issue == .changed || issue == .replacedDuringManifestLookup {
+            XCTAssertTrue(calls.isEmpty, "A media change must end this grant before any model call")
+            XCTAssertEqual(playableAfter, playableBefore)
+            return
+        }
+        XCTAssertEqual(calls.count, 1, "The same automatic grant must reach the playable recording once")
+        XCTAssertEqual(calls.first?.pcm, decoded.data)
+        XCTAssertEqual(calls.first?.prompt, needsContext ? Self.neighbour : nil)
+        XCTAssertEqual(calls.first?.automaticallyAdmitted, true)
+        XCTAssertEqual(playableAfter?.text, playableBefore.text)
+        XCTAssertEqual(playableAfter?.transcriptStatus, playableBefore.transcriptStatus)
+        let receiptFlags = needsContext
+            ? [AudioPreparationMetadata.contextReview]
+            : [AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested]
+        XCTAssertEqual(reviewFlags(playableAfter), reviewFlags(playableBefore).union(receiptFlags))
     }
 
     private func checkBacklog(lowPowerDuringCatchUp: Bool) async throws {
@@ -62,11 +235,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         _ = try await media.register(older)
         let originalAAC = try Data(contentsOf: recording.fileURL)
         let decoded = try AudioFileDecoder.decodeVerified(originalAAC, expectedFrames: manifest.frameCount)
-        let mediaReader = AudioRefinementMediaReader { path, source in
-            guard let selected = try await markers.audioManifest(relativePath: path, recordMetrics: false),
-                  selected.source == source else { throw CocoaError(.fileReadNoSuchFile) }
-            return (selected, try await media.verifiedBytes(for: selected, recordMetrics: false))
-        }
+        let mediaReader = verifiedMediaReader(markers: markers, media: media)
 
         let clock = QuietGrantClock()
         let grant = ConsumableBackgroundGrant()
@@ -197,6 +366,30 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         XCTAssertTrue(missedCalls.allSatisfy { $0.pcm == missedPCM && $0.automaticallyAdmitted })
         let pendingAfterMissedReview = try await queries.getUntranscribedBatchCount()
         XCTAssertEqual(pendingAfterMissedReview, initialPending)
+    }
+
+    private func inode(at file: URL) throws -> UInt64 {
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        return try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber).uint64Value
+    }
+
+    private func verifiedMediaReader(
+        markers: TimelineMarkerService, media: MarkerAudioMediaService, changedPath: String? = nil,
+        replaceOnMissingManifest: (path: String, original: URL, staged: URL)? = nil
+    ) -> AudioRefinementMediaReader {
+        AudioRefinementMediaReader { path, source in
+            guard let selected = try await markers.audioManifest(relativePath: path, recordMetrics: false) else {
+                if let replacement = replaceOnMissingManifest, replacement.path == path,
+                   Darwin.rename(replacement.staged.path, replacement.original.path) != 0 {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                throw AudioRefinementMediaError.missingManifest(NativeMutationFence())
+            }
+            guard selected.source == source else { throw AudioRefinementMediaError.changed }
+            let bytes = try await media.verifiedBytes(for: selected, recordMetrics: false)
+            guard path != changedPath else { throw AudioRefinementMediaError.changed }
+            return (selected, bytes)
+        }
     }
 
     private func seedBacklog(_ db: SQLiteConnection, now: Date) throws {
