@@ -32,7 +32,8 @@ ROW_COUNTS = re.compile(r"([0-9]+) PENDING ([0-9]+)")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SEQUENCE = re.compile(rf"([1-9][0-9]{{0,3}}) ({SHA256.pattern})")
 START_OF_LOG_LINE = re.compile(r"^\[\d{4}-\d\d-\d\dT[^\]]+\]")
-OPTIONAL_PASSAGE = {"rowID", "trace", "originalRecordingWording", "earlierDraftEnding"}
+OPTIONAL_PASSAGE = {"rowID", "trace", "originalRecordingWording", "earlierDraftEnding",
+                    "earlierDraftFragment", "earlierDraftReadings"}
 REPLAY_TEST = ("AppTests", "PublicStreamReplayTests", "testPublicContinuousStream")
 REVIEW_REPLAY_TEST = ("RetraceTests", *REPLAY_TEST[1:])
 PRESENTATION_TEST = ("RetraceTests", "PublicStreamPresentationTests", "testPublicConversationPresentation")
@@ -135,7 +136,7 @@ class Span:
         return cls(start, end, word_text(obj["text"]))
 
 
-def reconstruct_live(changes, limit):
+def reconstruct_live(changes, limit, *, growth=None):
     require(2 <= len(changes) <= 2048, "snapshot_count")
     archived = []
     previous = []
@@ -150,6 +151,14 @@ def reconstruct_live(changes, limit):
         require(non_overlapping([(span.start, span.end) for span in current]), "snapshot_overlap")
         if index > 1:
             require(current != previous, "snapshot_order")
+            if growth is not None:
+                # Independent proof from the actual preview transitions. A
+                # similar sentence elsewhere cannot explain an omitted tail.
+                by_start = {span.start: span for span in current}
+                for old in previous:
+                    new = by_start.get(old.start)
+                    if new and new.end > old.end:
+                        growth.add((old, new))
             archived.extend(span for span in previous if span.end <= current[0].start)
         if archived:
             require(archived[-1].end <= current[0].start, "evicted_span_overlap")
@@ -225,23 +234,26 @@ class DraftWindow:
     start: int
     grant: int
     words: tuple[str, ...]
+    end: int | None = None
+    raw: str | None = None
 
 
 @dataclass(frozen=True)
 class SavedRow:
     text: str
     windows: tuple[DraftWindow, ...] = ()
+    file_range: tuple[int, int] | None = None
 
 
 def draft_windows(text, ranges, lengths, grant):
     data = text.encode("utf-8")
     offset = 0
     output = []
-    for index, ((start, _), length) in enumerate(zip(ranges, lengths)):
+    for index, ((start, stop), length) in enumerate(zip(ranges, lengths)):
         end = offset + integer(length, least=1, most=4096)
         require(end <= len(data), "excerpt_text_lengths")
         fragment = word_text(data[offset:end].decode("utf-8"))
-        output.append(DraftWindow(start, grant, tuple(fragment.split())))
+        output.append(DraftWindow(start, grant, tuple(fragment.split()), stop, fragment))
         offset = end
         if index + 1 < len(ranges):
             require(data[offset:offset + 1] == b" ", "excerpt_text_lengths")
@@ -287,7 +299,7 @@ def validate_recordings(rows, saved, limit):
             ranges = [sample_range(window, end) for window in windows]
             require(lo <= start == ranges[0][0] and ranges[-1][1] == end
                     and non_overlapping(ranges), "excerpt_coverage")
-            saved_rows[row_id] = SavedRow(text, draft_windows(text, ranges, lengths, grant))
+            saved_rows[row_id] = SavedRow(text, draft_windows(text, ranges, lengths, grant), (lo, hi))
             cleaned[row_id] = Span(start, end, text)
         recordings.append({"rowID": row_id, "fileSamples": [lo, hi], "recognisedWindows": windows})
     recordings.sort(key=lambda row: row["fileSamples"][0])
@@ -347,11 +359,47 @@ def omitted_fragment_proven(saved_rows, row_id, start, end, *, earlier_ending):
     return end <= offset
 
 
+def disclosed_growth(row_id, saved_rows, fragment, readings, growth):
+    row = saved_rows[row_id]
+    require(row.file_range and len(row.windows) > 1, "draft_growth_source")
+    old = row.windows[-1]
+    require(old.raw == fragment and row.text.endswith(" " + fragment), "draft_growth_disclosure")
+    peers = [(key, window) for key, item in saved_rows.items() if key != row_id
+             for window in item.windows if window.start == old.start]
+    require(len(peers) == 1, "draft_growth_ambiguous")
+    peer_id, new = peers[0]
+    peer = saved_rows[peer_id]
+    require(peer.file_range and peer.windows[0] == new and old.grant == new.grant
+            and old.end and new.end and new.raw and len(old.words) < len(new.words)
+            and row.file_range[0] < peer.file_range[0] <= old.start < old.end < new.end
+            <= row.file_range[1] < peer.file_range[1] and new.end - old.end <= RATE,
+            "draft_growth_range")
+    require((Span(old.start, old.end, old.raw), Span(new.start, new.end, new.raw)) in growth,
+            "draft_growth_not_observed")
+    old_words, new_words = equivalent_words(old.words), equivalent_words(new.words)
+    matched = sum(before == after for before, after in zip(old_words, new_words))
+    require(len(old_words) >= 8 and old_words[:4] == new_words[:4] and matched >= 7
+            and (matched + 1) * 10 >= len(old_words) * 7, "draft_growth_changed_words")
+    fields_in_text = list(re.finditer(r"\S+", fragment))
+    expected = []
+    start = None
+    for index in range(len(old_words) + 1):
+        if index < len(old_words) and old_words[index] != new_words[index]:
+            if start is None:
+                start = index
+        elif start is not None:
+            expected.append(fragment[fields_in_text[start].start():fields_in_text[index - 1].end()])
+            start = None
+    require(1 <= len(expected) <= 2 and readings == expected, "draft_growth_hidden_difference")
+    return peer_id, new.raw
+
+
 def validate_saved_passage(passage, text, row_id, saved_rows, *, legacy_unlinked):
     require(row_id is not None, "passage_saved_text")
     original = saved_rows[row_id].text.strip()
     if "originalRecordingWording" not in passage:
-        require(text == original and "earlierDraftEnding" not in passage, "passage_saved_text")
+        require(text == original and "earlierDraftEnding" not in passage
+                and "earlierDraftFragment" not in passage, "passage_saved_text")
         return 0
     require(passage["originalRecordingWording"] == original, "passage_saved_text")
     original_words, visible = original.split(), text.split()
@@ -368,6 +416,10 @@ def validate_saved_passage(passage, text, row_id, saved_rows, *, legacy_unlinked
         if not prefix_proven:
             continue
         raw_end = len(original_words)
+        if "earlierDraftFragment" in passage:
+            if not legacy_unlinked and not earlier_ending and hi == raw_end - len(saved_rows[row_id].windows[-1].words):
+                return 0  # The entire tail and its displayed successor were checked separately.
+            continue
         if omitted_fragment_proven(saved_rows, row_id, hi, raw_end, earlier_ending=earlier_ending):
             return 0
         if legacy_unlinked and not earlier_ending and omitted_fragment_proven(
@@ -383,17 +435,22 @@ class ProjectedReading:
     texts: list[str]
     earlier_endings: int
     hidden_endings: int
+    disclosed_fragments: int = 0
 
 
-def passage_texts(passages, saved_rows, preview, *, live_allowed, legacy_unlinked=False):
+def passage_texts(passages, saved_rows, preview, *, live_allowed, legacy_unlinked=False, growth=frozenset()):
     require(isinstance(passages, list) and 0 < len(passages) <= 2 * FIXTURE_LIMIT, "passage_count")
     result = []
     seen_rows = set()
     seen_live_traces = set()
     earlier_endings = 0
     hidden_endings = 0
+    successors = []
+    primary = {}
     for passage in passages:
         fields(passage, {"live", "text", "alternatives"}, OPTIONAL_PASSAGE)
+        require(("earlierDraftReadings" in passage) == ("earlierDraftFragment" in passage),
+                "draft_growth_hidden_difference")
         text = word_text(passage["text"])
         row_id = passage.get("rowID")
         live = passage["live"]
@@ -406,13 +463,22 @@ def passage_texts(passages, saved_rows, preview, *, live_allowed, legacy_unlinke
         if live:
             trace = passage.get("trace")
             require(isinstance(trace, str) and trace in preview and trace not in seen_live_traces
-                    and preview[trace].strip() == text and "earlierDraftEnding" not in passage,
+                    and preview[trace].strip() == text and "earlierDraftEnding" not in passage
+                    and "earlierDraftFragment" not in passage,
                     "passage_preview")
             seen_live_traces.add(trace)
         else:
+            if "earlierDraftFragment" in passage:
+                require(row_id is not None and not legacy_unlinked and "earlierDraftEnding" not in passage,
+                        "draft_growth_source")
+                fragment = word_text(passage["earlierDraftFragment"])
+                successors.append((row_id, *disclosed_growth(row_id, saved_rows, fragment,
+                                                              passage["earlierDraftReadings"], growth)))
+            require("trace" not in passage, "unexpected_saved_trace")
             hidden_endings += validate_saved_passage(passage, text, row_id, saved_rows,
                                                       legacy_unlinked=legacy_unlinked)
             earlier_endings += "earlierDraftEnding" in passage
+            primary[row_id] = (len(result), text)
         alternatives = passage["alternatives"]
         require(isinstance(alternatives, list) and len(alternatives) <= FIXTURE_LIMIT, "passage_alternatives")
         for alternative in alternatives:
@@ -425,7 +491,27 @@ def passage_texts(passages, saved_rows, preview, *, live_allowed, legacy_unlinke
             if "otherEnding" in alternative:
                 word_text(alternative["otherEnding"])
         result.append(text)
-    return ProjectedReading(result, earlier_endings, hidden_endings)
+    for earlier, row_id, continuation in successors:
+        position, visible = primary.get(row_id, (-1, ""))
+        require(position > primary[earlier][0] and (visible == continuation or visible.startswith(continuation + " ")),
+                "draft_growth_not_visible")
+    if growth and not legacy_unlinked:
+        # Removing an older row would otherwise remove the disclosure itself.
+        # Keep its unshared opening independently of how the tail was revised.
+        starts = defaultdict(list)
+        for key, row in saved_rows.items():
+            for window in row.windows:
+                starts[(window.start, window.grant)].append((key, window))
+        for key, row in saved_rows.items():
+            if len(row.windows) < 2 or key in primary:
+                continue
+            tail = row.windows[-1]
+            neighbours = starts[(tail.start, tail.grant)]
+            unique_opening = any(len(starts[(part.start, part.grant)]) == 1 for part in row.windows[:-1])
+            if unique_opening and any(peer != key and tail.end and other.end and other.end > tail.end
+                                      for peer, other in neighbours):
+                raise InputError("draft_growth_missing_opening")
+    return ProjectedReading(result, earlier_endings, hidden_endings, len(successors))
 
 
 def presentation_receipt(presentation):
@@ -494,7 +580,7 @@ def verify_test_receipts(linkage, replay_stderr, presentation_stderr, *, review=
     verify_xctest(read_bounded(presentation_stderr, REPLAY_LIMIT), PRESENTATION_TEST)
 
 
-def projection(view, *, spacing, recordings, saved_rows, preview, limit, legacy_unlinked):
+def projection(view, *, spacing, recordings, saved_rows, preview, limit, legacy_unlinked, growth=frozenset()):
     require(view["spacing"] == spacing and view["recordings"] == recordings, "presentation_recordings")
     overlaps = view["unverifiedOverlapCandidates"]
     require(isinstance(overlaps, list) and len(overlaps) <= FIXTURE_LIMIT**2, "presentation_overlaps")
@@ -509,9 +595,9 @@ def projection(view, *, spacing, recordings, saved_rows, preview, limit, legacy_
             word_text(word)
     return {
         "history": passage_texts(view["history"], saved_rows, preview, live_allowed=False,
-                                 legacy_unlinked=legacy_unlinked),
+                                 legacy_unlinked=legacy_unlinked, growth=growth),
         "live_and_history": passage_texts(view["liveAndHistory"], saved_rows, preview, live_allowed=True,
-                                          legacy_unlinked=legacy_unlinked),
+                                          legacy_unlinked=legacy_unlinked, growth=growth),
     }
 
 
@@ -662,7 +748,7 @@ def context_outcome(turns, context, first_status):
     return "deferred"
 
 
-def quality_gate(first, turns, word, context):
+def worker_gate(first, turns, word, context):
     last = turns["last_observed_turn"] or {}
     status = turns["status"]
     incomplete_reason = "automatic_timed_out" if status == "timedOut" else "automatic_" + status
@@ -687,7 +773,27 @@ def quality_gate(first, turns, word, context):
     return {"passed": not reasons, "blocking_reasons": reasons}
 
 
-def review_report(lines, *, linkage, sequence, recording_count, indexed, originals, view, reference, live):
+def display_gate(scores):
+    """Prevent a drained queue from concealing worse words on the dashboard."""
+    reasons = []
+    # Raw AAC rows intentionally repeat audio. Only score the words displayed.
+    for baseline, targets in (
+        ("live", ("live_and_history", "draft", "processed", "reviewed")),
+        ("draft", ("processed", "reviewed")),
+        ("processed", ("reviewed",)),
+    ):
+        for stage in targets:
+            reading = scores[stage]
+            if reading["errors"] > scores[baseline]["errors"]:
+                reasons.append(f"{stage}_more_errors_than_{baseline}")
+            # Tied alignments can move a repeated word. Hold for inspection;
+            # never call this a proven acoustic omission or erase the source.
+            if reading[f"correct_{baseline}_reference_positions_lost"]:
+                reasons.append(f"{stage}_inspect_{baseline}_alignment")
+    return {"passed": not reasons, "blocking_reasons": reasons}
+
+
+def review_report(lines, *, linkage, sequence, recording_count, indexed, originals, view, reference, live, combined):
     require(linkage == "verified", "review_linkage_required")
     require(len(lines) >= 7, "review_receipt_count")
     draft_line, first_line, processed_counts_line, processed_line = lines[:4]
@@ -728,15 +834,21 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
     turns["context_status"] = context_outcome(turns, context, first["status"])
     turns["passes"] = {"word_review": word, "context_review": context}
     layers = {stage: [text for _, text, _ in values] for stage, values in readings.items()}
-    scores = score_layers(reference, {"live": live, **layers},
-                          {"live": tuple(layers), "draft": ("processed", "reviewed")},
+    scores = score_layers(reference, {"live": live, "live_and_history": combined, **layers},
+                          {"live": ("live_and_history", *layers), "draft": ("processed", "reviewed"),
+                           "processed": ("reviewed",)},
                           loss_unit="reference_positions")
     for stage, result in stages.items():
         result["word_accuracy"] = scores[stage]
+    workers = worker_gate(first, turns, word, context)
+    display = display_gate(scores)
+    reasons = workers["blocking_reasons"] + display["blocking_reasons"]
     return {
         "first_pass": first,
         "automatic_review": turns,
-        "quality_gate": quality_gate(first, turns, word, context),
+        "worker_gate": workers,
+        "display_gate": display,
+        "quality_gate": {"passed": not reasons, "blocking_reasons": reasons},
         "word_loss_basis": "independent_reference_alignments",
         "stages": stages,
     }
@@ -773,12 +885,13 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
     submitted = integer(metrics.get("submittedResults"), least=1)
     completed = integer(metrics.get("inferenceCompleted"), least=submitted)
     integer(metrics.get("inferenceStarted"), least=completed)
-    live, final = reconstruct_live([wire(payload) for payload in records["PUBLIC"]], limit)
+    growth = set()
+    live, final = reconstruct_live([wire(payload) for payload in records["PUBLIC"]], limit, growth=growth)
     recordings, saved_rows, clock = validate_recordings(handoff["rows"], saved, limit)
     require(rows == len(recordings), "recording_count")
     preview = validate_preview(handoff["preview"], final, clock, limit)
     projected = projection(view, spacing=spacing, recordings=recordings, saved_rows=saved_rows,
-                           preview=preview, limit=limit, legacy_unlinked=linkage == "legacy_unlinked")
+                           preview=preview, limit=limit, legacy_unlinked=linkage == "legacy_unlinked", growth=growth)
     layers = {
         "live": [span.text for span in live],
         "raw_saved": [span.text for span in saved],
@@ -787,6 +900,7 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
     scores = score_layers(reference, layers)
     for name, reading in projected.items():
         scores[name]["visible_earlier_draft_endings"] = reading.earlier_endings
+        scores[name]["visible_earlier_draft_fragments"] = reading.disclosed_fragments
         scores[name]["hidden_earlier_draft_endings"] = reading.hidden_endings
     report = {
         "spacing": spacing,
@@ -798,6 +912,7 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
         report["automatic_quality_replay"] = review_report(
             review, linkage=linkage, sequence=handoff.get("sequenceSHA256"), recording_count=rows,
             indexed=indexed, originals=originals, view=view, reference=reference, live=layers["live"],
+            combined=layers["live_and_history"],
         )
     return report
 

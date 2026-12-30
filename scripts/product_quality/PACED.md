@@ -94,9 +94,29 @@ run in real time. Progress messages count exact repeated model inputs
 and verbatim responses within the run without printing their fingerprints.
 Do not extrapolate these timings to throughput on an active laptop.
 
-Run the same report command and check its exit status. Status 3 emits the
-report but flags incomplete or unsupported review evidence. Status 2
-means the input could not be validated. Status 0 indicates that the
-requested evidence checks passed. A preview-only run cannot establish
-that either later pass ran. Always check the error counts and retained
-words independently of the process status.
+Run the same report command and check its exit status. In a review run,
+`automatic_quality_replay.quality_gate` combines two independent checks.
+
+* `worker_gate` requires finished first-pass work, exhausted eligible
+  automatic work, no inference errors, successful calls and new review
+  receipts. Context review can be skipped when no eligible work, calls or
+  receipts were observed. Check the individual counters before reporting
+  that a third pass ran.
+* `display_gate` compares the reference words against Live with history,
+  the saved draft, the first completed reading and the final review.
+  More word errors or a loss of previously correct reference positions
+  requires inspection, even if another part of the same sentence improved.
+  Repeated words can yield tied alignments. Inspect the disputed words and
+  the original source before drawing conclusions about a missing word.
+
+For a growing input with two readings of the same ending, the projection
+must show the disputed wording, preserve the full earlier draft and keep
+both original playback actions. The report validates this against the
+ordered Live updates, grants and sample ranges. It scores the primary
+reading once. Stored rows and the display are measured separately.
+
+Status 3 emits the report but one or both checks need attention. Status 2
+means the input could not be validated. Status 0 means the requested checks
+passed. A preview-only run cannot establish that a later pass ran. Even
+a passing review run can have errors inherited from the initial Live words.
+Check the absolute error counts and the corpus for every comparison.

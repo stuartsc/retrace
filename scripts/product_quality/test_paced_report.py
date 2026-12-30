@@ -1,4 +1,5 @@
 import base64
+from dataclasses import replace
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
@@ -67,6 +68,55 @@ class PacedLiveTests(unittest.TestCase):
 
 
 class PacedReceiptTests(unittest.TestCase):
+    def test_disputed_tail_requires_live_growth_and_both_playable_rows(self):
+        short = "We found the bright turquoise bicycle beside the tree."
+        final = "We found the bright turquoise bicycles beside the tree today."
+        snapshots = [snapshot(1), snapshot(40, span(25, 40, short)), snapshot(50, span(25, 50, final))]
+        transitions = set()
+        reconstruct_live(snapshots, 90, growth=transitions)
+        original = "Earlier. " + short
+        head = DraftWindow(0, 7, ("Earlier.",), 15, "Earlier.")
+        tail = DraftWindow(25, 7, tuple(short.split()), 40, short)
+        longer = DraftWindow(25, 7, tuple(final.split()), 50, final)
+        saved = {1: SavedRow(original, (head, tail), (0, 60)), 2: SavedRow(final, (longer,), (20, 90))}
+        row = {"rowID": 1, "text": "Earlier.", "live": False, "originalRecordingWording": original,
+               "earlierDraftFragment": short, "earlierDraftReadings": ["bicycle"], "alternatives": []}
+        later = {"rowID": 2, "text": final, "live": False, "alternatives": []}
+        shown = [row, later]
+        reading = passage_texts(shown, saved, {}, live_allowed=False, growth=transitions)
+        self.assertEqual(reading.texts, ["Earlier.", final])
+        self.assertEqual(reading.disclosed_fragments, 1)
+        for passages, sources, proof, category in (
+            (shown, saved, set(), "draft_growth_not_observed"),
+            ([row], saved, transitions, "draft_growth_not_visible"),
+            ([{**row, "earlierDraftReadings": []}, later], saved, transitions, "draft_growth_hidden_difference"),
+            ([{**row, "earlierDraftReadings": ["bicycles"]}, later], saved, transitions, "draft_growth_hidden_difference"),
+            ([later], saved, transitions, "draft_growth_missing_opening"),
+            ([later, row], saved, transitions, "draft_growth_not_visible"),
+            ([{**row, "earlierDraftFragment": short[:-1]}, later], saved, transitions, "draft_growth_disclosure"),
+            (shown, {**saved, 3: saved[2]}, transitions, "draft_growth_ambiguous"),
+            (shown, {**saved, 1: replace(saved[1], file_range=(0, 45))}, transitions, "draft_growth_range"),
+            (shown, {**saved, 2: replace(saved[2], windows=(replace(longer, grant=8),))},
+             transitions, "draft_growth_range"),
+            (shown, {**saved, 2: replace(saved[2], windows=(replace(longer, end=49),))},
+             transitions, "draft_growth_not_observed"),
+        ):
+            with self.subTest(category=category), self.assertRaisesRegex(InputError, category):
+                passage_texts(passages, sources, {}, live_allowed=False, growth=proof)
+        with self.assertRaisesRegex(InputError, "draft_growth_source"):
+            passage_texts(shown, saved, {}, live_allowed=False, growth=transitions, legacy_unlinked=True)
+        with self.assertRaisesRegex(InputError, "draft_growth_not_visible"):
+            impostor = {**later, "live": True, "trace": "unrelated"}
+            passage_texts([row, impostor], saved, {"unrelated": final}, live_allowed=True, growth=transitions)
+        unrelated = "There was a bag of lemons waiting by the door."
+        changed = replace(longer, raw=unrelated, words=tuple(unrelated.split()))
+        unrelated_growth = set()
+        reconstruct_live([*snapshots[:2], snapshot(50, span(25, 50, unrelated))], 90, growth=unrelated_growth)
+        with self.assertRaisesRegex(InputError, "draft_growth_changed_words"):
+            passage_texts([row, {**later, "text": unrelated}],
+                          {**saved, 2: SavedRow(unrelated, (changed,), (20, 90))}, {},
+                          live_allowed=False, growth=unrelated_growth)
+
     def setUp(self):
         self.lines = [
             "[2026-12-30T12:20:00Z] [DEBUG] [ProcessinPACED_PUBLIC " + encoded(snapshot(2)),
@@ -446,7 +496,11 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual(report, self.evaluate([]))
         self.assertEqual(review["automatic_review"]["context_status"], "promoted")
         self.assertTrue(review["automatic_review"]["last_observed_turn"]["ready"])
-        self.assertTrue(review["quality_gate"]["passed"])
+        self.assertTrue(review["worker_gate"]["passed"])
+        self.assertFalse(review["display_gate"]["passed"])
+        self.assertIn("reviewed_inspect_live_alignment", review["quality_gate"]["blocking_reasons"])
+        self.assertIn("reviewed_more_errors_than_processed", review["quality_gate"]["blocking_reasons"])
+        self.assertFalse(review["quality_gate"]["passed"])
         self.assertEqual(review["word_loss_basis"], "independent_reference_alignments")
         stages = review["stages"]
         self.assertEqual(stages["reviewed"]["primary_passage_counts"]["context_review"], 1)
@@ -456,6 +510,15 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual(stages["reviewed"]["word_accuracy"]["word_error_rate"], .25)
         for private in (self.draft, "one three two", self.digest, '"sequence"', '"id"', '"text"'):
             self.assertNotIn(private, json.dumps(review))
+
+    def test_extra_words_block_release_even_if_every_correct_word_remains(self):
+        duplicate = self.reading("reviewed", entries=[{"id": 99, "text": self.draft + " three two", "pass": 3}])
+        status, stdout, stderr = self.evaluate([*self.receipts[:-1], duplicate], cli=True)
+        self.assertEqual((status, stderr), (3, ""))
+        review = json.loads(stdout)["automatic_quality_replay"]
+        self.assertTrue(review["worker_gate"]["passed"])
+        self.assertEqual(review["stages"]["reviewed"]["word_accuracy"]["correct_live_reference_positions_lost"], 0)
+        self.assertIn("reviewed_more_errors_than_live", review["quality_gate"]["blocking_reasons"])
 
     def test_requires_linked_passing_receipts_and_both_endpoints(self):
         for receipts, options, category in (

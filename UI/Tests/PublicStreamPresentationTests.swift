@@ -71,6 +71,8 @@ final class PublicStreamPresentationTests: XCTestCase {
             let text: String
             let originalRecordingWording: String?
             let earlierDraftEnding: String?
+            let earlierDraftFragment: String?
+            let earlierDraftReadings: [String]?
             let alternatives: [Alternative]
 
             init(_ passage: ConversationPassage) {
@@ -80,6 +82,8 @@ final class PublicStreamPresentationTests: XCTestCase {
                 text = passage.text
                 originalRecordingWording = passage.originalRecordingWording
                 earlierDraftEnding = passage.earlierDraftEnding
+                earlierDraftFragment = passage.earlierDraftFragment
+                earlierDraftReadings = passage.earlierDraftReadings.isEmpty ? nil : passage.earlierDraftReadings
                 alternatives = passage.alternatives.map {
                     Alternative(rowID: $0.passage.item?.recording?.id, text: $0.passage.text, otherEnding: $0.otherEnding)
                 }
