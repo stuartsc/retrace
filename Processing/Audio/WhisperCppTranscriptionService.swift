@@ -304,12 +304,19 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
 
         let cleaned = Self.stripControlTokens(fullText)
         let coverage = TranscriptionWordTimingCoverage.comparing(cleaned, with: words)
+        let architecture: WhisperModelArchitecture?
+        switch (whisper_model_n_audio_layer(ctx), whisper_model_n_text_layer(ctx)) {
+        case (12, 12): architecture = .small
+        case (32, 4): architecture = .largeV3Turbo
+        default: architecture = nil
+        }
         return DetailedTranscriptionResult(
             text: cleaned,
             words: words,
             language: language,
             duration: Double(samples.count) / 16000.0,
-            wordTimingCoverage: withheldTiming && coverage == .complete ? .partial : coverage
+            wordTimingCoverage: withheldTiming && coverage == .complete ? .partial : coverage,
+            whisperArchitecture: architecture
         )
     }
 

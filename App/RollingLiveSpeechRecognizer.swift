@@ -51,10 +51,13 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
     private var target: Int64?
     private var targetSource: LiveAudioSampleIdentity?
     private var inputEnded = false
+    private let forwarded: (@Sendable (Int64) -> Void)?
     private var output: AsyncThrowingStream<VoiceRecognitionEvent, Error>.Continuation?
 
     init(warmup: LiveSpeechWarmupGate, intervalFrames: Int64 = 50 * 60 * 16_000, graceFrames: Int64 = 12 * 16_000,
+         forwarded: (@Sendable (Int64) -> Void)? = nil,
          makeRecognizer: @escaping @Sendable () throws -> any VoiceRecognitionProtocol) {
+        self.forwarded = forwarded
         self.warmup = warmup
         self.interval = max(1, intervalFrames)
         self.grace = max(1, graceFrames)
@@ -156,6 +159,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
             Log.warning("[LiveDraft] Preview overflow phase=recogniser packetFrames=\(source.sampleCount)", category: .processing)
             throw VoiceRecognitionError.droppedInput
         }
+        forwarded?(end)
         history.append(packet)
         if let candidate = warming {
             if !candidate.inlet.offer(packet, frames: source.sampleCount) { abandon(candidate); return }

@@ -40,6 +40,10 @@ public actor AudioTranscriptionQueries {
 
     private let db: OpaquePointer
     private let conversationLineage: ConversationAudioLineage?
+
+    public nonisolated func excerptWindows(rowID: Int64, manifest: AudioMediaManifest, saved: String) -> [Range<Int64>]? {
+        conversationLineage?.excerptWindows(rowID: rowID, manifest: manifest, saved: saved)
+    }
     private let contextReaderID = UUID()
     #if DEBUG
     private var pendingTransactionWillCommitForTesting: (@Sendable () -> Void)?
@@ -233,18 +237,20 @@ public actor AudioTranscriptionQueries {
         #endif
         try checkCancellation()
         if let media = verifiedExcerptMedia, !media.isCurrent() { return false }
+        func commit() throws -> Bool {
+            try commitAudioTransaction(privacyFence: verifiedExcerptMedia?.privacyFence)
+        }
         if let excerpt {
             guard mediaIsCurrent() else { return false }
-            try excerpt.withPublicationAdmission { try executeStatement("COMMIT;") }
+            committed = try excerpt.withPublicationAdmission(commit)
         } else if let nativePublicationGrant {
             // A finished recogniser result can outlive its source. Join the
             // commit only, never the AAC decode or any SQLite writer wait.
-            try nativePublicationGrant.withPublicationAdmission { try executeStatement("COMMIT;") }
+            committed = try nativePublicationGrant.withPublicationAdmission(commit)
         } else {
-            try executeStatement("COMMIT;")
+            committed = try commit()
         }
-        committed = true
-        return true
+        return committed
     }
 
     public func pendingRawBatchMatches(_ batch: UntranscribedBatch) throws -> Bool {
@@ -550,6 +556,10 @@ public actor AudioTranscriptionQueries {
             retainedDraftID != nil && AudioPreparationMetadata.isReviewedWindowedExcerpt(rows.first?.qualityFlags)
         }
 
+        public var retainedWindowedExcerptID: Int64? {
+            isRetainedWindowedExcerpt ? retainedDraftID : nil
+        }
+
         private var inputRows: [AudioTranscription] {
             if retainedDraftID != nil { return rows }
             return rows.filter { $0.batchAudioPath != nil && $0.transcriptionPass == inputPass }
@@ -647,11 +657,12 @@ public actor AudioTranscriptionQueries {
     public func replacePass1RecordsForBatch(
         batchAudioPath: String,
         with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording? = nil,
+        privacyFence: NativeMutationFence? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> [Int64] {
         try insertVersionedRecordsForBatch(
             batchAudioPath: batchAudioPath,
-            with: transcriptions, expectedRecording: expectedRecording, mediaIsCurrent: mediaIsCurrent
+            with: transcriptions, expectedRecording: expectedRecording, privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent
         )
     }
 
@@ -662,11 +673,13 @@ public actor AudioTranscriptionQueries {
         batchAudioPath: String,
         with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording? = nil,
         expectedContext: String? = nil,
+        privacyFence: NativeMutationFence? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> [Int64] {
         try insertVersionedRecordsForBatch(
             batchAudioPath: batchAudioPath,
-            with: transcriptions, expectedRecording: expectedRecording, expectedContext: expectedContext, mediaIsCurrent: mediaIsCurrent
+            with: transcriptions, expectedRecording: expectedRecording, expectedContext: expectedContext,
+            privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent
         )
     }
 
@@ -674,6 +687,7 @@ public actor AudioTranscriptionQueries {
         batchAudioPath: String,
         with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording?,
         expectedContext: String? = nil,
+        privacyFence: NativeMutationFence?,
         mediaIsCurrent: (@Sendable () -> Bool)?
     ) throws -> [Int64] {
         guard !transcriptions.isEmpty else { return [] }
@@ -693,7 +707,7 @@ public actor AudioTranscriptionQueries {
             }) else { return [] }
         }
         let inserted: [Int64] = try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expectedRecording,
-                                                          mediaIsCurrent: mediaIsCurrent, stale: []) {
+            privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent, stale: []) {
             if let expectedContext {
                 guard let expectedRecording,
                       try getNearbyRefinementText(forBatchPath: batchAudioPath, recording: expectedRecording) == expectedContext else {
@@ -730,6 +744,7 @@ public actor AudioTranscriptionQueries {
     /// Compare and commit both successful and unsuccessful outcomes against the
     /// exact same visible recording rows and file, without yielding the writer.
     private func withCurrentRefinement<Result>(batchAudioPath: String, recording: RefinementRecording?,
+                                               privacyFence: NativeMutationFence?,
                                                mediaIsCurrent: (@Sendable () -> Bool)?, stale: Result,
                                                _ operation: () throws -> Result) throws -> Result {
         guard let mutex = sqlite3_db_mutex(db) else { throw DatabaseError.queryExecutionFailed("Refinement requires a serialised connection") }
@@ -742,15 +757,29 @@ public actor AudioTranscriptionQueries {
                 return stale
             }
             let result = try operation()
-            if Task.isCancelled || BackgroundProcessingContext.permit?.cancellation.isCancelled == true || mediaIsCurrent?() == false {
+            guard !Task.isCancelled, BackgroundProcessingContext.permit?.cancellation.isCancelled != true,
+                  mediaIsCurrent?() != false, try commitAudioTransaction(privacyFence: privacyFence) else {
                 try executeStatement("ROLLBACK;")
                 return stale
             }
-            try executeStatement("COMMIT;")
             return result
         } catch {
             try? executeStatement("ROLLBACK;")
             throw error
+        }
+    }
+
+    private func commitAudioTransaction(privacyFence: NativeMutationFence?) throws -> Bool {
+        guard let privacyFence else {
+            try executeStatement("COMMIT;")
+            return true
+        }
+        // Admission joins only COMMIT. Media checks may acquire their own fences.
+        do {
+            try privacyFence.withJoinedAdmission { try executeStatement("COMMIT;") }
+            return true
+        } catch is CancellationError {
+            return false
         }
     }
 
@@ -2608,13 +2637,14 @@ public actor AudioTranscriptionQueries {
     public func markWordingReviewed(batchAudioPath: String, expected: RefinementRecording,
                                     expectedContext: String? = nil,
                                     needsContext: Bool = true,
+                                    privacyFence: NativeMutationFence? = nil,
                                     mediaIsCurrent: @Sendable @escaping () -> Bool) throws -> Bool {
         let retained = expected.inputPass == 1 && expectedContext != nil
         guard !retained || expected.awaitingContext else { return false }
         let flag = retained ? Self.contextReviewedFlag : Self.reviewedWordingFlag
         let contextRequest = !retained && expected.inputPass == 1 && needsContext ? "," + Self.disagreementFlag : ""
         return try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expected,
-                                  mediaIsCurrent: mediaIsCurrent, stale: false) {
+            privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent, stale: false) {
             if let expectedContext,
                try getNearbyRefinementText(forBatchPath: batchAudioPath, recording: expected) != expectedContext {
                 return false
@@ -2653,6 +2683,7 @@ public actor AudioTranscriptionQueries {
         transcriptStatus: String,
         qualityFlag: String,
         expectedRecording: RefinementRecording? = nil,
+        privacyFence: NativeMutationFence? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> Int {
         func update() throws -> Int {
@@ -2689,10 +2720,10 @@ public actor AudioTranscriptionQueries {
 
             return Int(sqlite3_changes(db))
         }
-        guard let expectedRecording else { return try update() }
-        guard expectedRecording.inputPass == transcriptionPass else { return 0 }
+        if expectedRecording == nil, privacyFence == nil { return try update() }
+        if let expectedRecording, expectedRecording.inputPass != transcriptionPass { return 0 }
         return try withCurrentRefinement(batchAudioPath: batchAudioPath, recording: expectedRecording,
-                                         mediaIsCurrent: mediaIsCurrent, stale: 0, update)
+            privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent, stale: 0, update)
     }
 
     private func deleteRecordsForBatch(batchAudioPath: String, transcriptionPass: Int) throws -> Int {
@@ -3205,10 +3236,13 @@ public struct UntranscribedBatch: Sendable {
     public struct VerifiedMedia: Sendable {
         public let rowID: Int64
         public let manifest: AudioMediaManifest
+        public let privacyFence: NativeMutationFence?
         public let isCurrent: @Sendable () -> Bool
-        public init(rowID: Int64, manifest: AudioMediaManifest, isCurrent: @escaping @Sendable () -> Bool) {
+        public init(rowID: Int64, manifest: AudioMediaManifest, privacyFence: NativeMutationFence? = nil,
+                    isCurrent: @escaping @Sendable () -> Bool) {
             self.rowID = rowID
             self.manifest = manifest
+            self.privacyFence = privacyFence
             self.isCurrent = isCurrent
         }
     }

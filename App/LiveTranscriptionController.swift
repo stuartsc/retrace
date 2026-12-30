@@ -80,6 +80,13 @@ public actor LiveTranscriptionController {
     private var closing: Task<Void, Never>?
     private var observation: [UUID: AsyncStream<LiveTranscriptionSnapshot>.Continuation] = [:]
     private var traces: [LivePreviewTraceReceipt] = []
+    private var forwardCheckpoint: (@Sendable (Int64) -> Void)?
+
+    /// Test receipt from the recogniser's consumer task. No PCM or text
+    /// crosses the checkpoint and the recording callback never waits on it.
+    func setForwardCheckpointForTesting(_ callback: @escaping @Sendable (Int64) -> Void) {
+        forwardCheckpoint = callback
+    }
 
     public init(previewGovernor: (any BackgroundProcessingProtocol)? = nil,
                 previewModelURL: URL? = nil,
@@ -491,7 +498,7 @@ public actor LiveTranscriptionController {
                     lane.retryAfter = .now
                 }
             } else {
-                recognizer = RollingLiveSpeechRecognizer(warmup: warmup,
+                recognizer = RollingLiveSpeechRecognizer(warmup: warmup, forwarded: forwardCheckpoint,
                     makeRecognizer: lane === mic ? makeRecognizer : makeSystemRecognizer)
             }
             let version = lane.revision

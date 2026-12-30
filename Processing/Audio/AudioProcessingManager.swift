@@ -42,19 +42,32 @@ struct SavedAACVersion: Equatable, Sendable {
 public struct WindowedExcerptQualityReader: Sendable {
     public typealias Read = @Sendable (UntranscribedBatch) async throws -> (manifest: AudioMediaManifest, bytes: Data)
     private let read: Read
-    public init(read: @escaping Read) { self.read = read }
+    private let privacyPermit: @Sendable () throws -> NativeMutationFence?
+    let agreement: ExcerptReadingAgreement?
+
+    public init(agreement: ExcerptReadingAgreement? = nil,
+                privacyPermit: @escaping @Sendable () throws -> NativeMutationFence? = { nil },
+                read: @escaping Read) {
+        self.agreement = agreement
+        self.privacyPermit = privacyPermit
+        self.read = read
+    }
 
     func decode(_ batch: UntranscribedBatch, at url: URL) async throws
         -> (audio: AudioFileDecoder.DecodedAudio, media: UntranscribedBatch.VerifiedMedia) {
         try BackgroundProcessingContext.checkCancellation()
         guard batch.windowedExcerpt != nil, let before = SavedAACVersion(url) else { throw PendingAudioCompletionError.staleRow }
+        let fence = try privacyPermit()
         let (manifest, bytes) = try await read(batch)
+        try fence?.withAdmission {}
         guard manifest.source == batch.source, manifest.relativePath == batch.audioPath,
               Int64(bytes.count) == batch.audioSize, SavedAACVersion(url) == before else { throw PendingAudioCompletionError.staleRow }
         let audio = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: manifest.frameCount)
         try BackgroundProcessingContext.checkCancellation()
-        let media = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: manifest,
-            isCurrent: { SavedAACVersion(url) == before })
+        let media = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: manifest, privacyFence: fence,
+            isCurrent: {
+                SavedAACVersion(url) == before && AudioRefinementMediaReader.accessIsCurrent(fence)
+            })
         guard media.isCurrent() else { throw PendingAudioCompletionError.staleRow }
         return (audio, media)
     }
@@ -1476,6 +1489,11 @@ public actor AudioProcessingManager {
                         qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt,
                         cancellation: BackgroundProcessingContext.permit?.cancellation,
                         verifiedExcerptMedia: media) else { throw PendingAudioCompletionError.staleRow }
+                    if let agreement = windowedQualityReader?.agreement,
+                       let windows = queries.excerptWindows(rowID: pending.id, manifest: media.manifest, saved: excerpt.text) {
+                        agreement.remember(media: media, start: pending.startTime, saved: excerpt.text,
+                                           windows: windows, reading: transcription)
+                    }
                     NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
                     return true
                 }
