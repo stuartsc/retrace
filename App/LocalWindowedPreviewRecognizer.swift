@@ -438,9 +438,9 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             submittedThrough = nil
         }
 
-        func submitPassage() {
+        func submitPassage(_ complete: Window? = nil) {
             guard assemblyRevision == pressureRevision, !pausedForPressure,
-                  var output = passage, output.end != submittedThrough, !work.failed else { return }
+                  var output = complete ?? passage, output.end != submittedThrough, !work.failed else { return }
             submittedThrough = output.end
             metrics.speechLikeWindows += 1
             output.completion = windowObserver?(output.identity, output.start..<output.end, output.pcm,
@@ -453,6 +453,27 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
         func append(_ window: Window) {
             if passage == nil { passage = window } else { passage?.pcm.append(window.pcm) }
+        }
+
+        // Once the hard limit is present, cut() reads only that immutable
+        // prefix. A file can commit before the rest of this block arrives.
+        // Submit the exact input now if even a silent remainder would open
+        // the normal activity gate. No padding ever reaches the decoder.
+        func offerCompleteEnding(previousFrames: Int) async {
+            guard block.frames < windowFrames, var output = passage,
+                  assemblyRevision == pressureRevision, !pausedForPressure, !Task.isCancelled,
+                  !work.failed else { return }
+            let remaining = Self.maximumPassageSamples - output.frames
+            guard previousFrames < remaining, remaining <= block.frames,
+                  let cut = block.cut(remaining: remaining, cadence: windowFrames), cut > 0 else { return }
+            var floor = block.pcm
+            floor.append(Data(count: 2 * (windowFrames - block.frames)))
+            guard !AudioSpeechActivityPolicy.evaluate(floor, sampleRate: 16_000, channels: 1).isProbablySilence else { return }
+            output.pcm.append(block.pcm.prefix(cut * 2))
+            if !block.detectedSpeech { await notifyScheduler(block) }
+            // Leave assembly intact for the next onset. submittedThrough
+            // suppresses the identical input when consume() closes the block.
+            submitPassage(output)
         }
 
         func notifyScheduler(_ block: Block) async {
@@ -560,6 +581,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 if scheduler != nil, block.detectSpeech(probeFrames: probeFrames) {
                     await notifyScheduler(block)
                 }
+                await offerCompleteEnding(previousFrames: block.frames - take)
                 offerOnset(previousFrames: block.frames - take)
                 if block.frames == windowFrames {
                     await consume(block)

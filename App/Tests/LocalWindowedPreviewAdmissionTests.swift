@@ -371,6 +371,144 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
+    func testFiveSecondPassageCanBeReservedBeforeTheNextActivityBlockFills() async throws {
+        try await exercisePreparedFiveSecondPassage(cancel: false)
+    }
+
+    func testCancellingPreparedFiveSecondPassageWithdrawsItsReservation() async throws {
+        try await exercisePreparedFiveSecondPassage(cancel: true)
+    }
+
+    func testPressureWithdrawsTheFiveSecondReservationWithNoMorePackets() async throws {
+        try await exercisePreparedFiveSecondPassage(cancel: false, pressure: true)
+    }
+
+    private func exercisePreparedFiveSecondPassage(cancel: Bool, pressure: Bool = false) async throws {
+        let identity = (UUID(), UUID(), Date())
+        let prefixFrames: Int64 = 76_800
+        let limit: Int64 = 80_000
+        let end: Int64 = 99_200
+        let cadence = stride(from: Int64(0), to: prefixFrames, by: 19_200).enumerated().map { index, offset in
+            packet(offset, value: Int16(5_000 + index * 100), ids: identity, source: .microphone, frames: 19_200)
+        }
+        let prefixPCM = cadence.reduce(into: Data()) { $0.append($1.audioData) }
+        let tail = packet(prefixFrames, value: 5_400, ids: identity, source: .microphone, frames: Int(limit - prefixFrames))
+        let limitPCM = prefixPCM + tail.audioData
+        let continued = packet(limit, value: 5_400, ids: identity, source: .microphone, frames: Int(end - limit))
+
+        func committedBatch(_ id: Int64, frames: Int64) throws -> NativeFirstPassBatch {
+            let source = LiveAudioSampleIdentity(recordingGeneration: identity.0, continuityID: identity.1,
+                startSample: 0, sampleCount: frames, sampleRate: 16_000, approximateOrigin: identity.2)
+            return try XCTUnwrap(NativeFirstPassBatch(rawBatchID: id, relativePath: "audio/batch_\(id).m4a",
+                encodedSHA256: String(repeating: "a", count: 64), frameCount: frames, source: .microphone,
+                sampleRate: 16_000, channels: 1, ranges: [.init(source: source, batchStartSample: 0)], mappingIncomplete: false))
+        }
+        let prefixBatch = try committedBatch(1, frames: prefixFrames)
+        let limitBatch = try committedBatch(2, frames: limit)
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let model = RecordingWindowModel()
+        let decoderEntered = expectation(description: "The exact input starts decoding before the next cadence")
+        let decoderGate = AsyncStream<Void>.makeStream()
+        await model.observeInputs { pcm in
+            guard pcm.count == limitPCM.count else { return }
+            XCTAssertEqual(pcm, limitPCM)
+            decoderEntered.fulfill()
+            for await _ in decoderGate.stream {}
+        }
+        let ledger = WindowedRecordingExcerpts(storeID: UUID())
+        let lane = NativeMutationFence()
+        let registrations = AsyncStream<Range<Int64>>.makeStream()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: .microphone)
+        await recognizer.observeWindows(grant: { _, _ in lane }) { source, samples, pcm, output in
+            let completion = ledger.submit(identity: source, samples: samples, pcm: pcm, source: .microphone,
+                                           lane: lane, output: output)
+            if samples == 0..<limit {
+                XCTAssertEqual(pcm, limitPCM)
+                XCTAssertNotNil(completion)
+            }
+            registrations.continuation.yield(samples)
+            return completion
+        }
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let prefixReady = expectation(description: "The 4.8-second hypothesis returns before the last 200 ms arrive")
+        let live = AsyncStream<Range<Int64>>.makeStream()
+        let run = Task {
+            try await recognizer.run(input: input.stream) { event in
+                guard case .update(let words) = event else { return }
+                live.continuation.yield(words.startSample..<words.endSample)
+                if words.startSample == 0, words.endSample == prefixFrames { prefixReady.fulfill() }
+            }
+        }
+
+        do {
+            for block in cadence { input.continuation.yield(block) }
+            await fulfillment(of: [prefixReady], timeout: 2)
+            input.continuation.yield(tail)
+            await fulfillment(of: [decoderEntered], timeout: 2)
+
+            let prefix = ledger.take(for: prefixBatch, originalPCM: prefixPCM)
+            XCTAssertEqual(prefix?.sourceWindows, [0..<prefixFrames])
+            let arrival = try XCTUnwrap(ledger.awaitWindow(for: limitBatch, originalPCM: limitPCM),
+                "The recording must be able to reserve the exact five-second input before more samples arrive")
+            if cancel {
+                run.cancel()
+            } else if pressure {
+                await recognizer.setResourcePressure(true)
+            } else {
+                input.continuation.yield(continued)
+            }
+            decoderGate.continuation.finish()
+            if !pressure { input.continuation.finish() }
+
+            let delivered = expectation(description: "The reserved result is delivered or withdrawn when the preview ends")
+            let reading = Task {
+                let result = await arrival.result()
+                delivered.fulfill()
+                return result
+            }
+            await fulfillment(of: [delivered], timeout: 2)
+            reading.cancel()
+            let excerpt = await reading.value
+            if pressure { input.continuation.finish() }
+            do {
+                try await run.value
+                XCTAssertFalse(cancel, "The preview should return a cancellation error")
+            } catch is CancellationError where cancel {}
+            if cancel || pressure {
+                XCTAssertNil(excerpt)
+                XCTAssertNil(ledger.awaitWindow(for: limitBatch, originalPCM: limitPCM))
+                XCTAssertNil(ledger.take(for: limitBatch, originalPCM: limitPCM))
+            } else {
+                XCTAssertEqual(excerpt?.sourceWindows, [0..<limit])
+                XCTAssertEqual(excerpt?.text, "Authored preview")
+            }
+        } catch {
+            run.cancel()
+            decoderGate.continuation.finish()
+            input.continuation.finish()
+            _ = try? await run.value
+            await governor.close()
+            throw error
+        }
+
+        registrations.continuation.finish()
+        live.continuation.finish()
+        var registered: [Range<Int64>] = []
+        for await range in registrations.stream { registered.append(range) }
+        XCTAssertEqual(registered.filter { $0 == 0..<limit }.count, 1)
+        let decoderInputs = await model.windows
+        XCTAssertEqual(decoderInputs.filter { $0.pcm == limitPCM }.count, 1)
+        var published: [Range<Int64>] = []
+        for await range in live.stream { published.append(range) }
+        XCTAssertEqual(published.filter { $0 == 0..<limit }.count, cancel || pressure ? 0 : 1)
+        if !cancel && !pressure {
+            XCTAssertEqual(published.last, limit..<end)
+            XCTAssertEqual(decoderInputs.last?.pcm, continued.audioData)
+        }
+        await governor.close()
+    }
+
     func testPassageEndsInsideTheSampledPauseAndPreservesTheExactFollowingAudioAndClock() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
@@ -627,6 +765,8 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
 }
 
 private actor RecordingWindowModel: TranscriptionProtocol {
+    private var inputObserver: (@Sendable (Data) async -> Void)?
+    func observeInputs(_ observer: @escaping @Sendable (Data) async -> Void) { inputObserver = observer }
     struct Input: Sendable { let pcm: Data; let threads: Int? }
     var windows: [Input] = []
     var cleanups = 0
@@ -641,6 +781,7 @@ private actor RecordingWindowModel: TranscriptionProtocol {
     func transcribe(_ audioData: Data) throws -> TranscriptionResult { throw VoiceRecognitionError.invalidInput }
     func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?) async -> DetailedTranscriptionResult {
         windows.append(.init(pcm: pcm, threads: BackgroundProcessingContext.permit?.threadCount))
+        await inputObserver?(pcm)
         if windows.count == 1 { await firstInference?() }
         let index = windows.count - 1
         return .init(text: responses.indices.contains(index) ? responses[index] : "Authored preview", words: [])

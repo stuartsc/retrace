@@ -273,6 +273,37 @@ public struct TranscriptRevisionQuality: Sendable {
                  candidateIsClean: candidateIsClean, wordEvidence: wordEvidence, timing: .ordinary)
     }
 
+    /// Only for an unfinished input still competing for its first save. The
+    /// caller verifies the same start sample, a longer range and both hashes.
+    /// Never use this to revise an already published or edited transcript.
+    public static func admitsSettlingEnd(draft: String, longer: String) -> Bool {
+        guard draft.utf8.count <= 512, longer.utf8.count <= 512,
+              !longer.contains("*") || draft.contains("*") else { return false }
+        let old = tokens(draft), new = tokens(longer)
+        guard !old.isEmpty, old.count <= new.count, new.count <= 32 else { return false }
+        let shared = zip(old, new).prefix { earlier, later in
+            earlier.value == later.value && earlier.caseSensitiveSpelling == later.caseSensitiveSpelling
+        }.count
+        // Every existing word is preserved. Exact input growth can include
+        // deliberate repeats in the new samples.
+        if shared == old.count { return true }
+
+        // A cut through the last word can leave a single tentative token.
+        // Only the trailing token after a long intact prefix may settle into
+        // a longer phrase, with no change of name, amount, date or intent.
+        func unprotected(_ t: Token) -> Bool {
+            !t.protected && t.sentenceInitialCapital == nil && !relativeDays.contains(t.value) &&
+                !modalVerbs.contains(t.value) && t.value.allSatisfy(\.isLetter)
+        }
+        guard shared >= 7, shared == old.count - 1,
+              (3...7).contains(new.count - shared), let last = old.last,
+              last.value.count >= 2, unprotected(last), !corroborationProtectedWords.contains(last.value),
+              new.dropFirst(shared).allSatisfy(unprotected),
+              !new.dropFirst(shared).contains(where: { $0.value == last.value }),
+              repetitions(new).allSatisfy({ $0.upperBound <= shared }) else { return false }
+        return true
+    }
+
     private enum Timing { case ordinary, timedExcerpt, timedFullReading, unverifiedExcerpt }
 
     private static func plainWords(_ text: String, count: Int) -> [Substring]? {

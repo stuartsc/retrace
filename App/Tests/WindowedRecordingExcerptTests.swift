@@ -219,6 +219,57 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         XCTAssertNil(ledger.take(for: next, originalPCM: pcm))
     }
 
+    func testAlreadyDecodingEndingJoinsItsOwnDraftWhileOtherSpeechIsAvailableImmediately() async throws {
+        let provisional = "We went to the office for the meeting here."
+        let completed = "We went to the office for the meeting, it was reported."
+        for (draft, result, expected) in [
+            ("The sea was", "The sea was calm.", "The sea was calm."),
+            ("The sea was", "refused", "The sea was"),
+            ("The sea was", "stalls", "The sea was"),
+            (provisional, completed, completed),
+            ("Do not send it.", "Do send it today.", "Do not send it."),
+            ("The total is -5.", "The total is 5 dollars.", "The total is -5."),
+            ("We went to the office for the meeting Monday.", completed, "We went to the office for the meeting Monday."),
+            ("We have agreed to meet the director Anna.", "We have agreed to meet the director Alice at noon.",
+             "We have agreed to meet the director Anna."),
+            (provisional, "We went to the office for the meeting yesterday at noon.", provisional),
+            (provisional, "We went to the office for the meeting, it was reported reported reported.", provisional)
+        ] {
+            let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+                startSample: 0, sampleCount: 240_000, sampleRate: 16_000, approximateOrigin: Date())
+            let recording = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: 1, relativePath: "audio/batch_1.m4a",
+                encodedSHA256: String(repeating: "b", count: 64), frameCount: 240_000, source: .microphone,
+                sampleRate: 16_000, channels: 1, ranges: [.init(source: source, batchStartSample: 0)], mappingIncomplete: false))
+            let ledger = WindowedRecordingExcerpts(storeID: UUID())
+            let lane = NativeMutationFence()
+            func register(_ samples: Range<Int64>) throws -> (String?) -> Void {
+                let receipt = try XCTUnwrap(ledger.submit(identity: source, samples: samples,
+                    pcm: Data(repeating: 7, count: 2 * samples.count), source: .microphone, lane: lane, output: nil))
+                return { text in
+                    receipt(text.map { .init(source: source, startSample: samples.lowerBound,
+                        endSample: samples.upperBound, text: $0, tokens: [], isFinal: false) })
+                }
+            }
+            try register(0..<64_000)("First sentence.")
+            try register(159_000..<225_000)(draft)
+            let finish = try register(159_000..<238_000)
+            let arrival = try XCTUnwrap(ledger.awaitWindow(for: recording,
+                originalPCM: Data(repeating: 7, count: 480_000)))
+            let start = ContinuousClock.now
+            await arrival.withResults { stream in
+                var it = stream.makeAsyncIterator()
+                let first = await it.next()
+                XCTAssertEqual(first?.text, "First sentence.")
+                guard first?.text == "First sentence." else { return }
+                if result != "stalls" { finish(result == "refused" ? nil : result) }
+                let next = await it.next()
+                XCTAssertEqual(next?.text, "First sentence. " + expected)
+                XCTAssertEqual(next?.sourceWindows.last?.upperBound, expected == draft ? 225_000 : 238_000)
+                XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+            }
+        }
+    }
+
     func testExactConstituentsHandleUnicodeAndRejectUnprovenBoundaries() throws {
         let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
             sampleCount: 100, sampleRate: 16_000, approximateOrigin: Date())
