@@ -19,6 +19,14 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
                     result: result, candidateIsClean: true, verifiedExcerptDuration: duration).accept
             }
             XCTAssertTrue(accepts(whole))
+            XCTAssertTrue(accepts("please share \(saved) tonight"))
+            XCTAssertTrue(accepts("yesterday we shared \(saved)"))
+            XCTAssertFalse(accepts("please share \(saved) tonight", weakIndex: 8))
+            XCTAssertFalse(accepts("please share \(saved) tonight", coverage: .partial))
+            XCTAssertFalse(accepts("please share \(saved) tonight", duration: nil))
+            XCTAssertFalse(accepts("yesterday we shared \(saved) tonight"))
+            XCTAssertFalse(accepts("please share \(saved) tomorrow"))
+            XCTAssertFalse(accepts("today we shared \(saved)"))
             // A complete reading normally capitalises its opening word.
             XCTAssertTrue(accepts("Please share \(saved) during lunch."))
             XCTAssertTrue(accepts("The team shared \(saved) during lunch."))
@@ -57,6 +65,52 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
             XCTAssertFalse(accepts("please share \(saved) at 9:00"))
             XCTAssertFalse(accepts("please share \(saved) with Elizabeth"))
         }
+    }
+
+    func testAnIsolatedConflictingDayCannotExtendTheSameUtterance() {
+        for stage in [TranscriptRevisionQuality.Stage.preview, .firstPass, .quality, .context] {
+            for (saved, proposed) in [
+                ("The booking was confirmed yesterday.", "The booking was confirmed yesterday. today."),
+                ("The booking was confirmed yesterday.", "apparently the booking was confirmed yesterday. today."),
+                ("We leave tonight", "We leave tonight tomorrow?"),
+                ("The booking was confirmed today", "The booking was confirmed today yesterday"),
+                ("The parcel was sent", "tomorrow the parcel was sent"),
+                ("They said Monday", "yesterday they said Monday"),
+                ("Tomorrow we catch the ferry", "Tonight. Tomorrow we catch the ferry"),
+                ("We leave tonight", "We leave tonight tomorrow.")
+            ] {
+                let verdict = TranscriptRevisionQuality.evaluate(stage: stage, saved: saved, candidate: proposed,
+                    confidence: 0.99, candidateIsClean: true,
+                    wordEvidence: proposed.split(separator: " ").map { (String($0), 0.99) })
+                XCTAssertFalse(verdict.accept, verdict.diagnostic)
+            }
+        }
+    }
+
+    func testLongerPreviewCanStillContinueAcrossDaysAndPreserveEmphasis() {
+        for stage in [TranscriptRevisionQuality.Stage.preview, .firstPass] {
+            let saved = "The booking was confirmed yesterday."
+            for (original, proposed) in [
+                (saved, saved + " Today we leave."),
+                ("We can meet today.", "We can meet today. Tomorrow?"),
+                ("Will they arrive tonight?", "Will they arrive tonight? Tomorrow."),
+                ("we sent the parcel", "yesterday we sent the parcel"),
+                ("We left yesterday, yesterday.", "We left yesterday, yesterday. Today we return."),
+                ("We leave", "We leave tonight"),
+                ("We leave", "We leave tomorrow")
+            ] {
+                let verdict = TranscriptRevisionQuality.evaluate(stage: stage, saved: original, candidate: proposed,
+                    confidence: nil, candidateIsClean: true)
+                XCTAssertTrue(verdict.accept, verdict.diagnostic)
+            }
+        }
+    }
+
+    func testLaterPassesProtectRelativeDaySubstitutions() {
+        assertKept("They posted the parcel yesterday and called us",
+                   "They posted the parcel recently and called us")
+        assertKept("They planned the event recently and told us",
+                   "They planned the event tonight and told us")
     }
 
     func testLaterPassesKeepNegationAndQuantifierScopeDespiteHighConfidence() {
