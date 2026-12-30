@@ -123,9 +123,16 @@ enum ConversationRecordingOverlap {
         }
 
         fileprivate func words(at index: Int) -> [String]? {
-            if anchor.recognisedRanges.count == 1 { return ConversationOverlapCandidate.normalisedWords(row.text) }
-            guard let text = anchor.recognisedText(at: index, in: row.text) else { return nil }
-            return ConversationOverlapCandidate.normalisedWords(text)
+            guard let text = anchor.recognisedRanges.count == 1
+                ? row.text : anchor.recognisedText(at: index, in: row.text) else { return nil }
+            // Search normalisation folds ordinals and strips punctuation. That
+            // loses e.g. a minus sign or a percentage when deciding which words
+            // the reader can safely replace. Ignore only closing prose marks.
+            return text.split(whereSeparator: \.isWhitespace).map { token in
+                var end = token
+                while let mark = end.last, ".,;:?!…".contains(mark) { end.removeLast() }
+                return (end.isEmpty ? token : end).lowercased()
+            }
         }
     }
 
@@ -185,24 +192,10 @@ enum ConversationRecordingOverlap {
             guard shorter.anchor.identity.startSample < longer.anchor.identity.startSample,
                   match.index == 0, !shorter.row.isSpellingRevision, !longer.row.isSpellingRevision,
                   let tail = shorter.anchor.recognisedText(at: last, in: shorter.row.text),
-                  Self.coversDraftEnd(shortWords, in: longWords, tail: tail) else { continue }
+                  longWords.starts(with: shortWords), hasUniqueMatch(shortWords, in: longWords) else { continue }
             result.tails[shorter.index] = (longer.index, " " + tail)
         }
         return result
-    }
-
-    private static func coversDraftEnd(_ short: [String], in long: [String], tail: String) -> Bool {
-        guard long.count >= short.count else { return false }
-        let prefix = Array(long.prefix(short.count))
-        guard hasUniqueMatch(prefix, in: long) else { return false }
-        if short == prefix { return true }
-        // The recogniser sometimes appends "..." after a single initial.
-        // Require the whole preceding clause as well as that same initial.
-        guard short.count >= 4, short.dropLast().elementsEqual(prefix.dropLast()),
-              tail.hasSuffix("...") || tail.hasSuffix("…"),
-              let initial = short.last, initial.count == 1, initial.allSatisfy(\.isLetter),
-              let word = prefix.last, word.count > 1, word.hasPrefix(initial) else { return false }
-        return true
     }
 
     private static func isGrowingInputReading(_ earlier: [String], in later: [String]) -> Bool {
@@ -212,7 +205,8 @@ enum ConversationRecordingOverlap {
         // Only the last word of the shorter, already located input can be
         // completed or corrected here. A different earlier phrase stays visible.
         guard earlier.count > 1, earlier.dropLast().elementsEqual(prefix.dropLast()),
-              let oldEnding = earlier.last, let newEnding = prefix.last else { return false }
+              let oldEnding = earlier.last, let newEnding = prefix.last,
+              oldEnding.allSatisfy(\.isLetter), newEnding.allSatisfy(\.isLetter) else { return false }
         let stem = zip(oldEnding, newEnding).prefix { $0 == $1 }.count
         guard stem >= 4, oldEnding.count - stem <= 1, newEnding.count - stem <= 2 else { return false }
         return hasUniqueMatch(prefix, in: later)

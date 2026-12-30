@@ -292,6 +292,30 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(readWindows([b, a, earlier]).rows(live: []).last?.text, earlier.row.text)
     }
 
+    func testSharedAudioStartCannotTurnAMinusIntoAPlusOrHideAnInitial() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        for (tail, laterText) in [
+            ("Set it to -5.", "Set it to 5 for today."),
+            ("Set it to −5.", "Set it to 5 for today."),
+            ("Set it to - 5.", "Set it to 5 for today."),
+            ("We paid $42.", "We paid 42 last year."),
+            ("The target was 50%.", "The target was 50 for today."),
+            ("The grade was A…", "The grade was average."),
+            ("The person was J...", "The person was Jack yesterday."),
+            ("Here is my number 12456.", "Here is my number 124567 today.")
+        ] {
+            let longer = try window(516, at: 160_000, text: laterText, excerpts: [180_000..<252_000], grant: grant)
+            for multiple in [true, false] {
+                let fragments = multiple ? ["Where is it?", tail] : [tail]
+                let original = try window(515, at: 0, text: fragments.joined(separator: " "),
+                    excerpts: multiple ? [8_000..<99_000, 180_000..<210_000] : [180_000..<210_000],
+                    grant: grant, lengths: fragments.map { $0.utf8.count })
+                XCTAssertEqual(readWindows([longer, original]).rows(live: []).map(\.text),
+                               [laterText, original.row.text], tail)
+            }
+        }
+    }
+
     func testDifferentGrantsClocksAndUnrelatedInputRangesKeepBothOriginalTexts() throws {
         let lane = NativeMutationFence(), feature = NativeMutationFence()
         let grant = ConversationExcerptGrant(lane: lane, output: nil, feature: feature)
