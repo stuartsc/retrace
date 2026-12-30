@@ -298,6 +298,8 @@ class PacedReceiptTests(unittest.TestCase):
         jobs = (
             (self.lines[:-1], "replay_receipt_count"),
             (self.lines + [self.lines[-1]], "replay_receipt_count"),
+            ([line for line in self.lines if not line.startswith("PACED_DELAY_NS ")], "replay_receipt_count"),
+            (self.lines + ["PACED_DELAY_NS 0"], "replay_receipt_count"),
             (self.lines + ["PACED_UNEXPECTED xyz"], "replay_marker"),
             (self.lines + ["Test Case 'replay' failed (5 seconds)."], "test_failure"),
             (self.lines + ["RETRACE_XCTEST_EXIT status=1"], "test_failure"),
@@ -569,7 +571,8 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         origin = {"recordingGeneration": "generation", "continuityID": "continuity",
                   "startSample": 0, "sampleCount": 50, "sampleRate": 16_000, "approximateOrigin": 0}
         self.input = {
-            "spacing": "adjacent", "sequenceSHA256": self.digest, "storeID": "public-fixture", "start": 0,
+            "spacing": "adjacent", "sequenceSHA256": self.digest, "maxFeedDelayNanos": 123,
+            "storeID": "public-fixture", "start": 0,
             "end": 2 + 50 / 16_000,
             "rows": [{"id": 98, "text": self.draft, "startTime": 0, "endTime": 50 / 16_000, "createdAt": 1,
                       "path": "public-example", "status": "pending", "original": origin,
@@ -601,13 +604,18 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                   **overrides}
         return "PUBLIC_REVIEW_READING " + encoded(fields)
 
-    def evaluate(self, receipts, *, legacy=False, with_envelopes=True, before_handoff=False, modern=True, cli=False):
-        paced = self.paced.copy()
+    def evaluate(self, receipts, *, legacy=False, with_envelopes=True, before_handoff=False,
+                 modern=True, cli=False, feed_delay=None):
+        if feed_delay is None:
+            feed_delay = str(self.input.get("maxFeedDelayNanos", 123))
+        paced = [f"PACED_DELAY_NS {feed_delay}" if line.startswith("PACED_DELAY_NS ") else line
+                 for line in self.paced]
         handoff = self.input.copy()
         view = self.view.copy()
         if legacy:
             paced.pop(2)
             handoff.pop("sequenceSHA256")
+            handoff.pop("maxFeedDelayNanos", None)
         else:
             view["inputSHA256"] = hashlib.sha256(json.dumps(handoff).encode()).hexdigest()
         handoff_line = "PACED_PRESENTATION_INPUT " + encoded(handoff)
@@ -647,6 +655,7 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertNotIn(self.draft, json.dumps(timing))
         legacy = self.evaluate([], legacy=True, with_envelopes=False)
         self.assertNotIn("controller_preview_timing", legacy)
+        self.assertNotIn("controller_preview_timing_eligibility", legacy)
         self.assertEqual(legacy["layers"], report["layers"])
         self.assertEqual(review["automatic_review"]["context_status"], "promoted")
         self.assertTrue(review["automatic_review"]["last_observed_turn"]["ready"])
@@ -664,6 +673,61 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual(stages["reviewed"]["word_accuracy"]["word_error_rate"], .25)
         for private in (self.draft, "one three two", self.digest, '"sequence"', '"id"', '"text"'):
             self.assertNotIn(private, json.dumps(review))
+
+    def test_feed_delay_controls_timing_without_changing_accuracy(self):
+        baseline = self.evaluate(self.receipts)
+        for delay_ns, eligible in (
+            (0, True),
+            (199_999_999, True),
+            (200_000_000, True),
+            (200_000_001, False),
+            (4_455_638_625, False),
+            (2**64 - 1, False),
+        ):
+            with self.subTest(delay_ns=delay_ns):
+                self.input["maxFeedDelayNanos"] = delay_ns
+                report = self.evaluate(self.receipts)
+                self.assertEqual(report["controller_preview_timing_eligibility"], {
+                    "max_feed_delay_ns": delay_ns,
+                    "max_allowed_feed_delay_ns": 200_000_000,
+                    "eligible": eligible,
+                    "reason": None if eligible else "feed_delay_exceeds_ceiling",
+                })
+                self.assertEqual("controller_preview_timing" in report, eligible)
+                self.assertEqual(report["layers"], baseline["layers"])
+                self.assertEqual(report["automatic_quality_replay"], baseline["automatic_quality_replay"])
+
+    def test_rejects_scalar_feed_delay_from_another_run(self):
+        self.input["maxFeedDelayNanos"] = 4_455_638_625
+        with self.assertRaisesRegex(InputError, "feed_delay_mismatch"):
+            self.evaluate([], feed_delay="123")
+
+    def test_rejects_malformed_bound_feed_delay(self):
+        for value in (None, True, -1, 123.0, "123", 2**64):
+            with self.subTest(value=value), self.assertRaisesRegex(InputError, "replay_delay"):
+                self.input["maxFeedDelayNanos"] = value
+                self.evaluate([], feed_delay="123")
+
+    def test_old_linked_receipts_score_accuracy_without_timing(self):
+        baseline = self.evaluate(self.receipts)
+        self.input.pop("maxFeedDelayNanos")
+        report = self.evaluate(self.receipts)
+        self.assertEqual(report["receipt_linkage"], "verified")
+        self.assertEqual(report["layers"], baseline["layers"])
+        self.assertEqual(report["automatic_quality_replay"], baseline["automatic_quality_replay"])
+        self.assertNotIn("controller_preview_timing", report)
+        self.assertEqual(report["controller_preview_timing_eligibility"], {
+            "max_feed_delay_ns": None,
+            "max_allowed_feed_delay_ns": 200_000_000,
+            "eligible": False,
+            "reason": "missing_bound_feed_delay",
+        })
+
+    def test_rejects_malformed_feed_delay_even_for_legacy_receipts(self):
+        for legacy in (False, True):
+            for delay in ("", "-1", "+1", "1.0", "123 ", "١", str(2**64), "0" * 21):
+                with self.subTest(legacy=legacy, delay=delay), self.assertRaisesRegex(InputError, "replay_delay"):
+                    self.evaluate([], legacy=legacy, feed_delay=delay)
 
     def test_extra_words_block_release_even_if_every_correct_word_remains(self):
         duplicate = self.reading("reviewed", entries=[{"id": 99, "text": self.draft + " three two", "pass": 3}])

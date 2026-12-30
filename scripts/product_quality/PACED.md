@@ -78,9 +78,23 @@ installed app or measure pixels drawn on screen.
 
 ## Timing of the Live preview
 
-`controller_preview_timing` uses only verified, digest-linked replays. It
-subtracts each public clip's exact PCM start frame from the first matching
-controller poll's `seenFrames` and converts the result at 16 kHz. Clip bounds
+For verified, digest-linked replays, `controller_preview_timing_eligibility`
+reports the maximum packet callback delay and its ceiling in nanoseconds,
+along with the eligibility result and any reason for withholding timing.
+The report checks that `PACED_DELAY_NS` matches the unsigned integer delay
+in the digest-linked presentation input. A missing, malformed or mismatched
+delay line fails validation.
+
+A replay qualifies for timing at up to 200 ms of feed delay, 10% of the
+two-second goal. Above that ceiling, late input can distort controller
+latency. The report omits `controller_preview_timing` and still scores word
+accuracy and any automatic review. Older digest-linked replays with no
+delay in the presentation input still score accuracy and report
+`missing_bound_feed_delay`. Legacy unlinked receipts produce no timing fields.
+
+For an eligible replay, the report subtracts each public clip's exact PCM
+start frame from the first matching controller poll's `seenFrames` and
+converts the result at 16 kHz. Clip bounds
 come from the verified inventory and pack, including the replay's leading
 silence and the selected spacing. The clock starts at the file clip boundary,
 which can include silence. It measures the first poll that observed the

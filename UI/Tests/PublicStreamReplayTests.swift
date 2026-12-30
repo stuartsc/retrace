@@ -53,13 +53,15 @@ final class PublicStreamReplayTests: XCTestCase {
 
         let spacing: String
         let sequenceSHA256: String
+        let maxFeedDelayNanos: UInt64
         let storeID: UUID
         let start, end: Date
         let rows: [Row]
         let preview: [Preview]
     }
 
-    private func exportPresentation(spacing: String, sequenceSHA256: String, rows: [AudioTranscription], within interval: DateInterval,
+    private func exportPresentation(spacing: String, sequenceSHA256: String, maxFeedDelayNanos: UInt64,
+                                    rows: [AudioTranscription], within interval: DateInterval,
                                     storeID: UUID, lineage: ConversationAudioLineage,
                                     originals: [Int64: LiveAudioSampleIdentity],
                                     snapshot: LiveTranscriptionSnapshot) throws {
@@ -104,8 +106,9 @@ final class PublicStreamReplayTests: XCTestCase {
                 source: update.source, trace: update.previewTraceID, tap: update.timing?.tapContinuousNanos,
                 final: update.isFinal, grant: update.excerptGrant.map(grantID))
         }
-        let payload = PresentationInput(spacing: spacing, sequenceSHA256: sequenceSHA256, storeID: storeID, start: interval.start,
-                                        end: interval.end, rows: saved, preview: preview)
+        let payload = PresentationInput(spacing: spacing, sequenceSHA256: sequenceSHA256,
+                                        maxFeedDelayNanos: maxFeedDelayNanos, storeID: storeID,
+                                        start: interval.start, end: interval.end, rows: saved, preview: preview)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let encoded = try encoder.encode(payload).base64EncodedString()
@@ -206,7 +209,8 @@ final class PublicStreamReplayTests: XCTestCase {
         let channel = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(128))
         let run = Task { await manager.startProcessing(audioStream: channel.stream) }
         do {
-            let (start, sequenceSHA256, finalSnapshot) = try await replay(stream, through: controller, to: channel.continuation)
+            let (start, sequenceSHA256, maxFeedDelayNanos, finalSnapshot) =
+                try await replay(stream, through: controller, to: channel.continuation)
             channel.continuation.finish()
             await run.value
             let rows = try await queries.getTranscriptions(from: start.addingTimeInterval(-1),
@@ -255,8 +259,9 @@ final class PublicStreamReplayTests: XCTestCase {
                 XCTAssertFalse(page.scanIncomplete)
                 XCTAssertNil(page.nextCursor)
                 XCTAssertEqual(Set(page.entries.map(\.id)), Set(rows.map(\.id)))
-                try exportPresentation(spacing: join, sequenceSHA256: sequenceSHA256, rows: page.entries, within: interval,
-                    storeID: storeID, lineage: lineage, originals: originalSamples, snapshot: finalSnapshot)
+                try exportPresentation(spacing: join, sequenceSHA256: sequenceSHA256, maxFeedDelayNanos: maxFeedDelayNanos,
+                    rows: page.entries, within: interval, storeID: storeID, lineage: lineage,
+                    originals: originalSamples, snapshot: finalSnapshot)
             }
             fflush(stdout)
             if let folder = env["RETRACE_PACED_REVIEW_MODELS"] {
@@ -295,7 +300,7 @@ final class PublicStreamReplayTests: XCTestCase {
     }
 
     private func replay(_ stream: Data, through controller: LiveTranscriptionController,
-                        to channel: AsyncStream<CapturedAudio>.Continuation) async throws -> (Date, String, LiveTranscriptionSnapshot) {
+                        to channel: AsyncStream<CapturedAudio>.Continuation) async throws -> (Date, String, UInt64, LiveTranscriptionSnapshot) {
         let limit = ContinuousClock.now.advanced(by: .seconds(3))
         while await controller.snapshot().sources[.microphone]?.state != .windowedPreview {
             if ContinuousClock.now >= limit { throw VoiceRecognitionError.unavailable }
@@ -303,7 +308,7 @@ final class PublicStreamReplayTests: XCTestCase {
         }
         var changes: [Change] = []
         var finalSnapshot: LiveTranscriptionSnapshot?
-        var latestFeedDelay: UInt64 = 0
+        var maxFeedDelayNanos: UInt64 = 0
         let generation = UUID(), continuity = UUID(), origin = Date()
         let length = stream.count / 2
         let clock = ContinuousClock.now
@@ -315,7 +320,7 @@ final class PublicStreamReplayTests: XCTestCase {
                 let data = stream.subdata(in: (2 * offset)..<(2 * end))
                 let callback = AudioCaptureClock.nowNanos()
                 let due = start + UInt64(end) * 62_500
-                if callback > due { latestFeedDelay = max(latestFeedDelay, callback - due) }
+                if callback > due { maxFeedDelayNanos = max(maxFeedDelayNanos, callback - due) }
                 let packet = CapturedAudio(timestamp: origin.addingTimeInterval(Double(offset) / 16_000),
                     audioData: data, duration: Double(count) / 16_000, source: .microphone,
                     sampleIdentity: .init(recordingGeneration: generation, continuityID: continuity,
@@ -342,13 +347,13 @@ final class PublicStreamReplayTests: XCTestCase {
         let measurements = await controller.measuredWindowedPreview(source: .microphone)
         let metrics = try XCTUnwrap(measurements)
         print("PACED_METRICS " + String(decoding: try JSONEncoder().encode(metrics), as: UTF8.self))
-        print("PACED_DELAY_NS \(latestFeedDelay)")
+        print("PACED_DELAY_NS \(maxFeedDelayNanos)")
         let encoded = try changes.map { "PACED_PUBLIC " + (try JSONEncoder().encode($0)).base64EncodedString() + "\n" }
         let snapshots = encoded.joined()
         let digest = SHA256.hash(data: Data(snapshots.utf8)).map { String(format: "%02x", $0) }.joined()
         fflush(stdout)
         try FileHandle.standardOutput.write(contentsOf: Data(("\n" + snapshots + "PACED_SEQUENCE \(encoded.count) \(digest)\n").utf8))
         XCTAssertFalse(changes.last?.spans.isEmpty ?? true)
-        return (origin, digest, try XCTUnwrap(finalSnapshot))
+        return (origin, digest, maxFeedDelayNanos, try XCTUnwrap(finalSnapshot))
     }
 }

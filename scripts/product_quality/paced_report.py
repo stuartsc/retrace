@@ -29,6 +29,7 @@ LEADING_FRAMES = 6_400
 TRAILING_FRAMES = 48_000
 JOIN_FRAMES = {"adjacent": 0, "room": LEADING_FRAMES}
 OPENING_PHRASE_WORDS = 3
+MAX_FEED_DELAY_NS = 200_000_000
 MARKER = re.compile(r"PACED_([A-Z_]+) ")
 PROOF = re.compile(r"indexed=([0-9]+) verified=([0-9]+) recovery=([0-9]+) covered=([0-9]+)")
 ROW_COUNTS = re.compile(r"([0-9]+) PENDING ([0-9]+)")
@@ -955,7 +956,8 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
     records = replay_records(read_bounded(replay_log, REPLAY_LIMIT))
     handoff_bytes = wire_bytes(records["PRESENTATION_INPUT"][0])
     handoff = decode_json(handoff_bytes)
-    fields(handoff, {"spacing", "storeID", "start", "end", "rows", "preview"}, {"sequenceSHA256"})
+    fields(handoff, {"spacing", "storeID", "start", "end", "rows", "preview"},
+           {"sequenceSHA256", "maxFeedDelayNanos"})
     view = presentation_receipt(read_bounded(presentation, WIRE_LIMIT + 32))
     linkage = verify_linkage(records, handoff, handoff_bytes, view)
     review = records.get("REVIEW")
@@ -976,13 +978,26 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
             0 <= originals <= rows and indexed == len(saved) and covered == limit, "replay_completion")
     delay = records["DELAY_NS"][0]
     require(re.fullmatch(r"[0-9]{1,20}", delay) is not None, "replay_delay")
+    logged_delay_ns = int(delay)
+    require(logged_delay_ns <= 2**64 - 1, "replay_delay")
+    feed_delay_ns = None
+    if "maxFeedDelayNanos" in handoff:
+        require(linkage == "verified", "feed_delay_linkage_required")
+        feed_delay_ns = handoff["maxFeedDelayNanos"]
+        require(type(feed_delay_ns) is int and 0 <= feed_delay_ns <= 2**64 - 1, "replay_delay")
+        require(feed_delay_ns == logged_delay_ns, "feed_delay_mismatch")
+    timing_exclusion = None
+    if feed_delay_ns is None:
+        timing_exclusion = "missing_bound_feed_delay"
+    elif feed_delay_ns > MAX_FEED_DELAY_NS:
+        timing_exclusion = "feed_delay_exceeds_ceiling"
     metrics = decode_json(records["METRICS"][0].encode("utf-8"))
     require(isinstance(metrics, dict), "replay_metrics")
     submitted = integer(metrics.get("submittedResults"), least=1)
     completed = integer(metrics.get("inferenceCompleted"), least=submitted)
     integer(metrics.get("inferenceStarted"), least=completed)
     growth = set()
-    observations = [] if linkage == "verified" else None
+    observations = [] if timing_exclusion is None else None
     live, final = reconstruct_live([wire(payload) for payload in records["PUBLIC"]], limit,
                                    growth=growth, observations=observations)
     recordings, saved_rows, clock = validate_recordings(handoff["rows"], saved, limit)
@@ -1006,6 +1021,13 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
         "reference_words": len(reference),
         "layers": scores,
     }
+    if linkage == "verified":
+        report["controller_preview_timing_eligibility"] = {
+            "max_feed_delay_ns": feed_delay_ns,
+            "max_allowed_feed_delay_ns": MAX_FEED_DELAY_NS,
+            "eligible": timing_exclusion is None,
+            "reason": timing_exclusion,
+        }
     if observations is not None:
         report["controller_preview_timing"] = preview_timing(clips[spacing], observations)
     if review:
