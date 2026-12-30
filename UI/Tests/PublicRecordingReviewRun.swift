@@ -9,6 +9,7 @@ import Storage
 /// Runs the normal automatic workers against the private public-speech replay store.
 enum PublicRecordingReviewRun {
     static func run(root: URL, db: DatabaseManager, queries: AudioTranscriptionQueries,
+                    lineage: ConversationAudioLineage,
                     markers: TimelineMarkerService, media: MarkerAudioMediaService, output: AudioPrivacyOutput,
                     start: Date, end: Date, small: URL, turbo: URL,
                     observe: @escaping @Sendable (String) async throws -> Void) async throws {
@@ -27,7 +28,7 @@ enum PublicRecordingReviewRun {
         let storeID = try await db.activityStoreID()
         let writer = AudioSegmentWriter(storageRoot: root)
         let pendingReader = LiveAudioContextReader(database: db)
-        let reviewReader = LiveAudioContextReader(database: db)
+        let reviewReader = LiveAudioContextReader(database: db, conversationLineage: lineage)
         let clock = QuietGrantClock()
         let scheduler = ConsumableBackgroundGrant()
         let governor = BackgroundProcessingGovernor(scheduler: scheduler, monotonicNow: { clock.now })

@@ -270,7 +270,7 @@ final class PublicStreamReplayTests: XCTestCase {
                 let review = await PublicReviewReading(interval: interval, store: storeID, sequence: sequenceSHA256,
                     queries: queries, lineage: lineage, originals: rows, markers: markers, media: media)
                 try await review.observe("draft")
-                try await PublicRecordingReviewRun.run(root: root, db: db, queries: queries,
+                try await PublicRecordingReviewRun.run(root: root, db: db, queries: queries, lineage: lineage,
                     markers: markers, media: media, output: output, start: interval.start, end: interval.end,
                     small: small, turbo: turbo) { stage in
                         try await review.observe(stage)
