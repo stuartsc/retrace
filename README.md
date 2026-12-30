@@ -12,7 +12,7 @@ Words appear as speech is recognised. Better wording and speaker labels update t
 Scroll back to older speech, play the original audio for a saved passage, or use **Return to live**.
 Recording status and transcription progress are available in **Details**. [See the conversation at two widths and across a quiet stretch](docs/fixtures/release-validation/2612.30.13/README.md)
 
-**30 December 2026 · Recorder candidate `2612.30.13`.** The last verified laptop installation was `2612.29.1`. The candidate gives recent speech another chance when a draft arrives late. It checks the original audio and keeps the earlier words if a proposed correction lacks support. A completed review can leave the text unchanged. [Test results and limits](docs/fixtures/release-validation/2612.30.13/README.md#release-checks) · [Engineering journal](docs/transcription-handoff-20261229.md) · [Run the read-only checks](scripts/product_quality/README.md)
+**30 December 2026 · Recorder candidate `2612.30.15`.** The last verified laptop installation was `2612.29.1`. This candidate gives recent speech another chance when a draft arrives late, even after hours of blank entries. It checks the original audio and keeps the earlier words if a proposed correction lacks support. A completed review can leave the text unchanged. [What the tests show](docs/fixtures/release-validation/2612.30.15/README.md) · [Engineering journal](docs/transcription-handoff-20261229.md) · [Run the read-only checks](scripts/product_quality/README.md)
 
 [Follow one sentence from live speech to a corrected transcript](docs/retrace-transcription.html) · [View the one-page illustrated guide (PDF)](docs/retrace-transcription.pdf)
 
