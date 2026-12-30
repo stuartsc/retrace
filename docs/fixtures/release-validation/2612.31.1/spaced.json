@@ -1,0 +1,50 @@
+{
+  "spacing": "room",
+  "receipt_linkage": "verified",
+  "reference_words": 218,
+  "layers": {
+    "live": {
+      "candidate_words": 221,
+      "matching_words": 199,
+      "substitutions": 18,
+      "deletions": 1,
+      "insertions": 4,
+      "errors": 23,
+      "word_error_rate": 0.10550458715596331
+    },
+    "raw_saved": {
+      "candidate_words": 250,
+      "matching_words": 199,
+      "substitutions": 18,
+      "deletions": 1,
+      "insertions": 33,
+      "errors": 52,
+      "word_error_rate": 0.23853211009174313,
+      "correct_live_words_lost": 0
+    },
+    "history": {
+      "candidate_words": 221,
+      "matching_words": 199,
+      "substitutions": 18,
+      "deletions": 1,
+      "insertions": 4,
+      "errors": 23,
+      "word_error_rate": 0.10550458715596331,
+      "correct_live_words_lost": 0,
+      "visible_earlier_draft_endings": 1,
+      "hidden_earlier_draft_endings": 0
+    },
+    "live_and_history": {
+      "candidate_words": 221,
+      "matching_words": 199,
+      "substitutions": 18,
+      "deletions": 1,
+      "insertions": 4,
+      "errors": 23,
+      "word_error_rate": 0.10550458715596331,
+      "correct_live_words_lost": 0,
+      "visible_earlier_draft_endings": 1,
+      "hidden_earlier_draft_endings": 0
+    }
+  }
+}
