@@ -78,6 +78,148 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         try await checkReviews(localDraft: true)
     }
 
+    func testContextSubstitutionAfterRejectedQualityReviewOnFullRecording() async throws {
+        try await checkContextSubstitution(retainedExcerpt: false)
+    }
+
+    func testContextSubstitutionAfterRejectedQualityReviewOnTimedExcerpt() async throws {
+        try await checkContextSubstitution(retainedExcerpt: true)
+    }
+
+    func testContextSubstitutionKeepsExcerptWhenOneWordLacksTiming() async throws {
+        try await checkContextSubstitution(retainedExcerpt: true, missingFinalTiming: true)
+    }
+
+    private func checkContextSubstitution(retainedExcerpt: Bool, missingFinalTiming: Bool = false) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("context-substitution-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let database = DatabaseManager(databasePath: root.appendingPathComponent("private.sqlite").path)
+        do {
+            try await exerciseContextSubstitution(database: database, root: root, retainedExcerpt: retainedExcerpt,
+                missingFinalTiming: missingFinalTiming)
+            try await database.close()
+            try FileManager.default.removeItem(at: root)
+        } catch {
+            try? await database.close()
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
+    private func exerciseContextSubstitution(database: DatabaseManager, root: URL, retainedExcerpt: Bool,
+                                             missingFinalTiming: Bool) async throws {
+        try await database.initialize()
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let end = start.addingTimeInterval(4)
+        let source: AudioSource = .microphone
+        let original = "We left the velvet jacket inside the cupboard."
+        let regressive = "We never left the velvet jacket inside the cupboard."
+        let corrected = "We left the yellow jacket inside the cupboard."
+        let neighbour = "The shipping committee has finished its quarterly agenda."
+        let saved = try await writer.writeFullBatch(audioData: Self.signal(frames: 64_000, frequency: 0.17),
+            timestamp: start, source: source)
+        let path = saved.filePath
+        let file = root.appendingPathComponent(path)
+        let bytes = try Data(contentsOf: file)
+        let decoded = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: 64_000)
+        let manifest = AudioMediaManifest(nativeStoreID: try await database.activityStoreID(), source: source,
+            relativePath: path, sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+            frameCount: 64_000, sourceRanges: [])
+        let reader = AudioRefinementMediaReader { requestedPath, requestedSource in
+            guard requestedPath == path, requestedSource == source else { throw CocoaError(.fileReadNoSuchFile) }
+            return (manifest, try Data(contentsOf: file))
+        }
+
+        let firstID: Int64
+        if retainedExcerpt {
+            firstID = try await queries.insertRawBatch(startTime: start, endTime: end, source: source,
+                audioPath: path, audioSize: saved.fileSize)
+            try await queries.updateBatchOutcome(id: firstID, text: original, transcriptStatus: "needs_review",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+        } else {
+            firstID = try await queries.insertTranscription(sessionID: nil, text: original, startTime: start,
+                endTime: end, source: source, confidence: nil, words: [], audioPath: path, transcriptionPass: 1,
+                batchAudioPath: path)
+        }
+        let firstInput = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+        XCTAssertEqual(firstInput?.isRetainedWindowedExcerpt, retainedExcerpt)
+
+        let qualityModel = RetainedDraftReviewModel(text: regressive, timed: true)
+        let quality = AudioRefinementManager(transcriptionService: qualityModel, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: reader)
+        let second = await quality.processAllPendingRefinements(maxBatches: 1, recentSince: start)
+        XCTAssertEqual(second.attemptedCount, 1)
+        XCTAssertEqual(second.keptCount, 1)
+        XCTAssertEqual(second.refinedCount, 0)
+        XCTAssertEqual(second.failedCount, 0)
+        let qualityCalls = await qualityModel.calls
+        XCTAssertEqual(qualityCalls.map(\.prompt), [nil])
+        XCTAssertEqual(qualityCalls.map(\.pcm), [decoded.data])
+        let afterSecond = try await queries.searchTranscriptions(query: "velvet")
+        let rejected = try await queries.searchTranscriptions(query: "never")
+        let pass2 = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 2)
+        XCTAssertTrue(rejected.isEmpty)
+        XCTAssertNil(pass2)
+        XCTAssertEqual(afterSecond.map(\.id), [firstID])
+        let kept = try XCTUnwrap(afterSecond.first)
+        XCTAssertEqual(kept.text, original)
+        XCTAssertEqual(kept.transcriptionPass, 1)
+        let qualityFlags = [AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested]
+        let firstFlags = retainedExcerpt ? [AudioPreparationMetadata.reviewedWindowedExcerpt] + qualityFlags : qualityFlags
+        XCTAssertEqual(kept.qualityFlags, firstFlags.joined(separator: ","))
+
+        try await saveNeighbour(neighbour, source: source, start: start.addingTimeInterval(-10), writer: writer,
+            queries: queries)
+        let contextModel = RetainedDraftReviewModel(text: corrected, timed: true, missingFinalTiming: missingFinalTiming)
+        let context = AudioContextualRefinementManager(transcriptionService: contextModel, transcriptionQueries: queries,
+            audioWriter: writer, storageRoot: root, mediaReader: reader)
+        let third = await context.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: start)
+        XCTAssertEqual(third.attemptedCount, 1)
+        XCTAssertEqual(third.failedCount, 0)
+        let contextCalls = await contextModel.calls
+        XCTAssertEqual(contextCalls.map(\.prompt), [neighbour])
+        XCTAssertEqual(contextCalls.map(\.pcm), [decoded.data])
+
+        let newSearch = try await queries.searchTranscriptions(query: "yellow")
+        let oldSearch = try await queries.searchTranscriptions(query: "velvet")
+        let retainedRow = try await queries.getRetainedFirstPassEntry(id: firstID)
+        let retained = try XCTUnwrap(retainedRow)
+        XCTAssertEqual(retained.text, original)
+        XCTAssertEqual(retained.source, source)
+        XCTAssertEqual(retained.audioPath, path)
+        XCTAssertEqual(retained.batchAudioPath, retainedExcerpt ? nil : path)
+        XCTAssertEqual(retained.startTime, start)
+        XCTAssertEqual(retained.endTime, end)
+        let timeline = try await queries.getTranscriptions(from: start, to: end)
+        if missingFinalTiming {
+            XCTAssertEqual(third.keptCount, 1)
+            XCTAssertEqual(third.refinedCount, 0)
+            XCTAssertTrue(newSearch.isEmpty)
+            XCTAssertEqual(oldSearch, [retained])
+            XCTAssertEqual(timeline, [retained])
+            XCTAssertEqual(retained.transcriptStatus, kept.transcriptStatus)
+            XCTAssertEqual(retained.qualityFlags, (firstFlags + [AudioPreparationMetadata.contextReview]).joined(separator: ","))
+        } else {
+            XCTAssertEqual(third.refinedCount, 1)
+            XCTAssertEqual(third.totalSentences, 1)
+            XCTAssertTrue(oldSearch.isEmpty)
+            XCTAssertEqual(newSearch.map(\.text), [corrected])
+            XCTAssertEqual(timeline, newSearch)
+            let latest = try XCTUnwrap(newSearch.first)
+            XCTAssertEqual(latest.transcriptionPass, 3)
+            XCTAssertEqual(latest.source, source)
+            XCTAssertEqual(latest.audioPath, path)
+            XCTAssertEqual(latest.batchAudioPath, path)
+            XCTAssertEqual(latest.startTime, start)
+            XCTAssertEqual(latest.endTime.timeIntervalSince(start), 2.34, accuracy: 0.001)
+            XCTAssertEqual(retained, kept)
+        }
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
     private func checkReviews(localDraft: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("retained-draft-review-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -238,9 +380,14 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
 private actor RetainedDraftReviewModel: TranscriptionProtocol {
     let text: String
     let timed: Bool
+    let missingFinalTiming: Bool
     private(set) var calls: [(pcm: Data, prompt: String?)] = []
 
-    init(text: String, timed: Bool = false) { self.text = text; self.timed = timed }
+    init(text: String, timed: Bool = false, missingFinalTiming: Bool = false) {
+        self.text = text
+        self.timed = timed
+        self.missingFinalTiming = missingFinalTiming
+    }
     func initialize() async throws {}
     func cleanup() async {}
     func transcribe(_ audioData: Data) async throws -> TranscriptionResult { .init(text: text) }
@@ -253,8 +400,9 @@ private actor RetainedDraftReviewModel: TranscriptionProtocol {
                 TranscriptionWord(word: String(word), start: Double(index) * 0.3,
                                   end: Double(index) * 0.3 + 0.24, confidence: 0.97)
             }
-            return .init(text: text, words: words, language: "en", duration: Double(audioData.count) / 32_000,
-                         wordTimingCoverage: .complete)
+            let timedWords = missingFinalTiming ? Array(words.dropLast()) : words
+            return .init(text: text, words: timedWords, language: "en", duration: Double(audioData.count) / 32_000,
+                         wordTimingCoverage: TranscriptionWordTimingCoverage.comparing(text, with: timedWords))
         }
         let words = text.split(separator: " ").map { TranscriptionWord(word: String($0), start: 0.1, end: 0.35, confidence: 0.95) }
         // Lexical confidence supports the correction, while partial timing keeps one recording-level row.
