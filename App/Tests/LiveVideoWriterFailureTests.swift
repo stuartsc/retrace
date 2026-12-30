@@ -114,11 +114,17 @@ final class LiveVideoWriterFailureTests: XCTestCase {
 
     /// A record that cannot be written or cut off again ends in the same `fileWriteFailed`.
     func testAWriterThatCannotStoreAPictureIsSetAsideAndRecoveredInFull() async throws {
-        try await capture(pictures: 5) { [self] next in
-            guard next == 2 || next == 3 else { return }
-            let frames = self.walRoot.appendingPathComponent(try XCTUnwrap(self.recoveryFolders().first)).appendingPathComponent("frames.bin")
-            let aside = frames.appendingPathExtension("aside")
-            try FileManager.default.moveItem(at: next == 2 ? frames : aside, to: next == 2 ? aside : frames)
+        let wal = await services.storage.getWALManager()
+        let fault = MissingRecoveryFile()
+        try await capture(pictures: 5) { next in
+            if next == 2 {
+                let sessions = try await wal.listActiveSessions()
+                guard sessions.count == 1, let session = sessions.first, session.metadata.frameCount == 2 else {
+                    return XCTFail("The first two pictures must be in one recovery file before moving it aside")
+                }
+                try await fault.moveAside(session.framesURL)
+            }
+            if next == 3 { try await fault.restore() }
         }
         let rows = try await database.frameRows()
         XCTAssertEqual(rows.map(\.index), [0, 1, 0, 1])
@@ -126,6 +132,33 @@ final class LiveVideoWriterFailureTests: XCTestCase {
         let unfinished = try await database.getAllUnfinalisedVideos()
         XCTAssertEqual(unfinished.map(\.id), [rows.first?.video], "a video that needs recovery is not finished")
         try await assertRecovered(pictures: 2, rows: 4)
+    }
+
+    func testRestoringTheMissingRecoveryFileKeepsOtherFilesIntact() async throws {
+        let wal = await services.storage.getWALManager()
+        let original = try await wal.createSession(videoID: VideoSegmentID(value: 1)).framesURL
+        let originalBytes = Data([1])
+        try originalBytes.write(to: original)
+        let fault = MissingRecoveryFile()
+        try await fault.moveAside(original)
+
+        let decoy = try await wal.createSession(videoID: VideoSegmentID(value: 2)).framesURL
+        let decoyBytes = Data([2])
+        try decoyBytes.write(to: decoy)
+        let recreatedBytes = Data([3])
+        try recreatedBytes.write(to: original)
+
+        do {
+            try await fault.restore()
+            XCTFail("Restoring must fail while a recreated file occupies the original path")
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {}
+        XCTAssertEqual(try Data(contentsOf: original), recreatedBytes)
+
+        try FileManager.default.removeItem(at: original)
+        try await fault.restore()
+        XCTAssertEqual(try Data(contentsOf: original), originalBytes)
+        XCTAssertEqual(try Data(contentsOf: decoy), decoyBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.appendingPathExtension("aside").path))
     }
 
     func testAPictureTheEncoderRefusesIsRecoveredAndTheNextOneStartsANewVideo() async throws {
@@ -312,6 +345,21 @@ final class LiveVideoWriterFailureTests: XCTestCase {
     private actor Counter {
         private var next = 0
         func take() -> Int { defer { next += 1 }; return next }
+    }
+
+    private actor MissingRecoveryFile {
+        private var original: URL?
+
+        func moveAside(_ frames: URL) throws {
+            try FileManager.default.moveItem(at: frames, to: frames.appendingPathExtension("aside"))
+            original = frames
+        }
+
+        func restore() throws {
+            guard let original else { return }
+            try FileManager.default.moveItem(at: original.appendingPathExtension("aside"), to: original)
+            self.original = nil
+        }
     }
 
     /// Makes the encoder wait, as a busy one does, until the recording is stopped.
