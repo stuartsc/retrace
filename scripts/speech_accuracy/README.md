@@ -186,3 +186,47 @@ python3 -B scripts/speech_accuracy/saved_sentences.py --inventory "$ref/holdout.
   --results "$run/results.json" --log "$log"
 PYTHONPATH=scripts python3 -B -m unittest discover -s scripts/speech_accuracy -p 'test_*.py'
 ```
+
+### What happened to the saved preview?
+
+The ordinary replay starts at the first full reading. To include the earlier
+preview, start with a fresh private run directory and the same pinned
+`holdout.bin`. Supply `previews.json` there from a separate measured run. It is
+an array in inventory order with exactly 24 objects, each containing only
+`index` (zero based), `samples` (the inventory's original 16 kHz frame count)
+and `text` (one nonempty trimmed line of up to 4,096 UTF-8 bytes). Preserve the
+original measurement log, model and test executable digests. A hash identifies
+the supplied bytes. It cannot establish who generated those words.
+
+For the short reading use the unpadded PCM payload of each record, omitting
+the four-byte little-endian frame count. The December comparison used Tiny
+multilingual with CPU only, one thread, live preview mode, English, no prompt
+and no word timings. Each sentence supplies one enclosing window. The replay
+assumes that review is available. It publishes those words through the
+production excerpt ledger against the original PCM starting at frame 6,400
+of the 15-second recording. The first full reader then reopens the verified
+AAC. The ordinary replay can read raw PCM, so reuse only answers bound to the
+same request and audio hash.
+
+Set `RETRACE_RECORDED_PREVIEW_SHA256` to the independently recorded SHA-256 of
+`previews.json`. Export it before running the function above, replacing the
+XCTest selector with
+`RetraceTests.RecordedSentenceReplayTests/testSavedPreviewThroughAutomaticReview`.
+Follow the same request loop. Require the matching `PREVIEW_INPUT` receipt,
+`SAVED_REPLAY stages=96 awaiting=0` and a matching 96-stage Conversation
+projection. Unset the preview variable before any ordinary replay.
+
+```sh
+python3 -B scripts/speech_accuracy/saved_sentences.py --inventory "$ref/holdout.json" \
+  --results "$run/results.json" --log "$log" \
+  --preview-input "$run/previews.json" --preview-sha256 "$RETRACE_RECORDED_PREVIEW_SHA256"
+```
+
+Stage zero counts supplied words only. Stage one distinguishes a complete
+first save from a retained excerpt. Stages two and three count attempts,
+model calls and changes to the saved wording separately. Compare the
+normalised word changes, errors corrected and correct words lost. An unchanged
+transcript can still have had several model calls. The four snapshots per
+clip measure saved words reaching Conversation. They cannot establish
+latency, actual screen paint, recognition under load or performance on a
+continuous stream of microphone input.

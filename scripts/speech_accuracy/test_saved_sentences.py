@@ -14,6 +14,7 @@ from speech_accuracy import saved_sentences as saved
 
 
 EXIT_LINE = "RETRACE_XCTEST_EXIT status=0"
+INVENTORY = Path(saved.__file__).with_name("saved_sentence_sources.json")
 
 
 class SavedSentencesTests(unittest.TestCase):
@@ -26,6 +27,21 @@ class SavedSentencesTests(unittest.TestCase):
             }
             for index in range(saved.CLIPS) for stage in saved.STAGES
         ]
+
+    def preview_rows(self):
+        return [
+            {"index": index, "samples": row[4], "text": "No more"}
+            for index, row in enumerate(saved.load_inventory(INVENTORY))
+        ]
+
+    def preview_results(self, preview):
+        rows = []
+        for entry in preview:
+            index = entry["index"]
+            first, quality, context = self.rows[index * 3:index * 3 + 3]
+            rows.extend([first | dict.fromkeys(saved.COUNTS, 0) | {"stage": 0, "words": entry["text"]},
+                         first.copy(), quality.copy(), context.copy()])
+        return rows
 
     def test_report_tracks_lexical_changes_and_genuine_losses(self):
         self.rows[1].update(words="No more please", attempts=1, refined=1, modelCalls=1)
@@ -96,10 +112,11 @@ class SavedSentencesTests(unittest.TestCase):
             with self.assertRaisesRegex(saved.InputError, "regular_file"):
                 saved.read_bounded(path, 100)
 
-    def replay_log(self, results):
+    def replay_log(self, results, preview_sha256=None):
         start = "2026-12-30 04:12:29.490"
         end = "2026-12-30 04:12:30.512"
-        case = "-[RetraceTests.RecordedSentenceReplayTests testOrdinarySavedSentenceThroughAutomaticReview]"
+        case = saved.PREVIEW_CASE if preview_sha256 is not None else saved.REPLAY_CASE
+        stages = 96 if preview_sha256 is not None else 72
         suites = ("Selected tests", "RetracePackageTests.xctest", "RecordedSentenceReplayTests")
         summary = "\t Executed 1 test, with 0 failures (0 unexpected) in 1.022 (1.022) seconds"
         return [
@@ -108,8 +125,9 @@ class SavedSentencesTests(unittest.TestCase):
             "Local diagnostic with private words.",
             f"Test Case '{case}' passed (1.022 seconds).",
             *(line for suite in reversed(suites) for line in (f"Test Suite '{suite}' passed at {end}.", summary)),
-            "SAVED_REPLAY stages=72 awaiting=0",
-            f"CONVERSATION_PROJECTION stages=72 sha256={hashlib.sha256(results).hexdigest()}",
+            *([f"PREVIEW_INPUT clips=24 sha256={preview_sha256}"] if preview_sha256 is not None else []),
+            f"SAVED_REPLAY stages={stages} awaiting=0",
+            f"CONVERSATION_PROJECTION stages={stages} sha256={hashlib.sha256(results).hexdigest()}",
         ]
 
     def complete_log(self, lines, newline="\n"):
@@ -250,6 +268,165 @@ class SavedSentencesTests(unittest.TestCase):
         ):
             with self.subTest(change=change), self.assertRaises(saved.InputError):
                 saved.validate_results([self.rows[0] | change, *self.rows[1:]])
+
+    def test_preview_input_binds_exact_bytes_clean_sample_counts_and_text(self):
+        rows = self.preview_rows()
+        rows[-1]["text"] = "Café " + "é" * 2045
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "preview.json"
+
+            def write_preview(candidate):
+                raw = json.dumps(candidate, ensure_ascii=True).encode()
+                path.write_bytes(raw)
+                return hashlib.sha256(raw).hexdigest()
+
+            digest = write_preview(rows)
+            self.assertEqual(saved.load_preview(path, digest, INVENTORY), [row["text"] for row in rows])
+            for expected, error in ((digest.upper(), "preview_expected_digest"), ("0" * 64, "preview_input_digest")):
+                with self.subTest(expected=expected), self.assertRaisesRegex(saved.InputError, error):
+                    saved.load_preview(path, expected, INVENTORY)
+
+            changes = (
+                ({"index": False}, "preview_position"), ({"index": 1}, "preview_position"),
+                ({"samples": rows[1]["samples"]}, "preview_samples"), ({"samples": 80_001}, "preview_samples"),
+                ({"samples": float(rows[0]["samples"])}, "preview_samples"), ({"samples": True}, "preview_samples"),
+                ({"unexpected": 1}, "preview_fields"),
+                *(({"text": text}, "preview_text") for text in (
+                    "", " ", " No", "No ", "No\nmore", "No\rmore", "No\u2028more", "No\0more", "\ud800", "é" * 2049,
+                )),
+            )
+            for change, error in changes:
+                expected = write_preview([rows[0] | change, *rows[1:]])
+                with self.subTest(change=change), self.assertRaisesRegex(saved.InputError, error):
+                    saved.load_preview(path, expected, INVENTORY)
+            for changed, error in ((rows[1:], "preview_count"), ([rows[1], rows[0], *rows[2:]], "preview_position")):
+                expected = write_preview(changed)
+                with self.assertRaisesRegex(saved.InputError, error):
+                    saved.load_preview(path, expected, INVENTORY)
+
+    def test_preview_grid_requires_exact_controlled_words_and_same_aac(self):
+        inputs = self.preview_rows()
+        preview = [entry["text"] for entry in inputs]
+        rows = self.preview_results(inputs)
+        self.assertEqual(len(saved.validate_results(rows, preview=preview)), 96)
+        with self.assertRaisesRegex(saved.InputError, "result_count"):
+            saved.validate_results(rows)
+        with self.assertRaisesRegex(saved.InputError, "result_count"):
+            saved.validate_results(self.rows, preview=preview)
+        failures = (
+            ([rows[1], rows[0], *rows[2:]], "result_order"),
+            ([rows[0], rows[0], *rows[2:]], "result_duplicate"),
+            ([rows[0] | {"words": "NO MORE"}, *rows[1:]], "preview_projection"),
+            ([rows[0] | {"modelCalls": 1}, *rows[1:]], "preview_counters"),
+            ([rows[0] | {"aacSHA256": "f" * 64}, *rows[1:]], "result_audio_changed"),
+            ([rows[0], rows[1] | {"kept": 0, "skipped": 1}, *rows[2:]], "preview_not_preserved"),
+        )
+        for changed, error in failures:
+            with self.subTest(error=error), self.assertRaisesRegex(saved.InputError, error):
+                saved.validate_results(changed, preview=preview)
+
+    def test_preview_later_reviews_must_explain_word_changes(self):
+        inputs = self.preview_rows()
+        preview = [entry["text"] for entry in inputs]
+        for stage in (2, 3):
+            for outcome, calls, error in (("kept", 1, "kept_words_changed"),
+                                          ("skipped", 0, "skipped_words_added"),
+                                          ("refined", 0, "missing_refinement_call")):
+                rows = self.preview_results(inputs)
+                for row in rows[stage:4]:
+                    row["words"] = "Changed in review"
+                rows[stage].update(attempts=1, modelCalls=calls, **{outcome: 1})
+                with self.subTest(stage=stage, outcome=outcome), self.assertRaisesRegex(saved.InputError, error):
+                    saved.validate_results(rows, preview=preview)
+            rows = self.preview_results(inputs)
+            for row in rows[stage:4]:
+                row["words"] = ""
+            rows[stage].update(attempts=1, skipped=1)
+            self.assertEqual(saved.validate_results(rows, preview=preview)[0, stage]["words"], "")
+
+    def test_preview_report_distinguishes_words_changed_from_model_calls(self):
+        inputs = self.preview_rows()
+        rows = self.preview_results(inputs)
+        # One full reading has the same normalised text as the preview.
+        for offset in (1, 5):
+            for row in rows[offset:offset + 3]:
+                row["words"] = "No more" if offset == 1 else "NO, MORE."
+        rows[1].update(kept=0, skipped=1)
+        rows[6].update(words="Go home", attempts=1, refined=1, modelCalls=1)
+        rows[7].update(words="Go home")
+        refs = [saved.tokens("No, no more.")] * saved.CLIPS
+        result = saved.report(refs, saved.validate_results(rows, preview=[entry["text"] for entry in inputs]))
+        stages, pairs = result["stages"], result["comparisons"]
+        self.assertEqual(stages[0]["source"], "controlled previously measured preview")
+        self.assertEqual(stages[0]["clips_with_inference"], 0)
+        self.assertEqual(stages[0]["counters"], dict.fromkeys(saved.COUNTS, 0))
+        self.assertNotIn("not_selected", stages[0])
+        self.assertEqual(stages[1]["clips_with_inference"], 24)
+        self.assertEqual(stages[1]["counters"]["kept"], 23)
+        self.assertEqual(pairs["0_to_1"]["clips_with_word_changes"], 22)
+        self.assertEqual(pairs["0_to_2"]["clips_with_word_changes"], 23)
+        self.assertEqual(pairs["0_to_3"]["clips_with_word_changes"], 23)
+        self.assertEqual(pairs["1_to_2"]["clips_with_word_changes"], 1)
+        self.assertEqual(pairs["2_to_3"]["clips_with_word_changes"], 0)
+        self.assertNotIn("No more", json.dumps(result))
+
+    def test_preview_log_requires_exact_test_and_one_ordered_input_receipt(self):
+        raw = json.dumps(self.preview_results(self.preview_rows())).encode()
+        results_sha = hashlib.sha256(raw).hexdigest()
+        preview_sha = "a" * 64
+        lines = self.replay_log(raw, preview_sha)
+        receipt = saved.validate_replay_log(self.complete_log(lines), results_sha, preview_sha256=preview_sha)
+        self.assertEqual(receipt, {"xctest_passed": True, "stages": 96, "awaiting": 0,
+                                   "preview_input_sha256": preview_sha})
+        failures = (
+            (self.replay_log(raw), "replay_xctest"),
+            (lines[:-3] + lines[-2:], "replay_preview_order"),
+            (lines + [lines[-3]], "replay_preview_order"),
+            (lines[:-3] + [lines[-2], lines[-3], lines[-1]], "replay_preview_order"),
+            (lines[:-3] + [lines[-3], lines[-1], lines[-2]], "replay_preview_order"),
+            (lines[:-3] + [lines[-3].replace("clips=24", "clips=23"), *lines[-2:]], "replay_preview_digest"),
+            (lines[:-3] + [lines[-3].replace(preview_sha, "b" * 64), *lines[-2:]], "replay_preview_digest"),
+            (lines[:-2] + [lines[-2].replace("stages=96", "stages=72"), lines[-1]], "replay_completion"),
+        )
+        for changed, error in failures:
+            with self.subTest(error=error), self.assertRaisesRegex(saved.InputError, error):
+                saved.validate_replay_log(self.complete_log(changed), results_sha, preview_sha256=preview_sha)
+        with self.assertRaisesRegex(saved.InputError, "unexpected_preview"):
+            saved.validate_replay_log(self.complete_log([*self.replay_log(raw), lines[-3]]), results_sha)
+
+    def test_preview_cli_requires_both_options_and_emits_no_transcripts(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            inputs = self.preview_rows()
+            preview = folder / "preview.json"
+            preview_bytes = json.dumps(inputs).encode()
+            preview.write_bytes(preview_bytes)
+            digest = hashlib.sha256(preview_bytes).hexdigest()
+            results = folder / "results.json"
+            result_bytes = json.dumps(self.preview_results(inputs)).encode()
+            results.write_bytes(result_bytes)
+            log = folder / "direct.log"
+            log.write_bytes(self.complete_log(self.replay_log(result_bytes, digest)))
+            args = ["score", "--inventory", str(INVENTORY), "--results", str(results), "--log", str(log)]
+            kwargs = ["--preview-input", str(preview), "--preview-sha256", digest]
+            for fragment in (kwargs[:2], kwargs[2:]):
+                output, errors = io.StringIO(), io.StringIO()
+                with patch.object(saved.sys, "argv", args + fragment), redirect_stdout(output), redirect_stderr(errors):
+                    with self.assertRaises(SystemExit) as cm:
+                        saved.main()
+                self.assertEqual(cm.exception.code, 2)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(errors.getvalue(), "Saved-sentence report rejected (preview_options).\n")
+
+            output = io.StringIO()
+            references = [saved.tokens("No, no more.")] * saved.CLIPS
+            with patch.object(saved.sys, "argv", args + kwargs), redirect_stdout(output):
+                with patch.object(saved, "load_references", return_value=references):
+                    saved.main()
+            self.assertEqual(json.loads(output.getvalue())["replay_receipt"]["preview_input_sha256"], digest)
+            self.assertNotIn("No more", output.getvalue())
+            self.assertNotIn("Local diagnostic", output.getvalue())
+            self.assertNotIn(str(folder), output.getvalue())
 
     def test_duplicate_json_fields(self):
         with self.assertRaises(saved.InputError):

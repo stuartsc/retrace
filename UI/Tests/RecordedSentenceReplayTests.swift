@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLCipher
 import Shared
@@ -31,8 +32,63 @@ final class RecordedSentenceReplayTests: XCTestCase {
         }
     }
 
+    func testSavedPreviewThroughAutomaticReview() async throws {
+        try await RecordedPassRun.forEachRecording(withPreview: true) { job in
+            try await self.replay(job)
+        }
+    }
+
+    func testRecordedPreviewRequiresItsOwnDigestAndOneBoundedInputPerClip() throws {
+        func input(_ index: Int = 0, _ samples: Int = 60_000, _ text: String = "A saved sentence.") throws -> Data {
+            let rows: [[String: Any]] = (0..<24).map { ordinal in
+                ["index": ordinal == 0 ? index : ordinal, "samples": samples, "text": text]
+            }
+            return try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
+        }
+        func pin(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let clean = try input()
+        let rows = try RecordedPassRun.Preview.decode(clean, matching: pin(clean))
+        XCTAssertEqual(rows.map(\.index), Array(0..<24))
+        let changed = try input(0, 60_000, "Something else.")
+        XCTAssertThrowsError(try RecordedPassRun.Preview.decode(changed, matching: pin(clean)))
+        for invalid in try [input(1), input(0, 0), input(0, 80_001), input(0, 3, " "),
+                            input(0, 3, "Two\nlines"), input(0, 3, String(repeating: "é", count: 2049))] {
+            XCTAssertThrowsError(try RecordedPassRun.Preview.decode(invalid, matching: pin(invalid)))
+        }
+    }
+
+    private func publishPreview(_ preview: RecordedPassRun.Preview, pcm: Data, rawID: Int64,
+                                manifest: AudioMediaManifest, queries: AudioTranscriptionQueries) async throws {
+        let proof = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: rawID, relativePath: manifest.relativePath,
+            encodedSHA256: manifest.sha256, frameCount: manifest.frameCount, source: manifest.source,
+            sampleRate: manifest.sampleRate, channels: 1, ranges: manifest.sourceRanges, mappingIncomplete: false))
+        let ledger = WindowedRecordingExcerpts(storeID: manifest.nativeStoreID)
+        let identity = proof.range.source
+        // The short decoder received only the clip. The 400 ms of leading
+        // padding and remainder of the AAC belong to the full readings.
+        let start = 6_400
+        let end = start + preview.samples
+        let range = Int64(start)..<Int64(end)
+        let complete = try XCTUnwrap(ledger.submit(identity: identity, samples: range,
+            pcm: pcm.subdata(in: (start * 2)..<(end * 2)), source: manifest.source,
+            lane: NativeMutationFence(), output: nil))
+        complete(.init(source: identity, startSample: range.lowerBound, endSample: range.upperBound,
+                       text: preview.text, tokens: [], isFinal: false))
+        let excerpt = try XCTUnwrap(ledger.take(for: proof, originalPCM: pcm))
+        let pending = try await queries.getOldestUntranscribedBatch()
+        guard let pending, pending.id == rawID, excerpt.sourceWindows == [range],
+              try await queries.publishWindowedExcerpt(excerpt, for: pending, registeredMedia: manifest,
+                                                       mediaIsCurrent: { true }) else { throw IntegrityError.source }
+    }
+
     private func replay(_ job: RecordedPassRun) async throws {
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        // The live excerpt ledger compares the source clock with Date() and
+        // expires old windows. Replay an immediately completed recording,
+        // preserving the original fixed fixture for archived full reads.
+        let start = Date(timeIntervalSince1970: job.preview == nil
+            ? 1_800_000_000 : Date().timeIntervalSince1970.rounded(.down) - 15)
         let frameCount: Int64 = 240_000
         XCTAssertEqual(job.pcm.count, Int(frameCount) * 2)
         var connection: OpaquePointer?
@@ -45,7 +101,8 @@ final class RecordedSentenceReplayTests: XCTestCase {
         let db = try XCTUnwrap(connection)
         XCTAssertEqual(sqlite3_exec(db, "PRAGMA foreign_keys=ON", nil, nil, nil), SQLITE_OK)
         try await MigrationRunner(db: db).runMigrations()
-        let queries = AudioTranscriptionQueries(db: db)
+        let lineage = ConversationAudioLineage()
+        let queries = AudioTranscriptionQueries(db: db, conversationLineage: lineage)
         let writer = AudioSegmentWriter(storageRoot: job.root)
         let encoded = try await writer.writeFullBatch(audioData: job.pcm, timestamp: start, source: .microphone)
         let path = encoded.filePath
@@ -54,7 +111,7 @@ final class RecordedSentenceReplayTests: XCTestCase {
         let end = start.addingTimeInterval(15)
         let rawID = try await queries.insertRawBatch(startTime: start, endTime: end, source: .microphone,
             audioPath: path, audioSize: encoded.fileSize)
-        let storeID = UUID()
+        let storeID = try RecallSQL.nativeStore(db)
         let markers = TimelineMarkerService(storageRoot: job.root, nativeStoreID: { storeID })
         let media = MarkerAudioMediaService(storageRoot: job.root, markers: markers, nativeStoreID: { storeID })
         let receipt = PersistedAudioBatchReceipt(rawBatchID: rawID, relativePath: path, fileURL: file,
@@ -66,7 +123,9 @@ final class RecordedSentenceReplayTests: XCTestCase {
 
         do {
             let manifest = try await media.register(receipt)
-            let reader = AudioRefinementMediaReader { candidate, source in
+            let privacy = AudioPrivacyOutput()
+            let reader = AudioRefinementMediaReader(agreement: privacy.readingAgreement,
+                privacyPermit: { try privacy.permit() }) { candidate, source in
                 guard candidate == path, source == manifest.source,
                       let registered = try await markers.audioManifest(relativePath: candidate, recordMetrics: false),
                       registered == manifest else { throw AudioRefinementMediaError.changed }
@@ -101,6 +160,20 @@ final class RecordedSentenceReplayTests: XCTestCase {
             let firstGovernor = SingleSavedSentencePermit(released: released)
             let first = AudioProcessingManager(transcriptionService: job.service(1), transcriptionQueries: queries,
                 audioWriter: writer, governor: firstGovernor)
+            if let preview = job.preview {
+                lineage.register(manifest, rawID: rawID)
+                try await publishPreview(preview, pcm: job.pcm, rawID: rawID, manifest: manifest, queries: queries)
+                let snapshot = try await savedRows(after: 1)
+                guard snapshot.rows.count == 1, snapshot.rows.first?.id == rawID,
+                      try await snapshot.record(0, for: job, attempts: 0, kept: 0, refined: 0, skipped: 0,
+                                                failed: 0, deferred: 0) else { throw IntegrityError.unexpectedPage }
+                await first.setWindowedQualityReader(.init(agreement: privacy.readingAgreement,
+                    privacyPermit: { try privacy.permit() }) { batch in
+                    try await WindowedExcerptAudio.readQuality(batch, storeID: storeID, queries: queries,
+                                                               markers: markers, media: media)
+                })
+                await first.setStandaloneExcerptReviewAvailability { true }
+            }
             let input = AsyncStream<CapturedAudio>.makeStream()
             let worker = Task { await first.startProcessing(audioStream: input.stream) }
             await fulfillment(of: [released], timeout: 180)

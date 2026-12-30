@@ -16,13 +16,42 @@ struct RecordedPassRun: Sendable {
     let pcm: Data
     let root: URL
     let earlier: String?
+    let preview: Preview?
 
-    func service(_ stage: Int) -> any TranscriptionProtocol { readers[stage - 1] }
+    // A previously observed short-window answer. Replaying the save is
+    // distinct from timing the recogniser or requesting a new answer.
+    struct Preview: Decodable, Sendable {
+        let index, samples: Int
+        let text: String
+
+        static func decode(_ bytes: Data, matching expected: String) throws -> [Self] {
+            guard digest(bytes) == expected else { throw ReplayError.input }
+            let rows = try JSONDecoder().decode([Self].self, from: bytes)
+            guard rows.count == 24 else { throw ReplayError.input }
+            for (ordinal, row) in rows.enumerated() {
+                guard row.index == ordinal, (1...80_000).contains(row.samples),
+                      (1...4096).contains(row.text.utf8.count),
+                      row.text.trimmingCharacters(in: .whitespacesAndNewlines) == row.text,
+                      !row.text.contains("\0"), row.text.rangeOfCharacter(from: .newlines) == nil
+                else { throw ReplayError.input }
+            }
+            return rows
+        }
+    }
+
+    func service(_ stage: Int) -> any TranscriptionProtocol {
+        precondition((1...3).contains(stage))
+        return readers[stage]
+    }
 
     func record(_ witness: RecordedConversationWitness, aac: Data, attempts: Int,
                 kept: Int, refined: Int, skipped: Int, failed: Int, deferred: Int) async throws -> Bool {
         let stage = witness.stage
-        let reader = readers[stage - 1]
+        guard readers.indices.contains(stage) else { throw ReplayError.missingStage }
+        if stage == 0 {
+            guard let preview, preview.text.utf8.elementsEqual(witness.words.utf8) else { throw ReplayError.input }
+        }
+        let reader = readers[stage]
         if await reader.waiting { return false }
         let result = SavedReading(index: index, stage: stage, words: witness.words, attempts: attempts,
             kept: kept, refined: refined, skipped: skipped, failed: failed, deferred: deferred,
@@ -37,10 +66,24 @@ struct RecordedPassRun: Sendable {
         }.map(\.text).joined(separator: " ")
     }
 
-    static func forEachRecording(_ body: (RecordedPassRun) async throws -> Void) async throws {
+    static func forEachRecording(withPreview: Bool = false,
+                                 _ body: (RecordedPassRun) async throws -> Void) async throws {
         let exchange = try replayDirectory()
         let bytes = try readBounded(exchange.appendingPathComponent("holdout.bin"), limit: 3_235_934)
         guard digest(bytes) == corpus else { throw ReplayError.input }
+        let input = exchange.appendingPathComponent("previews.json")
+        let pin = ProcessInfo.processInfo.environment["RETRACE_RECORDED_PREVIEW_SHA256"]
+        let previews: [Preview]?
+        if withPreview {
+            guard let pin else { throw XCTSkip("Supply the separately pinned public preview fixture") }
+            previews = try Preview.decode(readBounded(input, limit: 196_608), matching: pin)
+            print("PREVIEW_INPUT clips=24 sha256=\(pin)")
+        } else {
+            guard pin == nil, !FileManager.default.fileExists(atPath: input.path) else {
+                throw ReplayError.input
+            }
+            previews = nil
+        }
         var cursor = 0, awaiting = 0
         var saved: [SavedReading] = []
         var pending: [Int: [ReplayRequest]] = [:]
@@ -49,6 +92,7 @@ struct RecordedPassRun: Sendable {
             let frames = bytes.withUnsafeBytes {
                 Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)))
             }
+            if let previews, previews[index].samples != frames { throw ReplayError.input }
             cursor += 4
             // A new clip begins 400 ms into a separate 15 s recording.
             var pcm = Data(count: 12_800)
@@ -59,14 +103,15 @@ struct RecordedPassRun: Sendable {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
             defer { try? FileManager.default.removeItem(at: root) }
-            let readers = (1...3).map { ReplayReader(directory: exchange, index: index, stage: $0) }
+            // Slot zero holds only the projected input. It cannot be a service.
+            let readers = (0...3).map { ReplayReader(directory: exchange, index: index, stage: $0) }
             // No answer key in the prompt. Only an actual earlier first reading
             // by the same public speaker is eligible for this fixture.
             let job = Self(index: index, readers: readers, pcm: pcm, root: root,
-                           earlier: index.isMultiple(of: 12) ? nil : previous)
+                           earlier: index.isMultiple(of: 12) ? nil : previous, preview: previews?[index])
             try await body(job)
             previous = nil
-            for reader in readers {
+            for reader in readers.dropFirst(withPreview ? 0 : 1) {
                 if let request = await reader.pending {
                     pending[request.stage, default: []].append(request)
                     awaiting += 1
@@ -74,7 +119,7 @@ struct RecordedPassRun: Sendable {
                 }
                 guard let row = await reader.saved else { throw ReplayError.missingStage }
                 saved.append(row)
-                if row.stage == 1 && !row.words.isEmpty { previous = row.words }
+                if row.stage == 1, row.kept == 1, !row.words.isEmpty { previous = row.words }
             }
         }
         guard cursor == bytes.count else { throw ReplayError.input }
@@ -88,7 +133,7 @@ struct RecordedPassRun: Sendable {
         }
         guard awaiting == 0 else { throw XCTSkip("Model requests exported. Replay still incomplete.") }
         // A stage can be saved only by consuming its verified Conversation witness.
-        guard saved.count == 72 else { throw ReplayError.missingStage }
+        guard saved.count == (withPreview ? 96 : 72) else { throw ReplayError.missingStage }
         let resultBytes = try JSONEncoder().encode(saved)
         try publish(resultBytes, to: exchange)
         print("CONVERSATION_PROJECTION stages=\(saved.count) sha256=\(digest(resultBytes))")

@@ -21,8 +21,8 @@ enum RecordedConversationProjection {
     }
 
     static func words(_ rows: [AudioTranscription], within interval: DateInterval) throws -> String {
-        // Each replay has ordinary saved microphone sentences from one recording,
-        // with no live previews, speaker turns or cross-recording overlaps.
+        // One recording at a time, including an optional saved excerpt.
+        // There are no in-flight words, speaker turns or cross-recording overlaps.
         let projection = LiveTranscriptProjection.make(recordings: rows, speakers: [], interval: interval)
         guard !projection.truncated else { throw IntegrityError.truncated }
         let feed = LiveTranscriptFeed(items: projection.items)

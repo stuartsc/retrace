@@ -24,12 +24,13 @@ CLIPS = 24
 STAGES = (1, 2, 3)
 COUNTS = ("attempts", "kept", "refined", "skipped", "failed", "deferred", "modelCalls")
 RESULT_FIELDS = {"index", "stage", "words", "aacSHA256", *COUNTS}
+PREVIEW_FIELDS = {"index", "samples", "text"}
 EDITS = ("substitutions", "deletions", "insertions")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REPLAY_LOG_LIMIT = 8 * 1024 * 1024
 REPLAY_CASE = "-[RetraceTests.RecordedSentenceReplayTests testOrdinarySavedSentenceThroughAutomaticReview]"
+PREVIEW_CASE = "-[RetraceTests.RecordedSentenceReplayTests testSavedPreviewThroughAutomaticReview]"
 REPLAY_CLASS = "RecordedSentenceReplayTests"
-REPLAY_STAGES = CLIPS * len(STAGES)
 XCTEST_TIME = r"[0-9]+(?:\.[0-9]+)?"
 XCTEST_STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+"
 XCTEST_SUMMARY = rf"Executed 1 test, with 0 failures \(0 unexpected\) in {XCTEST_TIME} \({XCTEST_TIME}\) seconds"
@@ -49,9 +50,9 @@ def read_bounded(path, limit):
     return data
 
 
-def validate_replay_log(log, results_sha256):
+def validate_replay_log(log, results_sha256, *, preview_sha256=None):
     """Require a single passing Darwin XCTest trace bound to these exact result bytes."""
-    records, replay, projection, exits = [], [], [], []
+    records, previews, replay, projection, exits = [], [], [], [], []
     lines = log.decode("utf-8").removesuffix("\n").split("\n")
     for position, line in enumerate(lines):
         line = line.removesuffix("\r")
@@ -60,10 +61,12 @@ def validate_replay_log(log, results_sha256):
         if stripped.startswith(("Test Suite ", "Test Case ", "Executed ")):
             records.append(stripped)
             require(len(records) <= 11, "replay_xctest")
+        elif stripped.startswith("PREVIEW_INPUT"):
+            previews.append((position, len(records), line))
         elif stripped.startswith("SAVED_REPLAY"):
-            replay.append((len(records), line))
+            replay.append((position, len(records), line))
         elif stripped.startswith("CONVERSATION_PROJECTION"):
-            projection.append((len(records), line))
+            projection.append((position, len(records), line))
         elif stripped.startswith("RETRACE_XCTEST_EXIT"):
             exits.append((position, line))
 
@@ -72,7 +75,7 @@ def validate_replay_log(log, results_sha256):
                           records[1])
     require(bundle is not None, "replay_xctest")
     outer, inner = "Selected tests", re.escape(bundle[1])
-    case = re.escape(REPLAY_CASE)
+    case = re.escape(PREVIEW_CASE if preview_sha256 is not None else REPLAY_CASE)
     expected = (
         *(rf"Test Suite '{suite}' started at {XCTEST_STAMP}\." for suite in (outer, inner, REPLAY_CLASS)),
         rf"Test Case '{case}' started\.",
@@ -83,28 +86,41 @@ def validate_replay_log(log, results_sha256):
     require(all(re.fullmatch(pattern, record) for pattern, record in zip(expected, records)), "replay_xctest")
 
     # Standard output may flush after XCTest prints the final suite summary.
-    require(len(replay) == 1 and replay[0][0] >= 4
-            and replay[0][1] == f"SAVED_REPLAY stages={REPLAY_STAGES} awaiting=0", "replay_completion")
-    require(len(projection) == 1 and projection[0][0] >= 4, "replay_projection")
-    receipt = re.fullmatch(rf"CONVERSATION_PROJECTION stages={REPLAY_STAGES} sha256=({SHA256.pattern})",
-                           projection[0][1])
+    stage_count = CLIPS * (len(STAGES) + (preview_sha256 is not None))
+    require(len(replay) == 1 and replay[0][1] >= 4
+            and replay[0][2] == f"SAVED_REPLAY stages={stage_count} awaiting=0", "replay_completion")
+    require(len(projection) == 1 and projection[0][1] >= 4, "replay_projection")
+    receipt = re.fullmatch(rf"CONVERSATION_PROJECTION stages={stage_count} sha256=({SHA256.pattern})",
+                           projection[0][2])
     require(receipt is not None, "replay_projection")
     require(receipt[1] == results_sha256, "replay_results_digest")
     require(exits == [(len(lines) - 1, "RETRACE_XCTEST_EXIT status=0")], "replay_exit")
-    return {"xctest_passed": True, "stages": REPLAY_STAGES, "awaiting": 0}
+    summary = {"xctest_passed": True, "stages": stage_count, "awaiting": 0}
+    if preview_sha256 is None:
+        require(not previews, "unexpected_preview")
+    else:
+        require(SHA256.fullmatch(preview_sha256) and len(previews) == 1 and previews[0][1] >= 4
+                and previews[0][0] < replay[0][0] < projection[0][0], "replay_preview_order")
+        require(previews[0][2] == f"PREVIEW_INPUT clips={CLIPS} sha256={preview_sha256}", "replay_preview_digest")
+        summary["preview_input_sha256"] = preview_sha256
+    return summary
 
 
 def decode_json(data):
     return json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
 
 
-def load_references(path):
+def load_inventory(path):
     data = read_bounded(path, 64 * 1024)
     require(hashlib.sha256(data).hexdigest() == INVENTORY_SHA256, "inventory_digest")
     rows = decode_json(data)
     require(isinstance(rows, list) and len(rows) == CLIPS, "inventory_count")
+    return rows
+
+
+def load_references(path):
     references = []
-    for text, audio, text_sha, audio_sha, _, word_count, _ in rows:
+    for text, audio, text_sha, audio_sha, _, word_count, _ in load_inventory(path):
         reference = read_bounded(path.parent / ("decoded-" + Path(text).name), 4096)
         require(hashlib.sha256(reference).hexdigest() == text_sha, "reference_digest")
         source = read_bounded(path.parent / ("decoded-" + Path(audio).name), 1024 * 1024)
@@ -115,16 +131,44 @@ def load_references(path):
     return references
 
 
-def validate_results(rows):
-    expected = {(index, stage) for index in range(CLIPS) for stage in STAGES}
+def load_preview(path, expected_sha256, inventory):
+    require(SHA256.fullmatch(expected_sha256), "preview_expected_digest")
+    data = read_bounded(path, 1024 * 1024)
+    require(hashlib.sha256(data).hexdigest() == expected_sha256, "preview_input_digest")
+    rows = decode_json(data)
+    require(isinstance(rows, list) and len(rows) == CLIPS, "preview_count")
+    texts = []
+    for index, (row, source) in enumerate(zip(rows, load_inventory(inventory))):
+        require(isinstance(row, dict) and row.keys() == PREVIEW_FIELDS, "preview_fields")
+        require(type(row["index"]) is int and row["index"] == index, "preview_position")
+        samples = row["samples"]
+        require(type(samples) is int and 1 <= samples <= 80_000 and samples == source[4], "preview_samples")
+        text = row["text"]
+        require(isinstance(text, str) and text == text.strip() and text.splitlines() == [text]
+                and "\0" not in text, "preview_text")
+        try:
+            size = len(text.encode("utf-8"))
+        except UnicodeError:
+            raise InputError("preview_text") from None
+        require(0 < size <= 4096, "preview_text")
+        texts.append(text)
+    return texts
+
+
+def validate_results(rows, *, preview=None):
+    stages = (0, *STAGES) if preview is not None else STAGES
+    grid = [(index, stage) for index in range(CLIPS) for stage in stages]
+    expected = set(grid)
     require(isinstance(rows, list) and len(rows) == len(expected), "result_count")
     results = {}
-    for row in rows:
+    for position, row in enumerate(rows):
         require(isinstance(row, dict) and row.keys() == RESULT_FIELDS, "result_fields")
         index, stage, words, digest = (row[key] for key in ("index", "stage", "words", "aacSHA256"))
         key = (index, stage)
         require(type(index) is int and type(stage) is int and key in expected, "result_position")
         require(key not in results, "result_duplicate")
+        if preview is not None:
+            require(key == grid[position], "result_order")
         require(isinstance(words, str) and len(words) <= 8192, "result_transcript")
         try:
             words.encode("utf-8")
@@ -135,7 +179,10 @@ def validate_results(rows):
         require(row["failed"] == row["deferred"] == 0, "unfinished_stage")
         require(row["modelCalls"] <= 4 and row["attempts"] <= 1, "result_limits")
         require(row["kept"] + row["skipped"] + row["refined"] == row["attempts"], "missing_outcome")
-        if stage == 1:
+        if stage == 0:
+            require(not any(row[name] for name in COUNTS), "preview_counters")
+            require(bool(words) and words == preview[index], "preview_projection")
+        elif stage == 1:
             require(row["attempts"] == 1 and not row["refined"], "first_attempt")
             require(row["modelCalls"] > 0, "first_reading")
         elif not row["attempts"]:
@@ -144,13 +191,25 @@ def validate_results(rows):
 
     unique_audio = set()
     for index in range(CLIPS):
-        hashes = {results[index, stage]["aacSHA256"] for stage in STAGES}
+        hashes = {results[index, stage]["aacSHA256"] for stage in stages}
         require(len(hashes) == 1, "result_audio_changed")
         unique_audio.update(hashes)
+        if preview is not None and results[index, 1]["skipped"]:
+            require(results[index, 1]["words"] == results[index, 0]["words"], "preview_not_preserved")
         for stage in STAGES[1:]:
             current = results[index, stage]
+            previous_words = results[index, stage - 1]["words"]
             if not current["attempts"]:
-                require(current["words"] == results[index, stage - 1]["words"], "unattributed_update")
+                require(current["words"] == previous_words, "unattributed_update")
+            elif preview is not None:
+                if current["kept"]:
+                    require(current["words"] == previous_words, "kept_words_changed")
+                elif current["refined"]:
+                    require(current["modelCalls"] > 0, "missing_refinement_call")
+                else:
+                    # Retirement can hide existing text. Count that loss,
+                    # but never award new words to a skipped review.
+                    require(current["words"] in ("", previous_words), "skipped_words_added")
     require(len(unique_audio) == CLIPS, "repeated_clip")
     return results
 
@@ -227,7 +286,8 @@ def report(references, results):
     denominator = sum(map(len, references))
     negations = [negation_positions(reference) for reference in references]
     measurements, stages = {}, {}
-    for stage in STAGES:
+    preview = (0, 0) in results
+    for stage in ((0, *STAGES) if preview else STAGES):
         rows = [results[index, stage] for index in range(CLIPS)]
         measured = [measure(ref, row["words"]) for ref, row in zip(references, rows)]
         measurements[stage] = measured
@@ -248,6 +308,25 @@ def report(references, results):
             "clips_with_inference": sum(row["modelCalls"] > 0 for row in rows),
             "counters": {name: sum(row[name] for row in rows) for name in COUNTS},
         }
+    comparisons = ((1, 2), (2, 3), (1, 3))
+    if preview:
+        del stages[0]["not_selected"]
+        stages[0]["source"] = "controlled previously measured preview"
+        stages[1]["outcomes"] = {"kept": "full first reading published", "skipped": "original preview retained"}
+        comparisons = (*comparisons, (0, 1), (0, 2), (0, 3))
+    changes = {
+        f"{earlier}_to_{later}": compare(references, measurements[earlier], measurements[later])
+        for earlier, later in comparisons
+    }
+    if preview:
+        stage_words = {
+            stage: [tokens(results[index, stage]["words"]) for index in range(CLIPS)]
+            for stage in stages
+        }
+        for earlier, later in comparisons:
+            changes[f"{earlier}_to_{later}"]["clips_with_word_changes"] = sum(
+                before != after for before, after in zip(stage_words[earlier], stage_words[later])
+            )
     return {
         "inventory_sha256": INVENTORY_SHA256,
         "scope": "fixed public clips only",
@@ -255,10 +334,7 @@ def report(references, results):
         "reference_words": denominator,
         "reference_negations": sum(map(len, negations)),
         "stages": stages,
-        "comparisons": {
-            f"{earlier}_to_{later}": compare(references, measurements[earlier], measurements[later])
-            for earlier, later in ((1, 2), (2, 3), (1, 3))
-        },
+        "comparisons": changes,
     }
 
 
@@ -267,13 +343,20 @@ def main():
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--log", type=Path, required=True, help="log from the single passing direct XCTest replay")
+    parser.add_argument("--preview-input", type=Path, help="private JSON of previously measured preview text")
+    parser.add_argument("--preview-sha256", help="trusted expected SHA-256 of the preview input bytes")
     args = parser.parse_args()
     try:
+        require((args.preview_input is None) == (args.preview_sha256 is None), "preview_options")
+        preview = None
+        if args.preview_input is not None:
+            preview = load_preview(args.preview_input, args.preview_sha256, args.inventory)
         raw = read_bounded(args.results, 1024 * 1024)
         results_sha256 = hashlib.sha256(raw).hexdigest()
-        receipt = validate_replay_log(read_bounded(args.log, REPLAY_LOG_LIMIT), results_sha256)
+        receipt = validate_replay_log(read_bounded(args.log, REPLAY_LOG_LIMIT), results_sha256,
+                                      preview_sha256=args.preview_sha256)
         references = load_references(args.inventory)
-        results = validate_results(decode_json(raw))
+        results = validate_results(decode_json(raw), preview=preview)
         summary = report(references, results)
     except InputError as error:
         parser.exit(2, f"Saved-sentence report rejected ({error}).\n")
