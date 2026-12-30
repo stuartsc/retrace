@@ -32,6 +32,7 @@ struct NativeFirstPassCoverage {
                     reset(); throw VoiceRecognitionError.invalidInput
                 }
             }
+            guard !update.isCueOverlappingProtectedWords(in: spans) else { return }
             spans.removeAll { Self.overlaps($0, update) }
             spans.append(update); spans.sort { $0.startSample < $1.startSample }
             while spans.count > 128 { lowerBound = max(lowerBound, spans.removeFirst().endSample) }
@@ -50,23 +51,26 @@ struct NativeFirstPassCoverage {
         var pieces: [String] = []
         var recognisedRanges: [Range<Int64>] = []
         for span in spans where span.startSample < end && span.endSample > start {
+            // Keep decoder events in the ledger for exact replay checks. Only
+            // spoken text can contribute words or coverage to a saved draft.
+            guard TranscriptDisplayText.spokenWords(span.text) != nil else { continue }
             if span.startSample >= start && span.endSample <= end {
                 pieces.append(span.text)
-                if span.text.rangeOfCharacter(from: .alphanumerics) != nil {
-                    recognisedRanges.append(span.startSample..<span.endSample)
-                }
+                recognisedRanges.append(span.startSample..<span.endSample)
             } else {
                 // Cross-window text is usable only when the native token runs
                 // account for all its text and no token is cut at either edge.
                 guard !span.tokens.isEmpty, span.tokens.map(\.text).joined() == span.text,
                       span.tokens.allSatisfy({ $0.hasStartBoundary && $0.hasEndBoundary &&
                           $0.startSample >= span.startSample && $0.endSample <= span.endSample && $0.endSample > $0.startSample }) else { return nil }
-                for token in span.tokens where token.startSample < end && token.endSample > start {
-                    guard token.startSample >= start, token.endSample <= end else { return nil }
-                    pieces.append(token.text)
-                    if token.text.rangeOfCharacter(from: .alphanumerics) != nil {
-                        recognisedRanges.append(token.startSample..<token.endSample)
-                    }
+                let runs = span.tokens.filter { $0.startSample < end && $0.endSample > start }
+                guard runs.allSatisfy({ $0.startSample >= start && $0.endSample <= end }) else { return nil }
+                // A mixed hypothesis can contain only a sound label on this
+                // side of the cut. Reassemble it before classifying the slice.
+                guard let words = TranscriptDisplayText.spokenWords(runs.map(\.text).joined()) else { continue }
+                pieces.append(words)
+                for token in runs where TranscriptDisplayText.spokenWords(token.text) != nil {
+                    recognisedRanges.append(token.startSample..<token.endSample)
                 }
             }
         }

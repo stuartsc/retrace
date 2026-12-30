@@ -33,6 +33,35 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         XCTAssertNil(ledger.result(for: batch))
     }
 
+    func testStandaloneCuesDoNotCountAsRecognisedSpeechOrEraseANeighbour() throws {
+        let source = identity(), batch = try proof(source)
+        var ledger = NativeFirstPassCoverage()
+        func record(_ text: String, _ range: Range<Int64>, final: Bool = false) throws {
+            try ledger.receive(.update(.init(source: source, startSample: range.lowerBound,
+                endSample: range.upperBound, text: text, tokens: [], isFinal: final)))
+        }
+        try record("Keep", 0..<2_000)
+        try record("these words", 2_000..<4_000, final: true)
+        try record("(applause)", 1_700..<2_400, final: true)
+        try record("…", 0..<2_000)
+        try record("[blank_audio]", 2_000..<4_000, final: true)
+        try record("Withdraw this draft", 5_000..<6_000)
+        try record("(silence)", 5_000..<6_000, final: true)
+        try record("Withdraw this too", 6_000..<7_000)
+        try record("", 6_000..<7_000)
+        try record("[music]", 8_000..<10_000, final: true)
+        try record("[music] go go", 12_000..<15_000, final: true)
+        XCTAssertNil(ledger.result(for: batch))
+        try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000))
+        let result = try XCTUnwrap(ledger.result(for: batch))
+        XCTAssertEqual(result.text, "Keep these words [music] go go")
+        XCTAssertEqual(result.recognisedRanges, [0..<2_000, 2_000..<4_000, 12_000..<15_000])
+        XCTAssertThrowsError(try record("[music]", 0..<2_000, final: true),
+                             "A changed result after acknowledged coverage still invalidates the ledger")
+        XCTAssertNil(ledger.result(for: batch))
+    }
+
     func testCrossingBatchEdgesRequireCompleteExactTokens() throws {
         let source = identity()
         let request = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration,
@@ -53,6 +82,31 @@ final class NativeFirstPassCoverageTests: XCTestCase {
             continuityID: source.continuityID, throughSample: 16_000))
         XCTAssertEqual(ledger.result(for: try proof(request))?.text, "Second")
         XCTAssertEqual(ledger.result(for: try proof(request))?.recognisedRanges, [8_000..<16_000])
+    }
+
+    func testTimedSliceWithOnlyACueDoesNotBecomeASavedWord() throws {
+        let source = identity()
+        func batch(_ start: Int64, _ count: Int64) throws -> NativeFirstPassBatch {
+            try proof(.init(recordingGeneration: source.recordingGeneration, continuityID: source.continuityID,
+                startSample: start, sampleCount: count, sampleRate: 16_000, approximateOrigin: source.approximateOrigin))
+        }
+        var ledger = NativeFirstPassCoverage()
+        try ledger.receive(.update(.init(source: source, startSample: 0, endSample: 16_000,
+            text: "[music] go go", tokens: [
+                .init(text: "[mu", startSample: 0, endSample: 4_000, hasStartBoundary: true, hasEndBoundary: true),
+                .init(text: "sic] ", startSample: 4_000, endSample: 8_000, hasStartBoundary: true, hasEndBoundary: true),
+                .init(text: "go ", startSample: 8_000, endSample: 12_000, hasStartBoundary: true, hasEndBoundary: true),
+                .init(text: "go", startSample: 12_000, endSample: 16_000, hasStartBoundary: true, hasEndBoundary: true)
+            ], isFinal: true)))
+        try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000))
+        let cue = try XCTUnwrap(ledger.result(for: batch(0, 8_000)))
+        XCTAssertEqual(cue.text, "")
+        XCTAssertTrue(cue.recognisedRanges.isEmpty)
+        let words = try XCTUnwrap(ledger.result(for: batch(8_000, 8_000)))
+        XCTAssertEqual(words.text, "go go")
+        XCTAssertEqual(words.recognisedRanges, [8_000..<12_000, 12_000..<16_000])
+        XCTAssertNil(ledger.result(for: try batch(10_000, 6_000)), "A cut word still needs a fresh read")
     }
 
     func testProofRetainsTrackAndRejectsUnmappedOrPartialCoverage() throws {

@@ -572,9 +572,9 @@ public actor LiveTranscriptionController {
             let overlaps: (VoiceRecognitionUpdate) -> Bool = {
                 $0.startSample < update.endSample && update.startSample < $0.endSample
             }
-            let prior = lane.snapshot.spans.first(where: overlaps)
-            lane.snapshot.spans.removeAll(where: overlaps)
-            if !update.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if TranscriptDisplayText.spokenWords(update.text) != nil {
+                let prior = lane.snapshot.spans.first(where: overlaps)
+                lane.snapshot.spans.removeAll(where: overlaps)
                 let id = prior?.previewTraceID ?? UUID()
                 update.previewTraceID = id
                 update.timing = prior?.timing ?? update.timing
@@ -595,6 +595,11 @@ public actor LiveTranscriptionController {
                 lane.snapshot.spans.append(update)
                 lane.snapshot.spans.sort { $0.startSample < $1.startSample }
                 lane.snapshot.spans = Array(lane.snapshot.spans.suffix(16))
+            } else {
+                guard let index = lane.snapshot.spans.firstIndex(where: {
+                    update.cueWithdraws($0, windowed: lane.windowed)
+                }) else { return }
+                lane.snapshot.spans.remove(at: index)
             }
             let retained = Set(lane.snapshot.traceIDs)
             lane.painted.formIntersection(retained)

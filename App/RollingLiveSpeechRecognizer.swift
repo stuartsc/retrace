@@ -1,6 +1,25 @@
 import Foundation
 import Shared
 
+extension VoiceRecognitionUpdate {
+    // A sound label may withdraw only the exact provisional range. A native
+    // recogniser also sends explicit empty revisions before finalisation.
+    func cueWithdraws(_ prior: VoiceRecognitionUpdate, windowed: Bool = false) -> Bool {
+        (isFinal || (!windowed && text.isEmpty)) && !prior.isFinal &&
+        prior.startSample == startSample && prior.endSample == endSample &&
+        prior.source.recordingGeneration == source.recordingGeneration &&
+        prior.source.continuityID == source.continuityID
+    }
+
+    func isCueOverlappingProtectedWords(in spans: [VoiceRecognitionUpdate]) -> Bool {
+        guard TranscriptDisplayText.spokenWords(text) == nil else { return false }
+        return spans.contains {
+            $0.startSample < endSample && startSample < $0.endSample &&
+            !cueWithdraws($0) && TranscriptDisplayText.spokenWords($0.text) != nil
+        }
+    }
+}
+
 /// Microphone and Mac audio share this single overlap slot. A rejected warm-up
 /// keeps the primary running and cannot reserve the slot after its task exits.
 final class LiveSpeechWarmupGate: @unchecked Sendable {
@@ -202,16 +221,12 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
             try promoteIfSafe()
         case .update(let update):
             if pending {
+                guard !update.isCueOverlappingProtectedWords(in: engine.held) else { return }
                 engine.held.removeAll { $0.startSample < update.endSample && update.startSample < $0.endSample }
                 engine.held.append(update)
                 if engine.held.count > 32 { abandon(engine) }
-            } else if var update = try Self.suffix(update, from: engine.publishFrom) {
-                if engine.markNextRollover, !update.text.isEmpty {
-                    update.afterRollover = true
-                    engine.markNextRollover = false
-                }
-                engine.visibleEnd = max(engine.visibleEnd, update.endSample)
-                try emit(.update(update))
+            } else if let update = try Self.suffix(update, from: engine.publishFrom) {
+                try publish(update, from: engine)
             }
         }
     }
@@ -250,17 +265,22 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
         self.target = nil
         nextWarm = Self.advance(boundary, interval)
         retire(primary)
-        for var update in ready.sorted(by: { $0.startSample < $1.startSample }) {
-            if candidate.markNextRollover, !update.text.isEmpty {
-                update.afterRollover = true
-                candidate.markNextRollover = false
-            }
-            candidate.visibleEnd = max(candidate.visibleEnd, update.endSample)
-            try emit(.update(update))
+        for update in ready.sorted(by: { $0.startSample < $1.startSample }) {
+            try publish(update, from: candidate)
         }
         if let last, newEnd > oldEnd {
             try emit(.finalized(recordingGeneration: last.recordingGeneration, continuityID: last.continuityID, throughSample: newEnd))
         }
+    }
+
+    private func publish(_ value: VoiceRecognitionUpdate, from engine: Engine) throws {
+        var update = value
+        if engine.markNextRollover, TranscriptDisplayText.spokenWords(update.text) != nil {
+            update.afterRollover = true
+            engine.markNextRollover = false
+        }
+        engine.visibleEnd = max(engine.visibleEnd, update.endSample)
+        try emit(.update(update))
     }
 
     /// A sealed prefix can be cut only between fully timed lexical runs. The
