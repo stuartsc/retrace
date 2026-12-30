@@ -100,7 +100,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertIn("Shared/Models/NativeFirstPass.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("UI/ViewModels/ConversationReading.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("UI/Tests/ConversationReadingTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
-        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.30.18")
+        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.30.19")
         required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
         changes = {path: "A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else "M" for path in required}
         self.assertEqual(bundle.verified_transcription_sources(changes), sorted(bundle.VERIFIED_TRANSCRIPTION_SOURCES))
