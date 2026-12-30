@@ -90,13 +90,18 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         try await checkContextSubstitution(retainedExcerpt: true, missingFinalTiming: true)
     }
 
-    private func checkContextSubstitution(retainedExcerpt: Bool, missingFinalTiming: Bool = false) async throws {
+    func testContextSubstitutionKeepsExcerptWhenOnlyTheRecordingSurvives() async throws {
+        try await checkContextSubstitution(retainedExcerpt: true, missingInputWindow: true)
+    }
+
+    private func checkContextSubstitution(retainedExcerpt: Bool, missingFinalTiming: Bool = false,
+                                          missingInputWindow: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("context-substitution-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let database = DatabaseManager(databasePath: root.appendingPathComponent("private.sqlite").path)
         do {
             try await exerciseContextSubstitution(database: database, root: root, retainedExcerpt: retainedExcerpt,
-                missingFinalTiming: missingFinalTiming)
+                missingFinalTiming: missingFinalTiming, missingInputWindow: missingInputWindow)
             try await database.close()
             try FileManager.default.removeItem(at: root)
         } catch {
@@ -107,10 +112,11 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
     }
 
     private func exerciseContextSubstitution(database: DatabaseManager, root: URL, retainedExcerpt: Bool,
-                                             missingFinalTiming: Bool) async throws {
+                                             missingFinalTiming: Bool, missingInputWindow: Bool) async throws {
         try await database.initialize()
         let connection = await database.getConnection()
-        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let lineage = ConversationAudioLineage()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection), conversationLineage: lineage)
         let writer = AudioSegmentWriter(storageRoot: root)
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let end = start.addingTimeInterval(4)
@@ -127,7 +133,11 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         let decoded = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: 64_000)
         let manifest = AudioMediaManifest(nativeStoreID: try await database.activityStoreID(), source: source,
             relativePath: path, sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
-            frameCount: 64_000, sourceRanges: [])
+            frameCount: 64_000, sourceRanges: retainedExcerpt ? [
+                .init(source: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 32_000,
+                    sampleCount: 64_000, sampleRate: 16_000, approximateOrigin: start.addingTimeInterval(-2)),
+                      batchStartSample: 0)
+            ] : [])
         let reader = AudioRefinementMediaReader { requestedPath, requestedSource in
             guard requestedPath == path, requestedSource == source else { throw CocoaError(.fileReadNoSuchFile) }
             return (manifest, try Data(contentsOf: file))
@@ -137,8 +147,25 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         if retainedExcerpt {
             firstID = try await queries.insertRawBatch(startTime: start, endTime: end, source: source,
                 audioPath: path, audioSize: saved.fileSize)
+            // Keep the two clocks independent. Precise timestamps from the
+            // new model cannot supply the enclosing window of the old words.
+            if !missingInputWindow {
+                lineage.register(manifest, rawID: firstID)
+                let recording = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: firstID, relativePath: path,
+                    encodedSHA256: manifest.sha256, frameCount: manifest.frameCount, source: source,
+                    sampleRate: manifest.sampleRate, channels: 1, ranges: manifest.sourceRanges, mappingIncomplete: false))
+                let draft = try XCTUnwrap(WindowedRecordingExcerpt(storeID: manifest.nativeStoreID, recording: recording,
+                    text: original, expiresAt: Date().addingTimeInterval(60), lane: NativeMutationFence(), output: nil,
+                    sourceWindows: [32_000..<80_000], sourceUTF8Lengths: [original.utf8.count]))
+                let pending = try await queries.getOldestUntranscribedBatch()
+                let published = try await queries.publishWindowedExcerpt(draft, for: XCTUnwrap(pending),
+                    registeredMedia: manifest, mediaIsCurrent: { true })
+                XCTAssertTrue(published)
+            }
             try await queries.updateBatchOutcome(id: firstID, text: original, transcriptStatus: "needs_review",
                 detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+            let windows = queries.excerptWindows(rowID: firstID, manifest: manifest, saved: original)
+            XCTAssertEqual(windows, missingInputWindow ? nil : Array(repeating: 0..<48_000, count: 8))
         } else {
             firstID = try await queries.insertTranscription(sessionID: nil, text: original, startTime: start,
                 endTime: end, source: source, confidence: nil, words: [], audioPath: path, transcriptionPass: 1,
@@ -194,7 +221,7 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         XCTAssertEqual(retained.startTime, start)
         XCTAssertEqual(retained.endTime, end)
         let timeline = try await queries.getTranscriptions(from: start, to: end)
-        if missingFinalTiming {
+        if missingFinalTiming || missingInputWindow {
             XCTAssertEqual(third.keptCount, 1)
             XCTAssertEqual(third.refinedCount, 0)
             XCTAssertTrue(newSearch.isEmpty)

@@ -29,7 +29,11 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
             XCTAssertTrue(accepts(changed, stage, windows))
             let equivalent = "We left the velvet jacket , inside the cupboard."
             XCTAssertTrue(accepts(equivalent, stage, windows))
-            XCTAssertTrue(accepts(changed, stage, nil))
+            // A recorded file can outlive the original sample windows. Complete
+            // candidate timing alone cannot locate the old word after restart.
+            XCTAssertFalse(accepts(changed, stage, nil))
+            XCTAssertTrue(accepts(equivalent, stage, nil))
+            XCTAssertTrue(accepts(longer, stage, nil))
             XCTAssertTrue(accepts(longer, stage, windows))
             var different = windows
             different[3] = 0.0..<0.75
@@ -415,6 +419,7 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
     func testCorroborationCannotReplaceCleanEnglishQualityStageOrCompleteExcerptTiming() {
         let saved = "The painter carried supplies towards camp"
         let candidate = "The painter carried canvases towards camp"
+        XCTAssertFalse(corroboratedVerdict(saved, candidate, hasWindows: false).accept)
         for stage in [TranscriptRevisionQuality.Stage.preview, .firstPass, .context] {
             XCTAssertFalse(corroboratedVerdict(saved, candidate, stage: stage).accept)
         }
@@ -461,7 +466,7 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
         _ saved: String, _ candidate: String, proof: Bool = true, stage: TranscriptRevisionQuality.Stage = .quality,
         duration: Double? = 4, coverage: TranscriptionWordTimingCoverage = .complete,
         overlappingTimes: Bool = false, groupWords: Bool = false, language: String? = "en", clean: Bool = true,
-        anchorScore: Double = 0.96, replacement: (index: Int, score: Double)? = nil
+        anchorScore: Double = 0.96, replacement: (index: Int, score: Double)? = nil, hasWindows: Bool = true
     ) -> TranscriptRevisionQuality {
         var spoken = candidate.split(whereSeparator: \.isWhitespace).map(String.init)
         if groupWords {
@@ -477,7 +482,9 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
                                                  wordTimingCoverage: coverage)
         return TranscriptRevisionQuality.evaluateRecording(
             stage: stage, saved: saved, candidate: candidate, result: result, candidateIsClean: clean,
-            verifiedExcerptDuration: duration, corroboratedFullReading: proof)
+            verifiedExcerptDuration: duration, corroboratedFullReading: proof,
+            excerptWindows: hasWindows && duration != nil
+                ? Array(repeating: 0.0..<4.0, count: saved.split(whereSeparator: \.isWhitespace).count) : nil)
     }
 
     private func assertKept(_ saved: String, _ candidate: String, file: StaticString = #filePath, line: UInt = #line) {
