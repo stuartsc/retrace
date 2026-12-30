@@ -6,6 +6,7 @@ public struct LiveAudioHealthSnapshot: Sendable, Equatable {
     public let microphoneLastSavedAt: Date?
     public let systemLastSavedAt: Date?
     public let recordingSaveFailures: Set<AudioSource>
+    public let uncompressedSources: Set<AudioSource>
     public let workerNotice: String?
     public let qualityWorkerNeedsAttention: Bool
     public let pendingBySource: [AudioSource: Int]
@@ -17,11 +18,12 @@ public struct LiveAudioHealthSnapshot: Sendable, Equatable {
     public init(runtime: AudioCaptureRuntime? = nil, microphoneLastSavedAt: Date? = nil,
                 systemLastSavedAt: Date? = nil, recordingSaveFailures: Set<AudioSource> = [],
                 workerNotice: String? = nil, qualityWorkerNeedsAttention: Bool = false, pendingBySource: [AudioSource: Int] = [:],
-                pendingCountsAreLowerBounds: Bool = false) {
+                pendingCountsAreLowerBounds: Bool = false, uncompressedSources: Set<AudioSource> = []) {
         self.runtime = runtime
         self.microphoneLastSavedAt = microphoneLastSavedAt
         self.systemLastSavedAt = systemLastSavedAt
         self.recordingSaveFailures = recordingSaveFailures
+        self.uncompressedSources = uncompressedSources
         self.workerNotice = workerNotice
         self.qualityWorkerNeedsAttention = qualityWorkerNeedsAttention
         self.pendingBySource = pendingBySource

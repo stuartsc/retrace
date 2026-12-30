@@ -1,6 +1,13 @@
 import AVFoundation
+import Darwin
 import Foundation
 import Shared
+
+/// The exclusive public link exists. Its durable intent must remain the sole
+/// owner if the filesystem cannot acknowledge the final directory write.
+public struct InterruptedRecordingWrite: Error {
+    public let recording: RecoveryRecording
+}
 
 /// Writes sentence-level audio segments to disk as compressed M4A files
 /// Owner: STORAGE agent
@@ -8,6 +15,7 @@ public actor AudioSegmentWriter {
     public nonisolated let storageRoot: URL
     private let compactContainerPadding: Bool
     private var blankAnchors: [String: VerifiedBlankAudioStore.Anchor] = [:]
+    private let recoveryCursor = RecoveryRecordingStore.Cursor()
 
     public init(storageRoot: URL, compactContainerPadding: Bool = false) {
         self.storageRoot = storageRoot
@@ -79,7 +87,7 @@ public actor AudioSegmentWriter {
         // Generate unique filename: sentence_{timestamp}_{source}_{hash}_{uuid}.m4a
         // UUID suffix prevents overwriting in case of hash collision
         let timestampMs = Int(timestamp.timeIntervalSince1970 * 1000)
-        let hash = String(abs(sentenceData.hashValue) & 0xFFFF, radix: 16, uppercase: true)
+        let hash = String(sentenceData.hashValue.magnitude & 0xFFFF, radix: 16, uppercase: true)
         let uuid = UUID().uuidString.prefix(8)
         let filename = "sentence_\(timestampMs)_\(source.rawValue)_\(hash)_\(uuid).m4a"
         let outputURL = outputDir.appendingPathComponent(filename)
@@ -178,7 +186,7 @@ public actor AudioSegmentWriter {
         try outputFile.write(from: floatBuffer)
     }
 
-    /// Write the full batch audio buffer to disk as a compressed M4A file
+    /// Save a complete native batch as AAC, or verified PCM on encoder refusal.
     /// Called before transcription to ensure raw audio is never lost
     /// - Parameters:
     ///   - audioData: Full PCM buffer (e.g., 30s chunk)
@@ -194,13 +202,26 @@ public actor AudioSegmentWriter {
         timestamp: Date,
         source: AudioSource
     ) async throws -> (filePath: String, fileSize: Int64) {
+        let result = try await writeRecording(audioData: audioData, sampleRate: sampleRate,
+            channels: channels, timestamp: timestamp, source: source, makeIntent: nil)
+        return (result.filePath, result.fileSize)
+    }
+
+    public typealias RecoveryBuilder = @Sendable (UUID, String, Int64, String) -> RecoveryRecording
+
+    /// Metadata is only built if the native AAC encoder refuses this format.
+    public func writeRecording(
+        audioData: Data, sampleRate: Int, channels: Int, timestamp: Date,
+        source: AudioSource, makeIntent: RecoveryBuilder?
+    ) async throws -> (filePath: String, fileSize: Int64, recovery: RecoveryRecording?) {
 
         guard !audioData.isEmpty else {
             throw StorageError.fileWriteFailed(path: "audio batch", underlying: "Empty audio data")
         }
 
-        // Create output directory structure: audio/YYYY/MM/DD/
+        // The day belongs to the capture clock, using stable filename digits.
         let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
         dateFormatter.dateFormat = "yyyy/MM/dd"
         let datePath = dateFormatter.string(from: timestamp)
         let outputDir = storageRoot
@@ -211,7 +232,7 @@ public actor AudioSegmentWriter {
 
         // Generate unique filename: batch_{timestamp}_{source}_{hash}_{uuid}.m4a
         let timestampMs = Int(timestamp.timeIntervalSince1970 * 1000)
-        let hash = String(abs(audioData.hashValue) & 0xFFFF, radix: 16, uppercase: true)
+        let hash = String(audioData.hashValue.magnitude & 0xFFFF, radix: 16, uppercase: true)
         let uuid = UUID().uuidString.prefix(8)
         let filename = "batch_\(timestampMs)_\(source.rawValue)_\(hash)_\(uuid).m4a"
         let outputURL = outputDir.appendingPathComponent(filename)
@@ -220,13 +241,24 @@ public actor AudioSegmentWriter {
             throw StorageError.fileWriteFailed(path: outputURL.path, underlying: "File already exists")
         }
 
-        // Convert PCM to M4A (AAC compression)
-        try await convertPCMToM4A(
-            pcmData: audioData,
-            outputURL: outputURL,
-            sampleRate: sampleRate,
-            channels: channels
-        )
+        do {
+            try await convertPCMToM4A(
+                pcmData: audioData,
+                outputURL: outputURL,
+                sampleRate: sampleRate,
+                channels: channels
+            )
+        } catch {
+            // AVAudioFile can create the container before discovering that
+            // the machine cannot encode it. No row or reader owns that file.
+            defer {
+                if unlink(outputURL.path) != 0, errno != ENOENT {
+                    Log.warning("[Audio] An incomplete AAC container remains after encoder failure", category: .storage)
+                }
+            }
+            return try recoverUnsupportedAAC(error, pcm: audioData, sampleRate: sampleRate, channels: channels,
+                source: source, timestampMs: timestampMs, day: datePath, makeIntent: makeIntent)
+        }
 
         if compactContainerPadding { try AACContainerCompactor.compactNewFile(at: outputURL) }
 
@@ -235,8 +267,98 @@ public actor AudioSegmentWriter {
         let fileSize = attrs[.size] as? Int64 ?? 0
 
         let relativePath = "audio/\(datePath)/\(filename)"
-        return (relativePath, fileSize)
+        return (relativePath, fileSize, nil)
     }
+
+    /// Only the missing AAC format has a lossless escape route. A failed
+    /// filesystem write, failed authorisation or cancellation stays a failure.
+    func recoverUnsupportedAAC(_ error: Error, pcm: Data, sampleRate: Int, channels: Int,
+                               source: AudioSource, timestampMs: Int, day: String,
+                               makeIntent: RecoveryBuilder? = nil) throws
+        -> (filePath: String, fileSize: Int64, recovery: RecoveryRecording?) {
+        let native = error as NSError
+        guard native.domain == NSOSStatusErrorDomain || native.domain == "com.apple.coreaudio.avfaudio",
+              native.code == Int(kAudioConverterErr_FormatNotSupported),
+              source.isNativeCaptureTrack, sampleRate == 16_000, channels == 1 else { throw error }
+        let id = UUID()
+        let name = "batch_\(timestampMs)_\(source.rawValue)_\(id.uuidString.lowercased())_recovery.wav"
+        let relative = "audio/\(day)/\(name)"
+        guard AudioRecoveryPath.isRecording(relative) else { throw error }
+        let encoded = try RecordingPCM.encode(pcm)
+        let failure = StorageError.fileWriteFailed(path: relative, underlying: "Cannot verify original audio")
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+        var directory = open(storageRoot.resolvingSymlinksInPath().path, flags)
+        guard directory >= 0 else { throw failure }
+        defer { Darwin.close(directory) }
+        for component in relative.split(separator: "/").dropLast() {
+            let next = openat(directory, String(component), flags)
+            guard next >= 0 else { throw failure }
+            Darwin.close(directory)
+            directory = next
+        }
+        let store = RecoveryRecordingStore(root: storageRoot)
+        let digest = RecoveryRecordingStore.hash(encoded)
+        let intent = makeIntent?(id, relative, Int64(encoded.count), digest)
+        if let intent {
+            guard intent.id == id, intent.relativePath == relative, intent.bytes == encoded.count,
+                  intent.sha256 == digest else { throw failure }
+            try store.begin(intent)
+        }
+        var published = false
+        defer {
+            if !published, let intent { try? store.finish(intent) }
+        }
+        let temporary = "." + name
+        let fd = openat(directory, temporary, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw failure }
+        defer { Darwin.close(fd); unlinkat(directory, temporary, 0) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        try handle.write(contentsOf: encoded)
+        try handle.synchronize()
+        try handle.seek(toOffset: 0)
+        guard let bytes = try handle.read(upToCount: encoded.count + 1),
+              try RecordingPCM.decode(bytes, expectedFrames: Int64(pcm.count / 2)) == pcm,
+              renameatx_np(directory, temporary, directory, name, UInt32(RENAME_EXCL)) == 0 else {
+            throw failure
+        }
+        published = true
+        guard fsync(directory) == 0 else {
+            if let intent { throw InterruptedRecordingWrite(recording: intent) }
+            throw failure
+        }
+        return (relative, Int64(encoded.count), intent)
+    }
+
+    public func pendingRecoveryRecordings(limit: Int = 4) throws -> (ready: [RecoveryRecording], incomplete: Bool) {
+        let page = try RecoveryRecordingStore(root: storageRoot).pending(limit: min(16, max(0, limit)))
+        return (page.ready, page.incomplete)
+    }
+
+    public func nextRecoveryRecordings() throws -> (ready: [RecoveryRecording], incomplete: Bool) {
+        let page = try RecoveryRecordingStore(root: storageRoot).pending(limit: 4, cursor: recoveryCursor)
+        return (page.ready, page.incomplete)
+    }
+
+    public func finishRecoveryRecording(_ recording: RecoveryRecording) throws {
+        try RecoveryRecordingStore(root: storageRoot).finish(recording)
+    }
+
+    public func hasStagedRecoveryRecording(relativePath: String) throws -> Bool {
+        try RecoveryRecordingStore(root: storageRoot).contains(relativePath)
+    }
+
+    /// Confirmed erasure needs a complete inventory. A page with gaps never
+    /// proves that all local audio was accounted for.
+    public func stagedRecoveryRecordingsForErasurePage() throws -> (ready: [RecoveryRecording], incomplete: Bool) {
+        let page = try RecoveryRecordingStore(root: storageRoot).pending(limit: 64, forErasure: true)
+        return (page.ready, page.incomplete)
+    }
+
+    #if DEBUG
+    public func beginRecoveryRecordingForTesting(_ value: RecoveryRecording) throws {
+        try RecoveryRecordingStore(root: storageRoot).begin(value)
+    }
+    #endif
 
     public func prepareProspectiveBlank(audio: Data, source: AudioSource, start: Date, end: Date,
                                         proof: OriginalZeroAudioCoverage, ranges: [AudioBatchSourceRange],
@@ -251,10 +373,19 @@ public actor AudioSegmentWriter {
         try FileManager.default.createDirectory(at: storageRoot.appendingPathComponent(day), withIntermediateDirectories: true)
         let path = day + "/batch_\(Int64(start.timeIntervalSince1970 * 1000))_\(source.rawValue)_\(UUID().uuidString).m4a"
         let store = VerifiedBlankAudioStore(root: storageRoot)
-        let id = try store.begin(relativePath: path, start: start, end: end, proof: proof, privacySampleMap: privacySampleMap)
-        try await convertPCMToM4A(pcmData: audio, outputURL: store.media(id), sampleRate: 16_000, channels: 1)
-        if compactContainerPadding { try AACContainerCompactor.compactNewFile(at: store.media(id)) }
-        return try store.stage(id, anchors: blankAnchors)
+        let begun = try store.begin(relativePath: path, start: start, end: end, proof: proof, privacySampleMap: privacySampleMap)
+        let media = store.media(begun.id)
+        do {
+            try await convertPCMToM4A(pcmData: audio, outputURL: media, sampleRate: 16_000, channels: 1)
+        } catch {
+            let native = error as NSError
+            guard native.domain == NSOSStatusErrorDomain || native.domain == "com.apple.coreaudio.avfaudio",
+                  native.code == Int(kAudioConverterErr_FormatNotSupported) else { throw error }
+            try store.discardFailedEncoding(begun)
+            return nil
+        }
+        if compactContainerPadding { try AACContainerCompactor.compactNewFile(at: media) }
+        return try store.stage(begun.id, anchors: blankAnchors)
     }
 
     public func pendingBlankRecordings() -> [ProspectiveBlankRecording] {

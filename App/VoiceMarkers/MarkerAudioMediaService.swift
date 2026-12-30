@@ -50,7 +50,7 @@ private struct RegisteredAudioFileVersion: Equatable, Sendable {
     }
 }
 
-/// Registers original AAC identities only after the recording writer commits.
+/// Registers original media identities only after the recording writer commits.
 /// Files remain owned by recording/retention; no audio is copied into this store.
 public actor MarkerAudioMediaService {
     let root: URL
@@ -79,10 +79,12 @@ public actor MarkerAudioMediaService {
             expectedURL: receipt.fileURL, expectedSize: receipt.fileSize)
         let storeID = try await nativeStoreID()
         let id = Self.manifestID(storeID: storeID, path: receipt.relativePath, hash: hash)
+        let originalZeroCoverage = receipt.sourceMappingIncomplete || AudioRecoveryPath.isRecording(receipt.relativePath)
+            ? nil : receipt.originalZeroCoverage
         func makeManifest(_ clock: AudioPrivacySampleMap?) -> AudioMediaManifest {
             AudioMediaManifest(id: id, nativeStoreID: storeID, source: receipt.source,
             relativePath: receipt.relativePath, sha256: hash, frameCount: receipt.frameCount,
-            sourceRanges: receipt.sourceRanges, originalZeroCoverage: receipt.sourceMappingIncomplete ? nil : receipt.originalZeroCoverage,
+            sourceRanges: receipt.sourceRanges, originalZeroCoverage: originalZeroCoverage,
             privacySampleMap: clock)
         }
         var manifest = makeManifest(receipt.sourceMappingIncomplete ? nil : receipt.privacySampleMap)
@@ -167,8 +169,8 @@ public actor MarkerAudioMediaService {
             if let cached = decoded[slice.manifest.id] { pcm = cached }
             else {
                 guard decoded.count < 32 else { throw MarkerAudioMediaError.incompleteCoverage }
-                let aac = try await verifiedBytes(for: slice.manifest)
-                pcm = try ExactAudioDecoder.decode(aac: aac, expectedFrames: slice.manifest.frameCount)
+                let bytes = try await verifiedBytes(for: slice.manifest)
+                pcm = try ExactAudioDecoder.decode(aac: bytes, expectedFrames: slice.manifest.frameCount)
                 decoded[slice.manifest.id] = pcm
             }
             let start = slice.batchStart + cursor - slice.source.startSample
@@ -185,7 +187,7 @@ public actor MarkerAudioMediaService {
 
     public func inspectBlank(_ manifest: AudioMediaManifest) async throws -> AudioBlankInspection {
         try await requireRegistration(manifest)
-        guard let zero = manifest.originalZeroCoverage,
+        guard !manifest.hasRecoveryPCMOrigin, let zero = manifest.originalZeroCoverage,
               zero.covers(track: manifest.source, frames: manifest.frameCount, ranges: manifest.sourceRanges) else {
             return .init(.noOriginalChannelProof, source: manifest.source)
         }
@@ -206,6 +208,10 @@ public actor MarkerAudioMediaService {
         try await requireRegistration(manifest, recordMetrics: recordMetrics)
         let bytes = try Self.readBytes(relativePath: manifest.relativePath, root: root)
         guard Self.hash(bytes) == manifest.sha256 else { throw MarkerAudioMediaError.invalidMedia }
+        if AudioRecoveryPath.isRecording(manifest.relativePath) {
+            let audio = try AudioFileDecoder.decodeRecoveryPCM(bytes)
+            guard Int64(audio.data.count) == manifest.frameCount * 2 else { throw MarkerAudioMediaError.invalidMedia }
+        }
         try Task.checkCancellation()
         try await privacy(manifest)
         return try permit.withAdmission { bytes }
@@ -268,7 +274,8 @@ public actor MarkerAudioMediaService {
         let components = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard components.count >= 2, components.count <= 8, components.first == "audio",
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }),
-              ["m4a", "aac"].contains(URL(fileURLWithPath: relativePath).pathExtension) else {
+              ["m4a", "aac"].contains(URL(fileURLWithPath: relativePath).pathExtension) ||
+                AudioRecoveryPath.isRecording(relativePath) else {
             throw VoiceRecognitionError.invalidInput
         }
         let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL

@@ -1,13 +1,274 @@
 @testable import Database
+import Darwin
 import SQLCipher
 import Foundation
 import Processing
 import Shared
-import Storage
+@testable import Storage
 import XCTest
 @testable import App
 
 final class ConfirmedAudioBoundaryTests: XCTestCase {
+    #if DEBUG
+    func testStagedRecoveryWaveErasesAllSamplesWithoutARecordingRow() async throws {
+        try await eraseStagedRecovery(leadingFrames: 0, commitBeforeHold: false)
+    }
+
+    func testStagedRecoveryWavePreservesAdjacentSamplesAfterDatabaseRegistrationAndReopen() async throws {
+        try await eraseStagedRecovery(leadingFrames: 48_000, commitBeforeHold: true)
+    }
+
+    func testStagedRecoveryWaveAppliesBothConfirmedCutsBeforeKeepingAdjacentSamples() async throws {
+        try await eraseStagedRecovery(leadingFrames: 48_000, commitBeforeHold: false, overlapsEarlierCut: true)
+    }
+
+    private func eraseStagedRecovery(leadingFrames: Int64, commitBeforeHold: Bool, overlapsEarlierCut: Bool = false) async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: root) }
+        let databasePath = root.appendingPathComponent("fixture.sqlite").path
+        let db = DatabaseManager(testingUnencryptedDatabasePath: databasePath)
+        try await db.initialize()
+        let store = try await db.activityStoreID()
+        let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000, date: Date(timeIntervalSince1970: 1_800_000_000))
+        let start = click.date.addingTimeInterval(-300 - Double(leadingFrames) / 16_000)
+        let frameCount = leadingFrames + 48_000
+        let recordingID = UUID()
+        let relative = "audio/2027/01/15/batch_\(Int64(start.timeIntervalSince1970 * 1000))_microphone_\(recordingID.uuidString.lowercased())_recovery.wav"
+        let originalURL = root.appendingPathComponent(relative)
+        try fm.createDirectory(at: originalURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        let samples = (0..<frameCount).map { Int16(truncatingIfNeeded: $0 * 919) }
+        let pcm = samples.withUnsafeBytes { Data($0) }
+        let wav = try RecordingPCM.encode(pcm)
+        try wav.write(to: originalURL)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: originalURL.path)
+        let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: frameCount, sampleRate: 16_000, approximateOrigin: start)
+        let recording = RecoveryRecording(id: recordingID, relativePath: relative, bytes: Int64(wav.count), start: start,
+            end: start.addingTimeInterval(Double(frameCount) / 16_000), source: .microphone, frameCount: frameCount,
+            sha256: MarkerAudioMediaService.hash(wav), sourceRanges: [.init(source: source, batchStartSample: 0)],
+            sourceMappingIncomplete: false, privacySampleMap: .init(boot: click.boot,
+                packets: [.init(frame: 0, count: frameCount, nanos: 600_000_000_000 - UInt64(leadingFrames) * 62_500, uncertainty: 0)]),
+            deferForLowEnergy: false)
+        let writer = AudioSegmentWriter(storageRoot: root)
+        try await writer.beginRecoveryRecordingForTesting(recording)
+        let connection = await db.getConnection()
+        let recordingSQL = try XCTUnwrap(connection)
+        let query = AudioTranscriptionQueries(db: recordingSQL)
+        if commitBeforeHold {
+            let raw = try await query.commitRecoveryRecording(recording, awaitingManifest: true)
+            XCTAssertNotNil(raw)
+        }
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store },
+            output: AudioPrivacyOutput(), check: { try await db.requireAudioPrivacyAccess(to: $0) })
+        let interval = UUID()
+        _ = try await db.holdFiveMinutesOfAudio(id: interval, clickedAt: click.date, clock: click)
+        _ = try await db.prepareAudioPrivacyMedia(id: interval)
+        _ = try await db.confirmAudioErasure(id: interval, peer: nil)
+        let earlierInterval = UUID()
+        if overlapsEarlierCut {
+            let earlier = AudioPrivacyInstant(boot: click.boot, nanos: click.nanos - 1_000_000_000, date: click.date.addingTimeInterval(-1))
+            _ = try await db.holdFiveMinutesOfAudio(id: earlierInterval, clickedAt: earlier.date, clock: earlier)
+            _ = try await db.prepareAudioPrivacyMedia(id: earlierInterval)
+            _ = try await db.confirmAudioErasure(id: earlierInterval, peer: nil)
+        }
+        let originalManifest = try await markers.audioManifest(relativePath: relative)
+        XCTAssertNil(originalManifest)
+        if commitBeforeHold {
+            let pending = try await db.pendingPrivacyMedia(interval, after: nil)
+            let work = try XCTUnwrap(pending.first(where: { $0.original == relative }))
+            do {
+                try await media.reconcilePrivacyFile(work, interval: interval, click: click, database: db)
+                XCTFail("The ordinary cutter must leave journal-owned WAVs to the staged erasure")
+            } catch let error as MarkerAudioMediaError {
+                guard case .incompleteCoverage = error else { throw error }
+            }
+        }
+
+        let staged = try await writer.stagedRecoveryRecordingsForErasurePage()
+        XCTAssertFalse(staged.incomplete)
+        XCTAssertEqual(staged.ready, [recording])
+        if commitBeforeHold {
+            let lease = open(originalURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard lease >= 0 else { throw CocoaError(.fileReadUnknown) }
+            defer { Darwin.close(lease) }
+            XCTAssertEqual(flock(lease, LOCK_SH | LOCK_NB), 0)
+            do {
+                _ = try await media.reconcileStagedRecovery(recording, interval: interval, click: click, database: db)
+                XCTFail("An active reader must retain the original even after publishing its successor")
+            } catch is MarkerAudioMediaError {}
+            XCTAssertEqual(flock(lease, LOCK_UN), 0)
+            let pending = try await db.pendingPrivacyMedia(interval, after: nil)
+            XCTAssertEqual(pending.first(where: { $0.original == relative })?.stage, "published")
+        }
+        // Losing the original without a durable retired receipt leaves the journal pending.
+        try fm.removeItem(at: originalURL)
+        let missing = try await writer.stagedRecoveryRecordingsForErasurePage()
+        XCTAssertFalse(missing.incomplete)
+        XCTAssertEqual(missing.ready, [recording])
+        do {
+            _ = try await media.reconcileStagedRecovery(recording, interval: interval, click: click, database: db)
+            XCTFail("A missing original without a retired cut must remain pending")
+        } catch is AudioPrivacyIntervalError {}
+        try wav.write(to: originalURL)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: originalURL.path)
+        _ = try await db.pendingPrivacyMedia(interval, after: nil)
+        try PipelineSQL.execute(recordingSQL, """
+            CREATE TRIGGER interrupt_after_unlink BEFORE UPDATE OF stage ON retrace_audio_erasure_files
+            WHEN NEW.stage='retired'
+            BEGIN SELECT RAISE(ABORT,'fixture interruption after unlink'); END
+            """)
+        do {
+            _ = try await media.reconcileStagedRecovery(recording, interval: interval, click: click, database: db)
+            XCTFail("The fixture must interrupt the retired transaction after unlink")
+        } catch {}
+        XCTAssertFalse(fm.fileExists(atPath: originalURL.path))
+        XCTAssertEqual(try PipelineSQL.integers(recordingSQL, "SELECT COUNT(*) FROM retrace_audio_erasure_files WHERE stage='retired'"), [0])
+        XCTAssertEqual(try PipelineSQL.integers(recordingSQL, "SELECT COUNT(*) FROM retrace_staged_recovery_retirement"),
+                       [overlapsEarlierCut ? 2 : 1])
+        try await markers.close()
+        try await db.close()
+
+        // Reopen after the original was unlinked and its retired transaction rolled back.
+        let reopenedDB = DatabaseManager(testingUnencryptedDatabasePath: databasePath)
+        try await reopenedDB.initialize()
+        let reopenedConnection = await reopenedDB.getConnection()
+        let sqlite = try XCTUnwrap(reopenedConnection)
+        try PipelineSQL.execute(sqlite, "DROP TRIGGER interrupt_after_unlink")
+        let reopenedMarkers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
+        let reopenedMedia = MarkerAudioMediaService(storageRoot: root, markers: reopenedMarkers, nativeStoreID: { store },
+            output: AudioPrivacyOutput(), check: { try await reopenedDB.requireAudioPrivacyAccess(to: $0) })
+        let reopenedWriter = AudioSegmentWriter(storageRoot: root)
+        let afterRetirement = try await reopenedWriter.stagedRecoveryRecordingsForErasurePage()
+        XCTAssertFalse(afterRetirement.incomplete)
+        XCTAssertEqual(afterRetirement.ready, [recording])
+        let retried = try await reopenedMedia.reconcileStagedRecovery(recording, interval: interval, click: click, database: reopenedDB)
+        XCTAssertTrue(retried)
+        try await reopenedWriter.finishRecoveryRecording(recording)
+        let afterAcknowledgement = try await reopenedWriter.stagedRecoveryRecordingsForErasurePage()
+        XCTAssertFalse(afterAcknowledgement.incomplete)
+        XCTAssertTrue(afterAcknowledgement.ready.isEmpty)
+        let remaining = try await reopenedDB.pendingPrivacyMedia(interval, after: nil)
+        XCTAssertTrue(remaining.isEmpty)
+        let erased = try await reopenedDB.erasedSourceSamples(interval).map(\.1.identity)
+        XCTAssertEqual(erased.map(\.startSample), [leadingFrames])
+        XCTAssertEqual(erased.map(\.sampleCount), [48_000])
+        let keptFrames = overlapsEarlierCut ? leadingFrames - 16_000 : leadingFrames
+        if overlapsEarlierCut {
+            let earlierSamples = try await reopenedDB.erasedSourceSamples(earlierInterval).map(\.1.identity)
+            XCTAssertEqual(earlierSamples.map(\.startSample), [keptFrames])
+            XCTAssertEqual(earlierSamples.map(\.sampleCount), [64_000])
+        }
+
+        XCTAssertEqual(try PipelineSQL.integers(sqlite, "SELECT COUNT(*) FROM audio_captures WHERE audio_path=?", [.text(relative)]), [0])
+        let replay = AudioTranscriptionQueries(db: sqlite)
+        if commitBeforeHold {
+            let raw = try await replay.commitRecoveryRecording(recording)
+            XCTAssertNil(raw)
+        } else {
+            do {
+                _ = try await replay.commitRecoveryRecording(recording)
+                XCTFail("A recovery replay must not recreate the erased raw recording")
+            } catch is AudioPrivacyIntervalError {}
+        }
+
+        let names = try fm.contentsOfDirectory(atPath: originalURL.deletingLastPathComponent().path)
+        if keptFrames == 0 {
+            XCTAssertTrue(names.isEmpty)
+        } else {
+            let name = try XCTUnwrap(names.first)
+            XCTAssertEqual(names.count, 1)
+            let survivorPath = (relative as NSString).deletingLastPathComponent + "/" + name
+            let saved = try await reopenedMarkers.audioManifest(relativePath: survivorPath)
+            let survivor = try XCTUnwrap(saved)
+            XCTAssertEqual(survivor.frameCount, keptFrames)
+            XCTAssertTrue(survivor.hasRecoveryPCMOrigin)
+            XCTAssertNil(survivor.originalZeroCoverage)
+            let companion = try await reopenedMarkers.companionBatchCandidate(manifestID: survivor.id)
+            XCTAssertNil(companion)
+            let bytes = try await reopenedMedia.verifiedBytes(for: survivor)
+            let expected = try RecordingPCM.canonical24(RecordingPCM.encode(Data(pcm.prefix(Int(keptFrames) * 2))),
+                                                        expectedFrames: keptFrames)
+            XCTAssertEqual(try ExactAudioDecoder.canonical24(bytes, expectedFrames: keptFrames, requireALAC: true), expected)
+            XCTAssertEqual(survivor.sourceRanges.map(\.source.startSample), [0])
+            XCTAssertEqual(survivor.sourceRanges.map(\.source.sampleCount), [keptFrames])
+        }
+        try await reopenedMarkers.close()
+        try await reopenedDB.close()
+    }
+    #endif
+
+    func testPrivacySuccessorOfRecoveryWaveStaysLocalAfterReopen() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let relative = "audio/2027/01/15/batch_1799999697000_microphone_12345678-1234-1234-1234-123456789abc_recovery.wav"
+        let originalURL = root.appendingPathComponent(relative)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: originalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        #if DEBUG
+        let db = DatabaseManager(testingUnencryptedDatabasePath: root.appendingPathComponent("fixture.sqlite").path)
+        #else
+        let db = DatabaseManager()
+        #endif
+        try await db.initialize()
+        let store = try await db.activityStoreID()
+        let connection = await db.getConnection()
+        let query = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store },
+            output: AudioPrivacyOutput(), check: { try await db.requireAudioPrivacyAccess(to: $0) },
+            registerClock: { try await db.registerAudioPrivacyClock($0) })
+        _ = try await markers.setCompanionEnrollment(enabled: true)
+        let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000, date: Date(timeIntervalSince1970: 1_800_000_000))
+        let start = click.date.addingTimeInterval(-303)
+        let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 96_000, sampleRate: 16_000, approximateOrigin: start)
+        let format = try XCTUnwrap(OriginalZeroPCMFormat(sampleRate: 48_000, channels: 2))
+        let proof = OriginalZeroAudioCoverage(track: .microphone, samples: source, originalFormat: format)
+        let bytes = try RecordingPCM.encode(Data(count: Int(source.sampleCount) * 2))
+        try bytes.write(to: originalURL)
+        let row = try await query.insertTranscription(sessionID: nil, text: "Local fixture", startTime: click.date - 299,
+            endTime: click.date - 298, source: .microphone, confidence: nil, words: [], audioPath: relative)
+        let original = try await media.register(.init(rawBatchID: row, relativePath: relative, fileURL: originalURL,
+            fileSize: Int64(bytes.count), frameCount: source.sampleCount, sampleRate: 16_000, channels: 1, source: .microphone,
+            startTimestamp: start, endTimestamp: start + 6, sourceRanges: [.init(source: source, batchStartSample: 0)],
+            originalZeroCoverage: proof, privacySampleMap: .init(boot: click.boot,
+                packets: [.init(frame: 0, count: source.sampleCount, nanos: 597_000_000_000, uncertainty: 0)])))
+        XCTAssertTrue(original.hasRecoveryPCMOrigin)
+        XCTAssertNil(original.originalZeroCoverage)
+        let interval = UUID()
+        _ = try await db.holdFiveMinutesOfAudio(id: interval, clickedAt: click.date, clock: click)
+        _ = try await db.prepareAudioPrivacyMedia(id: interval)
+        _ = try await db.confirmAudioErasure(id: interval, peer: nil)
+        let files = try await db.pendingPrivacyMedia(interval, after: nil)
+        let file = try XCTUnwrap(files.first(where: { $0.original == relative }))
+        try await media.reconcilePrivacyFile(file, interval: interval, click: click, database: db)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: originalURL.path))
+        try await markers.close()
+
+        let reopened = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
+        let reader = MarkerAudioMediaService(storageRoot: root, markers: reopened, nativeStoreID: { store },
+            output: AudioPrivacyOutput(), check: { try await db.requireAudioPrivacyAccess(to: $0) })
+        let survivorPath = (relative as NSString).deletingLastPathComponent + "/" + file.newID.uuidString.lowercased() + ".m4a"
+        let saved = try await reopened.audioManifest(relativePath: survivorPath)
+        let survivor = try XCTUnwrap(saved)
+        XCTAssertTrue(survivor.hasRecoveryPCMOrigin)
+        XCTAssertNil(survivor.originalZeroCoverage)
+        XCTAssertEqual(survivor.frameCount, 48_000)
+        let candidate = try await reopened.companionBatchCandidate(manifestID: survivor.id)
+        let blank = try await reader.inspectBlank(survivor)
+        XCTAssertNil(candidate)
+        XCTAssertEqual(blank.state, .noOriginalChannelProof)
+        let survivorBytes = try await reader.verifiedBytes(for: survivor)
+        XCTAssertEqual(try ExactAudioDecoder.canonical24(survivorBytes, expectedFrames: 48_000, requireALAC: true),
+                       Data(count: 144_000))
+        try await reopened.close()
+        try await db.close()
+    }
+
     func testRealAACCutAndJoinedGenerationsAcrossOverlappingFilesKeepEarlierSampleAnchor() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

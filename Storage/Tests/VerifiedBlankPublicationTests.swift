@@ -6,6 +6,85 @@ import XCTest
 @testable import Storage
 
 final class VerifiedBlankPublicationTests: XCTestCase {
+    func testFailedEncodeRetiresOnlyItsOwnUnpublishedIntentAndNoLongerBlocksErasure() async throws {
+        let root = try blankFixtureRoot()
+        let store = VerifiedBlankAudioStore(root: root)
+        let first = try beginBlankFixture(store, basename: "batch_failed.m4a")
+        let second = try beginBlankFixture(store, basename: "batch_neighbour.m4a")
+        let partial = store.media(second.id)
+        try Data([0x00, 0x01]).write(to: partial)
+
+        try store.discardFailedEncoding(first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.media(first.id).deletingLastPathComponent().path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partial.path))
+        try store.discardFailedEncoding(second)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partial.deletingLastPathComponent().path))
+
+        let end = Date(timeIntervalSince1970: 1_800_000_100)
+        try await store.erasePending(from: end.addingTimeInterval(-300), to: end, clock: nil, interval: nil, reconcile: nil)
+    }
+
+    func testFailedEncodeKeepsStagingIfTheJournalChangedOrThereIsAPublicFileOrLink() throws {
+        let root = try blankFixtureRoot()
+        let store = VerifiedBlankAudioStore(root: root)
+        let begun = try beginBlankFixture(store, basename: "batch_held.m4a")
+        let capture = store.media(begun.id)
+        let journal = capture.deletingLastPathComponent().appendingPathComponent("intent.json")
+        let publicFile = root.appendingPathComponent(begun.relativePath)
+        let authored = Data([0x00, 0x01])
+        let files = FileManager.default
+
+        let unrelated = root.appendingPathComponent("retained.bin")
+        try authored.write(to: unrelated)
+        try files.createSymbolicLink(at: capture, withDestinationURL: unrelated)
+        XCTAssertThrowsError(try store.discardFailedEncoding(begun))
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: capture.path), unrelated.path)
+        XCTAssertEqual(try Data(contentsOf: unrelated), authored)
+        try files.removeItem(at: capture)
+
+        try authored.write(to: publicFile)
+        XCTAssertThrowsError(try store.discardFailedEncoding(begun), "An independent public file is still a conflict")
+        XCTAssertEqual(try Data(contentsOf: publicFile), authored)
+        try files.removeItem(at: publicFile)
+
+        try files.linkItem(at: unrelated, to: capture)
+        XCTAssertThrowsError(try store.discardFailedEncoding(begun))
+        XCTAssertEqual(try Data(contentsOf: capture), authored)
+        try files.removeItem(at: capture)
+
+        let original = try Data(contentsOf: journal)
+        var staged = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        staged["encodedSize"] = 2
+        let handle = try FileHandle(forWritingTo: journal)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: JSONSerialization.data(withJSONObject: staged))
+        XCTAssertThrowsError(try store.discardFailedEncoding(begun), "A recorded encoded size marks a staged attempt")
+        XCTAssertTrue(files.fileExists(atPath: journal.path))
+
+        try original.write(to: journal, options: .atomic)
+        XCTAssertThrowsError(try store.discardFailedEncoding(begun), "A replacement journal does not belong to the failed encode")
+        XCTAssertTrue(files.fileExists(atPath: journal.path))
+    }
+
+    private func blankFixtureRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("audio/2027/01/15"),
+            withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        return root
+    }
+
+    private func beginBlankFixture(_ store: VerifiedBlankAudioStore, basename: String) throws -> VerifiedBlankAudioStore.Begun {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let format = try XCTUnwrap(OriginalZeroPCMFormat(sampleRate: 48_000, channels: 1))
+        let samples = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: start)
+        let proof = OriginalZeroAudioCoverage(track: .microphone, samples: samples, originalFormat: format)
+        return try store.begin(relativePath: "audio/2027/01/15/" + basename,
+            start: start, end: start.addingTimeInterval(1), proof: proof, privacySampleMap: nil)
+    }
+
     func testNewBlankRetainsIndependentPlayablePathsAndCrashRecoveryKeepsOneTimelineMarker() async throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

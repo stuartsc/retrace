@@ -338,13 +338,14 @@ actor ConversationOverlapVerifier {
     }
 
     /// Shared by production and the local recorded-audio audit. The caller verifies
-    /// manifest authorship and file hashes. AAC playback accounts for priming once.
+    /// manifest authorship and file hashes. AAC priming is accounted for once.
+    /// Recovered PCM binds directly to the declared sample count.
     static func verifyRecordedAudio(_ candidate: ConversationOverlapCandidate, earlierAAC: Data, laterAAC: Data,
                                     recognise: @Sendable (Data) async throws -> ConversationSegmentRecognition) async throws -> ConversationOverlapProof? {
         try BackgroundProcessingContext.checkCancellation()
         guard Self.hasRecordingWindows(candidate) else { return nil }
-        let earlier = try ExactAudioDecoder.decodeRegisteredAAC(earlierAAC, expectedFrames: candidate.earlierFile.sampleCount)
-        let later = try ExactAudioDecoder.decodeRegisteredAAC(laterAAC, expectedFrames: candidate.laterFile.sampleCount)
+        let earlier = try ExactAudioDecoder.decodeRecording(earlierAAC, expectedFrames: candidate.earlierFile.sampleCount)
+        let later = try ExactAudioDecoder.decodeRecording(laterAAC, expectedFrames: candidate.laterFile.sampleCount)
         func slice(_ pcm: Data, _ identity: LiveAudioSampleIdentity, _ samples: Range<Int64>) -> Data {
             pcm.subdata(in: Int((samples.lowerBound - identity.startSample) * 2)..<Int((samples.upperBound - identity.startSample) * 2))
         }

@@ -13,17 +13,37 @@ extension ServiceContainer {
         func note(_ part: AudioErasureLocalPart,_ result: String) async {
             try? await database.noteLocalErasurePart(part,id:id,check:result)
         }
-        do {
-            if !current.verifiedLocalParts.contains(.stagedAudio) {
-                try await AudioSegmentWriter(storageRoot: root).erasePendingBlankIntervals(from: current.interval.start,
+        if !current.verifiedLocalParts.contains(.stagedAudio) {
+            let writer = AudioSegmentWriter(storageRoot: root)
+            var blankChecked = false
+            do {
+                try await writer.erasePendingBlankIntervals(from: current.interval.start,
                     to: current.interval.clickedAt, clock: clock, interval: id) { file in
                     guard let clock else { throw AudioPrivacyIntervalError.conflict }
                     let media = try await self.registeredAudioReader()
                     try await media.reconcileStagedBlank(file, interval: id, click: clock, database: self.database)
                 }
-                await note(.stagedAudio,"private staging checked after capture drained")
-            }
-        } catch {}
+                blankChecked = true
+            } catch {}
+            do {
+                let pending = try await writer.stagedRecoveryRecordingsForErasurePage()
+                var recoveryChecked = !pending.incomplete
+                for recording in pending.ready {
+                    try Task.checkCancellation()
+                    do {
+                        guard let clock else { throw AudioPrivacyIntervalError.conflict }
+                        let media = try registeredAudioReader()
+                        if try await media.reconcileStagedRecovery(recording, interval: id, click: clock, database: database) {
+                            try await writer.finishRecoveryRecording(recording)
+                        }
+                    } catch is CancellationError { throw CancellationError() }
+                    catch { recoveryChecked = false }
+                }
+                if blankChecked, recoveryChecked {
+                    await note(.stagedAudio, "blank and recovery PCM staging checked after capture drained")
+                }
+            } catch {}
+        }
         guard let clock else { return }
         guard let progress = try? await database.audioPrivacyProgress(id: id), progress.verifiedLocalParts.contains(.stagedAudio) else { return }
         let covered = progress.interval.mediaCoverageReady && progress.remainingMediaPaths == 0
@@ -110,12 +130,15 @@ private enum AudioPrivacyFileAudit {
                 guard lstat(item.path,&info)==0, info.st_uid==geteuid() else { throw CompanionError.unsafeStorage }
                 if info.st_mode & S_IFMT == S_IFDIR {
                     // The staged-audio owner has a separate durable component and validates its own journal.
-                    if name==".retrace-blank-staging", directory==audio { continue }
+                    if [".retrace-blank-staging", ".retrace-pcm-staging"].contains(name), directory==audio { continue }
                     guard !name.hasPrefix("."), item.pathComponents.count-audio.pathComponents.count<=3 else { throw CompanionError.unsafeStorage }
                     folders.append(item); continue
                 }
-                guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink==1, item.pathExtension=="m4a" else { throw CompanionError.unsafeStorage }
                 let relative=String(item.path.dropFirst(root.path.count+1))
+                guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink==1,
+                      item.pathExtension=="m4a" || AudioRecoveryPath.isRecording(relative) else {
+                    throw CompanionError.unsafeStorage
+                }
                 guard let manifest=try await markers.audioManifest(relativePath:relative),
                       let map=manifest.privacySampleMap,
                       let cut=map.frames(in:(click.nanos-300_000_000_000)..<click.nanos,boot:click.boot,frameCount:manifest.frameCount),

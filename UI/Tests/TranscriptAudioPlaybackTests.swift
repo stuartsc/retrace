@@ -104,6 +104,42 @@ final class TranscriptAudioPlaybackTests: XCTestCase {
         XCTAssertEqual(fallback.url.lastPathComponent, URL(fileURLWithPath: fixture.path).lastPathComponent)
     }
 
+    func testCanonicalRecoveryWaveSeeksAndRejectsUnrelatedWaveFiles() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let day = "audio/2027/01/15/"
+        let path = day + "batch_1800000000000_microphone_12345678-1234-1234-1234-123456789abc_recovery.wav"
+        let otherPath = day + "batch_1800000000000_microphone_other.wav"
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(day), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let samples = pcm()
+        var wave = Data("RIFF".utf8)
+        func appendSize(_ size: Int) { withUnsafeBytes(of: UInt32(size).littleEndian) { wave.append(contentsOf: $0) } }
+        appendSize(44 + samples.count)
+        wave.append(Data("WAVEfmt ".utf8))
+        wave.append(contentsOf: [16, 0, 0, 0, 1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0])
+        wave.append(Data("RTp1".utf8))
+        appendSize(0)
+        wave.append(Data("data".utf8))
+        appendSize(samples.count)
+        wave.append(samples)
+        let file = root.appendingPathComponent(path)
+        try wave.write(to: file)
+        try wave.write(to: root.appendingPathComponent(otherPath))
+
+        let clip = try await TranscriptAudioFileResolver.resolve(request: request(path: path, start: 0.75, end: 1.25), storageRoot: root)
+        XCTAssertEqual(clip.startTime, 0.75, accuracy: 0.002)
+        XCTAssertEqual(clip.endTime, 1.25, accuracy: 0.002)
+        XCTAssertThrowsError(try TranscriptAudioFileResolver.validatedURL(path: otherPath, storageRoot: root))
+
+        wave.replaceSubrange(36..<40, with: "JUNK".utf8)
+        try wave.write(to: file)
+        do {
+            _ = try await TranscriptAudioFileResolver.resolve(request: request(path: path, start: 0.75, end: 1.25), storageRoot: root)
+            XCTFail("An untagged waveform must not play under a recovery filename")
+        } catch TranscriptAudioError.unreadable { }
+    }
+
     func testMissingCorruptAndOutOfRangeRecordingsFailWithoutPlaying() async throws {
         let fixture = try await makeRecording()
         defer { try? FileManager.default.removeItem(at: fixture.root) }

@@ -6,12 +6,19 @@ public enum ExactAudioDecodeError: Error, Equatable, Sendable {
     case invalidInput, unsupportedFormat, frameCountMismatch, decodeFailed
 }
 
-/// Decodes an immutable, already verified native AAC or 24-bit ALAC snapshot. No filesystem path is
-/// reopened after identity validation and no resampling changes source offsets.
+/// Decodes immutable native AAC, 24-bit ALAC, or recording recovery PCM snapshots.
+/// No filesystem path is reopened after identity validation and no resampling changes source offsets.
 public enum ExactAudioDecoder {
     /// Compatibility entry point for existing recordings and playback callers.
     public static func decode(aac: Data, expectedFrames: Int64) throws -> Data {
-        try read(media: aac, expectedFrames: expectedFrames, format: .playback)
+        if RecordingPCM.identifies(aac) { return try RecordingPCM.decode(aac, expectedFrames: expectedFrames) }
+        return try read(media: aac, expectedFrames: expectedFrames, format: .playback)
+    }
+
+    /// Original recordings require the native AAC packet table or an exact recovery PCM frame count.
+    public static func decodeRecording(_ bytes: Data, expectedFrames: Int64) throws -> Data {
+        if RecordingPCM.identifies(bytes) { return try RecordingPCM.decode(bytes, expectedFrames: expectedFrames) }
+        return try decodeRegisteredAAC(bytes, expectedFrames: expectedFrames)
     }
 
     static func decodeLegacyAAC(_ bytes: Data) throws -> Data {
@@ -26,7 +33,7 @@ public enum ExactAudioDecoder {
     /// Validate every decoded, priming-adjusted frame against a conservative
     /// bound of zero at 24-bit resolution, including speech far below the VAD threshold.
     public static func hasDigitalZeroPCM(_ media: Data, expectedFrames: Int64) throws -> Bool {
-        let pcm = try canonical24(media, expectedFrames: expectedFrames)
+        let pcm = try read(media: media, expectedFrames: expectedFrames, format: .canonical24)
         return pcm.count == Int(expectedFrames) * 3 && pcm.allSatisfy { $0 == 0 }
     }
 
@@ -35,7 +42,10 @@ public enum ExactAudioDecoder {
     /// Little-endian, packed, clamped signed 24-bit PCM. Verification additionally
     /// requires the M4A container to identify a 24-bit Apple Lossless source.
     static func canonical24(_ media: Data, expectedFrames: Int64, requireALAC: Bool = false) throws -> Data {
-        try read(media: media, expectedFrames: expectedFrames, format: requireALAC ? .verifyALAC24 : .canonical24)
+        if !requireALAC, RecordingPCM.identifies(media) {
+            return try RecordingPCM.canonical24(media, expectedFrames: expectedFrames)
+        }
+        return try read(media: media, expectedFrames: expectedFrames, format: requireALAC ? .verifyALAC24 : .canonical24)
     }
 
     private static let nativeQueue = DispatchQueue(label: "io.retrace.exact-audio-decode", qos: .utility)

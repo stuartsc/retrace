@@ -1048,11 +1048,16 @@ public actor ServiceContainer {
     public func liveAudioHealth() async -> LiveAudioHealthSnapshot {
         let runtime = await audioSessionOwner?.snapshot().runtime
         let saves = await audioProcessing.recordingSaves
+        let uncompressed = await audioProcessing.uncompressedSources
         let preparation = await audioProcessing.preparationStatus
         let companion = await companionOwner?.status()
         var notices = [companion?.qualityWorkerNotice ?? companion?.processing?.message,
                        companion?.processing?.repairNotice].compactMap { $0 }
         var attention = companion?.qualityWorkerNeedsAttention == true
+        if await audioProcessing.recoveryRegistrationPending {
+            notices.append("An interrupted recording still needs to be linked to its audio. Retrace will retry.")
+            attention = true
+        }
         if companion == nil || companion?.state == .unconfigured {
             if !AppCoordinator.shouldStartAutomaticRefinementLoop() {
                 notices.append("Automatic transcript review is off.")
@@ -1068,7 +1073,8 @@ public actor ServiceContainer {
                      workerNotice: notices.isEmpty ? nil : notices.joined(separator: " · "),
                      qualityWorkerNeedsAttention: attention,
                      pendingBySource: preparation?.pendingBySource ?? [:],
-                     pendingCountsAreLowerBounds: preparation?.hasMorePending == true)
+                     pendingCountsAreLowerBounds: preparation?.hasMorePending == true,
+                     uncompressedSources: uncompressed)
     }
 
     static func localAudioReviewNotice(_ status: BackgroundProcessingGovernor.AutomaticReviewStatus) -> String {
@@ -1277,7 +1283,11 @@ public actor ServiceContainer {
             storageRoot: URL(fileURLWithPath: storageConfig.expandedStorageRootPath, isDirectory: true)
                 .appendingPathComponent("context/companion", isDirectory: true),
             nativeStoreID: nativeID, databasePath: databasePath, adapter: adapter, recall: recall,
-            markers: try timelineMarkers(), verifiedBytes: { try await media.verifiedBytes(for: $0) }, policy: policy,
+            markers: try timelineMarkers(), verifiedBytes: { manifest in
+                // Companion objects currently have an AAC-only contract.
+                guard !manifest.hasRecoveryPCMOrigin else { throw CompanionError.unsafeStorage }
+                return try await media.verifiedBytes(for: manifest)
+            }, policy: policy,
             metric: { action, outcome in
                 // Action/outcome originate from fixed App enums/literals; never retain evidence or credentials.
                 guard ["configured", "operation", "speaker_correction"].contains(action),

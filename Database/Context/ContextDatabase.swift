@@ -643,7 +643,9 @@ extension ContextDatabase {
                           .real(range.source.approximateOrigin.timeIntervalSince1970), .int64(range.batchStartSample)])
             }
             try storeRecoverySpans(markerCoverage, for: manifest)
-            try enrollCompanionManifest(manifest)
+            if !manifest.hasRecoveryPCMOrigin {
+                try enrollCompanionManifest(manifest)
+            }
             return manifest
         }
     }
@@ -789,7 +791,7 @@ extension ContextDatabase {
             throw ContextStoreError.invalidInput
         }
         if let zero = manifest.originalZeroCoverage,
-           !zero.covers(track: manifest.source, frames: manifest.frameCount, ranges: manifest.sourceRanges) {
+           manifest.hasRecoveryPCMOrigin || !zero.covers(track: manifest.source, frames: manifest.frameCount, ranges: manifest.sourceRanges) {
             throw ContextStoreError.invalidInput
         }
         try validateText(manifest.relativePath, maximumBytes: 2_048)
@@ -797,7 +799,8 @@ extension ContextDatabase {
         guard components.first == "audio", components.count >= 2,
               !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
               !manifest.relativePath.contains("\\"),
-              manifest.relativePath.hasSuffix(".m4a") || manifest.relativePath.hasSuffix(".aac") else {
+              manifest.relativePath.hasSuffix(".m4a") || manifest.relativePath.hasSuffix(".aac") ||
+                AudioRecoveryPath.isRecording(manifest.relativePath) else {
             throw ContextStoreError.invalidInput
         }
         var previousBatchEnd: Int64 = 0

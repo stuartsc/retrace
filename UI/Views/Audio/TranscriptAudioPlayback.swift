@@ -5,6 +5,7 @@ import Combine
 import Database
 import Foundation
 import Shared
+import Storage
 
 /// Identity includes the recording and range, since refinement can replace a row's audio.
 struct TranscriptAudioRequest: Equatable, Sendable {
@@ -85,6 +86,9 @@ enum TranscriptAudioFileResolver {
                 guard start.isFinite, end.isFinite, start >= -0.002, end > max(0, start) else {
                     throw TranscriptAudioError.timingUnavailable
                 }
+                if AudioRecoveryPath.isRecording(path) {
+                    _ = try AudioFileDecoder.decodeToPCM(fileURL: url)
+                }
                 let asset = AVURLAsset(url: url)
                 let (duration, playable) = try await asset.load(.duration, .isPlayable)
                 try Task.checkCancellation()
@@ -113,8 +117,11 @@ enum TranscriptAudioFileResolver {
         }
         let root = storageRoot.resolvingSymlinksInPath().standardizedFileURL
         let audioRoot = root.appendingPathComponent("audio", isDirectory: true)
-        let url = root.appendingPathComponent(path).resolvingSymlinksInPath().standardizedFileURL
-        guard url.path.hasPrefix(audioRoot.path + "/"),
+        let named = root.appendingPathComponent(path).standardizedFileURL
+        let url = named.resolvingSymlinksInPath().standardizedFileURL
+        let namesWaveFile = named.pathExtension.lowercased() == "wav" || url.pathExtension.lowercased() == "wav"
+        guard !namesWaveFile || (AudioRecoveryPath.isRecording(path) && url == named),
+              url.path.hasPrefix(audioRoot.path + "/"),
               (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
             throw TranscriptAudioError.unavailable
         }
@@ -135,9 +142,9 @@ private final class ExcerptAudioOutput: NSObject, AVAudioPlayerDelegate, @unchec
     private var revoked = false
     private let completed: @Sendable (Bool) -> Void
 
-    init(bytes: Data, muted: Bool, completed: @escaping @Sendable (Bool) -> Void) throws {
+    init(bytes: Data, fileType: AVFileType, muted: Bool, completed: @escaping @Sendable (Bool) -> Void) throws {
         self.completed = completed
-        player = try AVAudioPlayer(data: bytes, fileTypeHint: AVFileType.m4a.rawValue)
+        player = try AVAudioPlayer(data: bytes, fileTypeHint: fileType.rawValue)
         super.init()
         if muted { player.volume = 0 }
         player.delegate = self
@@ -374,7 +381,9 @@ final class TranscriptAudioPlayback: ObservableObject {
     }
 
     private func startExcerpt(_ recording: VerifiedTranscriptAudio, request: TranscriptAudioRequest, token: UUID) throws {
-        let output = try ExcerptAudioOutput(bytes: recording.bytes, muted: isMuted) { [weak self] success in
+        let isRecoveryPCM = request.excerpt.map { AudioRecoveryPath.isRecording($0.path) } ?? false
+        let output = try ExcerptAudioOutput(bytes: recording.bytes, fileType: isRecoveryPCM ? .wav : .m4a,
+                                            muted: isMuted) { [weak self] success in
             Task { @MainActor in
                 guard let self, self.generation == token else { return }
                 if success { self.stop(reason: .completed) } else { self.fail(request, error: .unreadable) }
