@@ -31,6 +31,52 @@ final class ColdLivePreviewTests: XCTestCase {
 }
 
 final class AuthoredPreviewInputTests: XCTestCase {
+    func testWaitsForEachPublishedAudioRangeWithoutWaitingForCorrectWords() async throws {
+        let targets: [AudioSource: Int64] = [.microphone: 96_000, .system: 76_800]
+        let origin = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: 480, sampleRate: 16_000, approximateOrigin: Date())
+        func lane(_ source: AudioSource, _ end: Int64, _ text: String) -> LiveTranscriptionSourceSnapshot {
+            .init(source: source, state: .windowedPreview, spans: [
+                .init(source: origin, startSample: 0, endSample: end, text: text, tokens: [], isFinal: false)
+            ])
+        }
+        var draft = LiveTranscriptionSnapshot()
+        draft.sources[.microphone] = lane(.microphone, 76_800, "s")
+        draft.sources[.system] = lane(.system, 96_000, "begins")
+        var reads = 0
+        let final = try await AuthoredPreviewReplay.settle(draft, targets: targets,
+            until: .now.advanced(by: .seconds(1))) {
+            reads += 1
+            // Even an incorrect ending terminates the wait once it covers
+            // the final speech sample. The independent word check must see it.
+            var update = draft
+            update.sources[.microphone] = lane(.microphone, 96_000, reads == 1 ? "state" : "station")
+            return update
+        }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(final.sources[.microphone]?.spans.first?.text, "state")
+        let timedOut = try await AuthoredPreviewReplay.settle(draft, targets: targets, until: .now) {
+            XCTFail("No further reads after the deadline")
+            return final
+        }
+        XCTAssertEqual(timedOut, draft)
+        XCTAssertFalse(AuthoredPreviewReplay.covers(timedOut, targets: targets))
+        XCTAssertFalse(AuthoredPreviewReplay.covers(.init(), targets: targets))
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(75))
+        let late = try await AuthoredPreviewReplay.settle(draft, targets: targets, until: deadline) {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            return final
+        }
+        XCTAssertEqual(late, draft, "A read that returns after the deadline cannot qualify")
+    }
+
+    func testLastBlockExcludesPaddingAndIncludesTheShortWordAtTheBoundary() throws {
+        var pcm = [Int16](repeating: 0, count: 19_200 * 2 + 32_000)
+        XCTAssertThrowsError(try AuthoredPreviewReplay.lastSpeechBlockEnd(pcm))
+        for i in 19_040..<19_360 { pcm[i] = 2_000 }
+        XCTAssertEqual(try AuthoredPreviewReplay.lastSpeechBlockEnd(pcm), 38_400)
+    }
+
     func testWholeReadinessWavePrecedesTheTailSilence() throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("scripts/audio_worker/readiness.wav")
@@ -46,6 +92,41 @@ final class AuthoredPreviewInputTests: XCTestCase {
 }
 
 private final class AuthoredPreviewReplay {
+    // Both recordings contain two seconds of added silence. Measure the
+    // final speech block from the input before timing the replay.
+    private static let blockFrames = 19_200
+
+    static func lastSpeechBlockEnd(_ samples: [Int16]) throws -> Int64 {
+        for end in stride(from: samples.count / blockFrames * blockFrames, through: blockFrames, by: -blockFrames) {
+            let pcm = samples[(end - blockFrames)..<end].withUnsafeBytes { Data($0) }
+            if !AudioSpeechActivityPolicy.evaluate(pcm, sampleRate: 16_000, channels: 1).isProbablySilence {
+                return Int64(end)
+            }
+        }
+        throw VoiceRecognitionError.invalidInput
+    }
+
+    static func covers(_ snapshot: LiveTranscriptionSnapshot, targets: [AudioSource: Int64]) -> Bool {
+        targets.allSatisfy { source, end in
+            snapshot.sources[source]?.spans.contains { $0.startSample < end && $0.endSample >= end } == true
+        }
+    }
+
+    static func settle(_ initial: LiveTranscriptionSnapshot, targets: [AudioSource: Int64],
+                       until deadline: ContinuousClock.Instant,
+                       read: () async -> LiveTranscriptionSnapshot) async throws -> LiveTranscriptionSnapshot {
+        var snapshot = initial
+        while !covers(snapshot, targets: targets), ContinuousClock.now < deadline {
+            let nextRead = ContinuousClock.now.advanced(by: .milliseconds(10))
+            try await Task.sleep(until: min(deadline, nextRead), clock: .continuous)
+            guard ContinuousClock.now < deadline else { break }
+            let candidate = await read()
+            guard ContinuousClock.now < deadline else { break }
+            snapshot = candidate
+        }
+        return snapshot
+    }
+
     /// Uses only authored, file-rendered Australian speech. The model is supplied
     /// explicitly so ordinary tests never read recordings, request an asset or open a device.
     private func pinnedModel() throws -> LocalWindowedPreviewModel {
@@ -163,8 +244,10 @@ private final class AuthoredPreviewReplay {
             XCTAssertEqual(status?.state, .selected)
             print("PREVIEW_COLD unprimed=true")
         }
-        let microphone = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .microphone)
-        let mac = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .system)
+        let microphone = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .microphone,
+                                                       windowFrames: Self.blockFrames)
+        let mac = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .system,
+                                                windowFrames: Self.blockFrames)
         let controller = LiveTranscriptionController(changed: {}, makeSystemRecognizer: { throw VoiceRecognitionError.missingAssets },
             makeWindowedRecognizer: { mac }, makeMicrophoneWindowedRecognizer: { microphone },
             nativeSpeechAssetsInstalled: { false }, makeRecognizer: { throw VoiceRecognitionError.missingAssets })
@@ -179,6 +262,7 @@ private final class AuthoredPreviewReplay {
             }
             let generation = UUID(), micContinuity = UUID(), macContinuity = UUID(), origin = Date()
             let output = NativeMutationFence()
+            let targets = try tracks.mapValues(Self.lastSpeechBlockEnd)
             let clock = ContinuousClock.now
             let authoredStart = AudioCaptureClock.nowNanos()
             let length = try XCTUnwrap(tracks.values.map(\.count).max())
@@ -226,7 +310,14 @@ private final class AuthoredPreviewReplay {
                 }
             }
             let feedEnded = ContinuousClock.now
-            let snapshot = await controller.snapshot()
+            // offer() is asynchronous. Draining an in-flight final window
+            // must never extend the first-word clock or alter the feed deadline.
+            let atEnd = await controller.snapshot()
+            let snapshot = try await Self.settle(atEnd, targets: targets,
+                until: feedEnded.advanced(by: .milliseconds(500))) { await controller.snapshot() }
+            let drainMS = feedEnded.duration(to: .now) / .milliseconds(1)
+            XCTAssertLessThanOrEqual(drainMS, 500, "Snapshot completed outside the drain window")
+            XCTAssertTrue(Self.covers(snapshot, targets: targets), "Missing the last audio block after a bounded drain")
             let traces = await controller.measuredTraces()
             let awaitedStatus = await model.status
             let decoder = try XCTUnwrap(awaitedStatus)
@@ -234,6 +325,9 @@ private final class AuthoredPreviewReplay {
             print("PREVIEW_INPUT binary=\(binaryDigest) fixtures=\(fixtures == nil ? "rendered" : "pinned") model=tiny_c26419bb requests_metal=\(decoder.requestsMetal)")
             for (source, reference) in references {
                 let statistics = await (source == .microphone ? microphone : mac).metrics
+                let before = atEnd.sources[source]?.spans.map(\.endSample).max() ?? 0
+                let after = snapshot.sources[source]?.spans.map(\.endSample).max() ?? 0
+                print("TAIL_DELIVERY source=\(source.rawValue) target=\(targets[source] ?? 0) at_feed_end=\(before) measured=\(after) drain_ms=\(Int(drainMS))")
                 print("PREVIEW_SERVICE source=\(source.rawValue) starts=\(statistics.inferenceStarted) completed=\(statistics.inferenceCompleted) results=\(statistics.submittedResults) displaced=\(statistics.supersededPendingWindows) deferred=\(statistics.admissionDeferred) max_inference_ms=\(Int(statistics.maximumInferenceMilliseconds ?? 0))")
                 let trace = try XCTUnwrap(traces.first { $0.source == source })
                 let timing = try XCTUnwrap(trace.timing)

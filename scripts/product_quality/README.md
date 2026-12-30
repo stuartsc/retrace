@@ -233,6 +233,28 @@ and one governed recheck during the paced feed. It verifies that no rows
 changed. This exercises the actual queue and a local model failure. A remote
 worker outage and native speech session rollover need separate checks.
 
+The final word and the final audio range are separate checks. A late audio
+callback can leave a partial word in the reader when the feed ends. For each
+source the test derives the last active block from the input waveform. On the
+pinned pair that block ends at sample 96,000. The test records the published
+range at the end of the feed, then allows up to 500 ms for an outstanding
+result to reach the controller. It never waits for particular words or gives
+the first word more time. A late, missing or incorrect ending fails the run.
+The report requires one `TAIL_DELIVERY` line per source and distinguishes
+results delivered by feed end from those arriving during the drain. Older
+logs still yield timing statistics but cannot pass the new delivery check.
+
+The offline quality replay uses the fixed 32-word recording in
+`Processing/Tests/Fixtures/WhisperTimedWords` and a separate in-memory
+database per case. `LocalQualityReplayTests` always checks a repeated
+neighbour. It must leave the second reading searchable and the AAC intact
+without starting another decode. With `RETRACE_LOCAL_QUALITY_REPLAY_MODEL`
+pointing to a local Turbo file, two more cases require all 32 words, four
+critical phrases, a matching audio link and unchanged media. One restores a
+missing word on pass two. The other has an independent earlier sentence and
+corrects a substitution on pass three. A review skipped for lack of new
+context does not count as a correction.
+
 For a cold check, start a fresh process without first decoding a warm-up clip.
 The test requires the pinned audio pair so synthesis cannot prime the audio stack.
 
