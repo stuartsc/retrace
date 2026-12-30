@@ -3,6 +3,48 @@ import Shared
 @testable import Processing
 
 final class TranscriptRevisionProtectionTests: XCTestCase {
+    func testLiveFragmentBoundsProtectRetainedWordsDuringCorrectionsAndExtensions() {
+        let draft = "We left the velvet jacket inside the cupboard."
+        let changed = "We left the yellow jacket , inside the cupboard."
+        let longer = "We left the velvet jacket , inside the cupboard upstairs."
+        let fields = draft.split(separator: " ")
+        func accepts(_ text: String, _ stage: TranscriptRevisionQuality.Stage,
+                     _ windows: [Range<Double>]?) -> Bool {
+            let words = text.split(separator: " ").enumerated().map { index, item in
+                let start = Double(index) * 0.25
+                return TranscriptionWord(word: String(item), start: start, end: start + 0.125,
+                                         confidence: item == "," ? nil : 0.98)
+            }
+            let result = DetailedTranscriptionResult(text: text, words: words, language: "en",
+                                                      duration: 5, wordTimingCoverage: .complete)
+            return TranscriptRevisionQuality.evaluateRecording(stage: stage, saved: draft, candidate: text,
+                result: result, candidateIsClean: true, verifiedExcerptDuration: 5, excerptWindows: windows).accept
+        }
+        // The standalone comma has no corresponding Live word. The first
+        // fragment ends exactly where the changed word starts.
+        let windows = fields.indices.map { index in
+            index < 3 ? (0.0..<0.75) : (index < 5 ? (0.75..<1.25) : (1.5..<2.5))
+        }
+        for stage in [TranscriptRevisionQuality.Stage.quality, .context] {
+            XCTAssertTrue(accepts(changed, stage, windows))
+            let equivalent = "We left the velvet jacket , inside the cupboard."
+            XCTAssertTrue(accepts(equivalent, stage, windows))
+            XCTAssertTrue(accepts(changed, stage, nil))
+            XCTAssertTrue(accepts(longer, stage, windows))
+            var different = windows
+            different[3] = 0.0..<0.75
+            XCTAssertFalse(accepts(changed, stage, different))
+            different[3] = 0.75..<0.8125
+            XCTAssertFalse(accepts(changed, stage, different))
+            different = windows
+            different[6] = 3.0..<4.0
+            XCTAssertFalse(accepts(changed, stage, different))
+            XCTAssertFalse(accepts(equivalent, stage, different))
+            XCTAssertFalse(accepts(longer, stage, different))
+            XCTAssertFalse(accepts(changed, stage, Array(windows.dropLast())))
+        }
+    }
+
     func testStandaloneTimedPunctuationIsNeitherMissingNorSupportingWordEvidence() throws {
         let saved = "We left the velvet jacket inside the cupboard."
         func accepts(_ text: String, baseline: String = saved, weak: String? = nil, missing: String? = nil,

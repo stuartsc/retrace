@@ -341,13 +341,55 @@ public struct TranscriptRevisionQuality: Sendable {
         return isContentWord(old[index], in: saved) && isContentWord(new[index], in: candidate)
     }
 
+    /// An AAC may contain two almost identical phrases. Where Live still
+    /// knows which fragment supplied each word, do not move an edit to the
+    /// other occurrence. Without those windows (e.g. after restart), the
+    /// ordinary recording checks apply and no new evidence is inferred.
+    private struct ExcerptPosition {
+        let windows: [Range<Double>]
+        let words: [TranscriptionWord]
+
+        func supports(saved: String, old: [Token], new: [Token], pairs: [(Int, Int)]) -> Bool {
+            let fields = saved.split(whereSeparator: \.isWhitespace)
+            guard fields.count == windows.count else { return false }
+            // Use the same lexical alignment as the revision check. A
+            // separately timed comma must not shift all subsequent words.
+            func expand(_ text: String, range: Range<Double>, into bounds: inout [Range<Double>],
+                        matching expected: [Token]) -> Bool {
+                for token in TranscriptRevisionQuality.tokens(text) {
+                    guard bounds.count < expected.count, token.value == expected[bounds.count].value else { return false }
+                    bounds.append(range)
+                }
+                return true
+            }
+            var before = [Range<Double>](), after = [Range<Double>]()
+            for (field, window) in zip(fields, windows) {
+                guard expand(String(field), range: window, into: &before, matching: old) else { return false }
+            }
+            for word in words {
+                guard expand(word.word, range: word.start..<word.end, into: &after, matching: new) else { return false }
+            }
+            guard before.count == old.count, after.count == new.count,
+                  pairs.allSatisfy({ before[$0.0].overlaps(after[$0.1]) }) else { return false }
+            if pairs.count == old.count { return true }
+            // A substitution must itself be inside the original fragment,
+            // even when all the surrounding words line up.
+            guard old.count == new.count, pairs.allSatisfy({ $0.0 == $0.1 }) else { return false }
+            return old.indices.allSatisfy {
+                old[$0].value == new[$0].value ||
+                    (before[$0].lowerBound <= after[$0].lowerBound && after[$0].upperBound <= before[$0].upperBound)
+            }
+        }
+    }
+
     /// The caller supplies the decoded duration only for a verified original
     /// whose current text is an explicitly incomplete windowed excerpt. The
     /// corroboration flag attests that independent unprompted full readings
     /// agree on this candidate and were made from that same original.
     static func evaluateRecording(stage: Stage, saved: String, candidate: String,
                                   result: DetailedTranscriptionResult, candidateIsClean: Bool,
-                                  verifiedExcerptDuration: Double?, corroboratedFullReading: Bool = false) -> Self {
+                                  verifiedExcerptDuration: Double?, corroboratedFullReading: Bool = false,
+                                  excerptWindows: [Range<Double>]? = nil) -> Self {
         func hasCompleteTiming() -> Bool {
             guard let duration = verifiedExcerptDuration, duration.isFinite, duration > 0,
                   result.wordTimingCoverage == .complete, (1...256).contains(result.words.count),
@@ -367,12 +409,14 @@ public struct TranscriptRevisionQuality: Sendable {
                         wordEvidence: result.words.map { ($0.word, $0.confidence) },
                         timing: verifiedExcerptDuration == nil ? .ordinary :
                             (hasCompleteTiming() ? .timedExcerpt : .unverifiedExcerpt),
-                        corroboratedFullReading: corroboratedFullReading && result.language == "en")
+                        corroboratedFullReading: corroboratedFullReading && result.language == "en",
+                        position: excerptWindows.map { ExcerptPosition(windows: $0, words: result.words) })
     }
 
     private static func evaluate(stage: Stage, saved: String, candidate: String, confidence: Double?,
                                  candidateIsClean: Bool, wordEvidence: [(String, Double?)],
-                                 timing: Timing, corroboratedFullReading: Bool = false) -> Self {
+                                 timing: Timing, corroboratedFullReading: Bool = false,
+                                 position: ExcerptPosition? = nil) -> Self {
         var oldCount = 0, newCount = 0, matched = 0
         let score = confidence.flatMap { (0...1).contains($0) ? Int(($0 * 100).rounded()) : nil }
         func verdict(_ accept: Bool, _ reason: Reason) -> Self {
@@ -412,6 +456,14 @@ public struct TranscriptRevisionQuality: Sendable {
         // not silently change to a different word alongside a correction.
         guard pairs.allSatisfy({ old[$0.0].caseSensitiveSpelling == new[$0.1].caseSensitiveSpelling }) else {
             return verdict(false, .protectedTerm)
+        }
+        // An equivalent reading can still retime the saved words when an
+        // older caller republishes it. Check its positions before that exit.
+        if let position {
+            guard timing == .timedExcerpt,
+                  position.supports(saved: saved, old: old, new: new, pairs: pairs) else {
+                return verdict(false, .unsupported)
+            }
         }
         if matched == oldCount && matched == newCount { return verdict(true, .equivalent) }
         if let confidence, !confidence.isFinite || confidence > 1 || confidence < 0.65 {

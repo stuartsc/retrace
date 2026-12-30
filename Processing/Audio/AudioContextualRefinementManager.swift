@@ -400,22 +400,26 @@ public actor AudioContextualRefinementManager {
         let requiresManifest = scoped || recording.isRetainedWindowedExcerpt
         let decoded: AudioFileDecoder.DecodedAudio
         let legacyFence: NativeMutationFence?
+        let originalManifest: AudioMediaManifest?
         do {
             try privacyFence?.withAdmission {}
             if requiresManifest {
                 guard let mediaReader else { return .deferred(phase: .media, reason: "reader_unavailable") }
                 let legacy = manual && !recording.isRetainedWindowedExcerpt ? (storageRoot, recording.startTime) : nil
-                (decoded, legacyFence, _) = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL,
+                (decoded, legacyFence, originalManifest) = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL,
                     version: fileVersion, legacy: legacy)
             } else {
                 decoded = try AudioFileDecoder.decodeToPCM(fileURL: fileURL)
                 legacyFence = nil
+                originalManifest = nil
             }
             guard SavedAACVersion(fileURL) == fileVersion else { return .unavailableSource(phase: .media) }
         } catch {
             return .mediaFailure(error, automatic: automatic, requiresManifest: requiresManifest, privacy: privacyFence)
         }
 
+        let windows = LocalAudioRefinementDecode.excerptWindows(for: recording, manifest: originalManifest,
+                                                                queries: transcriptionQueries)
         // 4. Re-read the original recording with a text hint.
         // Media and model work can each outlast a power-source change. Check
         // here as well as on the governor's next environment observation.
@@ -453,7 +457,8 @@ public actor AudioContextualRefinementManager {
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
         let quality = TranscriptRevisionQuality.evaluateRecording(stage: .context, saved: saved, candidate: candidate,
             result: transcription, candidateIsClean: decision.status == .transcribed,
-            verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
+            verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
+            excerptWindows: windows)
         Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
         guard quality.accept else {
             return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
