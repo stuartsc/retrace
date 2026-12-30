@@ -18,6 +18,19 @@ public struct ConversationExcerptGrant: Sendable, Equatable {
     }
 }
 
+/// Process-local identities for decoder inputs selected for an original excerpt.
+/// An extension identifies the exact preceding input whose PCM matches the opening.
+/// A tail keeps its identity while it expands within its original recording reservation.
+public struct ConversationExcerptLink: Equatable, Sendable {
+    public let lastInputID: UUID
+    public let extendsInputID: UUID?
+
+    public init(lastInputID: UUID, extendsInputID: UUID?) {
+        self.lastInputID = lastInputID
+        self.extendsInputID = extendsInputID
+    }
+}
+
 /// Presentation lineage only. Navigation still resolves the original action reference.
 /// A range may enclose unaligned speech; it never establishes individual word timing.
 public struct ConversationAudioAnchor: Equatable, Sendable {
@@ -39,6 +52,7 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
     public let nativeUpdateRanges: [Range<Int64>]
     public let requiresExactPreviewRange: Bool
     public let excerptGrant: ConversationExcerptGrant?
+    public let excerptLink: ConversationExcerptLink?
     /// A saved sentence's millisecond bounds, expanded for timestamp rounding.
     /// They can rule out an overlap. They cannot prove identical input, replace
     /// a live draft or anchor an individual word after a restart.
@@ -54,7 +68,8 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
                  recognisedRanges: [Range<Int64>]? = nil, nativeUpdateRanges: [Range<Int64>] = [],
                  requiresExactPreviewRange: Bool = false,
                  excerptGrant: ConversationExcerptGrant? = nil, recognisedUTF8Lengths: [Int] = [],
-                 savedSentenceEnvelope: Range<Int64>? = nil, sentencePosition: SentencePosition = .unknown) {
+                 savedSentenceEnvelope: Range<Int64>? = nil, sentencePosition: SentencePosition = .unknown,
+                 excerptLink: ConversationExcerptLink? = nil) {
         guard source.isNativeCaptureTrack, identity.isValid, !samples.isEmpty,
               samples.lowerBound >= identity.startSample,
               samples.upperBound <= identity.startSample + identity.sampleCount else { return nil }
@@ -89,10 +104,15 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
         guard recognisedUTF8Lengths.isEmpty || (recognisedUTF8Lengths.count == ranges.count &&
             recognisedUTF8Lengths.allSatisfy { (1...16_384).contains($0) } &&
             recognisedUTF8Lengths.reduce(0, +) + ranges.count - 1 <= 16_384) else { return nil }
+        if let excerptLink {
+            guard requiresExactPreviewRange, excerptGrant != nil, !recognisedUTF8Lengths.isEmpty,
+                  sentencePosition == .unknown, excerptLink.extendsInputID != excerptLink.lastInputID else { return nil }
+        }
         self.recognisedUTF8Lengths = recognisedUTF8Lengths
         self.recognisedRanges = ranges
         self.requiresExactPreviewRange = requiresExactPreviewRange
         self.excerptGrant = excerptGrant
+        self.excerptLink = excerptLink
         self.storeID = storeID
         self.source = source
         self.identity = identity

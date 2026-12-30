@@ -439,6 +439,81 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertTrue(ambiguous.allSatisfy { $0.earlierDraftFragment == nil })
     }
 
+    func testVerifiedSameInputUsesOneReadingAndDisclosesTheWholeEarlierDraft() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let earlierLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: nil)
+        let laterLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: earlierLink.lastInputID)
+        let lead = "Wait, wait, wait."
+        for (old, current) in [
+            ("We met the supervisor by the water.", "We met the supervisor by the wharf after lunch."),
+            ("Two and a half million people have left.", "2.5 million people have arrived."),
+            ("Do not confirm the proposed meeting today.", "Do confirm the proposed meeting tomorrow.")
+        ] {
+            let a = try window(611, at: 0, text: lead + " " + old,
+                excerpts: [70_000..<124_000, 199_900..<228_060], grant: grant,
+                lengths: [lead.utf8.count, old.utf8.count], link: earlierLink)
+            // This extended input cannot fit in the earlier recording.
+            let b = try window(612, at: 160_080, text: current, excerpts: [199_900..<279_660],
+                grant: grant, lengths: [current.utf8.count], link: laterLink)
+            let original = readWindows([a])
+            let stable = try XCTUnwrap(original.rows(live: []).only?.id)
+            for order in [[a, b], [b, a]] {
+                let reading = readWindows(order, previous: original)
+                let rows = reading.rows(live: [])
+                // The projection preserves feed order, including a reversed
+                // feed. The earlier draft always belongs to the first file.
+                XCTAssertEqual(rows.map(\.text), order.map { $0.row.id == 612 ? current : lead })
+                XCTAssertEqual(rows.compactMap { $0.actionItem?.recording?.id }, order.map { $0.row.id })
+                let preceding = try XCTUnwrap(rows.first { $0.id == stable })
+                XCTAssertEqual(preceding.actionItem?.recording?.id, 611)
+                XCTAssertEqual(preceding.earlierDraftReadings, [old])
+                XCTAssertEqual(preceding.earlierDraftFragment, old)
+                XCTAssertEqual(preceding.originalRecordingWording, a.row.text)
+                let restored = try XCTUnwrap(readWindows([a], previous: reading).rows(live: []).only)
+                XCTAssertEqual(restored.text, a.row.text)
+                XCTAssertNil(restored.earlierDraftFragment)
+            }
+        }
+    }
+
+    func testInputLinkCannotResolveAnAmbiguousOrChangedRecording() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let aLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: nil)
+        let bLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: aLink.lastInputID)
+        let lead = "Get ready.", short = "The rental property was sold."
+        let a = try window(613, at: 0, text: lead + " " + short,
+            excerpts: [40_000..<85_000, 190_000..<218_160], grant: grant,
+            lengths: [lead.utf8.count, short.utf8.count], link: aLink)
+        func longer(_ phrase: String = "The rental property was vacant yesterday.", start: Int64 = 160_080,
+                    range: Range<Int64> = 190_000..<269_760, link: ConversationExcerptLink?,
+                    lane: ConversationExcerptGrant? = nil, id: Int64 = 614) throws -> Window {
+            try window(id, at: start, text: phrase, excerpts: [range], grant: lane ?? grant,
+                       lengths: [phrase.utf8.count], link: link)
+        }
+        let peer = try longer(link: bLink)
+        let previous = readWindows([peer, a])
+        XCTAssertEqual(previous.rows(live: []).last?.text, lead)
+        let unsafe = [
+            try longer(link: nil),
+            try longer(link: .init(lastInputID: UUID(), extendsInputID: UUID())),
+            try longer(start: 160_081, link: bLink),
+            try longer(range: 190_001..<269_760, link: bLink),
+            try longer(range: 190_000..<270_001, link: bLink),
+            try longer(link: bLink, lane: .init(lane: NativeMutationFence(), output: nil, feature: nil)),
+            try longer("The rental property was empty. The rental property was listed.", link: bLink),
+            try longer("I rang the agency last week.", link: bLink)
+        ]
+        for b in unsafe {
+            let rows = readWindows([b, a], previous: previous).rows(live: [])
+            XCTAssertEqual(rows.map(\.text), [b.row.text, a.row.text])
+            XCTAssertNil(rows.last?.earlierDraftFragment)
+        }
+        let other = try longer(link: bLink, id: 615)
+        let ambiguous = readWindows([other, peer, a]).rows(live: [])
+        XCTAssertEqual(ambiguous.map(\.text), [other.row.text, peer.row.text, a.row.text])
+        XCTAssertTrue(ambiguous.allSatisfy { $0.earlierDraftFragment == nil })
+    }
+
     func testDifferentGrantsClocksAndUnrelatedInputRangesKeepBothOriginalTexts() throws {
         let lane = NativeMutationFence(), feature = NativeMutationFence()
         let grant = ConversationExcerptGrant(lane: lane, output: nil, feature: feature)
@@ -1092,7 +1167,7 @@ final class ConversationReadingTests: XCTestCase {
                         path: String? = nil, audioVariant: String = "raw", sessionID: String? = nil,
                         savedEnvelope: Range<Int64>? = nil,
                         sentencePosition: ConversationAudioAnchor.SentencePosition? = nil,
-                        spellingRevision: Bool = false) throws -> Window {
+                        spellingRevision: Bool = false, link: ConversationExcerptLink? = nil) throws -> Window {
         let clip = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: continuity ?? source.continuityID,
             startSample: start, sampleCount: sampleCount, sampleRate: source.sampleRate,
             approximateOrigin: source.approximateOrigin.addingTimeInterval(clockShift))
@@ -1113,7 +1188,7 @@ final class ConversationReadingTests: XCTestCase {
         let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: storeID ?? store, source: track, identity: clip,
             samples: range, recognisedRanges: excerpts ?? timed.map { [$0] } ?? [], requiresExactPreviewRange: excerpts != nil,
             excerptGrant: grant, recognisedUTF8Lengths: lengths, savedSentenceEnvelope: savedEnvelope,
-            sentencePosition: position))
+            sentencePosition: position, excerptLink: link))
         return (row, anchor)
     }
 

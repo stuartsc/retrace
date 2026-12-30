@@ -27,6 +27,7 @@ final class PublicStreamPresentationTests: XCTestCase {
             let windows: [Range<Int64>]
             let lengths: [Int]
             let grant: Int
+            let link: PublicStreamExcerptLink?
         }
 
         struct Preview: Decodable {
@@ -116,6 +117,19 @@ final class PublicStreamPresentationTests: XCTestCase {
               (1...16).contains(input.rows.count), input.preview.count <= 16 else {
             throw VoiceRecognitionError.invalidInput
         }
+        let links = input.rows.compactMap { $0.excerpt?.link }
+        let aliases = Set(links.map(\.lastInput) + links.compactMap(\.extendsInput))
+        guard (links.isEmpty || input.sequenceSHA256 != nil),
+              links.allSatisfy({ $0.lastInput != $0.extendsInput }),
+              aliases == Set(0..<aliases.count) else {
+            throw VoiceRecognitionError.invalidInput
+        }
+        let inputIDs = Dictionary(uniqueKeysWithValues: aliases.map { ($0, UUID()) })
+        func visualLink(_ link: PublicStreamExcerptLink) throws -> ConversationExcerptLink {
+            let last = try XCTUnwrap(inputIDs[link.lastInput])
+            let extends = try link.extendsInput.map { try XCTUnwrap(inputIDs[$0]) }
+            return ConversationExcerptLink(lastInputID: last, extendsInputID: extends)
+        }
         let interval = DateInterval(start: input.start, end: input.end)
         var grants: [Int: ConversationExcerptGrant] = [:]
         func visualGrant(_ id: Int) -> ConversationExcerptGrant {
@@ -137,7 +151,7 @@ final class PublicStreamPresentationTests: XCTestCase {
             anchors[row.id] = try XCTUnwrap(ConversationAudioAnchor(storeID: input.storeID, source: .microphone,
                 identity: row.original, samples: excerpt.samples, recognisedRanges: excerpt.windows,
                 requiresExactPreviewRange: true, excerptGrant: visualGrant(excerpt.grant),
-                recognisedUTF8Lengths: excerpt.lengths))
+                recognisedUTF8Lengths: excerpt.lengths, excerptLink: try excerpt.link.map(visualLink)))
         }
         var snapshot = LiveTranscriptionSnapshot()
         snapshot.enabled = true

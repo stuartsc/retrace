@@ -26,9 +26,28 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
                 (output.map { (try? $0.withAdmission { true }) == true } ?? true)
         }
     }
+    private struct PublishedInput {
+        let id: UUID
+        let linkID: UUID
+        let samples: Range<Int64>
+        let digest: SHA256.Digest
+        let grant: ConversationExcerptGrant
+        let expires: Date
+    }
+    private struct PrefixMatch {
+        let predecessorID: UUID
+        let fingerprintID: UUID
+        let expires: Date
+        let eligibleIDs: Set<UUID>
+
+        func admits(_ openingID: UUID, now: Date) -> Bool {
+            expires > now && eligibleIDs.contains(openingID)
+        }
+    }
     private struct Reservation {
         let recording: NativeFirstPassBatch
         let continuation: AsyncStream<WindowedRecordingExcerpt>.Continuation
+        let prefixMatch: PrefixMatch?
         var last: WindowedRecordingExcerpt?
         var ending: (window: UUID, timeout: Task<Void, Never>)?
         var protectedPrefix: UUID?
@@ -42,6 +61,7 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         let identity: LiveAudioSampleIdentity
         var windows: [Window] = []
         var lastPublished: Range<Int64>?
+        var publishedInput: PublishedInput?
         var reservations: [UUID: Reservation] = [:]
 
         func canPublish(_ range: Range<Int64>) -> Bool {
@@ -59,6 +79,7 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             for reservation in reservations.values { reservation.finish() }
             reservations.removeAll()
             windows.removeAll()
+            publishedInput = nil
         }
     }
 
@@ -116,6 +137,10 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             var track = tracks[source] ?? Track(identity: identity)
             if !Self.sameStream(track.identity, identity) { track.finishAll(); track = Track(identity: identity) }
             guard track.canPublish(samples) else { return nil }
+            let publicationGrant = ConversationExcerptGrant(lane: lane, output: output, feature: grant)
+            if let prior = track.publishedInput, prior.expires <= now || prior.grant != publicationGrant {
+                track.publishedInput = nil
+            }
             // A pending expansion can fail or extend past the end of a saved
             // recording. Keep its shorter returned hypothesis until a file proves
             // the larger input. Only that verified file can publish its words.
@@ -127,7 +152,7 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             track.windows.append(window)
             finishIfEmpty(&track)
             tracks[source] = track
-            return Completion(grant: .init(lane: lane, output: output, feature: grant)) { [weak self] value in
+            return Completion(grant: publicationGrant) { [weak self] value in
                 self?.complete(window.id, source: source, value: value, now: Date())
             }
         }
@@ -159,10 +184,20 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         }
     }
 
-    private func reserve(_ excerpt: WindowedRecordingExcerpt, track: inout Track) {
-        guard let last = excerpt.sourceWindows.last,
-              last.upperBound > (track.lastPublished?.upperBound ?? -1) else { return }
+    private func reserve(_ input: PublishedInput, replacing previousID: UUID? = nil, track: inout Track) {
+        let last = input.samples
+        guard last.upperBound > (track.lastPublished?.upperBound ?? -1) else {
+            // The same row can revise its tail at equal bounds. A late,
+            // out-of-order publication leaves no unique predecessor to offer.
+            if last == track.lastPublished, let previousID, track.publishedInput?.linkID == previousID {
+                track.publishedInput = input
+            } else {
+                track.publishedInput = nil
+            }
+            return
+        }
         track.lastPublished = last
+        track.publishedInput = input
         // Preserve owned inputs and the next longer revision of this same passage.
         track.windows.removeAll { window in
             window.owner == nil && window.samples.lowerBound < last.upperBound &&
@@ -185,8 +220,27 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         }
     }
 
-    private func ready(_ windows: [Window], recording: NativeFirstPassBatch,
-                       feature: NativeMutationFence) -> WindowedRecordingExcerpt? {
+    /// The full new windows were already verified against this raw recording.
+    /// Hash only the shared opening bytes and discard them with the raw input.
+    private func matchPrefix(_ prior: PublishedInput?, in windows: [Window], recording: NativeFirstPassBatch,
+                             pcm: Data, feature: NativeMutationFence, now: Date) -> PrefixMatch? {
+        guard let prior, prior.expires > now else { return nil }
+        let candidates = windows.filter { window in
+            window.samples.lowerBound == prior.samples.lowerBound && window.samples.upperBound > prior.samples.upperBound &&
+                ConversationExcerptGrant(lane: window.lane, output: window.output, feature: feature) == prior.grant
+        }
+        guard !candidates.isEmpty else { return nil }
+        let start = recording.range.source.startSample
+        let lower = pcm.startIndex + Int(prior.samples.lowerBound - start) * 2
+        let upper = pcm.startIndex + Int(prior.samples.upperBound - start) * 2
+        guard SHA256.hash(data: pcm[lower..<upper]) == prior.digest else { return nil }
+        return PrefixMatch(predecessorID: prior.linkID, fingerprintID: prior.id, expires: prior.expires,
+                           eligibleIDs: Set(candidates.map(\.id)))
+    }
+
+    private func ready(_ windows: [Window], recording: NativeFirstPassBatch, extendingTail: PublishedInput? = nil,
+                       feature: NativeMutationFence, predecessor: (UUID) -> UUID?)
+        -> (excerpt: WindowedRecordingExcerpt, last: PublishedInput)? {
         // For each passage use its longest returned, verified revision. Later
         // submissions win ties. Never count the unrecognised audio between runs.
         var byStart: [Int64: Window] = [:]
@@ -207,12 +261,27 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             guard bytes <= 16_384 else { break }
             selected.append(window)
         }
-        guard let first = selected.first, let expires = selected.map(\.expires).min() else { return nil }
+        guard let first = selected.first, let last = selected.last, let expires = selected.map(\.expires).min() else { return nil }
+        let grant = ConversationExcerptGrant(lane: first.lane, output: first.output, feature: feature)
+        let linkID: UUID
+        // A consumer can decline the newer wording. Reuse the earlier tail's
+        // identity only when both inputs were checked against this reservation's
+        // original PCM and the new tail contains the earlier input from its start.
+        if let extendingTail, extendingTail.grant == grant,
+           extendingTail.samples.lowerBound == last.samples.lowerBound, extendingTail.samples.upperBound <= last.samples.upperBound {
+            linkID = extendingTail.linkID
+        } else {
+            linkID = last.id
+        }
+        let tail = PublishedInput(id: last.id, linkID: linkID, samples: last.samples, digest: last.digest,
+                                  grant: grant, expires: last.expires)
         let parts = selected.compactMap(\.text)
-        return WindowedRecordingExcerpt(storeID: storeID, recording: recording,
+        guard let excerpt = WindowedRecordingExcerpt(storeID: storeID, recording: recording,
             text: parts.joined(separator: " "), expiresAt: expires,
             lane: first.lane, output: first.output, feature: feature, sourceWindows: selected.map(\.samples),
-            sourceUTF8Lengths: parts.map { $0.utf8.count })
+            sourceUTF8Lengths: parts.map { $0.utf8.count },
+            excerptLink: .init(lastInputID: linkID, extendsInputID: predecessor(first.id))) else { return nil }
+        return (excerpt, tail)
     }
 
     /// Publish all returned, independently verified passages that fit the recording.
@@ -221,9 +290,13 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             guard let feature, var track = tracks[recording.source] else { return nil }
             defer { tracks[recording.source] = track }
             let matches = eligible(track, recording: recording, pcm: originalPCM, now: now, onlyReturned: true)
-            guard let excerpt = ready(matches, recording: recording, feature: feature) else { return nil }
-            reserve(excerpt, track: &track)
-            return excerpt
+            let prefix = matchPrefix(track.publishedInput, in: matches, recording: recording, pcm: originalPCM, feature: feature, now: now)
+            guard let publication = ready(matches, recording: recording, feature: feature, predecessor: {
+                guard let prefix, prefix.admits($0, now: now) else { return nil }
+                return prefix.predecessorID
+            }) else { return nil }
+            reserve(publication.last, track: &track)
+            return publication.excerpt
         }
     }
 
@@ -248,11 +321,23 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
                 return !TranscriptRevisionQuality.admitsSettlingEnd(draft: draft, longer: longer)
             }
         }
-        if let excerpt = ready(settled, recording: reservation.recording, feature: feature),
-           reservation.last.map({ excerpt.extends($0) }) ?? true {
-            reserve(excerpt, track: &track)
-            reservation.continuation.yield(excerpt)
-            reservation.last = excerpt
+        let current = track.publishedInput
+        let previous = reservation.last?.excerptLink
+        let stillCurrent = previous.map { current?.linkID == $0.lastInputID } ?? false
+        let publication = ready(settled, recording: reservation.recording,
+                                extendingTail: stillCurrent ? current : nil, feature: feature) { openingID in
+            guard let prefix = reservation.prefixMatch, prefix.admits(openingID, now: now) else { return nil }
+            // A newer take can supersede this reservation. While its own tail
+            // is still current, retain the original proof for any opening
+            // input independently bound to that predecessor at reservation.
+            guard current?.id == prefix.fingerprintID || (stillCurrent && previous?.extendsInputID == prefix.predecessorID)
+            else { return nil }
+            return prefix.predecessorID
+        }
+        if let publication, reservation.last.map({ publication.excerpt.extends($0) }) ?? true {
+            reserve(publication.last, replacing: previous?.lastInputID, track: &track)
+            reservation.continuation.yield(publication.excerpt)
+            reservation.last = publication.excerpt
             track.reservations[id] = reservation
         }
         if !owned.contains(where: { $0.text == nil }) { track.finishReservation(id) }
@@ -281,7 +366,8 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             let delivery = AsyncStream<WindowedRecordingExcerpt>.makeStream(bufferingPolicy: .bufferingNewest(1))
             let approved = Set(matches.map(\.id))
             for i in track.windows.indices where approved.contains(track.windows[i].id) { track.windows[i].owner = reservationID }
-            track.reservations[reservationID] = .init(recording: recording, continuation: delivery.continuation)
+            let prefix = matchPrefix(track.publishedInput, in: matches, recording: recording, pcm: originalPCM, feature: feature, now: now)
+            track.reservations[reservationID] = .init(recording: recording, continuation: delivery.continuation, prefixMatch: prefix)
             // A preview that has reached its last second can already be in
             // flight when the recorder commits. Publish independent passages
             // immediately. Give just that growing, fully verified input at

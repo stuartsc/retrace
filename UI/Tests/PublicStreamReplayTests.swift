@@ -8,6 +8,12 @@ import XCTest
 @testable import Database
 @testable import Retrace
 
+/// Public test handoff only. Preserve equality without exporting decoder UUIDs.
+struct PublicStreamExcerptLink: Codable {
+    let lastInput: Int
+    let extendsInput: Int?
+}
+
 /// Diagnostic replay of 24 public VCTK sentences as one continuous conversation.
 /// Never opens a capture device or publishes results to the recording database.
 final class PublicStreamReplayTests: XCTestCase {
@@ -40,6 +46,7 @@ final class PublicStreamReplayTests: XCTestCase {
             let windows: [Range<Int64>]
             let lengths: [Int]
             let grant: Int
+            let link: PublicStreamExcerptLink?
         }
 
         struct Preview: Encodable {
@@ -76,6 +83,13 @@ final class PublicStreamReplayTests: XCTestCase {
             grants.append(grant)
             return grants.count - 1
         }
+        var inputIDs: [UUID: Int] = [:]
+        func inputAlias(_ id: UUID) -> Int {
+            if let alias = inputIDs[id] { return alias }
+            let alias = inputIDs.count
+            inputIDs[id] = alias
+            return alias
+        }
         let saved = try rows.map { row in
             let original = try XCTUnwrap(originals[row.id])
             XCTAssertEqual(row.source, .microphone)
@@ -94,8 +108,12 @@ final class PublicStreamReplayTests: XCTestCase {
                 XCTAssertTrue(anchor.nativeUpdateRanges.isEmpty)
                 XCTAssertNil(anchor.savedSentenceEnvelope)
                 XCTAssertEqual(anchor.sentencePosition, .unknown)
+                let link = anchor.excerptLink.map {
+                    PublicStreamExcerptLink(lastInput: inputAlias($0.lastInputID),
+                                            extendsInput: $0.extendsInputID.map(inputAlias))
+                }
                 excerpt = .init(samples: anchor.samples, windows: anchor.recognisedRanges,
-                                lengths: anchor.recognisedUTF8Lengths, grant: grantID(grant))
+                                lengths: anchor.recognisedUTF8Lengths, grant: grantID(grant), link: link)
             }
             return try PresentationInput.Row(id: row.id, text: row.text, startTime: row.startTime, endTime: row.endTime,
                 createdAt: row.createdAt, path: XCTUnwrap(row.audioPath), status: row.transcriptStatus,

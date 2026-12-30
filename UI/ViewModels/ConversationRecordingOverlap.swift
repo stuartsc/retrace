@@ -168,6 +168,9 @@ enum ConversationRecordingOverlap {
             original.anchor.recognisedRanges.enumerated().map { (original: original, index: $0.offset, samples: $0.element) }
         }
         let starts = Dictionary(grouping: inputs) { Edge($0.original.anchor, at: $0.samples.lowerBound) }
+        let links = excerpts.compactMap(\.anchor.excerptLink)
+        let lastInputs = Dictionary(grouping: links, by: \.lastInputID)
+        let extensions = Dictionary(grouping: links.compactMap(\.extendsInputID), by: { $0 })
         var result = Growth()
         for shorter in excerpts {
             let last = shorter.anchor.recognisedRanges.count - 1
@@ -214,9 +217,55 @@ enum ConversationRecordingOverlap {
                 guard !readings.isEmpty, readings.count <= 2, readings.allSatisfy({ $0.utf8.count <= 80 }) else { continue }
                 result.tails[shorter.index] = Tail(next: longer.index, suffix: " " + tail, earlierFragment: tail,
                                                   earlierReadings: readings)
+            } else if let id = shorter.anchor.excerptLink?.lastInputID,
+                      longer.anchor.excerptLink?.extendsInputID == id,
+                      lastInputs[id]?.count == 1, extensions[id]?.count == 1,
+                      confirmedRevision(shorter, longer, longerInput: match.samples, tail: tail) {
+                // The additional audio can change both the wording and the
+                // number of words. Keep the whole first reading visible. Never
+                // assign a time to an inferred word or substitute it in storage.
+                result.tails[shorter.index] = Tail(next: longer.index, suffix: " " + tail,
+                                                  earlierFragment: tail, earlierReadings: [tail])
             }
         }
         return result
+    }
+
+    /// The recorder compared the shorter decoder input with the first samples
+    /// of the longer one. Only the shorter input has to fit both recordings.
+    /// Require one shared phrase too, so a completely different interpretation
+    /// or a repeated phrase stays as two independent readings.
+    private static func confirmedRevision(_ earlier: Excerpt, _ later: Excerpt,
+                                          longerInput: Range<Int64>, tail: String) -> Bool {
+        let a = earlier.anchor.identity, b = later.anchor.identity
+        let end = a.startSample + a.sampleCount
+        guard a.sampleRate == 16_000, end - b.startSample == 80_000, end < b.startSample + b.sampleCount,
+              longerInput.count <= 80_000, tail.utf8.count <= 256,
+              let next = later.anchor.recognisedText(at: 0, in: later.row.text), next.utf8.count <= 512
+        else { return false }
+        let before = tail.split(whereSeparator: \.isWhitespace)
+        let after = next.split(whereSeparator: \.isWhitespace)
+        guard (3...32).contains(before.count), (3...32).contains(after.count),
+              !after.starts(with: before) else { return false }
+        // Longest common contiguous run. Count occurrences on both sides.
+        // Backwards iteration keeps the previous row in one bounded array.
+        var lengths = Array(repeating: 0, count: after.count + 1)
+        var best = 0, bestEnd = 0, ties = 0
+        for i in before.indices {
+            for j in after.indices.reversed() {
+                let length = before[i].utf8.elementsEqual(after[j].utf8) ? lengths[j] + 1 : 0
+                lengths[j + 1] = length
+                if length > best {
+                    best = length
+                    bestEnd = i + 1
+                    ties = 1
+                } else if length == best {
+                    ties += 1
+                }
+            }
+        }
+        guard best >= 3, ties == 1 else { return false }
+        return before[(bestEnd - best)..<bestEnd].contains { $0.count >= 5 && $0.allSatisfy(\.isLetter) }
     }
 
     /// Only display a changed ending separately when all the preceding words
