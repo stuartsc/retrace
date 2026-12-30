@@ -5,6 +5,10 @@ one failure on private test data, change the smallest responsible component,
 repeat the same measurements and inspect what got worse. No part of this
 workflow schedules a task, edits a library, installs an app or sends recordings.
 
+Use the [paced replay](PACED.md) to compare incoming words with saved excerpts
+and the text shown by Conversation on the same public audio. The report
+checks that the two processes used the same input and completed successfully.
+
 ## 1. Inspect the laptop
 
 Run from the checkout root with Python 3.10 or later.
