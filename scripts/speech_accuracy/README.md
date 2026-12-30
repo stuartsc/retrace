@@ -134,3 +134,32 @@ The replay logs a candidate after the storage eligibility checks. An unusable ca
 Gate rejection takes precedence when both checks fail. An eligible quality reading is unchanged when Swift finds no word change. An eligible context reading is unchanged when the selection stays the same and the candidate has the same scored words. Other eligible context readings that fail the prompt safeguard appear under `prompt_safety_rejected`. The safeguard checks for copied wording and other unsafe edits. Each context attempt records only the combined safeguard result in its replay row. The report cannot count confirmed copies. The count in `prompt_safety_failed_clips` can overlap other outcomes, including unchanged readings. Version 1 keeps the earlier comparison without decision-level counts.
 
 Run the companion's offline tests with `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts python3 -m unittest speech_accuracy.test_public_passes`.
+
+## Which words survive the ordinary save and review path?
+
+Use this separate diagnostic for a complete first save. It replays 24 public Australian VCTK 0.92 sentences (p326 and p374, 218 reference words) through AAC, the recording managers, private SQLite and the saved transcript reader. These sentences have been used for diagnosis. Use a fresh, independent corpus for acceptance. The test does not measure live latency, microphone coverage or speaker identity.
+
+Use two new private directories (mode 0700) on a trusted Mac with Apple audio services available. Set `ref` and `run` to their absolute paths. Copy `saved_sentence_sources.json` byte-for-byte to `$ref/holdout.json`. For the text and microphone audio paths in each row, place each original file beside that copy using its basename prefixed by `decoded-`. For example, the first pair is `decoded-p326_361.txt` and `decoded-p326_361_mic1.flac`. The converter checks source and output hashes. FFmpeg 8.0 reproduced the pinned PCM.
+
+```sh
+umask 077
+export RETRACE_TEST_DISABLE_FILE_LOGGING=1 RETRACE_TEST_NONINTERACTIVE=1
+export RETRACE_RECORDED_PASS_DIR="$run"
+python3 -B scripts/speech_accuracy/prepare_sentences.py --inventory "$ref/holdout.json" --output "$run/holdout.bin"
+swift test --filter RecordedSentenceReplayTests
+```
+
+The recording test stops with an explicit skip whenever a model reading is due. For each printed `PUBLIC_REQUESTS` batch, use its stage and SHA-256 as `stage` and `pin`. Set `model` to the local path of the pinned multilingual Small model for stage 1 or Large v3 Turbo for stages 2 and 3. Each request binds the PCM, prompt, language and timing options. The decoder checks the request digest and model bytes before inference. Keep the test data, generated requests, answers and results private. Use only public clips in this exchange.
+
+```sh
+RETRACE_RECORDED_PASS_STAGE="$stage" RETRACE_RECORDED_REQUEST_SHA256="$pin" \
+  RETRACE_RECORDED_PASS_MODEL="$model" swift test --filter RecordedModelReplayTests
+swift test --filter RecordedSentenceReplayTests
+```
+
+Repeat only for outstanding requests. Keep the same scratch directory for all stages of one run. An intermediate skip, a decoder result or a transcription in the model log cannot establish what the reader saw. Require a final passing recording test with `SAVED_REPLAY stages=72 awaiting=0` and no skips. A selective third pass may legitimately make no request. The score measures the text actually retained at each stage, including cases where earlier wording won.
+
+```sh
+python3 -B scripts/speech_accuracy/saved_sentences.py --inventory "$ref/holdout.json" --results "$run/results.json"
+PYTHONPATH=scripts python3 -B -m unittest discover -s scripts/speech_accuracy -p 'test_*.py'
+```
