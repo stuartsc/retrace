@@ -46,8 +46,35 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         }
     }
 
+    func testRunawayWiderDecodeCannotOverwriteLiveOrSupplyAnExcerpt() async throws {
+        for loop in [
+            "We saw " + String(repeating: "a little bit of ", count: 53) + "that.",
+            String(repeating: "Wait, wait. WAIT! wait? ", count: 4),
+        ] {
+            let result = try await widenSpokenPrefix(with: loop)
+            XCTAssertTrue(result.liveText == ["Review the quote"])
+            XCTAssertTrue(result.excerpt == nil)
+            XCTAssertEqual(result.metrics.submittedResults, 1)
+            XCTAssertEqual(result.metrics.blankResults, 0)
+            XCTAssertEqual(result.metrics.rejectedDecoderLoops, 1)
+        }
+    }
+
+    func testOnlySustainedRepetitionAtAnImpossibleRateCountsAsALoop() {
+        let repeated = String(repeating: "one two three four ", count: 4)
+        XCTAssertTrue(LocalWindowedPreviewRecognizer.isDecoderLoop(repeated, frames: 19_200, sampleRate: 16_000))
+        XCTAssertFalse(LocalWindowedPreviewRecognizer.isDecoderLoop(repeated, frames: 80_000, sampleRate: 16_000))
+        XCTAssertFalse(LocalWindowedPreviewRecognizer.isDecoderLoop(repeated, frames: 25_600, sampleRate: 16_000))
+        let punctuated = repeated + "... !!! ? . ,"
+        XCTAssertFalse(LocalWindowedPreviewRecognizer.isDecoderLoop(punctuated, frames: 32_000, sampleRate: 16_000))
+        let varied = (1...32).map(String.init).joined(separator: " ")
+        XCTAssertFalse(LocalWindowedPreviewRecognizer.isDecoderLoop(varied, frames: 19_200, sampleRate: 16_000))
+    }
+
     func testWideningDecodeWithSpeechStillUpdatesLiveAndTheSavedDraft() async throws {
-        for widerText in ["(music) keep this", "Review the revised quote"] {
+        for widerText in ["(music) keep this", "Review the revised quote",
+                          "Check one two, check one two, check one two.",
+                          "Peter Piper picked a peck of pickled peppers. Peter Piper picked a peck of pickled peppers."] {
             let result = try await widenSpokenPrefix(with: widerText)
             XCTAssertEqual(result.liveText.count, 2, widerText)
             XCTAssertEqual(result.liveText.first, "Review the quote", widerText)

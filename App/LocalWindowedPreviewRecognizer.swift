@@ -12,6 +12,7 @@ public struct LocalWindowedPreviewMetrics: Encodable, Sendable {
     public fileprivate(set) var inferenceStarted = 0
     public fileprivate(set) var inferenceCompleted = 0
     public fileprivate(set) var blankResults = 0
+    public fileprivate(set) var rejectedDecoderLoops = 0
     public fileprivate(set) var submittedResults = 0
     public fileprivate(set) var governorCancelled = 0
     public fileprivate(set) var privacyRevoked = 0
@@ -660,8 +661,38 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         metrics.inferenceCompleted += 1
         let milliseconds = Double(AudioCaptureClock.nowNanos() - began) / 1_000_000
         metrics.maximumInferenceMilliseconds = max(milliseconds, metrics.maximumInferenceMilliseconds ?? 0)
-        if update == nil { metrics.blankResults += 1 }
+        guard let update else { metrics.blankResults += 1; return nil }
+        if Self.isDecoderLoop(update.text, frames: audible.pcm.count / 2, sampleRate: audible.identity.sampleRate) {
+            metrics.rejectedDecoderLoops += 1
+            return nil
+        }
         return update
+    }
+
+    /// Reject only a physically implausible burst from ONE decode. Normal rates,
+    /// short stutters, and repeated words from distinct windows never qualify.
+    /// Keep the existing Live prefix and leave the original available for review.
+    static func isDecoderLoop(_ text: String, frames: Int, sampleRate: Int) -> Bool {
+        guard frames > 0, sampleRate > 0 else { return false }
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard words.count >= 16, Double(words.count) * Double(sampleRate) > 10 * Double(frames) else { return false }
+        let tokens = words.map { word -> String in
+            let token = word.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            return token.rangeOfCharacter(from: .alphanumerics) != nil ? token : ""
+        }
+        // Punctuation-only tokens can break a phrase, but cannot raise the speech rate.
+        let spoken = tokens.reduce(0) { $0 + ($1.isEmpty ? 0 : 1) }
+        guard spoken >= 16, Double(spoken) * Double(sampleRate) > 10 * Double(frames) else { return false }
+        for period in 1...8 {
+            var matched = 0
+            for i in period..<tokens.count {
+                guard !tokens[i].isEmpty, tokens[i] == tokens[i - period] else { matched = 0; continue }
+                matched += 1
+                // The initial phrase plus at least three exact consecutive copies.
+                if matched + period >= max(16, 4 * period) { return true }
+            }
+        }
+        return false
     }
 
     private func acquireForPreview() async throws -> BackgroundProcessingPermit? {
