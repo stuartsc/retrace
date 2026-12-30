@@ -6,6 +6,7 @@ import Storage
 import XCTest
 @testable import App
 @testable import Database
+@testable import Retrace
 
 /// Diagnostic replay of 24 public VCTK sentences as one continuous conversation.
 /// Never opens a capture device or publishes results to the recording database.
@@ -20,8 +21,8 @@ final class PublicStreamReplayTests: XCTestCase {
         let spans: [Span]
     }
 
-    // Transfers the bounded public fixture output to the test target that links
-    // ConversationReading. No file path or live recording store is opened by that test.
+    // Transfers the bounded public fixture output to the independent dashboard
+    // replay. No file path or live recording store is opened by that test.
     private struct PresentationInput: Encodable {
         struct Row: Encodable {
             let id: Int64
@@ -130,6 +131,8 @@ final class PublicStreamReplayTests: XCTestCase {
               let modelPath = env["RETRACE_SUSTAINED_PREVIEW_MODEL"] else {
             throw XCTSkip("Supply the pinned public speech pack and local Tiny model to measure paced speech")
         }
+        guard env["RETRACE_TEST_DISABLE_FILE_LOGGING"] == "1",
+              env["RETRACE_TEST_NONINTERACTIVE"] == "1" else { throw VoiceRecognitionError.invalidInput }
         let pack = try checked(URL(fileURLWithPath: path).appendingPathComponent("holdout.bin"),
             bytes: 3_235_934, sha: "eeb03b89b2e9cf708135d98e12d0f0295005ea644403a86670ca74bfca0774eb")
         var offset = 0, stream = Data()
@@ -164,7 +167,10 @@ final class PublicStreamReplayTests: XCTestCase {
         let queries = AudioTranscriptionQueries(db: try XCTUnwrap(pointer), conversationLineage: lineage)
         let storeID = try await db.activityStoreID()
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
-        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID })
+        let output = AudioPrivacyOutput()
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID },
+            output: output, check: { try await db.requireAudioPrivacyAccess(to: $0) },
+            registerClock: { try await db.registerAudioPrivacyClock($0) })
         let ledger = WindowedRecordingExcerpts(storeID: storeID)
         let unavailable = WhisperCppTranscriptionService(modelPath: root.appendingPathComponent("absent.bin").path)
         let model = LocalWindowedPreviewModel(selection: { selection })
@@ -253,6 +259,23 @@ final class PublicStreamReplayTests: XCTestCase {
                     storeID: storeID, lineage: lineage, originals: originalSamples, snapshot: finalSnapshot)
             }
             fflush(stdout)
+            if let folder = env["RETRACE_PACED_REVIEW_MODELS"] {
+                let models = URL(fileURLWithPath: folder, isDirectory: true)
+                let small = models.appendingPathComponent("ggml-small.bin")
+                let turbo = models.appendingPathComponent("ggml-large-v3-turbo.bin")
+                try verifyPublicSpeechModel(small, stage: 1)
+                try verifyPublicSpeechModel(turbo, stage: 2)
+                let interval = DateInterval(start: start.addingTimeInterval(-1),
+                    end: start.addingTimeInterval(Double(covered) / 16_000 + 1))
+                let review = await PublicReviewReading(interval: interval, store: storeID, sequence: sequenceSHA256,
+                    queries: queries, lineage: lineage, originals: rows, markers: markers, media: media)
+                try await review.observe("draft")
+                try await PublicRecordingReviewRun.run(root: root, db: db, queries: queries,
+                    markers: markers, media: media, output: output, start: interval.start, end: interval.end,
+                    small: small, turbo: turbo) { stage in
+                        try await review.observe(stage)
+                    }
+            }
         } catch {
             channel.continuation.finish()
             await manager.stopProcessing()

@@ -1,14 +1,17 @@
 import base64
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from paced_report import (
-    DraftWindow, InputError, PRESENTATION_TEST, REPLAY_TEST, SavedRow, load_reference, passage_texts,
+    DraftWindow, InputError, PRESENTATION_TEST, REPLAY_TEST, SavedRow, evaluate, load_reference, main, passage_texts,
     reconstruct_live, replay_records, score_layers, validate_recordings, verify_linkage, verify_test_receipts,
     verify_xctest, wire,
 )
@@ -340,6 +343,264 @@ class PacedCompletionTests(unittest.TestCase):
             with self.assertRaisesRegex(InputError, "xctest_receipts_required"):
                 verify_test_receipts("verified", replay, None)
             verify_test_receipts("verified", replay, presentation)
+            # The paced test now links Conversation directly. Older receipts
+            # used AppTests. Both start and finish must name the same target.
+            modern = test_envelope(("RetraceTests", *REPLAY_TEST[1:]))
+            replay.write_text("\n".join(modern) + "\n")
+            verify_test_receipts("verified", replay, presentation)
+            for bad in ("OtherTests", "AppTests"):
+                replay.write_text("\n".join(line.replace("RetraceTests.", bad + ".")
+                                            if "passed (" in line else line for line in modern) + "\n")
+                with self.assertRaisesRegex(InputError, "xctest_result"):
+                    verify_test_receipts("verified", replay, presentation)
+
+
+class PacedAutomaticReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.reference = ["one", "two", "three", "two"]
+        self.draft = "one two three two"
+        self.saved = span(2, 20, self.draft)
+        self.paced = [f"PACED_PUBLIC {encoded(value)}" for value in (
+            snapshot(1), snapshot(30, self.saved),
+        )]
+        self.digest = hashlib.sha256(("\n".join(self.paced) + "\n").encode()).hexdigest()
+        self.paced.append(f"PACED_SEQUENCE 2 {self.digest}")
+        self.paced.extend((
+            'PACED_METRICS {"submittedResults":1,"inferenceCompleted":1,"inferenceStarted":1}',
+            "PACED_DELAY_NS 123", "PACED_ROWS 1 PENDING 1", "PACED_SAVED " + encoded(self.saved),
+            "PACED_PROOF indexed=1 verified=1 recovery=1 covered=50",
+        ))
+        origin = {"recordingGeneration": "generation", "continuityID": "continuity",
+                  "startSample": 0, "sampleCount": 50, "sampleRate": 16_000, "approximateOrigin": 0}
+        self.input = {
+            "spacing": "adjacent", "sequenceSHA256": self.digest, "storeID": "public-fixture", "start": 0,
+            "end": 2 + 50 / 16_000,
+            "rows": [{"id": 98, "text": self.draft, "startTime": 0, "endTime": 50 / 16_000, "createdAt": 1,
+                      "path": "public-example", "status": "pending", "original": origin,
+                      "excerpt": {"samples": [2, 20], "windows": [[2, 20]], "lengths": [len(self.draft)],
+                                  "grant": 0}}],
+            "preview": [{"span": self.saved, "source": origin, "final": True}],
+        }
+        history = [{"rowID": 98, "text": self.draft, "live": False, "alternatives": []}]
+        self.view = {
+            "spacing": "adjacent", "history": history, "liveAndHistory": history,
+            "recordings": [{"rowID": 98, "fileSamples": [0, 50], "recognisedWindows": [[2, 20]]}],
+            "unverifiedOverlapCandidates": [],
+        }
+        self.first = ("PUBLIC_REVIEW stage=first status=complete pending_before=1 pending_after=0 "
+                      "recovery_recordings=1 small_readings=1 small_errors=0")
+        self.processed = "PUBLIC_REVIEW stage=processed first_pass=1 quality_checked=0 context_checked=0 retained_excerpts=1"
+        self.reviewed = "PUBLIC_REVIEW stage=reviewed first_pass=0 quality_checked=1 context_checked=1 retained_excerpts=0"
+        self.turn = ("PUBLIC_REVIEW stage=automatic turn=1 turbo_unprompted=1 turbo_contextual=1 turbo_errors=0 "
+                     "ready=true quality_remaining=exhausted context_remaining=exhausted")
+        self.ending = "PUBLIC_REVIEW stage=automatic status=exhausted"
+        self.receipts = [self.reading("draft"), self.first, self.processed, self.reading("processed"),
+                         self.turn, self.ending, self.reviewed,
+                         self.reading("reviewed", entries=[{"id": 99, "text": "one three two", "pass": 3}])]
+
+    def reading(self, stage, **overrides):
+        fields = {"sequence": self.digest, "stage": stage, "recordings": 1, "indexed": 1,
+                  "checkedAnchors": 1, "overlapsToVerify": 0,
+                  "lines": overrides.pop("entries", [{"id": 98, "text": self.draft, "pass": 1}]),
+                  **overrides}
+        return "PUBLIC_REVIEW_READING " + encoded(fields)
+
+    def evaluate(self, receipts, *, legacy=False, with_envelopes=True, before_handoff=False, modern=True, cli=False):
+        paced = self.paced.copy()
+        handoff = self.input.copy()
+        view = self.view.copy()
+        if legacy:
+            paced.pop(2)
+            handoff.pop("sequenceSHA256")
+        else:
+            view["inputSHA256"] = hashlib.sha256(json.dumps(handoff).encode()).hexdigest()
+        handoff_line = "PACED_PRESENTATION_INPUT " + encoded(handoff)
+        tail = [*receipts, handoff_line] if before_handoff else [handoff_line, *receipts]
+        with TemporaryDirectory() as folder:
+            replay, presentation, replay_err, view_err = (Path(folder) / name for name in (
+                "replay", "presentation", "replay.err", "presentation.err",
+            ))
+            replay.write_text("\n".join(paced + tail) + "\n")
+            presentation.write_text("PACED_PRESENTATION " + encoded(view) + "\n")
+            kwargs = {}
+            if with_envelopes:
+                test = ("RetraceTests", *REPLAY_TEST[1:]) if modern else REPLAY_TEST
+                replay_err.write_text("\n".join(test_envelope(test)) + "\n")
+                view_err.write_text("\n".join(test_envelope(PRESENTATION_TEST)) + "\n")
+                kwargs = {"replay_stderr": replay_err, "presentation_stderr": view_err}
+            with patch("paced_report.load_reference", return_value=(self.reference, {"adjacent": 50})):
+                if cli:
+                    options = ["paced_report.py", "--inventory", folder, "--pcm", folder,
+                               "--replay-log", str(replay), "--presentation", str(presentation)]
+                    for name, value in kwargs.items():
+                        options.extend(("--" + name.replace("_", "-"), str(value)))
+                    stdout, stderr = StringIO(), StringIO()
+                    with patch.object(sys, "argv", options), redirect_stdout(stdout), redirect_stderr(stderr):
+                        status = main()
+                    return status, stdout.getvalue(), stderr.getvalue()
+                return evaluate(None, None, replay, presentation, **kwargs)
+
+    def test_linked_replay_scores_actual_displayed_stages_without_leaking_receipts(self):
+        report = self.evaluate(self.receipts)
+        review = report.pop("automatic_quality_replay")
+        self.assertEqual(report, self.evaluate([]))
+        self.assertEqual(review["automatic_review"]["context_status"], "promoted")
+        self.assertTrue(review["automatic_review"]["last_observed_turn"]["ready"])
+        self.assertTrue(review["quality_gate"]["passed"])
+        self.assertEqual(review["word_loss_basis"], "independent_reference_alignments")
+        stages = review["stages"]
+        self.assertEqual(stages["reviewed"]["primary_passage_counts"]["context_review"], 1)
+        self.assertEqual(stages["reviewed"]["word_accuracy"]["correct_live_reference_positions_lost"], 1)
+        self.assertEqual(stages["reviewed"]["word_accuracy"]["correct_draft_reference_positions_lost"], 1)
+        self.assertEqual(stages["reviewed"]["word_accuracy"]["deletions"], 1)
+        self.assertEqual(stages["reviewed"]["word_accuracy"]["word_error_rate"], .25)
+        for private in (self.draft, "one three two", self.digest, '"sequence"', '"id"', '"text"'):
+            self.assertNotIn(private, json.dumps(review))
+
+    def test_requires_linked_passing_receipts_and_both_endpoints(self):
+        for receipts, options, category in (
+            (self.receipts, {"legacy": True}, "review_linkage_required"),
+            (self.receipts, {"with_envelopes": False}, "xctest_receipts_required"),
+            (self.receipts, {"modern": False}, "xctest_result"),
+            (self.receipts, {"before_handoff": True}, "review_receipt_order"),
+            (self.receipts[1:], {}, "review_reading"),
+            (self.receipts[:-1], {}, "review_reading"),
+            (self.receipts + self.receipts[-1:], {}, "review_category"),
+            (self.receipts[:1], {}, "review_receipt_count"),
+        ):
+            with self.subTest(category=category), self.assertRaisesRegex(InputError, category):
+                self.evaluate(receipts, **options)
+
+    def test_rejects_ambiguous_or_foreign_reading_evidence(self):
+        for altered, category in (
+            (self.reading("draft", sequence="0" * 64), "review_sequence"),
+            (self.reading("processed"), "review_stage"),
+            (self.reading("draft", recordings=2), "review_recordings"),
+            (self.reading("draft", entries=[{"id": 99, "text": self.draft, "pass": 1}]), "review_draft_mismatch"),
+            (self.reading("draft", entries=[{"id": 98, "text": "one three two", "pass": 1}]), "review_draft_mismatch"),
+            (self.reading("draft", entries=[{"id": 98, "text": self.draft, "pass": 1}] * 2), "review_line_identity"),
+            (self.reading("draft", entries=[{"id": 98, "text": self.draft, "pass": True}]), "receipt_integer"),
+            (self.reading("draft", entries=[]), "review_line_count"),
+            (self.reading("draft", extra=True), "receipt_fields"),
+        ):
+            with self.subTest(category=category), self.assertRaisesRegex(InputError, category):
+                self.evaluate([altered, *self.receipts[1:]])
+
+    def test_rejects_duplicate_or_contradictory_turns(self):
+        eligible = self.turn.replace("quality_remaining=exhausted", "quality_remaining=eligible")
+        for turns, category in (
+            ([eligible, self.turn], "review_turn_order"),
+            ([self.turn, self.turn.replace("turn=1", "turn=2")], "review_turn_order"),
+            ([eligible, self.turn.replace("turn=1", "turn=2").replace("unprompted=1", "unprompted=0")],
+             "review_turn_counts"),
+            ([self.turn.replace("unprompted=1", "unprompted=0")], "review_turn_ready"),
+            ([eligible], "review_end_status"),
+        ):
+            with self.subTest(category=category), self.assertRaisesRegex(InputError, category):
+                self.evaluate([*self.receipts[:4], *turns, *self.receipts[5:]])
+        with self.assertRaisesRegex(InputError, "review_end_status"):
+            self.evaluate([*self.receipts[:4], eligible, self.ending.replace("exhausted", "deferred"),
+                           *self.receipts[6:]])
+
+    def test_promoted_passage_requires_a_new_identity_and_a_supporting_call(self):
+        unsourced = self.reading("reviewed", entries=[{"id": 98, "text": self.draft, "pass": 3}])
+        with self.assertRaisesRegex(InputError, "review_line_identity"):
+            self.evaluate([*self.receipts[:-1], unsourced])
+        no_contextual_call = self.turn.replace("contextual=1", "contextual=0")
+        with self.assertRaisesRegex(InputError, "review_promotion_calls"):
+            self.evaluate([*self.receipts[:4], no_contextual_call, *self.receipts[5:]])
+
+    def test_timeout_does_not_credit_promotion_without_an_observed_call(self):
+        ending = "PUBLIC_REVIEW stage=automatic status=timedOut"
+        receipts = [*self.receipts[:4], ending, *self.receipts[6:]]
+        status, stdout, stderr = self.evaluate(receipts, cli=True)
+        self.assertEqual(status, 3)
+        self.assertEqual(stderr, "")
+        review = json.loads(stdout)["automatic_quality_replay"]
+        self.assertFalse(review["quality_gate"]["passed"])
+        classed = review["automatic_review"]
+        self.assertEqual(classed["context_status"], "uncorroborated_promotion")
+        self.assertEqual(classed["turns_observed"], 0)
+        self.assertEqual(classed["passes"]["context_review"], {
+            "observed_successful_inferences": 0,
+            "checked_recordings_before_review": 0,
+            "checked_recordings_after_review": 1,
+            "visible_promoted_passages": 0,
+            "uncorroborated_visible_passages": 1,
+        })
+
+    def test_context_seen_eligible_then_exhausted_needs_review_evidence(self):
+        no_context_call = self.turn.replace("contextual=1", "contextual=0")
+        eligible = no_context_call.replace("context_remaining=exhausted", "context_remaining=eligible")
+        exhausted = no_context_call.replace("turn=1", "turn=2")
+        reviewed = self.reviewed.replace("context_checked=1", "context_checked=0")
+        receipts = [*self.receipts[:4], eligible, exhausted, self.ending, reviewed, self.reading("reviewed")]
+        result = self.evaluate(receipts)["automatic_quality_replay"]
+        self.assertTrue(result["automatic_review"]["context_eligible_on_any_observed_turn"])
+        self.assertEqual(result["automatic_review"]["context_status"], "eligible_without_successful_inference")
+        self.assertIn("context_review_no_successful_inference", result["quality_gate"]["blocking_reasons"])
+
+    def test_cli_distinguishes_usable_review_failures_from_malformed_receipts(self):
+        no_context_call = self.turn.replace("contextual=1", "contextual=0")
+        retained = self.reviewed.replace("context_checked=1", "context_checked=0")
+        kept = [*self.receipts[:4], no_context_call, self.ending, retained, self.reading("reviewed")]
+        status, stdout, stderr = self.evaluate(kept, cli=True)
+        self.assertEqual((status, stderr), (0, ""))
+        review = json.loads(stdout)["automatic_quality_replay"]
+        self.assertTrue(review["quality_gate"]["passed"])
+        self.assertEqual(review["automatic_review"]["context_status"], "no_eligible_context_observed")
+        self.assertEqual(review["automatic_review"]["passes"]["word_review"], {
+            "observed_successful_inferences": 1,
+            "checked_recordings_before_review": 0,
+            "checked_recordings_after_review": 1,
+            "visible_promoted_passages": 0,
+            "uncorroborated_visible_passages": 0,
+        })
+        for index, replacement, reason in (
+            (1, self.first.replace("status=complete", "status=incomplete").replace("pending_after=0", "pending_after=1"),
+             "first_pass_incomplete"),
+            (1, self.first.replace("small_errors=0", "small_errors=1"), "first_pass_inference_errors"),
+            (4, no_context_call.replace("turbo_errors=0", "turbo_errors=1"), "automatic_inference_errors"),
+            (4, no_context_call.replace("unprompted=1", "unprompted=0").replace("ready=true", "ready=false"),
+             "word_review_no_successful_inference"),
+            (4, self.turn, "context_review_no_new_checked_recording"),
+            (6, retained.replace("quality_checked=1", "quality_checked=0"), "word_review_no_new_checked_recording"),
+            (2, self.processed.replace("quality_checked=0", "quality_checked=1"), "word_review_no_new_checked_recording"),
+        ):
+            with self.subTest(reason=reason):
+                case = kept.copy()
+                case[index] = replacement
+                status, stdout, stderr = self.evaluate(case, cli=True)
+                self.assertEqual((status, stderr), (3, ""))
+                gate = json.loads(stdout)["automatic_quality_replay"]["quality_gate"]
+                self.assertFalse(gate["passed"])
+                self.assertIn(reason, gate["blocking_reasons"])
+        status, stdout, stderr = self.evaluate(self.receipts[:-1], cli=True)
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertEqual(json.loads(stderr), {"error": "review_reading"})
+        status, stdout, stderr = self.evaluate([], cli=True)
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertNotIn("automatic_quality_replay", json.loads(stdout))
+
+    def test_distinguishes_exhausted_no_context_deferred_scan_and_timeout(self):
+        no_context = self.turn.replace("contextual=1", "contextual=0")
+        no_promotion = self.reviewed.replace("context_checked=1", "context_checked=0")
+        for turn, count, ending, expected in (
+            (no_context, 1, "exhausted", "no_eligible_context_observed"),
+            (self.turn, 1, "exhausted", "inferred_without_visible_promotion"),
+            (no_context.replace("quality_remaining=exhausted", "quality_remaining=eligible"), 4,
+             "deferred", "deferred"),
+            (no_context.replace("context_remaining=exhausted", "context_remaining=scanIncomplete"), 4,
+             "deferred", "scan_incomplete"),
+            (self.turn, 0, "timedOut", "incomplete"),
+        ):
+            with self.subTest(expected=expected):
+                turns = [turn.replace("turn=1", f"turn={index}") for index in range(1, count + 1)]
+                received = [*self.receipts[:4], *turns, f"PUBLIC_REVIEW stage=automatic status={ending}",
+                            no_promotion, self.reading("reviewed")]
+                review = self.evaluate(received)["automatic_quality_replay"]["automatic_review"]
+                self.assertEqual(review["context_status"], expected)
+                self.assertEqual(review["turns_observed"], len(turns))
 
 
 class PacedScoringTests(unittest.TestCase):

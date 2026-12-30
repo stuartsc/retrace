@@ -280,6 +280,18 @@ private func requiredModel(_ stage: Int) -> String {
                : "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
 }
 
+func verifyPublicSpeechModel(_ url: URL, stage: Int) throws {
+    let properties = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
+    guard properties.isRegularFile == true, properties.isSymbolicLink == false,
+          let size = properties.fileSize, (1...2_000_000_000).contains(size) else { throw ReplayError.model }
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    var hash = SHA256()
+    while let block = try file.read(upToCount: 1_048_576), !block.isEmpty { hash.update(data: block) }
+    let pin = hash.finalize().map { String(format: "%02x", $0) }.joined()
+    guard pin == requiredModel(stage) else { throw ReplayError.model }
+}
+
 private actor ReplayReader: TranscriptionProtocol {
     let directory: URL
     let index, stage: Int
@@ -362,12 +374,8 @@ final class RecordedModelReplayTests: XCTestCase {
         guard !batch.requests.isEmpty else { throw XCTSkip("No new requests for this stage") }
         guard batch.pin == env["RETRACE_RECORDED_REQUEST_SHA256"] else { throw ReplayError.changedRequest }
         let modelURL = URL(fileURLWithPath: model)
-        let file = try FileHandle(forReadingFrom: modelURL)
-        defer { try? file.close() }
-        var hash = SHA256()
-        while let block = try file.read(upToCount: 1_048_576), !block.isEmpty { hash.update(data: block) }
-        let pin = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        guard pin == requiredModel(stage) else { throw ReplayError.model }
+        try verifyPublicSpeechModel(modelURL, stage: stage)
+        let pin = requiredModel(stage)
         let service = stage == 1
             ? WhisperCppTranscriptionService(modelPath: model, useGPU: false)
             : WhisperCppTranscriptionService(modelPath: model, samplingStrategy: .beamSearch(beamSize: 5), useGPU: false)

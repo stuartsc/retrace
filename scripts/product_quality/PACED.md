@@ -1,9 +1,27 @@
 # Public paced speech report
 
-Run the App public continuous-stream replay with the pinned VCTK pack and
-`RETRACE_PACED_EXPORT_PRESENTATION=1`. Keep its full output in a private file.
+Both cases now live in the UI test target, so the worker can compare the
+updated and reopened Conversation projections on the same private database.
+Run `RetraceTests.PublicStreamReplayTests/testPublicContinuousStream` with
+the pinned public VCTK pack. Keep its full output in a private file.
+Set the following environment for the replay.
+
+```sh
+umask 077
+export RETRACE_TEST_DISABLE_FILE_LOGGING=1 RETRACE_TEST_NONINTERACTIVE=1
+export RETRACE_RECORDED_PASS_DIR="$PUBLIC_REFERENCE_DIR"
+export RETRACE_SUSTAINED_PREVIEW_MODEL="$PINNED_TINY_MODEL"
+export RETRACE_PACED_EXPORT_PRESENTATION=1 RETRACE_PACED_SPACING=adjacent
+export PUBLIC_PACK="$PUBLIC_REFERENCE_DIR/holdout.bin"
+```
+
+Use `room` for the comparison with 400 ms gaps. The quality service is
+deliberately unavailable during preview. Leave `RETRACE_PACED_REVIEW_MODELS`
+unset for a preview-only run.
+
 Pass the single `PACED_PRESENTATION_INPUT` payload to the UI public
-conversation presentation test as `RETRACE_PACED_PRESENTATION_INPUT`.
+`RetraceTests.PublicStreamPresentationTests/testPublicConversationPresentation`
+case as `RETRACE_PACED_PRESENTATION_INPUT`.
 Keep its single `PACED_PRESENTATION` line in a second private file. Save each
 direct XCTest stderr stream separately. After each process terminates, append
 `PACED_EXIT` and its actual numeric exit status to the corresponding stderr
@@ -54,3 +72,31 @@ preserves the scoring of the primary displayed words.
 
 This reports what the test diagnostics delivered. It does not exercise the
 installed app or measure pixels drawn on screen.
+
+## Follow the recordings through automatic review
+
+To continue past the initial save, set `RETRACE_PACED_REVIEW_MODELS` to a
+directory containing the pinned `ggml-small.bin` and
+`ggml-large-v3-turbo.bin` before the first process starts. Both model
+files must match their expected hashes. No microphone or personal database
+is opened. The replay checks each saved file, the current text returned by
+search and the projected wording before and after the automatic review
+turns. The result includes separate counts of model calls, reviews recorded
+in the database and passages visibly changed. A successful review can keep
+the earlier wording. Independent alignments can disagree on the positions
+of repeated words.
+
+The test supplies a quiet machine and background grants, including a
+one-second admission check while the saved-audio worker runs. Initial
+processing uses elapsed time. Later turns advance the rest between grants
+only. The inference calls, model loading and their readiness deadlines
+run in real time. Progress messages count exact repeated model inputs
+and verbatim responses within the run without printing their fingerprints.
+Do not extrapolate these timings to throughput on an active laptop.
+
+Run the same report command and check its exit status. Status 3 emits the
+report but flags incomplete or unsupported review evidence. Status 2
+means the input could not be validated. Status 0 indicates that the
+requested evidence checks passed. A preview-only run cannot establish
+that either later pass ran. Always check the error counts and retained
+words independently of the process status.

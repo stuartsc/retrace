@@ -34,10 +34,33 @@ SEQUENCE = re.compile(rf"([1-9][0-9]{{0,3}}) ({SHA256.pattern})")
 START_OF_LOG_LINE = re.compile(r"^\[\d{4}-\d\d-\d\dT[^\]]+\]")
 OPTIONAL_PASSAGE = {"rowID", "trace", "originalRecordingWording", "earlierDraftEnding"}
 REPLAY_TEST = ("AppTests", "PublicStreamReplayTests", "testPublicContinuousStream")
+REVIEW_REPLAY_TEST = ("RetraceTests", *REPLAY_TEST[1:])
 PRESENTATION_TEST = ("RetraceTests", "PublicStreamPresentationTests", "testPublicConversationPresentation")
 FIXTURE_LIMIT = 16
 REPLAY_LIMIT = 8 * 1024 * 1024
 WIRE_LIMIT = 64_000
+REVIEW_PAGE_LIMIT = 200
+REVIEW_COUNT = r"[0-9]{1,6}"
+REVIEW_SELECTION = r"eligible|exhausted|scanIncomplete"
+REVIEW_READING = "PUBLIC_REVIEW_READING "
+REVIEW_FIRST = re.compile(
+    rf"PUBLIC_REVIEW stage=first status=(?P<status>complete|incomplete) "
+    rf"pending_before=(?P<pending_before>{REVIEW_COUNT}) pending_after=(?P<pending_after>{REVIEW_COUNT}) "
+    rf"recovery_recordings=(?P<recovery_recordings>{REVIEW_COUNT}) "
+    rf"small_readings=(?P<small_readings>{REVIEW_COUNT}) small_errors=(?P<small_errors>{REVIEW_COUNT})"
+)
+REVIEW_SAVED = re.compile(
+    rf"PUBLIC_REVIEW stage=(?P<stage>processed|reviewed) first_pass=(?P<first_pass>{REVIEW_COUNT}) "
+    rf"quality_checked=(?P<quality_checked>{REVIEW_COUNT}) context_checked=(?P<context_checked>{REVIEW_COUNT}) "
+    rf"retained_excerpts=(?P<retained_excerpts>{REVIEW_COUNT})"
+)
+REVIEW_TURN = re.compile(
+    rf"PUBLIC_REVIEW stage=automatic turn=(?P<turn>[1-9][0-9]?) turbo_unprompted=(?P<unprompted>{REVIEW_COUNT}) "
+    rf"turbo_contextual=(?P<contextual>{REVIEW_COUNT}) turbo_errors=(?P<errors>{REVIEW_COUNT}) "
+    rf"ready=(?P<ready>true|false) quality_remaining=(?P<quality_remaining>{REVIEW_SELECTION}) "
+    rf"context_remaining=(?P<context_remaining>{REVIEW_SELECTION})"
+)
+REVIEW_END = re.compile(r"PUBLIC_REVIEW stage=automatic status=(?P<status>exhausted|deferred|timedOut)")
 
 
 def load_reference(inventory, pcm):
@@ -150,11 +173,17 @@ def replay_records(log):
         if stripped.startswith("RETRACE_XCTEST_EXIT"):
             require(stripped == "RETRACE_XCTEST_EXIT status=0", "test_failure")
         if metrics_prefix is not None and not line.startswith(("PACED_PUBLIC ", "PACED_SEQUENCE ")):
-            require("PACED_" not in line, "replay_marker")
+            require("PACED_" not in line and "PUBLIC_REVIEW" not in line, "replay_marker")
             restored = metrics_prefix + line
             require(isinstance(decode_json(restored.encode("utf-8")), dict), "replay_metrics")
             records["METRICS"].append(restored)
             metrics_prefix = None
+            continue
+        if "PUBLIC_REVIEW" in line:
+            require(line.startswith((REVIEW_READING, "PUBLIC_REVIEW ")) and "PACED_" not in line,
+                    "review_marker")
+            records["REVIEW"].append(line)
+            positions["REVIEW"].append(index)
             continue
         if "PACED_" not in line:
             continue
@@ -186,6 +215,8 @@ def replay_records(log):
     require(positions["PUBLIC"][-1] < positions["ROWS"][0] < positions["SAVED"][0]
             <= positions["SAVED"][-1] < positions["PROOF"][0] < positions["PRESENTATION_INPUT"][0],
             "replay_receipt_order")
+    if positions["REVIEW"]:
+        require(positions["PRESENTATION_INPUT"][0] < positions["REVIEW"][0], "review_receipt_order")
     return records
 
 
@@ -449,12 +480,17 @@ def verify_xctest(stderr, test):
             and all(re.fullmatch(pattern, record) for pattern, record in zip(expected, records)), "xctest_result")
 
 
-def verify_test_receipts(linkage, replay_stderr, presentation_stderr):
+def verify_test_receipts(linkage, replay_stderr, presentation_stderr, *, review=False):
     if replay_stderr is None and presentation_stderr is None:
         require(linkage == "legacy_unlinked", "xctest_receipts_required")
         return
     require(replay_stderr is not None and presentation_stderr is not None, "xctest_receipts_required")
-    verify_xctest(read_bounded(replay_stderr, REPLAY_LIMIT), REPLAY_TEST)
+    replay = read_bounded(replay_stderr, REPLAY_LIMIT)
+    # Moving the same fixture to the dashboard target lets it keep the real
+    # in-memory recording anchors during review. Still require one exact case.
+    modern_start = b"Test Case '-[RetraceTests.PublicStreamReplayTests testPublicContinuousStream]' started."
+    target = REVIEW_REPLAY_TEST if review or modern_start in replay.splitlines() else REPLAY_TEST
+    verify_xctest(replay, target)
     verify_xctest(read_bounded(presentation_stderr, REPLAY_LIMIT), PRESENTATION_TEST)
 
 
@@ -479,7 +515,7 @@ def projection(view, *, spacing, recordings, saved_rows, preview, limit, legacy_
     }
 
 
-def score_layers(reference, layers):
+def score_layers(reference, layers, comparisons=None, *, loss_unit="words"):
     scores = {}
     matches = {}
     for key, texts in layers.items():
@@ -494,9 +530,216 @@ def score_layers(reference, layers):
             "word_error_rate": errors / len(reference),
         }
         matches[key] = set(alignment)
-    for key in ("raw_saved", "history", "live_and_history"):
-        scores[key]["correct_live_words_lost"] = len(matches["live"] - matches[key])
+    if comparisons is None:
+        comparisons = {"live": ("raw_saved", "history", "live_and_history")}
+    # Each layer is aligned independently. Ties can assign repeated words
+    # to different reference positions even when the wording is retained.
+    for baseline, targets in comparisons.items():
+        for target in targets:
+            scores[target][f"correct_{baseline}_{loss_unit}_lost"] = len(matches[baseline] - matches[target])
     return scores
+
+
+def review_categories(line, pattern):
+    match = pattern.fullmatch(line)
+    require(match is not None, "review_category")
+    return {key: int(value) if value.isascii() and value.isdecimal() else value
+            for key, value in match.groupdict().items()}
+
+
+def review_reading(line, stage, sequence, recording_count):
+    require(line.startswith(REVIEW_READING), "review_reading")
+    reading = fields(wire(line.removeprefix(REVIEW_READING)), {
+        "sequence", "stage", "recordings", "indexed", "checkedAnchors", "overlapsToVerify", "lines",
+    })
+    require(reading["sequence"] == sequence, "review_sequence")
+    require(reading["stage"] == stage, "review_stage")
+    require(integer(reading["recordings"], least=1, most=FIXTURE_LIMIT) == recording_count,
+            "review_recordings")
+    summary = {
+        "recordings": recording_count,
+        "indexed_rows": integer(reading["indexed"], most=REVIEW_PAGE_LIMIT),
+        "checked_anchors": integer(reading["checkedAnchors"], most=REVIEW_PAGE_LIMIT),
+        "overlaps_to_verify": integer(reading["overlapsToVerify"], most=REVIEW_PAGE_LIMIT**2),
+    }
+    lines = reading["lines"]
+    require(isinstance(lines, list) and 1 <= len(lines) <= REVIEW_PAGE_LIMIT, "review_line_count")
+    primary = []
+    seen = set()
+    passes = {"first_pass": 0, "word_review": 0, "context_review": 0}
+    pass_names = tuple(passes)
+    for item in lines:
+        fields(item, {"id", "pass", "text"})
+        row_id = integer(item["id"], least=1)
+        require(row_id not in seen, "review_line_identity")
+        seen.add(row_id)
+        text = word_text(item["text"])
+        require("\0" not in text, "review_line_text")
+        stage_pass = integer(item["pass"], least=1, most=3 if stage == "reviewed" else 1)
+        primary.append((row_id, text, stage_pass))
+        passes[pass_names[stage_pass - 1]] += 1
+    require(sum(any(char.isalpha() for char in text) for _, text, _ in primary) <= summary["indexed_rows"],
+            "review_indexed_rows")
+    summary["primary_passage_counts"] = passes
+    return primary, summary
+
+
+def review_saved_counts(line, stage, recording_count):
+    counts = review_categories(line, REVIEW_SAVED)
+    require(counts.pop("stage") == stage, "review_stage")
+    require(all(count <= recording_count for count in counts.values()), "review_stage_counts")
+    return counts
+
+
+def automatic_turns(lines, status, recording_count):
+    limit = min(recording_count * 5 + 4, 48)
+    require(len(lines) <= limit and (bool(lines) or status == "timedOut"), "review_turn_count")
+    previous = (0, 0, 0)
+    ready_observed = False
+    context_eligible = False
+    context_scan_incomplete = False
+    last = None
+    exhausted = False
+    unchanged = 0
+    for expected, line in enumerate(lines, 1):
+        turn = review_categories(line, REVIEW_TURN)
+        require(turn.pop("turn") == expected and not exhausted and unchanged < 3, "review_turn_order")
+        totals = (turn["unprompted"], turn["contextual"], turn["errors"])
+        require(all(before <= after for before, after in zip(previous, totals)), "review_turn_counts")
+        turn["ready"] = turn["ready"] == "true"
+        require(not turn["ready"] or totals[0] > 0, "review_turn_ready")
+        ready_observed |= turn["ready"]
+        context_eligible |= turn["context_remaining"] == "eligible"
+        context_scan_incomplete |= turn["context_remaining"] == "scanIncomplete"
+        exhausted = turn["quality_remaining"] == turn["context_remaining"] == "exhausted"
+        unchanged = unchanged + 1 if totals == previous else 0
+        previous = totals
+        last = turn
+    require(exhausted == (status == "exhausted"), "review_end_status")
+    if not exhausted:
+        reached_limit = len(lines) == limit or unchanged == 3
+        require(reached_limit == (status == "deferred"), "review_end_status")
+    return {
+        "status": status,
+        "turns_observed": len(lines),
+        "ready_on_any_observed_turn": ready_observed,
+        "context_eligible_on_any_observed_turn": context_eligible,
+        "context_scan_incomplete_on_any_observed_turn": context_scan_incomplete,
+        "last_observed_turn": last,
+    }
+
+
+def review_pass(inferences, checked_before, checked_after, visible, *, timed_out):
+    # A timeout can occur after publication but before the next call counts are
+    # logged. Keep the observed display and withhold promotion in that case.
+    uncorroborated = visible if inferences == 0 else 0
+    require(not uncorroborated or timed_out, "review_promotion_calls")
+    return {
+        "observed_successful_inferences": inferences,
+        "checked_recordings_before_review": checked_before,
+        "checked_recordings_after_review": checked_after,
+        "visible_promoted_passages": visible - uncorroborated,
+        "uncorroborated_visible_passages": uncorroborated,
+    }
+
+
+def context_outcome(turns, context, first_status):
+    last = turns["last_observed_turn"] or {}
+    if context["uncorroborated_visible_passages"]:
+        return "uncorroborated_promotion"
+    if context["visible_promoted_passages"]:
+        return "promoted"
+    if turns["status"] == "timedOut" or first_status == "incomplete":
+        return "incomplete"
+    if last.get("context_remaining") == "scanIncomplete":
+        return "scan_incomplete"
+    if context["observed_successful_inferences"]:
+        return "inferred_without_visible_promotion"
+    if turns["context_eligible_on_any_observed_turn"]:
+        return "eligible_without_successful_inference"
+    if turns["status"] == "exhausted" and last["errors"] == 0:
+        return "no_eligible_context_observed"
+    return "deferred"
+
+
+def quality_gate(first, turns, word, context):
+    last = turns["last_observed_turn"] or {}
+    status = turns["status"]
+    incomplete_reason = "automatic_timed_out" if status == "timedOut" else "automatic_" + status
+    reasons = []
+    for blocked, reason in (
+        (first["status"] != "complete", "first_pass_incomplete"),
+        (first["small_errors"] > 0, "first_pass_inference_errors"),
+        (status != "exhausted", incomplete_reason),
+        (last.get("errors", 0) > 0, "automatic_inference_errors"),
+    ):
+        if blocked:
+            reasons.append(reason)
+    for label, evidence in (("word_review", word), ("context_review", context)):
+        if (label == "context_review" and not turns["context_eligible_on_any_observed_turn"]
+                and not evidence["observed_successful_inferences"]
+                and not evidence["checked_recordings_after_review"]):
+            continue
+        if not evidence["observed_successful_inferences"]:
+            reasons.append(label + "_no_successful_inference")
+        if evidence["checked_recordings_after_review"] <= evidence["checked_recordings_before_review"]:
+            reasons.append(label + "_no_new_checked_recording")
+    return {"passed": not reasons, "blocking_reasons": reasons}
+
+
+def review_report(lines, *, linkage, sequence, recording_count, indexed, originals, view, reference, live):
+    require(linkage == "verified", "review_linkage_required")
+    require(len(lines) >= 7, "review_receipt_count")
+    draft_line, first_line, processed_counts_line, processed_line = lines[:4]
+    end_line, reviewed_counts_line, reviewed_line = lines[-3:]
+    require(draft_line.startswith(REVIEW_READING) and reviewed_line.startswith(REVIEW_READING), "review_reading")
+    first = review_categories(first_line, REVIEW_FIRST)
+    complete = first["pending_after"] == 0 and first["small_readings"] > 0
+    require(first["pending_before"] == recording_count and first["pending_after"] <= recording_count
+            and first["recovery_recordings"] == originals and (first["status"] == "complete") == complete,
+            "review_first_counts")
+    draft_lines, draft = review_reading(draft_line, "draft", sequence, recording_count)
+    require(draft_lines == [(item["rowID"], item["text"], 1) for item in view["history"]]
+            and draft["indexed_rows"] == draft["checked_anchors"] == indexed
+            and draft["overlaps_to_verify"] == len(view["unverifiedOverlapCandidates"]), "review_draft_mismatch")
+    readings = {"draft": draft_lines}
+    stages = {"draft": draft}
+    known_passes = {row_id: stage_pass for row_id, _, stage_pass in draft_lines}
+    for stage, line in (("processed", processed_line), ("reviewed", reviewed_line)):
+        readings[stage], stages[stage] = review_reading(line, stage, sequence, recording_count)
+        for row_id, _, stage_pass in readings[stage]:
+            require(known_passes.setdefault(row_id, stage_pass) == stage_pass, "review_line_identity")
+
+    processed = review_saved_counts(processed_counts_line, "processed", recording_count)
+    reviewed = review_saved_counts(reviewed_counts_line, "reviewed", recording_count)
+    require(processed["context_checked"] == 0, "review_stage_counts")
+    displayed = stages["reviewed"]["primary_passage_counts"]
+    require((not displayed["word_review"] or reviewed["quality_checked"] > 0)
+            and (not displayed["context_review"] or reviewed["context_checked"] > 0), "review_stage_counts")
+    stages["processed"]["saved_recording_counts"] = processed
+    stages["reviewed"]["saved_recording_counts"] = reviewed
+    ending = review_categories(end_line, REVIEW_END)["status"]
+    turns = automatic_turns(lines[4:-3], ending, recording_count)
+    calls = turns["last_observed_turn"] or {}
+    word = review_pass(calls.get("unprompted", 0), processed["quality_checked"], reviewed["quality_checked"],
+                       displayed["word_review"], timed_out=ending == "timedOut")
+    context = review_pass(calls.get("contextual", 0), processed["context_checked"], reviewed["context_checked"],
+                          displayed["context_review"], timed_out=ending == "timedOut")
+    turns["context_status"] = context_outcome(turns, context, first["status"])
+    turns["passes"] = {"word_review": word, "context_review": context}
+    layers = {stage: [text for _, text, _ in values] for stage, values in readings.items()}
+    scores = score_layers(reference, {"live": live, **layers},
+                          {"live": tuple(layers), "draft": ("processed", "reviewed")},
+                          loss_unit="reference_positions")
+    for stage, result in stages.items():
+        result["word_accuracy"] = scores[stage]
+    return {
+        "first_pass": first,
+        "automatic_review": turns,
+        "quality_gate": quality_gate(first, turns, word, context),
+        "word_loss_basis": "independent_reference_alignments",
+        "stages": stages,
+    }
 
 
 def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, presentation_stderr=None):
@@ -507,7 +750,8 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
     fields(handoff, {"spacing", "storeID", "start", "end", "rows", "preview"}, {"sequenceSHA256"})
     view = presentation_receipt(read_bounded(presentation, WIRE_LIMIT + 32))
     linkage = verify_linkage(records, handoff, handoff_bytes, view)
-    verify_test_receipts(linkage, replay_stderr, presentation_stderr)
+    review = records.get("REVIEW")
+    verify_test_receipts(linkage, replay_stderr, presentation_stderr, review=bool(review))
     spacing = handoff["spacing"]
     require(isinstance(spacing, str) and spacing in totals, "spacing")
     limit = totals[spacing]
@@ -544,12 +788,18 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
     for name, reading in projected.items():
         scores[name]["visible_earlier_draft_endings"] = reading.earlier_endings
         scores[name]["hidden_earlier_draft_endings"] = reading.hidden_endings
-    return {
+    report = {
         "spacing": spacing,
         "receipt_linkage": linkage,
         "reference_words": len(reference),
         "layers": scores,
     }
+    if review:
+        report["automatic_quality_replay"] = review_report(
+            review, linkage=linkage, sequence=handoff.get("sequenceSHA256"), recording_count=rows,
+            indexed=indexed, originals=originals, view=view, reference=reference, live=layers["live"],
+        )
+    return report
 
 
 def main():
@@ -569,6 +819,9 @@ def main():
         print('{"error":"unreadable_input"}', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
+    review = report.get("automatic_quality_replay")
+    if review and not review["quality_gate"]["passed"]:
+        return 3
     return 0
 
 
