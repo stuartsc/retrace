@@ -522,17 +522,19 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.30.13"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.30.14"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "cd6f358e3b23f74ce3cda0205cdcb120d2cae67727418a2d6847cc8928777bed"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "bb7bbcff1e5f4ebe0f3156cf9926ce76f9f74dd1c67d8c97e1a059b661f03ebd"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
+    "App/AudioPrivacyOutput.swift",
     "App/AudioSearch.swift",
     "App/BackgroundProcessingGovernor.swift",
+    "App/BackgroundTranscriptionService.swift",
     "App/Companion/CompanionController.swift",
     "App/Companion/CompanionLocalExecutor.swift",
     "App/Companion/CompanionSpeakerCatalog.swift",
@@ -557,12 +559,14 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Capture/Audio/MicrophoneAudioCapture.swift",
     "Database/Companion/CompanionDeliveryDatabase.swift",
     "Database/Queries/AudioTranscriptionQueries.swift",
+    "Database/Queries/ConversationAudioLineage.swift",
     "Processing/Audio/AudioBackfillManager.swift",
     "Processing/Audio/AudioContextualRefinementManager.swift",
     "Processing/Audio/AudioProcessingManager.swift",
     "Processing/Audio/AudioRefinementManager.swift",
     "Processing/Audio/AudioSpeechActivityPolicy.swift",
     "Processing/Audio/AudioTranscriptQualityPolicy.swift",
+    "Processing/Audio/ExcerptReadingAgreement.swift",
     "Processing/Audio/TranscriptRevisionQuality.swift",
     "Processing/Audio/WhisperCppTranscriptionService.swift",
     "Shared/Models/Audio.swift",
@@ -571,6 +575,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Shared/Models/NativeFirstPass.swift",
     "Shared/Models/ResourceUsage.swift",
     "Shared/Protocols/BackgroundProcessingProtocol.swift",
+    "Shared/Protocols/TranscriptionProtocol.swift",
     "Storage/Audio/AudioFileDecoder.swift",
     "Storage/Audio/ExactAudioDecoder.swift",
     "UI/ViewModels/AppCoordinatorWrapper.swift",
@@ -597,11 +602,13 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "App/Tests/LocalWindowedPreviewAdmissionTests.swift",
     "App/Tests/ProgressiveRecallSearchTests.swift",
     "App/Tests/RecognitionEchoFilterTests.swift",
+    "App/Tests/RefinementLoopPolicyTests.swift",
     "App/Tests/ResourceProcessingPolicyTests.swift",
     "App/Tests/ResourceUsageMonitorTests.swift",
     "App/Tests/RollingLiveSpeechRecognizerTests.swift",
     "App/Tests/SavedDraftSearchLatencyTests.swift",
     "App/Tests/SustainedLivePreviewTests.swift",
+    "App/Tests/WindowedExcerptAudioTests.swift",
     "App/Tests/WindowedRecordingExcerptTests.swift",
     "Capture/Tests/MicrophoneInputRoutingTests.swift",
     "Database/Tests/AudioRepairPolicyTests.swift",
@@ -631,6 +638,7 @@ VERIFIED_TRANSCRIPTION_NEW_FILES = {
     "App/ManualTranscriptReviews.swift",
     "App/Tests/AutomaticReviewBacklogTests.swift",
     "App/Tests/CompanionTranscriptSelectionTests.swift",
+    "Processing/Audio/ExcerptReadingAgreement.swift",
     "Processing/Tests/PublicTranscriptReplayTests.swift",
     "Processing/Tests/RetainedDraftReviewIntegrationTests.swift",
     "Processing/Tests/TranscriptRevisionQualityTests.swift",
