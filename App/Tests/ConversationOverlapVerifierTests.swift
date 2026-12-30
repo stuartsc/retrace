@@ -129,6 +129,21 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         XCTAssertFalse(ConversationOverlapVerifier.repeats(target, in: words("then walk home")))
     }
 
+    func testLongSharedSentenceAllowsOneInternalArticleButNoSecondOccurrence() {
+        let target = words("blue lanterns mark the trail past our old bridge at sunset")
+        let observed = words("blue lanterns mark a trail past our old bridge at sunset")
+        XCTAssertTrue(ConversationOverlapVerifier.corroborates(target, in: observed))
+        XCTAssertTrue(ConversationOverlapVerifier.repeats(target, in: observed))
+        XCTAssertFalse(ConversationOverlapVerifier.corroborates(target, in: observed + observed))
+        XCTAssertFalse(ConversationOverlapVerifier.corroborates(target, in: target + observed))
+        for term in ["no", "our", "their", "zero", "two", "not", "205", "18th"] {
+            var changed = observed
+            changed[3] = term
+            XCTAssertFalse(ConversationOverlapVerifier.corroborates(target, in: changed), term)
+        }
+        XCTAssertFalse(ConversationOverlapVerifier.corroborates(target, in: words("blue lanterns mark a trail past your old bridge at sunset")))
+    }
+
     func testDistinctiveNumericAnchorRequiresTheSameValue() {
         let target = words("we have 22 lanterns to set aside")
         XCTAssertTrue(ConversationOverlapVerifier.corroborates(target, in: words("we have 22 lanterns for set aside")))
@@ -197,6 +212,29 @@ final class ConversationOverlapVerifierTests: XCTestCase {
             try await ambiguous.recognise(pcm)
         }
         XCTAssertNil(twoInTheOverlap)
+        let lead = "bright lanterns mark the trail down past an old bridge in two"
+        let phrase = lead + " colors"
+        let variant = lead + " colours"
+        let regional = try makeCandidate(words(phrase), laterFinalSpelling: "colours")
+        for shared in [phrase, variant, variant.replacingOccurrences(of: "the trail", with: "a trail")] {
+            let confirmed = RecognitionFixture(expected: inputs, text: [shared, "other words", "moving on"])
+            let regionalProof = try await ConversationOverlapVerifier.verifyRecordedAudio(regional, earlierAAC: aacA, laterAAC: aacB) {
+                try await confirmed.recognise($0)
+            }
+            XCTAssertEqual(regionalProof?.candidate, regional)
+        }
+        for conflict in [lead + " dollars", lead, phrase + " not", variant.replacingOccurrences(of: "two", with: "ten")] {
+            let both = RecognitionFixture(expected: [inputs[0], laterShared], text: [conflict, conflict])
+            let mismatch = try await ConversationOverlapVerifier.verifyRecordedAudio(regional, earlierAAC: aacA, laterAAC: aacB) {
+                try await both.recognise($0)
+            }
+            XCTAssertNil(mismatch)
+        }
+        let genuineRepeat = RecognitionFixture(expected: inputs, text: [phrase, "other words", variant])
+        let duplicate = try await ConversationOverlapVerifier.verifyRecordedAudio(regional, earlierAAC: aacA, laterAAC: aacB) {
+            try await genuineRepeat.recognise($0)
+        }
+        XCTAssertNil(duplicate)
         XCTAssertThrowsError(try ExactAudioDecoder.decodeRegisteredAAC(aacA, expectedFrames: 240_084))
     }
 
@@ -232,7 +270,8 @@ final class ConversationOverlapVerifierTests: XCTestCase {
     private func makeCandidate(_ words: [String], replacing prior: ConversationOverlapCandidate? = nil,
                                rowIDs: (Int64, Int64) = (1, 2), source: AudioSource = .microphone,
                                originOffset: Double = 0, sampleOffset: Int64 = 0,
-                               earlierText: String? = nil, earlierIndex: Int = 0) throws -> ConversationOverlapCandidate {
+                               earlierText: String? = nil, earlierIndex: Int = 0,
+                               laterFinalSpelling: String? = nil) throws -> ConversationOverlapCandidate {
         let generation = prior?.earlierFile.recordingGeneration ?? UUID()
         let continuity = prior?.earlierFile.continuityID ?? UUID()
         let origin = Date(timeIntervalSince1970: 1_800_000_000 + originOffset)
@@ -241,10 +280,12 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         let b = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: 160_085 + sampleOffset,
             sampleCount: 240_086, sampleRate: 16_000, approximateOrigin: origin)
         let text = words.joined(separator: " ")
+        let laterText = laterFinalSpelling.map { (Array(words.dropLast()) + [$0]).joined(separator: " ") } ?? text
         return try XCTUnwrap(.init(storeID: prior?.storeID ?? UUID(), source: source, earlierRowID: rowIDs.0, laterRowID: rowIDs.1,
             earlierFile: a, laterFile: b, earlierTextSHA256: ConversationOverlapCandidate.textSHA256(earlierText ?? text),
-            laterTextSHA256: ConversationOverlapCandidate.textSHA256(text), samples: b.startSample..<(a.startSample + a.sampleCount),
-            words: words, earlierWords: earlierIndex..<(earlierIndex + words.count), laterWords: 0..<words.count))
+            laterTextSHA256: ConversationOverlapCandidate.textSHA256(laterText), samples: b.startSample..<(a.startSample + a.sampleCount),
+            words: words, earlierWords: earlierIndex..<(earlierIndex + words.count), laterWords: 0..<words.count,
+            laterFinalSpelling: laterFinalSpelling))
     }
 
     private func evidence(_ candidate: ConversationOverlapCandidate, pass: Int = 1,

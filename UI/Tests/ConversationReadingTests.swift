@@ -651,6 +651,55 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(readWindows([right, centre], previous: projected).rows(live: []).count, 2)
     }
 
+    func testAcousticallyCheckedRegionalEndingKeepsTheContinuationAndBothRecordings() throws {
+        let opening = "The painter put the last brush against the tree and mixed two"
+        let earlier = try window(82, at: 0, text: "Stop. " + opening + " colors.")
+        let later = try window(83, at: 160_080, text: opening + " colours. Add the details now.")
+        let initial = readWindows([later, earlier])
+        XCTAssertEqual(initial.rows(live: []).map(\.text), [later.row.text, earlier.row.text])
+        let candidate = try XCTUnwrap(initial.overlapCandidates.only)
+        XCTAssertEqual(candidate.words.last, "colors")
+        let certificate = try proof(candidate)
+        let joined = readWindows([later, earlier], previous: initial, proofs: [certificate])
+        let rows = joined.rows(live: [])
+        XCTAssertEqual(rows.map(\.text), ["Add the details now.", earlier.row.text])
+        XCTAssertEqual(rows.compactMap(\.actionItem?.recording?.audioPath), [later.row.audioPath, earlier.row.audioPath])
+        for ending in ["dollars", "collars", "numbers", "colours. Another"] {
+            let changed = try window(83, at: 160_080, text: opening + " " + ending + ". Add the details now.")
+            XCTAssertEqual(readWindows([changed, earlier], previous: joined, proofs: [certificate])
+                .rows(live: []).first?.text, changed.row.text)
+        }
+    }
+
+    func testEarlyReadingsKeepBothAmountsEvenWhenNormalisedWordsAgree() throws {
+        for (first, second) in [("Set the level at -20.", "Set the level at 20."),
+                                ("Send the fee of 20%.", "Send the fee of 20."),
+                                ("The result is - 20.", "The result is 20."),
+                                ("Please do not approve the order.", "Approve the order.")] {
+            for sameRange in [false, true] {
+                let range: Range<Int64>? = sameRange ? 170_000..<238_000 : nil
+                let a = try window(152, at: 0, text: first, timed: range)
+                let b = try window(153, at: 160_080, text: second, timed: range)
+                let reading = readWindows([b, a])
+                XCTAssertTrue(reading.overlapCandidates.isEmpty, first)
+                XCTAssertEqual(reading.rows(live: []).map(\.text), [second, first])
+            }
+        }
+    }
+
+    func testRegionalSpellingCannotHideAChangedSignOrQuestion() throws {
+        let opening = "Please check the sample and write down the final value as"
+        for (a, b) in [("-20 colors.", "20 colours."), ("20% colors.", "20 colours."),
+                       ("20 colors.", "20 colours?"), ("20 colors.", "20 colours. -"),
+                       ("red colors", "red colours,"), ("20 colors.", "20 -colours.")] {
+            let earlier = try window(82, at: 0, text: opening + " " + a)
+            let later = try window(83, at: 160_080, text: opening + " " + b + " Add the details.")
+            let page = readWindows([later, earlier])
+            XCTAssertTrue(page.overlapCandidates.isEmpty, "\(a) and \(b)")
+            XCTAssertEqual(page.rows(live: []).map(\.text), [later.row.text, earlier.row.text])
+        }
+    }
+
     func testAlternativeEndingRemainsVisibleAndPlaysItsOwnFile() throws {
         let recognised: Range<Int64> = 182_000..<224_000
         let earlier = try window(7, at: 0, text: "Please copy the transcript more than one.", timed: recognised)

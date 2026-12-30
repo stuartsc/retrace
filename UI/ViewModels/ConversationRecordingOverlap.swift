@@ -693,22 +693,66 @@ enum ConversationRecordingOverlap {
         let bothFirstPass = earlier.row.transcriptionPass == 1 && later.row.transcriptionPass == 1
         guard let range = matchingEdge(earlier.words, later.words, minimum: 2, allowTrailingWord: bothFirstPass,
                                        tailCount: tailInput?.count, headCount: headInput?.count) else { return nil }
+        // A trailing non-match normally stays on screen. Only extend the candidate
+        // across a regional variant within both decoder inputs, never into the next
+        // utterance. The audio verifier must still hear the entire extended phrase.
+        if bothFirstPass, range.count >= 10, range.upperBound == earlier.words.count - 1,
+           later.words.indices.contains(range.count), let last = earlier.words.last,
+           ConversationOverlapCandidate.regionalSpellings(last, later.words[range.count]) {
+            guard range.count < 24, range.count < (headInput?.count ?? later.words.count),
+                  !earlier.followsNegation(before: range.lowerBound) else { return nil }
+            // Normalisation can drop a minus, a unit or a question mark. Require
+            // literal agreement everywhere except the final word itself, including
+            // any freestanding symbols between that word and the continuation.
+            let a = earlier.spelling(of: range.lowerBound..<earlier.words.count)
+            let b = later.spelling(of: 0..<(range.count + 1))
+            guard a.dropLast().elementsEqual(b.dropLast()),
+                  let old = a.last, let new = b.last, old.hasPrefix(last),
+                  new.hasPrefix(later.words[range.count]) else { return nil }
+            let punctuation = old.dropFirst(last.count)
+            guard ["", ".", ",", "?", "!"].contains(String(punctuation)),
+                  new.dropFirst(later.words[range.count].count) == punctuation else { return nil }
+            return corroboratedMatch(earlier, later, words: range, shared: shared, extendSpelling: true)
+        }
         return corroboratedMatch(earlier, later, words: range, shared: shared)
     }
 
+    /// The discovery tokens discard punctuation. Check the actual displayed
+    /// words before hiding anything, even if both recognisers shared an input.
+    private static func canJoin(_ earlier: Recording, _ later: Recording, _ range: Range<Int>) -> Bool {
+        guard !earlier.followsNegation(before: range.lowerBound) else { return false }
+        let a = earlier.spelling(of: range)
+        let b = later.spelling(of: 0..<range.count)
+        if a == b { return true }
+        guard earlier.row.transcriptionPass == 1, later.row.transcriptionPass == 1,
+              a.count == b.count else { return false }
+        func plain(_ word: Substring) -> String {
+            var token = word
+            if let last = token.last, ".,!".contains(last) { token = token.dropLast() }
+            // Preserve signs, units and questions. Only a bare digit ordinal
+            // may match its written form, for example '5th' with 'fifth'.
+            if token.first?.isNumber == true, token.allSatisfy({ $0.isNumber || $0.isLetter }) {
+                return ConversationOverlapCandidate.normalisedWord(token)
+            }
+            return String(token)
+        }
+        return zip(a, b).allSatisfy { $0 == $1 || plain($0) == plain($1) }
+    }
+
     private static func corroboratedMatch(_ earlier: Recording, _ later: Recording, words range: Range<Int>,
-                                          shared: Range<Int64>) -> Match? {
+                                          shared: Range<Int64>, extendSpelling: Bool = false) -> Match? {
         let words = Array(earlier.words[range])
-        let laterRange = 0..<range.count
-        guard (earlier.row.transcriptionPass == 1 && later.row.transcriptionPass == 1) ||
-                (!earlier.followsNegation(before: range.lowerBound) && earlier.spelling(of: range) == later.spelling(of: laterRange)),
+        let earlierRange = range.lowerBound..<(range.upperBound + (extendSpelling ? 1 : 0))
+        let laterRange = 0..<earlierRange.count
+        guard canJoin(earlier, later, range),
               Set(words).count >= 2, hasUniqueMatch(words, in: earlier.words), hasUniqueMatch(words, in: later.words),
               let candidate = ConversationOverlapCandidate(storeID: earlier.anchor.storeID, source: earlier.anchor.source,
                 earlierRowID: earlier.row.id, laterRowID: later.row.id, earlierFile: earlier.anchor.identity,
                 laterFile: later.anchor.identity, earlierTextSHA256: ConversationOverlapCandidate.textSHA256(earlier.row.text),
-                laterTextSHA256: ConversationOverlapCandidate.textSHA256(later.row.text), samples: shared, words: words,
-                earlierWords: range, laterWords: laterRange) else { return nil }
-        return Match(earlierWords: range, laterCount: range.count, alternateEnding: nil, candidate: candidate)
+                laterTextSHA256: ConversationOverlapCandidate.textSHA256(later.row.text), samples: shared,
+                words: Array(earlier.words[earlierRange]), earlierWords: earlierRange, laterWords: laterRange,
+                laterFinalSpelling: extendSpelling ? later.words[range.count] : nil) else { return nil }
+        return Match(earlierWords: earlierRange, laterCount: laterRange.count, alternateEnding: nil, candidate: candidate)
     }
 
     private static func directMatch(_ earlier: Recording, _ later: Recording, tailCount: Int, headCount: Int) -> Match? {
@@ -716,8 +760,7 @@ enum ConversationRecordingOverlap {
                                     tailCount: tailCount, headCount: headCount),
            range.count == tailCount, range.count == headCount {
             let words = Array(earlier.words[range])
-            guard (earlier.row.transcriptionPass == 1 && later.row.transcriptionPass == 1) ||
-                    (!earlier.followsNegation(before: range.lowerBound) && earlier.spelling(of: range) == later.spelling(of: 0..<range.count)),
+            guard canJoin(earlier, later, range),
                   hasUniqueMatch(words, in: earlier.words), hasUniqueMatch(words, in: later.words) else { return nil }
             return Match(earlierWords: range, laterCount: range.count, alternateEnding: nil, candidate: nil)
         }
@@ -729,7 +772,8 @@ enum ConversationRecordingOverlap {
               earlier.words.last != later.words.last else { return nil }
         let start = earlier.words.count - headCount
         let sharedWords = Array(later.words.dropLast())
-        guard earlier.words[start..<(earlier.words.count - 1)].elementsEqual(sharedWords),
+        guard canJoin(earlier, later, start..<(earlier.words.count - 1)),
+              earlier.words[start..<(earlier.words.count - 1)].elementsEqual(sharedWords),
               hasUniqueMatch(sharedWords, in: earlier.words), hasUniqueMatch(sharedWords, in: later.words) else { return nil }
         let ending = String(later.text[later.wordRanges[headCount - 1]])
         return Match(earlierWords: start..<earlier.words.count, laterCount: headCount, alternateEnding: ending, candidate: nil)

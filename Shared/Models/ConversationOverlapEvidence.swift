@@ -14,6 +14,9 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
     public let laterTextSHA256: String
     public let samples: Range<Int64>
     public let words: [String]
+    /// Set only for a long verbatim prefix with a known regional spelling at its end.
+    /// The two saved strings, their hashes and their exact word ranges stay distinct.
+    public let laterFinalSpelling: String?
     public let earlierWords: Range<Int>
     public let laterWords: Range<Int>
 
@@ -23,7 +26,8 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
     public init?(storeID: UUID, source: AudioSource, earlierRowID: Int64, laterRowID: Int64,
                  earlierFile: LiveAudioSampleIdentity, laterFile: LiveAudioSampleIdentity,
                  earlierTextSHA256: String, laterTextSHA256: String, samples: Range<Int64>,
-                 words: [String], earlierWords: Range<Int>, laterWords: Range<Int>) {
+                 words: [String], earlierWords: Range<Int>, laterWords: Range<Int>,
+                 laterFinalSpelling: String? = nil) {
         guard source.isNativeCaptureTrack, earlierFile.isValid, laterFile.isValid,
               earlierFile.recordingGeneration == laterFile.recordingGeneration,
               earlierFile.continuityID == laterFile.continuityID, earlierFile.sampleRate == laterFile.sampleRate,
@@ -40,6 +44,10 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
               words.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 && Self.normalisedWord($0[...]) == $0 }),
               earlierWords.lowerBound >= 0, earlierWords.upperBound <= 96, earlierWords.count == words.count,
               laterWords == 0..<words.count else { return nil }
+        if let alternate = laterFinalSpelling {
+            guard words.count >= 11, let end = words.last, Self.regionalSpellings(end, alternate) else { return nil }
+        }
+        self.laterFinalSpelling = laterFinalSpelling
         self.storeID = storeID
         self.source = source
         self.earlierRowID = earlierRowID
@@ -53,6 +61,21 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
         self.earlierWords = earlierWords
         self.laterWords = laterWords
     }
+
+    // Use a closed vocabulary. Arbitrary suffix changes can alter a name, a unit
+    // or a number. This comparison must never change short phrases or saved text.
+    public static func regionalSpellings(_ a: String, _ b: String) -> Bool {
+        regionalPairs[a] == b || regionalPairs[b] == a
+    }
+
+    private static let regionalPairs = [
+        "colour": "color", "colours": "colors", "coloured": "colored", "colouring": "coloring",
+        "favour": "favor", "favours": "favors", "favourite": "favorite", "favourites": "favorites",
+        "flavour": "flavor", "flavours": "flavors", "behaviour": "behavior", "behaviours": "behaviors",
+        "neighbour": "neighbor", "neighbours": "neighbors", "neighbourhood": "neighborhood",
+        "organisation": "organization", "organisations": "organizations", "organise": "organize",
+        "organised": "organized", "organising": "organizing", "recognise": "recognize", "recognised": "recognized"
+    ]
 
     public static func textSHA256(_ text: String) -> String {
         var result = [UInt8]()
