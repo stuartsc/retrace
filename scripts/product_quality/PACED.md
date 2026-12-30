@@ -166,6 +166,22 @@ both original playback actions. The report validates this against the
 ordered Live updates, grants and sample ranges. It scores the primary
 reading once. Stored rows and the display are measured separately.
 
+When the decoder verifies a shared PCM prefix, the digest-linked handoff
+can carry small, run-local aliases for the input and the input it extends.
+The scorer requires the same recording clock and grant, exactly five seconds
+of file overlap, and an observed transition from the earlier recording's
+last input to a strictly longer first input in the later recording.
+The two original recordings must be eligible for playback. A transition can
+include intermediate readings if each consecutive growth step appears in the
+ordered snapshots, with the same input start and without a disappearance,
+shortening or wording change at a fixed end.
+The two texts must share one longest contiguous run of at least three
+exact words, including an all-letter word of at least five letters.
+An unchanged unique opening after ignoring closing punctuation and case
+uses the ordinary projection rule.
+`visible_pcm_prefix_draft_fragments` counts the full earlier readings
+preserved alongside the primary wording.
+
 Status 3 emits the report but one or both checks need attention. Status 2
 means the input could not be validated. Status 0 means the requested checks
 passed. A preview-only run cannot establish that a later pass ran. Even

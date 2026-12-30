@@ -13,8 +13,9 @@ import unittest
 from unittest.mock import patch
 
 from paced_report import (
-    DraftWindow, InputError, PRESENTATION_TEST, RATE, REPLAY_TEST, ReferenceClip, SavedRow, evaluate,
-    load_reference, main, passage_texts, preview_timing, reconstruct_live, replay_records, score_layers,
+    DraftWindow, ExcerptLink, InputError, ObservedGrowth, PRESENTATION_TEST, RATE, REPLAY_TEST,
+    ReferenceClip, SavedRow, Span, evaluate, load_reference, main, passage_texts, preview_timing,
+    reconstruct_live, replay_records, score_layers,
     validate_recordings, verify_linkage, verify_test_receipts, verify_xctest, wire,
 )
 
@@ -218,7 +219,7 @@ class PacedReceiptTests(unittest.TestCase):
         short = "We found the bright turquoise bicycle beside the tree."
         final = "We found the bright turquoise bicycles beside the tree today."
         snapshots = [snapshot(1), snapshot(40, span(25, 40, short)), snapshot(50, span(25, 50, final))]
-        transitions = set()
+        transitions = ObservedGrowth()
         reconstruct_live(snapshots, 90, growth=transitions)
         original = "Earlier. " + short
         head = DraftWindow(0, 7, ("Earlier.",), 15, "Earlier.")
@@ -233,7 +234,7 @@ class PacedReceiptTests(unittest.TestCase):
         self.assertEqual(reading.texts, ["Earlier.", final])
         self.assertEqual(reading.disclosed_fragments, 1)
         for passages, sources, proof, category in (
-            (shown, saved, set(), "draft_growth_not_observed"),
+            (shown, saved, None, "draft_growth_not_observed"),
             ([row], saved, transitions, "draft_growth_not_visible"),
             ([{**row, "earlierDraftReadings": []}, later], saved, transitions, "draft_growth_hidden_difference"),
             ([{**row, "earlierDraftReadings": ["bicycles"]}, later], saved, transitions, "draft_growth_hidden_difference"),
@@ -256,12 +257,17 @@ class PacedReceiptTests(unittest.TestCase):
             passage_texts([row, impostor], saved, {"unrelated": final}, live_allowed=True, growth=transitions)
         unrelated = "There was a bag of lemons waiting by the door."
         changed = replace(longer, raw=unrelated, words=tuple(unrelated.split()))
-        unrelated_growth = set()
+        unrelated_growth = ObservedGrowth()
         reconstruct_live([*snapshots[:2], snapshot(50, span(25, 50, unrelated))], 90, growth=unrelated_growth)
         with self.assertRaisesRegex(InputError, "draft_growth_changed_words"):
             passage_texts([row, {**later, "text": unrelated}],
                           {**saved, 2: SavedRow(unrelated, (changed,), (20, 90))}, {},
                           live_allowed=False, growth=unrelated_growth)
+        indirect = ObservedGrowth()
+        reconstruct_live([*snapshots[:2], snapshot(45, span(25, 45, "Intermediate.")), snapshots[-1]],
+                         90, growth=indirect)
+        with self.assertRaisesRegex(InputError, "draft_growth_not_observed"):
+            passage_texts(shown, saved, {}, live_allowed=False, growth=indirect)
 
     def setUp(self):
         self.lines = [
@@ -413,6 +419,190 @@ class PacedReceiptTests(unittest.TestCase):
         legacy = passage_texts([row], saved, {}, live_allowed=False, legacy_unlinked=True)
         self.assertEqual(legacy.earlier_endings, 0)
         self.assertEqual(legacy.hidden_endings, 1)
+
+
+class PacedPrefixReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.earlier = "They found the bronze telescope behind an old shield."
+        self.longer = "Behind the bronze telescope on Friday."
+        self.original = "Opening. " + self.earlier
+        self.old = Span(130_000, 155_000, self.earlier)
+        self.new = Span(130_000, 180_000, self.longer)
+        self.limit = 240_000
+        self.rows = [
+            self.recording(1, 0, 160_000, ("Opening.", self.earlier),
+                           [[100, 2_000], [self.old.start, self.old.end]], {"lastInput": 0}),
+            self.recording(2, 80_000, self.limit, (self.longer,),
+                           [[self.new.start, self.new.end]], {"lastInput": 1, "extendsInput": 0}),
+        ]
+        self.saved = [Span(100, self.old.end, self.original), self.new]
+        self.shown = [
+            {"rowID": 1, "text": "Opening.", "live": False, "originalRecordingWording": self.original,
+             "earlierDraftFragment": self.earlier, "earlierDraftReadings": [self.earlier], "alternatives": []},
+            {"rowID": 2, "text": self.longer, "live": False, "alternatives": []},
+        ]
+
+    def recording(self, row_id, start, end, parts, windows, link):
+        return {
+            "id": row_id, "text": " ".join(parts), "startTime": 10, "endTime": 20, "createdAt": 20,
+            "path": f"audio/fixture-{row_id}.m4a", "status": "pending",
+            "qualityFlags": "windowed_recording_excerpt_v1",
+            "original": {
+                "recordingGeneration": "generation", "continuityID": "continuity", "startSample": start,
+                "sampleCount": end - start, "sampleRate": RATE, "approximateOrigin": 10,
+            },
+            "excerpt": {
+                "samples": [windows[0][0], windows[-1][1]], "windows": windows,
+                "lengths": [len(part.encode()) for part in parts], "grant": 7, "link": link,
+            },
+        }
+
+    def growth(self, *spans):
+        transitions = ObservedGrowth()
+        changes = [snapshot(1)]
+        for index, observed in enumerate(spans):
+            current = [span(2, 3, f"Independent word {index}")]
+            if observed is not None:
+                current.append(span(observed.start, observed.end, observed.text))
+            changes.append(snapshot(200_000 + index, *current))
+        reconstruct_live(changes, self.limit, growth=transitions)
+        return transitions
+
+    def test_prefix_proof_accepts_full_earlier_fragment_with_fewer_words_in_longer_input(self):
+        _, saved, _ = validate_recordings(self.rows, self.saved, self.limit)
+        self.assertEqual(saved[1].link, ExcerptLink(0))
+        self.assertEqual(saved[2].link, ExcerptLink(1, 0))
+        reading = passage_texts(self.shown, saved, {}, live_allowed=False, growth=self.growth(self.old, self.new))
+        self.assertEqual(reading.texts, ["Opening.", self.longer])
+        self.assertEqual(reading.disclosed_fragments, 1)
+        self.assertEqual(reading.pcm_prefix_fragments, 1)
+
+    def test_prefix_disclosure_rejects_wrong_missing_or_reversed_proof(self):
+        _, saved, _ = validate_recordings(self.rows, self.saved, self.limit)
+        growth = self.growth(self.old, self.new)
+        unrelated = DraftWindow(2_001, 7, ("Unrelated.",), 4_000, "Unrelated.")
+        for sources, observed, category in (
+            ({**saved, 1: replace(saved[1], link=None)}, growth, "draft_growth_excerpt_link"),
+            ({**saved, 2: replace(saved[2], link=ExcerptLink(1))}, growth, "draft_growth_excerpt_link"),
+            ({**saved, 2: replace(saved[2], link=ExcerptLink(1, 2))}, growth, "draft_growth_excerpt_link"),
+            ({1: replace(saved[1], link=saved[2].link), 2: replace(saved[2], link=saved[1].link)},
+             growth, "draft_growth_excerpt_link"),
+            ({**saved, 3: SavedRow("Unrelated.", (unrelated,), link=ExcerptLink(0))},
+             growth, "draft_growth_excerpt_link"),
+            ({**saved, 3: SavedRow("Unrelated.", (unrelated,), link=ExcerptLink(2, 0))},
+             growth, "draft_growth_excerpt_link"),
+            ({**saved, 1: replace(saved[1], file_range=(0, 159_999))}, growth, "draft_growth_range"),
+            ({**saved, 2: replace(saved[2], path=saved[1].path)}, growth, "draft_growth_range"),
+            ({**saved, 2: replace(saved[2], windows=(replace(saved[2].windows[0], grant=8),))},
+             growth, "draft_growth_range"),
+            (saved, self.growth(self.new, self.old), "draft_growth_not_observed"),
+            ({**saved, 3: saved[2]}, growth, "draft_growth_ambiguous"),
+        ):
+            with self.subTest(category=category), self.assertRaisesRegex(InputError, category):
+                passage_texts(self.shown, sources, {}, live_allowed=False, growth=observed)
+        with self.assertRaisesRegex(InputError, "draft_growth_not_visible"):
+            passage_texts(self.shown[:1], saved, {}, live_allowed=False, growth=growth)
+
+    def test_prefix_growth_uses_only_unbroken_chronological_chains(self):
+        _, saved, _ = validate_recordings(self.rows, self.saved, self.limit)
+        middle = Span(self.old.start, 165_000, "An intermediate reading.")
+        growth = self.growth(self.old, self.old, middle, middle, self.new)
+        self.assertNotIn((self.old, self.new), growth.direct)
+        reading = passage_texts(self.shown, saved, {}, live_allowed=False, growth=growth)
+        self.assertEqual(reading.pcm_prefix_fragments, 1)
+        for sequence in (
+            (self.old, middle, None, middle, self.new),
+            (self.old, middle, replace(middle, text="A revised intermediate."), middle, self.new),
+            (self.old, middle, replace(middle, end=160_000), middle, self.new),
+            (self.old, middle, replace(self.new, text="An unrelated final reading.")),
+        ):
+            with self.subTest(sequence=sequence), self.assertRaisesRegex(InputError, "draft_growth_not_observed"):
+                passage_texts(self.shown, saved, {}, live_allowed=False, growth=self.growth(*sequence))
+
+    def test_prefix_requires_both_saved_rows_to_be_eligible_original_recordings(self):
+        growth = self.growth(self.old, self.new)
+        for changes in (
+            {"path": None}, {"path": "/audio/fixture.m4a"}, {"path": "audio/../fixture.m4a"},
+            {"path": "audio//fixture.m4a"}, {"path": "audio/fixture.wav"}, {"path": "audio/a\\fixture.m4a"},
+            {"path": "audio/a\0fixture.m4a"},
+            {"path": "audio/2026/12/30/batch_9223372036854775808_microphone_"
+                     "00000000-0000-0000-0000-000000000001_recovery.wav"},
+            {"qualityFlags": None}, {"qualityFlags": "native_first_pass_pending_v1"},
+            {"qualityFlags": "windowed_recording_excerpt_v1,word_review_v2"},
+            {"qualityFlags": "windowed_excerpt_without_full_text_v1,local_spelling_v1"},
+            {"startTime": 21}, {"endTime": False},
+        ):
+            for index in range(2):
+                rows = list(self.rows)
+                rows[index] = {**rows[index], **changes}
+                _, saved, _ = validate_recordings(rows, self.saved, self.limit)
+                with self.subTest(changes=changes, index=index), self.assertRaisesRegex(
+                    InputError, "draft_growth_excerpt_eligibility"
+                ):
+                    passage_texts(self.shown, saved, {}, live_allowed=False, growth=growth)
+        other = {**self.rows[1],
+                 "path": "audio/2026/12/30/batch_1_microphone_00000000-0000-0000-0000-000000000001_recovery.wav",
+                 "qualityFlags": "windowed_excerpt_without_full_text_v1,word_review_v2"}
+        _, saved, _ = validate_recordings([self.rows[0], other], self.saved, self.limit)
+        self.assertEqual(passage_texts(self.shown, saved, {}, live_allowed=False, growth=growth).pcm_prefix_fragments, 1)
+
+    def test_prefix_disclosure_requires_a_unique_exact_shared_word_run(self):
+        _, saved, _ = validate_recordings(self.rows, self.saved, self.limit)
+        for earlier, longer in (
+            (self.earlier, "They found a bronze tool on Friday."),
+            (self.earlier, "Behind the bronze telescope, on Friday."),
+            (self.earlier, "Behind the Bronze telescope on Friday."),
+            ("They found the old red box behind the wall.", "Past the old red box and onwards."),
+            ("They found the bronze telescope and the bronze telescope again.", self.longer),
+            (self.earlier, self.earlier + " Then we went home."),
+            (self.earlier, "They found the bronze telescope behind an old shield, nearby."),
+            (self.earlier + " " + "a" * 256, self.longer),
+            (self.earlier, self.longer + " " + "a" * 512),
+        ):
+            original = "Opening. " + earlier
+            sources = {
+                1: replace(saved[1], text=original, windows=(saved[1].windows[0],
+                           replace(saved[1].windows[-1], words=tuple(earlier.split()), raw=earlier))),
+                2: replace(saved[2], text=longer, windows=(
+                           replace(saved[2].windows[0], words=tuple(longer.split()), raw=longer),)),
+            }
+            shown = [
+                {**self.shown[0], "originalRecordingWording": original,
+                 "earlierDraftFragment": earlier, "earlierDraftReadings": [earlier]},
+                {**self.shown[1], "text": longer},
+            ]
+            growth = self.growth(replace(self.old, text=earlier), replace(self.new, text=longer))
+            with self.subTest(earlier=earlier, longer=longer), self.assertRaisesRegex(
+                InputError, "draft_growth_changed_words"
+            ):
+                passage_texts(shown, sources, {}, live_allowed=False, growth=growth)
+
+    def test_prefix_aliases_are_bounded_well_formed_and_require_digest_linkage(self):
+        for link, category in (
+            (None, "receipt_fields"),
+            ({"lastInput": "12067f3c-e6a2-45b7-a348-1b8d95cf08b0"}, "receipt_integer"),
+            ({"lastInput": True}, "receipt_integer"),
+            ({"lastInput": -1}, "receipt_integer"),
+            ({"lastInput": 32}, "receipt_integer"),
+            ({"lastInput": 1, "extendsInput": None}, "receipt_integer"),
+            ({"lastInput": 1, "extendsInput": 1}, "excerpt_link_aliases"),
+            ({"lastInput": 2, "extendsInput": 0}, "excerpt_link_aliases"),
+        ):
+            row = {**self.rows[1], "excerpt": {**self.rows[1]["excerpt"], "link": link}}
+            with self.subTest(link=link), self.assertRaisesRegex(InputError, category):
+                validate_recordings([self.rows[0], row], self.saved, self.limit)
+        with self.assertRaisesRegex(InputError, "excerpt_link_unbound"):
+            validate_recordings(self.rows, self.saved, self.limit, legacy_unlinked=True)
+        without_links = [{**row, "excerpt": {k: v for k, v in row["excerpt"].items() if k != "link"}}
+                         for row in self.rows]
+        _, saved, _ = validate_recordings(without_links, self.saved, self.limit, legacy_unlinked=True)
+        self.assertIsNone(saved[2].link)
+        with self.assertRaisesRegex(InputError, "draft_growth_source"):
+            passage_texts(self.shown, saved, {}, live_allowed=False, legacy_unlinked=True,
+                          growth=self.growth(self.old, self.new))
+        wrong_clock = {**self.rows[1], "original": {**self.rows[1]["original"], "continuityID": "different"}}
+        with self.assertRaisesRegex(InputError, "recording_clock"):
+            validate_recordings([self.rows[0], wrong_clock], self.saved, self.limit)
 
 
 class PacedLinkageTests(unittest.TestCase):
