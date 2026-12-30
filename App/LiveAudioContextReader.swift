@@ -54,7 +54,9 @@ public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioRev
         try beginRead()
         defer { endRead() }
         let reader = try await acquireReader()
-        return try await reader.getContextEntry(id: id)
+        let row = try await reader.getContextEntry(id: id)
+        if let row, row.isSpellingRevision, try await !reader.matchesRetainedSpellingRevision(row) { return nil }
+        return row
     }
 
     public func getRecentSavedWordCandidates(from start: Date, to end: Date) async throws -> [AudioTranscription] {

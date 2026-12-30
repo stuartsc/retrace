@@ -8,7 +8,7 @@ public struct TranscriptRevisionQuality: Sendable {
     public enum Stage: String, Sendable { case preview, firstPass, quality, context }
     private enum Reason: String, Sendable {
         case initial, equivalent, extensionAccepted, correction, corroboratedCorrection, corroboratedExtension, corroboratedTiming
-        case bounds, empty, flagged, confidence, repetition, protectedTerm, loss, unsupported, masking
+        case bounds, empty, flagged, confidence, repetition, protectedTerm, loss, unsupported, masking, localSpelling
     }
     public let accept: Bool
     public let measurement: String
@@ -299,6 +299,139 @@ public struct TranscriptRevisionQuality: Sendable {
         }.joined(separator: " ")
     }
 
+    /// One agreement field per original whitespace field. Keep apostrophes
+    /// and case, apart from a pronoun capitalised at the start of a quotation.
+    static func spellingAgreementWords(_ text: String) -> [String]? {
+        spellingFields(text)?.map { spellingAgreementWord($0, in: text) }
+    }
+
+    private static func spellingFields(_ text: String) -> [Substring]? {
+        guard text.utf8.prefix(1_025).count <= 1_024,
+              text.utf8.allSatisfy({ (32...126).contains($0) || [9, 10, 13].contains($0) }) else { return nil }
+        let fields = text.split(whereSeparator: \.isWhitespace)
+        guard (6...32).contains(fields.count) else { return nil }
+        var quote: Character?
+        var words: [Substring] = []
+        for field in fields {
+            var word = field
+            if let first = word.first, first == "\"" || first == "'" {
+                guard quote == nil else { return nil }
+                quote = first
+                word = word.dropFirst()
+            }
+            let endsWithPunctuation = word.last.map { ".,".contains($0) } == true
+            if endsWithPunctuation { word = word.dropLast() }
+            if let closing = quote, word.last == closing {
+                quote = nil
+                word = word.dropLast()
+                if !endsWithPunctuation, let last = word.last, ".,".contains(last) { word = word.dropLast() }
+            }
+
+            let parts = word.split(separator: "'", omittingEmptySubsequences: false)
+            guard word.utf8.count <= 32, (1...2).contains(parts.count),
+                  parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isLetter) }) else { return nil }
+            if parts.count == 2 {
+                let suffix = parts[1].lowercased()
+                guard ["d", "ll", "m", "re", "s", "ve"].contains(suffix) ||
+                    (suffix == "t" && parts[0].lowercased().hasSuffix("n")) else { return nil }
+            }
+            words.append(word)
+        }
+        return quote == nil ? words : nil
+    }
+
+    /// Propose one local edit. The caller still owns independent model
+    /// agreement, timing evidence and application to the original draft.
+    static func localSpelling(saved: String, full: String) -> (index: Int, corrected: String)? {
+        guard let before = spellingFields(saved), let after = spellingFields(full), before.count == after.count else {
+            return nil
+        }
+        let changes = before.indices.filter {
+            spellingAgreementWord(before[$0], in: saved) != spellingAgreementWord(after[$0], in: full)
+        }
+        guard (1...2).contains(changes.count) else { return nil }
+        let omissions = changes.filter { missingInternalLetter(before[$0], in: after[$0]) }
+        guard omissions.count == 1, let index = omissions.first, index >= 2,
+              changes.allSatisfy({ $0 == index || abs($0 - index) > 2 }) else { return nil }
+        // A distant reading can disagree about who spoke. Keep the draft's
+        // opening pronoun byte-for-byte, including contractions and case.
+        let unrelatedContent = changes.filter { position in
+            position != index && !(position == 0 && isOpeningSpellingPronoun(before[0]) && isOpeningSpellingPronoun(after[0]))
+        }
+        guard !spellingProtected(before[index]), !spellingProtected(after[index]),
+              unrelatedContent.allSatisfy({ !spellingProtected(before[$0]) && !spellingProtected(after[$0]) }) else { return nil }
+
+        let old = before.map { $0.lowercased() }, new = after.map { $0.lowercased() }
+        let end = min(index + 1, before.count - 1)
+        guard !hasPromptLanguage(old), !hasPromptLanguage(new),
+              repetitions(tokens(saved)).isEmpty, repetitions(tokens(full)).isEmpty,
+              (index - 2..<index).allSatisfy({ anchor in
+                  old.filter { $0 == old[anchor] }.count == 1 && new.filter { $0 == old[anchor] }.count == 1
+              }), !before.indices.contains(where: { other in
+                  other != index && (old[other] == old[index] || old[other] == new[index] ||
+                      new[other] == old[index] || new[other] == new[index])
+              }), !saved[before[index - 2].endIndex..<before[end].startIndex].contains("."),
+              !full[after[index - 2].endIndex..<after[end].startIndex].contains(".") else { return nil }
+
+        // Only consult the local English vocabulary after the bounded text
+        // checks. Keep the draft if the vocabulary is unavailable or knows
+        // the saved spelling as another possible real word.
+        guard let vocabulary = NLEmbedding.wordEmbedding(for: .english),
+              !vocabulary.contains(old[index]), vocabulary.contains(new[index]),
+              isContentWord(before[index], in: saved, allowUnclassified: true),
+              isContentWord(after[index], in: full) else { return nil }
+        for other in unrelatedContent {
+            guard vocabulary.contains(old[other]), vocabulary.contains(new[other]),
+                  isContentWord(before[other], in: saved), isContentWord(after[other], in: full) else { return nil }
+        }
+        let corrected = saved.replacingCharacters(in: before[index].startIndex..<before[index].endIndex, with: new[index])
+        return (index, corrected)
+    }
+
+    private static let spellingPronouns: Set<String> = [
+        "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them", "my", "your", "his", "its", "our", "their"
+    ]
+
+    private static func isSpellingPronoun(_ word: Substring) -> Bool {
+        let lower = word.lowercased()
+        guard word == lower || word == lower.prefix(1).uppercased() + lower.dropFirst(),
+              let base = lower.split(separator: "'", maxSplits: 1).first else { return false }
+        return spellingPronouns.contains(String(base))
+    }
+
+    private static func isOpeningSpellingPronoun(_ word: Substring) -> Bool {
+        // A change in who spoke must not mask a change to a modal verb.
+        return isSpellingPronoun(word) && (!word.contains("'") || ["he's", "she's", "it's"].contains(word.lowercased()))
+    }
+
+    private static func spellingAgreementWord(_ word: Substring, in text: String) -> String {
+        guard word.startIndex > text.startIndex, "\"'".contains(text[text.index(before: word.startIndex)]),
+              isSpellingPronoun(word) else { return String(word) }
+        let lower = word.lowercased()
+        return lower == "i" || lower.hasPrefix("i'") ? String(word) : lower
+    }
+
+    private static func spellingProtected(_ word: Substring) -> Bool {
+        let value = String(word)
+        return word.contains { !$0.isLowercase } || critical.contains(value) || relativeDays.contains(value) ||
+            modalVerbs.contains(value) || corroborationProtectedWords.contains(value)
+    }
+
+    private static func missingInternalLetter(_ before: Substring, in after: Substring) -> Bool {
+        guard (5...24).contains(before.utf8.count), after.utf8.count == before.utf8.count + 1 else { return false }
+        let prefix = zip(before.utf8, after.utf8).prefix { $0.0 == $0.1 }.count
+        // Preserve both the first letter and the ending. A suffix can
+        // change the grammatical form of an otherwise intact word.
+        return prefix > 0 && prefix <= before.utf8.count - 2 &&
+            before.utf8.dropFirst(prefix).elementsEqual(after.utf8.dropFirst(prefix + 1))
+    }
+
+    private static func hasPromptLanguage(_ words: [String]) -> Bool {
+        let terms = Set(words)
+        return (terms.contains("instructions") && !terms.isDisjoint(with: ["ignore", "disregard", "override", "forget"])) ||
+            (terms.contains("prompt") && !terms.isDisjoint(with: ["system", "developer", "assistant"]))
+    }
+
     /// A short Live observation may occupy only part of the recording read
     /// by both models. Locate it without using times to break lexical ties.
     /// A second plausible occurrence, including an exact one, rules out an edit.
@@ -325,7 +458,7 @@ public struct TranscriptRevisionQuality: Sendable {
         return selected
     }
 
-    private static func isContentWord(_ word: Substring, in text: String) -> Bool {
+    private static func isContentWord(_ word: Substring, in text: String, allowUnclassified: Bool = false) -> Bool {
         guard word.count >= 3, word == word.lowercased(), !modalVerbs.contains(String(word)),
               !corroborationProtectedWords.contains(String(word)) else { return false }
         let tagger = NLTagger(tagSchemes: [.nameTypeOrLexicalClass])
@@ -336,7 +469,8 @@ public struct TranscriptRevisionQuality: Sendable {
         }
         let start = word.startIndex
         let tag = lexicalTag(in: text, at: start)
-        guard tag == .noun || tag == .verb || tag == .adjective || tag == .adverb else { return false }
+        guard tag == .noun || tag == .verb || tag == .adjective || tag == .adverb ||
+              (allowUnclassified && (tag == nil || tag == .otherWord)) else { return false }
 
         // A recogniser can lowercase a name. Preserve likely names even when
         // the lowercased spelling was classified as an ordinary word.
@@ -516,6 +650,12 @@ public struct TranscriptRevisionQuality: Sendable {
         guard expanded.accept else { return standard }
         return measured(true, .corroboratedExtension, stage: stage, confidence: confidence,
                         oldCount: span.count, newCount: result.words.count, matched: span.count - 1)
+    }
+
+    static func spellingMeasurement(_ repair: ExcerptReadingAgreement.Spelling) -> Self {
+        let fields = repair.text.split(whereSeparator: \.isWhitespace).count
+        return measured(true, .localSpelling, stage: .context, confidence: nil,
+                        oldCount: fields, newCount: fields, matched: fields - 1)
     }
 
     private static func measured(_ accept: Bool, _ reason: Reason, stage: Stage, confidence: Double?,

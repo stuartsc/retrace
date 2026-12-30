@@ -472,11 +472,24 @@ public actor AudioContextualRefinementManager {
             excerptWindows: windows,
             liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
             previousWordTimings: recording.inputPass == 2)
-        Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
-        guard quality.accept else {
+        let repair: ExcerptReadingAgreement.Spelling?
+        if !quality.accept, completion == nil, automatic, contextSnapshot != nil,
+           decision.status == .transcribed, decision.qualityFlags.isEmpty,
+           decision.audioVariant == .raw, decision.attempts == 1, let privacyFence, let originalManifest,
+           let rowID = recording.retainedWindowedExcerptID, let agreement = mediaReader?.agreement {
+            repair = agreement.spelling(rowID: rowID, start: recording.startTime, saved: saved,
+                manifest: originalManifest, privacyFence: privacyFence, reading: transcription,
+                prompt: prompt, queries: transcriptionQueries)
+        } else {
+            repair = nil
+        }
+        let selected = repair.map(TranscriptRevisionQuality.spellingMeasurement) ?? quality
+        Log.info("[AudioRevision] " + selected.diagnostic, category: .processing)
+        guard selected.accept else {
             return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
-        guard Self.acceptsContextualRevision(saved: saved, candidate: candidate, prompt: prompt, allowsUnchanged: !scoped) else {
+        guard Self.acceptsContextualRevision(saved: saved, candidate: repair?.text ?? candidate,
+                                            prompt: prompt, allowsUnchanged: !scoped) else {
             return .keptExisting(reason: "no_contextual_improvement", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
 
@@ -486,58 +499,39 @@ public actor AudioContextualRefinementManager {
         )
 
         // 10. Build pass-3 records
-        var transcriptionsBatch: [(
-            sessionID: String?,
-            text: String,
-            startTime: Date,
-            endTime: Date,
-            source: AudioSource,
-            confidence: Double?,
-            words: [TranscriptionWord],
-            audioPath: String?,
-            transcriptionPass: Int,
-            batchAudioPath: String?,
-            transcriptStatus: String,
-            detectedLanguage: String?,
-            audioVariant: String,
-            qualityFlags: String?
-        )] = []
-
-        for sentence in LocalAudioRefinementDecode.playbackSentences(sentences, candidate: candidate,
-            for: recording, windows: windows, duration: decoded.duration) {
-            transcriptionsBatch.append((
-                sessionID: nil,
-                text: sentence.text,
-                startTime: recording.startTime.addingTimeInterval(sentence.startTime),
-                endTime: recording.startTime.addingTimeInterval(sentence.endTime),
-                source: recording.source,
-                confidence: sentence.confidence,
-                words: sentence.words,
-                audioPath: transcriptAudioPath,
-                transcriptionPass: 3,
-                batchAudioPath: batchPath,
-                transcriptStatus: decision.status.rawValue,
-                detectedLanguage: transcription.language,
-                audioVariant: decision.audioVariant.rawValue,
-                qualityFlags: Self.qualityFlags(decision)
-            ))
-        }
-
-        guard !transcriptionsBatch.isEmpty else {
-            return .skipped(reason: "empty_replacement_batch")
+        func makeRecords() -> [AudioTranscriptionQueries.TranscriptionBatchRecord] {
+            LocalAudioRefinementDecode.playbackSentences(sentences, candidate: candidate,
+                for: recording, windows: windows, duration: decoded.duration).map { sentence in
+                (sessionID: nil, text: sentence.text,
+                 startTime: recording.startTime.addingTimeInterval(sentence.startTime),
+                 endTime: recording.startTime.addingTimeInterval(sentence.endTime),
+                 source: recording.source, confidence: sentence.confidence, words: sentence.words,
+                 audioPath: transcriptAudioPath, transcriptionPass: 3, batchAudioPath: batchPath,
+                 transcriptStatus: decision.status.rawValue, detectedLanguage: transcription.language,
+                 audioVariant: decision.audioVariant.rawValue, qualityFlags: Self.qualityFlags(decision))
+            }
         }
 
         // 11. Atomically publish the new revision against the exact input and context.
         do {
             try BackgroundProcessingContext.checkCancellation()
-            let inserted = try await transcriptionQueries.replacePass2RecordsForBatch(
-                batchAudioPath: batchPath,
-                with: transcriptionsBatch, expectedRecording: recording, expectedContext: contextSnapshot,
-                privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
-                    SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
-                        && completion?.isCurrent() != false
-                }
-            )
+            let mediaIsCurrent: @Sendable () -> Bool = {
+                SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
+                    && completion?.isCurrent() != false
+            }
+            let inserted: [Int64]
+            if let repair {
+                // Never pass the rejected sentence or borrowed times to the writer.
+                guard let privacyFence, let contextSnapshot else { return .deferred(phase: .commit) }
+                inserted = try await transcriptionQueries.saveSpellingReview(repair, expected: recording,
+                    context: contextSnapshot, privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent)
+            } else {
+                let records = makeRecords()
+                guard !records.isEmpty else { return .skipped(reason: "empty_replacement_batch") }
+                inserted = try await transcriptionQueries.replacePass2RecordsForBatch(
+                    batchAudioPath: batchPath, with: records, expectedRecording: recording, expectedContext: contextSnapshot,
+                    privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: mediaIsCurrent)
+            }
             guard !inserted.isEmpty else {
                 // The writer also returns an empty receipt when it rolls back a revoked permit.
                 if BackgroundProcessingContext.isCancelled { return .deferred(phase: .commit) }

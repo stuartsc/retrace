@@ -3,16 +3,29 @@ import Foundation
 import Shared
 
 extension AudioTranscription {
-    /// Only text tied to the original track can participate in an overlap
-    /// check. A later saved sentence has its own row ID. It never inherits
-    /// an earlier proof or the input ranges of a rolling preview.
+    public var isSpellingRevision: Bool {
+        guard id > 0, source.isNativeCaptureTrack, transcriptionPass == 3, sessionID == nil,
+              confidence == nil, detectedLanguage == nil, audioVariant == "raw", transcriptStatus == "needs_review",
+              qualityFlags == AudioPreparationMetadata.spellingRevision, let path = audioPath, let batchAudioPath,
+              path.utf8.elementsEqual(batchAudioPath.utf8), Self.isConversationPath(path), startTime.timeIntervalSince1970.isFinite,
+              endTime.timeIntervalSince1970.isFinite, startTime < endTime,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !text.utf8.contains(0) else { return false }
+        return true
+    }
+
+    private static func isConversationPath(_ path: String) -> Bool {
+        path.utf8.count <= 1_024 && path.hasPrefix("audio/") && path.hasSuffix(".m4a") &&
+            !path.utf8.contains(0) && !path.contains("\\") &&
+            path.split(separator: "/", omittingEmptySubsequences: false)
+                .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
+    /// Overlap checks require text tied to the original track. Each saved
+    /// revision has its own row ID and needs evidence for its own wording.
     public var isConversationOverlapRecording: Bool {
         guard id > 0, source.isNativeCaptureTrack, sessionID == nil, audioVariant == "raw",
-              !text.isEmpty, endTime >= startTime, let path = audioPath,
-              path.utf8.count <= 1_024, path.hasPrefix("audio/"), path.hasSuffix(".m4a"),
-              !path.utf8.contains(0), !path.contains("\\"),
-              path.split(separator: "/", omittingEmptySubsequences: false)
-                  .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return false }
+              !text.isEmpty, endTime >= startTime, let path = audioPath, Self.isConversationPath(path) else { return false }
+        if isSpellingRevision { return true }
         if let batchAudioPath {
             return (1...3).contains(transcriptionPass) && batchAudioPath == path &&
                 !AudioPreparationMetadata.isWindowedExcerpt(qualityFlags) &&
@@ -42,14 +55,33 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let windows: [Range<Int64>?]
     }
 
+    fileprivate struct Excerpt: Equatable {
+        let windows: [Range<Int64>]
+        let utf8Lengths: [Int]
+        let signature: HashedAuthenticationCode<SHA256>
+        let grant: ConversationExcerptGrant
+    }
+
+    struct SpellingRevision {
+        let manifest: AudioMediaManifest
+        fileprivate let originalID: Int64
+        fileprivate let original: Excerpt
+        fileprivate let corrected: Excerpt
+        fileprivate let startTime: Date
+        fileprivate let endTime: Date
+    }
+
+    private struct ReboundExcerpt {
+        let id: Int64
+        let proof: SpellingRevision
+    }
+
     private struct Recording {
         let rawID: Int64
         let manifest: AudioMediaManifest
         let identity: LiveAudioSampleIdentity
-        var sourceWindows: [Range<Int64>] = []
-        var sourceUTF8Lengths: [Int] = []
-        var excerptSignature: HashedAuthenticationCode<SHA256>?
-        var excerptGrant: ConversationExcerptGrant?
+        var excerpt: Excerpt?
+        var reboundExcerpt: ReboundExcerpt?
         var conflicted = false
         var nativeRanges: [Range<Int64>] = []
         var nativeUpdateRanges: [Range<Int64>] = []
@@ -87,7 +119,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             self.path = path
             source = row.source
             offsetsMS = (lower - startMS)..<(upper - startMS)
-            isSentence = row.batchAudioPath == path
+            isSentence = row.batchAudioPath == path && !row.isSpellingRevision
         }
 
         func restoredAnchor(storeID: UUID, identity: LiveAudioSampleIdentity) -> ConversationAudioAnchor? {
@@ -171,10 +203,9 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             let path = manifest.relativePath
             guard let existing = byPath[path], existing.manifest == manifest,
                   existing.rawID == excerpt.recording.rawBatchID else { return }
-            byPath[path]?.sourceWindows = excerpt.sourceWindows
-            byPath[path]?.sourceUTF8Lengths = excerpt.sourceUTF8Lengths
-            byPath[path]?.excerptSignature = signature
-            byPath[path]?.excerptGrant = excerpt.conversationGrant
+            guard existing.sentencePass == 0 else { return }
+            byPath[path]?.excerpt = Excerpt(windows: excerpt.sourceWindows, utf8Lengths: excerpt.sourceUTF8Lengths,
+                                          signature: signature, grant: excerpt.conversationGrant)
         }
     }
 
@@ -185,14 +216,14 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         guard saved.utf8.count <= 4096,
               let item = lock.withLock({ byPath[manifest.relativePath] }),
               !item.conflicted, item.rawID == rowID, item.manifest == manifest,
-              item.sentencePass == 0, !item.sourceWindows.isEmpty,
-              item.sourceWindows.count == item.sourceUTF8Lengths.count,
-              item.excerptSignature == HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key)
+              item.sentencePass == 0, let excerpt = item.excerpt, !excerpt.windows.isEmpty,
+              excerpt.windows.count == excerpt.utf8Lengths.count,
+              excerpt.signature == HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key)
         else { return nil }
         let bytes = Array(saved.utf8)
         var offset = 0
         var ranges: [Range<Int64>] = []
-        for (window, length) in zip(item.sourceWindows, item.sourceUTF8Lengths) {
+        for (window, length) in zip(excerpt.windows, excerpt.utf8Lengths) {
             if offset > 0 {
                 guard offset < bytes.count, bytes[offset] == 32 else { return nil }
                 offset += 1
@@ -221,7 +252,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
 
     private func reading(_ ids: [Int64], _ records: [AudioTranscriptionQueries.TranscriptionBatchRecord],
                          recording: Recording, replacing batch: UntranscribedBatch?) -> Reading? {
-        guard !recording.sourceWindows.isEmpty, let first = records.first,
+        guard let excerpt = recording.excerpt, !excerpt.windows.isEmpty, let first = records.first,
               first.transcriptionPass < 3, records.reduce(0, { $0 + $1.text.utf8.count + 1 }) <= 4097
         else { return nil }
         let saved = records.map(\.text).joined(separator: " ")
@@ -337,6 +368,67 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             byPath[path]?.sentences = current
             byPath[path]?.sentencePass = pass
             byPath[path]?.reading = acceptedReading
+            byPath[path]?.reboundExcerpt = nil
+        }
+    }
+
+    /// Validate the byte-level edit independently of the recogniser's decision.
+    static func spellingInsertion(in original: String, revised: String) -> Int? {
+        guard original.utf8.count < 4_096, revised.utf8.count == original.utf8.count + 1,
+              !original.utf8.contains(0) else { return nil }
+        let before = Array(original.utf8), after = Array(revised.utf8)
+        let offset = zip(before, after).prefix { $0.0 == $0.1 }.count
+        func isLetter(_ byte: UInt8) -> Bool { (65...90).contains(byte) || (97...122).contains(byte) }
+        guard offset > 0, offset + 1 < before.count, isLetter(after[offset]),
+              isLetter(before[offset - 1]), isLetter(before[offset]), isLetter(before[offset + 1]),
+              before[offset...].elementsEqual(after[(offset + 1)...]) else { return nil }
+        return offset
+    }
+
+    func prepareSpellingRevision(original: AudioTranscription, revised: String, storeID: UUID) -> SpellingRevision? {
+        guard let path = original.audioPath, let offset = Self.spellingInsertion(in: original.text, revised: revised),
+              let recording = lock.withLock({ byPath[path] }), !recording.conflicted, recording.sentencePass == 0,
+              recording.rawID == original.id, recording.manifest.nativeStoreID == storeID,
+              recording.manifest.source == original.source, path.utf8.elementsEqual(recording.manifest.relativePath.utf8),
+              let excerpt = recording.excerpt, !excerpt.windows.isEmpty, excerpt.windows.count == excerpt.utf8Lengths.count,
+              excerpt.signature == HMAC<SHA256>.authenticationCode(for: Data(original.text.utf8), using: key) else { return nil }
+        let before = Array(original.text.utf8)
+        var lengths = excerpt.utf8Lengths
+        var position = 0
+        var changed = false
+        for index in lengths.indices {
+            if index > 0 {
+                guard position < before.count, before[position] == 32 else { return nil }
+                position += 1
+            }
+            let end = position + lengths[index]
+            guard end <= before.count, String(bytes: before[position..<end], encoding: .utf8) != nil else { return nil }
+            if (position..<end).contains(offset) {
+                // The inserted letter and its neighbours must belong to one decoder fragment.
+                guard position < offset, offset + 1 < end else { return nil }
+                lengths[index] += 1
+                changed = true
+            }
+            position = end
+        }
+        guard changed, position == before.count else { return nil }
+        let rebound = Excerpt(windows: excerpt.windows, utf8Lengths: lengths,
+            signature: HMAC<SHA256>.authenticationCode(for: Data(revised.utf8), using: key), grant: excerpt.grant)
+        return SpellingRevision(manifest: recording.manifest, originalID: original.id, original: excerpt,
+            corrected: rebound, startTime: original.startTime, endTime: original.endTime)
+    }
+
+    /// Join lineage verification to the fenced SQLite commit. Readers can see
+    /// the new proof only after the new row commits, without altering the raw proof.
+    func commitSpellingRevision(_ proof: SpellingRevision, id: Int64, commit: () throws -> Bool) throws -> Bool {
+        let path = proof.manifest.relativePath
+        return try lock.withLock {
+            guard let recording = byPath[path], !recording.conflicted, recording.sentencePass == 0,
+                  recording.rawID == proof.originalID, recording.manifest == proof.manifest,
+                  recording.excerpt == proof.original, try commit() else { return false }
+            byPath[path]?.reboundExcerpt = ReboundExcerpt(id: id, proof: proof)
+            byPath[path]?.sentencePass = 3
+            return true
         }
     }
 
@@ -350,14 +442,29 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             let samples: Range<Int64>
             var recognised: [Range<Int64>]?
             var nativeUpdates: [Range<Int64>] = []
-            var requiresExact = false
+            var excerpt: Excerpt?
             var sentencePosition: ConversationAudioAnchor.SentencePosition = .unknown
-            if row.batchAudioPath == nil, row.id == recording.rawID, row.transcriptionPass == 1 {
+            if row.isSpellingRevision {
+                guard let rebound = recording.reboundExcerpt, rebound.id == row.id, recording.sentencePass == 3,
+                      path.utf8.elementsEqual(rebound.proof.manifest.relativePath.utf8),
+                      rebound.proof.startTime == row.startTime, rebound.proof.endTime == row.endTime,
+                      row.text.utf8.count <= 4_096,
+                      rebound.proof.corrected.signature == HMAC<SHA256>.authenticationCode(for: Data(row.text.utf8), using: key),
+                      let first = rebound.proof.corrected.windows.first,
+                      let last = rebound.proof.corrected.windows.last else { continue }
+                samples = first.lowerBound..<last.upperBound
+                recognised = rebound.proof.corrected.windows
+                excerpt = rebound.proof.corrected
+            } else if row.batchAudioPath == nil, row.id == recording.rawID, row.transcriptionPass == 1 {
                 if AudioPreparationMetadata.isWindowedExcerpt(row.qualityFlags),
-                   let first = recording.sourceWindows.first, let last = recording.sourceWindows.last {
+                   let original = recording.excerpt,
+                   let first = original.windows.first, let last = original.windows.last {
+                    guard recording.reboundExcerpt == nil, row.text.utf8.count <= 16_384,
+                          original.signature == HMAC<SHA256>.authenticationCode(for: Data(row.text.utf8), using: key)
+                    else { continue }
                     samples = first.lowerBound..<last.upperBound
-                    recognised = recording.sourceWindows
-                    requiresExact = true
+                    recognised = original.windows
+                    excerpt = original
                 } else if recording.sentencePass == 0, let flags = row.qualityFlags,
                           flags.split(separator: ",").contains(Substring(AudioPreparationMetadata.nativeFirstPassPending)) {
                     samples = identity.startSample..<(identity.startSample + identity.sampleCount)
@@ -377,9 +484,9 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             } else { continue }
             result[row.id] = ConversationAudioAnchor(storeID: storeID, source: row.source, identity: identity,
                                                     samples: samples, recognisedRanges: recognised,
-                                                    nativeUpdateRanges: nativeUpdates, requiresExactPreviewRange: requiresExact,
-                                                    excerptGrant: requiresExact ? recording.excerptGrant : nil,
-                                                    recognisedUTF8Lengths: requiresExact ? recording.sourceUTF8Lengths : [],
+                                                    nativeUpdateRanges: nativeUpdates, requiresExactPreviewRange: excerpt != nil,
+                                                    excerptGrant: excerpt?.grant,
+                                                    recognisedUTF8Lengths: excerpt?.utf8Lengths ?? [],
                                                     sentencePosition: sentencePosition)
         }
         return result

@@ -458,6 +458,43 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(readWindows([later, earlier], previous: page).rows(live: []).first?.id, laterID)
     }
 
+    func testCorrectedLiveExcerptUsesItsDecoderWindowForAdjacentAudioComparison() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: NativeMutationFence())
+        let earlier = try window(74, at: 0, text: "Please keep the original wording here.", sampleCount: 240_000)
+        let later = try window(75, at: 160_000, text: "The original wording here. Bring the blue umbrella.",
+            excerpts: [180_000..<225_000], grant: grant, sampleCount: 240_000, spellingRevision: true)
+        try checkSpellingOverlap(earlier: earlier, later: later)
+
+        let outside = try window(75, at: 160_000, text: later.row.text,
+            excerpts: [250_000..<310_000], grant: grant, sampleCount: 240_000, spellingRevision: true)
+        let separate = readWindows([outside, earlier])
+        XCTAssertTrue(separate.overlapCandidates.isEmpty)
+        XCTAssertEqual(separate.rows(live: []).map(\.text), [outside.row.text, earlier.row.text])
+    }
+
+    func testRestoredSpellingExcerptRequiresFreshPhysicalProofWithNoSentenceTiming() throws {
+        let earlier = try window(76, at: 0, text: "Please keep the original wording here.", sampleCount: 240_000)
+        let later = try window(77, at: 160_000, text: "The original wording here. Bring the blue umbrella.",
+            sampleCount: 240_000, spellingRevision: true)
+        XCTAssertTrue(later.anchor.recognisedRanges.isEmpty)
+        XCTAssertEqual(later.anchor.sentencePosition, .unknown)
+        try checkSpellingOverlap(earlier: earlier, later: later)
+    }
+
+    private func checkSpellingOverlap(earlier: Window, later: Window) throws {
+        let input = [later, earlier]
+        let unverified = readWindows(input)
+        XCTAssertEqual(unverified.rows(live: []).map(\.text), input.map(\.row.text))
+        let candidate = try XCTUnwrap(unverified.overlapCandidates.only)
+        XCTAssertEqual(candidate.earlierRowID, earlier.row.id)
+        XCTAssertEqual(candidate.laterRowID, later.row.id)
+        XCTAssertEqual(candidate.samples, 160_000..<240_000)
+        let verified = readWindows(input, previous: unverified, proofs: [try proof(candidate)])
+        XCTAssertEqual(verified.rows(live: []).map(\.text), ["Bring the blue umbrella.", earlier.row.text])
+        XCTAssertEqual(verified.rows(live: []).first?.actionItem?.recording, later.row)
+        XCTAssertEqual(verified.rows(live: []).first?.originalRecordingWording, later.row.text)
+    }
+
     func testReplacementRowsNeedTheirOwnOverlapProofEvenWhenTheirFilesAndWordsAreUnchanged() throws {
         let earlier = try window(101, at: 0, text: "Take the blue umbrella by the garden gate.", sampleCount: 240_000)
         let later = try window(102, at: 160_000, text: "By the garden gate. Watch for the puddles.", sampleCount: 240_000)
@@ -855,7 +892,8 @@ final class ConversationReadingTests: XCTestCase {
                         grant: ConversationExcerptGrant? = nil, lengths: [Int] = [], sampleCount: Int64 = 240_080,
                         path: String? = nil, audioVariant: String = "raw", sessionID: String? = nil,
                         savedEnvelope: Range<Int64>? = nil,
-                        sentencePosition: ConversationAudioAnchor.SentencePosition? = nil) throws -> Window {
+                        sentencePosition: ConversationAudioAnchor.SentencePosition? = nil,
+                        spellingRevision: Bool = false) throws -> Window {
         let clip = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: continuity ?? source.continuityID,
             startSample: start, sampleCount: sampleCount, sampleRate: source.sampleRate,
             approximateOrigin: source.approximateOrigin.addingTimeInterval(clockShift))
@@ -864,16 +902,19 @@ final class ConversationReadingTests: XCTestCase {
         let at = clip.approximateOrigin.addingTimeInterval(Double(filed.lowerBound) / Double(clip.sampleRate))
         let end = clip.approximateOrigin.addingTimeInterval(Double(filed.upperBound) / Double(clip.sampleRate))
         let originalPath = path ?? "audio/authored-window-\(id).m4a"
+        let status = spellingRevision ? "needs_review" : excerpts == nil ? "transcribed" : "pending"
+        let flags = spellingRevision ? AudioPreparationMetadata.spellingRevision : excerpts == nil ? nil : AudioPreparationMetadata.windowedExcerpt
+        let position = sentencePosition ?? (savedEnvelope == nil && excerpts == nil && !spellingRevision ? .only : .unknown)
         let row = AudioTranscription(id: id, sessionID: sessionID, text: text, startTime: at, endTime: end, source: track,
                                      confidence: nil, createdAt: at, audioPath: originalPath,
-                                     batchAudioPath: excerpts == nil ? originalPath : nil,
-                                     transcriptStatus: excerpts == nil ? "transcribed" : "pending", audioVariant: audioVariant,
-                                     qualityFlags: excerpts == nil ? nil : AudioPreparationMetadata.windowedExcerpt, transcriptionPass: pass)
+                                     batchAudioPath: spellingRevision || excerpts == nil ? originalPath : nil,
+                                     transcriptStatus: status, audioVariant: audioVariant,
+                                     qualityFlags: flags, transcriptionPass: spellingRevision ? 3 : pass)
         let range = (excerpts?.first?.lowerBound ?? recorded.lowerBound)..<(excerpts?.last?.upperBound ?? recorded.upperBound)
         let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: storeID ?? store, source: track, identity: clip,
             samples: range, recognisedRanges: excerpts ?? timed.map { [$0] } ?? [], requiresExactPreviewRange: excerpts != nil,
             excerptGrant: grant, recognisedUTF8Lengths: lengths, savedSentenceEnvelope: savedEnvelope,
-            sentencePosition: sentencePosition ?? (savedEnvelope == nil && excerpts == nil ? .only : .unknown)))
+            sentencePosition: position))
         return (row, anchor)
     }
 
@@ -914,6 +955,14 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(revised.first?.speaker, "Marian")
         XCTAssertEqual(revised.first?.item?.recording?.id, local.id)
         XCTAssertEqual(revised.first?.id, pending.rows(live: []).first?.id)
+
+        let spelling = try window(7, at: 0, text: "Go to the pier, please.", excerpts: [16_000..<32_000],
+            sampleCount: 240_000, spellingRevision: true)
+        let spellingItems = PreparedTranscriptProjection.make(recordings: [spelling.row], speakers: [speaker],
+            interval: .init(start: source.approximateOrigin, duration: 16)).items
+        let independent = ConversationReading(feed: .init(items: spellingItems), anchors: [spelling.row.id: spelling.anchor]).rows(live: [])
+        XCTAssertEqual(independent.count, 2, "Sharing a decoder window does not make a partial correction a timed speaker turn")
+        XCTAssertEqual(independent.first(where: { $0.item?.recording != nil })?.actionItem?.recording, spelling.row)
     }
 
     private func anchor(_ samples: Range<Int64>, ranges: [Range<Int64>]? = nil) throws -> ConversationAudioAnchor {

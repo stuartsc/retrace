@@ -58,7 +58,8 @@ public enum AudioPreparationMetadata {
         flags?.split(separator: ",").contains(Substring(reviewedWindowedExcerpt)) == true
     }
     public static func isWindowedExcerpt(_ flags: String?) -> Bool {
-        flags == windowedExcerpt || isReviewedWindowedExcerpt(flags)
+        flags == windowedExcerpt || isReviewedWindowedExcerpt(flags) ||
+            flags?.split(separator: ",").contains(Substring(spellingRevisionToken)) == true
     }
     public static let verifiedBlank = "verified_original_blank_v1"
     public static let lowEnergyPending = "pending_low_energy_v1"
@@ -68,6 +69,10 @@ public enum AudioPreparationMetadata {
     public static let retainedLocalDraft = "retained_local_draft_v1"
     public static let wordReview = "word_review_v2"
     public static let contextReview = "context_review_v1"
+    /// One spelling changed after two unprompted readings and a contextual
+    /// check. The saved conversation is still an incomplete, untimed preview.
+    public static let spellingRevisionToken = "local_spelling_v1"
+    public static let spellingRevision = reviewedWindowedExcerpt + "," + contextReview + "," + spellingRevisionToken
     public static let contextRequested = "context_requested_v1"
     /// Quiet-at-capture recording that waited over 48 hours and was filed as
     /// no speech without Whisper. Kept so a later sound pass can find and undo it.
