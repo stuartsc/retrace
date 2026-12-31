@@ -138,6 +138,29 @@ public enum AudioRefinementMediaError: Error {
 }
 
 enum LocalAudioRefinementDecode {
+    /// A request can be cancelled while it waits for the governor, the
+    /// model actor or a cold model load. Attribute work at the native call,
+    /// once per request even if an accelerator falls back to the CPU.
+    private final class Submission: @unchecked Sendable {
+        let admitted: @Sendable () -> Bool
+        private let lock = NSLock()
+        private var started = false
+
+        init(admitted: @escaping @Sendable () -> Bool) { self.admitted = admitted }
+        func submit() throws {
+            try BackgroundProcessingContext.checkCancellation()
+            guard admitted() else { throw CancellationError() }
+            lock.withLock { started = true }
+        }
+        var wasSubmitted: Bool { lock.withLock { started } }
+    }
+
+    @TaskLocal private static var submission: Submission?
+
+    static func willSubmitNativeReview() throws {
+        try submission?.submit()
+    }
+
     @TaskLocal static var promptSource: AudioTranscriptionQueries.RefinementContext?
 
     static func checkPromptSource() throws {
@@ -176,11 +199,28 @@ enum LocalAudioRefinementDecode {
     }
 
     static func run(_ audio: AudioFileDecoder.DecodedAudio, service: any TranscriptionProtocol,
-                    prompt: String?, dispatch: inout AutomaticReviewDispatch) async throws -> AudioTranscriptionDecision {
-        try BackgroundProcessingContext.checkCancellation()
-        dispatch = .submitted
-        let result = try await service.transcribeWithTimestamps(audio.data, wordLevel: true,
-                                                                initialPrompt: prompt, languageHint: nil)
+                    prompt: String?, dispatch: inout AutomaticReviewDispatch,
+                    admitted: @escaping @Sendable () -> Bool = { true }) async throws -> AudioTranscriptionDecision {
+        let request = Submission(admitted: admitted)
+        let result: DetailedTranscriptionResult
+        do {
+            try BackgroundProcessingContext.checkCancellation()
+            result = try await $submission.withValue(request) {
+                try await service.transcribeWithTimestamps(audio.data, wordLevel: true,
+                                                           initialPrompt: prompt, languageHint: nil)
+            }
+            // A returned reading is proof for non-Whisper implementations too.
+            dispatch = .submitted
+        } catch {
+            if request.wasSubmitted {
+                dispatch = .submitted
+            } else if error is CancellationError || BackgroundProcessingContext.isCancelled {
+                dispatch = .interrupted
+            } else {
+                dispatch = .unavailable
+            }
+            throw error
+        }
         try BackgroundProcessingContext.checkCancellation()
         let activity = AudioSpeechActivityPolicy.evaluate(audio.data, sampleRate: audio.sampleRate, channels: 1)
         let assessment = AudioTranscriptQualityPolicy.assess(text: result.text, language: result.language, activity: activity)
@@ -557,7 +597,10 @@ enum AudioRefinementPhase: String {
 public enum AutomaticReviewDispatch: Sendable, Equatable {
     case noRequest
     case interrupted
+    case unavailable
     case submitted
+
+    public var shouldRetryPreparedRecording: Bool { self == .interrupted || self == .unavailable }
 }
 
 /// One scheduled lane may look past two unusable candidates, never past a
@@ -675,19 +718,36 @@ public struct AudioReviewPriority: Sendable {
 
     public var owesHistoricalTurn: Bool { recentAttempts == 3 }
 
-    public mutating func runTurn(recentOnly: Bool = false, attempt: @Sendable (Lane) async -> Bool) async {
+    /// A failed model load cannot be repaired by immediately running the
+    /// same worker for the five other queues. End this permit without
+    /// consuming its place. An ineligible context still yields to quality.
+    public mutating func runAutomaticTurn(recentOnly: Bool = false,
+        attempt: @Sendable (Lane) async -> AutomaticReviewDispatch) async {
+        struct Unavailable: Error {}
+        do {
+            try await runTurn(recentOnly: recentOnly) { lane in
+                let outcome = await attempt(lane)
+                if outcome == .unavailable { throw Unavailable() }
+                return outcome == .submitted
+            }
+        } catch {
+            Log.warning("[AudioRevision] phase=inference reason=recogniser_unavailable", category: .processing)
+        }
+    }
+
+    public mutating func runTurn(recentOnly: Bool = false, attempt: @Sendable (Lane) async throws -> Bool) async rethrows {
         // Looking for work can be interrupted at any await. Keep the
         // reservation until a worker actually starts, even if the grant
         // is revoked during the search. A started attempt counts once.
         var next = self
-        if await next.serveTurn(recentOnly: recentOnly, attempt: attempt) {
+        if try await next.serveTurn(recentOnly: recentOnly, attempt: attempt) {
             self = next
         }
     }
 
-    private mutating func serveTurn(recentOnly: Bool, attempt: @Sendable (Lane) async -> Bool) async -> Bool {
+    private mutating func serveTurn(recentOnly: Bool, attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
         let historyDue = owesHistoricalTurn
-        if !historyDue, await tryRecent(attempt) {
+        if !historyDue, try await tryRecent(attempt) {
             recentAttempts += 1
             return true
         }
@@ -699,38 +759,38 @@ public struct AudioReviewPriority: Sendable {
             ? [.historicalContext, .historicalQuality] : [.historicalQuality, .historicalContext]
         for lane in historical {
             guard !BackgroundProcessingContext.isCancelled else { return false }
-            if await attempt(lane) {
+            if try await attempt(lane) {
                 historicalContextFirst = lane == .historicalQuality
                 return true
             }
         }
 
-        guard historyDue, await tryRecent(attempt) else { return false }
+        guard historyDue, try await tryRecent(attempt) else { return false }
         recentAttempts = 1
         return true
     }
 
-    private mutating func tryRecent(_ attempt: @Sendable (Lane) async -> Bool) async -> Bool {
+    private mutating func tryRecent(_ attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
         // While all six queues stay busy, reserve the second slot of every
         // third group for missed reviews. The first and third remain fresh,
         // and the oldest work still has the fourth. An empty scan costs no turn.
         let missedDue = recentAttempts == 1 && freshSinceMissedCheck >= 7
-        if missedDue, await tryMissed(attempt) { return true }
+        if missedDue, try await tryMissed(attempt) { return true }
         let contextDue = recentAttempts == 2 && !offeredRecentContext
         let recent: [Lane] = contextDue ? [.recentContext, .recentQuality] : [.recentQuality, .recentContext]
         for lane in recent {
             guard !BackgroundProcessingContext.isCancelled else { return false }
             if lane == .recentContext { offeredRecentContext = true }
-            if await attempt(lane) {
+            if try await attempt(lane) {
                 freshSinceMissedCheck = min(7, freshSinceMissedCheck + 1)
                 return true
             }
         }
         guard !missedDue else { return false }
-        return await tryMissed(attempt)
+        return try await tryMissed(attempt)
     }
 
-    private mutating func tryMissed(_ attempt: @Sendable (Lane) async -> Bool) async -> Bool {
+    private mutating func tryMissed(_ attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
         freshSinceMissedCheck = 0
         // While missed second readings are plentiful, reserve every third
         // attempt here for contextual review of those recordings.
@@ -738,7 +798,7 @@ public struct AudioReviewPriority: Sendable {
             ? [.missedContext, .missedQuality] : [.missedQuality, .missedContext]
         for lane in missed {
             guard !BackgroundProcessingContext.isCancelled else { return false }
-            if await attempt(lane) {
+            if try await attempt(lane) {
                 missedQualityAttempts = lane == .missedQuality ? min(2, missedQualityAttempts + 1) : 0
                 return true
             }
@@ -929,11 +989,11 @@ public actor AudioRefinementManager {
                 // Release the turn even when a read or inference is interrupted.
                 defer {
                     if let retryPoint, dispatch != .submitted,
-                       BackgroundProcessingContext.isCancelled || dispatch == .interrupted {
-                        // A cancelled lookup consumed no speech. Keep the
-                        // original cursor and avoid a media-failure cooldown.
+                       BackgroundProcessingContext.isCancelled || dispatch.shouldRetryPreparedRecording {
+                        // No speech ran. Retry the prepared row without
+                        // classifying it as a media failure.
                         automaticProgress = retryPoint
-                        dispatch = .interrupted
+                        if dispatch != .unavailable { dispatch = .interrupted }
                     } else if retryUnattempted, screening.isExtraAutomaticLookup, let retryPoint {
                         automaticProgress = retryPoint
                         screening.skipBeforeInference()

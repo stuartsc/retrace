@@ -1763,9 +1763,9 @@ public actor AppCoordinator {
                 let recentOnly = await governor.reviewIsRecentOnly(permit)
                 await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(authority.admission) {
                     await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(authority.route == .recoveryOnly) {
-                        await priority.runTurn(recentOnly: recentOnly) { lane in
+                        await priority.runAutomaticTurn(recentOnly: recentOnly) { lane in
                             let offer = await authority.earlier?.offer(lane)
-                            guard !permit.cancellation.isCancelled, !Task.isCancelled else { return false }
+                            guard !permit.cancellation.isCancelled, !Task.isCancelled else { return .interrupted }
                             return await AudioTranscriptionQueries.$earlierReview.withValue(offer?.target) {
                                 let bounds = lane.bounds(recentSince: recentSince)
                                 let fresh = bounds.before == nil
@@ -1786,12 +1786,12 @@ public actor AppCoordinator {
                                     committed = result.refinedCount > 0 || result.keptCount > 0
                                 }
                                 let submitted = dispatch == .submitted
-                                let interrupted = dispatch == .interrupted || permit.cancellation.isCancelled || Task.isCancelled
+                                let interrupted = dispatch.shouldRetryPreparedRecording || permit.cancellation.isCancelled || Task.isCancelled
                                 if let offer, submitted || !interrupted {
                                     await authority.earlier?.finish(offer)
                                 }
                                 if committed && bounds.since != nil { await governor.noteRecentReviewCommitted(permit) }
-                                return submitted
+                                return dispatch
                             }
                         }
                     }

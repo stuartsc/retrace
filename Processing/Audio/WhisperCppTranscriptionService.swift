@@ -586,6 +586,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         }
         let result = try await withTaskCancellationHandler {
             if initialPrompt != nil { try LocalAudioRefinementDecode.checkPromptSource() }
+            try LocalAudioRefinementDecode.willSubmitNativeReview()
             #if DEBUG
             nativeInferenceStartedForTesting?()
             #endif

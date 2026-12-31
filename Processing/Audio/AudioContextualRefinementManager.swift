@@ -184,11 +184,11 @@ public actor AudioContextualRefinementManager {
                 // Release the turn even when a read or inference is interrupted.
                 defer {
                     if let retryPoint, dispatch != .submitted,
-                       BackgroundProcessingContext.isCancelled || dispatch == .interrupted {
-                        // A cancelled lookup consumed no speech. Keep the
-                        // original cursor and avoid a media-failure cooldown.
+                       BackgroundProcessingContext.isCancelled || dispatch.shouldRetryPreparedRecording {
+                        // No speech ran. Retry the prepared row without
+                        // classifying it as a media failure.
                         automaticProgress = retryPoint
-                        dispatch = .interrupted
+                        if dispatch != .unavailable { dispatch = .interrupted }
                     } else if retryUnattempted, screening.isExtraAutomaticLookup, let retryPoint {
                         automaticProgress = retryPoint
                         screening.skipBeforeInference()
@@ -249,7 +249,7 @@ public actor AudioContextualRefinementManager {
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, dispatch: &dispatch, fileURL: fileURL,
                     fileVersion: version, privacyFence: privacyFence, scoped: scope != nil, runMode: runMode,
-                    lookupDeadline: lookupDeadline, needsMains: runMode == .automatic && idleLowPowerPermitID != nil)
+                    lookupDeadline: lookupDeadline, idleLowPowerPermitID: idleLowPowerPermitID)
                 if case .failed = result {
                     Log.error("[ContextualRefinement] \(result.diagnostic)", category: .processing)
                 } else {
@@ -366,7 +366,7 @@ public actor AudioContextualRefinementManager {
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
                                     dispatch: inout AutomaticReviewDispatch, fileURL: URL, fileVersion: SavedAACVersion?,
                                     privacyFence: NativeMutationFence?, scoped: Bool,
-                                    runMode: RunMode, lookupDeadline: ContinuousClock.Instant?, needsMains: Bool) async -> AudioRefinementBatchResult {
+                                    runMode: RunMode, lookupDeadline: ContinuousClock.Instant?, idleLowPowerPermitID: UUID?) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
         let prompt: String
@@ -447,7 +447,10 @@ public actor AudioContextualRefinementManager {
         // 4. Re-read the original recording with a text hint.
         // Media and model work can each outlast a power-source change. Check
         // here as well as on the governor's next environment observation.
-        if needsMains && !power().onAC {
+        let stillAdmitted: @Sendable () -> Bool = { [self] in
+            runMode != .automatic || allowsAutomaticTurn(scheduled: scoped, idleLowPowerPermitID: idleLowPowerPermitID)
+        }
+        if !stillAdmitted() {
             dispatch = .interrupted
             return .deferred(phase: .inference, reason: "power_changed")
         }
@@ -459,7 +462,7 @@ public actor AudioContextualRefinementManager {
                 decision = try await LocalAudioRefinementDecode.$promptSource.withValue(contextSnapshot) {
                     try LocalAudioRefinementDecode.checkPromptSource()
                     return try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService,
-                                                                    prompt: prompt, dispatch: &dispatch)
+                                                                    prompt: prompt, dispatch: &dispatch, admitted: stillAdmitted)
                 }
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
@@ -467,7 +470,7 @@ public actor AudioContextualRefinementManager {
                     transcriptionService: transcriptionService, wordLevel: true, initialPrompt: prompt)
             }
             try BackgroundProcessingContext.checkCancellation()
-            if needsMains && !power().onAC { return .deferred(phase: .commit, reason: "power_changed") }
+            if !stillAdmitted() { return .deferred(phase: .commit, reason: "power_changed") }
             try privacyFence?.withAdmission {}
             try legacyFence?.withAdmission {}
         } catch {

@@ -4,6 +4,28 @@ import Shared
 @testable import Processing
 
 final class AudioRefinementSchedulingPolicyTests: XCTestCase {
+    func testUnavailableModelEndsSinglePermitWithoutAdvancingAQueue() async {
+        var priority = AudioReviewPriority()
+        for _ in 0..<3 { await priority.runTurn { _ in true } }
+        let failed = ReviewTurnProbe()
+        await priority.runAutomaticTurn { lane in
+            _ = await failed.attempt(lane)
+            return .unavailable
+        }
+        let probes = await failed.turns
+        XCTAssertEqual(probes, [.historicalQuality])
+        XCTAssertTrue(priority.owesHistoricalTurn)
+
+        let retry = ReviewTurnProbe()
+        await priority.runAutomaticTurn { lane in
+            _ = await retry.attempt(lane)
+            return .submitted
+        }
+        let attempts = await retry.turns
+        XCTAssertEqual(attempts, probes)
+        XCTAssertFalse(priority.owesHistoricalTurn)
+    }
+
     func testExtraMediaAndOverlapChecksShareThreeSelectionsAndOneDeadline() {
         let start = ContinuousClock.now
         var screening = RefinementScreening(now: start)

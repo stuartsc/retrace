@@ -455,16 +455,25 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     }
 
     func testPairedQualityRetriesTheSameEarlierAACAfterExactReadRevocation() async throws {
-        try await checkPairedReviewRetryAfterExactReadRevocation(needsContext: false)
+        try await checkPairedReviewRetryAfterRevocation(needsContext: false)
     }
 
     func testPairedContextRetriesTheSameEarlierAACAfterExactReadRevocation() async throws {
-        try await checkPairedReviewRetryAfterExactReadRevocation(needsContext: true)
+        try await checkPairedReviewRetryAfterRevocation(needsContext: true)
     }
 
-    private func checkPairedReviewRetryAfterExactReadRevocation(needsContext: Bool) async throws {
-        let exactReads = PairedReviewRecordingReads()
-        let fixture = try await makeRecoveryReviewFixture { reader in
+    func testPairedQualityRetriesAfterRevocationBeforeGovernedInference() async throws {
+        try await checkPairedReviewRetryAfterRevocation(needsContext: false, revokeBeforeInference: true)
+    }
+
+    func testPairedContextRetriesAfterLosingMainsDuringMediaVerification() async throws {
+        try await checkPairedReviewRetryAfterRevocation(needsContext: true, power: PairedReviewMains())
+    }
+
+    private func checkPairedReviewRetryAfterRevocation(needsContext: Bool, revokeBeforeInference: Bool = false,
+                                                      power: PairedReviewMains? = nil) async throws {
+        let exactReads = PairedReviewRecordingReads(revokeOnFirstRead: !revokeBeforeInference && power == nil)
+        let fixture = try await makeRecoveryReviewFixture(revokeBeforeInference: revokeBeforeInference, power: power) { reader in
             PairedReviewRecordingReader(reader: reader, reads: exactReads)
         }
         try await fixture.owner.configure(nil)
@@ -501,14 +510,25 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let cancelledCalls = await fixture.model.calls
         XCTAssertTrue(cancelledCalls.isEmpty)
         let cancelledMedia = await fixture.reads.events
-        XCTAssertTrue(cancelledMedia.isEmpty)
+        if revokeBeforeInference {
+            let revokedPermitID = await fixture.revokingInference?.revokedPermitID
+            XCTAssertNotNil(revokedPermitID)
+            XCTAssertEqual(revokedPermitID, cancelledReads.first?.permitID)
+            XCTAssertEqual(cancelledMedia, [.lookup(prior.relativePath), .verified(prior.relativePath)])
+        } else if let power {
+            XCTAssertFalse(power.onAC)
+            XCTAssertEqual(cancelledMedia, [.lookup(prior.relativePath), .verified(prior.relativePath)])
+        } else {
+            XCTAssertTrue(cancelledMedia.isEmpty)
+        }
         let cancelledRow = try await fixture.reader.getRetainedFirstPassEntry(id: prior.rawBatchID)
         XCTAssertEqual(cancelledRow, before)
-        XCTAssertFalse(priority.owesHistoricalTurn, "Revoking an exact read must leave the third attempt available")
+        XCTAssertFalse(priority.owesHistoricalTurn, "Revoking before recognition must leave the third attempt available")
 
         let coolingDown = try await fixture.governor.tryAcquire(.localAudioRefinement)
         XCTAssertNil(coolingDown)
         if let coolingDown { await fixture.governor.release(coolingDown) }
+        power?.restore()
         fixture.clock.advance(15)
         await fixture.governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: .init(observedAt: fixture.now,
             sampleUptime: fixture.clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
@@ -718,12 +738,15 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let governor: BackgroundProcessingGovernor
         let clock: QuietGrantClock
         let model: BacklogReviewTranscriber
+        let revokingInference: RevokeBeforeReviewInference?
         let reads: RecoveryReviewMediaReads
         let quality: AudioRefinementManager
         let context: AudioContextualRefinementManager
     }
 
     private func makeRecoveryReviewFixture(
+        revokeBeforeInference: Bool = false,
+        power: PairedReviewMains? = nil,
         wrapReader: (@Sendable (LiveAudioContextReader) -> any AutomaticAudioReviewReading)? = nil
     ) async throws -> RecoveryReviewFixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("automatic-wave-review-\(UUID())")
@@ -767,18 +790,26 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             sampleUptime: clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
             oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
         let model = BacklogReviewTranscriber(text: Self.regression, governor: governor)
-        let inference = BackgroundTranscriptionService(service: model, governor: governor)
+        let governedInference = BackgroundTranscriptionService(service: model, governor: governor)
+        let revokingInference = revokeBeforeInference ? RevokeBeforeReviewInference(service: governedInference) : nil
+        let inference: any TranscriptionProtocol
+        if let revokingInference { inference = revokingInference }
+        else { inference = governedInference }
         let writer = AudioSegmentWriter(storageRoot: root)
         let reads = RecoveryReviewMediaReads()
-        let mediaReader = verifiedMediaReader(markers: markers, media: media, observe: { await reads.append($0) })
+        let mediaReader = verifiedMediaReader(markers: markers, media: media, observe: { event in
+            await reads.append(event)
+            if case .verified = event { power?.disconnectOnce() }
+        })
         let automaticReader: AutomaticAudioReviewReader = { wrapReader?(reader) ?? reader }
         let quality = AudioRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
             audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: automaticReader)
         let context = AudioContextualRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
             audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: automaticReader,
-            power: { (true, false) })
+            power: { (power?.onAC ?? true, false) })
         return .init(database: database, owner: owner, root: root, now: now, queries: queries, reader: reader, writer: writer, markers: markers,
-            media: media, governor: governor, clock: clock, model: model, reads: reads, quality: quality, context: context)
+            media: media, governor: governor, clock: clock, model: model, revokingInference: revokingInference,
+            reads: reads, quality: quality, context: context)
     }
 
     private struct RecoveryReviewRecording {
@@ -1523,12 +1554,58 @@ private actor PairedReviewRecordingReads {
         let permitID: UUID
     }
 
+    private let revokeOnFirstRead: Bool
     private(set) var entries: [Entry] = []
 
+    init(revokeOnFirstRead: Bool) { self.revokeOnFirstRead = revokeOnFirstRead }
+
     func record(path: String, pass: Int, permit: BackgroundProcessingPermit) {
-        if entries.isEmpty { permit.cancellation.cancel() }
+        if revokeOnFirstRead && entries.isEmpty { permit.cancellation.cancel() }
         entries.append(.init(path: path, pass: pass, permitID: permit.id))
     }
+}
+
+private actor RevokeBeforeReviewInference: TranscriptionProtocol {
+    let service: BackgroundTranscriptionService
+    private(set) var revokedPermitID: UUID?
+
+    init(service: BackgroundTranscriptionService) { self.service = service }
+
+    func initialize() async throws { try await service.initialize() }
+    func cleanup() async { await service.cleanup() }
+    func transcribe(_ data: Data) async throws -> TranscriptionResult { try await service.transcribe(data) }
+
+    func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?) async throws -> DetailedTranscriptionResult {
+        try await transcribeWithTimestamps(data, wordLevel: wordLevel, initialPrompt: initialPrompt, languageHint: nil)
+    }
+
+    func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?,
+                                  languageHint: String?) async throws -> DetailedTranscriptionResult {
+        if revokedPermitID == nil, let permit = BackgroundProcessingContext.permit {
+            revokedPermitID = permit.id
+            permit.cancellation.cancel()
+        }
+        return try await service.transcribeWithTimestamps(data, wordLevel: wordLevel, initialPrompt: initialPrompt,
+            languageHint: languageHint)
+    }
+}
+
+private final class PairedReviewMains: @unchecked Sendable {
+    private let lock = NSLock()
+    private var connected = true
+    private var didDisconnect = false
+
+    var onAC: Bool { lock.withLock { connected } }
+
+    func disconnectOnce() {
+        lock.withLock {
+            guard !didDisconnect else { return }
+            connected = false
+            didDisconnect = true
+        }
+    }
+
+    func restore() { lock.withLock { connected = true } }
 }
 
 private actor BacklogReviewTranscriber: TranscriptionProtocol {
