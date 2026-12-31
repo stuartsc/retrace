@@ -30,6 +30,11 @@ MANAGED_TAIL_RECOVERY_PREDECESSOR = "c7414786fe0ab65ed48e49540970bd559e9da14e66d
 MANAGED_WORKER_PRIORITY_PREDECESSOR = "1c1727981f9aae659601cf1ac9f9964b0a7aaa4cf0867a4c3181673468e5d66e"
 WORKER_PRIORITY_COMMIT = "ab591ec2dbd442f0455010c65f9124805fa1f33d"
 WORKER_PRIORITY_RELEASE = "ae173a1eb8ff13298279488ad93986e25dc81791f8f6a891be0fdb8723453ab5"
+WORKER_PRIORITY_PLIST_SHA256 = "9f0fa5ed05a82b502734002bdfd8986c0318936e900246e3e80cb124227f7f34"
+WORKER_PRIORITY_ARGUMENTS = ("/usr/sbin/taskpolicy", "-c", "utility", "-d", "throttle")
+WORKER_REPAIR_SCORING_COMMIT = "1e9cd51dbcb887134d851d6ccc7eed5a10530209"
+WORKER_REPAIR_SCORING_RELEASE = "2474312a0aeee27d3f27290b0d74548c87832454841d8ce813fc7a037a51ba74"
+WORKER_REPAIR_SCORING_FILES = {"scripts/retrace_companion/worker.py"}
 AGENTS = {
     "receiver": (
         "serve",
@@ -327,8 +332,8 @@ def read_release(capsule, *, allow_working=False, installed=False, verify_caches
                 MANAGED_WORKER_PREDECESSOR,
                 MANAGED_TAIL_RECOVERY_PREDECESSOR,
                 MANAGED_WORKER_PRIORITY_PREDECESSOR,
-                # Installed inspection only. Do not admit this as a new upgrade route.
                 WORKER_PRIORITY_RELEASE,
+                WORKER_REPAIR_SCORING_RELEASE,
             )
         ),
         "Python caches require the pinned installed predecessor",
@@ -479,6 +484,7 @@ def prepare_on_host(
             MANAGED_WORKER_PREDECESSOR,
             MANAGED_TAIL_RECOVERY_PREDECESSOR,
             MANAGED_WORKER_PRIORITY_PREDECESSOR,
+            WORKER_PRIORITY_RELEASE,
         ),
         "Unknown companion release predecessor",
     )
@@ -488,11 +494,19 @@ def prepare_on_host(
     )
     manifest, payload = read_release(capsule)
     worker_priority = predecessor == MANAGED_WORKER_PRIORITY_PREDECESSOR
+    worker_repair_scoring = predecessor == WORKER_PRIORITY_RELEASE
     if worker_priority:
         require(
             expected != predecessor and expected == WORKER_PRIORITY_RELEASE
             and manifest["commit"] == WORKER_PRIORITY_COMMIT,
             "Expected the frozen worker priority release",
+        )
+    elif worker_repair_scoring or expected == WORKER_REPAIR_SCORING_RELEASE:
+        require(
+            worker_repair_scoring and expected != predecessor
+            and expected == WORKER_REPAIR_SCORING_RELEASE
+            and manifest["commit"] == WORKER_REPAIR_SCORING_COMMIT,
+            "Expected the frozen worker repair scoring release and its installed worker predecessor",
         )
     service = private(user / "retrace-services/companion")
     releases, receipts = private(service / "releases"), private(service / "receipts")
@@ -551,6 +565,24 @@ def prepare_on_host(
                 "The worker priority release must preserve the installed companion payload",
             )
             agents = MANAGED_WORKER_PRIORITY_AGENTS
+        elif worker_repair_scoring:
+            receiver_manifest, receiver_payload = read_release(
+                releases / MANAGED_WORKER_PRIORITY_PREDECESSOR, installed=True, verify_caches=True
+            )
+            require(
+                receiver_payload["launcher.py"] == launcher_code
+                and RUNTIME_LOCK in old_scripts and receiver_manifest["files"] == old_scripts,
+                "The installed receiver and worker must share the verified launcher, payload and locked runtime",
+            )
+            verify_package_changes(
+                old_scripts, scripts, WORKER_REPAIR_SCORING_FILES,
+                required=WORKER_REPAIR_SCORING_FILES,
+                detail="Expected only the companion worker repair scoring code change",
+            )
+            installed_releases["receiver"] = MANAGED_WORKER_PRIORITY_PREDECESSOR
+            agents = MANAGED_WORKER_PRIORITY_AGENTS | {
+                "worker": ("worker", WORKER_PRIORITY_PLIST_SHA256),
+            }
         else:
             verify_package_changes(
                 old_scripts, scripts, WORKER_UPGRADE_FILES,
@@ -588,14 +620,18 @@ def prepare_on_host(
             "Launch agent changed since the read-only inventory",
         )
         configuration = plistlib.loads(original)
+        original_arguments = [str(original_python), "-I", str(installed_launcher), mode]
+        if worker_repair_scoring and suffix == "worker":
+            original_arguments = [*WORKER_PRIORITY_ARGUMENTS, *original_arguments]
         require(
             configuration.get("Label") == label
             and not configuration.get("EnvironmentVariables")
-            and configuration.get("ProgramArguments")
-            == [str(original_python), "-I", str(installed_launcher), mode],
+            and configuration.get("ProgramArguments") == original_arguments,
             "Unexpected managed service configuration",
         )
-        if suffix == "receiver" and (predecessor == MANAGED_PREDECESSOR or worker_priority):
+        if suffix == "receiver" and (
+            predecessor == MANAGED_PREDECESSOR or worker_priority or worker_repair_scoring
+        ):
             # Worker-only rollout. Preserve the receiver link, arguments and
             # exact bytes so a manual rollback doesn't restart ingestion.
             identities[target.name] = (original, original)
@@ -606,14 +642,16 @@ def prepare_on_host(
             str(releases / expected / "launcher.py"),
             mode,
         ]
-        if worker_priority:
+        if worker_priority or worker_repair_scoring:
+            original_process_type = "Background" if worker_priority else "Standard"
             require(
-                "Program" not in configuration and configuration.get("ProcessType") == "Background"
+                "Program" not in configuration
+                and configuration.get("ProcessType") == original_process_type
                 and configuration.get("Nice") == 10 and configuration.get("LowPriorityIO") is True,
                 "Unexpected installed worker scheduling configuration",
             )
             configuration["ProcessType"] = "Standard"
-            arguments = ["/usr/sbin/taskpolicy", "-c", "utility", "-d", "throttle", *arguments]
+            arguments = [*WORKER_PRIORITY_ARGUMENTS, *arguments]
         configuration["ProgramArguments"] = arguments
         identities[target.name] = (original, plistlib.dumps(configuration))
     release = releases / expected
@@ -673,6 +711,7 @@ def main():
             MANAGED_WORKER_PREDECESSOR,
             MANAGED_TAIL_RECOVERY_PREDECESSOR,
             MANAGED_WORKER_PRIORITY_PREDECESSOR,
+            WORKER_PRIORITY_RELEASE,
         ),
         default=OLD_RELEASE,
         help="Release whose worker launch agent is currently installed",

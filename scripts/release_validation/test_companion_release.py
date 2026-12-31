@@ -150,6 +150,48 @@ class CompanionReleaseTests(TestCase):
             capsule, capsule.name, self.root, predecessor=release.MANAGED_WORKER_PRIORITY_PREDECESSOR,
         )
 
+    def test_frozen_worker_repair_scoring_release_changes_only_worker_code(self):
+        commit = "1e9cd51dbcb887134d851d6ccc7eed5a10530209"
+        self.assertEqual(release.WORKER_REPAIR_SCORING_COMMIT, commit)
+        self.assertEqual(
+            release.WORKER_PRIORITY_PLIST_SHA256,
+            "9f0fa5ed05a82b502734002bdfd8986c0318936e900246e3e80cb124227f7f34",
+        )
+        if not all(self.has_commit(revision) for revision in (release.WORKER_PRIORITY_COMMIT, commit)):
+            self.skipTest("The shallow checkout omits the frozen worker repair scoring commits")
+        prior = release.stage(self.repo, self.output, release.WORKER_PRIORITY_COMMIT)
+        candidate = release.stage(self.repo, self.output, commit)
+        self.assertEqual(prior.name, release.WORKER_PRIORITY_RELEASE)
+        self.assertEqual(candidate.name, release.WORKER_REPAIR_SCORING_RELEASE)
+        older = release.validate(prior)["files"]
+        newer = release.validate(candidate)["files"]
+        self.assertEqual(older.keys(), newer.keys())
+        self.assertEqual(
+            {name for name in newer if older[name] != newer[name]}, {"scripts/retrace_companion/worker.py"}
+        )
+
+    def test_prepare_parser_accepts_the_installed_worker_and_rejects_the_candidate_as_predecessor(self):
+        capsule = self.output / release.WORKER_REPAIR_SCORING_RELEASE
+        arguments = ["stage_companion.py", "prepare", "--capsule", str(capsule), "--expect", capsule.name]
+        with (
+            patch.object(Path, "home", return_value=self.root),
+            patch.object(release, "prepare_on_host") as prepare,
+            patch("builtins.print"),
+        ):
+            with patch("sys.argv", arguments + ["--predecessor", release.WORKER_PRIORITY_RELEASE]):
+                release.main()
+            prepare.assert_called_once_with(
+                capsule, capsule.name, self.root, predecessor=release.WORKER_PRIORITY_RELEASE,
+            )
+            with (
+                patch("sys.argv", arguments + ["--predecessor", capsule.name]),
+                patch("sys.stderr"),
+                self.assertRaises(SystemExit) as error,
+            ):
+                release.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertEqual(prepare.call_count, 1)
+
     def test_working_capsule_detects_changed_payload_and_fences_production(self):
         capsule = release.stage(self.repo, self.output, None, working=True)
         with self.assertRaisesRegex(ValueError, "frozen"):
@@ -544,6 +586,36 @@ class ManagedCompanionReleaseTests(TestCase):
             override.start()
             self.addCleanup(override.stop)
         return predecessor, files
+
+    def configure_worker_repair_scoring_predecessors(self, *, worker_changes=None):
+        receiver, files = self.configure_worker_priority_predecessor()
+        worker = self.capsule(
+            self.releases, files | (worker_changes or {}), installed=True,
+            commit=release.WORKER_PRIORITY_COMMIT,
+        )
+        launchd = self.directory(self.launchd.parent / worker.name)
+        self.point_agent_at_release("worker", launchd)
+        managed = launchd / "com.retrace.companion-worker.plist"
+        configuration = plistlib.loads(managed.read_bytes())
+        configuration["ProgramArguments"] = [
+            "/usr/sbin/taskpolicy", "-c", "utility", "-d", "throttle", *configuration["ProgramArguments"],
+        ]
+        configuration["ProcessType"] = "Standard"
+        data = plistlib.dumps(configuration) + b"\n"
+        managed.write_bytes(data)
+        for name, value in {
+            "WORKER_PRIORITY_RELEASE": worker.name,
+            "WORKER_PRIORITY_PLIST_SHA256": release.sha(data),
+        }.items():
+            override = patch.object(release, name, value)
+            override.start()
+            self.addCleanup(override.stop)
+        updated = files | {self.orchestration: b"# repair scoring worker\n"}
+        candidate = self.capsule(self.output, updated, commit=release.WORKER_REPAIR_SCORING_COMMIT)
+        override = patch.object(release, "WORKER_REPAIR_SCORING_RELEASE", candidate.name)
+        override.start()
+        self.addCleanup(override.stop)
+        return receiver, worker, candidate, updated
 
     def point_agent_at_release(self, suffix, launchd):
         active = self.agents / f"com.retrace.companion-{suffix}.plist"
@@ -951,6 +1023,191 @@ class ManagedCompanionReleaseTests(TestCase):
             with self.assertRaisesRegex(ValueError, "locked runtime"):
                 self.prepare(candidate, predecessor.name)
         self.assert_unpublished(predecessor)
+
+    def test_worker_repair_accepts_exact_bytes_emitted_by_previous_preparation(self):
+        receiver, files = self.configure_worker_priority_predecessor()
+        worker = self.capsule(self.output, files, commit=release.WORKER_PRIORITY_COMMIT)
+        active = self.agents / "com.retrace.companion-worker.plist"
+        with patch.object(release, "WORKER_PRIORITY_RELEASE", worker.name):
+            previous = self.prepare(worker, receiver.name)
+            data = (previous / "proposed" / active.name).read_bytes()
+            installed = self.directory(self.launchd.parent / worker.name) / active.name
+            installed.write_bytes(data)
+            active.unlink()
+            active.symlink_to(installed)
+            candidate = self.capsule(
+                self.output, files | {self.orchestration: b"# scoring repair\n"},
+                commit=release.WORKER_REPAIR_SCORING_COMMIT,
+            )
+            with (
+                patch.object(release, "WORKER_PRIORITY_PLIST_SHA256", release.sha(data)),
+                patch.object(release, "WORKER_REPAIR_SCORING_RELEASE", candidate.name),
+            ):
+                receipt = self.prepare(candidate, worker.name)
+            self.assertEqual((receipt / "original" / active.name).read_bytes(), data)
+            self.assertEqual(active.read_bytes(), data)
+            new = plistlib.loads((receipt / "proposed" / active.name).read_bytes())
+            expected = plistlib.loads(data)
+            expected["ProgramArguments"][-2] = str(self.releases / candidate.name / "launcher.py")
+            self.assertEqual(new, expected)
+
+    def test_running_scoring_release_proves_only_its_own_installed_caches(self):
+        _, worker, candidate, _ = self.configure_worker_repair_scoring_predecessors()
+        self.prepare(candidate, worker.name)
+        installed = self.releases / candidate.name
+        cache = self.cache(installed, self.orchestration)
+        raw = cache.read_bytes()
+        with self.assertRaises(ValueError):
+            release.read_release(installed, installed=True)
+        with self.assertRaises(ValueError):
+            release.read_release(candidate, verify_caches=True)
+        release.read_release(installed, installed=True, verify_caches=True)
+        self.assertEqual(cache.read_bytes(), raw)
+        cache.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "cache"):
+            release.read_release(installed, installed=True, verify_caches=True)
+        with self.assertRaisesRegex(ValueError, "Unknown companion release predecessor"):
+            self.prepare(candidate, candidate.name)
+
+    def test_worker_repair_scoring_stages_only_worker_code_and_preserves_both_agents(self):
+        receiver, worker, candidate, files = self.configure_worker_repair_scoring_predecessors()
+        caches = [self.cache(receiver, self.server), self.cache(worker, self.orchestration)]
+        cached = {cache: cache.read_bytes() for cache in caches}
+        agents = {agent: (agent.readlink(), agent.read_bytes()) for agent in self.agents.iterdir()}
+        receipt = self.prepare(candidate, worker.name)
+        self.assertEqual(self.prepare(candidate, worker.name), receipt)
+        ready = self.releases / candidate.name
+        self.assertEqual(
+            release.read_release(ready, installed=True)[1],
+            files | {"launcher.py": self.launcher, "manifest.json": (candidate / "manifest.json").read_bytes()},
+        )
+        self.assertEqual(list(ready.rglob("__pycache__")), [])
+        self.assertEqual({cache: cache.read_bytes() for cache in caches}, cached)
+        for agent, (link, original) in agents.items():
+            self.assertEqual(agent.readlink(), link)
+            self.assertEqual(agent.read_bytes(), original)
+            saved = receipt / "original" / agent.name
+            proposed = receipt / "proposed" / agent.name
+            self.assertEqual(saved.read_bytes(), original)
+            if agent.name.endswith("-receiver.plist"):
+                self.assertEqual(proposed.read_bytes(), original)
+            else:
+                expected = plistlib.loads(original)
+                expected["ProgramArguments"][-2] = str(ready / "launcher.py")
+                self.assertEqual(plistlib.loads(proposed.read_bytes()), expected)
+            for path in (saved, proposed):
+                data = path.read_bytes()
+                path.write_bytes(data + b"\n")
+                with self.assertRaisesRegex(ValueError, "Unexpected saved launch configuration"):
+                    self.prepare(candidate, worker.name)
+                path.write_bytes(data)
+
+    def test_worker_repair_scoring_requires_the_frozen_candidate_and_predecessor_pair(self):
+        receiver, worker, candidate, files = self.configure_worker_repair_scoring_predecessors()
+        with self.assertRaisesRegex(ValueError, "frozen worker priority release"):
+            self.prepare(candidate, receiver.name)
+        with self.assertRaisesRegex(ValueError, "frozen worker repair scoring"):
+            self.prepare(candidate, self.old.name)
+        wrong_commit = self.capsule(self.output, files, commit="3" * 40)
+        with self.assertRaisesRegex(ValueError, "frozen worker repair scoring"):
+            self.prepare(wrong_commit, worker.name)
+        with (
+            patch.object(release, "WORKER_REPAIR_SCORING_RELEASE", wrong_commit.name),
+            self.assertRaisesRegex(ValueError, "frozen worker repair scoring"),
+        ):
+            self.prepare(wrong_commit, worker.name)
+        self.assert_unpublished(receiver, worker)
+
+    def test_worker_repair_scoring_rejects_missing_or_extra_changes(self):
+        receiver, worker, _, files = self.configure_worker_repair_scoring_predecessors()
+        variations = (
+            files | {self.orchestration: (worker / self.orchestration).read_bytes()},
+            files | {self.worker: b"changed second worker module"},
+            files | {self.server: b"changed receiver"},
+            files | {self.lock: b"changed runtime lock"},
+            files | {"scripts/retrace_companion/extra.py": b"extra module"},
+            {name: data for name, data in files.items() if name != self.execution},
+        )
+        for variant in variations:
+            candidate = self.capsule(self.output, variant, commit=release.WORKER_REPAIR_SCORING_COMMIT)
+            with (
+                patch.object(release, "WORKER_REPAIR_SCORING_RELEASE", candidate.name),
+                self.assertRaisesRegex(ValueError, "only the companion worker repair scoring"),
+            ):
+                self.prepare(candidate, worker.name)
+        self.assert_unpublished(receiver, worker)
+
+    def test_worker_repair_scoring_requires_matching_installed_payloads(self):
+        receiver, worker, candidate, _ = self.configure_worker_repair_scoring_predecessors(
+            worker_changes={self.lock: b"different installed runtime lock"},
+        )
+        with self.assertRaisesRegex(ValueError, "share the verified launcher, payload and locked runtime"):
+            self.prepare(candidate, worker.name)
+        self.assert_unpublished(receiver, worker)
+
+    def test_worker_repair_scoring_verifies_both_installed_packages_and_caches(self):
+        receiver, worker, candidate, _ = self.configure_worker_repair_scoring_predecessors()
+        for installed, module in ((receiver, self.server), (worker, self.orchestration)):
+            with self.subTest(installed=installed.name):
+                cache = self.cache(installed, module)
+                cached = cache.read_bytes()
+                cache.write_bytes(cached[:-1] + bytes([cached[-1] ^ 1]))
+                with self.assertRaisesRegex(ValueError, "cache"):
+                    self.prepare(candidate, worker.name)
+                cache.write_bytes(cached)
+                launcher = installed / "launcher.py"
+                launcher.write_bytes(b"# changed launcher\n")
+                with self.assertRaisesRegex(ValueError, "differ"):
+                    self.prepare(candidate, worker.name)
+                launcher.write_bytes(self.launcher)
+        (self.runtime / ".retrace-ready").write_text("wrong\n")
+        with self.assertRaisesRegex(ValueError, "locked runtime"):
+            self.prepare(candidate, worker.name)
+        self.assert_unpublished(receiver, worker)
+
+    def test_worker_repair_scoring_requires_both_exact_managed_launch_agents(self):
+        receiver, worker, candidate, _ = self.configure_worker_repair_scoring_predecessors()
+        for agent in self.agents.iterdir():
+            with self.subTest(agent=agent.name):
+                linked = agent.readlink()
+                data = linked.read_bytes()
+                agent.unlink()
+                agent.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "Expected an installed managed launch agent link"):
+                    self.prepare(candidate, worker.name)
+                agent.unlink()
+                agent.symlink_to(self.launchd / agent.name)
+                with self.assertRaisesRegex(ValueError, "Unexpected launch agent link"):
+                    self.prepare(candidate, worker.name)
+                agent.unlink()
+                agent.symlink_to(linked)
+                linked.write_bytes(data + b"\n")
+                with self.assertRaisesRegex(ValueError, "since the read-only inventory"):
+                    self.prepare(candidate, worker.name)
+                linked.write_bytes(data)
+        self.assert_unpublished(receiver, worker)
+
+    def test_worker_repair_scoring_checks_worker_arguments_and_scheduling_after_digest(self):
+        receiver, worker, candidate, _ = self.configure_worker_repair_scoring_predecessors()
+        link = (self.agents / "com.retrace.companion-worker.plist").readlink()
+        original = plistlib.loads(link.read_bytes())
+        variations = (
+            ({"ProgramArguments": original["ProgramArguments"][5:]}, "Unexpected managed service configuration"),
+            ({"Program": "/usr/bin/true"}, "Unexpected installed worker scheduling configuration"),
+            ({"ProcessType": "Background"}, "Unexpected installed worker scheduling configuration"),
+            ({"Nice": 0}, "Unexpected installed worker scheduling configuration"),
+            ({"LowPriorityIO": False}, "Unexpected installed worker scheduling configuration"),
+        )
+        for change, message in variations:
+            with self.subTest(change=change):
+                data = plistlib.dumps(original | change)
+                link.write_bytes(data)
+                with (
+                    patch.object(release, "WORKER_PRIORITY_PLIST_SHA256", release.sha(data)),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    self.prepare(candidate, worker.name)
+        self.assert_unpublished(receiver, worker)
 
     def test_unknown_predecessor_and_provisional_candidate_are_refused(self):
         candidate = self.capsule(self.output, self.new_files)
