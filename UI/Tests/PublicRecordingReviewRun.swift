@@ -124,21 +124,15 @@ enum PublicRecordingReviewRun {
                                     paths: Set<String>) async throws {
         let rows = try await reader.getTranscriptions(from: start, to: end, limit: 256, includeActivityRows: true)
         guard rows.count < 256 else { throw Failure.unexpectedFixture }
-        var first: Set<String> = [], quality: Set<String> = [], context: Set<String> = [], retained: Set<String> = []
+        let checks = TranscriptPreparation.loadedChecks(rows)
+        var first: Set<String> = [], retained: Set<String> = []
         for row in rows {
             guard let path = row.batchAudioPath ?? row.audioPath, paths.contains(path) else { throw Failure.unexpectedFixture }
-            let flags = (row.qualityFlags ?? "").split(separator: ",")
             if row.transcriptionPass == 1, !row.text.isEmpty { first.insert(path) }
-            if row.transcriptionPass >= 2 || flags.contains(Substring(AudioPreparationMetadata.wordReview)) {
-                quality.insert(path)
-            }
-            if row.transcriptionPass == 3 || flags.contains(Substring(AudioPreparationMetadata.contextReview)) {
-                context.insert(path)
-            }
             if AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags) { retained.insert(path) }
         }
-        print("PUBLIC_REVIEW stage=\(stage) first_pass=\(first.count) quality_checked=\(quality.count) "
-            + "context_checked=\(context.count) retained_excerpts=\(retained.count)")
+        print("PUBLIC_REVIEW stage=\(stage) first_pass=\(first.count) quality_checked=\(checks.checked) "
+            + "context_checked=\(checks.withContext) retained_excerpts=\(retained.count)")
     }
 
     private static func finishFirstPass(_ manager: AudioProcessingManager, queries: AudioTranscriptionQueries,
