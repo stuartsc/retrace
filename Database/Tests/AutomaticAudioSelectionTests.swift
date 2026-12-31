@@ -62,6 +62,117 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures WHERE transcript_status='pending'"), 1102)
     }
 
+    func testNewerMissedSpeechIsReachableFromTheBackOfADeepQuietQueue() async throws {
+        let old = Schema.dateToTimestamp(now.addingTimeInterval(-90 * 86_400))
+        let newer = Schema.dateToTimestamp(now.addingTimeInterval(-26 * 3_600))
+        // Use the two measured queue depths, not any private media or words.
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM quiet WHERE i<205255)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(old)+i,\(old)+i+10,'microphone','audio/batch_old_'||i,'pending',
+                   'pending_low_energy_v1' FROM quiet
+            """)
+        let missed = try await seed(at: now.addingTimeInterval(-30 * 3_600))
+        let latest = try await seed(at: Schema.timestampToDate(newer))
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM quiet WHERE i<1865)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(newer),\(newer)+10,'microphone','audio/batch_tied_'||i,'pending',
+                   'pending_low_energy_v1' FROM quiet
+            """)
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+        for turn in 1...4 {
+            let candidate = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+            if turn < 4 {
+                XCTAssertEqual(candidate?.startTimeMilliseconds, old + 1)
+            } else {
+                XCTAssertEqual(candidate?.id, latest, "A 24-hour cutoff must not bury the newest missed speech")
+            }
+        }
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        let steps = trace.entries.reduce(0) { $0 + $1.steps }
+        print("NEWER_MISSED_SPEECH_VM_STEPS \(steps)")
+        XCTAssertLessThan(steps, 100_000, "Four calls must not scan the preceding months")
+        let statements = trace.entries.filter { $0.sql.contains("audio_captures") }
+        let plans = try statements.flatMap { try plan($0.sql) }
+        XCTAssertTrue(plans.contains { $0.contains("rowid<?") }, "Seek within the tied timestamp")
+        XCTAssertFalse(plans.contains { $0.contains("TEMP B-TREE") || $0.contains("SCAN audio_captures") })
+        let retry = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+        XCTAssertEqual(retry?.id, latest, "Rechecking after admission must not skip the selected recording")
+        let excluded = try await queries.getFirstPassPendingBatch(now: now, excluding: [latest], preferSpeech: true)
+        XCTAssertEqual(excluded?.id, missed, "Continue across the same-time boundary without the deferred file")
+        let newest = try await seed(at: now.addingTimeInterval(-86_401))
+        let resume = try await queries.getFirstPassPendingBatch(now: now, excluding: [latest, missed], preferSpeech: true)
+        XCTAssertEqual(resume?.id, newest, "One replacement cannot postpone the next fresh seek indefinitely")
+        let oldest = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+        XCTAssertEqual(oldest?.startTimeMilliseconds, old + 1, "Ageing work keeps an independent turn")
+        let fresh = try await seed(at: now.addingTimeInterval(-10))
+        let current = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+        XCTAssertEqual(current?.id, fresh)
+        XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures WHERE transcript_status='pending'"), 205_255 + 1_865 + 4)
+    }
+
+    func testMissedSpeechRechecksRecentKeysWithoutLosingTheDeepCursor() async throws {
+        let start = Schema.dateToTimestamp(now.addingTimeInterval(-2 * 86_400))
+        let deep = try await seed(at: now.addingTimeInterval(-4 * 86_400))
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM quiet WHERE i<12000)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(start)+i,\(start)+i+10,'microphone','audio/batch_tied_'||i,'pending',
+                   'pending_low_energy_v1' FROM quiet
+            """)
+        let replay = try await seed(at: now.addingTimeInterval(-25 * 3_600))
+        let quiet = try await seed(at: now.addingTimeInterval(-8 * 86_400))
+        try exec("UPDATE audio_captures SET quality_flags='pending_low_energy_v1' WHERE id=\(quiet)")
+        for _ in 0..<3 {
+            let row = try await queries.getFirstPassPendingBatch(now: now, excluding: [replay], preferSpeech: true)
+            XCTAssertEqual(row?.id, quiet)
+        }
+        // A row just outside the recent band may become visible above
+        // the cursor after a clock change, retry, or cancelled privacy hold.
+        let crossed = try await seed(at: now.addingTimeInterval(-86_399))
+        var seen = [Int64]()
+        for turn in 1...60 {
+            let clock = now.addingTimeInterval(Double(turn * 10))
+            let result = try await queries.getFirstPassPendingBatch(now: clock, preferSpeech: true)
+            if let id = result?.id, id != quiet {
+                if id == replay || id == crossed {
+                    XCTAssertLessThanOrEqual(turn, 8, "An older sweep must not hide newly available recordings")
+                }
+                seen.append(id)
+                try await queries.deleteTranscription(id: id)
+                if id == deep { break }
+            }
+        }
+        XCTAssertEqual(seen, [crossed, replay, deep])
+    }
+
+    func testBusyMissedPageDoesNotKeepServingOldMatchesBeforeANewlyAvailableBatch() async throws {
+        let edge = Schema.dateToTimestamp(now.addingTimeInterval(-30 * 3_600))
+        try exec("""
+            WITH RECURSIVE recordings(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM recordings WHERE i<1024)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(edge)+i,\(edge)+i+10,'microphone','audio/batch_old_'||i,'pending',
+                   CASE WHEN i>512 THEN 'pending_low_energy_v1' END FROM recordings
+            """)
+        let first = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+        XCTAssertEqual(first?.startTimeMilliseconds, edge + 1)
+        let newer = try await seed(at: now.addingTimeInterval(-25 * 3_600))
+        var earlier: [Int64] = []
+        for _ in 0..<5 {
+            let row = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+            let chosen = try XCTUnwrap(row)
+            let retry = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+            XCTAssertEqual(retry?.id, chosen.id, "A permit wait must not silently change the selected row")
+            if chosen.id == newer { break }
+            earlier.append(chosen.id)
+            try await queries.deleteTranscription(id: chosen.id)
+        }
+        XCTAssertLessThanOrEqual(earlier.count, 3, "Successful reads also owe a newer check")
+    }
+
     func testReservedSpeechTurnRecoversThePastDayAndStillAdvancesThroughHistory() async throws {
         let start = Schema.dateToTimestamp(now.addingTimeInterval(-5 * 86_400))
         try exec("""
