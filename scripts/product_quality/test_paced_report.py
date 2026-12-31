@@ -1063,9 +1063,9 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                     processed_evidence, processed_verified, turn, ending, reviewed, reviewed_reading,
                     reviewed_evidence, reviewed_verified]
 
-        def report(lines):
+        def report(lines, reference=None):
             return review_report(lines, linkage="verified", sequence=self.digest, recording_count=3,
-                                 indexed=1, originals=1, view=self.view, reference=self.reference,
+                                 indexed=1, originals=1, view=self.view, reference=reference or self.reference,
                                  live=[self.draft], combined=[self.draft])
 
         result = report(receipts)
@@ -1082,6 +1082,15 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual(final["word_accuracy"]["correct_processed_verified_reference_positions_lost"], 0)
         for private in (self.draft, self.digest, '"id"', '"text"'):
             self.assertNotIn(private, json.dumps(result))
+
+        overlap_gain = report(receipts, "one four two three two five".split())
+        stages = overlap_gain["stages"]
+        self.assertEqual(stages["draft"]["word_accuracy"]["errors"], 2)
+        self.assertEqual(stages["reviewed"]["word_accuracy"]["errors"], 2)
+        self.assertEqual(stages["reviewed"]["overlap_verified_reading"]["word_accuracy"]["errors"], 1)
+        self.assertEqual(overlap_gain["word_error_reductions"]["draft_to_reviewed"],
+                         {"errors_reduced": 0, "outcome": "unchanged_imperfect"})
+        self.assertFalse(overlap_gain["improvement_gate"]["passed"])
 
         for entries, category in (
             ([revised_late, revised], "review_verified_source"),
@@ -1200,6 +1209,69 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertTrue(review["worker_gate"]["passed"])
         self.assertEqual(review["stages"]["reviewed"]["word_accuracy"]["correct_live_reference_positions_lost"], 0)
         self.assertIn("reviewed_more_errors_than_live", review["quality_gate"]["blocking_reasons"])
+        self.assertEqual(review["word_error_reductions"]["draft_to_reviewed"],
+                         {"errors_reduced": -2, "outcome": "regression"})
+        self.assertFalse(review["improvement_gate"]["passed"])
+        self.assertEqual(review["quality_gate"]["blocking_reasons"].count("reviewed_more_errors_than_draft"), 1)
+
+    def test_unchanged_imperfect_reading_blocks_release_after_successful_workers(self):
+        self.reference = [*self.reference, "four"]
+        receipts = [*self.receipts[:-1], self.reading("reviewed")]
+        status, stdout, stderr = self.evaluate(receipts, cli=True)
+        self.assertEqual((status, stderr), (3, ""))
+        review = json.loads(stdout)["automatic_quality_replay"]
+        self.assertTrue(review["worker_gate"]["passed"])
+        self.assertTrue(review["display_gate"]["passed"])
+        blocker = {"passed": False, "blocking_reasons": ["reviewed_no_error_reduction_from_draft"]}
+        self.assertEqual(review["improvement_gate"], blocker)
+        self.assertEqual(review["quality_gate"], blocker)
+        self.assertEqual(review["word_error_reductions"], {
+            comparison: {"errors_reduced": 0, "outcome": "unchanged_imperfect"}
+            for comparison in ("live_to_draft", "draft_to_processed", "processed_to_reviewed", "draft_to_reviewed")
+        })
+
+    def test_live_to_draft_gain_does_not_replace_improvement_in_saved_words(self):
+        review = review_report(
+            [*self.receipts[:-1], self.reading("reviewed")], linkage="verified", sequence=self.digest,
+            recording_count=1, indexed=1, originals=1, view=self.view, reference=[*self.reference, "four"],
+            live=["one two three"], combined=[self.draft],
+        )
+        self.assertEqual(review["word_error_reductions"]["live_to_draft"], {"errors_reduced": 1, "outcome": "gain"})
+        self.assertFalse(review["quality_gate"]["passed"])
+        self.assertEqual(review["quality_gate"]["blocking_reasons"], ["reviewed_no_error_reduction_from_draft"])
+
+    def test_improvement_gate_uses_final_displayed_gain_from_either_phase(self):
+        self.reference = [*self.reference, "four", "five"]
+        for first_gain, final_gain in ((0, 2), (1, 2), (2, 2)):
+            with self.subTest(first_gain=first_gain, final_gain=final_gain):
+                first_text = " ".join(self.reference[:4 + first_gain])
+                final_text = " ".join(self.reference[:4 + final_gain])
+                processed = self.reading("processed", entries=[{"id": 100, "text": first_text, "pass": 1}])
+                reviewed = self.reading("reviewed", entries=[{"id": 101, "text": final_text, "pass": 3}])
+                status, stdout, stderr = self.evaluate(
+                    [*self.receipts[:3], processed, *self.receipts[4:-1], reviewed], cli=True)
+                self.assertEqual((status, stderr), (0, ""))
+                review = json.loads(stdout)["automatic_quality_replay"]
+                self.assertTrue(review["quality_gate"]["passed"])
+                self.assertEqual(review["improvement_gate"], {"passed": True, "blocking_reasons": []})
+                self.assertEqual(review["word_error_reductions"], {
+                    "live_to_draft": {"errors_reduced": 0, "outcome": "unchanged_imperfect"},
+                    "draft_to_processed": {"errors_reduced": first_gain,
+                                           "outcome": "gain" if first_gain else "unchanged_imperfect"},
+                    "processed_to_reviewed": {"errors_reduced": final_gain - first_gain,
+                                              "outcome": "gain" if final_gain > first_gain else "perfect_no_headroom"},
+                    "draft_to_reviewed": {"errors_reduced": final_gain, "outcome": "gain"},
+                })
+
+    def test_final_gain_does_not_override_loss_of_correct_reference_positions(self):
+        self.reference = [*self.reference, "four", "five", "six"]
+        reviewed = self.reading("reviewed", entries=[{"id": 99, "text": "one three two four five six", "pass": 3}])
+        status, stdout, stderr = self.evaluate([*self.receipts[:-1], reviewed], cli=True)
+        self.assertEqual((status, stderr), (3, ""))
+        review = json.loads(stdout)["automatic_quality_replay"]
+        self.assertTrue(review["improvement_gate"]["passed"])
+        self.assertFalse(review["quality_gate"]["passed"])
+        self.assertIn("reviewed_inspect_draft_alignment", review["quality_gate"]["blocking_reasons"])
 
     def test_requires_linked_passing_receipts_and_both_endpoints(self):
         for receipts, options, category in (
@@ -1292,6 +1364,9 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual((status, stderr), (0, ""))
         review = json.loads(stdout)["automatic_quality_replay"]
         self.assertTrue(review["quality_gate"]["passed"])
+        self.assertTrue(review["improvement_gate"]["passed"])
+        self.assertEqual(review["word_error_reductions"]["draft_to_reviewed"],
+                         {"errors_reduced": 0, "outcome": "perfect_no_headroom"})
         self.assertEqual(review["automatic_review"]["context_status"], "no_eligible_context_observed")
         self.assertEqual(review["automatic_review"]["passes"]["word_review"], {
             "observed_successful_inferences": 1,

@@ -198,7 +198,7 @@ and verbatim responses within the run without printing their fingerprints.
 Do not extrapolate these timings to throughput on an active laptop.
 
 Run the same report command and check its exit status. In a review run,
-`automatic_quality_replay.quality_gate` combines two independent checks.
+`automatic_quality_replay.quality_gate` requires all three checks to pass.
 
 * `worker_gate` requires finished first-pass work, exhausted eligible
   automatic work, no inference errors, successful calls and new review
@@ -211,6 +211,18 @@ Run the same report command and check its exit status. In a review run,
   requires inspection, even if another part of the same sentence improved.
   Repeated words can yield tied alignments. Inspect the disputed words and
   the original source before drawing conclusions about a missing word.
+* `improvement_gate` requires fewer errors in the final reviewed wording
+  than in the saved draft when the draft has errors. A draft with zero
+  errors passes this check when the final reviewed wording also has zero
+  errors. The other checks still apply.
+
+`word_error_reductions` reports the earlier error count minus the later count
+for Live to draft, draft to processed, processed to reviewed and draft to
+reviewed. A positive count is classified as `gain` and a negative count as
+`regression`. A zero count is `unchanged_imperfect` when errors remain or
+`perfect_no_headroom` when both readings have zero errors. Draft to reviewed
+drives the improvement check. The comparison uses the primary displayed
+wording for each stage.
 
 New review runs also emit `PUBLIC_REVIEW_EVIDENCE` and
 `PUBLIC_REVIEW_VERIFIED` receipts after the draft, processed and reviewed
@@ -229,8 +241,8 @@ can trim the later passage or fold it when the checked words cover it all.
 If a fold suppresses a known decoder growth link, the earlier passage can
 restore its retained raw ending. Keep the full stdout, including the
 evidence and verification receipts for all three stages. Older complete
-logs still score the original readings, and those readings continue to
-drive the `display_gate`.
+logs still score the original readings. The primary readings drive both
+`display_gate` and `improvement_gate`.
 
 For a growing input with two readings of the same ending, the projection
 must show the disputed wording, preserve the full earlier draft and keep
@@ -254,8 +266,10 @@ uses the ordinary projection rule.
 `visible_pcm_prefix_draft_fragments` counts the full earlier readings
 preserved alongside the primary wording.
 
-Status 3 emits the report but one or both checks need attention. Status 2
-means the input could not be validated. Status 0 means the requested checks
-passed. A preview-only run cannot establish that a later pass ran. Even
-a passing review run can have errors inherited from the initial Live words.
-Check the absolute error counts and the corpus for every comparison.
+Status 3 emits a valid report with at least one failed check, including
+`reviewed_no_error_reduction_from_draft` for an unchanged imperfect error
+count. Status 2 means the input could not be validated. Status 0 means the
+requested checks passed. Preview-only runs report Live and saved accuracy
+without a review result. A passing review run can still have errors inherited
+from the initial Live words. Check the absolute error counts and the corpus
+for every comparison.

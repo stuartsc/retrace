@@ -1377,6 +1377,17 @@ def display_gate(scores):
     return {"passed": not reasons, "blocking_reasons": reasons}
 
 
+def word_error_reduction(before, after):
+    reduction = before - after
+    if reduction > 0:
+        outcome = "gain"
+    elif reduction < 0:
+        outcome = "regression"
+    else:
+        outcome = "unchanged_imperfect" if before else "perfect_no_headroom"
+    return {"errors_reduced": reduction, "outcome": outcome}
+
+
 def review_report(lines, *, linkage, sequence, recording_count, indexed, originals, view, reference, live, combined,
                   draft_saved=None):
     require(linkage == "verified", "review_linkage_required")
@@ -1441,13 +1452,24 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
             result["overlap_verified_reading"]["word_accuracy"] = scores[f"{stage}_verified"]
     workers = worker_gate(first, turns, word, context)
     display = display_gate(scores)
-    reasons = workers["blocking_reasons"] + display["blocking_reasons"]
+    reductions = {
+        f"{baseline}_to_{target}": word_error_reduction(scores[baseline]["errors"], scores[target]["errors"])
+        for baseline, target in (("live", "draft"), ("draft", "processed"), ("processed", "reviewed"),
+                                 ("draft", "reviewed"))
+    }
+    improvement_reasons = {
+        "unchanged_imperfect": ["reviewed_no_error_reduction_from_draft"],
+        "regression": ["reviewed_more_errors_than_draft"],
+    }.get(reductions["draft_to_reviewed"]["outcome"], [])
+    reasons = list(dict.fromkeys(workers["blocking_reasons"] + display["blocking_reasons"] + improvement_reasons))
     return {
         "first_pass": first,
         "automatic_review": turns,
         "worker_gate": workers,
         "display_gate": display,
+        "improvement_gate": {"passed": not improvement_reasons, "blocking_reasons": improvement_reasons},
         "quality_gate": {"passed": not reasons, "blocking_reasons": reasons},
+        "word_error_reductions": reductions,
         "word_loss_basis": "independent_reference_alignments",
         "stages": stages,
     }
