@@ -263,6 +263,20 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         let identity: LiveAudioSampleIdentity
         let offset: Int64
         var completion: WindowedRecordingExcerpts.Completion?
+        var excerptLane: NativeMutationFence?
+
+        /// Assembly only appends to a continuous, single-source passage. Keep a
+        /// new lookback, privacy grant or recording distinct even at equal offsets.
+        func withdrawIfCovered(by next: Window) -> Bool {
+            guard next.start == start, next.end > end, next.identity == identity,
+                  next.first.source == first.source, next.excerptLane === excerptLane,
+                  next.first.systemAudioAdmission === first.systemAudioAdmission else { return false }
+            guard let completion else { return true }
+            guard completion.grant == next.completion?.grant else { return false }
+            if let withdraw = completion.withdrawIfUnclaimed { return withdraw() }
+            completion(nil)
+            return true
+        }
 
         var frames: Int { pcm.count / 2 }
         var start: Int64 { identity.startSample + offset }
@@ -383,16 +397,40 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     /// the older one's samples. It cannot evict a different completed passage
     /// merely because the decoder is still returning a previous revision.
     private final class PendingWindows {
+        let id = UUID()
         var windows: [Window] = []
+        // As before, one reserved turn plus two queued passages per source.
+        // Keep the wider revision eligible for its own permit if this wait expires.
+        private(set) var selected: Window?
         var failed = false
         let wake = AsyncThrowingStream<Void, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
 
-        func put(_ window: Window) -> Window? {
-            let displaced: Window?
-            if let previous = windows.last, previous.start == window.start {
-                displaced = windows.removeLast()
+        func reserve() {
+            selected = windows.removeFirst()
+        }
+
+        /// Only take the longer revision once admission succeeds. After this
+        /// point selected and its completion belong to the actual native call.
+        func takeWiderRevision() -> Bool {
+            guard let next = windows.first, selected?.withdrawIfCovered(by: next) == true else { return false }
+            selected = windows.removeFirst()
+            return true
+        }
+
+        func finish(_ update: VoiceRecognitionUpdate? = nil) {
+            let completion = selected?.completion
+            selected = nil
+            completion?(update)
+        }
+
+        func put(_ window: Window) -> Bool {
+            let displaced: Bool
+            if let previous = windows.last, previous.withdrawIfCovered(by: window) {
+                windows.removeLast()
+                displaced = true
             } else {
-                displaced = windows.count == 2 ? windows.removeFirst() : nil
+                displaced = windows.count == 2
+                if displaced { windows.removeFirst().completion?(nil) }
             }
             windows.append(window)
             wake.continuation.yield(())
@@ -405,6 +443,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         }
 
         func clear() {
+            finish()
             for window in windows { window.completion?(nil) }
             windows.removeAll()
         }
@@ -433,8 +472,8 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 for try await _ in work.wake.stream {
                     while !work.windows.isEmpty {
                         try Task.checkCancellation()
-                        let next = work.windows.removeFirst()
-                        try await process(next, pending: work, receive: receive)
+                        work.reserve()
+                        try await process(pending: work, receive: receive)
                     }
                 }
                 try Task.checkCancellation()
@@ -481,12 +520,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                   var output = complete ?? passage, output.end != submittedThrough, !work.failed else { return }
             submittedThrough = output.end
             metrics.speechLikeWindows += 1
+            output.excerptLane = priorWindowGrant
             output.completion = windowObserver?(output.identity, output.start..<output.end, output.pcm,
                                                 output.first.systemAudioAdmission)
-            if let displaced = work.put(output) {
-                displaced.completion?(nil)
-                metrics.supersededPendingWindows += 1
-            }
+            if work.put(output) { metrics.supersededPendingWindows += 1 }
         }
 
         func append(_ window: Window) {
@@ -538,6 +575,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 prefix.pcm.append(onset.pcm)
                 onset = prefix
             }
+            onset.excerptLane = priorWindowGrant
             metrics.onsetPreviews += 1
             _ = work.put(onset)
         }
@@ -642,33 +680,41 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         return nil
     }
 
-    private func process(_ audible: Window, pending: PendingWindows,
+    private func process(pending: PendingWindows,
                          receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
-        defer { audible.completion?(nil) }
-        let revision = pressureRevision
+        defer { pending.finish() }
+        let revision = pressureRevision, runID = pending.id
         let update = try await model.withTurn(for: source) {
-            try await self.infer(audible, revision: revision)
+            try await self.infer(runID: runID, revision: revision)
         }
         try Task.checkCancellation()
-        guard revision == pressureRevision, !pausedForPressure, let update, !pending.failed else { return }
+        guard revision == pressureRevision, !pausedForPressure, let update,
+              pending === pendingWindows, let audible = pending.selected, !pending.failed else { return }
         if let fence = audible.first.systemAudioAdmission, (try? fence.withAdmission { true }) != true {
             metrics.privacyRevoked += 1
             return
         }
-        audible.completion?(update)
+        pending.finish(update)
         try await receive(.update(update))
         metrics.submittedResults += 1
     }
 
-    private func infer(_ audible: Window, revision: Int) async throws -> VoiceRecognitionUpdate? {
-        guard revision == pressureRevision, !pausedForPressure else { return nil }
+    private func infer(runID: UUID, revision: Int) async throws -> VoiceRecognitionUpdate? {
+        guard revision == pressureRevision, !pausedForPressure, let work = pendingWindows,
+              work.id == runID, let first = work.selected?.first else { return nil }
         let fence: NativeMutationFence?
-        do { fence = try admission(for: audible.first) } catch {
+        do { fence = try admission(for: first) } catch {
             metrics.privacyRevoked += 1
             return nil
         }
         guard let permit = try await acquireForPreview() else { metrics.admissionDeferred += 1; return nil }
-        guard revision == pressureRevision, !pausedForPressure else {
+        guard revision == pressureRevision, !pausedForPressure, work === pendingWindows,
+              !work.failed else {
+            await governor.release(permit)
+            return nil
+        }
+        if work.takeWiderRevision() { metrics.supersededPendingWindows += 1 }
+        guard let audible = work.selected else {
             await governor.release(permit)
             return nil
         }
