@@ -63,7 +63,9 @@ struct LiveContextWorkspaceView: View {
             rangePresentations: { try await coordinator.contextRanges() }))
         _companion = StateObject(wrappedValue: CompanionWorkspaceModel(service: { try await coordinator.companion() },
             playbackService: { try await coordinator.companionTurnPlayback() },
-            privacyFence: { try coordinator.audioPresentationFence() }))
+            privacyFence: { try coordinator.audioPresentationFence() },
+            readLocalWording: { try await coordinator.localWordingReview(for: $0) },
+            writeLocalWording: { try await coordinator.changeLocalWording($0, editorFence: $1) }))
         validateScreenReference = { reference in
             guard let service = try? await coordinator.progressiveRecall(),
                   let retained = await service.retainedScreen(reference, for: .localUser) else { return false }
@@ -200,6 +202,9 @@ struct LiveContextWorkspaceView: View {
         }
         .task(id: playback.state.request) {
             guard let request = playback.state.request else { return }
+            // The review may have just published a new row absent from this page.
+            // Its original is independently verified by the player's registered read.
+            if let review = companion.localWordingReview, TranscriptAudioRequest(transcription: review.recording) == request { return }
             while isActive && !Task.isCancelled {
                 guard let row = (model.transcripts + [searchAudio].compactMap { $0 }).first(where: { $0.id == request.id }),
                       await model.validateForAction([row]) else {
@@ -225,7 +230,7 @@ struct LiveContextWorkspaceView: View {
             dismissCopyPreview()
             searchAudio = nil
             playback.stop(reason: .selectionChanged)
-            companion.hide()
+            companion.editorSourceChanged()
         }
         .onChange(of: model.transcriptRevision) { _ in
             if !expandedWaitingRuns.isEmpty {
@@ -236,9 +241,10 @@ struct LiveContextWorkspaceView: View {
             }
         }
         .onChange(of: model.sourceInvalidationRevision) { _ in
-            dismissCopyPreview(); playback.stop(reason: .selectionChanged); companion.hide()
+            dismissCopyPreview(); playback.stop(reason: .selectionChanged); companion.editorSourceChanged()
             presenter.close(model: evidence); completedScreen = nil
         }
+        .onChange(of: companion.localWordingRevision) { _ in model.audioTextCommitted() }
         .onReceive(NotificationCenter.default.publisher(for: .dataSourceDidChange)) { _ in
             stopPresentation()
             model.sourceChanged()
@@ -252,7 +258,7 @@ struct LiveContextWorkspaceView: View {
             copyPreviewSheet
         }
         .sheet(isPresented: Binding(get: { companion.presentsEditor }, set: { if !$0 { companion.hide() } })) {
-            CompanionSpeakerView(model: companion, dismiss: companion.hide)
+            CompanionSpeakerView(model: companion, playback: playback, dismiss: companion.hide)
                 .id(companion.editorSessionID)
         }
     }

@@ -43,7 +43,8 @@ public enum CompanionTranscriptSnapshot {
     /// Search can return rows that are still waiting for local repair.
     /// Their state is normal and must not abort a neighbour's context proof.
     static func permitsContextReference(_ row: AudioTranscription) -> Bool {
-        !AudioPreparationMetadata.hasMixedCaption(row.qualityFlags) &&
+        !AudioPreparationMetadata.isLocalConfirmedWording(row.qualityFlags) &&
+            !AudioPreparationMetadata.hasMixedCaption(row.qualityFlags) &&
             (row.transcriptStatus == "transcribed" || isNativeDraft(row))
     }
     public static func reference(for row: AudioTranscription, nativeStoreID: UUID) throws -> V23TranscriptReference {

@@ -44,6 +44,7 @@ public actor CompanionEvidenceReader {
     func reviewOriginals(for selected: AudioTranscription) async throws -> [V23TranscriptReference] {
         try begin(); defer { end() }
         guard selected.transcriptionPass >= 1, selected.source.isNativeCaptureTrack,
+              !AudioPreparationMetadata.isLocalConfirmedWording(selected.qualityFlags),
               !AudioPreparationMetadata.hasMixedCaption(selected.qualityFlags) else { return [] }
         let reference = try CompanionTranscriptSnapshot.recordingReference(for: selected, nativeStoreID: nativeStoreID)
         try await checkSource()
@@ -73,6 +74,7 @@ public actor CompanionEvidenceReader {
         try await checkSource()
         let queries = try reader()
         guard let record = try await queries.getContextEntry(id: reference.rowID),
+              CompanionTranscriptSnapshot.permitsContextReference(record),
               try CompanionTranscriptSnapshot.matches(reference, record: record, nativeStoreID: nativeStoreID) else { throw CompanionError.staleEvidence }
         try await checkSource(); return record
     }

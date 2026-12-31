@@ -4,6 +4,7 @@ import SwiftUI
 
 struct CompanionSpeakerView: View {
     @ObservedObject var model: CompanionWorkspaceModel
+    @ObservedObject var playback: TranscriptAudioPlayback
     let dismiss: () -> Void
     @State private var editingJob: String?
     @State private var editingSpeaker: String?
@@ -12,6 +13,7 @@ struct CompanionSpeakerView: View {
     @State private var words = ""
     @State private var linking: CompanionTurnReference?
     @State private var sharedName = ""
+    @State private var reviewPlaybackRequest: TranscriptAudioRequest?
 
     private var isRecordingReview: Bool {
         if case .recording = model.editingScope { return true }
@@ -28,10 +30,12 @@ struct CompanionSpeakerView: View {
             HStack {
                 Text(isRecordingReview ? "Review wording" : "Edit transcript").font(.title2.weight(.semibold))
                 Spacer()
-                Button("Done", action: dismiss)
+                Button("Done") { stopReviewPlayback(); dismiss() }
             }
-            Text("Play the original turn to check its words. To keep a suggestion as shown, choose Edit words, then Save wording.")
-                .font(.callout).foregroundStyle(.secondary)
+            if !model.isLocalWordingEditor {
+                Text("Play the original turn to check its words. To keep a suggestion as shown, choose Edit words, then Save wording.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if case .history = model.editingScope {
                 Text("Suggestions held back from the conversation are marked for review. Saving applies to the words you select.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -47,10 +51,13 @@ struct CompanionSpeakerView: View {
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
+                    if let review = model.localWordingReview {
+                        localWordingCard(review)
+                    }
                     ForEach(presentations, id: \.jobID) { recording($0) }
                     if model.isLoading || (model.isSaving && presentations.isEmpty) {
                         ProgressView("Checking saved wordings…").controlSize(.small)
-                    } else if presentations.isEmpty && model.message == nil {
+                    } else if presentations.isEmpty && model.localWordingReview == nil && model.message == nil {
                         Text(isRecordingReview ? "There are no wordings to review for this recording." :
                                 "There are no wordings to review in this interval.")
                             .foregroundStyle(.secondary)
@@ -59,7 +66,79 @@ struct CompanionSpeakerView: View {
             }
         }.padding(20).frame(width: 720, height: 620)
             .onChange(of: model.savedRevision) { _ in resetEditorFields() }
-            .onDisappear(perform: resetEditorFields)
+            .onChange(of: model.localWordingReview?.id) { _ in stopReviewPlayback() }
+            .onDisappear { stopReviewPlayback(); resetEditorFields() }
+            .task(id: model.localWordingReview?.id) {
+                guard model.localWordingReview != nil else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    model.discardStaleLocalWordingReview()
+                }
+            }
+    }
+
+    private func localWordingCard(_ review: LocalWordingReview) -> some View {
+        let request = TranscriptAudioRequest(transcription: review.recording)
+        let selected = playback.state.request == request
+        let loading = selected && playback.state.phase == .loading
+        let playing = selected && playback.state.phase == .playing
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("\(LiveSourcePresentation.name(review.recording.source)) · \(review.recording.startTime.formatted(date: .abbreviated, time: .standard))")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Spacer()
+                Button {
+                    guard !model.isSaving, model.localWordingReview?.id == review.id else { return }
+                    if loading || playing { stopReviewPlayback() }
+                    else {
+                        reviewPlaybackRequest = request
+                        playback.toggle(request)
+                    }
+                } label: {
+                    Label(loading ? "Cancel playback" : playing ? "Stop playback" : "Play original recording",
+                          systemImage: loading || playing ? "stop.fill" : "play.fill")
+                }
+                .disabled(model.isSaving || !request.requiresVerifiedExcerpt || request.excerpt == nil)
+                .accessibilityIdentifier("local-wording-play-original")
+            }
+            if selected, let message = playback.state.message {
+                Text(message).font(.caption).foregroundStyle(Color.retraceWarning)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                comparisonText(review.isConfirmed ? "Original draft" : "Saved draft", review.original)
+                comparisonText(review.isConfirmed ? "Your saved wording" : "Proposed wording", review.proposed)
+            }
+            if !review.isConfirmed {
+                Text("The draft stays searchable unless you choose the new wording. Suggestions are available for up to 15 minutes after processing.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Button(review.isConfirmed ? "Undo wording" : "Use wording") {
+                stopReviewPlayback()
+                model.changeLocalWording(review.id)
+            }
+            .disabled(model.isSaving)
+            .accessibilityIdentifier(review.isConfirmed ? "local-wording-undo" : "local-wording-use")
+            .help(review.isConfirmed ? "Restore the original draft for this recording" : "Save this exact wording for this recording")
+        }
+    }
+
+    private func comparisonText(_ label: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.subheadline.weight(.semibold))
+            Text(text).font(.body).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .padding(12)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .contain)
+    }
+
+    private func stopReviewPlayback() {
+        if let reviewPlaybackRequest, playback.state.request == reviewPlaybackRequest {
+            playback.stop(reason: .selectionChanged)
+        }
+        reviewPlaybackRequest = nil
     }
 
     private func recording(_ presentation: CompanionSpeakerPresentation) -> some View {

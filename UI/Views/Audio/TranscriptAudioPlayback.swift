@@ -24,7 +24,8 @@ struct TranscriptAudioRequest: Equatable, Sendable {
         source = transcription.source
         audioPath = transcription.audioPath
         batchAudioPath = transcription.batchAudioPath
-        requiresVerifiedExcerpt = AudioPreparationMetadata.isWindowedExcerpt(transcription.qualityFlags)
+        requiresVerifiedExcerpt = AudioPreparationMetadata.isWindowedExcerpt(transcription.qualityFlags) ||
+            AudioPreparationMetadata.isLocalConfirmedWording(transcription.qualityFlags)
         excerpt = requiresVerifiedExcerpt ? WindowedExcerptAudioSelection(transcription) : nil
     }
 
@@ -252,7 +253,10 @@ final class TranscriptAudioPlayback: ObservableObject {
         }, resolveExcerpt: { selection in
             // Start observing before reading the row and keep the same admission through output.
             let privacyFence = try coordinator.audioPresentationFence()
-            let publication = try await TranscriptPublicationGuard(owner: coordinator.companion(), privacyFence: privacyFence)
+            try await coordinator.prepareNativeAudioObservation()
+            let publication = TranscriptPublicationGuard(register: { invalidate in
+                coordinator.observeAudioChange { invalidate(.source($0)) }
+            }, remove: { coordinator.removeAudioObservation($0) }, privacyFence: privacyFence)
             guard let queries = await coordinator.getAudioTranscriptionQueries(),
                   let row = try await queries.getContextEntry(id: selection.rowID),
                   WindowedExcerptAudioSelection(row) == selection else { throw TranscriptAudioError.unverifiedExcerpt }

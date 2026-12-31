@@ -317,6 +317,13 @@ public actor TimelineMarkerService {
         try await perform(.listMedia, recordMetrics: recordMetrics) { try await $0.audioManifest(relativePath: relativePath) }
     }
 
+    func conversationClocks(_ paths: [String]) async throws -> [AudioMediaManifest] {
+        try await perform(.listMedia, recordMetrics: false) { store in
+            guard let native = store as? ContextDatabase else { return [] }
+            return try await native.conversationClockManifests(paths)
+        }
+    }
+
     func conversationRecordingAnchors(_ requests: [ConversationAudioLineage.RecordingRequest]) async throws -> [Int64: ConversationAudioAnchor] {
         try await perform(.listMedia, recordMetrics: false) { store in
             guard let native = store as? ContextDatabase else { return [:] }

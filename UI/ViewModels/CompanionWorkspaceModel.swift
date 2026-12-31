@@ -31,12 +31,15 @@ final class CompanionWorkspaceModel: ObservableObject {
     @Published private(set) var processing: CompanionProcessingStatus?
     @Published private var scope: EditScope?
     @Published private var retainedPresentations: [CompanionSpeakerPresentation] = []
+    @Published private var retainedLocalWordingReview: LocalWordingReview?
     private var retainedHeldJobIDs: Set<String> = []
     private var editIssues: [String: [Int: WordingEditIssue]] = [:]
+    private(set) var isLocalWordingEditor = false
     @Published private(set) var message: String?
     @Published private(set) var isLoading = false
     @Published private(set) var isSaving = false
     @Published private(set) var savedRevision = UUID()
+    @Published private(set) var localWordingRevision = UUID()
     @Published private(set) var playingTurn: CompanionTurnReference?
     @Published private(set) var loadingTurn: CompanionTurnReference?
     @Published private(set) var playbackMessage: String?
@@ -55,6 +58,10 @@ final class CompanionWorkspaceModel: ObservableObject {
         guard let editorFence else { return nil }
         return try? editorFence.withJoinedAdmission { scope }
     }
+    var localWordingReview: LocalWordingReview? {
+        guard let editorFence, let review = retainedLocalWordingReview else { return nil }
+        return try? editorFence.withJoinedAdmission { review.isCurrent ? review : nil }
+    }
     var presentations: [CompanionSpeakerPresentation] {
         guard let publication else { return [] }
         return (try? publication.withAdmission { retainedPresentations }) ?? []
@@ -71,6 +78,8 @@ final class CompanionWorkspaceModel: ObservableObject {
     private let service: @Sendable () async throws -> CompanionController
     private let playbackService: (@Sendable () async throws -> CompanionTurnPlayback)?
     private let privacyFence: (@Sendable () throws -> NativeMutationFence)?
+    private let readLocalWording: (@Sendable (AudioTranscription) async throws -> LocalWordingReview?)?
+    private let writeLocalWording: (@Sendable (LocalWordingReview, NativeMutationFence) async throws -> LocalWordingReview?)?
     private var playbackOwner: CompanionTurnPlayback?
     private var playbackTask: Task<Void, Never>?
     private var playbackRevision = UUID()
@@ -83,8 +92,11 @@ final class CompanionWorkspaceModel: ObservableObject {
 
     init(service: @escaping @Sendable () async throws -> CompanionController,
          playbackService: (@Sendable () async throws -> CompanionTurnPlayback)? = nil,
-         privacyFence: (@Sendable () throws -> NativeMutationFence)? = nil) {
+         privacyFence: (@Sendable () throws -> NativeMutationFence)? = nil,
+         readLocalWording: (@Sendable (AudioTranscription) async throws -> LocalWordingReview?)? = nil,
+         writeLocalWording: (@Sendable (LocalWordingReview, NativeMutationFence) async throws -> LocalWordingReview?)? = nil) {
         self.service = service; self.playbackService = playbackService; self.privacyFence = privacyFence
+        self.readLocalWording = readLocalWording; self.writeLocalWording = writeLocalWording
     }
 
     deinit {
@@ -117,8 +129,19 @@ final class CompanionWorkspaceModel: ObservableObject {
     }
 
     static func canReviewWording(_ recording: AudioTranscription) -> Bool {
-        recording.id > 0 && recording.source == .microphone && recording.transcriptionPass > 0 &&
-            TranscriptDisplayText.spokenWords(recording.text) != nil
+        guard recording.id > 0, recording.transcriptionPass > 0,
+              TranscriptDisplayText.spokenWords(recording.text) != nil else { return false }
+        return recording.source == .microphone || canReviewLocalWording(recording)
+    }
+
+    private static func canReviewLocalWording(_ recording: AudioTranscription) -> Bool {
+        guard recording.source.isNativeCaptureTrack else { return false }
+        if AudioPreparationMetadata.isLocalConfirmedWording(recording.qualityFlags) {
+            return recording.transcriptionPass == 3
+        }
+        return recording.transcriptionPass == 1 &&
+            AudioPreparationMetadata.isReviewedWindowedExcerpt(recording.qualityFlags) &&
+            recording.qualityFlags?.split(separator: ",").contains(Substring(AudioPreparationMetadata.wordReview)) == true
     }
 
     @discardableResult
@@ -136,9 +159,11 @@ final class CompanionWorkspaceModel: ObservableObject {
             message = "Transcript review is unavailable while audio access is restricted."
             return Task {}
         }
-        let token = generation
+        let token = generation, priorPlayback = playbackTask
         let read = Task { [weak self] in
+            await priorPlayback?.value
             guard let self else { return }
+            guard token == self.generation, !Task.isCancelled else { return }
             await self.refreshEditor(scope, generation: token)
         }
         editorRead = read
@@ -148,6 +173,23 @@ final class CompanionWorkspaceModel: ObservableObject {
     private func refreshEditor(_ scope: EditScope, generation token: UUID) async {
         guard let fence = editorFence else { return }
         do {
+            if case .recording(let recording) = scope, Self.canReviewLocalWording(recording), let readLocalWording {
+                let review = try await readLocalWording(recording)
+                try checkEditor(token)
+                if let review {
+                    guard review.recording == recording, review.isCurrent else { throw CompanionError.staleEvidence }
+                    try fence.withJoinedAdmission {
+                        isLocalWordingEditor = true
+                        retainedLocalWordingReview = review
+                        isLoading = false
+                        message = nil
+                    }
+                    return
+                }
+                if AudioPreparationMetadata.isLocalConfirmedWording(recording.qualityFlags) {
+                    throw CompanionError.staleEvidence
+                }
+            }
             let owner = try await service()
             try checkEditor(token)
             let publication = TranscriptPublicationGuard(owner: owner, privacyFence: fence, revocationFence: fence)
@@ -233,6 +275,58 @@ final class CompanionWorkspaceModel: ObservableObject {
     private func checkEditor(_ token: UUID) throws {
         try Task.checkCancellation()
         guard token == generation, editingScope != nil else { throw CancellationError() }
+    }
+
+    func discardStaleLocalWordingReview() {
+        guard !isSaving, retainedLocalWordingReview != nil, localWordingReview == nil else { return }
+        retainedLocalWordingReview = nil
+        message = "This recording changed or the review expired. Reopen Review wording to check it again."
+    }
+
+    func editorSourceChanged() {
+        if isLocalWordingEditor { discardStaleLocalWordingReview() }
+        else { hide() }
+    }
+
+    func changeLocalWording(_ id: UUID) {
+        guard write == nil, let writeLocalWording, let fence = editorFence, let session = sessionFence,
+              let review = localWordingReview, review.id == id else { return }
+        let token = generation
+        isSaving = true
+        message = nil
+        write = Task { [weak self] in
+            guard let self else { return }
+            defer { self.write = nil; self.isSaving = false }
+            do {
+                try self.checkEditor(token)
+                guard self.localWordingReview?.id == review.id else { throw CompanionError.staleEvidence }
+                let updated = try await writeLocalWording(review, fence)
+                try Task.checkCancellation()
+                guard self.generation == token else { return }
+                try session.withJoinedAdmission {
+                    self.editorFence = NativeMutationFence(requiring: session)
+                    self.retainedLocalWordingReview = nil
+                    if let updated, updated.isCurrent {
+                        self.scope = .recording(updated.recording)
+                        self.retainedLocalWordingReview = updated
+                    }
+                    self.savedRevision = UUID()
+                    self.localWordingRevision = UUID()
+                    if review.isConfirmed {
+                        self.message = "Original draft restored."
+                    } else {
+                        self.message = self.retainedLocalWordingReview == nil
+                            ? "Wording saved. Reopen Review wording to undo."
+                            : "Wording saved for this recording."
+                    }
+                }
+            } catch {
+                guard self.generation == token, !Task.isCancelled else { return }
+                guard self.editingScope != nil else { self.hide(); return }
+                if self.localWordingReview == nil { self.retainedLocalWordingReview = nil }
+                self.message = "The wording could not be changed. Reopen Review wording if the recording has changed."
+            }
+        }
     }
 
     func playableReference(_ presentation: CompanionSpeakerPresentation, index: Int) -> CompanionTurnReference? {
@@ -443,7 +537,8 @@ final class CompanionWorkspaceModel: ObservableObject {
         editorFence?.invalidate()
         sessionFence?.invalidate()
         editorFence = nil; sessionFence = nil; publication = nil; scope = nil
-        retainedPresentations = []; retainedHeldJobIDs = []; editIssues = [:]; message = nil; isLoading = false
+        retainedPresentations = []; retainedHeldJobIDs = []; editIssues = [:]; retainedLocalWordingReview = nil
+        isLocalWordingEditor = false; message = nil; isLoading = false
         stopPlayback()
     }
 
