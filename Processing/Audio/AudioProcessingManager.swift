@@ -319,6 +319,13 @@ public actor AudioProcessingManager {
     /// rows remain the queue; a new process starts by giving current recordings a turn.
     private var consecutiveRecentAutomaticAttempts = 0
     private var preferSpeechOnOldestTurn = true
+    // Three fresh turns, then a backlog turn. Half of backlog turns take
+    // the oldest row including quiet recordings. Divide only the other half
+    // between older speech and the two sides of the one-day boundary.
+    private static let speechBacklogOrders: [AudioTranscriptionQueries.BacklogSpeechOrder] = [
+        .oldest, .oldest, .oldestInPastDay, .newestBeforePastDay
+    ]
+    private var speechBacklogIndex = 0
     private var freshArrivalPending = false
     // A new saved batch can pass an owed recording once. Repeated saves
     // alone must not keep cancelling it. Real live speech and all governor
@@ -371,6 +378,8 @@ public actor AudioProcessingManager {
     private var recentRepairCursor: (startTimeMilliseconds: Int64, id: Int64)?
     /// Walk past the previous spoken comparison even as newer drafts arrive.
     private var spokenDraftCursor: (startTimeMilliseconds: Int64, id: Int64)?
+    // Separate continuation for a page of newer ineligible drafts.
+    private var spokenHeadCursor: (startTimeMilliseconds: Int64, id: Int64)?
     private var seekSpokenDraftHead = false
     private var hasMoreRepairCandidates = false
     /// Alternates repair and overdue turns when both can start (idle window open).
@@ -502,6 +511,7 @@ public actor AudioProcessingManager {
         deferredRepairCursor = nil
         recentRepairCursor = nil
         spokenDraftCursor = nil
+        spokenHeadCursor = nil
         seekSpokenDraftHead = false
         interruptedRepairID = nil
         hasMoreRepairCandidates = false
@@ -558,7 +568,7 @@ public actor AudioProcessingManager {
         var cursor: (startTimeMilliseconds: Int64, id: Int64)? = switch scan {
         case .anyEligible: isRecent ? recentRepairCursor : deferredRepairCursor
         case .spokenTail: spokenDraftCursor
-        case .spokenHead: nil
+        case .spokenHead: spokenHeadCursor
         }
         func resume(at value: (startTimeMilliseconds: Int64, id: Int64)?) {
             switch scan {
@@ -566,7 +576,7 @@ public actor AudioProcessingManager {
                 if isRecent { recentRepairCursor = value }
                 else { deferredRepairCursor = value }
             case .spokenTail: spokenDraftCursor = value
-            case .spokenHead: break
+            case .spokenHead: spokenHeadCursor = value
             }
         }
         // Keep scanning past companion-owned or deferred rows across turns.
@@ -654,6 +664,7 @@ public actor AudioProcessingManager {
             deferredRepairCursor = nil
             recentRepairCursor = nil
             spokenDraftCursor = nil
+            spokenHeadCursor = nil
             seekSpokenDraftHead = false
             interruptedRepairID = nil
             firstPassAttemptsSinceRepair = 0
@@ -1263,6 +1274,7 @@ public actor AudioProcessingManager {
             let generation = pendingGeneration
             let preferRecent = consecutiveRecentAutomaticAttempts < 3
             let preferSpeech = preferRecent || preferSpeechOnOldestTurn
+            let backlogOrder = Self.speechBacklogOrders[speechBacklogIndex]
             var fresh: UntranscribedBatch?
             var kind: BackgroundProcessingKind
             var recentRepair = false
@@ -1276,7 +1288,7 @@ public actor AudioProcessingManager {
                     fresh = currentSpeech
                 } else {
                     fresh = try await queueReader.selectPendingAudio(.firstPass(preferRecent: preferRecent,
-                        excluding: deferred, preferSpeech: preferSpeech))
+                        excluding: deferred, preferSpeech: preferSpeech, order: backlogOrder))
                 }
                 if let fresh {
                     if currentSpeech?.id == fresh.id {
@@ -1430,7 +1442,8 @@ public actor AudioProcessingManager {
                             } else if kind == .freshTranscription {
                                 selection = .fresh(excluding: deferred)
                             } else {
-                                selection = .firstPass(preferRecent: preferRecent, excluding: deferred, preferSpeech: preferSpeech)
+                                selection = .firstPass(preferRecent: preferRecent, excluding: deferred,
+                                    preferSpeech: preferSpeech, order: backlogOrder)
                             }
                             let selected = try await queueReader.selectPendingAudio(selection)
                             guard let firstPass = selected else { return false }
@@ -1484,6 +1497,8 @@ public actor AudioProcessingManager {
                                     if protectRepair, interruptedRepairID != row.id {
                                         if protectedRepairAdvancesCursor {
                                             spokenDraftCursor = (row.startTimeMilliseconds, row.id)
+                                        } else {
+                                            spokenHeadCursor = nil
                                         }
                                         seekSpokenDraftHead = protectedRepairAdvancesCursor
                                     }
@@ -1500,6 +1515,9 @@ public actor AudioProcessingManager {
                             } else {
                                 consecutiveRecentAutomaticAttempts = 0
                                 reservationOvertaken = false
+                                if preferSpeechOnOldestTurn {
+                                    speechBacklogIndex = (speechBacklogIndex + 1) % Self.speechBacklogOrders.count
+                                }
                                 preferSpeechOnOldestTurn.toggle()
                             }
                         }

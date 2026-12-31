@@ -2401,9 +2401,16 @@ public actor AudioTranscriptionQueries {
                                         timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true, excluding: ids)
     }
 
+    /// The processing owner chooses the order and charges an attempt only
+    /// when it begins. Repeated reads for a revoked permit cost no turn.
+    public enum BacklogSpeechOrder: Sendable {
+        case oldest, oldestInPastDay, newestBeforePastDay
+    }
+
     public enum PendingAudioSelection: Sendable {
         case fresh(excluding: [Int64])
-        case firstPass(preferRecent: Bool, excluding: [Int64], preferSpeech: Bool)
+        case firstPass(preferRecent: Bool, excluding: [Int64], preferSpeech: Bool,
+                       order: BacklogSpeechOrder = .oldest)
         case reservedFirstPass(id: Int64, excluding: [Int64])
         case speech(excluding: [Int64])
         case oldestRepair(after: (startTimeMilliseconds: Int64, id: Int64)?)
@@ -2418,8 +2425,9 @@ public actor AudioTranscriptionQueries {
             switch selection {
             case let .fresh(excluding):
                 return try getFreshPendingBatch(excluding: excluding)
-            case let .firstPass(preferRecent, excluding, preferSpeech):
-                return try getFirstPassPendingBatch(preferRecent: preferRecent, excluding: excluding, preferSpeech: preferSpeech)
+            case let .firstPass(preferRecent, excluding, preferSpeech, order):
+                return try getFirstPassPendingBatch(preferRecent: preferRecent, excluding: excluding,
+                                                    preferSpeech: preferSpeech, order: order)
             case let .reservedFirstPass(id, excluding):
                 return try selectAutomaticBatch(status: "pending", newestFirst: false, matching: id, excluding: excluding)
             case let .speech(excluding):
@@ -2487,7 +2495,8 @@ public actor AudioTranscriptionQueries {
     /// followed by an oldest pending turn in the owner, including quiet recordings.
     /// A hint only changes ordering; it never completes or removes a recording.
     public func getFirstPassPendingBatch(preferRecent: Bool = true, now: Date = Date(),
-                                         excluding ids: [Int64] = [], preferSpeech: Bool = false) throws -> UntranscribedBatch? {
+                                         excluding ids: [Int64] = [], preferSpeech: Bool = false,
+                                         order: BacklogSpeechOrder = .oldest) throws -> UntranscribedBatch? {
         if preferRecent {
             if let fresh = try getFreshPendingBatch(now: now, excluding: ids) { return fresh }
             let range = try firstPassDay(at: now)
@@ -2505,7 +2514,7 @@ public actor AudioTranscriptionQueries {
                 if day.lower > Int64.min,
                    let missed = try newerMissedSpeech(before: day.lower, excluding: ids) { return missed }
             } else {
-                if let reserved = try reservedSpeech(now: now, dayStart: day.lower, excluding: ids) {
+                if let reserved = try reservedSpeech(order, now: now, dayStart: day.lower, excluding: ids) {
                     return reserved
                 }
             }
@@ -2560,29 +2569,20 @@ public actor AudioTranscriptionQueries {
         return row
     }
 
-    // The owner keeps three ordinary turns for new speech and alternates
-    // reserved speech with the very oldest recording, including quiet audio.
-    // Rotate *within* the reserved speech turns. A busy ascending sweep must
-    // leave room for both ends of the one-day cutoff. On the fourth
-    // selection allow one extra bounded page. A miss must not delay
-    // either cursor wrapping or rechecking a changed clock.
-    private var reservedSpeechPhase = 0
-
-    private func reservedSpeech(now: Date, dayStart: Int64, excluding ids: [Int64]) throws -> UntranscribedBatch? {
+    /// A miss on the reverse page must still allow the two ascending
+    /// cursors to wrap and recheck newly eligible rows after clock changes.
+    private func reservedSpeech(_ order: BacklogSpeechOrder, now: Date, dayStart: Int64,
+                                excluding ids: [Int64]) throws -> UntranscribedBatch? {
         let freshStart = Int64(now.addingTimeInterval(-Self.freshFirstPassInterval).timeIntervalSince1970 * 1_000)
         let upper = freshStart - 1
-        let phase = reservedSpeechPhase
-        let selected: UntranscribedBatch?
-        switch phase {
-        case 2:
-            selected = try daySpeech() ?? oldestSpeech()
-        case 3 where dayStart > Int64.min:
-            selected = try newerMissedSpeech(before: dayStart, excluding: ids) ?? oldestSpeech() ?? daySpeech()
+        switch order {
+        case .oldestInPastDay:
+            return try daySpeech() ?? oldestSpeech()
+        case .newestBeforePastDay where dayStart > Int64.min:
+            return try newerMissedSpeech(before: dayStart, excluding: ids) ?? oldestSpeech() ?? daySpeech()
         default:
-            selected = try oldestSpeech() ?? daySpeech()
+            return try oldestSpeech() ?? daySpeech()
         }
-        reservedSpeechPhase = (phase + 1) % 4
-        return selected
 
         func oldestSpeech() throws -> UntranscribedBatch? {
             let (row, next) = try speechSweepPage(from: historicalSpeechSweep,

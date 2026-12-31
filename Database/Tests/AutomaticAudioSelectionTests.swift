@@ -190,12 +190,16 @@ final class AutomaticAudioSelectionTests: XCTestCase {
                    'pending_low_energy_v1' FROM quiet
             """)
         var seen: [Int64] = []
+        let orders: [AudioTranscriptionQueries.BacklogSpeechOrder] = [
+            .oldest, .oldest, .oldestInPastDay, .newestBeforePastDay
+        ]
         for turn in 1...8 {
             let clock = now.addingTimeInterval(Double(turn * 10))
             let live = try await seed(at: clock.addingTimeInterval(-10))
             let normal = try await queries.getFirstPassPendingBatch(now: clock, preferSpeech: true)
             XCTAssertEqual(normal?.id, live)
-            let selected = try await queries.getFirstPassPendingBatch(preferRecent: false, now: clock, preferSpeech: true)
+            let selected = try await queries.getFirstPassPendingBatch(preferRecent: false, now: clock, preferSpeech: true,
+                order: orders[(turn - 1) % orders.count])
             let id = try XCTUnwrap(selected?.id)
             let admitted = try await queries.selectPendingAudio(.reservedFirstPass(id: id, excluding: []))
             XCTAssertEqual(admitted?.id, id)
@@ -273,9 +277,12 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         let nextRecovery = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
         XCTAssertEqual(nextRecovery?.id, newer)
 
+        // Use only the ascending order here. Finding the last tied ID
+        // with a descending probe would not demonstrate forward progress.
         var lastHistorical: Int64?
         for _ in 0..<410 {
-            let next = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: true)
+            let next = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now,
+                preferSpeech: true, order: .oldest)
             if next?.id == lastTiedSpeech {
                 lastHistorical = next?.id
                 break
