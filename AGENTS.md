@@ -2,6 +2,8 @@
 
 For transcription, read the [29 December handoff](docs/transcription-handoff-20261229.md) and the [operator checks](scripts/product_quality/README.md). The [23 December checkpoint](docs/transcription-handoff-20261223.md) describes the preceding scheduling work. Treat a review attempt, a retained draft, a published revision and measured accuracy as separate outcomes.
 
+The [public AAC comparison](scripts/product_quality/PUBLIC_WINDOWS.md) uses `scripts/product_quality/public_aac.py`, `word_placement.py`, `word_join.py` and their `test_*.py` checks for headless measurement only. Keep these out of the shipping audio worker and personal recording paths.
+
 ## Codex model choices
 
 Use GPT-6.2 Astra for diagnosis, design decisions, orchestration and release judgement. Prefer GPT-6.2 Sol for implementation, test writing and routine programming. Apply the effort levels below to both models and reuse worker findings to conserve Stuart’s weekly credit.

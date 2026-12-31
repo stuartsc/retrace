@@ -220,7 +220,10 @@ def free_reserve(paths):
 
 def file_sha(path):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        result = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+        return result.hexdigest()
 
 
 def checked_model():
@@ -420,7 +423,7 @@ def score_cohort(reference_clips, draft, candidates, measurements):
     scores = {"draft": {**draft.counts(len(reference)), "missing_runs": missing_runs(draft, clip_sizes)}}
     for mode, words in candidates.items():
         if words is None:
-            scores[mode] = {**measurements[mode], "accuracy_status": "unscorable_timed_text_mismatch"}
+            scores[mode] = {"accuracy_status": "unscorable_timed_text_mismatch", **measurements[mode]}
             continue
         candidate = accuracy(reference, words)
         counts = candidate.counts(len(reference))
@@ -431,7 +434,101 @@ def score_cohort(reference_clips, draft, candidates, measurements):
     return scores
 
 
-def run(pack_dir, draft_path):
+def _validate_word_mapping(proposal, inputs):
+    """Every word must seek to exactly the PCM accepted by the full-file checks."""
+    sources, pcm = {}, {}
+    for item in inputs:
+        pcm[item.job.identifier] = (item.job.start_sample, item.pcm)
+        cursor = 0
+        for span in item.job.media:
+            key = (span.media_id, span.sha256)
+            require(key not in sources, "ambiguous_playback")
+            sources[key] = (item.job.identifier, cursor, span.offset, item.pcm[2*cursor:2*(cursor + span.count)])
+            cursor += span.count
+    for entry in proposal.words:
+        start, data = pcm[entry.job_id]
+        lo, hi = entry.word.start - start, entry.word.end - start
+        require(0 <= lo < hi <= len(data) // 2, "playback_bounds")
+        cursor = lo
+        for part in entry.parts:
+            source = sources.get((part.media_id, part.sha256))
+            require(source is not None and source[0] == entry.job_id, "wrong_media")
+            _, position, offset, segment = source
+            begin = part.offset - offset
+            require(0 <= begin < begin+part.count <= len(segment) // 2 and position + begin == cursor,
+                    "media_bounds")
+            require(segment[2*begin:2*(begin+part.count)] == data[2*cursor:2*(cursor+part.count)], "playback_mismatch")
+            cursor += part.count
+        require(cursor == hi, "playback_coverage")
+
+
+def compare_joins(inputs, decode, guard):
+    """One call per pair, feeding the same unedited response to both methods."""
+    from audio_worker.contract import JobError
+    from product_quality.word_join import Read as WorkerRead, assemble
+
+    midpoint, captures, seconds = [], [], []
+    failures = 0
+    for item in inputs:
+        guard()
+        started = time.monotonic()
+        value = decode(item.pcm)
+        seconds.append(time.monotonic() - started)
+        start = item.job.start_sample
+        plan = Read(start, start+item.job.sample_count, item.keep_start, item.keep_end)
+        middle, _ = observation(value, plan)
+        if middle is None:
+            failures += 1
+        else:
+            midpoint.extend(middle)
+        captures.append(WorkerRead(item.job, item.pcm, item.keep_start, item.keep_end, value))
+    # An unsupported join is a failed comparison. Never discard a difficult
+    # window and silently score a shorter list as the candidate.
+    guard()
+    started = time.monotonic()
+    try:
+        proposal = assemble(captures)
+    except JobError as error:
+        if str(error) not in ("unproven_word_join", "unproven_word_placement"):
+            raise
+        return {"pair_midpoint": None if failures else midpoint, "timed_join": None}, {
+            "pair_midpoint": {"unscorable_reads": failures},
+            "timed_join": {"accuracy_status": str(error), "calls_shared_with_midpoint": len(inputs)},
+        }
+    join_seconds = time.monotonic() - started
+    _validate_word_mapping(proposal, inputs)
+    require(not failures, "word_token_agreement")
+    words = [token for entry in proposal.words for token in tokens(entry.word.text)]
+    require(len(words) <= MODEL_OUTPUT_WORD_LIMIT * len(inputs), "join_word_limit")
+    return {"pair_midpoint": None if failures else midpoint, "timed_join": words}, {
+        "pair_midpoint": {"unscorable_reads": failures},
+        "timed_join": {"calls_shared_with_midpoint": len(inputs),
+                       "inference_seconds": round(sum(seconds), 4), "join_seconds": round(join_seconds, 6),
+                       "words_with_verified_source_ranges": len(proposal.words),
+                       "disputed_edge_labels": proposal.disputed_edge_labels,
+                       "uncertain_time_matches": proposal.uncertain_time_matches,
+                       "boundaries_fully_accounted_for": proposal.boundaries_fully_accounted_for,
+                       "words_crossing_media": sum(len(entry.parts) > 1 for entry in proposal.words),
+                       "unplaced_labels_in_context": proposal.unplaced_in_context,
+                       "joins": dict(Counter(entry.kind for entry in proposal.seams))},
+    }
+
+
+def _decoder(model):
+    import mlx.core as mx
+    import mlx_whisper
+
+    def decode(samples):
+        mx.random.seed(SEED)
+        return mlx_whisper.transcribe(
+            samples, path_or_hf_repo=str(model), language=None, task="transcribe",
+            verbose=None, word_timestamps=True, condition_on_previous_text=False,
+            hallucination_silence_threshold=2.0,
+        )
+    return decode
+
+
+def run(pack_dir, draft_path, *, aac_root=None, receipt_sha256=None):
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
                       DO_NOT_TRACK="1")
     paths = (Path(tempfile.gettempdir()), pack_dir, draft_path.parent, Path.home())
@@ -447,17 +544,32 @@ def run(pack_dir, draft_path):
 
     # Keep third-party diagnostics out of the aggregate CLI output.
     with open(os.devnull, "w", encoding="utf-8") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
-        import mlx.core as mx
-        import mlx_whisper
         import numpy as np
 
-        def decode(samples):
-            mx.random.seed(SEED)
-            return mlx_whisper.transcribe(
-                samples, path_or_hf_repo=str(model), language=None, task="transcribe",
-                verbose=None, word_timestamps=True, condition_on_previous_text=False,
-                hallucination_silence_threshold=2.0,
-            )
+        decode = _decoder(model)
+        if aac_root is not None:
+            from product_quality.public_aac import load_aac
+            ffmpeg = shutil.which("ffmpeg")
+            require(ffmpeg is not None, "aac_decoder")
+            decoder_hash = file_sha(Path(ffmpeg))
+            with tempfile.TemporaryDirectory() as scratch:
+                material = load_aac(aac_root, receipt_sha256, ffmpeg, Path(scratch), guard)
+
+            def vector(data):
+                return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768
+
+            warmup = warm_up(vector(material["adjacent"][0].pcm), decode, guard)
+            cohorts = {}
+            for spacing in WINDOWS:
+                candidates, measurements = compare_joins(material[spacing], lambda data: decode(vector(data)), guard)
+                cohorts[spacing] = score_cohort(reference_clips, drafts[spacing], candidates, measurements)
+            guard()
+            require(file_sha(Path(ffmpeg)) == decoder_hash, "decoder_changed")
+            return {"reference_words_per_cohort": len(reference), "model_revision": revision,
+                    "ffmpeg_sha256": decoder_hash, "automatic_promotion": False,
+                    "minimum_observed_free_bytes": minimum_free, "random_seed_per_read": SEED,
+                    "scope": "public_aac_asr_only", "aac_receipt": receipt_sha256,
+                    "model_warmup": warmup, "cohorts": cohorts}
 
         audio = {spacing: np.frombuffer(audio_for(clips, spacing), dtype="<i2").astype(np.float32) / 32768
                  for spacing in WINDOWS}
@@ -478,10 +590,13 @@ def run(pack_dir, draft_path):
 def main(argv=None):
     parser = PrivateArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("export-draft", "score"):
+    for command in ("export-draft", "score", "score-aac"):
         sub = commands.add_parser(command, allow_abbrev=False)
         sub.add_argument("--pack-dir", type=Path, required=True)
         sub.add_argument("--draft", type=Path, required=command == "export-draft", default=DEFAULT_DRAFT)
+        if command == "score-aac":
+            sub.add_argument("--aac-root", type=Path, required=True)
+            sub.add_argument("--receipt-sha256", required=True)
         if command == "export-draft":
             sub.add_argument("--replay-dir", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -494,9 +609,15 @@ def main(argv=None):
             with os.fdopen(os.open(args.draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
                 stream.write(data)
             report = {"exported": True, "cohorts": len(WINDOWS)}
+        elif args.command == "score-aac":
+            report = run(args.pack_dir, args.draft, aac_root=args.aac_root, receipt_sha256=args.receipt_sha256)
         else:
             report = run(args.pack_dir, args.draft)
         print(json.dumps(report, indent=2, allow_nan=False))
+        if args.command == "score-aac" and any(
+            "accuracy_status" in scores["timed_join"] for scores in report["cohorts"].values()
+        ):
+            return 3
         return 0
     except InputError as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)

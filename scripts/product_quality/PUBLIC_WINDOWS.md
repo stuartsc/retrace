@@ -50,3 +50,22 @@ Run from the checkout and use a new output path. The resulting mode 0600 file mu
 ```
 
 These tests exercise bounds, timing and input rejection without loading MLX.
+
+## Check native AAC and overlap timing
+
+`PublicWindowAudioTests/testExportPublicAACWindows` writes a fresh export of the pinned public speech only. Use a new private export directory and set `RETRACE_RECORDED_PASS_DIR` to the existing public pack directory. Set `RETRACE_PUBLIC_AAC_EXPORT` to the new directory and both `RETRACE_TEST_DISABLE_FILE_LOGGING` and `RETRACE_TEST_NONINTERACTIVE` to `1` for that test. Take the SHA-256 of the completed `receipt.json` on the export machine and keep it separately. On the companion, point the same locked Python environment at both inputs, with the worker FFmpeg on PATH.
+
+```sh
+/absolute/locked-worker/bin/python -I -B \
+  scripts/product_quality/public_windows.py score-aac \
+  --pack-dir /absolute/public/holdout23 --aac-root /absolute/public/export \
+  --receipt-sha256 "$EXPORT_SHA256"
+```
+
+The loader checks the 21 AAC files and Swift decodes against the export receipt. It independently decodes every full recording, compares sample positions and counts with Swift (one Int16 step of rounding allowed), then requires exact bytes for each requested crop. The temporary jobs use public fixture identities. They confer no access to other media.
+
+One model response per pair supplies both comparisons. The simple comparison assigns words by midpoint. The second looks for matching consecutive timed words in the overlap, preferring a measured quiet gap. It checks that each selected range maps back to the right original bytes, including words across files. These checks establish where the model placed each word. They cannot establish the true spoken boundaries.
+
+A refused join leaves the other scores visible with exit status 3. Exit status 2 means an input or runtime failure. A successful comparison can still report `boundaries_fully_accounted_for: false` when it finds an untimed word outside the owned interval, a disputed clipped word or large timing differences. Read those counts with the error rates. No score promotes a model, authorises a transfer or replaces saved words. These clips have been used for development and cannot serve as independent acceptance data.
+
+Run the full headless checks with `python3 -sB -m unittest discover -s scripts/product_quality -p 'test_*.py'`. The numeric runtime check requires NumPy.
