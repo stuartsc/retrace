@@ -123,6 +123,12 @@ private struct SavedPassage {
     let anchor: ConversationAudioAnchor?
     var retainedExcerptAnchor: ConversationAudioAnchor? = nil
     var canonicalID: String { passage.item?.id ?? passage.id }
+    var hasManualWords: Bool {
+        if let turn = passage.item?.turn {
+            return turn.presentation.wordingRevisions[turn.index] != nil
+        }
+        return AudioPreparationMetadata.isLocalConfirmedWording(passage.item?.recording?.qualityFlags)
+    }
 }
 
 /// Scoped to one validated reading snapshot. Only content-free identifiers and
@@ -196,7 +202,7 @@ final class ConversationReading {
                 inherited = restored
             } else if inherited == nil {
                 let priorSlots = Set(item.passage.alternatives.compactMap { alternate in
-                    alternate.passage.item?.recording.flatMap { restoredPassageIDs[$0.id] }
+                    (alternate.passage.item?.recording ?? alternate.passage.retainedExcerpt).flatMap { restoredPassageIDs[$0.id] }
                 })
                 if priorSlots.count == 1 { inherited = priorSlots.first }
             }
@@ -220,7 +226,9 @@ final class ConversationReading {
         for passage in paragraphs {
             if let row = passage.item?.recording ?? passage.retainedExcerpt { recordingPassageIDs[row.id] = passage.id }
             for alternative in passage.alternatives {
-                if let row = alternative.passage.item?.recording { recordingPassageIDs[row.id] = passage.id }
+                if let row = alternative.passage.item?.recording ?? alternative.passage.retainedExcerpt {
+                    recordingPassageIDs[row.id] = passage.id
+                }
             }
         }
         for candidate in overlapCandidates {
@@ -238,15 +246,38 @@ final class ConversationReading {
         let samples: Range<Int64>
     }
 
+    /// Speaker metadata may replace the recording row without changing a word.
+    /// Only its proven original owns the decoder inputs. Never apply their
+    /// byte offsets to edited text, a second voice, or a partial speaker read.
+    private static func excerptInput(_ saved: SavedPassage) -> (AudioTranscription, ConversationAudioAnchor)? {
+        if let row = saved.passage.item?.recording, let anchor = saved.anchor {
+            return (row, anchor)
+        }
+        guard let row = saved.passage.retainedExcerpt, let original = saved.retainedExcerptAnchor,
+              let anchor = saved.anchor, let item = saved.passage.item,
+              let result = item.turn?.presentation ?? item.original?.presentation,
+              result.wordingRevisions.isEmpty, result.firstPassReferences.count == 1,
+              result.nativeStoreID == original.storeID, result.enhancement.captureTrack == row.source,
+              PreparedTranscriptProjection.coversOriginal(result),
+              result.enhancement.turns.count == (item.turn == nil ? 0 : 1),
+              item.turn?.turn.speakerStatus != .overlap,
+              encloses(anchor.samples, original.samples),
+              result.enhancement.enhancedText.utf8.elementsEqual(row.text.utf8),
+              saved.passage.text.utf8.elementsEqual(row.text.utf8) else { return nil }
+        // Both projections that attach a retained excerpt have already
+        // revalidated the current first-pass receipt for this native row.
+        return (row, original)
+    }
+
     private static func groupOverlappingRecordings(_ source: [SavedPassage], previous: ConversationRecordingOverlap.Cache?,
         proofs: [ConversationOverlapProof]) -> (rows: [SavedPassage], projection: ConversationRecordingOverlap.Projection) {
         let recordings = source.indices.compactMap { index in
             ConversationRecordingOverlap.Recording(index: index, row: source[index].passage.item?.recording,
                                                    anchor: source[index].anchor, previous: previous)
         }
-        let excerpts = source.indices.compactMap { index in
-            ConversationRecordingOverlap.Excerpt(index: index, row: source[index].passage.item?.recording,
-                                                 anchor: source[index].anchor)
+        let excerpts = source.indices.compactMap { index -> ConversationRecordingOverlap.Excerpt? in
+            guard let (row, anchor) = excerptInput(source[index]) else { return nil }
+            return .init(index: index, row: row, anchor: anchor)
         }
         var growth = ConversationRecordingOverlap.groups(of: excerpts)
         let overlap = ConversationRecordingOverlap.project(recordings, previous: previous, proofs: proofs, growth: &growth)
@@ -306,8 +337,21 @@ final class ConversationReading {
                 }) else { continue }
             }
             let speakerPass = entry.presentation.processingStage == .repair ? 3 : 2
-            if row.transcriptionPass <= speakerPass {
-                if AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags), WindowedExcerptAudioSelection(row) != nil {
+            // A speaker name is independent of the words. An exact edit wins
+            // over an automatic reading. Equally ranked recognisers disagreeing
+            // about the words cannot overwrite a verified local sentence.
+            let localEdit = input[sentence].hasManualWords
+            let turnEdit = input[turn].hasManualWords
+            let identical = input[sentence].passage.text.utf8.elementsEqual(input[turn].passage.text.utf8)
+            if localEdit && turnEdit && !identical { continue }
+            let prefersSpeaker = turnEdit || (!localEdit && (row.transcriptionPass < speakerPass ||
+                (row.transcriptionPass == speakerPass && identical)))
+            if prefersSpeaker {
+                if turnEdit, row.transcriptionPass > 1, row.audioPath != nil || row.batchAudioPath != nil {
+                    // Keep native playback. The edited turn cannot borrow the
+                    // earlier text or its input offsets to shorten a neighbour.
+                    result[turn].passage.retainedExcerpt = row
+                } else if AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags), WindowedExcerptAudioSelection(row) != nil {
                     result[turn].passage.retainedExcerpt = row
                     if a.requiresExactPreviewRange { result[turn].retainedExcerptAnchor = a }
                 }
@@ -466,12 +510,11 @@ final class ConversationReading {
         guard span.isWindowedPreview else { return nil }
         let bucket = Bucket(clock: span.clock, number: span.samples.lowerBound / Bucket.size)
         let candidates = (bySample[bucket] ?? []).filter { index in
-            guard let anchor = saved[index].anchor,
+            guard let (row, anchor) = Self.excerptInput(saved[index]),
                   anchor.requiresExactPreviewRange, anchor.recognisedRanges == [anchor.samples],
                   anchor.samples.lowerBound == span.samples.lowerBound, anchor.samples.upperBound < span.samples.upperBound,
                   span.samples.upperBound <= anchor.identity.startSample + anchor.identity.sampleCount,
-                  PreparedTranscriptProjection.sameClockOrigin(anchor.identity.approximateOrigin, span.origin),
-                  let row = saved[index].passage.item?.recording else { return false }
+                  PreparedTranscriptProjection.sameClockOrigin(anchor.identity.approximateOrigin, span.origin) else { return false }
             return WindowedExcerptAudioSelection(row) != nil
         }
         return candidates.count == 1 ? candidates[0] : nil
@@ -483,16 +526,14 @@ final class ConversationReading {
         guard span.isWindowedPreview, let grant else { return nil }
         let bucket = Bucket(clock: span.clock, number: span.samples.lowerBound / Bucket.size)
         let candidates = (bySample[bucket] ?? []).filter { index in
-            guard let anchor = saved[index].anchor, anchor.requiresExactPreviewRange, anchor.excerptGrant == grant,
+            guard let (recording, anchor) = Self.excerptInput(saved[index]), anchor.requiresExactPreviewRange, anchor.excerptGrant == grant,
                   anchor.recognisedRanges.count > 1, let last = anchor.recognisedRanges.last,
                   last.lowerBound == span.samples.lowerBound, last.upperBound < span.samples.upperBound,
                   span.samples.upperBound <= anchor.identity.startSample + anchor.identity.sampleCount,
-                  PreparedTranscriptProjection.sameClockOrigin(anchor.identity.approximateOrigin, span.origin),
-                  let recording = saved[index].passage.item?.recording else { return false }
+                  PreparedTranscriptProjection.sameClockOrigin(anchor.identity.approximateOrigin, span.origin) else { return false }
             return WindowedExcerptAudioSelection(recording) != nil
         }
-        guard candidates.count == 1, let index = candidates.first, let anchor = saved[index].anchor,
-              let recording = saved[index].passage.item?.recording,
+        guard candidates.count == 1, let index = candidates.first, let (recording, anchor) = Self.excerptInput(saved[index]),
               let lastWords = anchor.recognisedText(at: anchor.recognisedRanges.count - 1, in: recording.text),
               lastWords.utf8.elementsEqual(words.utf8) else { return nil }
         return index
@@ -536,12 +577,15 @@ final class ConversationReading {
                     anchor.requiresExactPreviewRange || Self.matchesExactPreviewRange(span, in: saved[index]) { continue }
             if let index = row.growing, extending[index] == 1 {
                 var passage = row.passage.identified(by: saved[index].passage.id)
-                passage.liveOriginal = saved[index].passage.item?.recording
+                // Only the earlier words have a confirmed speaker. Keep the
+                // original audio and alternate, without extending the name.
+                passage.liveOriginal = Self.excerptInput(saved[index])?.0
                 passage.alternatives = saved[index].passage.alternatives
                 replacements[index] = passage
                 continue
             }
             if let index = paragraphIndices[row.passage.id], let span = row.span, let anchor = saved[index].anchor,
+               !saved[index].hasManualWords,
                span.clock == ConversationBounds(anchor).clock,
                PreparedTranscriptProjection.sameClockOrigin(span.origin, anchor.identity.approximateOrigin),
                !anchor.requiresExactPreviewRange, anchor.recognisedRanges.count == 1,

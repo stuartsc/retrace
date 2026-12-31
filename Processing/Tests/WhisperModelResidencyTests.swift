@@ -1,6 +1,7 @@
 import AVFoundation
 import CWhisper
 import CryptoKit
+import Database
 import Darwin
 import Foundation
 import XCTest
@@ -131,6 +132,208 @@ final class WhisperModelResidencyTests: XCTestCase {
         } catch is CancellationError {}
         XCTAssertTrue(permit.cancellation.isCancelled)
         XCTAssertEqual(dispatch, .submitted)
+    }
+
+    func testReviewRevokedWhileCheckingPowerDoesNotEnterWhisperOrSpendTheTurn() async throws {
+        let path = try Self.requiredEnvironment("RETRACE_WHISPER_WORD_TEST_MODEL_PATH")
+        let audio = try Self.authoredReviewAudio()
+        for trial in [false, true] {
+            let service = WhisperCppTranscriptionService(modelPath: path, useGPU: false, reviewEncoderReuseTrial: trial)
+            try await service.initialize()
+            for closeScheduler in [true, false] {
+                let grant = NativeMutationFence()
+                let permit = BackgroundProcessingPermit(threadCount: 1)
+                await service.setNativeInferenceStartedForTesting {
+                    XCTFail("Revocation during admission must stop before the native call")
+                    permit.cancellation.cancel()
+                }
+                var dispatch = AutomaticReviewDispatch.noRequest
+                do {
+                    _ = try await BackgroundProcessingContext.$permit.withValue(permit) {
+                        try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(grant) {
+                            try await LocalAudioRefinementDecode.run(audio, service: service,
+                                prompt: nil, dispatch: &dispatch, automatic: true) {
+                                if closeScheduler { grant.closeAdmission() }
+                                else { permit.cancellation.cancel() }
+                                return true
+                            }
+                        }
+                    }
+                    XCTFail("Expired review must not produce a result")
+                } catch is CancellationError {}
+                XCTAssertEqual(dispatch, .interrupted)
+            }
+            await service.cleanup()
+        }
+    }
+
+    func testAutomaticReviewEncoderReuseTrialMatchesDefaultCPUResults() async throws {
+        let modelPath = try Self.requiredEnvironment("RETRACE_WHISPER_WORD_TEST_MODEL_PATH")
+        let audio = try Self.authoredReviewAudio()
+        let prompt = "The blue proposal and the green proposal."
+        // whisper.cpp's fallback sampler is stateful. Compare identical
+        // request sequences, including each warmed call, across two contexts.
+        // Even the shipped decoder can change scores between calls 1 and 2.
+        func sequence(trial: Bool) async throws -> [DetailedTranscriptionResult] {
+            let service = WhisperCppTranscriptionService(modelPath: modelPath, samplingStrategy: .beamSearch(beamSize: 5),
+                useGPU: false, reviewEncoderReuseTrial: trial)
+            try await service.initialize()
+            addTeardownBlock { await service.cleanup() }
+            let automaticSubmission = await observeReviewEncoderSubmission(service,
+                expectedReuse: trial && Self.expectsReviewEncoderReuse)
+            let automatic = try await runAuthoredReview(audio, service: service, prompt: prompt)
+            await fulfillment(of: [automaticSubmission], timeout: 1)
+
+            let explicitSubmission = await observeReviewEncoderSubmission(service, expectedReuse: false)
+            let explicit = try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+                try await runAuthoredReview(audio, service: service, prompt: prompt)
+            }
+            await fulfillment(of: [explicitSubmission], timeout: 1)
+
+            let noScheduler = await observeReviewEncoderSubmission(service, expectedReuse: false)
+            let unowned = try await runAuthoredReview(audio, service: service, prompt: prompt, admission: nil)
+            await fulfillment(of: [noScheduler], timeout: 1)
+
+            let manualSubmission = await observeReviewEncoderSubmission(service, expectedReuse: false)
+            let manual = try await runAuthoredReview(audio, service: service, prompt: prompt, automatic: false)
+            await fulfillment(of: [manualSubmission], timeout: 1)
+
+            let warmedSubmission = await observeReviewEncoderSubmission(service,
+                expectedReuse: trial && Self.expectsReviewEncoderReuse)
+            let warmed = try await runAuthoredReview(audio, service: service, prompt: nil)
+            await fulfillment(of: [warmedSubmission], timeout: 1)
+            await service.cleanup()
+            return [automatic, explicit, unowned, manual, warmed]
+        }
+
+        let baseline = try await sequence(trial: false)
+        let trial = try await sequence(trial: true)
+        XCTAssertEqual(baseline.count, 5)
+        XCTAssertEqual(trial.count, baseline.count)
+        // The fixture must exercise measured timing. Some recognisers can
+        // withhold it on later calls, which must still match exactly.
+        XCTAssertTrue(try XCTUnwrap(baseline.first).words.contains { $0.confidence != nil })
+        for (observed, reference) in zip(trial, baseline) {
+            XCTAssertFalse(reference.text.isEmpty)
+            assertExactReviewResult(observed, matches: reference)
+        }
+    }
+
+    func testAutomaticReviewEncoderReuseTrialCancelsAfterSubmissionAndKeepsModelUsable() async throws {
+        let modelPath = try Self.requiredEnvironment("RETRACE_WHISPER_WORD_TEST_MODEL_PATH")
+        let audio = try Self.authoredReviewAudio()
+        // A cancelled submission must leave the next two reads identical
+        // to the corresponding cold and warm reads of an untouched decoder.
+        let stock = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: false)
+        try await stock.initialize()
+        addTeardownBlock { await stock.cleanup() }
+        let cold = try await BackgroundProcessingContext.$permit.withValue(.init(threadCount: 2)) {
+            try await stock.transcribeWithTimestamps(audio.data, wordLevel: true, initialPrompt: nil, languageHint: nil)
+        }
+        let warm = try await runAuthoredReview(audio, service: stock, prompt: nil)
+        await stock.cleanup()
+
+        let trial = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: false, reviewEncoderReuseTrial: true)
+        try await trial.initialize()
+        addTeardownBlock { await trial.cleanup() }
+
+        let revoked = NativeMutationFence()
+        revoked.closeAdmission()
+        await trial.setReviewEncoderReuseProbeForTesting { _ in XCTFail("An expired scheduler grant must not start inference") }
+        var rejected = AutomaticReviewDispatch.noRequest
+        do {
+            _ = try await BackgroundProcessingContext.$permit.withValue(.init(threadCount: 2)) {
+                try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(revoked) {
+                    try await LocalAudioRefinementDecode.run(audio, service: trial, prompt: nil,
+                        dispatch: &rejected, automatic: true)
+                }
+            }
+            XCTFail("Expected the expired scheduler grant to stop this request")
+        } catch is CancellationError {}
+        XCTAssertEqual(rejected, .interrupted)
+
+        let permit = BackgroundProcessingPermit(threadCount: 2)
+        let cancelledSubmission = await observeReviewEncoderSubmission(trial, expectedReuse: Self.expectsReviewEncoderReuse) {
+            permit.cancellation.cancel()
+        }
+        var dispatch = AutomaticReviewDispatch.noRequest
+        let started = ContinuousClock.now
+        do {
+            _ = try await BackgroundProcessingContext.$permit.withValue(permit) {
+                try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(NativeMutationFence()) {
+                    try await LocalAudioRefinementDecode.run(audio, service: trial, prompt: nil,
+                        dispatch: &dispatch, automatic: true)
+                }
+            }
+            XCTFail("A revoked review must yield no transcription")
+        } catch is CancellationError {}
+        XCTAssertLessThan(started.duration(to: .now), .seconds(5), "A permit revoked at submission must yield promptly")
+        await fulfillment(of: [cancelledSubmission], timeout: 1)
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        XCTAssertEqual(dispatch, .submitted)
+
+        let ordinarySubmission = await observeReviewEncoderSubmission(trial, expectedReuse: false)
+        let ordinary = try await BackgroundProcessingContext.$permit.withValue(.init(threadCount: 2)) {
+            try await trial.transcribeWithTimestamps(audio.data, wordLevel: true, initialPrompt: nil, languageHint: nil)
+        }
+        await fulfillment(of: [ordinarySubmission], timeout: 1)
+        XCTAssertFalse(ordinary.text.isEmpty)
+
+        let retrySubmission = await observeReviewEncoderSubmission(trial, expectedReuse: Self.expectsReviewEncoderReuse)
+        let retry = try await runAuthoredReview(audio, service: trial, prompt: nil)
+        await fulfillment(of: [retrySubmission], timeout: 1)
+        XCTAssertFalse(retry.text.isEmpty)
+        assertExactReviewResult(ordinary, matches: cold)
+        assertExactReviewResult(retry, matches: warm)
+    }
+
+    private static var expectsReviewEncoderReuse: Bool {
+        ProcessInfo.processInfo.environment["RETRACE_EXPECT_REVIEW_ENCODER_REUSE"] == "1"
+    }
+
+    private static func authoredReviewAudio() throws -> AudioFileDecoder.DecodedAudio {
+        let fixtureURL = try XCTUnwrap(Bundle.module.url(forResource: "authored", withExtension: "wav",
+            subdirectory: "WhisperTimedWords"))
+        let fixture = try readAuthoredPCM(at: fixtureURL.path)
+        return .init(data: fixture.pcm, sampleRate: 16_000, duration: Double(fixture.frames) / 16_000)
+    }
+
+    private func observeReviewEncoderSubmission(_ service: WhisperCppTranscriptionService, expectedReuse: Bool,
+                                                onSubmission: @escaping @Sendable () -> Void = {}) async -> XCTestExpectation {
+        let submitted = expectation(description: "Native submission with review encoder reuse = \(expectedReuse)")
+        submitted.assertForOverFulfill = true
+        await service.setReviewEncoderReuseProbeForTesting { actualReuse in
+            XCTAssertEqual(actualReuse, expectedReuse)
+            onSubmission()
+            submitted.fulfill()
+        }
+        return submitted
+    }
+
+    private func runAuthoredReview(_ audio: AudioFileDecoder.DecodedAudio, service: WhisperCppTranscriptionService,
+                                   prompt: String?, automatic: Bool = true,
+                                   admission: NativeMutationFence? = NativeMutationFence()) async throws -> DetailedTranscriptionResult {
+        var dispatch = AutomaticReviewDispatch.noRequest
+        let result = try await BackgroundProcessingContext.$permit.withValue(.init(threadCount: 2)) {
+            try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(admission) {
+                try await LocalAudioRefinementDecode.run(audio, service: service, prompt: prompt,
+                    dispatch: &dispatch, automatic: automatic)
+            }
+        }
+        XCTAssertEqual(dispatch, .submitted)
+        return result.transcription
+    }
+
+    private func assertExactReviewResult(_ result: DetailedTranscriptionResult, matches baseline: DetailedTranscriptionResult,
+                                        file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(result.text, baseline.text, file: file, line: line)
+        XCTAssertEqual(result.language, baseline.language, file: file, line: line)
+        XCTAssertEqual(result.duration, baseline.duration, file: file, line: line)
+        XCTAssertEqual(result.wordTimingCoverage, baseline.wordTimingCoverage, file: file, line: line)
+        XCTAssertEqual(result.words.map(\.word), baseline.words.map(\.word), file: file, line: line)
+        XCTAssertEqual(result.words.map(\.start), baseline.words.map(\.start), file: file, line: line)
+        XCTAssertEqual(result.words.map(\.end), baseline.words.map(\.end), file: file, line: line)
+        XCTAssertEqual(result.words.map(\.confidence), baseline.words.map(\.confidence), file: file, line: line)
     }
 
     func testNativePermitRevocationJoinsInferenceAndModelRemainsUsable() async throws {

@@ -131,7 +131,40 @@ final class CompanionWorkspaceModel: ObservableObject {
     static func canReviewWording(_ recording: AudioTranscription) -> Bool {
         guard recording.id > 0, recording.transcriptionPass > 0,
               TranscriptDisplayText.spokenWords(recording.text) != nil else { return false }
-        return recording.source == .microphone || canReviewLocalWording(recording)
+        return recording.source == .microphone || canReviewLocalWording(recording) || canReviewMacAudioWording(recording)
+    }
+
+    private static func canReviewMacAudioWording(_ recording: AudioTranscription) -> Bool {
+        guard recording.source == .system, recording.startTime < recording.endTime,
+              !AudioPreparationMetadata.hasMixedCaption(recording.qualityFlags),
+              !AudioPreparationMetadata.isLocalConfirmedWording(recording.qualityFlags) else { return false }
+
+        // This only controls menu visibility. The editor revalidates the current
+        // transcript, retained proposal and audio through the companion owner.
+        let path: String?
+        if let batch = recording.batchAudioPath, !batch.isEmpty {
+            path = batch
+        } else if recording.isRetainedCompanionDraft || isPendingMacAudioDraft(recording) {
+            path = recording.audioPath
+        } else {
+            return false
+        }
+        guard let path, path.utf8.count <= 1_024, !path.contains("\\") else { return false }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard (2...8).contains(components.count), components.first == "audio",
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }),
+              let name = components.last, name.hasSuffix(".m4a") || name.hasSuffix(".aac") else { return false }
+        let fields = name.split(separator: "_", maxSplits: 3, omittingEmptySubsequences: false)
+        guard fields.count == 4, fields[0] == "batch", fields[2] == "system",
+              let milliseconds = Int64(fields[1]), milliseconds > 0, String(milliseconds) == fields[1] else { return false }
+        return true
+    }
+
+    private static func isPendingMacAudioDraft(_ recording: AudioTranscription) -> Bool {
+        guard recording.transcriptionPass == 1, recording.transcriptStatus == "needs_repair",
+              let flags = recording.qualityFlags?.split(separator: ",") else { return false }
+        return flags.contains(Substring(AudioPreparationMetadata.nativeFirstPassPending)) &&
+            flags.contains(Substring(AudioPreparationMetadata.firstPassRepairPending))
     }
 
     private static func canReviewLocalWording(_ recording: AudioTranscription) -> Bool {

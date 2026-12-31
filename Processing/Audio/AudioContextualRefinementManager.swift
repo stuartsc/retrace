@@ -478,7 +478,7 @@ public actor AudioContextualRefinementManager {
                 decision = try await LocalAudioRefinementDecode.$promptSource.withValue(contextSnapshot) {
                     try LocalAudioRefinementDecode.checkPromptSource()
                     return try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService,
-                                                                    prompt: prompt, dispatch: &dispatch, admitted: stillAdmitted)
+                        prompt: prompt, dispatch: &dispatch, automatic: automatic, admitted: stillAdmitted)
                 }
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(

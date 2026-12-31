@@ -46,11 +46,17 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     private let samplingStrategy: SamplingStrategy
     private let modelResidency: ModelResidency
     private let livePreview: Bool
+    private let reviewEncoderReuseTrial: Bool
     internal nonisolated let useGPU: Bool
     private var isInitialized = false
     private var idleUnloadTask: Task<Void, Never>?
 
     #if DEBUG
+    private var reviewEncoderReuseProbeForTesting: (@Sendable (Bool) -> Void)?
+    func setReviewEncoderReuseProbeForTesting(_ callback: (@Sendable (Bool) -> Void)?) {
+        reviewEncoderReuseProbeForTesting = callback
+    }
+
     private var nativeInferenceStartedForTesting: (@Sendable () -> Void)?
     private var probeMetalBackendForTesting: (@Sendable () -> Bool)?
     func setNativeInferenceStartedForTesting(_ callback: (@Sendable () -> Void)?) {
@@ -68,7 +74,8 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         samplingStrategy: SamplingStrategy = .greedy,
         useGPU: Bool = false,
         modelResidency: ModelResidency = .resident,
-        livePreview: Bool = false
+        livePreview: Bool = false,
+        reviewEncoderReuseTrial: Bool = false
     ) {
         self.modelPath = modelPath
         self.coreMLModelPath = coreMLModelPath
@@ -76,6 +83,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         self.useGPU = useGPU
         self.modelResidency = modelResidency
         self.livePreview = livePreview
+        self.reviewEncoderReuseTrial = reviewEncoderReuseTrial
     }
 
     // MARK: - Initialization
@@ -124,6 +132,24 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             category: .processing
         )
     }
+
+    private typealias NativeDecode = @convention(c) (
+        OpaquePointer?, whisper_full_params, UnsafePointer<Float>?, Int32
+    ) -> Int32
+
+    // Never load a plugin or a second Whisper image. Older bundled versions
+    // do not have the review-only entry point and retain the stock path.
+    private static let reviewDecode: NativeDecode? = {
+        guard let loaded = dlopen(nil, RTLD_LAZY) else { return nil }
+        defer { dlclose(loaded) }
+        guard let candidate = dlsym(loaded, "retrace_whisper_full_review") else { return nil }
+        let linked = unsafeBitCast(whisper_full as NativeDecode, to: UnsafeRawPointer.self)
+        var stock = Dl_info()
+        var review = Dl_info()
+        guard dladdr(linked, &stock) != 0, dladdr(candidate, &review) != 0,
+              stock.dli_fbase != nil, stock.dli_fbase == review.dli_fbase else { return nil }
+        return unsafeBitCast(candidate, to: NativeDecode.self)
+    }()
 
     private static func probeMetalBackend() -> Bool {
         // Loading a model on Metal before ggml has compiled its shaders can leave
@@ -585,13 +611,27 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             return !Unmanaged<BackgroundProcessingCancellation>.fromOpaque(pointer).takeUnretainedValue().isCancelled
         }
         let result = try await withTaskCancellationHandler {
+            let language = Self.normalizedLanguageHint(languageHint)
+            let eligible = reviewEncoderReuseTrial && !useGPU && !livePreview && params.token_timestamps && language == nil
+            let candidate = eligible ? Self.reviewDecode : nil
             if initialPrompt != nil { try LocalAudioRefinementDecode.checkPromptSource() }
-            try LocalAudioRefinementDecode.willSubmitNativeReview()
+            let automatic = try LocalAudioRefinementDecode.willSubmitNativeReview()
+            let review = automatic ? candidate : nil
             #if DEBUG
+            // In the opt-in parity tests count native encoder runs as well as
+            // recording which entry point Swift requested. Never log audio or words.
+            let measure = reviewEncoderReuseProbeForTesting != nil
+            if measure {
+                whisper_reset_timings(ctx)
+                let tag = "RETRACE_ENCODER_TEST reuse=\(review != nil) prompt=\(initialPrompt != nil)\n"
+                FileHandle.standardError.write(Data(tag.utf8))
+            }
+            defer { if measure { whisper_print_timings(ctx) } }
+            reviewEncoderReuseProbeForTesting?(review != nil)
             nativeInferenceStartedForTesting?()
             #endif
             return runWhisperSynchronously(ctx: ctx, params: &params, samples: samples,
-                initialPrompt: initialPrompt, languageHint: languageHint)
+                initialPrompt: initialPrompt, language: language, decode: review ?? whisper_full)
         } onCancel: { cancellation.cancel() }
         if cancellation.isCancelled { throw CancellationError() }
         try BackgroundProcessingContext.checkCancellation()
@@ -603,9 +643,9 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         params: inout whisper_full_params,
         samples: [Float],
         initialPrompt: String?,
-        languageHint: String?
+        language: String?,
+        decode: NativeDecode
     ) -> Int32 {
-        let language = Self.normalizedLanguageHint(languageHint)
         params.detect_language = false
         params.translate = false
 
@@ -616,13 +656,13 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
                     params.initial_prompt = promptCStr
                     params.carry_initial_prompt = false
                     return samples.withUnsafeBufferPointer { samplesPtr in
-                        whisper_full(ctx, params, samplesPtr.baseAddress, Int32(samples.count))
+                        decode(ctx, params, samplesPtr.baseAddress, Int32(samples.count))
                     }
                 }
             }
 
             return samples.withUnsafeBufferPointer { samplesPtr in
-                whisper_full(ctx, params, samplesPtr.baseAddress, Int32(samples.count))
+                decode(ctx, params, samplesPtr.baseAddress, Int32(samples.count))
             }
         }
 

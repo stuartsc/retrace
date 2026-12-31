@@ -146,19 +146,41 @@ enum LocalAudioRefinementDecode {
         private let lock = NSLock()
         private var started = false
 
-        init(admitted: @escaping @Sendable () -> Bool) { self.admitted = admitted }
+        let automaticAdmission: NativeMutationFence?
+
+        init(automatic: Bool, admitted: @escaping @Sendable () -> Bool) {
+            self.automaticAdmission = automatic ? AudioTranscriptionQueries.automaticReviewAdmission : nil
+            self.admitted = admitted
+        }
+
         func submit() throws {
             try BackgroundProcessingContext.checkCancellation()
             guard admitted() else { throw CancellationError() }
-            lock.withLock { started = true }
+            // Admission can read power or route state. Recheck both grants
+            // after it returns, outside that callback and before any native
+            // work. Close and submit must agree on who spent this turn.
+            func markStarted() throws {
+                try BackgroundProcessingContext.checkCancellation()
+                lock.withLock { started = true }
+            }
+            if let automaticAdmission {
+                try automaticAdmission.withAdmission(markStarted)
+            } else {
+                try markStarted()
+            }
         }
         var wasSubmitted: Bool { lock.withLock { started } }
     }
 
     @TaskLocal private static var submission: Submission?
 
-    static func willSubmitNativeReview() throws {
-        try submission?.submit()
+    /// The CPU shortcut is reserved for an admitted background review. A
+    /// direct call, a manual request or dictation keeps the ordinary decoder.
+    static func willSubmitNativeReview() throws -> Bool {
+        guard let submission else { return false }
+        try submission.submit()
+        return submission.automaticAdmission != nil && BackgroundProcessingContext.permit != nil &&
+            !BackgroundProcessingContext.explicitRequest
     }
 
     @TaskLocal static var promptSource: AudioTranscriptionQueries.RefinementContext?
@@ -200,8 +222,9 @@ enum LocalAudioRefinementDecode {
 
     static func run(_ audio: AudioFileDecoder.DecodedAudio, service: any TranscriptionProtocol,
                     prompt: String?, dispatch: inout AutomaticReviewDispatch,
+                    automatic: Bool = false,
                     admitted: @escaping @Sendable () -> Bool = { true }) async throws -> AudioTranscriptionDecision {
-        let request = Submission(admitted: admitted)
+        let request = Submission(automatic: automatic, admitted: admitted)
         let result: DetailedTranscriptionResult
         do {
             try BackgroundProcessingContext.checkCancellation()
@@ -1204,7 +1227,7 @@ public actor AudioRefinementManager {
             try legacyFence?.withAdmission {}
             if scoped {
                 decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService,
-                                                               prompt: nil, dispatch: &dispatch)
+                    prompt: nil, dispatch: &dispatch, automatic: !manual && mediaReader != nil)
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
                     audioData: decoded.data, sampleRate: decoded.sampleRate, channels: 1,
