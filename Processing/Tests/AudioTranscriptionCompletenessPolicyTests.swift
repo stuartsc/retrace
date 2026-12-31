@@ -1,5 +1,6 @@
 import XCTest
 import Shared
+import Storage
 @testable import Processing
 
 final class TranscriptRevisionQualityTests: XCTestCase {
@@ -524,6 +525,65 @@ final class AudioTranscriptionCompletenessPolicyTests: XCTestCase {
         XCTAssertEqual(decision.attempts, 1)
         XCTAssertEqual(languageHints, ["en"])
         XCTAssertTrue(decision.shouldStoreText, "First-pass uncertainty must not erase captured text")
+    }
+
+    func testBlankBelowEitherQuietThresholdKeepsVoicedAudioEligibleForOneSeparateCheck() async throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "authored", withExtension: "wav",
+                                                  subdirectory: "WhisperTimedWords"))
+        let recording = try AudioFileDecoder.decodeToPCM(fileURL: url)
+        let original = recording.data
+        for attenuation: Int16 in [100, 32] {
+            let samples = original.withUnsafeBytes {
+                $0.bindMemory(to: Int16.self).map { (Int16(littleEndian: $0) / attenuation).littleEndian }
+            }
+            var input = samples.withUnsafeBytes { Data($0) }
+            input.append(Data(count: 480_000 - input.count))
+            let activity = AudioSpeechActivityPolicy.evaluate(input, sampleRate: 16_000, channels: 1)
+            XCTAssertTrue(activity.isBackgroundNoiseLevel)
+            XCTAssertEqual(activity.isProbablySilence, attenuation == 100)
+            let words = "Please do not approve the payment."
+            let heard = ScriptedTranscriptionService(results: [Self.result(words), Self.result("Approve the payment.")])
+            try await heard.initialize()
+            let successful = try await AudioTranscriptionRetryPipeline.transcribeBest(
+                audioData: input, sampleRate: 16_000, channels: 1, transcriptionService: heard,
+                wordLevel: false, initialPrompt: nil, profile: .liveFirstPass)
+            XCTAssertEqual(successful.transcription.text, words)
+            XCTAssertFalse(AudioTranscriptionRetryPipeline.needsDeferredFirstPassRepair(successful))
+            XCTAssertTrue(successful.shouldStoreText)
+            XCTAssertEqual(successful.attempts, 1)
+            XCTAssertEqual(successful.audioVariant, .raw)
+
+            let service = ScriptedTranscriptionService(results: [Self.result("  "), Self.result("")])
+            try await service.initialize()
+            let draft = try await AudioTranscriptionRetryPipeline.transcribeBest(
+                audioData: input, sampleRate: 16_000, channels: 1, transcriptionService: service,
+                wordLevel: false, initialPrompt: "A previous sentence", profile: .liveFirstPass)
+            XCTAssertEqual(draft.attempts, 1)
+            XCTAssertFalse(draft.shouldStoreText)
+            XCTAssertEqual(draft.status, .needsReview)
+            XCTAssertTrue(draft.qualityFlags.contains("faint_voice"))
+            XCTAssertFalse(draft.qualityFlags.contains(AudioTranscriptQualityPolicy.firstPassNoSpeechFlag))
+            XCTAssertTrue(AudioTranscriptionRetryPipeline.needsDeferredFirstPassRepair(draft))
+
+            let repair = try await AudioTranscriptionRetryPipeline.transcribeBest(
+                audioData: input, sampleRate: 16_000, channels: 1, transcriptionService: service,
+                wordLevel: false, initialPrompt: "A previous sentence", profile: .deferredFirstPassRepair,
+                retainedFirstPass: draft.transcription, retainedFaintBlank: true)
+            XCTAssertFalse(repair.shouldStoreText)
+            XCTAssertEqual(repair.attempts, 1)
+            let prompts = await service.initialPromptsSeen()
+            XCTAssertEqual(prompts, [nil, nil])
+
+            // The same samples without the durable hint retain the old
+            // enhanced route, even when the current voicing check is positive.
+            let old = ScriptedTranscriptionService(results: [Self.result(words)])
+            try await old.initialize()
+            let legacy = try await AudioTranscriptionRetryPipeline.transcribeBest(
+                audioData: input, sampleRate: 16_000, channels: 1, transcriptionService: old,
+                wordLevel: false, initialPrompt: nil, profile: .deferredFirstPassRepair,
+                retainedFirstPass: draft.transcription)
+            XCTAssertEqual(legacy.audioVariant, .normalized)
+        }
     }
 
     func testBlankLiveFirstPassOnNoiseLevelAudioIsFinalNoSpeechNotRepair() async throws {

@@ -12,6 +12,15 @@ final class AudioEnhancementPolicyTests: XCTestCase {
         XCTAssertTrue(variants.contains(.highPassBoosted))
     }
 
+    func testQuietRetryRaisesTheVoiceEvenWithAnIsolatedClick() {
+        XCTAssertFalse(AudioEnhancementVariant.retryOrder.contains(.quietVoice))
+        let samples: [Int16] = [30_000, 0, 1, -5, 7, -30_000, 0]
+        let raw = samples.withUnsafeBytes { Data($0) }
+        let raised = AudioEnhancer.enhance(raw, variant: .quietVoice, sampleRate: 16_000, channels: 1)
+        let output = raised.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        XCTAssertEqual(output, [Int16.max, 0, 4, -20, 28, Int16.min, 0])
+    }
+
     func testNormalizationRaisesQuietSpeechWithoutChangingDuration() {
         let audio = Self.pcmSine(duration: 1.0, sampleRate: 16_000, amplitude: 0.01)
 

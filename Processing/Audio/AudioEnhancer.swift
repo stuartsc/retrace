@@ -4,6 +4,9 @@ import Foundation
 /// Raw audio remains the source of truth on disk.
 public enum AudioEnhancementVariant: String, Sendable, CaseIterable {
     case raw
+    // Only for a retained blank with a positive voicing check. Exclude
+    // from the general retry order so normal repairs keep their budget.
+    case quietVoice
     case normalized
     case boostedLimiter
     case aggressiveBoostedLimiter
@@ -30,6 +33,11 @@ public enum AudioEnhancer {
         switch variant {
         case .raw:
             return audioData
+        case .quietVoice:
+            // About +12 dB. An isolated loud click must not prevent us
+            // from lifting the remaining speech on the analysis copy.
+            let raised = int16Samples(from: audioData).map { Int16(clamping: Int($0) * 4) }
+            return raised.withUnsafeBytes { Data($0) }
         case .normalized:
             return applyGain(audioData, targetPeak: 0.72, maximumGain: 24.0)
         case .boostedLimiter:

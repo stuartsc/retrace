@@ -26,6 +26,8 @@ public enum AudioTranscriptionProfile: Sendable, Equatable {
 }
 
 public enum AudioTranscriptionRetryPipeline {
+    static let faintVoiceFlag = "faint_voice"
+
     public static func transcribeBest(
         audioData: Data,
         sampleRate: Int,
@@ -36,6 +38,7 @@ public enum AudioTranscriptionRetryPipeline {
         profile: AudioTranscriptionProfile = .exhaustiveRepair,
         retainedFirstPass: DetailedTranscriptionResult? = nil,
         retainedFirstPassRequiresRawInference: Bool = false,
+        retainedFaintBlank: Bool = false,
         compareEnhancedSilence: Bool = false
     ) async throws -> AudioTranscriptionDecision {
         try BackgroundProcessingContext.checkCancellation()
@@ -54,7 +57,15 @@ public enum AudioTranscriptionRetryPipeline {
         }
         var attempts = 0
         let requiresRawComparison = retained != nil && retainedFirstPassRequiresRawInference && profile == .deferredFirstPassRepair
-        let attemptPlan = attemptPlan(for: profile, hasRetainedFirstPass: retained != nil && !requiresRawComparison)
+        // A blank, quiet first reading gets at most one additional decode.
+        // Keep the existing repair plan for actual drafts and delayed previews.
+        let quietBlank = retainedFaintBlank && profile == .deferredFirstPassRepair && !requiresRawComparison &&
+            !compareEnhancedSilence && activity.isBackgroundNoiseLevel &&
+            retained?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true &&
+            AudioSpeechActivityPolicy.hasQuietVoicePattern(
+                audioData, sampleRate: sampleRate, channels: channels, activity: activity)
+        let attemptPlan = quietBlank ? AttemptPlan(variants: [.quietVoice])
+            : attemptPlan(for: profile, hasRetainedFirstPass: retained != nil && !requiresRawComparison)
         let requestedWordLevel = profile != .exhaustiveRepair ? false : wordLevel
         // Context helps offline repair, but it can make quiet live batches echo the
         // previous transcript and feed that hallucination into every later batch.
@@ -96,9 +107,15 @@ public enum AudioTranscriptionRetryPipeline {
                     language: transcription.language,
                     activity: activity
                 )
-                if profile == .liveFirstPass, assessment.status == .needsReview, !assessment.shouldStoreText,
-                   activity.isBackgroundNoiseLevel {
-                    // Blank on room-noise-level audio: final no-speech, not a repair candidate.
+                if profile == .liveFirstPass, !assessment.shouldStoreText, activity.isBackgroundNoiseLevel,
+                   AudioSpeechActivityPolicy.hasQuietVoicePattern(
+                       audioData, sampleRate: sampleRate, channels: channels, activity: activity) {
+                    // Voicing is a reason to check the audio once, never evidence of words.
+                    assessment = AudioTranscriptQualityAssessment(
+                        status: .needsReview, flags: ["empty_text", faintVoiceFlag],
+                        shouldStoreText: false, shouldRetryWithEnhancement: true)
+                } else if profile == .liveFirstPass, assessment.status == .needsReview, !assessment.shouldStoreText,
+                          activity.isBackgroundNoiseLevel {
                     assessment = AudioTranscriptQualityAssessment(
                         status: .probableSilence,
                         flags: ["empty_text", AudioTranscriptQualityPolicy.firstPassNoSpeechFlag],

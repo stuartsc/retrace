@@ -1,10 +1,106 @@
 import Foundation
+@testable import Processing
+import Storage
 import Shared
 import XCTest
 @testable import App
 
 final class LocalWindowedPreviewAdmissionTests: XCTestCase {
     private let fixtureAdmission = NativeMutationFence()
+    func testFaintAuthoredVoiceReachesPreviewOnceWithExactLookbackOnBothTracks() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let url = root.appendingPathComponent("Processing/Tests/Fixtures/WhisperTimedWords/authored.wav")
+        let spoken = try AudioFileDecoder.decodeToPCM(fileURL: url)
+        let samples = spoken.data.prefix(38_400).withUnsafeBytes { buffer in
+            buffer.bindMemory(to: Int16.self).map { (Int16(littleEndian: $0) / 100).littleEndian }
+        }
+        let data = samples.withUnsafeBytes { Data($0) }
+        XCTAssertTrue(AudioSpeechActivityPolicy.evaluate(data, sampleRate: 16_000, channels: 1).isProbablySilence)
+        for source in [AudioSource.microphone, .system] {
+            let governor = BackgroundProcessingGovernor(observeSystem: false)
+            await governor.updateEnvironment(.init(idleSeconds: 0))
+            let model = RecordingWindowModel(responses: ["The blue proposal"])
+            let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: source)
+            let identity = (UUID(), UUID(), Date())
+            let quiet = packet(0, value: 3, ids: identity, source: source, frames: 19_200)
+            let input = AsyncStream<CapturedAudio>.makeStream()
+            let updates = AsyncStream<VoiceRecognitionUpdate>.makeStream()
+            input.continuation.yield(quiet)
+            for i in [0, 9_600] {
+                let half = packet(19_200 + Int64(i), value: 0, ids: identity, source: source, frames: 9_600)
+                input.continuation.yield(.init(timestamp: half.timestamp,
+                    audioData: data.subdata(in: i * 2..<(i + 9_600) * 2), duration: half.duration,
+                    source: source, sampleIdentity: half.sampleIdentity, systemAudioAdmission: half.systemAudioAdmission))
+            }
+            input.continuation.finish()
+            try await recognizer.run(input: input.stream) { event in
+                if case .update(let value) = event { updates.continuation.yield(value) }
+            }
+            updates.continuation.finish()
+            var results: [VoiceRecognitionUpdate] = []
+            for await update in updates.stream { results.append(update) }
+            let actual = await model.windows.map(\.pcm)
+            XCTAssertEqual(actual, [Data(quiet.audioData.suffix(12_800)) + data])
+            XCTAssertEqual(results.map(\.text), ["The blue proposal"])
+            XCTAssertEqual(results.first?.startSample, 12_800)
+            XCTAssertEqual(results.first?.endSample, 38_400)
+            XCTAssertEqual(results.first?.isFinal, false)
+            XCTAssertEqual(results.first?.tokens.isEmpty, true)
+            await governor.close()
+        }
+    }
+
+    func testFaintSpeechPatternCannotCombineAcrossRecordingGrants() async throws {
+        let identity = (UUID(), UUID(), Date())
+        let before = NativeMutationFence(), after = NativeMutationFence()
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let model = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        await recognizer.observeWindows(grant: { clock, _ in clock.startSample == 0 ? before : after }) { _, _, _, _ in
+            XCTFail("Neither isolated note can establish a speech window")
+            return nil
+        }
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        var pcm = Data()
+        for start in [0, 4_800] {
+            let p = packet(Int64(start), value: 0, ids: identity, frames: 4_800)
+            let f = start == 0 ? 145.0 : 185.0
+            let samples: [Int16] = (0..<4_800).map { sample in
+                guard sample < 2_400 else { return 0 }
+                let phase = 2 * Double.pi * Double(sample) / 16_000
+                return Int16(96 * sin(f * phase) + 25 * sin(510 * phase))
+            }
+            let note = samples.withUnsafeBytes { Data($0) }
+            pcm.append(note)
+            input.continuation.yield(.init(timestamp: p.timestamp, audioData: note, duration: p.duration,
+                source: p.source, sampleIdentity: p.sampleIdentity, systemAudioAdmission: p.systemAudioAdmission))
+        }
+        input.continuation.finish()
+        XCTAssertTrue(AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(pcm, sampleRate: 16_000, channels: 1))
+        try await recognizer.run(input: input.stream) { _ in }
+        let inputs = await model.windows
+        XCTAssertTrue(inputs.isEmpty)
+
+        // These same two notes inside one grant do match the soft speech
+        // heuristic. A chime must never cancel an already admitted saved pass.
+        let saved = try await governor.acquire(.freshTranscription)
+        let other = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let next = AsyncStream<CapturedAudio>.makeStream()
+        let p = packet(0, value: 0, ids: identity, frames: 9_600)
+        next.continuation.yield(.init(timestamp: p.timestamp, audioData: pcm, duration: p.duration,
+            source: p.source, sampleIdentity: p.sampleIdentity, systemAudioAdmission: p.systemAudioAdmission))
+        next.continuation.finish()
+        try await other.run(input: next.stream) { _ in }
+        let metrics = await other.metrics
+        XCTAssertEqual(metrics.speechLikeWindows, 1)
+        XCTAssertEqual(metrics.admissionDeferred, 1)
+        XCTAssertFalse(saved.cancellation.isCancelled)
+        await governor.release(saved)
+        await governor.close()
+    }
+
     func testOnsetIsLiveOnlyAndFullCadenceStillOwnsEveryOriginalSample() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))

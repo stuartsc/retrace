@@ -264,6 +264,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         let offset: Int64
         var completion: WindowedRecordingExcerpts.Completion?
         var excerptLane: NativeMutationFence?
+        var quietOnly = false
 
         /// Assembly only appends to a continuous, single-source passage. Keep a
         /// new lookback, privacy grant or recording distinct even at equal offsets.
@@ -430,7 +431,14 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 displaced = true
             } else {
                 displaced = windows.count == 2
-                if displaced { windows.removeFirst().completion?(nil) }
+                if displaced {
+                    // Spare-capacity probes must never displace an audible passage.
+                    if window.quietOnly, windows.first?.quietOnly != true {
+                        window.completion?(nil)
+                        return false
+                    }
+                    windows.removeFirst().completion?(nil)
+                }
             }
             windows.append(window)
             wake.continuation.yield(())
@@ -526,8 +534,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             if work.put(output) { metrics.supersededPendingWindows += 1 }
         }
 
-        func append(_ window: Window) {
+        func append(_ window: Window, quiet: Bool) {
+            let quietOnly = quiet && (passage?.quietOnly ?? true)
             if passage == nil { passage = window } else { passage?.pcm.append(window.pcm) }
+            passage?.quietOnly = quietOnly
         }
 
         // Once the hard limit is present, cut() reads only that immutable
@@ -545,6 +555,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             floor.append(Data(count: 2 * (windowFrames - block.frames)))
             guard !AudioSpeechActivityPolicy.evaluate(floor, sampleRate: 16_000, channels: 1).isProbablySilence else { return }
             output.pcm.append(block.pcm.prefix(cut * 2))
+            output.quietOnly = false
             if !block.detectedSpeech { await notifyScheduler(block) }
             // Leave assembly intact for the next onset. submittedThrough
             // suppresses the identical input when consume() closes the block.
@@ -582,7 +593,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
         func consume(_ block: Block) async {
             let activity = AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1)
-            if activity.isProbablySilence {
+            // Wait for a normal block before rescuing soft speech. Do not
+            // amplify Live, pad a short probe or feed the lookback twice.
+            if activity.isProbablySilence && !AudioSpeechActivityPolicy.hasQuietVoicePattern(
+                block.pcm, sampleRate: 16_000, channels: 1, activity: activity) {
                 metrics.quietWindows += 1
                 submitPassage()
                 passage = nil
@@ -590,19 +604,19 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 quietTail = block.slice((block.frames - retained)..<block.frames)
                 return
             }
-            if !block.detectedSpeech {
+            if !block.detectedSpeech && !activity.isProbablySilence {
                 // A short final block can become audible before a full probe.
                 await notifyScheduler(block)
             }
-            if let prefix = quietTail { append(prefix); quietTail = nil }
+            if let prefix = quietTail { append(prefix, quiet: true); quietTail = nil }
             let remaining = Self.maximumPassageSamples - (passage?.frames ?? 0)
             if let cut = block.cut(remaining: remaining, cadence: windowFrames) {
-                if cut > 0 { append(block.slice(0..<cut)) }
+                if cut > 0 { append(block.slice(0..<cut), quiet: activity.isProbablySilence) }
                 submitPassage()
                 passage = nil
-                if cut < block.frames { append(block.slice(cut..<block.frames)) }
+                if cut < block.frames { append(block.slice(cut..<block.frames), quiet: activity.isProbablySilence) }
             } else {
-                append(block.slice(0..<block.frames))
+                append(block.slice(0..<block.frames), quiet: activity.isProbablySilence)
             }
             if let passage, passage.frames >= windowFrames { submitPassage() }
         }
@@ -707,7 +721,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             metrics.privacyRevoked += 1
             return nil
         }
-        guard let permit = try await acquireForPreview() else { metrics.admissionDeferred += 1; return nil }
+        let permit: BackgroundProcessingPermit?
+        if work.selected?.quietOnly == true {
+            permit = try await (governor as? any LivePreviewSpeechScheduling)?.tryAcquireQuietPreview()
+        } else {
+            permit = try await acquireForPreview()
+        }
+        guard let permit else { metrics.admissionDeferred += 1; return nil }
         guard revision == pressureRevision, !pausedForPressure, work === pendingWindows,
               !work.failed else {
             await governor.release(permit)

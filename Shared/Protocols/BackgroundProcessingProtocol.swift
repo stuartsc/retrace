@@ -58,6 +58,9 @@ public extension BackgroundProcessingProtocol {
 /// Real speech arriving from an authorised capture stream may defer a saved audio pass.
 public protocol LivePreviewSpeechScheduling: BackgroundProcessingProtocol {
     func livePreviewSpeechWindowArrived() async
+    /// A soft, speech-like pattern may also be a chime. Never let this
+    /// probe interrupt confirmed work or extend the hold on saved audio.
+    func tryAcquireQuietPreview() async throws -> BackgroundProcessingPermit?
 }
 
 /// A successful write on the fresh lane is distinct from releasing a permit

@@ -1751,13 +1751,20 @@ public actor AudioProcessingManager {
             ? .liveFirstPass : .deferredFirstPassRepair
 
         var nativeFirstPassNeedsCPU = false
+        var retainedFaintBlank = false
         if let pending = persistedBatch.pendingRecord, pending.needsFirstPassRepair,
            let preflightReader,
            let current = try await preflightReader.getRetainedFirstPassEntry(id: pending.id),
            current.audioPath == pending.audioPath, current.source == pending.source,
            current.text == pending.retainedFirstPass?.text {
-            nativeFirstPassNeedsCPU = current.qualityFlags?.split(separator: ",")
-                .contains(Substring(AudioPreparationMetadata.nativeFirstPassPending)) == true
+            let flags = current.qualityFlags?.split(separator: ",") ?? []
+            nativeFirstPassNeedsCPU = flags.contains(Substring(AudioPreparationMetadata.nativeFirstPassPending))
+            // Do not shorten the retry plan of legacy blanks or partials.
+            retainedFaintBlank = current.id == pending.id && current.audioVariant == "raw" &&
+                current.startTime == pending.startTime && current.endTime == pending.endTime &&
+                current.transcriptionPass == 1 && current.transcriptStatus == "needs_repair" &&
+                flags.contains(Substring(AudioPreparationMetadata.firstPassRepairPending)) &&
+                flags.contains(Substring(AudioTranscriptionRetryPipeline.faintVoiceFlag))
         }
         if let media = persistedBatch.verifiedQualityMedia, !media.isCurrent() {
             throw PendingAudioCompletionError.unreadableVerifiedMedia(media.rowID)
@@ -1775,6 +1782,7 @@ public actor AudioProcessingManager {
                 profile: profile,
                 retainedFirstPass: persistedBatch.pendingRecord?.retainedFirstPass,
                 retainedFirstPassRequiresRawInference: nativeFirstPassNeedsCPU,
+                retainedFaintBlank: retainedFaintBlank,
                 compareEnhancedSilence: persistedBatch.pendingRecord?.windowedExcerpt?.rawAttempted == true
             )
             try BackgroundProcessingContext.checkCancellation()

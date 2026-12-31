@@ -237,6 +237,14 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     }
 
     public func tryAcquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit? {
+        try await tryAcquire(kind, interruptReview: true)
+    }
+
+    public func tryAcquireQuietPreview() async throws -> BackgroundProcessingPermit? {
+        try await tryAcquire(.livePreview, interruptReview: false)
+    }
+
+    private func tryAcquire(_ kind: BackgroundProcessingKind, interruptReview: Bool) async throws -> BackgroundProcessingPermit? {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
         await startObservationIfNeeded()
@@ -245,7 +253,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         guard !closed else { throw CancellationError() }
         let explicitRequest = BackgroundProcessingContext.explicitRequest
         finishExpiredScheduledWindowIfIdle()
-        if kind == .livePreview, activeKind == .conversationOverlap || activeKind == .localAudioRefinement,
+        if interruptReview, kind == .livePreview, activeKind == .conversationOverlap || activeKind == .localAudioRefinement,
            mayProcess(kind: kind, explicitRequest: explicitRequest) {
             livePreviewSpeechWindowArrived()
         }
