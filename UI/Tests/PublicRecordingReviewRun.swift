@@ -34,9 +34,15 @@ enum PublicRecordingReviewRun {
         let governor = BackgroundProcessingGovernor(scheduler: scheduler, monotonicNow: { clock.now })
         let firstPass = MeasuredWhisper(service: .init(modelPath: small.path, useGPU: false), architecture: .small)
         let encoderMode = try EncoderMode.fromEnvironment()
-        let turboService = WhisperCppTranscriptionService(
-            modelPath: turbo.path, samplingStrategy: .beamSearch(beamSize: 5), useGPU: false,
-            modelResidency: .onDemand(idleTimeout: .seconds(90)), reviewEncoderReuseTrial: encoderMode == .reuse)
+        let turboService: WhisperCppTranscriptionService
+        if encoderMode != nil && ProcessInfo.processInfo.environment["RETRACE_CHECK_SCHEDULED_FACTORY"] == "1" {
+            turboService = ServiceContainer.scheduledQualityModel(path: turbo.path, useGPU: false, metalTrial: false,
+                reusePreference: encoderMode == .reuse ? nil : false)
+        } else {
+            turboService = WhisperCppTranscriptionService(
+                modelPath: turbo.path, samplingStrategy: .beamSearch(beamSize: 5), useGPU: false,
+                modelResidency: .onDemand(idleTimeout: .seconds(90)), reviewEncoder: encoderMode == .reuse ? .trial : .stock)
+        }
         #if DEBUG
         if encoderMode != nil {
             await turboService.setReviewEncoderReuseProbeForTesting { reuse in

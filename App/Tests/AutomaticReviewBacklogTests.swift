@@ -27,6 +27,24 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         try await checkBacklog(missedHours: 36, lowPowerDuringCatchUp: true)
     }
 
+    func testScheduledReviewEncoderRequiresMeasuredHostAndAcceptsExplicitOff() {
+        func profile(_ preference: Any? = nil, chip: String? = "Apple M1 Max",
+                     build: String? = "25B78", metal: Bool = false) -> WhisperCppTranscriptionService.ReviewEncoder {
+            ServiceContainer.reviewEncoderProfile(preference: preference, chip: chip, osBuild: build, metalTrial: metal)
+        }
+        XCTAssertEqual(profile(), .measuredTurbo)
+        XCTAssertEqual(profile(true), .measuredTurbo)
+        XCTAssertEqual(profile(false), .stock)
+        XCTAssertEqual(profile("yes"), .stock)
+        XCTAssertEqual(profile(NSNumber(value: 1)), .stock)
+        XCTAssertEqual(profile(true, chip: "Apple M3 Max"), .stock)
+        XCTAssertEqual(profile(chip: nil), .stock)
+        XCTAssertEqual(profile(build: "25C1"), .stock)
+        XCTAssertEqual(profile(build: nil), .stock)
+        XCTAssertEqual(profile(true, metal: true), .stock)
+        XCTAssertEqual(profile(metal: true), .stock)
+    }
+
     func testScheduledWhisperReviewEncoderReuseMatchesStockThroughApp() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let modelPath = environment["RETRACE_WHISPER_WORD_TEST_MODEL_PATH"] else {
@@ -52,8 +70,14 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             try await saveContext(start: recording.batch.startTime.addingTimeInterval(-10),
                 writer: fixture.writer, queries: fixture.queries)
 
-            let model = WhisperCppTranscriptionService(modelPath: modelPath, samplingStrategy: .beamSearch(beamSize: 5),
-                useGPU: false, reviewEncoderReuseTrial: trial)
+            let model: WhisperCppTranscriptionService
+            if environment["RETRACE_CHECK_SCHEDULED_FACTORY"] == "1" {
+                model = ServiceContainer.scheduledQualityModel(path: modelPath, useGPU: false, metalTrial: false,
+                    reusePreference: trial ? nil : false)
+            } else {
+                model = WhisperCppTranscriptionService(modelPath: modelPath, samplingStrategy: .beamSearch(beamSize: 5),
+                    useGPU: false, reviewEncoder: trial ? .trial : .stock)
+            }
             let wrapper = BackgroundTranscriptionService(service: model, governor: fixture.governor,
                 qualityModelURL: URL(fileURLWithPath: modelPath))
             addTeardownBlock { await wrapper.cleanup() }
@@ -65,7 +89,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
                 XCTAssertEqual(reuse, usesReuse)
                 submissions.fulfill()
             }
-            try await wrapper.initialize()
+            // The production factory must load cold inside an admitted turn.
+            if environment["RETRACE_CHECK_SCHEDULED_FACTORY"] != "1" { try await wrapper.initialize() }
             let observer = ObservedWhisperReviews(wrapper)
             let reader = verifiedMediaReader(markers: fixture.markers, media: fixture.media)
             let automaticReader: AutomaticAudioReviewReader = { fixture.reader }

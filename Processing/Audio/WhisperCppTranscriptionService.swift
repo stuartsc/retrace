@@ -49,7 +49,11 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     private let samplingStrategy: SamplingStrategy
     private let modelResidency: ModelResidency
     private let livePreview: Bool
-    private let reviewEncoderReuseTrial: Bool
+    /// The direct trial is reserved for controlled comparison harnesses.
+    /// App scheduling can choose only stock or verified single-thread Turbo.
+    public enum ReviewEncoder: Sendable { case stock, measuredTurbo, trial }
+    private let reviewEncoder: ReviewEncoder
+    private var verifiedReviewModel = false
     internal nonisolated let useGPU: Bool
     private var isInitialized = false
     private var idleUnloadTask: Task<Void, Never>?
@@ -78,7 +82,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         useGPU: Bool = false,
         modelResidency: ModelResidency = .resident,
         livePreview: Bool = false,
-        reviewEncoderReuseTrial: Bool = false
+        reviewEncoder: ReviewEncoder = .stock
     ) {
         self.modelPath = modelPath
         self.coreMLModelPath = coreMLModelPath
@@ -86,7 +90,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         self.useGPU = useGPU
         self.modelResidency = modelResidency
         self.livePreview = livePreview
-        self.reviewEncoderReuseTrial = reviewEncoderReuseTrial
+        self.reviewEncoder = reviewEncoder
     }
 
     // MARK: - Initialization
@@ -123,7 +127,26 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         var params = whisper_context_default_params()
         params.use_gpu = useGPU
 
-        whisperContext = whisper_init_from_file_with_params(expandedPath, params)
+        // Validate the bytes consumed by this context, once per load. A
+        // non-matching model keeps ordinary decoding for the whole residency.
+        verifiedReviewModel = false
+        if reviewEncoder == .measuredTurbo, LocalAudioRefinementDecode.scheduledReviewOwnsPermit,
+           BackgroundProcessingContext.permit?.threadCount == 1, !livePreview, !useGPU, coreMLModelPath == nil,
+           case .beamSearch(beamSize: 5) = samplingStrategy, Self.reviewDecode != nil {
+            let loaded = ReviewModelLoader.load(path: expandedPath, params: params)
+            whisperContext = loaded.context
+            verifiedReviewModel = loaded.verified
+        }
+        if whisperContext == nil {
+            try BackgroundProcessingContext.checkCancellation()
+            whisperContext = whisper_init_from_file_with_params(expandedPath, params)
+        }
+        do {
+            try BackgroundProcessingContext.checkCancellation()
+        } catch {
+            unloadModel()
+            throw error
+        }
 
         guard whisperContext != nil else {
             throw TranscriptionError.modelLoadFailed("Failed to load model at: \(expandedPath)")
@@ -179,6 +202,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     }
 
     private func unloadModel() {
+        verifiedReviewModel = false
         if let ctx = whisperContext {
             whisper_free(ctx)
             whisperContext = nil
@@ -685,7 +709,9 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         }
         let result = try await withTaskCancellationHandler {
             let language = Self.normalizedLanguageHint(languageHint)
-            let eligible = reviewEncoderReuseTrial && !useGPU && !livePreview && params.token_timestamps && language == nil
+            let measured = verifiedReviewModel && params.n_threads == 1 && ctx == whisperContext
+            let eligible = (reviewEncoder == .trial || measured) && !useGPU && !livePreview
+                && params.token_timestamps && language == nil
             let candidate = eligible ? Self.reviewDecode : nil
             // Even a target-only confirmation may be bound to an earlier
             // comparison. Check it after model warm-up before spending the turn.

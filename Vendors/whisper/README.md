@@ -105,13 +105,21 @@ an explicit `RETRACE_WHISPER_WORD_TEST_MODEL_PATH`. The tests use authored audio
 cover English/automatic-language cancellation and reuse, and verify timed-word
 coverage. A suite that skips these tests is not native cancellation acceptance.
 
-## CPU review encoder reuse trial
+## CPU review encoder reuse
 
-The candidate library can reuse the language-detection encoder result for the first
-decode window of the same automatic CPU review. The application gate is
-`localAudioReviewEncoderReuseTrialEnabled`, off by default. The trial also
-requires scheduler admission, timed words, automatic language selection and
-the private entry point in the same loaded Whisper image. A revoked automatic
+The candidate library can reuse the language detection result for the first
+decode window of the same automatic CPU review. Only the measured native
+Apple M1 Max configuration on build 25B78 is eligible by default. Setting
+`localAudioReviewEncoderReuseTrialEnabled` to Boolean false disables reuse.
+The Metal trial (including its fallback), unknown hosts, unrecognised
+settings and other model weights keep the ordinary decoder. The loader
+checks SHA-256 over the Turbo bytes supplied to each new CPU context.
+A cold manual load stays on the ordinary path until that context unloads.
+
+Reuse requires an admitted single-thread five-beam review, timed words,
+automatic language selection and the private entry point in the same loaded
+Whisper image. Add `RETRACE_CHECK_SCHEDULED_FACTORY=1` to the paired debug
+review or paced encoder replay to include the App factory and cold verification. A revoked automatic
 grant prevents native submission on either path. Dictation, preview, manual
 requests and GPU inference keep the public entry. All three regular copies
 of the local candidate carry SHA-256

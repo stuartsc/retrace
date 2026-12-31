@@ -26,6 +26,7 @@ Processing/
 │   ├── NativeSpeechTranscriptionService.swift
 │   ├── NativeStreamingSpeechService.swift
 │   ├── SentenceSegmenter.swift
+│   ├── ReviewModelLoader.swift  # Verify pinned Turbo bytes for scheduled CPU encoder reuse
 │   └── WhisperCppTranscriptionService.swift
 ├── OCR/
 │   ├── FullFrameOCRCache.swift

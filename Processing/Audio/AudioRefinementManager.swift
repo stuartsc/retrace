@@ -244,7 +244,13 @@ enum LocalAudioRefinementDecode {
     static func willSubmitNativeReview() throws -> Bool {
         guard let submission else { return false }
         try submission.submit()
-        return submission.automaticAdmission != nil && BackgroundProcessingContext.permit != nil &&
+        return scheduledReviewOwnsPermit
+    }
+
+    /// Only a scheduling hint for loading. The submission check above must
+    /// still validate and spend the grant immediately before native decoding.
+    static var scheduledReviewOwnsPermit: Bool {
+        submission?.automaticAdmission != nil && BackgroundProcessingContext.permit != nil &&
             !BackgroundProcessingContext.explicitRequest
     }
 

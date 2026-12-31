@@ -13,6 +13,41 @@ import SQLCipher
 /// Owner: APP integration
 public actor ServiceContainer {
 
+    /// One CPU profile has matched full public replays. A stored false is
+    /// an explicit off switch. A malformed preference never opts a Mac in.
+    static func reviewEncoderProfile(preference: Any?, chip: String?, osBuild: String?,
+                                     metalTrial: Bool) -> WhisperCppTranscriptionService.ReviewEncoder {
+        if let preference {
+            guard let value = preference as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
+                  value.boolValue else { return .stock }
+        }
+        guard !metalTrial, chip == "Apple M1 Max", osBuild == "25B78" else { return .stock }
+        return .measuredTurbo
+    }
+
+    private static func hardwareString(_ name: String) -> String? {
+        var length = 0
+        guard sysctlbyname(name, nil, &length, nil, 0) == 0, (2...128).contains(length) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: length)
+        guard sysctlbyname(name, &bytes, &length, nil, 0) == 0, length == bytes.count, bytes.last == 0 else { return nil }
+        return String(bytes: bytes.dropLast(), encoding: .utf8)
+    }
+
+    static func scheduledQualityModel(path: String, useGPU: Bool, metalTrial: Bool,
+                                      reusePreference: Any?) -> WhisperCppTranscriptionService {
+        let profile: WhisperCppTranscriptionService.ReviewEncoder
+        #if arch(arm64)
+        profile = reviewEncoderProfile(preference: reusePreference, chip: hardwareString("machdep.cpu.brand_string"),
+            osBuild: hardwareString("kern.osversion"), metalTrial: metalTrial || useGPU)
+        #else
+        profile = .stock
+        #endif
+        // The governor spaces busy-Mac reviews by a minute. Keep Turbo
+        // warm through that interval plus a short scheduling delay.
+        return WhisperCppTranscriptionService(modelPath: path, samplingStrategy: .beamSearch(beamSize: 5),
+            useGPU: useGPU, modelResidency: .onDemand(idleTimeout: .seconds(90)), reviewEncoder: profile)
+    }
+
     // MARK: - Services
 
     nonisolated let audioPrivacyOutput = AudioPrivacyOutput()
@@ -521,16 +556,14 @@ public actor ServiceContainer {
         let audioWriter = audioWriterPolicy.makeWriter(storageRoot: audioStorageRoot)
         // Independent trials leave dictation, Live and first pass on their own settings.
         let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
-        let trialReuse = defaults.bool(forKey: "localAudioReviewEncoderReuseTrialEnabled")
+        let metalTrial = defaults.bool(forKey: "localAudioRefinementMetalTrialEnabled")
+        let reusePreference = defaults.object(forKey: "localAudioReviewEncoderReuseTrialEnabled")
         func makeTurbo(useGPU: Bool) -> WhisperCppTranscriptionService {
-            // The governor spaces busy-Mac reviews by a minute. Keep Turbo
-            // warm through that interval plus a short scheduling delay.
-            WhisperCppTranscriptionService(modelPath: turboPath.path, samplingStrategy: .beamSearch(beamSize: 5),
-                useGPU: useGPU, modelResidency: .onDemand(idleTimeout: .seconds(90)),
-                reviewEncoderReuseTrial: trialReuse && !useGPU)
+            Self.scheduledQualityModel(path: turboPath.path, useGPU: useGPU,
+                metalTrial: metalTrial, reusePreference: reusePreference)
         }
         let turboNativeService: any TranscriptionProtocol
-        if defaults.bool(forKey: "localAudioRefinementMetalTrialEnabled"), MTLCreateSystemDefaultDevice() != nil {
+        if metalTrial, MTLCreateSystemDefaultDevice() != nil {
             turboNativeService = LocalQualityBackend(accelerator: makeTurbo(useGPU: true), cpu: makeTurbo(useGPU: false))
         } else {
             turboNativeService = makeTurbo(useGPU: false)
