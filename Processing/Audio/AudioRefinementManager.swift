@@ -52,6 +52,71 @@ public struct AudioRefinementMediaReader: Sendable {
         return (audio, nil, manifest)
     }
 
+    struct FollowingFiles: Sendable {
+        let target: AudioMediaManifest
+        let neighbour: AudioMediaManifest
+        let targetVersion: SavedAACVersion
+        let neighbourVersion: SavedAACVersion
+        let current: @Sendable () -> Bool
+    }
+
+    /// This is a second proof, never a second input to recognition. Reopen
+    /// both registrations after inference. File versions and the privacy
+    /// epoch remain testable synchronously through native submit and COMMIT.
+    func followingFiles(for cue: AudioTranscriptionQueries.SavedFollowing,
+                        recording: AudioTranscriptionQueries.RefinementRecording,
+                        original: AudioMediaManifest, root: URL, version: SavedAACVersion,
+                        privacy: NativeMutationFence) async throws -> FollowingFiles? {
+        func clock(_ manifest: AudioMediaManifest) -> LiveAudioSampleIdentity? {
+            guard manifest.source == recording.source, manifest.nativeStoreID == cue.store,
+                  manifest.sourceRanges.count == 1, let slice = manifest.sourceRanges.first,
+                  slice.batchStartSample == 0, slice.source.isValid,
+                  slice.source.sampleRate == manifest.sampleRate, slice.source.sampleCount == manifest.frameCount,
+                  manifest.privacySampleMap?.boot == original.privacySampleMap?.boot else { return nil }
+            if let map = manifest.privacySampleMap {
+                guard map.frames(in: 0..<UInt64.max, boot: map.boot, frameCount: manifest.frameCount) == 0..<manifest.frameCount
+                else { return nil }
+            }
+            return slice.source
+        }
+        guard !AudioTranscriptionQueries.automaticRecoveryOnly, AudioTranscriptionQueries.earlierReview == nil,
+              let a = clock(original), cue.path != original.relativePath, cue.path.hasPrefix("audio/"),
+              !cue.path.split(separator: "/", omittingEmptySubsequences: false).contains(where: {
+                  $0.isEmpty || $0 == "." || $0 == ".."
+              }) else { return nil }
+        try BackgroundProcessingContext.checkCancellation()
+        try privacy.withAdmission {}
+        let laterURL = root.appendingPathComponent(cue.path)
+        let firstURL = root.appendingPathComponent(original.relativePath)
+        guard let laterVersion = SavedAACVersion(laterURL),
+              version.device != laterVersion.device || version.inode != laterVersion.inode else { return nil }
+        let later = try await read(cue.path, recording.source).0
+        guard let b = clock(later), later.relativePath.utf8.elementsEqual(cue.path.utf8),
+              original.id != later.id, a.continuityID == b.continuityID,
+              a.recordingGeneration == b.recordingGeneration, a.approximateOrigin == b.approximateOrigin,
+              a.startSample + a.sampleCount <= b.startSample, b.startSample - a.startSample <= 30 * 16_000,
+              abs(cue.start.timeIntervalSince(recording.startTime) -
+                  Double(b.startSample - a.startSample) / 16_000) <= 0.002,
+              cue.row.startTime >= cue.start, cue.row.endTime > cue.row.startTime,
+              cue.row.endTime.timeIntervalSince(cue.start) <= Double(b.sampleCount) / 16_000 + 0.001 else { return nil }
+        let current: @Sendable () -> Bool = {
+            AudioRefinementMediaReader.accessIsCurrent(privacy) &&
+                SavedAACVersion(firstURL) == version && SavedAACVersion(laterURL) == laterVersion
+        }
+        guard current() else { return nil }
+        return .init(target: original, neighbour: later, targetVersion: version,
+                     neighbourVersion: laterVersion, current: current)
+    }
+
+    func confirmFollowingFiles(_ files: FollowingFiles) async throws -> Bool {
+        guard files.current() else { return false }
+        for manifest in [files.target, files.neighbour] {
+            try BackgroundProcessingContext.checkCancellation()
+            guard try await read(manifest.relativePath, manifest.source).0 == manifest else { return false }
+        }
+        return files.current()
+    }
+
     static func accessIsCurrent(_ fence: NativeMutationFence?) -> Bool {
         do {
             try fence?.withAdmission {}

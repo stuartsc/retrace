@@ -6,6 +6,10 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 31 December 2026
 
+- When an older missed recording has no useful earlier words, check up to three later clues from the same session. Skip neighbours that share audio. Save a proposed correction only when a second read of the original without the clue independently agrees, both reads have reliable word positions and confidence, and the usual wording and privacy checks pass. This runs during standalone catch-up on mains power outside Low Power Mode.
+
+- Compare native encoder work on identical public speech and reject a speed result when the text, word positions, confidence or input sequence changes. The comparison is headless and optional.
+
 - When a refined sentence meets a Live excerpt, check for the same words at the same position in both originals before showing them once. Keep the two readings if the sound or timing is uncertain.
 - Give the opening of a conversation a third check when a later recording contains independently confirmed words entirely outside the opening. A later hint can only support the exact wording the earlier recording produced without it. Keep the original if that check fails or access changes.
 - Keep short borrowed phrases, introduced repeats and changes between “unable” and “able” out of automatic corrections.

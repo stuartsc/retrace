@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Shared
 import Database
@@ -18,6 +19,59 @@ public actor AudioContextualRefinementManager {
     private let power: @Sendable () -> (onAC: Bool, lowPower: Bool)
     private var isRunning = false
     private var automaticProgress = AutomaticRefinementProgression()
+
+    /// A following sentence is useful after restart, but the words it
+    /// suggests must also be heard in the target alone. Keep no text,
+    /// filenames or audio while waiting for the next admitted opportunity.
+    private struct PendingConfirmation: Sendable {
+        typealias Digest = HashedAuthenticationCode<SHA256>
+        let input: Digest
+        let wording: Digest
+        let privacy: NativeMutationFence
+        let authority: NativeMutationFence
+        let expiry = ContinuousClock.now.advanced(by: .seconds(900))
+
+        var current: Bool {
+            ContinuousClock.now < expiry &&
+                AudioRefinementMediaReader.accessIsCurrent(privacy) &&
+                AudioRefinementMediaReader.accessIsCurrent(authority)
+        }
+    }
+
+    private var confirmations: [PendingConfirmation] = []
+    private let confirmationKey = SymmetricKey(size: .bits256)
+
+    private func confirmationInput(recording: AudioTranscriptionQueries.RefinementRecording,
+                                   cue: AudioTranscriptionQueries.SavedFollowing,
+                                   files: AudioRefinementMediaReader.FollowingFiles) throws -> PendingConfirmation.Digest {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        func versionFields(_ version: SavedAACVersion) -> [String] {
+            [String(version.device), String(version.inode), String(version.size),
+             String(version.changedSeconds), String(version.changedNanos)]
+        }
+        let versions = [versionFields(files.targetVersion), versionFields(files.neighbourVersion)]
+        var mac = HMAC<SHA256>(key: confirmationKey)
+        mac.update(data: try recording.followingRevision(for: cue))
+        mac.update(data: try encoder.encode([files.target, files.neighbour]))
+        mac.update(data: try encoder.encode(versions))
+        return mac.finalize()
+    }
+
+    private static func reliable(_ reading: DetailedTranscriptionResult, text: String,
+                                 duration: TimeInterval) -> Bool {
+        guard reading.wordTimingCoverage == .complete, reading.language == "en",
+              reading.text.utf8.elementsEqual(text.utf8), !reading.words.isEmpty,
+              reading.words.count <= 256 else { return false }
+        var edge = 0.0
+        for word in reading.words {
+            guard edge <= word.start, word.start < word.end, word.end <= duration,
+                  let probability = word.confidence, (0.90...1).contains(probability) else { return false }
+            edge = word.end
+        }
+        let heard = reading.words.map { $0.word.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return text.split(whereSeparator: \.isWhitespace).map(String.init) == heard
+    }
 
     // Throttling — more conservative than pass-2 since this is idle-only
     private let batchesPerCycle = 3
@@ -188,9 +242,14 @@ public actor AudioContextualRefinementManager {
                 screening.select()
                 var committed = false
                 var retryUnattempted = false
+                var confirmWithoutHint = false
                 // Release the turn even when a read or inference is interrupted.
                 defer {
-                    if let retryPoint, dispatch != .submitted,
+                    if let retryPoint, confirmWithoutHint {
+                        // One submission per turn. The next normal selection
+                        // must pass the fresh-work and power gates again.
+                        automaticProgress = retryPoint
+                    } else if let retryPoint, dispatch != .submitted,
                        BackgroundProcessingContext.isCancelled || dispatch.shouldRetryPreparedRecording {
                         // No speech ran. Retry the prepared row without
                         // classifying it as a media failure.
@@ -271,6 +330,7 @@ public actor AudioContextualRefinementManager {
                     if phase == .commit, BackgroundProcessingContext.explicitRequest { totalDeferred += 1 }
                     else { totalFailed += 1 }
                 case .deferred(let phase, let reason):
+                    confirmWithoutHint = phase == .context && reason == "confirm_without_hint"
                     retryUnattempted = phase == .context && reason == "read_budget_exceeded"
                     totalDeferred += 1
                     break processingLoop
@@ -301,7 +361,8 @@ public actor AudioContextualRefinementManager {
                     }
                 case .skipped(let reason):
                     totalSkipped += 1
-                    if automaticCandidate != nil, requireNearbyContext, reason == "overlap_only" {
+                    if automaticCandidate != nil, requireNearbyContext,
+                       reason == "overlap_only" || reason == "unverified_following" {
                         // Keep the old words untouched. The existing defer advances
                         // the cursor and cools this path before the next selection.
                         screening.skipBeforeInference()
@@ -377,8 +438,8 @@ public actor AudioContextualRefinementManager {
                                     runMode: RunMode, lookupDeadline: ContinuousClock.Instant?, idleLowPowerPermitID: UUID?) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
-        let prompt: String
-        let contextSnapshot: AudioTranscriptionQueries.RefinementContext?
+        var prompt: String
+        let selectedContext: AudioTranscriptionQueries.RefinementContext
         do {
             // Manual and automatic reads need the same track, origin and
             // freshness checks. A closer row can belong to another conversation.
@@ -394,7 +455,7 @@ public actor AudioContextualRefinementManager {
             guard let nearby else { return .skipped(reason: "no_context") }
             guard !nearby.usesFollowingWords || (scoped && runMode == .automatic && mediaReader != nil)
             else { return .skipped(reason: "no_context") }
-            contextSnapshot = nearby
+            selectedContext = nearby
             // Prompting with the five seconds shared by adjacent files can
             // make Whisper skip the opening.
             prompt = Self.independentContext(nearby.text, saved: recording.inputText)
@@ -447,16 +508,83 @@ public actor AudioContextualRefinementManager {
             return .mediaFailure(error, automatic: automatic, requiresManifest: requiresManifest, privacy: privacyFence)
         }
 
+        let contextSnapshot: AudioTranscriptionQueries.RefinementContext?
+        let files: AudioRefinementMediaReader.FollowingFiles?
+        let input: PendingConfirmation.Digest?
+        let confirmation: PendingConfirmation?
+        if selectedContext.savedFollowing != nil {
+            do {
+                guard automatic, idleLowPowerPermitID == nil, let privacyFence, let mediaReader, let originalManifest,
+                      let authority = AudioTranscriptionQueries.automaticReviewAdmission
+                else { return .skipped(reason: "unverified_following") }
+                // At most three separate files in the 30-second window. One
+                // overlapping or unavailable file must not mask a usable one.
+                var chosen: (AudioTranscriptionQueries.SavedFollowing, AudioRefinementMediaReader.FollowingFiles)?
+                for choice in selectedContext.savedCandidates {
+                    try BackgroundProcessingContext.checkCancellation()
+                    try privacyFence.withAdmission {}
+                    try authority.withAdmission {}
+                    do {
+                        if let pair = try await mediaReader.followingFiles(for: choice, recording: recording,
+                            original: originalManifest, root: storageRoot, version: fileVersion, privacy: privacyFence) {
+                            chosen = (choice, pair)
+                            break
+                        }
+                    } catch {
+                        if error is CancellationError || AutomaticRefinementProgression.deferralReason(error) != nil {
+                            throw error
+                        }
+                    }
+                }
+                guard let (cue, pair) = chosen, let verified = selectedContext.selecting(cue) else {
+                    return .skipped(reason: "unverified_following")
+                }
+                prompt = Self.independentContext(verified.text, saved: recording.inputText)
+                guard !prompt.isEmpty else { return .skipped(reason: "overlap_only") }
+                let fingerprint = try confirmationInput(recording: recording, cue: cue, files: pair)
+                confirmations.removeAll { !$0.current }
+                let prior = confirmations.first { $0.privacy === privacyFence && $0.authority === authority &&
+                    $0.input == fingerprint }
+                let matches: (@Sendable (String) -> Bool)?
+                if let prior {
+                    matches = { [confirmationKey] wording in
+                        prior.current && HMAC<SHA256>.isValidAuthenticationCode(prior.wording,
+                            authenticating: Data(wording.utf8), using: confirmationKey)
+                    }
+                } else {
+                    matches = nil
+                }
+                guard let context = verified.verifyingSavedFollowing(media: {
+                    pair.current() && (prior?.current ?? true)
+                }, matches: matches) else { return .deferred(phase: .context) }
+                input = fingerprint
+                confirmation = prior
+                files = pair
+                contextSnapshot = context
+            } catch {
+                if error is CancellationError || BackgroundProcessingContext.isCancelled ||
+                    !AudioRefinementMediaReader.accessIsCurrent(privacyFence) {
+                    return .deferred(phase: .context)
+                }
+                return .skipped(reason: "unverified_following")
+            }
+        } else {
+            files = nil
+            input = nil
+            confirmation = nil
+            contextSnapshot = selectedContext
+        }
+
         let windows = LocalAudioRefinementDecode.excerptWindows(for: recording, manifest: originalManifest,
                                                                 queries: transcriptionQueries)
         // Decoding releases the actor. A neighbour can change or lose access
         // before inference. Recheck here and under the final write transaction.
-        if scoped, recording.isRetainedWindowedExcerpt {
+        if scoped, recording.isRetainedWindowedExcerpt || files != nil {
             do {
                 guard let contextSnapshot,
                       let stillAvailable = try await automaticReader().automaticRefinementContext(
                         forBatchPath: batchPath, recording: recording),
-                      stillAvailable == contextSnapshot
+                      stillAvailable.selecting(contextSnapshot.savedFollowing) == contextSnapshot
                 else { return .deferred(phase: .context, reason: "context_changed") }
             } catch {
                 return .deferred(phase: .context, reason: "context_unavailable")
@@ -480,7 +608,8 @@ public actor AudioContextualRefinementManager {
                 decision = try await LocalAudioRefinementDecode.$promptSource.withValue(contextSnapshot) {
                     try LocalAudioRefinementDecode.checkPromptSource()
                     return try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService,
-                        prompt: prompt, dispatch: &dispatch, automatic: automatic, admitted: stillAdmitted)
+                        prompt: confirmation == nil ? prompt : nil, dispatch: &dispatch,
+                        automatic: automatic, admitted: stillAdmitted)
                 }
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
@@ -495,9 +624,18 @@ public actor AudioContextualRefinementManager {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .inference) }
             return .failed(phase: .inference, reason: "transcription_failed")
         }
+        if let files {
+            do {
+                guard let mediaReader, try await mediaReader.confirmFollowingFiles(files) else {
+                    return .deferred(phase: .context, reason: "context_changed")
+                }
+            } catch {
+                return .deferred(phase: .context, reason: "context_unavailable")
+            }
+        }
         let saved = recording.inputText
         let completion: ExcerptReadingAgreement.Completion?
-        if automatic, decision.status == .transcribed, decision.qualityFlags.isEmpty,
+        if automatic, files == nil, decision.status == .transcribed, decision.qualityFlags.isEmpty,
            decision.audioVariant == .raw, decision.attempts == 1, let privacyFence, let originalManifest,
            let rowID = recording.retainedWindowedExcerptID, let agreement = mediaReader?.agreement {
             completion = agreement.completingTiming(rowID: rowID, start: recording.startTime, saved: saved,
@@ -538,13 +676,32 @@ public actor AudioContextualRefinementManager {
         }
         let selected = repair.map(TranscriptRevisionQuality.spellingMeasurement) ?? quality
         Log.info("[AudioRevision] " + selected.diagnostic, category: .processing)
-        guard selected.accept, !recording.isUnmarkedShortReply,
-              contextSnapshot?.supportsWording(candidate) != false else {
+        guard selected.accept, !recording.isUnmarkedShortReply else {
             return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
         guard Self.acceptsContextualRevision(saved: saved, candidate: repair?.text ?? candidate,
                                             prompt: prompt, originalHint: contextSnapshot?.text, allowsUnchanged: !scoped) else {
             return .keptExisting(reason: "no_contextual_improvement", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
+        }
+
+        if let input, let privacyFence, let authority = AudioTranscriptionQueries.automaticReviewAdmission {
+            guard decision.status == .transcribed, decision.qualityFlags.isEmpty,
+                  decision.audioVariant == .raw, decision.attempts == 1,
+                  Self.reliable(transcription, text: candidate, duration: decoded.duration) else {
+                return .keptExisting(reason: "uncertain_following", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
+            }
+            if confirmation == nil {
+                guard !BackgroundProcessingContext.isCancelled, contextSnapshot?.admitsMedia() == true,
+                      AudioRefinementMediaReader.accessIsCurrent(authority) else { return .deferred(phase: .context) }
+                confirmations.removeAll { !$0.current || $0.input == input }
+                if confirmations.count >= 8 { confirmations.removeFirst() }
+                let wording = HMAC<SHA256>.authenticationCode(for: Data(candidate.utf8), using: confirmationKey)
+                confirmations.append(.init(input: input, wording: wording, privacy: privacyFence, authority: authority))
+                return .deferred(phase: .context, reason: "confirm_without_hint")
+            }
+        }
+        guard contextSnapshot?.supportsWording(candidate) != false else {
+            return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
 
         // Contextual refinement shares the immutable raw batch with earlier passes.

@@ -687,7 +687,9 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             let language = Self.normalizedLanguageHint(languageHint)
             let eligible = reviewEncoderReuseTrial && !useGPU && !livePreview && params.token_timestamps && language == nil
             let candidate = eligible ? Self.reviewDecode : nil
-            if initialPrompt != nil { try LocalAudioRefinementDecode.checkPromptSource() }
+            // Even a target-only confirmation may be bound to an earlier
+            // comparison. Check it after model warm-up before spending the turn.
+            try LocalAudioRefinementDecode.checkPromptSource()
             let automatic = try LocalAudioRefinementDecode.willSubmitNativeReview()
             let review = automatic ? candidate : nil
             #if DEBUG

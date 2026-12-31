@@ -739,7 +739,8 @@ public actor AudioTranscriptionQueries {
         let start = "COALESCE(\(successorStart), first_raw, \(canonicalRecordingStartSQL(path: path)))"
         let clockAgreement = successorClocks ? "AND (first_raw IS NULL OR \(successorStart) IS NULL OR first_raw=\(successorStart))" : ""
         let context = requiringContext ? "AND EXISTS (SELECT 1 " + nearbyRefinementSQL(
-            start: start, source: "first_track", excluding: path, successorClocks: successorClocks
+            start: start, source: "first_track", excluding: path, successorClocks: successorClocks,
+            range: canCheckSavedFollowingContext ? .both : .earlier
         ) + ")" : ""
         return """
         (SELECT first_track FROM (
@@ -826,6 +827,25 @@ public actor AudioTranscriptionQueries {
         }
 
         public var inputText: String { orderedInput.map(\.text).joined(separator: " ") }
+
+        /// Bind a proposed correction to this precise database snapshot. The
+        /// caller keeps only a keyed digest between two independent turns.
+        package func followingRevision(for cue: SavedFollowing) throws -> Data {
+            var fields: [[String?]] = [[cue.store.uuidString, cue.path,
+                String(cue.start.timeIntervalSince1970.bitPattern), String(startMilliseconds),
+                String(inputPass), source.rawValue]]
+            for row in rows + [cue.row] {
+                let times = [row.startTime, row.endTime, row.createdAt].map {
+                    String($0.timeIntervalSince1970.bitPattern)
+                }
+                let identity: [String?] = [String(row.id), row.sessionID, row.audioPath, row.batchAudioPath,
+                    row.source.rawValue, String(row.transcriptionPass), times[0], times[1], times[2]]
+                fields.append(identity)
+                fields.append([row.text, row.qualityFlags, row.audioVariant, row.transcriptStatus,
+                    row.detectedLanguage, row.confidence.map { String($0.bitPattern) }])
+            }
+            return try JSONEncoder().encode(fields)
+        }
     }
 
     /// Keep the exact visible first-pass and input rows until the replacement commits.
@@ -1334,8 +1354,11 @@ public actor AudioTranscriptionQueries {
             if context != nil || contextProof != nil {
                 guard let context, let recording,
                       let current = try nearbyContext(path: batchAudioPath, recording: recording),
-                      current.proof.text.utf8.elementsEqual(context.utf8),
-                      contextProof.map({ $0 == current.proof }) ?? (current.pair == nil),
+                      let selected = current.proof.selecting(contextProof?.savedFollowing),
+                      selected.text.utf8.elementsEqual(context.utf8),
+                      contextProof.map({ $0 == selected }) ?? (current.pair == nil && selected.savedFollowing == nil),
+                      current.proof.savedFollowing == nil ||
+                          (privacyFence != nil && mediaIsCurrent != nil && contextProof?.admitsMedia() == true),
                       current.pair == nil || (current.pair?.target.fence === privacyFence && mediaIsCurrent != nil)
                 else {
                     try executeStatement("ROLLBACK;")
@@ -1356,6 +1379,7 @@ public actor AudioTranscriptionQueries {
             guard !Task.isCancelled, BackgroundProcessingContext.permit?.cancellation.isCancelled != true,
                   mediaIsCurrent?() != false,
                   pair.map({ conversationLineage?.stillCurrent($0) == true }) != false,
+                  contextProof?.admitsMedia() != false,
                   try (committing?(result, commit) ?? commit()) else {
                 try executeStatement("ROLLBACK;")
                 return stale
@@ -3372,6 +3396,15 @@ public actor AudioTranscriptionQueries {
     /// a registered recovery manifest and the current recording bytes.
     @TaskLocal package static var automaticRecoveryOnly = false
 
+    /// Selection is a time-indexed shortlist. The clock and both originals
+    /// must still be verified before a later recording may supply a hint.
+    @TaskLocal package static var allowSavedFollowingContext = false
+
+    private static var canCheckSavedFollowingContext: Bool {
+        allowSavedFollowingContext && automaticReviewAdmission != nil && !automaticRecoveryOnly &&
+            earlierReview == nil && BackgroundProcessingContext.permit != nil && !BackgroundProcessingContext.explicitRequest
+    }
+
     /// An exception for a single earlier, never-enrolled recording on a paired
     /// Mac. Keep the paired restriction in force, including the ban on legacy
     /// file reads without a manifest. The owner revokes the epoch on re-pair.
@@ -4467,11 +4500,22 @@ public actor AudioTranscriptionQueries {
         try deleteRecordsForBatch(batchAudioPath: batchAudioPath, transcriptionPass: 2)
     }
 
+    private enum NeighbourRange { case earlier, both, following }
+
     private static func nearbyRefinementSQL(start: String, source: String, excluding path: String,
-                                            successorClocks: Bool = false) -> String {
+                                            successorClocks: Bool = false, range: NeighbourRange = .earlier) -> String {
+        let lower = range == .following ? "> (\(start))" : ">= (\(start)) - 30000"
+        let upper = range == .earlier ? "< (\(start))" : "<= (\(start)) + 30000"
+        let extra = range == .earlier ? "" : """
+          AND (nearby.start_time < (\(start)) OR (nearby.start_time > (\(start))
+            AND nearby.audio_path = nearby.batch_audio_path
+            AND nearby.end_time > nearby.start_time AND nearby.transcription_pass BETWEEN 1 AND 3
+            AND length(CAST(nearby.text AS BLOB)) BETWEEN 3 AND 240))
         """
+        return """
         FROM audio_captures AS nearby
-        WHERE nearby.start_time >= (\(start)) - 30000 AND nearby.start_time < \(start)
+        WHERE nearby.start_time \(lower) AND nearby.start_time \(upper)
+          \(extra)
           AND +nearby.source = \(source)
           AND +nearby.batch_audio_path != '' AND +nearby.batch_audio_path != \(path)
           AND nearby.text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
@@ -4604,6 +4648,15 @@ public actor AudioTranscriptionQueries {
 
     /// Even a byte-identical prompt cannot switch recordings while a model
     /// is running. Keep only the source rows and transient review identities.
+    /// A possible hint from saved speech. Neither a timestamp nor a previous
+    /// review flag proves that the two files belong to the same input clock.
+    package struct SavedFollowing: Equatable, Sendable {
+        package let store: UUID
+        package let path: String
+        package let start: Date
+        package let row: AudioTranscription
+    }
+
     public struct RefinementContext: Equatable, Sendable {
         public let text: String
         fileprivate let rows: [Int64]
@@ -4613,19 +4666,48 @@ public actor AudioTranscriptionQueries {
 
         // A following phrase may help recover alignment. It may never supply
         // the words being saved for an earlier recording.
-        package var usesFollowingWords: Bool { targetReading != nil }
+        package fileprivate(set) var savedFollowing: SavedFollowing? = nil
+        fileprivate var alternatives: [SavedFollowing] = []
+
+        package var savedCandidates: [SavedFollowing] {
+            guard let savedFollowing else { return [] }
+            return [savedFollowing] + alternatives
+        }
+
+        /// Re-select the exact admitted row before inference and under the
+        /// writer. A different candidate with the same words is not enough.
+        package func selecting(_ candidate: SavedFollowing?) -> Self? {
+            guard let candidate else { return savedFollowing == nil ? self : nil }
+            guard let match = savedCandidates.first(where: {
+                $0 == candidate && $0.path.utf8.elementsEqual(candidate.path.utf8) &&
+                    $0.row.text.utf8.elementsEqual(candidate.row.text.utf8)
+            }) else { return nil }
+            return Self(text: match.row.text, rows: [match.row.id], reviews: [], savedFollowing: match)
+        }
+        package var usesFollowingWords: Bool { targetReading != nil || savedFollowing != nil }
 
         package func supportsWording(_ candidate: String) -> Bool {
-            targetReading?(candidate) ?? true
+            targetReading?(candidate) ?? (savedFollowing == nil)
+        }
+
+        /// Only the scheduled media owner can attach a file guard. A missing
+        /// target-only match can acknowledge a check but cannot publish words.
+        package func verifyingSavedFollowing(media: @escaping @Sendable () -> Bool,
+                                              matches: (@Sendable (String) -> Bool)? = nil) -> Self? {
+            guard savedFollowing != nil, AudioTranscriptionQueries.canCheckSavedFollowingContext else { return nil }
+            var copy = self
+            copy.mediaCheck = media
+            copy.targetReading = matches
+            return copy
         }
 
         // Synchronous. Safe immediately before native inference, which must
         // never suspend an actor while it owns the model pointer.
-        public func admitsMedia() -> Bool { mediaCheck?() ?? true }
+        public func admitsMedia() -> Bool { mediaCheck?() ?? (savedFollowing == nil) }
 
         public static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.rows == rhs.rows && lhs.reviews == rhs.reviews && lhs.usesFollowingWords == rhs.usesFollowingWords &&
-                lhs.text.utf8.elementsEqual(rhs.text.utf8)
+                lhs.savedFollowing == rhs.savedFollowing && lhs.text.utf8.elementsEqual(rhs.text.utf8)
         }
     }
 
@@ -4642,7 +4724,7 @@ public actor AudioTranscriptionQueries {
     private func nearbyContext(path: String, recording: RefinementRecording) throws
         -> (proof: RefinementContext, pair: ConversationAudioLineage.HintPair?)? {
         let confirmed = try transcribedContext(path: path, recording: recording)
-        if let confirmed, !recording.awaitingContext ||
+        if let confirmed, (!recording.awaitingContext && !Self.canCheckSavedFollowingContext) ||
             !AudioRefinementHint.independentContext(confirmed.text, saved: recording.inputText).isEmpty {
             return (confirmed, nil)
         }
@@ -4663,7 +4745,61 @@ public actor AudioTranscriptionQueries {
                 }
             }
         }
+        if Self.canCheckSavedFollowingContext, let following = try savedFollowingContext(path: path, recording: recording) {
+            return (following, nil)
+        }
         return confirmed.map { ($0, nil) }
+    }
+
+    /// Bound this separately from the usual preceding-context lookup. Only
+    /// complete, independently saved sentences can be hints after a restart.
+    /// An overlapping batch may have a later sentence, so check the file's
+    /// own start too, then require the exact sample clock at media admission.
+    private func savedFollowingContext(path: String, recording: RefinementRecording) throws -> RefinementContext? {
+        guard recording.awaitingContext || recording.inputPass == 2,
+              let last = recording.orderedInput.map(\.endTime).max() else { return nil }
+        let store = try RecallSQL.nativeStore(db)
+        let sql = "SELECT nearby.id, nearby.batch_audio_path, nearby.transcription_pass "
+            + Self.nearbyRefinementSQL(start: "?1", source: "?2", excluding: "?3",
+                successorClocks: try RecoveryReviewSources.installed(db), range: .following)
+            + " AND nearby.start_time >= ?4 ORDER BY nearby.start_time, nearby.id LIMIT 6;"
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, recording.startMilliseconds)
+        sqlite3_bind_text(statement, 2, recording.source.rawValue, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(statement, 3, path, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(statement, 4, Schema.dateToTimestamp(last))
+        let saved = recording.inputText
+        func triples(_ text: String) -> Set<[Substring]> {
+            let words = AudioRefinementHint.comparableText(text).split(separator: " ")
+            return Set(words.indices.dropLast(2).map { Array(words[$0...($0 + 2)]) })
+        }
+        guard saved.utf8.count <= 4_096 else { return nil }
+        let current = triples(saved)
+        var choices: [SavedFollowing] = []
+        while choices.count < 3 {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Unable to read later context") }
+            let id = sqlite3_column_int64(statement, 0)
+            let file = String(cString: sqlite3_column_text(statement, 1))
+            let pass = Int(sqlite3_column_int(statement, 2))
+            guard file.utf8.count == sqlite3_column_bytes(statement, 1), file.utf8.count <= 256,
+                  file != path, !choices.contains(where: { $0.path == file }),
+                  let batch = try readRefinementRows(batchAudioPath: file, inputPass: pass,
+                      pinned: nil, continuing: statement), batch.startTime >= last,
+                  batch.source == recording.source, let row = batch.orderedInput.first(where: { $0.id == id }),
+                  row.startTime >= batch.startTime, row.source == recording.source, row.audioPath == file,
+                  row.transcriptStatus == "transcribed", row.audioVariant == "raw",
+                  row.text.utf8.count <= 240, TranscriptDisplayText.spokenWords(row.text) != nil,
+                  (3...24).contains(row.text.split(whereSeparator: \.isWhitespace).count),
+                  current.isDisjoint(with: triples(row.text)),
+                  !AudioRefinementHint.independentContext(row.text, saved: saved).isEmpty else { continue }
+            choices.append(.init(store: store, path: file, start: batch.startTime, row: row))
+        }
+        guard let first = choices.first else { return nil }
+        return .init(text: first.row.text, rows: [first.row.id], reviews: [],
+                     savedFollowing: first, alternatives: Array(choices.dropFirst()))
     }
 
     private func transcribedContext(path: String, recording: RefinementRecording) throws -> RefinementContext? {

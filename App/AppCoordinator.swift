@@ -1832,9 +1832,14 @@ public actor AppCoordinator {
                                     committed = result.refinedCount > 0 || result.keptCount > 0
                                 case .recentContext, .missedContext, .historicalContext:
                                     let lowPowerGrant = await governor.idleLowPowerContextPermitID(permit)
-                                    let result = await context.processAllPendingRefinements(maxBatches: 1,
-                                        recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
-                                        idleLowPowerPermitID: lowPowerGrant)
+                                    // A paired review and a Low Power grant each own one file.
+                                    // Additional media checks require an ordinary standalone catch-up turn.
+                                    let savedNeighbour = !fresh && lowPowerGrant == nil && authority.route == .standalone
+                                    let result = await AudioTranscriptionQueries.$allowSavedFollowingContext.withValue(savedNeighbour) {
+                                        await context.processAllPendingRefinements(maxBatches: 1,
+                                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
+                                            idleLowPowerPermitID: lowPowerGrant)
+                                    }
                                     dispatch = result.automaticDispatch
                                     empty = result.emptySelection
                                     committed = result.refinedCount > 0 || result.keptCount > 0
