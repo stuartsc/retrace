@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.31.8"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.31.9"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "99b372ea386c01c5d99837bffc5409192455a992b0f76849a81e42656b4e92e7"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "ef0525aea94c107816c028fb5ece531b4a2f29f267797b19cfee4462fc6f23c0"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioPrivacyManagedStores.swift",
