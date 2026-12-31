@@ -112,12 +112,30 @@ actor EarlierRecordingReview {
         return !ready.isEmpty
     }
 
-    /// The existing priority policy chooses the lane and the governor grants
-    /// the permit. Alternate within a lane so neither local format can starve.
-    func take(_ lane: Lane) -> Target? {
-        guard ready[lane] != nil else { return nil }
-        if recoveryWaiting && giveRecoveryFirst.remove(lane) != nil { return nil }
-        giveRecoveryFirst.insert(lane)
-        return ready.removeValue(forKey: lane)
+    struct Offer: Sendable {
+        fileprivate let lane: Lane
+        fileprivate let candidate: Candidate
+        let target: Target?
+    }
+
+    /// One governor permit owns the offer. Keep its position through the
+    /// recording read. A nil target gives recovery audio the next chance.
+    func offer(_ lane: Lane) -> Offer? {
+        guard (try? BackgroundProcessingContext.checkCancellation()) != nil,
+              let entry = ready[lane] else { return nil }
+        let recoveryFirst = recoveryWaiting && giveRecoveryFirst.contains(lane)
+        return Offer(lane: lane, candidate: entry.candidate, target: recoveryFirst ? nil : entry)
+    }
+
+    /// Consume stale candidates as well as submitted work. A revoked
+    /// preflight leaves both the exact candidate and format order alone.
+    func finish(_ offer: Offer) {
+        guard ready[offer.lane]?.candidate == offer.candidate else { return }
+        if offer.target == nil {
+            giveRecoveryFirst.remove(offer.lane)
+        } else {
+            giveRecoveryFirst.insert(offer.lane)
+            ready[offer.lane] = nil
+        }
     }
 }

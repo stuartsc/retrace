@@ -6,6 +6,7 @@ import Foundation
 import XCTest
 import Shared
 @testable import Processing
+@testable import Storage
 
 final class WhisperModelResidencyTests: XCTestCase {
     func testOnlyShortTinyPreviewAvoidsRepeatedTemperatureRetries() {
@@ -95,6 +96,41 @@ final class WhisperModelResidencyTests: XCTestCase {
             }
             XCTFail("A permit revoked during the Metal probe must stop model loading")
         } catch is CancellationError {}
+    }
+
+    func testReviewWithoutAReadyModelDoesNotSpendRecognition() async throws {
+        let service = WhisperCppTranscriptionService(modelPath: Self.missingModelPath(), useGPU: false)
+        var dispatch = AutomaticReviewDispatch.noRequest
+        do {
+            _ = try await LocalAudioRefinementDecode.run(
+                .init(data: Data(repeating: 0, count: 32_000), sampleRate: 16_000, duration: 1),
+                service: service, prompt: nil, dispatch: &dispatch)
+            XCTFail("An uninitialised resident recogniser must refuse the request")
+        } catch TranscriptionError.notInitialized {}
+        XCTAssertEqual(dispatch, .unavailable)
+    }
+
+    func testReviewRevokedAtNativeSubmissionCountsOnlyThatRequest() async throws {
+        let modelPath = try Self.requiredEnvironment("RETRACE_WHISPER_WORD_TEST_MODEL_PATH")
+        let fixtureURL = try XCTUnwrap(Bundle.module.url(forResource: "authored", withExtension: "wav",
+            subdirectory: "WhisperTimedWords"))
+        let fixture = try Self.readAuthoredPCM(at: fixtureURL.path)
+        let service = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: false)
+        try await service.initialize()
+        addTeardownBlock { await service.cleanup() }
+        let permit = BackgroundProcessingPermit(threadCount: 2)
+        await service.setNativeInferenceStartedForTesting { permit.cancellation.cancel() }
+        var dispatch = AutomaticReviewDispatch.noRequest
+        do {
+            _ = try await BackgroundProcessingContext.$permit.withValue(permit) {
+                try await LocalAudioRefinementDecode.run(
+                    .init(data: fixture.pcm, sampleRate: 16_000, duration: Double(fixture.pcm.count) / 32_000),
+                    service: service, prompt: nil, dispatch: &dispatch)
+            }
+            XCTFail("Revoked recognition cannot produce a revision")
+        } catch is CancellationError {}
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        XCTAssertEqual(dispatch, .submitted)
     }
 
     func testNativePermitRevocationJoinsInferenceAndModelRemainsUsable() async throws {

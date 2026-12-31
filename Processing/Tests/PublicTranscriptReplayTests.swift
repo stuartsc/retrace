@@ -117,8 +117,11 @@ final class PublicTranscriptReplayTests: XCTestCase {
                     pcm, wordLevel: false, initialPrompt: nil, languageHint: "en")
                 let review = ContinuousClock.now
                 let duration = Double(pcm.count) / 32_000
+                var qualityDispatch = AutomaticReviewDispatch.noRequest
                 let decision = try await LocalAudioRefinementDecode.run(
-                    .init(data: pcm, sampleRate: 16_000, duration: duration), service: reviewer, prompt: nil)
+                    .init(data: pcm, sampleRate: 16_000, duration: duration), service: reviewer, prompt: nil,
+                    dispatch: &qualityDispatch)
+                XCTAssertEqual(qualityDispatch, .submitted)
                 let finish = ContinuousClock.now
                 let (candidate, gate) = Self.reading(decision, duration: duration, saved: draft.text, stage: .quality)
                 let changesWords = LocalAudioRefinementDecode.comparableText(candidate)
@@ -146,8 +149,11 @@ final class PublicTranscriptReplayTests: XCTestCase {
                     var confirmed = gate.accept ? selected : ""
                     if hasPrompt {
                         let contextStart = ContinuousClock.now
+                        var contextDispatch = AutomaticReviewDispatch.noRequest
                         let context = try await LocalAudioRefinementDecode.run(
-                            .init(data: pcm, sampleRate: 16_000, duration: duration), service: reviewer, prompt: prompt)
+                            .init(data: pcm, sampleRate: 16_000, duration: duration), service: reviewer, prompt: prompt,
+                            dispatch: &contextDispatch)
+                        XCTAssertEqual(contextDispatch, .submitted)
                         let contextMS = contextStart.duration(to: .now) / .milliseconds(1)
                         let (revised, verdict) = Self.reading(context, duration: duration, saved: selected, stage: .context)
                         let safe = AudioContextualRefinementManager.acceptsContextualRevision(
