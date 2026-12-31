@@ -797,12 +797,25 @@ class HealthTests(unittest.TestCase):
         for text in ("[_tt_2.4]", "[_tt_2\ufe0f\u20e3] yes", "[_tt_]", "\u0301", "नमस्ते"):
             self.assertTrue(health._has_words(text), text)
 
+    def test_only_complete_standalone_sound_cues_are_excluded(self):
+        for cue in ("COUGH", "breathing", "fire crackling", "doorbell", "typing", "笑", "笑い"):
+            for opening, closer in (("(", ")"), ("[", "]"), ("*", "*")):
+                text = f"\u2003{opening} {cue}\u200b{closer}\u3000"
+                with self.subTest(text=text):
+                    self.assertFalse(health._has_words(text))
+
+        for text in ("[cough", "typing)", "*笑い", "[bell)", "(wind]", "笑い*",
+                     "*breathing* then speak", "I heard [typing]", "[返品について]",
+                     "(call me back)", "*are you there*"):
+            with self.subTest(text=text):
+                self.assertTrue(health._has_words(text))
+
     def test_saved_word_counts_match_conversation_placeholders_and_non_latin_speech(self):
         for index, text in enumerate([" [Hallucination] ", "[_TT_500]", "…?!", "\u2003\u3000",
                                       "[SiLence]", "[NO AUDIO]", "[_tt_12.3]", "你好", "7",
                                       "[not blank]", "a" * 33_000, " [ MuSiC\u200b ] ", "(water running)",
                                       "[Music].", "[Music] 你好", "(sighs) I agree.",
-                                      "[music] [applause]"]):
+                                      "[music] [applause]", "*Breathing*", "[笑い]", "(fire crackling)"]):
             self.add(30, text=text, batch=f"batch-{index}")
         snapshot = self.collect()
         self.assertEqual(snapshot["sources"]["microphone"]["windows"]["1h"]["words"], 8)
@@ -812,8 +825,8 @@ class HealthTests(unittest.TestCase):
     def test_repair_profile_uses_standalone_sound_filter(self):
         first_pass = "first_pass_repair_pending_v1"
         for index, (flags, text) in enumerate((
-            (first_pass, "( \u2003Applause\u3000 )"), (first_pass, "(Applause) Salut !"),
-            (None, "[Background noise]"), (None, "你好 [music]"),
+            (first_pass, "* \u2003Breathing\u3000 *"), (first_pass, "(Applause) Salut !"),
+            (None, "[笑い]"), (None, "你好 [music]"),
         )):
             self.add(30, status="needs_repair", flags=flags, text=text, raw=f"batch_{index}")
         counts = self.collect(profile_repairs=True)["age_buckets"]["up_to_15m"]

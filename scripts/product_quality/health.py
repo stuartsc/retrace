@@ -74,6 +74,15 @@ TRANSCRIPT_WHITESPACE = (
     "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
     "\u2007\u2008\u2009\u200a\u200b\u2028\u2029\u202f\u205f\u3000"
 )
+TRANSCRIPT_SOUND_DELIMITERS = {"(": ")", "[": "]", "*": "*"}
+TRANSCRIPT_SOUND_CUES = frozenset({
+    "silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
+    "background noise", "fire crackling", "water running", "clicking", "door closes", "sighs", "music", "applause",
+    "alarm", "background", "beep", "bell", "breathing", "chime", "click", "clapping", "cough", "coughing",
+    "crackle", "crackling", "door", "doorbell", "fire", "footstep", "footsteps", "inaudible", "keyboard",
+    "knock", "laugh", "laughter", "mouse", "noise", "notification", "ring", "ringing", "sigh", "sound",
+    "sounds", "static", "typing", "waves", "wind", "笑", "笑い",
+})
 
 
 # Mirror TranscriptDisplayText.spokenWords' cue rules in the protected
@@ -93,12 +102,9 @@ def _has_words(text: str | None) -> bool:
             c.isnumeric() or unicodedata.category(c).startswith("M") for c in code
         ):
             return False
-    if (value.startswith("(") and value.endswith(")")) or (
-        value.startswith("[") and value.endswith("]")
-    ):
+    if value and value[-1] == TRANSCRIPT_SOUND_DELIMITERS.get(value[0]):
         cue = value[1:-1].strip(TRANSCRIPT_WHITESPACE)
-        if cue in {"silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
-                   "background noise", "water running", "clicking", "door closes", "sighs", "music", "applause"}:
+        if cue in TRANSCRIPT_SOUND_CUES:
             return False
     # Foundation's alphanumerics set also includes marks.
     return any(c.isalnum() or (not c.isascii() and unicodedata.category(c).startswith("M")) for c in value)
