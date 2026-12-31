@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLCipher
 import Shared
@@ -87,8 +88,10 @@ public actor AudioTranscriptionQueries {
         qualityFlags: String?
     )
 
-    private static func hasSpellingRevisionFlag(_ flags: String?) -> Bool {
-        flags?.split(separator: ",").contains(Substring(AudioPreparationMetadata.spellingRevisionToken)) == true
+    private static func hasProtectedWordingFlag(_ flags: String?) -> Bool {
+        flags?.split(separator: ",").contains {
+            $0 == AudioPreparationMetadata.spellingRevisionToken || $0 == AudioPreparationMetadata.localConfirmedWording
+        } == true
     }
 
     /// Replace an exact, still-pending raw row once. No transaction suspension or schema change.
@@ -475,8 +478,8 @@ public actor AudioTranscriptionQueries {
         qualityFlags: String? = nil,
         pipelineVersion: Int = CURRENT_PIPELINE_VERSION
     ) throws -> Int64 {
-        guard !Self.hasSpellingRevisionFlag(qualityFlags) else {
-            throw DatabaseError.queryExecutionFailed("Spelling revision requires guarded publication")
+        guard !Self.hasProtectedWordingFlag(qualityFlags) else {
+            throw DatabaseError.queryExecutionFailed("Wording revision requires guarded publication")
         }
         return try insertTranscriptionRecord((sessionID, text, startTime, endTime, source, confidence, words,
             audioPath, transcriptionPass, batchAudioPath, transcriptStatus, detectedLanguage, audioVariant, qualityFlags),
@@ -978,7 +981,7 @@ public actor AudioTranscriptionQueries {
             throw DatabaseError.queryExecutionFailed("Replacement records must use the target batch audio path")
         }
 
-        guard !transcriptions.contains(where: { Self.hasSpellingRevisionFlag($0.qualityFlags) }) else { return [] }
+        guard !transcriptions.contains(where: { Self.hasProtectedWordingFlag($0.qualityFlags) }) else { return [] }
 
         if let expectedRecording {
             guard !expectedRecording.isUnmarkedShortReply else { return [] }
@@ -1087,10 +1090,219 @@ public actor AudioTranscriptionQueries {
             }
     }
 
+    /// Append the explicitly chosen interpretation while retaining the exact raw draft.
+    package func confirmLocalWording(_ original: AudioTranscription, proposed: String,
+                                     manifest: AudioMediaManifest, privacyFence: NativeMutationFence,
+                                     editorFence: NativeMutationFence? = nil,
+                                     mediaIsCurrent: @escaping @Sendable () -> Bool) throws -> AudioTranscription? {
+        guard Self.isLocalWordingText(proposed), !proposed.utf8.elementsEqual(original.text.utf8) else { return nil }
+        let path = manifest.relativePath
+        return try withCurrentRefinement(batchAudioPath: path, recording: nil, privacyFence: privacyFence,
+            editorFence: editorFence, mediaIsCurrent: mediaIsCurrent, stale: nil as AudioTranscription?) {
+            guard try localWordingManifestMatches(manifest),
+                  let raw = try localWordingRow(id: original.id, { raw, _ in raw }),
+                  raw.matches(original), raw.isCheckedDraft(for: manifest),
+                  try localWordingOwnsPath(path, rawID: original.id) else { return nil }
+            let flags = raw.confirmationFlag(proposed: proposed, manifest: manifest)
+            let row: TranscriptionBatchRecord = (nil, proposed, original.startTime, original.endTime, original.source,
+                nil, [], path, 3, path, "transcribed", nil, "raw", flags)
+            let id = try insertTranscriptionRecord(row, timestamps: (raw.start, raw.end))
+            guard let saved = try localWordingRow(id: id, { saved, _ in saved }),
+                  saved.isCanonicalApproval(for: manifest), saved.start == raw.start, saved.end == raw.end,
+                  saved.row.text.utf8.elementsEqual(proposed.utf8), saved.row.qualityFlags == flags,
+                  try localWordingOwnsPath(path, rawID: original.id, confirmedID: id) else {
+                throw DatabaseError.queryExecutionFailed("Unable to verify saved wording approval")
+            }
+            return saved.row
+        }
+    }
+
+    /// A spelling correction, another local pass, or a changed raw draft does not authorize Undo.
+    package func undoLocalWording(_ confirmed: AudioTranscription, manifest: AudioMediaManifest,
+                                  privacyFence: NativeMutationFence, editorFence: NativeMutationFence? = nil,
+                                  mediaIsCurrent: @escaping @Sendable () -> Bool) throws -> Bool {
+        try withCurrentRefinement(batchAudioPath: manifest.relativePath, recording: nil, privacyFence: privacyFence,
+            editorFence: editorFence, mediaIsCurrent: mediaIsCurrent, stale: false) {
+            guard try readOriginalForLocalWording(confirmed, manifest: manifest) != nil else { return false }
+            try PipelineSQL.execute(db, "DELETE FROM main.audio_captures WHERE id=?", [.integer(confirmed.id)])
+            guard sqlite3_changes(db) == 1 else {
+                throw DatabaseError.queryExecutionFailed("Unable to undo wording approval")
+            }
+            return true
+        }
+    }
+
+    /// A current comparison can be reopened after restart. Both source reads share a single SQLite snapshot.
+    package func originalForLocalWording(_ confirmed: AudioTranscription,
+                                         manifest: AudioMediaManifest) throws -> AudioTranscription? {
+        try withContextReadBudget { try readOriginalForLocalWording(confirmed, manifest: manifest) }
+    }
+
+    /// Only a validated current draft or approval can recover this untimed whole-file anchor.
+    package func localWordingAnchor(_ row: AudioTranscription,
+                                    manifest: AudioMediaManifest) throws -> ConversationAudioAnchor? {
+        try withContextReadBudget {
+            if AudioPreparationMetadata.isLocalConfirmedWording(row.qualityFlags) {
+                guard try readOriginalForLocalWording(row, manifest: manifest) != nil else { return nil }
+            } else {
+                guard try localWordingManifestMatches(manifest),
+                      try localWordingRow(id: row.id, { raw, _ in
+                          guard raw.matches(row), raw.isCheckedDraft(for: manifest) else { return false }
+                          return try self.localWordingOwnsPath(manifest.relativePath, rawID: row.id)
+                      }) == true else { return nil }
+            }
+            guard let samples = manifest.sourceRanges.first?.source else { return nil }
+            return ConversationAudioAnchor(storeID: manifest.nativeStoreID, source: manifest.source, identity: samples,
+                samples: samples.startSample..<(samples.startSample + samples.sampleCount), recognisedRanges: [])
+        }
+    }
+
+    private func readOriginalForLocalWording(_ confirmed: AudioTranscription,
+                                             manifest: AudioMediaManifest) throws -> AudioTranscription? {
+        guard AudioPreparationMetadata.isLocalConfirmedWording(confirmed.qualityFlags),
+              try localWordingManifestMatches(manifest) else { return nil }
+        return try localWordingRow(id: confirmed.id) { current, statement in
+            guard current.matches(confirmed), current.isCanonicalApproval(for: manifest),
+                  let flag = current.row.qualityFlags,
+                  let rawID = AudioPreparationMetadata.localConfirmedWordingOriginalID(flag),
+                  rawID != confirmed.id, try localWordingOwnsPath(manifest.relativePath,
+                      rawID: rawID, confirmedID: confirmed.id) else { return nil }
+            return try localWordingRow(id: rawID, continuing: statement) { raw, _ in
+                guard raw.isCheckedDraft(for: manifest), raw.start == current.start, raw.end == current.end,
+                      raw.confirmationFlag(proposed: current.row.text, manifest: manifest) == flag else { return nil }
+                return raw.row
+            }
+        }
+    }
+
+    private struct LocalWordingRow {
+        let row: AudioTranscription
+        let start: Int64
+        let end: Int64
+        let created: Int64
+        let audioSize: Int64?
+
+        func matches(_ expected: AudioTranscription) -> Bool {
+            row == expected && row.text.utf8.elementsEqual(expected.text.utf8) &&
+                (row.audioPath?.utf8.elementsEqual(expected.audioPath?.utf8 ?? "".utf8) == true) &&
+                (row.batchAudioPath?.utf8.elementsEqual(expected.batchAudioPath?.utf8 ?? "".utf8) ?? (expected.batchAudioPath == nil))
+        }
+
+        func isCheckedDraft(for manifest: AudioMediaManifest) -> Bool {
+            let checked = [AudioPreparationMetadata.reviewedWindowedExcerpt, AudioPreparationMetadata.wordReview,
+                           AudioPreparationMetadata.contextRequested].joined(separator: ",")
+            return hasCanonicalSource(manifest) && row.batchAudioPath == nil && row.transcriptionPass == 1 &&
+                row.transcriptStatus == "needs_review" && (audioSize ?? 0) > 0 &&
+                (row.qualityFlags == checked || row.qualityFlags == checked + "," + AudioPreparationMetadata.contextReview)
+        }
+
+        func isCanonicalApproval(for manifest: AudioMediaManifest) -> Bool {
+            hasCanonicalSource(manifest) && audioSize == nil && row.transcriptionPass == 3 &&
+                row.transcriptStatus == "transcribed" &&
+                row.batchAudioPath?.utf8.elementsEqual(manifest.relativePath.utf8) == true &&
+                AudioPreparationMetadata.isLocalConfirmedWording(row.qualityFlags)
+        }
+
+        private func hasCanonicalSource(_ manifest: AudioMediaManifest) -> Bool {
+            row.id > 0 && row.source == manifest.source && row.sessionID == nil && row.detectedLanguage == nil &&
+                row.confidence == nil && row.audioVariant == "raw" && start < end &&
+                row.audioPath?.utf8.elementsEqual(manifest.relativePath.utf8) == true &&
+                AudioTranscriptionQueries.isLocalWordingText(row.text)
+        }
+
+        func confirmationFlag(proposed: String, manifest: AudioMediaManifest) -> String {
+            var fields = [AudioPreparationMetadata.localConfirmedWording, String(row.id), String(start), String(end),
+                          String(created), String(audioSize ?? 0), row.source.rawValue, row.qualityFlags ?? "", row.text,
+                          proposed, manifest.id.uuidString, manifest.nativeStoreID.uuidString, manifest.relativePath,
+                          manifest.sha256, String(manifest.frameCount), String(manifest.sampleRate)]
+            if let samples = manifest.sourceRanges.first?.source {
+                fields += [samples.recordingGeneration.uuidString, samples.continuityID.uuidString,
+                           String(samples.startSample), String(samples.sampleCount),
+                           String(samples.approximateOrigin.timeIntervalSinceReferenceDate.bitPattern)]
+            }
+            // Fixed-width lengths delimit otherwise arbitrary UTF-8 text across versions.
+            var hasher = SHA256()
+            for field in fields {
+                var length = UInt64(field.utf8.count).bigEndian
+                withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
+                hasher.update(data: Data(field.utf8))
+            }
+            let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            return [AudioPreparationMetadata.localConfirmedWording, String(row.id), digest].joined(separator: ",")
+        }
+    }
+
+    private static let unconfirmedWordingSQL = """
+        instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.localConfirmedWording),') = 0
+        """
+
+    private static func isLocalWordingText(_ text: String) -> Bool {
+        text.utf8.count <= 32_768 && !text.utf8.contains(0) && TranscriptDisplayText.spokenWords(text) != nil
+    }
+
+    private func localWordingManifestMatches(_ manifest: AudioMediaManifest) throws -> Bool {
+        let path = manifest.relativePath
+        guard manifest.source.isNativeCaptureTrack, path.hasPrefix("audio/"), path.utf8.count <= 1_024,
+              !path.utf8.contains(0), !path.contains("\\"),
+              path.split(separator: "/", omittingEmptySubsequences: false)
+                .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              path.hasSuffix(".m4a") || AudioRecoveryPath.isRecording(path), manifest.sampleRate == 16_000,
+              manifest.sha256.utf8.count == 64,
+              manifest.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              manifest.sourceRanges.count == 1, let slice = manifest.sourceRanges.first,
+              slice.batchStartSample == 0, slice.source.isValid, slice.source.sampleRate == manifest.sampleRate,
+              slice.source.sampleCount == manifest.frameCount else { return false }
+        return try RecallSQL.nativeStore(db) == manifest.nativeStoreID
+    }
+
+    private func localWordingOwnsPath(_ path: String, rawID: Int64, confirmedID: Int64 = 0) throws -> Bool {
+        // An unreadable sibling is still a competing owner and never authorizes a change.
+        try PipelineSQL.integers(db, """
+            SELECT NOT EXISTS(SELECT 1 FROM main.audio_captures WHERE batch_audio_path=?1 AND id NOT IN (?2, ?3))
+               AND NOT EXISTS(SELECT 1 FROM main.audio_captures WHERE transcript_status IN (\(Self.recordingStatusesSQL))
+                              AND audio_path=?1 AND id NOT IN (?2, ?3))
+            """, [.text(path), .integer(rawID), .integer(confirmedID)]) == [1]
+    }
+
+    private func localWordingRow<Result>(id: Int64, continuing parent: OpaquePointer? = nil,
+                                         _ body: (LocalWordingRow, OpaquePointer) throws -> Result?) throws -> Result? {
+        let sql = "SELECT " + Self.contextColumnList + ", audio_size FROM audio_captures WHERE id=?"
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, continuing: parent)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, id)
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW else {
+            throw DatabaseError.queryExecutionFailed("Unable to read exact wording selection")
+        }
+        // SQLite C strings stop at NUL and Swift treats canonically equivalent
+        // Unicode as equal. Validate the bytes before matching any selection.
+        func exactText(_ column: Int32, _ text: String?) -> Bool {
+            guard let text else { return sqlite3_column_type(statement, column) == SQLITE_NULL }
+            guard sqlite3_column_type(statement, column) == SQLITE_TEXT else { return false }
+            let count = Int(sqlite3_column_bytes(statement, column))
+            guard count == text.utf8.count else { return false }
+            return count == 0 || sqlite3_column_blob(statement, column).map {
+                Data(bytes: $0, count: count).elementsEqual(text.utf8)
+            } == true
+        }
+        let row = Self.contextEntry(statement)
+        guard [3, 4, 7, 13].allSatisfy({ sqlite3_column_type(statement, $0) == SQLITE_INTEGER }),
+              sqlite3_column_int64(statement, 13) == Int64(row.transcriptionPass),
+              sqlite3_column_type(statement, 15) == SQLITE_NULL || sqlite3_column_type(statement, 15) == SQLITE_INTEGER,
+              exactText(2, row.text), exactText(5, row.source.rawValue), exactText(8, row.audioPath),
+              exactText(9, row.transcriptStatus), exactText(11, row.audioVariant), exactText(12, row.qualityFlags),
+              exactText(14, row.batchAudioPath) else { return nil }
+        let value = LocalWordingRow(row: row, start: sqlite3_column_int64(statement, 3),
+            end: sqlite3_column_int64(statement, 4), created: sqlite3_column_int64(statement, 7),
+            audioSize: sqlite3_column_type(statement, 15) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, 15))
+        return try body(value, statement)
+    }
+
     /// Compare and commit both successful and unsuccessful outcomes against the
     /// exact same visible recording rows and file, without yielding the writer.
     private func withCurrentRefinement<Result>(batchAudioPath: String, recording: RefinementRecording?,
-                                               privacyFence: NativeMutationFence?,
+                                               privacyFence: NativeMutationFence?, editorFence: NativeMutationFence? = nil,
                                                mediaIsCurrent: (@Sendable () -> Bool)?, stale: Result,
                                                context: String? = nil,
                                                contextProof: RefinementContext? = nil,
@@ -1123,11 +1335,11 @@ public actor AudioTranscriptionQueries {
             let result = try operation()
             let commit = {
                 guard let authority = Self.automaticReviewAdmission else {
-                    return try self.commitAudioTransaction(privacyFence: privacyFence)
+                    return try self.commitAudioTransaction(privacyFence: privacyFence, editorFence: editorFence)
                 }
                 return try authority.withJoinedAdmission {
                     try BackgroundProcessingContext.checkCancellation()
-                    return try self.commitAudioTransaction(privacyFence: privacyFence)
+                    return try self.commitAudioTransaction(privacyFence: privacyFence, editorFence: editorFence)
                 }
             }
             guard !Task.isCancelled, BackgroundProcessingContext.permit?.cancellation.isCancelled != true,
@@ -1144,14 +1356,22 @@ public actor AudioTranscriptionQueries {
         }
     }
 
-    private func commitAudioTransaction(privacyFence: NativeMutationFence?) throws -> Bool {
-        guard let privacyFence else {
-            try executeStatement("COMMIT;")
-            return true
+    private func commitAudioTransaction(privacyFence: NativeMutationFence?,
+                                        editorFence: NativeMutationFence? = nil) throws -> Bool {
+        func commitWithEditor() throws {
+            if let editorFence, privacyFence !== editorFence {
+                try editorFence.withJoinedAdmission { try executeStatement("COMMIT;") }
+            } else {
+                try executeStatement("COMMIT;")
+            }
         }
         // Admission joins only COMMIT. Media checks may acquire their own fences.
         do {
-            try privacyFence.withJoinedAdmission { try executeStatement("COMMIT;") }
+            if let privacyFence {
+                try privacyFence.withJoinedAdmission(commitWithEditor)
+            } else {
+                try commitWithEditor()
+            }
             return true
         } catch is CancellationError {
             return false
@@ -2067,11 +2287,12 @@ public actor AudioTranscriptionQueries {
         }
     }
 
-    private static let contextColumns = """
-        SELECT id, session_id, text, start_time, end_time, source, confidence, created_at,
-               audio_path, transcript_status, detected_language, audio_variant, quality_flags,
-               transcription_pass, batch_audio_path FROM audio_captures
+    private static let contextColumnList = """
+        id, session_id, text, start_time, end_time, source, confidence, created_at,
+        audio_path, transcript_status, detected_language, audio_variant, quality_flags,
+        transcription_pass, batch_audio_path
         """
+    private static let contextColumns = "SELECT " + contextColumnList + " FROM audio_captures"
 
     private static func contextEntry(_ statement: OpaquePointer?) -> AudioTranscription {
         func text(_ column: Int32) -> String? {
@@ -2362,7 +2583,10 @@ public actor AudioTranscriptionQueries {
 
     /// Update the text field of a transcription record (used to mark silence batches)
     public func updateTranscriptionText(id: Int64, text: String) throws {
-        let sql = "UPDATE audio_captures SET text = ?, pipeline_version = ? WHERE id = ?;"
+        let sql = """
+            UPDATE audio_captures SET text = ?, pipeline_version = ?
+            WHERE id = ? AND \(Self.unconfirmedWordingSQL);
+            """
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -2388,8 +2612,8 @@ public actor AudioTranscriptionQueries {
         audioVariant: String,
         qualityFlags: String?
     ) throws {
-        guard !Self.hasSpellingRevisionFlag(qualityFlags) else {
-            throw DatabaseError.queryExecutionFailed("Spelling revision requires guarded publication")
+        guard !Self.hasProtectedWordingFlag(qualityFlags) else {
+            throw DatabaseError.queryExecutionFailed("Wording revision requires guarded publication")
         }
         let sql = """
             UPDATE audio_captures
@@ -2399,7 +2623,7 @@ public actor AudioTranscriptionQueries {
                 audio_variant = ?,
                 quality_flags = ?,
                 pipeline_version = ?
-            WHERE id = ?;
+            WHERE id = ? AND \(Self.unconfirmedWordingSQL);
             """
 
         var stmt: OpaquePointer?
@@ -3949,7 +4173,7 @@ public actor AudioTranscriptionQueries {
         privacyFence: NativeMutationFence? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> Int {
-        guard !Self.hasSpellingRevisionFlag(qualityFlag) else { return 0 }
+        guard !Self.hasProtectedWordingFlag(qualityFlag) else { return 0 }
         func update() throws -> Int {
             let sql = """
                 UPDATE audio_captures
@@ -3961,7 +4185,8 @@ public actor AudioTranscriptionQueries {
                     END,
                     pipeline_version = ?
                 WHERE batch_audio_path = ?
-                AND transcription_pass = ?;
+                AND transcription_pass = ?
+                AND \(Self.unconfirmedWordingSQL);
                 """
 
             var stmt: OpaquePointer?
@@ -4088,7 +4313,8 @@ public actor AudioTranscriptionQueries {
                 SET transcription_pass = 1
                 WHERE source != 'word'
                 AND transcription_pass > 1
-                AND pipeline_version < ?;
+                AND pipeline_version < ?
+                AND \(Self.unconfirmedWordingSQL);
                 """
 
             var stmt: OpaquePointer?
@@ -4239,6 +4465,7 @@ public actor AudioTranscriptionQueries {
           AND +nearby.batch_audio_path != '' AND +nearby.batch_audio_path != \(path)
           AND nearby.text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
           AND +nearby.transcript_status = 'transcribed'
+          AND COALESCE(nearby.quality_flags, '') NOT GLOB '\(AudioPreparationMetadata.localConfirmedWording),*'
           AND nearby.source = \(originalRecordingSourceSQL(path: "nearby.batch_audio_path", successorClocks: successorClocks))
         \(latestBatchPassPredicate(alias: "nearby"))
         """

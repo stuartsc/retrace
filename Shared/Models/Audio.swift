@@ -93,6 +93,23 @@ public enum AudioPreparationMetadata {
     /// check. The saved conversation is still an incomplete, untimed preview.
     public static let spellingRevisionToken = "local_spelling_v1"
     public static let spellingRevision = reviewedWindowedExcerpt + "," + contextReview + "," + spellingRevisionToken
+    /// A reader chose this exact local reading after comparing it with the saved draft.
+    /// The edit applies to the entire recording. It has no inferred speaker or word positions.
+    public static let localConfirmedWording = "local_confirmed_wording_v1"
+    /// Shape only. The database must verify the original and receipt before it can be used.
+    public static func isLocalConfirmedWording(_ flags: String?) -> Bool {
+        localConfirmedWordingOriginalID(flags) != nil
+    }
+
+    package static func localConfirmedWordingOriginalID(_ flags: String?) -> Int64? {
+        guard let flags, flags.utf8.count <= 128, flags.hasPrefix(localConfirmedWording + ",") else { return nil }
+        let parts = flags.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 3, let id = Int64(parts[1]), id > 0, parts[1] == String(id),
+              parts[2].utf8.count == 64,
+              parts[2].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        return id
+    }
+
     public static let contextRequested = "context_requested_v1"
     /// Quiet-at-capture recording that waited over 48 hours and was filed as
     /// no speech without Whisper. Kept so a later sound pass can find and undo it.

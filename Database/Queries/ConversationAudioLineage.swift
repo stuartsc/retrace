@@ -25,6 +25,7 @@ extension AudioTranscription {
     /// revision has its own row ID and needs evidence for its own wording.
     public var isConversationOverlapRecording: Bool {
         guard id > 0, source.isNativeCaptureTrack, sessionID == nil, audioVariant == "raw",
+              !AudioPreparationMetadata.isLocalConfirmedWording(qualityFlags),
               !text.isEmpty, endTime >= startTime, let path = audioPath, Self.isConversationPath(path) else { return false }
         if isSpellingRevision { return true }
         if let batchAudioPath {
