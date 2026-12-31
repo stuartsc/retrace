@@ -175,6 +175,113 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
+    func testPostCutSpeechProducesALiveOnlyOpeningBeforeTheNextFullBlock() async throws {
+        for source in [AudioSource.microphone, .system] {
+            let governor = BackgroundProcessingGovernor(observeSystem: false)
+            await governor.updateEnvironment(.init(idleSeconds: 0))
+            let model = RecordingWindowModel()
+            let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: source)
+            let ids = (UUID(), UUID(), Date())
+            let first = expectation(description: "The original five-second passage completed")
+            let carried = expectation(description: "The new passage did not have to wait through another full block")
+            let saved = AsyncStream<Range<Int64>>.makeStream()
+            await recognizer.observeWindows { _, range, _, _ in
+                saved.continuation.yield(range)
+                return nil
+            }
+            let input = AsyncStream<CapturedAudio>.makeStream()
+            let run = Task {
+                try await recognizer.run(input: input.stream) { event in
+                    guard case .update(let update) = event else { return }
+                    if update.startSample == 0, update.endSample == 80_000 { first.fulfill() }
+                    if update.startSample == 80_000, update.endSample == 100_000 {
+                        XCTAssertNil(update.excerptGrant)
+                        carried.fulfill()
+                    }
+                }
+            }
+            // The five-second cut leaves one second in the next passage.
+            // Hold delivery at the first whole activity probe after this cut.
+            let prior = packet(0, value: 5_000, ids: ids, source: source, frames: 80_000)
+            let start = packet(80_000, value: 3_000, ids: ids, source: source, frames: 16_000)
+            let speech = packet(96_000, value: 7_000, ids: ids, source: source, frames: 4_000)
+            let rest = packet(100_000, value: 6_000, ids: ids, source: source, frames: 15_200)
+            input.continuation.yield(prior)
+            input.continuation.yield(start)
+            await fulfillment(of: [first], timeout: 2)
+            input.continuation.yield(speech)
+            await fulfillment(of: [carried], timeout: 2)
+            input.continuation.yield(rest)
+            input.continuation.finish()
+            try await run.value
+            saved.continuation.finish()
+            var ranges = [Range<Int64>]()
+            for await range in saved.stream { ranges.append(range) }
+            XCTAssertEqual(ranges.filter { $0.lowerBound == 80_000 }, [80_000..<115_200])
+            let expected = start.audioData + speech.audioData
+            let pcm = await model.windows.map(\.pcm)
+            XCTAssertEqual(pcm.filter { $0 == expected }.count, 1)
+            XCTAssertEqual(pcm.last, expected + rest.audioData)
+            let metrics = await recognizer.metrics
+            XCTAssertEqual(metrics.onsetPreviews, 1)
+            await governor.close()
+        }
+    }
+
+    func testOptionalPostCutReadingDoesNotQueueBehindTheOtherTrack() async throws {
+        let shared = LocalWindowedPreviewModel { RecordingWindowModel() }
+        let first = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let held = Task {
+            try await shared.withTurn(for: .microphone) {
+                first.continuation.finish()
+                for await _ in release.stream {}
+                return nil
+            }
+        }
+        for await _ in first.stream {}
+        let skipped = expectation(description: "The extra read yields while the microphone owns the model")
+        let other = Task {
+            _ = try await shared.withTurn(for: .system, onlyIfIdle: true) {
+                XCTFail("The opportunistic read must not wait for a busy decoder")
+                return nil
+            }
+            skipped.fulfill()
+        }
+        await fulfillment(of: [skipped], timeout: 2)
+        let waiters = await shared.waitingSources
+        XCTAssertTrue(waiters.isEmpty)
+        release.continuation.finish()
+        _ = try await held.value
+        try await other.value
+    }
+
+    func testQuietCarriedTailAndSingleClickDoNotBuyAnotherPreview() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let model = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let ids = (UUID(), UUID(), Date())
+        let finished = expectation(description: "First passage")
+        let run = Task {
+            try await recognizer.run(input: input.stream) { event in
+                guard case .update(let update) = event else { return }
+                if update.endSample == 80_000 { finished.fulfill() }
+            }
+        }
+        input.continuation.yield(packet(0, value: 4_000, ids: ids, frames: 80_000))
+        input.continuation.yield(packet(80_000, value: 5, ids: ids, frames: 16_000))
+        await fulfillment(of: [finished], timeout: 2)
+        input.continuation.yield(packet(96_000, value: Int16.max, ids: ids, frames: 1))
+        input.continuation.yield(packet(96_001, value: 5, ids: ids, frames: 3_999))
+        input.continuation.finish()
+        try await run.value
+        let metrics = await recognizer.metrics
+        XCTAssertEqual(metrics.onsetPreviews, 0)
+        await governor.close()
+    }
+
     func testUnspokenWideningDecodeKeepsTheLivePrefixAndLeavesNoDraft() async throws {
         for widerText in ["(music)", "...?!", "[decode_error]"] {
             let result = try await widenSpokenPrefix(with: widerText)
