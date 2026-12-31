@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 31 December 2026
 
+- When a refined sentence meets a Live excerpt, check for the same words at the same position in both originals before showing them once. Keep the two readings if the sound or timing is uncertain.
 - Give the opening of a conversation a third check when a later recording contains independently confirmed words entirely outside the opening. A later hint can only support the exact wording the earlier recording produced without it. Keep the original if that check fails or access changes.
 - Keep short borrowed phrases, introduced repeats and changes between “unable” and “able” out of automatic corrections.
 - After a passage break, use spare capacity to show the opening words sooner. Keep one conversation and preserve the original recording and playback when speaker results arrive.

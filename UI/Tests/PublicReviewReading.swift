@@ -251,7 +251,8 @@ final class PublicReviewReading {
         let decoder = self.decoder
         let proof = try await ConversationOverlapVerifier.verifyRecordedAudio(candidate, earlierAAC: earlier, laterAAC: later) { pcm in
             try fence.withAdmission {}
-            return try await decoder.recogniseConversationSegment(pcm, languageHint: language)
+            return try await decoder.recogniseConversationSegment(pcm, languageHint: language,
+                locatingWords: candidate.verificationWindow != nil)
         }
         _ = try await media.verifiedBytes(for: evidence.earlierMedia, recordMetrics: false)
         _ = try await media.verifiedBytes(for: evidence.laterMedia, recordMetrics: false)

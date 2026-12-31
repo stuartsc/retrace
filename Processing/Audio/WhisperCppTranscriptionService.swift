@@ -9,9 +9,12 @@ public struct ConversationSegmentRecognition: Sendable {
     public let text: String
     public let hasConfidentSpeech: Bool
 
-    public init(text: String, hasConfidentSpeech: Bool) {
+    public let words: [TranscriptionWord]
+
+    public init(text: String, hasConfidentSpeech: Bool, words: [TranscriptionWord] = []) {
         self.text = text
         self.hasConfidentSpeech = hasConfidentSpeech
+        self.words = words
     }
 }
 
@@ -303,11 +306,17 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             throw TranscriptionError.transcriptionFailed
         }
 
+        return Self.readResult(ctx, sampleCount: samples.count, wordLevel: wordLevel)
+    }
+
+    /// Read timing and wording from the same completed native call. In
+    /// particular the overlap check must never start an additional decode.
+    private static func readResult(_ ctx: OpaquePointer, sampleCount: Int, wordLevel: Bool) -> DetailedTranscriptionResult {
         var words: [TranscriptionWord] = []
         var fullText = ""
         var withheldTiming = false
         var previousSegmentEnd: Int64 = 0
-        let timestampLimit = Int64(samples.count / 160) // native centiseconds at 16 kHz
+        let timestampLimit = Int64(sampleCount / 160) // native centiseconds at 16 kHz
         let endOfText = whisper_token_eot(ctx)
         let segmentCount = whisper_full_n_segments(ctx)
         for segment in 0..<segmentCount {
@@ -330,7 +339,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
                 }
                 return WordToken(text: String(cString: value), start: data.t0, end: data.t1, confidence: Double(data.p))
             }
-            let finalSampleCount = segment == segmentCount - 1 ? samples.count : nil
+            let finalSampleCount = segment == segmentCount - 1 ? sampleCount : nil
             if let timed = Self.timedWords(text: cleaned, tokens: tokens, start: start, end: end,
                                          after: previousSegmentEnd, limit: timestampLimit,
                                          finalSampleCount: finalSampleCount) {
@@ -364,7 +373,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             text: cleaned,
             words: words,
             language: language,
-            duration: Double(samples.count) / 16000.0,
+            duration: Double(sampleCount) / 16000.0,
             wordTimingCoverage: withheldTiming && coverage == .complete ? .partial : coverage,
             whisperArchitecture: architecture
         )
@@ -385,14 +394,19 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     }
 
     /// Corroborates an existing reading without ever passing its words as a prompt.
-    public func recogniseConversationSegment(_ pcm: Data, languageHint: String? = nil) async throws -> ConversationSegmentRecognition {
-        guard (2...352_000).contains(pcm.count), pcm.count.isMultiple(of: 2) else {
+    public func recogniseConversationSegment(_ pcm: Data, languageHint: String? = nil,
+                                             locatingWords: Bool = false) async throws -> ConversationSegmentRecognition {
+        // A mixed, timed-to-Live join checks each original uncut so a
+        // repeated phrase split by the overlap boundary remains audible.
+        let maximumBytes = 16 * 16_000 * MemoryLayout<Int16>.size
+        guard (2...maximumBytes).contains(pcm.count), pcm.count.isMultiple(of: 2) else {
             throw TranscriptionError.transcriptionFailed
         }
         let context = try await prepareForTranscription()
         defer { scheduleIdleUnloadIfNeeded() }
         var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
         params.no_context = true
+        params.token_timestamps = locatingWords
         params.no_speech_thold = 0.6
         params.suppress_blank = true
         params.suppress_nst = true
@@ -403,6 +417,14 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         let result = try await runWhisper(ctx: context, params: &params, samples: convertToFloat32(pcm),
                                           initialPrompt: nil, languageHint: Self.conversationLanguage(languageHint))
         guard result == 0 else { throw TranscriptionError.transcriptionFailed }
+        if locatingWords {
+            let reading = Self.readResult(context, sampleCount: pcm.count / 2, wordLevel: true)
+            let segments = 0..<whisper_full_n_segments(context)
+            let audible = !segments.isEmpty && segments.allSatisfy {
+                whisper_full_get_segment_no_speech_prob(context, $0) < 0.6
+            }
+            return .init(text: reading.text, hasConfidentSpeech: audible, words: reading.words)
+        }
         var text = ""
         var confident = false
         let endOfText = whisper_token_eot(context)

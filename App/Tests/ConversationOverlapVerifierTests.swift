@@ -47,6 +47,9 @@ final class ConversationOverlapVerifierTests: XCTestCase {
             checkedEarlierExclusive: original.earlierExclusive, checkedLaterExclusive: original.laterExclusive))
         let verdict = ConversationOverlapVerifier.Verdict(candidate: original, evidence: evidence(original),
             proof: proof, fence: fence)
+        let mixed = try makeCandidate(original.words, replacing: original, verificationWindow: original.samples)
+        XCTAssertNil(try verdict.reuse(for: mixed, evidence: evidence(mixed), fence: fence),
+                     "An ordinary five-second verdict never checked both unsplit recordings")
         let current = evidence(replacement, pass: 2)
         let reused = try verdict.reuse(for: replacement, evidence: current, fence: fence)?.proof
         XCTAssertEqual(reused?.candidate, replacement)
@@ -180,6 +183,57 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         let aacB = try Data(contentsOf: root.appendingPathComponent(savedLater.filePath))
         let pcmA = try ExactAudioDecoder.decode(aac: aacA, expectedFrames: 240_085)
         let pcmB = try ExactAudioDecoder.decode(aac: aacB, expectedFrames: 240_086)
+        // The two readers share 2 s, even though the recordings overlap by 5 s.
+        // The recognition witness has to be located inside that intersection.
+        let window: Range<Int64> = 176_085..<208_085
+        let mixed = try makeCandidate(target, replacing: candidate, verificationWindow: window)
+        XCTAssertNil(ConversationOverlapProof(candidate: mixed, recognisedSamples: mixed.samples,
+            checkedEarlierExclusive: mixed.earlierExclusive, checkedLaterExclusive: mixed.laterExclusive))
+        let overlapping = pcmA.subdata(in: 352_170..<416_170)
+        let inputB = pcmB.subdata(in: 32_000..<96_000)
+        let mixedInputs = [overlapping, pcmA, pcmB]
+        func timed(_ text: String, offset: Double, score: Double = 0.92) -> [TranscriptionWord] {
+            text.split(separator: " ").enumerated().map { i, label in
+                let at = offset + 0.2 * Double(i)
+                return .init(word: String(label), start: at, end: at + 0.16,
+                             confidence: label == "lantern" ? score : 0.95)
+            }
+        }
+        let full = ["silver lantern", "he saw a silver lantern", "silver lantern by the gate"]
+        let locations = [timed(full[0], offset: 0.28), timed(full[1], offset: 10.70), timed(full[2], offset: 1.30)]
+        let exact = RecognitionFixture(expected: mixedInputs, text: full, locations: locations)
+        let located = try await ConversationOverlapVerifier.verifyRecordedAudio(mixed, earlierAAC: aacA, laterAAC: aacB) {
+            try await exact.recognise($0)
+        }
+        XCTAssertEqual(located?.recognisedSamples, window)
+        XCTAssertEqual(located?.checkedEarlierExclusive, 0..<176_085)
+        XCTAssertEqual(located?.checkedLaterExclusive, 208_085..<400_171)
+        for invalid in [
+            timed(full[2], offset: 6.2),  // only the occurrence after the overlap survived
+            timed(full[2], offset: 1.30, score: 0.09),  // unrelated words were confident
+            timed(full[2], offset: 2.30),  // same crop, different occurrence
+            []                            // no locations, no evidence
+        ] {
+            let ambiguous = RecognitionFixture(expected: mixedInputs, text: full,
+                locations: [locations[0], locations[1], invalid])
+            let unavailable = try await ConversationOverlapVerifier.verifyRecordedAudio(mixed, earlierAAC: aacA, laterAAC: aacB) {
+                try await ambiguous.recognise($0)
+            }
+            XCTAssertNil(unavailable, "Each complete reading must independently locate the same confident words")
+        }
+        let misplaced = RecognitionFixture(expected: [overlapping, inputB], text: ["other words", "other words"])
+        let cannotLocate = try await ConversationOverlapVerifier.verifyRecordedAudio(mixed, earlierAAC: aacA, laterAAC: aacB) {
+            try await misplaced.recognise($0)
+        }
+        XCTAssertNil(cannotLocate)
+        for hypothesis in ["silver lantern silver lantern by the gate", "by the gate", ""] {
+            let repeated = RecognitionFixture(expected: mixedInputs,
+                text: ["silver lantern", "he saw a silver lantern", hypothesis], locations: locations)
+            let denied = try await ConversationOverlapVerifier.verifyRecordedAudio(mixed, earlierAAC: aacA, laterAAC: aacB) {
+                try await repeated.recognise($0)
+            }
+            XCTAssertNil(denied, "Repetition across an old crop, or an uncertain whole reading, must keep both rows")
+        }
         let inputs = [pcmA.subdata(in: 320_170..<480_170), pcmA.subdata(in: 0..<320_170), pcmB.subdata(in: 160_000..<480_172)]
         let clean = RecognitionFixture(expected: inputs, text: ["silver lantern", "along the road", "near a stone wall"])
         let proof = try await ConversationOverlapVerifier.verifyRecordedAudio(candidate, earlierAAC: aacA, laterAAC: aacB) { pcm in
@@ -271,7 +325,7 @@ final class ConversationOverlapVerifierTests: XCTestCase {
                                rowIDs: (Int64, Int64) = (1, 2), source: AudioSource = .microphone,
                                originOffset: Double = 0, sampleOffset: Int64 = 0,
                                earlierText: String? = nil, earlierIndex: Int = 0,
-                               laterFinalSpelling: String? = nil) throws -> ConversationOverlapCandidate {
+                               laterFinalSpelling: String? = nil, verificationWindow: Range<Int64>? = nil) throws -> ConversationOverlapCandidate {
         let generation = prior?.earlierFile.recordingGeneration ?? UUID()
         let continuity = prior?.earlierFile.continuityID ?? UUID()
         let origin = Date(timeIntervalSince1970: 1_800_000_000 + originOffset)
@@ -285,7 +339,7 @@ final class ConversationOverlapVerifierTests: XCTestCase {
             earlierFile: a, laterFile: b, earlierTextSHA256: ConversationOverlapCandidate.textSHA256(earlierText ?? text),
             laterTextSHA256: ConversationOverlapCandidate.textSHA256(laterText), samples: b.startSample..<(a.startSample + a.sampleCount),
             words: words, earlierWords: earlierIndex..<(earlierIndex + words.count), laterWords: 0..<words.count,
-            laterFinalSpelling: laterFinalSpelling))
+            laterFinalSpelling: laterFinalSpelling, verificationWindow: verificationWindow))
     }
 
     private func evidence(_ candidate: ConversationOverlapCandidate, pass: Int = 1,
@@ -328,7 +382,13 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         private let text: [String]
         private var index = 0
 
-        init(expected: [Data], text: [String]) { self.expected = expected; self.text = text }
+        private let locations: [[TranscriptionWord]]
+
+        init(expected: [Data], text: [String], locations: [[TranscriptionWord]] = []) {
+            self.expected = expected
+            self.text = text
+            self.locations = locations
+        }
 
         func recognise(_ pcm: Data) throws -> ConversationSegmentRecognition {
             let next = index
@@ -339,7 +399,8 @@ final class ConversationOverlapVerifierTests: XCTestCase {
             }
             XCTAssertEqual(pcm.count, expected[next].count)
             XCTAssertTrue(pcm == expected[next], "Recognition must receive the exact priming-adjusted split only")
-            return .init(text: text[next], hasConfidentSpeech: true)
+            return .init(text: text[next], hasConfidentSpeech: true,
+                         words: locations.indices.contains(next) ? locations[next] : [])
         }
     }
 }
