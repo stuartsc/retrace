@@ -709,6 +709,149 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         XCTAssertEqual(delivered.filter { $0.endSample >= 78_080 }.count, 1)
     }
 
+    func testSustainedVoiceAfterAFadeKeepsItsOwnLeadAndPublishesTheOpeningPromptly() async throws {
+        // A falling vowel, a trough on a cadence boundary, then a new
+        // sustained sound. A late cut would deliver only the end of it.
+        let fade: [Int16] = [6_800, 5_500, 6_500, 6_100, 5_100, 3_500, 2_700, 1_900,
+                              1_700, 1_300, 1_100, 1_000, 960, 890, 970, 740, 650, 165, 20, 55]
+        for divisor: Int16 in [1, 4, 9] {
+            let result = try await shortBoundaryRun(fade.map { $0 / divisor }, [710, 2_000, 2_600],
+                                                    continuation: 1_800)
+            let split = 76_000
+            XCTAssertTrue(result.readings.contains(result.samples.prefix(split * 2)))
+            XCTAssertFalse(result.readings.contains(result.samples.prefix(80_000 * 2)))
+            XCTAssertEqual(result.readings.last, result.samples.dropFirst(split * 2))
+        }
+    }
+
+    func testFadingEdgePublishesWithoutAnotherPacketAndNeverCrossesGrants() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        let model = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let before = NativeMutationFence(), after = NativeMutationFence()
+        let ids = (UUID(), UUID(), Date())
+        let reserved = expectation(description: "Live can prepare the prefix even if input stalls")
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let registrations = AsyncStream<Range<Int64>>.makeStream()
+        await recognizer.observeWindows(grant: { clock, _ in clock.startSample < 76_800 ? before : after }) { _, samples, _, _ in
+            registrations.continuation.yield(samples)
+            if samples == 0..<76_000 { reserved.fulfill() }
+            return nil
+        }
+        let task = Task { try await recognizer.run(input: input.stream) { _ in } }
+        for (start, frames, level) in [(0, 74_880, 4_500), (74_880, 1_440, 800), (76_320, 480, 45)] {
+            input.continuation.yield(packet(Int64(start), value: Int16(level), ids: ids, frames: frames))
+        }
+        await fulfillment(of: [reserved], timeout: 3)
+        input.continuation.yield(packet(76_800, value: 3_000, ids: ids, frames: 19_200))
+        input.continuation.finish()
+        try await task.value
+        registrations.continuation.finish()
+        var registered: [Range<Int64>] = []
+        for await samples in registrations.stream { registered.append(samples) }
+        XCTAssertTrue(registered.contains(0..<76_800))
+        XCTAssertEqual(registered.last, 76_800..<96_000)
+        XCTAssertFalse(registered.contains { $0.lowerBound < 76_800 && $0.upperBound > 76_800 })
+        await governor.close()
+    }
+
+    func testZeroRemainderAfterConsonantOnlyReturnsAsLookbackOnFreshSpeech() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        let model = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let ids = (UUID(), UUID(), Date())
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let registrations = AsyncStream<Range<Int64>>.makeStream()
+        await recognizer.observeWindows { _, samples, pcm, _ in
+            XCTAssertTrue(pcm.contains { $0 != 0 }, "The decoder should never receive an all-zero trailing block")
+            registrations.continuation.yield(samples)
+            return nil
+        }
+        for (start, count, level) in [(0, 80_000, 1_200), (80_000, 16_000, 0), (96_000, 19_200, 2_000)] {
+            input.continuation.yield(packet(Int64(start), value: Int16(level), ids: ids, frames: count))
+        }
+        input.continuation.finish()
+        try await recognizer.run(input: input.stream) { _ in }
+        registrations.continuation.finish()
+        var registered: [Range<Int64>] = []
+        for await samples in registrations.stream { registered.append(samples) }
+        XCTAssertEqual(registered.suffix(2), [0..<80_000, 89_600..<115_200])
+        await governor.close()
+    }
+
+    func testShortRiseAfterAFadeStaysWithTheEnding() async throws {
+        let fade = [Int16](repeating: 4_500, count: 8) + [Int16](repeating: 820, count: 9) + [55, 20, 44]
+        // A loud 140 ms ending can lift the average of all three broad
+        // bins despite the last 60 ms being silent. It is still an ending.
+        for leading: [Int16] in [[690, 1_900, 2_000], [Int16](repeating: 2_000, count: 14)] {
+            let result = try await shortBoundaryRun(fade, leading, continuation: 0)
+            XCTAssertEqual(result.readings.last, result.samples.prefix(80_000 * 2))
+        }
+    }
+
+    func testAudibleFirstBinOfTheLastBlockIsNotAPause() async throws {
+        // Real speech can dip across an input packet boundary. The quietest
+        // bin of the next packet is already voiced, even at a lower level.
+        // Keep the cadence preview available and let its final revision run
+        // to the cap. Waiting for another block may lose a stopped source.
+        for first: Int16 in [710, 250, 140] {
+            let result = try await shortBoundaryRun([160, 20, 52], [first, 2_000, 2_600])
+            XCTAssertTrue(result.readings.contains(result.samples.prefix(76_800 * 2)))
+            XCTAssertTrue(result.readings.contains(result.samples.prefix(80_000 * 2)))
+            XCTAssertEqual(result.readings.last, result.samples.dropFirst(80_000 * 2))
+            XCTAssertFalse(result.readings.contains(result.samples.prefix(76_880 * 2)))
+        }
+    }
+
+    func testShortClosureWhoseConsonantFitsBeforeTheCapStaysInOnePassage() async throws {
+        let result = try await shortBoundaryRun([120, 18, 36], [690, 1_900, 2_000], continuation: 0)
+        XCTAssertTrue(result.readings.contains(result.samples.prefix(76_800 * 2)))
+        XCTAssertEqual(result.readings.last, result.samples.prefix(80_000 * 2))
+    }
+
+    func testFadingAfterAQuietEdgeKeepsTheWholeEndingWithoutStartingAnotherWord() async throws {
+        let result = try await shortBoundaryRun([160, 20, 52], [23, 14, 9], continuation: 7)
+        XCTAssertEqual(result.readings.last, result.samples.prefix(80_000 * 2))
+    }
+
+    func testSingleDropoutOnCadenceDoesNotMoveTheWordBoundaryBackwards() async throws {
+        let result = try await shortBoundaryRun([900, 10, 920], [920, 820, 960])
+        XCTAssertTrue(result.readings.contains(result.samples.prefix(76_800 * 2)))
+        XCTAssertFalse(result.readings.contains(result.samples.prefix(76_560 * 2)))
+    }
+
+    private func shortBoundaryRun(_ trailing: [Int16], _ leading: [Int16],
+                                  continuation: Int16 = 880) async throws -> (samples: Data, readings: [Data]) {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let model = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let identity = (UUID(), UUID(), Date())
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        var original = Data()
+        let observed = AsyncStream<Data>.makeStream()
+        await recognizer.observeWindows { _, range, pcm, _ in
+            XCTAssertEqual(range.count * 2, pcm.count)
+            observed.continuation.yield(pcm)
+            return nil
+        }
+        // The quiet interval and the rise arrive in separate capture packets.
+        let blocks: [(Int16, Int)] = [(900, 76_800 - trailing.count * 160)] + (trailing + leading).map { ($0, 160) }
+            + [(continuation, 2_720), (continuation > 100 ? 900 : 0, 16_000)]
+        for (value, count) in blocks {
+            let captured = packet(Int64(original.count / 2), value: value, ids: identity, frames: count)
+            original.append(captured.audioData)
+            input.continuation.yield(captured)
+        }
+        input.continuation.finish()
+        try await recognizer.run(input: input.stream) { _ in }
+        observed.continuation.finish()
+        var readings: [Data] = []
+        for await pcm in observed.stream { readings.append(pcm) }
+        await governor.close()
+        return (original, readings)
+    }
+
     func testNewWordBeginningOnTheLastSoftBlockStaysWithItsContinuation() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))

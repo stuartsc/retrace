@@ -323,6 +323,46 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                           first: position.packet, identity: position.identity, offset: sample - position.identity.startSample)
         }
 
+        // An audible run can fade into a trough at the very end of a
+        // cadence. There is no right shoulder in this block to prove a
+        // pause. Publish through the fade now, holding just its last 50 ms
+        // until we can distinguish an ending from the next word.
+        private func power(_ range: Range<Int>) -> Double {
+            pcm.withUnsafeBytes { bytes in
+                let samples = bytes.bindMemory(to: Int16.self)
+                var sum = 0.0
+                for i in range {
+                    let value = Double(samples[i])
+                    sum += value * value
+                }
+                return sum / Double(range.count)
+            }
+        }
+
+        func fadingLead(untilLimit: Int) -> Window? {
+            guard (1_920...Self.maximumSoftEndingFrames).contains(untilLimit),
+                  frames >= 3_200 else { return nil }
+            let floor = power((frames - 480)..<frames)
+            guard floor <= 180 * 180 else { return nil }
+            let shoulder = power((frames - 1_920)..<(frames - 480))
+            let crest = power((frames - 3_200)..<(frames - 1_920))
+            guard crest >= 180 * 180, crest >= 4 * shoulder, shoulder > 9 * floor else { return nil }
+            return slice((frames - 800)..<frames)
+        }
+
+        func sustainedRise(through limit: Int) -> Bool {
+            guard limit >= 1_920, frames >= limit else { return false }
+            // A brief sound that finishes before the cap still belongs to
+            // the opening. Require a rise sustained across the remaining
+            // 120–200 ms, independent of callback size. A strong consonant
+            // can lift the last third even when it ends well before the cap.
+            guard power((limit - 320)..<limit) >= 180 * 180 else { return false }
+            let step = limit / 3
+            return power(0..<step) >= 180 * 180 &&
+                power(step..<(step * 2)) >= 180 * 180 &&
+                power((step * 2)..<limit) >= 180 * 180
+        }
+
         /// Cut between words when a measured pause is available near the bound.
         /// A short ending with no proven pause runs to the hard limit. For a
         /// longer block, the quietest interval is still the fallback split.
@@ -390,11 +430,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             // Before the hard limit only a proven pause can close the passage.
             guard remaining <= frames else { return nil }
             if remaining <= Self.maximumSoftEndingFrames {
-                // Keep an isolated quiet dip inside the word. A trough at
-                // the very start followed by a new audible run is different:
-                // moving the cut to the cap would split that new word.
-                // Both early and final assembly see only this fixed prefix.
+                // The quietest 10 ms may still be speech. Keep a voiced
+                // ending with its context. Split early only on a quiet lead
+                // followed by a rise, using the same fixed prefix for both
+                // the immediate reservation and the completed window.
                 guard best < step, upper >= step * 4,
+                      AudioSpeechActivityPolicy.evaluate(pcm.prefix(step * 2),
+                          sampleRate: 16_000, channels: 1).isProbablySilence,
                       !AudioSpeechActivityPolicy.evaluate(pcm.prefix(upper * 2),
                           sampleRate: 16_000, channels: 1).isProbablySilence else { return upper }
             }
@@ -529,6 +571,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         var block = Block()
         var passage: Window?
         var quietTail: Window?
+        var fadingLead: Window?
         var submittedThrough: Int64?
         var previous: LiveAudioSampleIdentity?
         var priorAdmission: NativeMutationFence?
@@ -540,6 +583,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             block = Block()
             passage = nil
             quietTail = nil
+            fadingLead = nil
             submittedThrough = nil
         }
 
@@ -615,6 +659,9 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         }
 
         func consume(_ block: Block) async {
+            // An EOF or permission change before the cap can only extend
+            // the old revision. Never carry a lead across a new grant.
+            fadingLead = nil
             let activity = AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1)
             // Detect on the original samples. Do not pad a short probe or
             // feed the lookback twice.
@@ -640,9 +687,26 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 if cut > 0 { append(block.slice(0..<cut), quiet: activity.isProbablySilence) }
                 submitPassage()
                 passage = nil
-                if cut < block.frames { append(block.slice(cut..<block.frames), quiet: activity.isProbablySilence) }
+                if cut < block.frames {
+                    // All the signal may have belonged to the completed
+                    // passage. Never ask the model for words from digital
+                    // zeros. Keep the usual lookback if speech resumes.
+                    if block.pcm.suffix((block.frames - cut) * 2).contains(where: { $0 != 0 }) {
+                        append(block.slice(cut..<block.frames), quiet: activity.isProbablySilence)
+                    } else {
+                        let start = max(cut, block.frames - Int(LiveDraftLookback.frameLimit))
+                        quietTail = block.slice(start..<block.frames)
+                    }
+                }
             } else {
                 append(block.slice(0..<block.frames), quiet: activity.isProbablySilence)
+                if block.frames == windowFrames, var opening = passage,
+                   let lead = block.fadingLead(untilLimit: remaining - block.frames) {
+                    opening.pcm.removeLast(lead.pcm.count)
+                    submitPassage(opening)
+                    fadingLead = lead
+                    return
+                }
             }
             if let passage, passage.frames >= windowFrames { submitPassage() }
         }
@@ -696,6 +760,18 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 frame += take
                 if scheduler != nil, block.detectSpeech(probeFrames: probeFrames) {
                     await notifyScheduler(block)
+                }
+                if let lead = fadingLead, let opening = passage {
+                    let limit = Self.maximumPassageSamples - opening.frames
+                    if block.frames >= limit {
+                        fadingLead = nil
+                        if block.sustainedRise(through: limit) {
+                            // The prefix has already been submitted. Move the
+                            // unsubmitted samples and their original clock.
+                            passage = lead
+                            passage?.quietOnly = true
+                        }
+                    }
                 }
                 await offerCompleteEnding(previousFrames: block.frames - take)
                 offerOnset(previousFrames: block.frames - take)
