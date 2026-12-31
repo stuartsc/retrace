@@ -1041,7 +1041,7 @@ public actor ServiceContainer {
     static func verifiedReviewBytes(for manifest: AudioMediaManifest, source: AudioSource,
                                     reader: MarkerAudioMediaService) async throws -> Data {
         guard manifest.source == source,
-              !AudioTranscriptionQueries.automaticRecoveryOnly || manifest.hasRecoveryPCMOrigin else {
+              AudioTranscriptionQueries.permitsReviewMedia(manifest) else {
             throw MarkerAudioMediaError.invalidMedia
         }
         try BackgroundProcessingContext.checkCancellation()
@@ -1058,13 +1058,40 @@ public actor ServiceContainer {
     private weak var recoveryWorkOwner: LocalReviewAuthority?
     private var recoveryWorkAvailable: Bool?
 
-    func hasRecoveryRecordingsForReview(_ authority: LocalReviewAuthority) async -> Bool {
-        guard authority === localReviewAuthority(), authority.route == .recoveryOnly else { return false }
-        let available = try? await getAutomaticRefinementSelectionReader().hasRecoveryRecordingsForReview()
-        guard authority === localReviewAuthority(), !Task.isCancelled else { return false }
+    private var earlierWorkAvailable: Bool?
+
+    enum PairedReviewAvailability: Sendable {
+        case ready, checkingEarlier, waiting
+    }
+    private var checkingEarlier = false
+
+    func pairedReviewAvailability(_ authority: LocalReviewAuthority,
+                                  continuing: Bool = false) async -> PairedReviewAvailability {
+        guard authority === localReviewAuthority(), authority.route == .recoveryOnly else { return .waiting }
+        let recovery: Bool?
+        if continuing {
+            // Fast rechecks only advance the unfinished metadata walk. They
+            // neither reconcile the catalogue nor poll the recovery queue.
+            guard authority === recoveryWorkOwner, checkingEarlier, recoveryWorkAvailable == false else { return .waiting }
+            recovery = false
+        } else {
+            recovery = try? await getAutomaticRefinementSelectionReader().hasRecoveryRecordingsForReview()
+        }
+        guard authority === localReviewAuthority(), !Task.isCancelled else { return .waiting }
+        var earlier: Bool? = false
+        var more = false
+        if let scan = authority.earlier {
+            earlier = try? await scan.prepare(reader: getAutomaticRefinementSelectionReader(),
+                                               recoveryWaiting: recovery == true, continuing: continuing)
+            if earlier == false { more = await scan.hasMoreToCheck }
+        }
+        guard authority === localReviewAuthority(), !Task.isCancelled else { return .waiting }
         recoveryWorkOwner = authority
-        recoveryWorkAvailable = available
-        return available == true
+        recoveryWorkAvailable = recovery
+        earlierWorkAvailable = earlier
+        checkingEarlier = more
+        if recovery == true || earlier == true { return .ready }
+        return more && recovery == false ? .checkingEarlier : .waiting
     }
 
     func hasRecentStandaloneQualityResult() async -> Bool {
@@ -1093,7 +1120,16 @@ public actor ServiceContainer {
             notices.append("Couldn’t check this Mac’s recovery recordings. Retrying.")
             attention = true
         }
-        if authority?.route == .standalone || localRecovery {
+        let localEarlier = checkedRecovery && earlierWorkAvailable == true
+        if checkedRecovery && checkingEarlier {
+            notices.append("Checking earlier recordings on this Mac.")
+        }
+        if checkedRecovery && earlierWorkAvailable == nil {
+            notices.append("Couldn’t check earlier recordings on this Mac. Retrying.")
+            attention = true
+        }
+        if authority?.route == .standalone || localRecovery || localEarlier {
+            if localEarlier { notices.append("Earlier recordings are waiting for review on this Mac.") }
             if localRecovery { notices.append("Recovery recordings are waiting for review on this Mac.") }
             if !AppCoordinator.shouldStartAutomaticRefinementLoop() {
                 notices.append("Automatic transcript review is off.")

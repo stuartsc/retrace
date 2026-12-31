@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLCipher
 import Shared
@@ -46,6 +47,41 @@ extension ContextDatabase {
         try requireInitialized()
         return try candidates("AND c.manifest_id=?", [.text(manifestID.uuidString)], limit: 1).first
     }
+
+    /// An exact local ownership check. Candidate history excludes the manifest even after enrolment ends.
+    package func neverEnrolledRecording(relativePath: String, enrollmentID: UUID) async throws -> AudioMediaManifest? {
+        try requireInitialized()
+        guard relativePath.utf8.count <= 1_024, !relativePath.utf8.contains(0), !relativePath.contains("\\"),
+              relativePath.hasPrefix("audio/"), relativePath.hasSuffix(".m4a") || relativePath.hasSuffix(".aac") else { return nil }
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        // Native batches use batch_ names. Privacy successors use a bare UUID filename.
+        guard components.last?.hasPrefix("batch_") == true,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+
+        let statement = try prepare("""
+            SELECT m.id,m.payload_digest,m.payload FROM audio_media_manifests m
+            JOIN companion_enrollments e ON e.id=? AND e.active=1
+            WHERE m.relative_path=? AND NOT EXISTS (
+                SELECT 1 FROM companion_batch_candidates c WHERE c.manifest_id=m.id
+            )
+            """, [.text(enrollmentID.uuidString), .text(relativePath)])
+        defer { sqlite3_finalize(statement) }
+        let status = sqlite3_step(statement)
+        try Task.checkCancellation()
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw ContextStoreError.incompatibleDatabase }
+
+        let payload = try blobColumn(statement, 2)
+        guard try blobColumn(statement, 1) == Data(SHA256.hash(data: payload)) else { return nil }
+        let manifest = try decode(AudioMediaManifest.self, data: payload)
+        guard try textColumn(statement, 0) == manifest.id.uuidString,
+              manifest.nativeStoreID == nativeStoreID, manifest.relativePath.utf8.elementsEqual(relativePath.utf8),
+              manifest.source.isNativeCaptureTrack, !manifest.hasRecoveryPCMOrigin,
+              manifest.sha256.utf8.count == 64,
+              manifest.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        return manifest
+    }
+
     public func companionBatchCandidates(now: Date, limit: Int) async throws -> [CompanionBatchCandidate] {
         try requireInitialized(); try CompanionBounds.date(now)
         guard (1...32).contains(limit) else { throw ContextStoreError.invalidInput }

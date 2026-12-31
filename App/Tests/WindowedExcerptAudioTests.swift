@@ -854,6 +854,61 @@ final class WindowedExcerptAudioTests: XCTestCase {
         }
     }
 
+    func testPairedReviewOfEarlierExcerptUsesOnlyVerifiedContextAndNeverOpensItsNeighbour() async throws {
+        let fixture = try await makeCheckedContextFixture()
+        let path = fixture.target.relativePath
+        let found = try await fixture.store.markers.audioManifest(relativePath: path)
+        let manifest = try XCTUnwrap(found)
+        let reader = fixture.liveReader
+        let selected = try await reader.selectAutomaticRefinement(inputPass: 2, scope: .newestSince(fixture.since),
+            cursor: nil, excluding: [], requireNearbyContext: true)
+        guard case .candidate(let candidate) = selected else { return XCTFail("Missing checked target") }
+        let target = AudioTranscriptionQueries.EarlierReview(candidate: candidate, pass: 2, manifest: manifest)
+        let bounded = try await reader.selectAutomaticRefinement(inputPass: 2,
+            scope: .missed(since: fixture.since, before: Date()), cursor: nil, excluding: [], requireNearbyContext: true)
+        if case .candidate(let boundedCandidate) = bounded {
+            XCTAssertEqual(boundedCandidate, candidate)
+        } else { XCTFail("The pre-pairing lookup missed an eligible checked excerpt") }
+        if manifest.hasRecoveryPCMOrigin {
+            // A refused encoder must use the recovery route, never an AAC
+            // exception. Its own checked context is still available locally.
+            XCTAssertTrue(AudioRecoveryPath.isRecording(path))
+            XCTAssertNil(target)
+            try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+                let loaded = try await reader.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                let recording = try XCTUnwrap(loaded)
+                let proof = try await reader.automaticRefinementContext(forBatchPath: path, recording: recording)
+                XCTAssertEqual(proof?.text, fixture.verifiedWords)
+                XCTAssertTrue(proof?.admitsMedia() == true)
+                fixture.privacy.block()
+                XCTAssertFalse(proof?.admitsMedia() == true)
+            }
+            return
+        }
+        let earlier = try XCTUnwrap(target)
+        try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+            try await AudioTranscriptionQueries.$earlierReview.withValue(earlier) {
+                let pinned = try await reader.selectAutomaticRefinement(inputPass: 2, scope: .newestSince(fixture.since),
+                    cursor: nil, excluding: [], requireNearbyContext: true)
+                if case .candidate(let current) = pinned { XCTAssertEqual(candidate, current) }
+                else { XCTFail("The selected excerpt lost its checked context while waiting for a permit") }
+                let loaded = try await reader.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                let recording = try XCTUnwrap(loaded)
+                let proof = try await reader.automaticRefinementContext(forBatchPath: path, recording: recording)
+                XCTAssertEqual(proof?.text, fixture.verifiedWords)
+                let pair = try XCTUnwrap(fixture.store.lineage.checkedPairs(for: path).first)
+                let forbidden = try await reader.automaticRecordingForRefinement(
+                    batchAudioPath: pair.earlier.path, inputPass: 1)
+                XCTAssertNil(forbidden)
+                XCTAssertFalse(AudioTranscriptionQueries.permitsReviewMedia(pair.earlier.manifest))
+                fixture.privacy.block()
+                XCTAssertFalse(proof?.admitsMedia() == true)
+                let lost = try await reader.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                XCTAssertNil(lost)
+            }
+        }
+    }
+
     func testAutomaticContextUsesOnlyCheckedWordsBeforeTheTargetRecording() async throws {
         let fixture = try await makeCheckedContextFixture()
         let store = fixture.store, liveReader = fixture.liveReader, target = fixture.target
