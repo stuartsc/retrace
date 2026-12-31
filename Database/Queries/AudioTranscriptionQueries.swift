@@ -213,28 +213,49 @@ public actor AudioTranscriptionQueries {
         guard excerpt.matchesRegisteredMedia(registeredMedia),
               proof.rawBatchID == batch.id, proof.relativePath == batch.audioPath, proof.source == batch.source,
               batch.windowedExcerpt == nil, batch.retainedFirstPass == nil else { return false }
-        var expected = batch
-        if let previous {
-            guard excerpt.extends(previous) else { return false }
-            expected = UntranscribedBatch(id: batch.id, startTime: batch.startTime, endTime: batch.endTime,
-                source: batch.source, audioPath: batch.audioPath, audioSize: batch.audioSize,
-                startTimeMilliseconds: batch.startTimeMilliseconds, endTimeMilliseconds: batch.endTimeMilliseconds,
-                windowedExcerpt: .init(text: previous.text, rawAttempted: false))
-        }
+        if let previous, !excerpt.extends(previous) { return false }
         let media = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: registeredMedia, isCurrent: mediaIsCurrent)
-        let flags = previous == nil ? "(quality_flags IS NULL OR quality_flags=?)" : "quality_flags=?"
-        let expectedFlag = previous == nil ? AudioPreparationMetadata.lowEnergyPending : AudioPreparationMetadata.windowedExcerpt
-        let committed = try mutatePendingRawBatch(expected, cancellation: nil, excerpt: excerpt,
-                                                   verifiedExcerptMedia: media, mediaIsCurrent: mediaIsCurrent) {
+        // A first read or its one quiet retry can finish before Live delivers
+        // the words. Classify the row inside the same writer transaction. A
+        // foreground read between transactions can fail busy and lose the draft.
+        let committed = try mutatePendingRawBatch(batch, cancellation: nil, excerpt: excerpt,
+                verifiedExcerptMedia: media, mediaIsCurrent: mediaIsCurrent) {
+            let prior: String
+            if previous != nil {
+                // Do not absorb edits, independent reviews or other passages.
+                prior = """
+                    detected_language IS NULL AND audio_variant='raw'
+                    AND ((transcript_status IN ('pending','needs_repair')
+                          AND quality_flags='\(AudioPreparationMetadata.windowedExcerpt)')
+                      OR (transcript_status='needs_review'
+                          AND quality_flags='\(AudioPreparationMetadata.reviewedWindowedExcerpt)'))
+                    """
+            } else {
+                prior = """
+                    audio_variant='raw' AND (
+                      (transcript_status='pending' AND detected_language IS NULL AND
+                       (quality_flags IS NULL OR quality_flags='\(AudioPreparationMetadata.lowEnergyPending)'))
+                      OR (transcript_status='needs_repair' AND quality_flags='\(AudioPreparationMetadata.faintBlankPending)')
+                      OR (transcript_status IN ('probable_silence','needs_review')
+                          AND quality_flags='\(AudioPreparationMetadata.faintBlankChecked)'))
+                    """
+            }
+            // A completed empty recheck must neither erase confirmed Live
+            // words nor charge another repair. A queued repair stays queued.
             try PipelineSQL.execute(db, """
-                UPDATE audio_captures SET text=?, quality_flags=?
-                WHERE id=? AND transcript_status='pending' AND text=? AND transcription_pass=1
-                AND batch_audio_path IS NULL AND detected_language IS NULL AND session_id IS NULL
-                AND confidence IS NULL AND audio_variant='raw' AND \(flags)
+                UPDATE audio_captures SET text=?, detected_language=NULL,
+                    quality_flags=CASE WHEN transcript_status IN ('needs_review','probable_silence')
+                                       THEN ? ELSE ? END,
+                    transcript_status=CASE WHEN transcript_status='probable_silence'
+                                           THEN 'needs_review' ELSE transcript_status END
+                WHERE id=? AND text=? AND transcription_pass=1
+                AND batch_audio_path IS NULL AND session_id IS NULL AND confidence IS NULL
+                AND (\(prior))
                 AND NOT EXISTS (SELECT 1 FROM audio_captures other
                     WHERE other.batch_audio_path=? AND other.id != audio_captures.id)
-                """, [.text(excerpt.text), .text(AudioPreparationMetadata.windowedExcerpt), .integer(batch.id),
-                      .text(previous?.text ?? ""), .text(expectedFlag), .text(batch.audioPath)])
+                """, [.text(excerpt.text), .text(AudioPreparationMetadata.reviewedWindowedExcerpt),
+                      .text(AudioPreparationMetadata.windowedExcerpt), .integer(batch.id),
+                      .text(previous?.text ?? ""), .text(batch.audioPath)])
             guard sqlite3_changes(db) == 1 else { throw WindowedExcerptConflict.changedRow }
             if previous == nil {
                 recordPreparationMetric(outcome: "windowed_excerpt_saved", source: batch.source)
@@ -279,8 +300,13 @@ public actor AudioTranscriptionQueries {
         try executeStatement("BEGIN IMMEDIATE TRANSACTION;")
         var committed = false
         defer { if !committed { try? executeStatement("ROLLBACK;") } }
-        guard try pendingRawBatchMatches(batch) else { return false }
-        if let excerpt, try RecallSQL.nativeStore(db) != excerpt.storeID { return false }
+        if let excerpt {
+            // The Live update compares its own exact prior state. It also
+            // needs the same privacy-filtered recording identity as a worker.
+            guard try rawRecordingMatches(batch), try RecallSQL.nativeStore(db) == excerpt.storeID else { return false }
+        } else {
+            guard try pendingRawBatchMatches(batch) else { return false }
+        }
         let original = try RecoveryReviewSources.needsOriginalProof(db, id: batch.id, path: batch.audioPath)
         let registeredOriginal = verifiedExcerptMedia != nil && AudioRecoveryPath.isRecording(batch.audioPath)
         if batch.windowedExcerpt != nil || batch.requiresVerifiedRecoveryMedia || batch.requiresVerifiedRecoveryPCM || original || registeredOriginal {
@@ -376,11 +402,7 @@ public actor AudioTranscriptionQueries {
     }
 
     private func pendingRawBatchMatches(_ batch: UntranscribedBatch, automaticStatus: String?) throws -> Bool {
-        let size = try RecoveryReviewSources.isSuccessorPath(batch.audioPath) && RecoveryReviewSources.installed(db)
-            ? "COALESCE(audio_size, CASE WHEN \(RecoveryReviewSources.isPendingSuccessorSQL) THEN 0 END)" : "audio_size"
-        let sql = """
-            SELECT 1 FROM audio_captures WHERE id = ? AND audio_path = ? AND source = ?
-            AND start_time = ? AND end_time = ? AND \(size) = ?
+        try rawRecordingMatches(batch, predicate: """
             AND transcript_status IN ('pending', 'needs_repair')
             AND (transcript_status = 'needs_repair' AND
                  instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') > 0) = ?
@@ -388,6 +410,32 @@ public actor AudioTranscriptionQueries {
             \(batch.windowedExcerpt == nil ? "" : "AND transcript_status = ?9")
             \(batch.retainedFirstPass == nil ? "" : "AND text = ?10 AND detected_language IS ?11")
             \(automaticStatus == nil ? "" : "AND transcript_status = ?12")
+            """) { statement in
+            sqlite3_bind_int(statement, 7, batch.needsFirstPassRepair ? 1 : 0)
+            if let excerpt = batch.windowedExcerpt {
+                sqlite3_bind_text(statement, 8, excerpt.text, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(statement, 9, excerpt.rawAttempted ? "needs_repair" : "pending", -1, SQLITE_TRANSIENT)
+            } else { sqlite3_bind_null(statement, 8) }
+            if let retained = batch.retainedFirstPass {
+                sqlite3_bind_text(statement, 10, retained.text, -1, SQLITE_TRANSIENT)
+                if let language = retained.language {
+                    sqlite3_bind_text(statement, 11, language, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(statement, 11)
+                }
+            }
+            if let automaticStatus { sqlite3_bind_text(statement, 12, automaticStatus, -1, SQLITE_TRANSIENT) }
+        }
+    }
+
+    private func rawRecordingMatches(_ batch: UntranscribedBatch, predicate: String = "",
+                                     bind: (OpaquePointer) -> Void = { _ in }) throws -> Bool {
+        let size = try RecoveryReviewSources.isSuccessorPath(batch.audioPath) && RecoveryReviewSources.installed(db)
+            ? "COALESCE(audio_size, CASE WHEN \(RecoveryReviewSources.isPendingSuccessorSQL) THEN 0 END)" : "audio_size"
+        let sql = """
+            SELECT 1 FROM audio_captures WHERE id = ? AND audio_path = ? AND source = ?
+            AND start_time = ? AND end_time = ? AND \(size) = ?
+            \(predicate)
             LIMIT 1;
             """
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
@@ -398,20 +446,7 @@ public actor AudioTranscriptionQueries {
         sqlite3_bind_int64(statement, 4, batch.startTimeMilliseconds)
         sqlite3_bind_int64(statement, 5, batch.endTimeMilliseconds)
         sqlite3_bind_int64(statement, 6, batch.audioSize)
-        sqlite3_bind_int(statement, 7, batch.needsFirstPassRepair ? 1 : 0)
-        if let excerpt = batch.windowedExcerpt {
-            sqlite3_bind_text(statement, 8, excerpt.text, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(statement, 9, excerpt.rawAttempted ? "needs_repair" : "pending", -1, SQLITE_TRANSIENT)
-        } else { sqlite3_bind_null(statement, 8) }
-        if let retained = batch.retainedFirstPass {
-            sqlite3_bind_text(statement, 10, retained.text, -1, SQLITE_TRANSIENT)
-            if let language = retained.language {
-                sqlite3_bind_text(statement, 11, language, -1, SQLITE_TRANSIENT)
-            } else {
-                sqlite3_bind_null(statement, 11)
-            }
-        }
-        if let automaticStatus { sqlite3_bind_text(statement, 12, automaticStatus, -1, SQLITE_TRANSIENT) }
+        bind(statement)
         let result = sqlite3_step(statement)
         guard result == SQLITE_ROW || result == SQLITE_DONE else {
             throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))

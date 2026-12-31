@@ -26,8 +26,6 @@ public enum AudioTranscriptionProfile: Sendable, Equatable {
 }
 
 public enum AudioTranscriptionRetryPipeline {
-    static let faintVoiceFlag = "faint_voice"
-
     public static func transcribeBest(
         audioData: Data,
         sampleRate: Int,
@@ -57,14 +55,18 @@ public enum AudioTranscriptionRetryPipeline {
         }
         var attempts = 0
         let requiresRawComparison = retained != nil && retainedFirstPassRequiresRawInference && profile == .deferredFirstPassRepair
-        // A blank, quiet first reading gets at most one additional decode.
-        // Keep the existing repair plan for actual drafts and delayed previews.
-        let quietBlank = retainedFaintBlank && profile == .deferredFirstPassRepair && !requiresRawComparison &&
-            !compareEnhancedSilence && activity.isBackgroundNoiseLevel &&
-            retained?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true &&
+        // A retained blank carries a dedicated hint. A verified excerpt has
+        // its own durable "raw attempted" state and keeps the Live words.
+        // Use the same voiced background band as the blank-raw test below.
+        // An excerpt arriving late has replaced the original blank receipt.
+        let savedBlank = retainedFaintBlank && !compareEnhancedSilence &&
+            retained?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
+        let faintExcerpt = compareEnhancedSilence && retained == nil
+        let quietRetry = profile == .deferredFirstPassRepair && !requiresRawComparison &&
+            activity.isBackgroundNoiseLevel && (savedBlank || faintExcerpt) &&
             AudioSpeechActivityPolicy.hasQuietVoicePattern(
                 audioData, sampleRate: sampleRate, channels: channels, activity: activity)
-        let attemptPlan = quietBlank ? AttemptPlan(variants: [.quietVoice])
+        let attemptPlan = quietRetry ? AttemptPlan(variants: [.quietVoice])
             : attemptPlan(for: profile, hasRetainedFirstPass: retained != nil && !requiresRawComparison)
         let requestedWordLevel = profile != .exhaustiveRepair ? false : wordLevel
         // Context helps offline repair, but it can make quiet live batches echo the
@@ -112,7 +114,7 @@ public enum AudioTranscriptionRetryPipeline {
                        audioData, sampleRate: sampleRate, channels: channels, activity: activity) {
                     // Voicing is a reason to check the audio once, never evidence of words.
                     assessment = AudioTranscriptQualityAssessment(
-                        status: .needsReview, flags: ["empty_text", faintVoiceFlag],
+                        status: .needsReview, flags: ["empty_text", AudioPreparationMetadata.faintVoiceFlag],
                         shouldStoreText: false, shouldRetryWithEnhancement: true)
                 } else if profile == .liveFirstPass, assessment.status == .needsReview, !assessment.shouldStoreText,
                           activity.isBackgroundNoiseLevel {

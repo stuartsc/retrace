@@ -666,6 +666,41 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         XCTAssertEqual(delivered.filter { $0.endSample >= 78_080 }.count, 1)
     }
 
+    func testBriefDropoutInQuietEndingKeepsFollowingConsonantInTheFiveSecondPassage() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let model = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let identity = (UUID(), UUID(), Date())
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        // The 10 ms dropout at 4.85 s is followed by a quiet consonant
+        // through 4.95 s and a nonzero room floor up to the five-second cap.
+        let packets = [(0, 76_800, 900), (76_800, 800, 9), (77_600, 160, 0),
+                       (77_760, 1_440, 15), (79_200, 800, 6), (80_000, 16_000, 0)]
+        var original = Data()
+        for (start, count, value) in packets {
+            let captured = packet(Int64(start), value: Int16(value), ids: identity, frames: count)
+            if start < 80_000 { original.append(captured.audioData) }
+            input.continuation.yield(captured)
+        }
+        input.continuation.finish()
+
+        let results = AsyncStream<VoiceRecognitionUpdate>.makeStream()
+        try await recognizer.run(input: input.stream) { event in
+            if case .update(let update) = event { results.continuation.yield(update) }
+        }
+        results.continuation.finish()
+        var delivered: [VoiceRecognitionUpdate] = []
+        for await update in results.stream { delivered.append(update) }
+        let windows = await model.windows
+        await governor.close()
+
+        XCTAssertTrue(delivered.allSatisfy { $0.startSample == 0 && $0.endSample <= 80_000 })
+        XCTAssertEqual(delivered.filter { $0.endSample == 80_000 }.count, 1)
+        XCTAssertEqual(windows.last?.pcm, original)
+        XCTAssertEqual(windows.filter { $0.pcm == original }.count, 1)
+    }
+
     func testPassageEndsInsideTheSampledPauseAndPreservesTheExactFollowingAudioAndClock() async throws {
         try await assertPauseBoundary(floor: 0, dropout: nil)
     }

@@ -143,8 +143,14 @@ extension AudioTranscriptionDecision {
         // its original status and follow normal completion when no words changed.
         if batch.windowedExcerpt == nil, saved == candidate.trimmingCharacters(in: .whitespacesAndNewlines) { return nil }
         let baseline = batch.windowedExcerpt == nil && Self.isStandaloneNonSpeechCue(saved) ? "" : saved
-        let review = TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: baseline, candidate: candidate,
-            confidence: confidence, candidateIsClean: status == .transcribed)
+        let review: TranscriptRevisionQuality
+        if batch.windowedExcerpt?.rawAttempted == true && transcription.words.isEmpty {
+            review = .evaluateExcerptRepair(saved: saved, candidate: candidate, confidence: confidence,
+                                            candidateIsClean: status == .transcribed)
+        } else {
+            review = .evaluate(stage: .firstPass, saved: baseline, candidate: candidate,
+                               confidence: confidence, candidateIsClean: status == .transcribed)
+        }
         Log.info("[AudioRevision] \(review.diagnostic)", category: .processing)
         return review.accept ? nil : review
     }
@@ -1763,8 +1769,7 @@ public actor AudioProcessingManager {
             retainedFaintBlank = current.id == pending.id && current.audioVariant == "raw" &&
                 current.startTime == pending.startTime && current.endTime == pending.endTime &&
                 current.transcriptionPass == 1 && current.transcriptStatus == "needs_repair" &&
-                flags.contains(Substring(AudioPreparationMetadata.firstPassRepairPending)) &&
-                flags.contains(Substring(AudioTranscriptionRetryPipeline.faintVoiceFlag))
+                current.qualityFlags == AudioPreparationMetadata.faintBlankPending
         }
         if let media = persistedBatch.verifiedQualityMedia, !media.isCurrent() {
             throw PendingAudioCompletionError.unreadableVerifiedMedia(media.rowID)
@@ -1866,12 +1871,15 @@ public actor AudioProcessingManager {
             guard decision.shouldStoreText else {
                 if try await preserveDraftIfNeeded("") { return }
                 if persistedBatch.pendingRecord != nil {
+                    let checkedBlank = retainedFaintBlank && decision.attempts == 1 &&
+                        decision.audioVariant == .raw &&
+                        transcription.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     try await updatePendingOutcome(persistedBatch,
                         text: "",
                         transcriptStatus: decision.status.rawValue,
                         detectedLanguage: transcription.language,
                         audioVariant: decision.audioVariant.rawValue,
-                        qualityFlags: Self.qualityFlags(decision)
+                        qualityFlags: checkedBlank ? AudioPreparationMetadata.faintBlankChecked : Self.qualityFlags(decision)
                     )
                 }
                 return

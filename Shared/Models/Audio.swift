@@ -70,6 +70,14 @@ public enum AudioPreparationMetadata {
     public static let verifiedBlank = "verified_original_blank_v1"
     public static let lowEnergyPending = "pending_low_energy_v1"
     public static let firstPassRepairPending = "first_pass_repair_pending_v1"
+    /// Only this exact single-attempt receipt permits a late Live excerpt
+    /// to replace empty text while leaving its separate repair queued.
+    package static let faintVoiceFlag = "faint_voice"
+    package static let faintBlankPending =
+        "empty_text," + faintVoiceFlag + ",variant:raw,language_hint:en,attempts:1," + firstPassRepairPending
+    /// Both the original and its gentle recheck were blank. This exact
+    /// receipt still admits delayed Live words, without scheduling a replay.
+    package static let faintBlankChecked = "empty_text,faint_voice,variant:raw,language_hint:en,attempts:1,faint_blank_checked_v1"
     /// The original contains a caption alongside possible speech. It can
     /// be rechecked locally but cannot authorise a name, prompt or command.
     package static let speechWithCaption = "speech_with_caption"

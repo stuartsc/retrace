@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 31 December 2026
 
+- Keep a quiet ending through a brief dropout at the five-second boundary. Preserve delayed Live words on the same recording if the full reading or its quiet retry found nothing. Show repeated untimed excerpts as partial until there is evidence of more complete speech.
+
 - Let very quiet speech reach Live when processing capacity is free. If the first saved reading is empty but still sounds voiced, try a gently raised copy once in the background. Keep the original audio and any words already heard.
 - Keep Live moving when a newer fragment overtakes a slow preview. Preserve the opening words and the original recording. Check repeated phrases against the shared audio before hiding them.
 - Look back up to a week for missed speech, including short replies, while keeping recent words and the oldest waiting audio moving. Interrupting a check before recognition starts leaves its place available. Avoid repeatedly loading a slow model during short pauses in activity.

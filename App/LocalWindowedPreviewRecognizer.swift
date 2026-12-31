@@ -287,6 +287,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     /// Keep the original packet anchors only for the current activity block.
     /// Splitting at a pause keeps the hardware clock of each resulting onset.
     private struct Block {
+        private static let maximumSoftEndingFrames = 3_200 // 200 ms at 16 kHz
         var pcm = Data()
         var positions: [Position] = []
         private var probedFrames = 0
@@ -323,8 +324,8 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         }
 
         /// Cut between words when a measured pause is available near the bound.
-        /// Otherwise select the quietest short interval in the newest audio. A
-        /// published prefix is never shortened or attributed to the next passage.
+        /// A short ending with no proven pause runs to the hard limit. For a
+        /// longer block, the quietest interval is still the fallback split.
         func cut(remaining: Int, cadence: Int) -> Int? {
             let upper = min(remaining, frames)
             guard upper > 0 else { return 0 }
@@ -386,17 +387,19 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 }
             }
             if let pause { return pause }
-            // A low point alone can be a fading consonant. Until the hard
-            // limit is present, only a pause with speech on both sides can
-            // close the passage. Never split off the last half a step.
+            // Before the hard limit only a proven pause can close the passage.
             guard remaining <= frames else { return nil }
+            // An isolated low point in a short ending can be followed by the
+            // rest of the word. Use the same boundary for the early offer and
+            // final assembly so a change in the activity gate cannot split it.
+            guard remaining > Self.maximumSoftEndingFrames else { return upper }
             return energy.isFinite && best < upper - step ? best : upper
         }
 
         /// A fading word can extend just beyond 4.8 s. Carry real samples
         /// through the 5 s boundary, without opening a new silent passage.
         func softEnding(remaining: Int, cadence: Int) -> Int? {
-            guard remaining > 0, remaining <= 3_200 else { return nil }
+            guard remaining > 0, remaining <= Self.maximumSoftEndingFrames else { return nil }
             let count = cut(remaining: remaining, cadence: cadence) ?? min(remaining, frames)
             guard count > 0, pcm.prefix(count * 2).contains(where: { $0 != 0 }) else { return nil }
             return count

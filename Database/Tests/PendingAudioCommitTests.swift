@@ -326,6 +326,76 @@ final class PendingAudioCommitTests: XCTestCase {
                      revised: revision, context: context, windows: windows, manifest: manifest)
     }
 
+    func testLateLiveWordsCanJoinOnlyTheirOwnBlankFaintRepair() async throws {
+        let raw = try await makePending()
+        let store = try await database.activityStoreID()
+        let clock = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 160_000, sampleRate: 16_000, approximateOrigin: raw.startTime)
+        let digest = String(repeating: "b", count: 64)
+        let manifest = AudioMediaManifest(nativeStoreID: store, source: raw.source, relativePath: raw.audioPath,
+            sha256: digest, frameCount: clock.sampleCount, sourceRanges: [.init(source: clock, batchStartSample: 0)])
+        let native = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: raw.id, relativePath: raw.audioPath,
+            encodedSHA256: digest, frameCount: clock.sampleCount, source: raw.source, sampleRate: 16_000,
+            channels: 1, ranges: manifest.sourceRanges, mappingIncomplete: false))
+        let lane = NativeMutationFence()
+        func preview(_ text: String, through end: Int64) throws -> WindowedRecordingExcerpt {
+            try XCTUnwrap(.init(storeID: store, recording: native, text: text, expiresAt: Date() + 120,
+                lane: lane, output: nil, sourceWindows: [0..<end], sourceUTF8Lengths: [text.utf8.count]))
+        }
+        let first = try preview("The blue proposal", through: 19_200)
+        let longer = try preview("The blue proposal is still a draft.", through: 38_400)
+        let receipt = "empty_text,faint_voice,variant:raw,language_hint:en,attempts:1," +
+            AudioPreparationMetadata.firstPassRepairPending
+        for (text, status, flags) in [("Edited by hand", "needs_repair", receipt),
+                                      ("", "needs_repair", receipt + ",manual"),
+                                      ("", "needs_repair", AudioPreparationMetadata.firstPassRepairPending),
+                                      ("", "probable_silence", receipt)] {
+            try await queries.updateBatchOutcome(id: raw.id, text: text, transcriptStatus: status,
+                detectedLanguage: "en", audioVariant: "raw", qualityFlags: flags)
+            let published = try await queries.publishWindowedExcerpt(first, for: raw, registeredMedia: manifest,
+                mediaIsCurrent: { true })
+            XCTAssertFalse(published)
+        }
+        try await queries.updateBatchOutcome(id: raw.id, text: "", transcriptStatus: "needs_repair",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: receipt)
+        let stale = try await queries.getUntranscribedBatches(limit: 1)
+        let repair = try XCTUnwrap(stale.first)
+        XCTAssertEqual(repair.retainedFirstPass?.text, "")
+        let refused = try await queries.publishWindowedExcerpt(first, for: raw, registeredMedia: manifest,
+            mediaIsCurrent: { false })
+        XCTAssertFalse(refused)
+        // Invalidation between the conditional update and COMMIT must also
+        // roll back its receipt. A valid later arrival can still publish.
+        let revoke = PendingAudioCompletionFlag()
+        let before = try preparationMetrics()
+        await queries.setPendingTransactionWillCommitForTesting { revoke.set() }
+        let aborted = try await queries.publishWindowedExcerpt(first, for: raw, registeredMedia: manifest,
+            mediaIsCurrent: { !revoke.value })
+        await queries.setPendingTransactionWillCommitForTesting(nil)
+        XCTAssertTrue(revoke.value)
+        XCTAssertFalse(aborted)
+        XCTAssertEqual(try preparationMetrics(), before)
+        let restored = try await queries.getUntranscribedBatches(limit: 1)
+        XCTAssertEqual(restored.first?.retainedFirstPass?.text, "")
+        let accepted = try await queries.publishWindowedExcerpt(first, for: raw, registeredMedia: manifest,
+            mediaIsCurrent: { true })
+        XCTAssertTrue(accepted)
+        guard accepted else { return }
+        XCTAssertEqual(try preparationMetrics().count, before.count + 1)
+        let updated = try await queries.publishWindowedExcerpt(longer, for: raw, registeredMedia: manifest,
+            replacing: first, mediaIsCurrent: { true })
+        XCTAssertTrue(updated)
+        let lostRace = try await queries.completePendingRawBatch(repair, with: [record(repair)])
+        XCTAssertFalse(lostRace)
+        let current = try await queries.getUntranscribedBatches(limit: 1)
+        XCTAssertEqual(current.first?.windowedExcerpt?.text, longer.text)
+        XCTAssertEqual(current.first?.windowedExcerpt?.rawAttempted, true)
+        XCTAssertNil(current.first?.retainedFirstPass)
+        let replayed = try await queries.publishWindowedExcerpt(first, for: raw, registeredMedia: manifest,
+            mediaIsCurrent: { true })
+        XCTAssertFalse(replayed)
+    }
+
     func testReadingLineagePublishesCommittedSpeechOffsetsAndFencesOtherStores() async throws {
         let lineage = ConversationAudioLineage()
         queries = AudioTranscriptionQueries(db: connection, conversationLineage: lineage)

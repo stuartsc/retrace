@@ -469,6 +469,7 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(saved?.text, "")
         XCTAssertEqual(saved?.audioVariant, "raw")
         XCTAssertEqual(saved?.transcriptStatus, "needs_repair")
+        XCTAssertEqual(saved?.qualityFlags, AudioPreparationMetadata.faintBlankPending)
         XCTAssertTrue(saved?.qualityFlags?.split(separator: ",")
             .contains(Substring(AudioPreparationMetadata.firstPassRepairPending)) == true)
         let recoveredWork = try await queries.getNewestRepairBatch(recentAt: now)
