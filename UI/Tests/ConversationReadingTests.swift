@@ -514,6 +514,73 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertTrue(ambiguous.allSatisfy { $0.earlierDraftFragment == nil })
     }
 
+    func testSpellingRevisionUsesOnlyTheProvenOpeningLink() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let earlierLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: nil)
+        let revisedLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: earlierLink.lastInputID)
+        let successorLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: revisedLink.lastInputID)
+        let lead = "Wait by the door.", tail = "We met the supervisor by the water."
+        let opening = "We met the supervisor by the wharf after lunch.", ending = "Keep the original note."
+        let earlier = try window(701, at: 0, text: lead + " " + tail,
+            excerpts: [70_000..<124_000, 199_900..<228_060], grant: grant,
+            lengths: [lead.utf8.count, tail.utf8.count], link: earlierLink)
+        func revised(link: ConversationExcerptLink?, grant revisionGrant: ConversationExcerptGrant) throws -> Window {
+            try window(702, at: 160_080, text: opening + " " + ending,
+                excerpts: [199_900..<279_660, 345_000..<380_000], grant: revisionGrant,
+                lengths: [opening.utf8.count, ending.utf8.count], spellingRevision: true, link: link)
+        }
+        let correction = try revised(link: revisedLink, grant: grant)
+        let draftEnding = "Keep the orignal note."
+        let draft = try window(704, at: 160_080, text: opening + " " + draftEnding,
+            excerpts: [199_900..<279_660, 345_000..<380_000], grant: grant,
+            lengths: [opening.utf8.count, draftEnding.utf8.count], link: revisedLink)
+        let previous = readWindows([draft, earlier])
+        XCTAssertEqual(previous.rows(live: []).map(\.text), [draft.row.text, lead])
+        let afterCorrection = readWindows([correction, earlier], previous: previous).rows(live: [])
+        XCTAssertEqual(afterCorrection.map(\.text), [correction.row.text, lead])
+        XCTAssertEqual(afterCorrection.last?.earlierDraftReadings, [tail])
+
+        let following = ending + " Ask the coordinator."
+        let successor = try window(703, at: 320_160, text: following, excerpts: [345_000..<395_000], grant: grant,
+            lengths: [following.utf8.count], link: successorLink)
+        let joined = readWindows([successor, correction, earlier]).rows(live: [])
+        XCTAssertEqual(joined.map(\.text), [following, correction.row.text, lead])
+        XCTAssertEqual(joined.map { $0.actionItem?.recording?.id }, [703, 702, 701])
+        XCTAssertEqual(joined.last?.earlierDraftReadings, [tail])
+        XCTAssertNil(joined.first { $0.actionItem?.recording?.id == 702 }?.earlierDraftFragment)
+        for independent in [try revised(link: nil, grant: grant),
+                            try revised(link: .init(lastInputID: UUID(), extendsInputID: UUID()), grant: grant),
+                            try revised(link: revisedLink, grant: .init(lane: NativeMutationFence(), output: nil, feature: nil))] {
+            let separated = readWindows([independent, earlier]).rows(live: [])
+            XCTAssertEqual(separated.map(\.text), [independent.row.text, earlier.row.text])
+            XCTAssertNil(separated.last?.earlierDraftFragment)
+        }
+    }
+
+    func testEqualDecoderRangesNeedFreshPhysicalProofForASpellingRevision() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let unrelatedGrant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let shared = "Stand by the garden gate.", ending = "Keep the original note."
+        let equalInput: Range<Int64> = 180_000..<210_000
+        let earlier = try window(705, at: 0, text: shared, excerpts: [equalInput], grant: grant, sampleCount: 240_000)
+        func later(revised: Bool, grant: ConversationExcerptGrant) throws -> Window {
+            try window(706, at: 160_000, text: shared + " " + ending,
+                excerpts: [equalInput, 260_000..<290_000], grant: grant,
+                lengths: [shared.utf8.count, ending.utf8.count], sampleCount: 240_000, spellingRevision: revised)
+        }
+        let ordinary = try later(revised: false, grant: grant)
+        XCTAssertEqual(readWindows([ordinary, earlier]).rows(live: []).map(\.text), [ending, shared])
+        let revision = try later(revised: true, grant: grant)
+        let pending = readWindows([revision, earlier])
+        XCTAssertEqual(pending.rows(live: []).map(\.text), [revision.row.text, earlier.row.text])
+        let fresh = try proof(XCTUnwrap(pending.overlapCandidates.only))
+        XCTAssertEqual(readWindows([revision, earlier], proofs: [fresh]).rows(live: []).map(\.text), [ending, shared])
+        let unrelated = try later(revised: true, grant: unrelatedGrant)
+        let separate = readWindows([unrelated, earlier], proofs: [fresh])
+        XCTAssertTrue(separate.overlapCandidates.isEmpty)
+        XCTAssertEqual(separate.rows(live: []).map(\.text), [unrelated.row.text, earlier.row.text])
+    }
+
     func testDifferentGrantsClocksAndUnrelatedInputRangesKeepBothOriginalTexts() throws {
         let lane = NativeMutationFence(), feature = NativeMutationFence()
         let grant = ConversationExcerptGrant(lane: lane, output: nil, feature: feature)

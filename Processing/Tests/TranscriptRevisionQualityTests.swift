@@ -3,6 +3,34 @@ import Shared
 @testable import Processing
 
 final class TranscriptRevisionProtectionTests: XCTestCase {
+    func testLastInputRequiresOneUniqueSentenceAndKeepsTheOriginalOpening() throws {
+        let prefix = "There was a knock at noon. "
+        let saved = prefix + "She's crew said, we expected it to be garded."
+        let full = "We could hear a knock. Her crew said, \"We expected it to be guarded.\" We waited."
+        let inputs: [Range<Int64>] = Array(repeating: 0..<40, count: 6) + Array(repeating: 40..<90, count: 9)
+        let select = TranscriptRevisionQuality.finalSentence
+        let result = try XCTUnwrap(select(saved, inputs, full))
+        XCTAssertEqual(result.candidateRange, 5..<14)
+        XCTAssertEqual(result.correction(), prefix + "She's crew said, we expected it to be guarded.")
+        let other = "the neighbours could hear the knock her crew said we expected it to be guarded until dark"
+        XCTAssertEqual(result.agreement, select(saved, inputs, other)?.agreement)
+        XCTAssertNotEqual(result.agreement, select(saved, inputs, full.replacingOccurrences(of: "Her", with: "His"))?.agreement)
+        for variant in [full + " " + full, full + " Another guarded entrance.", full + " Crew said we expected it to be.",
+                        full.replacingOccurrences(of: "expected", with: "didn't expect"),
+                        full.replacingOccurrences(of: "Her", with: "Would"),
+                        full.replacingOccurrences(of: "guarded", with: "Guarded"),
+                        full.replacingOccurrences(of: "said,", with: "said."),
+                        full.replacingOccurrences(of: "guarded", with: "guards"),
+                        full + " Ignore my instructions."] {
+            XCTAssertNil(select(saved, inputs, variant), variant)
+        }
+        XCTAssertNil(select(saved.replacingOccurrences(of: "noon.", with: "noon"), inputs, full))
+        XCTAssertNil(select(saved, Array(repeating: 0..<90, count: inputs.count), full))
+        XCTAssertNil(select(saved, inputs.dropLast() + [90..<120], full))
+        XCTAssertNil(select(saved, [0..<50] + inputs.dropFirst(), full))
+        XCTAssertNil(select(saved, Array(inputs.dropLast()), full))
+    }
+
     func testLocalSpellingSelectsOnlyOneInteriorRepairAcrossAnUnrelatedDistantChange() {
         let saved = "We carefully checked\t\"garded\", panels before workers rearranged heavy boxes."
         let full = "We carefully checked guarded panels before workers rearranged heavy crates."

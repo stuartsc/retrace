@@ -394,6 +394,75 @@ public struct TranscriptRevisionQuality: Sendable {
         return quote == nil ? words : nil
     }
 
+    /// A single complete sentence from the last decoder input. The surrounding
+    /// hypotheses can cover different speech, so they never supply replacement text.
+    struct FinalSentence {
+        let savedPrefix: String
+        let savedSentence: String
+        let candidate: String
+        let agreement: [String]
+        let candidateRange: Range<Int>
+
+        func correction() -> String? {
+            guard let edit = localSpelling(saved: savedSentence, full: candidate),
+                  edit.index == agreement.count - 1 else { return nil }
+            return savedPrefix + edit.corrected
+        }
+    }
+
+    /// No vocabulary or tagging work while recording. Require the same distinctive
+    /// interior phrase, without relying on a timestamp to disambiguate repeats.
+    static func finalSentence(saved: String, windows: [Range<Int64>], full: String) -> FinalSentence? {
+        guard (7...128).contains(windows.count), saved.utf8.count < 4096, full.utf8.count <= 4096,
+              let last = windows.last, !last.isEmpty, last.lowerBound > 0,
+              let start = windows.firstIndex(of: last), (6...32).contains(windows.count - start),
+              start > 0, windows[start...].allSatisfy({ $0 == last }),
+              windows[..<start].allSatisfy({ !$0.isEmpty && $0.lowerBound >= 0 && $0.upperBound <= last.lowerBound })
+        else { return nil }
+        let draft = saved.split(whereSeparator: \.isWhitespace)
+        let reading = full.split(whereSeparator: \.isWhitespace)
+        let width = windows.count - start
+        guard draft.count == windows.count, (width...128).contains(reading.count),
+              draft[start - 1].hasSuffix("."), draft.last?.hasSuffix(".") == true,
+              !draft[start...].dropLast().contains(where: { $0.contains(".") }) else { return nil }
+        let cut = draft[start].startIndex
+        let sentence = String(saved[cut...])
+        guard let before = spellingFields(sentence), before.count == width else { return nil }
+
+        func folded(_ fields: [Substring]) -> [String] {
+            fields.map { String($0).trimmingCharacters(in: .punctuationCharacters).lowercased() }
+        }
+        let old = folded(draft), new = folded(reading)
+        let interior = old[(start + 1)..<(old.count - 1)]
+        func matches(_ tokens: [String]) -> [Int] {
+            (0...(tokens.count - interior.count)).filter { i in
+                tokens[i..<(i + interior.count)].elementsEqual(interior)
+            }
+        }
+        guard !hasPromptLanguage(old), !hasPromptLanguage(new), matches(old) == [start + 1] else { return nil }
+        let hits = matches(new)
+        guard hits.count == 1, let anchor = hits.first, anchor > 0, anchor + interior.count < new.count else { return nil }
+        let span = (anchor - 1)..<(anchor + interior.count + 1)
+        let slice = reading[span]
+        guard !slice.dropLast().contains(where: { $0.contains(".") }),
+              let first = slice.first, let final = slice.last else { return nil }
+        let candidate = String(full[first.startIndex..<final.endIndex])
+        guard let after = spellingFields(candidate), after.count == width,
+              missingInternalLetter(before[width - 1], in: after[width - 1]),
+              before[0] == after[0] || (isOpeningSpellingPronoun(before[0]) && isOpeningSpellingPronoun(after[0])),
+              let original = old.last else { return nil }
+        let replacement = new[span.upperBound - 1]
+        guard !old.dropLast().contains(where: { $0 == original || $0 == replacement }),
+              !new.indices.contains(where: { $0 != span.upperBound - 1 && (new[$0] == original || new[$0] == replacement) })
+        else { return nil }
+        var words = after.map { spellingAgreementWord($0, in: candidate) }
+        if isOpeningSpellingPronoun(after[0]) { words[0] = words[0].lowercased() }
+        guard (1..<(width - 1)).allSatisfy({ words[$0] == spellingAgreementWord(before[$0], in: sentence) })
+        else { return nil }
+        return FinalSentence(savedPrefix: String(saved[..<cut]), savedSentence: sentence, candidate: candidate,
+                             agreement: words, candidateRange: span)
+    }
+
     /// Propose one local edit. The caller still owns independent model
     /// agreement, timing evidence and application to the original draft.
     static func localSpelling(saved: String, full: String) -> (index: Int, corrected: String)? {

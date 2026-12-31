@@ -591,6 +591,12 @@ public actor AudioContextualRefinementManager {
             }
             NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
             return .refined(sentenceCount: inserted.count)
+        } catch ConversationAudioLineage.SpellingDisposition.linkedTail {
+            // The transaction deliberately preserved a neighbouring recording's
+            // opening. Acknowledge the review through the normal fenced writer
+            // so we do not repeatedly decode an already settled draft.
+            if Task.isCancelled || BackgroundProcessingContext.isCancelled { return .deferred(phase: .commit) }
+            return .keptExisting(reason: "linked_tail", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         } catch {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .commit) }
             return .failed(phase: .commit, reason: "replace_failed")

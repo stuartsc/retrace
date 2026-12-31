@@ -174,7 +174,7 @@ enum ConversationRecordingOverlap {
         var result = Growth()
         for shorter in excerpts {
             let last = shorter.anchor.recognisedRanges.count - 1
-            guard last >= 0 else { continue }
+            guard last >= 0, !shorter.row.isSpellingRevision else { continue }
             let range = shorter.anchor.recognisedRanges[last]
             guard let matches = starts[Edge(shorter.anchor, at: range.lowerBound)], matches.count == 2,
                   let match = matches.first(where: { $0.samples.upperBound > range.upperBound }) else { continue }
@@ -185,15 +185,25 @@ enum ConversationRecordingOverlap {
                   PreparedTranscriptProjection.sameClockOrigin(shorter.anchor.identity.approximateOrigin, longer.anchor.identity.approximateOrigin),
                   let shortWords = shorter.words(at: last), !shortWords.isEmpty,
                   let longWords = longer.words(at: match.index) else { continue }
+            let linkedInput = shorter.anchor.excerptLink.map { link in
+                longer.anchor.excerptLink?.extendsInputID == link.lastInputID &&
+                    lastInputs[link.lastInputID]?.count == 1 && extensions[link.lastInputID]?.count == 1
+            } == true
+            if longer.row.isSpellingRevision {
+                // The rebind proves only the untouched opening. Use the same
+                // granted input pair and keep the revised ending on its row.
+                guard linkedInput, match.index == 0, longer.anchor.recognisedRanges.count > 1,
+                      shorter.anchor.identity.startSample < longer.anchor.identity.startSample,
+                      longer.anchor.recognisedText(at: 0, in: longer.row.text) != nil else { continue }
+            }
             if last == 0 {
                 guard isGrowingInputReading(shortWords, in: longWords) else { continue }
                 result.alternatives[longer.index, default: []].append(Alternative(index: shorter.index))
                 continue
             }
-            // Only decoder-produced draft text, with byte-exact fragment lengths,
-            // can be shortened. Revised and untimed text needs its own evidence.
+            // The earlier draft needs byte-exact fragment lengths to shorten it.
             guard shorter.anchor.identity.startSample < longer.anchor.identity.startSample,
-                  match.index == 0, !shorter.row.isSpellingRevision, !longer.row.isSpellingRevision,
+                  match.index == 0,
                   let tail = shorter.anchor.recognisedText(at: last, in: shorter.row.text) else { continue }
             if longWords.starts(with: shortWords), hasUniqueMatch(shortWords, in: longWords) {
                 result.tails[shorter.index] = Tail(next: longer.index, suffix: " " + tail)
@@ -217,9 +227,7 @@ enum ConversationRecordingOverlap {
                 guard !readings.isEmpty, readings.count <= 2, readings.allSatisfy({ $0.utf8.count <= 80 }) else { continue }
                 result.tails[shorter.index] = Tail(next: longer.index, suffix: " " + tail, earlierFragment: tail,
                                                   earlierReadings: readings)
-            } else if let id = shorter.anchor.excerptLink?.lastInputID,
-                      longer.anchor.excerptLink?.extendsInputID == id,
-                      lastInputs[id]?.count == 1, extensions[id]?.count == 1,
+            } else if linkedInput,
                       confirmedRevision(shorter, longer, longerInput: match.samples, tail: tail) {
                 // The additional audio can change both the wording and the
                 // number of words. Keep the whole first reading visible. Never
@@ -682,7 +690,10 @@ enum ConversationRecordingOverlap {
         if let headInput, !headInput.samples.overlaps(shared) { return nil }
         if let tailInput, let headInput, !tailInput.samples.overlaps(headInput.samples) { return nil }
 
-        if let tailInput, let headInput, tailInput.samples == headInput.samples,
+        // Equal bounds alone do not establish that a spelling revision kept
+        // the matching fragment. A later comparison needs fresh audio proof.
+        if !earlier.row.isSpellingRevision, !later.row.isSpellingRevision,
+           let tailInput, let headInput, tailInput.samples == headInput.samples,
            !earlier.anchor.requiresExactPreviewRange || earlier.anchor.excerptGrant != nil,
            !later.anchor.requiresExactPreviewRange || later.anchor.excerptGrant != nil,
            shared.lowerBound <= tailInput.samples.lowerBound, tailInput.samples.upperBound <= shared.upperBound {

@@ -74,9 +74,12 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         fileprivate let endTime: Date
     }
 
+    package enum SpellingDisposition: Error { case linkedTail }
+
     private struct ReboundExcerpt {
         let id: Int64
         let proof: SpellingRevision
+        let openingLink: ConversationExcerptLink?
     }
 
     private struct Recording {
@@ -543,11 +546,45 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         return try lock.withLock {
             guard let recording = byPath[path], !recording.conflicted, recording.sentencePass == 0,
                   recording.rawID == proof.originalID, recording.manifest == proof.manifest,
-                  recording.excerpt == proof.original, try commit() else { return false }
-            byPath[path]?.reboundExcerpt = ReboundExcerpt(id: id, proof: proof)
+                  recording.excerpt == proof.original else { return false }
+            let track = (pathsByTrack[proof.manifest.source] ?? []).lazy.compactMap { self.byPath[$0] }
+            // A corrected ending cannot supply an outgoing join. Keep the draft
+            // if that ending already shares an input with the next recording.
+            if proof.original.windows.count > 1,
+               proof.original.utf8Lengths.last != proof.corrected.utf8Lengths.last,
+               track.contains(where: { Self.hasLinkedGrowth(from: recording, to: $0, allowReboundOpening: true) }) {
+                throw SpellingDisposition.linkedTail
+            }
+            // The insertion changes exactly one fragment's length. Equal first
+            // lengths prove that the original opening bytes and input survived.
+            let openingLink = proof.original.utf8Lengths.first == proof.corrected.utf8Lengths.first &&
+                track.filter({ Self.hasLinkedGrowth(from: $0, to: recording) }).count == 1 ? proof.original.link : nil
+            guard try commit() else { return false }
+            byPath[path]?.reboundExcerpt = ReboundExcerpt(id: id, proof: proof, openingLink: openingLink)
             byPath[path]?.sentencePass = 3
             return true
         }
+    }
+
+    private static func hasLinkedGrowth(from earlier: Recording, to later: Recording, allowReboundOpening: Bool = false) -> Bool {
+        let a = earlier.identity, b = later.identity
+        guard !earlier.conflicted, !later.conflicted, earlier.sentencePass == 0,
+              earlier.rawID != later.rawID, earlier.manifest.nativeStoreID == later.manifest.nativeStoreID,
+              earlier.manifest.source == later.manifest.source, a.recordingGeneration == b.recordingGeneration,
+              a.continuityID == b.continuityID, a.sampleRate == b.sampleRate,
+              a.approximateOrigin.timeIntervalSince1970 == b.approximateOrigin.timeIntervalSince1970,
+              a.startSample < b.startSample, let tail = earlier.excerpt,
+              let tailID = tail.link?.lastInputID, let short = tail.windows.last else { return false }
+        let opening: (excerpt: Excerpt, link: ConversationExcerptLink)
+        if later.sentencePass == 0, let draft = later.excerpt, let draftLink = draft.link {
+            opening = (draft, draftLink)
+        } else if allowReboundOpening, later.sentencePass == 3, let revision = later.reboundExcerpt,
+                  let openingLink = revision.openingLink {
+            opening = (revision.proof.corrected, openingLink)
+        } else { return false }
+        guard tail.grant == opening.excerpt.grant, opening.link.extendsInputID == tailID,
+              opening.link.lastInputID != tailID, let long = opening.excerpt.windows.first else { return false }
+        return short.lowerBound == long.lowerBound && short.upperBound < long.upperBound
     }
 
     public func anchors(for rows: [AudioTranscription], storeID: UUID) -> [Int64: ConversationAudioAnchor] {
@@ -574,6 +611,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                 samples = first.lowerBound..<last.upperBound
                 recognised = rebound.proof.corrected.windows
                 excerpt = rebound.proof.corrected
+                excerptLink = rebound.openingLink
             } else if row.batchAudioPath == nil, row.id == recording.rawID, row.transcriptionPass == 1 {
                 if AudioPreparationMetadata.isWindowedExcerpt(row.qualityFlags),
                    let original = recording.excerpt,
