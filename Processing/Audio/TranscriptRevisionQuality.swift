@@ -509,16 +509,84 @@ public struct TranscriptRevisionQuality: Sendable {
                   word.start * 16_000 >= Double(window.lowerBound), word.end * 16_000 <= Double(window.upperBound),
                   !new.contains(where: { $0.value == old[i].value }),
                   !old.contains(where: { $0.value == new[i].value }) else { return false }
-            for field in [draft[i], spoken[i]] {
-                let value = field.lowercased()
-                guard CheckedContextWords.isEligible(field), field.count >= 3,
-                      !field.dropFirst().contains(where: \.isUppercase),
-                      !critical.contains(value), !relativeDays.contains(value),
-                      !modalVerbs.contains(value), !corroborationProtectedWords.contains(value) else { return false }
-            }
+            guard eligibleChoice(draft[i]), eligibleChoice(spoken[i]) else { return false }
             changed.append(i)
         }
         return !changed.isEmpty && changed.count * 5 <= old.count && total / Double(old.count) >= 0.85
+    }
+
+    private static func eligibleChoice(_ field: Substring) -> Bool {
+        let value = field.lowercased()
+        return CheckedContextWords.isEligible(field) && field.count >= 3
+            && !field.dropFirst().contains(where: \.isUppercase)
+            && !critical.contains(value) && !relativeDays.contains(value)
+            && !modalVerbs.contains(value) && !corroborationProtectedWords.contains(value)
+    }
+
+    /// A listener can compare a single local disagreement even if the beginning of the
+    /// recording was re-segmented. Only the independently corroborated word is offered.
+    /// No permission to publish text or infer a missing timestamp is returned here.
+    static func anchoredListenerChoice(saved: String, reading: DetailedTranscriptionResult,
+                                       windows: [Range<Int64>], frameCount: Int64) -> String? {
+        guard (7...128).contains(windows.count), (1...248_000).contains(frameCount),
+              saved.utf8.count <= 4096, reading.text.utf8.count <= 4096 else { return nil }
+        let old = saved.split(whereSeparator: \.isWhitespace)
+        let full = reading.text.split(whereSeparator: \.isWhitespace)
+        let duration = Double(frameCount) / 16_000
+        guard old.count == windows.count, (7...128).contains(full.count),
+              reading.duration == nil || reading.duration == duration,
+              reading.words.count == full.count || reading.words.count + 1 == full.count,
+              let timed = CheckedContextWords.timedLocations(in: full, reading: reading, duration: duration),
+              reading.words.allSatisfy({ ($0.confidence.map { (0...1).contains($0) }) == true }),
+              !hasPromptLanguage(tokens(reading.text).map(\.value)),
+              !hasPromptLanguage(tokens(saved).map(\.value)) else { return nil }
+        for (i, window) in windows.enumerated() {
+            guard !window.isEmpty, window.lowerBound >= 0, window.upperBound <= frameCount,
+                  i == 0 || windows[i - 1] == window || windows[i - 1].upperBound <= window.lowerBound else { return nil }
+        }
+
+        // Never combine a negation, number, name or commitment from one
+        // account with a substitution from another. A match across four
+        // adjacent words alone cannot establish the meaning of a sentence.
+        func protected(_ text: String) -> [String] {
+            tokens(text).filter { $0.protected || relativeDays.contains($0.value) || modalVerbs.contains($0.value) }
+                .map { $0.caseSensitiveSpelling ?? $0.value }
+        }
+        guard protected(saved) == protected(reading.text) else { return nil }
+
+        func lastSentence(_ fields: [Substring]) -> Range<Int>? {
+            guard fields.last?.last == ".",
+                  let stop = fields.dropLast().lastIndex(where: { $0.last == "." }),
+                  fields.count - stop > 7, fields[stop + 1].first?.isUppercase == true else { return nil }
+            return (stop + 1)..<fields.count
+        }
+        guard let draft = lastSentence(old), let heard = lastSentence(full),
+              draft.count == heard.count, draft.count <= 32 else { return nil }
+        let window = windows[draft.lowerBound]
+        guard window.count <= 80_000, windows[draft].allSatisfy({ $0 == window }) else { return nil }
+
+        // All words of the last sentence, including punctuation, must
+        // coincide apart from one unique, internal, high-confidence word.
+        let offset = heard.lowerBound - draft.lowerBound
+        let changes = draft.filter { !old[$0].utf8.elementsEqual(full[$0 + offset].utf8) }
+        guard changes.count == 1, let i = changes.first, i >= draft.lowerBound + 2, i + 2 < draft.upperBound,
+              eligibleChoice(old[i]), eligibleChoice(full[i + offset]),
+              old[i] == old[i].lowercased(), full[i + offset] == full[i + offset].lowercased() else { return nil }
+        func keys(_ words: [Substring]) -> [String] {
+            words.map { $0.trimmingCharacters(in: .punctuationCharacters.union(.symbols)).lowercased() }
+        }
+        let prior = keys(old), proposed = keys(full)
+        let j = i + offset
+        guard prior.filter({ $0 == prior[i] }).count == 1, proposed.filter({ $0 == proposed[j] }).count == 1,
+              !prior.contains(proposed[j]), !proposed.contains(prior[i]) else { return nil }
+        for index in draft {
+            let distance = abs(index - i)
+            let threshold = distance == 0 ? 0.98 : (distance <= 2 ? 0.90 : 0.65)
+            guard let word = timed[index + offset], let score = word.confidence, score >= threshold,
+                  word.start * 16_000 >= Double(window.lowerBound),
+                  word.end * 16_000 <= Double(window.upperBound) else { return nil }
+        }
+        return saved.replacingCharacters(in: old[i].startIndex..<old[i].endIndex, with: full[j])
     }
 
     private static func hasPromptLanguage(_ words: [String]) -> Bool {

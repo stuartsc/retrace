@@ -30,12 +30,22 @@ package final class LocalWordingProposals: @unchecked Sendable {
     deinit { cleanup?.cancel() }
 
     func prepare(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest, version: SavedAACVersion,
-                 privacy: NativeMutationFence, reading: DetailedTranscriptionResult, windows: [Range<Int64>]) -> Offer? {
+                 privacy: NativeMutationFence, reading: DetailedTranscriptionResult, windows: [Range<Int64>],
+                 agreement: ExcerptReadingAgreement? = nil) -> Offer? {
         guard rowID > 0, manifest.source.isNativeCaptureTrack, manifest.sampleRate == 16_000,
-              manifest.sourceRanges.count == 1, manifest.relativePath.utf8.count <= 1024,
-              TranscriptRevisionQuality.canOfferLocalWording(saved: saved, reading: reading, windows: windows,
-                                                             frameCount: manifest.frameCount) else { return nil }
-        return Offer(rowID: rowID, manifest: manifest, version: version, proposed: reading.text, start: start,
+              manifest.sourceRanges.count == 1, manifest.relativePath.utf8.count <= 1024 else { return nil }
+        let proposed: String
+        if TranscriptRevisionQuality.canOfferLocalWording(saved: saved, reading: reading, windows: windows,
+                                                          frameCount: manifest.frameCount) {
+            proposed = reading.text
+        } else if let agreement, agreement.proposals === self,
+                  let choice = agreement.anchoredChoice(rowID: rowID, start: start, saved: saved, manifest: manifest,
+                                                       privacy: privacy, reading: reading, windows: windows) {
+            proposed = choice
+        } else {
+            return nil
+        }
+        return Offer(rowID: rowID, manifest: manifest, version: version, proposed: proposed, start: start,
                      privacy: privacy, original: HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key),
                      expiry: now().advanced(by: .seconds(900)))
     }

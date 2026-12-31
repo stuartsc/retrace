@@ -132,7 +132,7 @@ enum CheckedContextWords {
         return !field.allSatisfy { "IVXLCDM".contains($0) }
     }
 
-    private static func timedLocations(in full: [Substring], reading: DetailedTranscriptionResult,
+    static func timedLocations(in full: [Substring], reading: DetailedTranscriptionResult,
                                        duration: Double) -> [TranscriptionWord?]? {
         guard reading.wordTimingCoverage != .unavailable, (3...full.count).contains(reading.words.count),
               reading.wordTimingCoverage != .complete || full.count == reading.words.count else { return nil }

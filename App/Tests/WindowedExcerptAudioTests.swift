@@ -2052,6 +2052,39 @@ final class WindowedExcerptAudioTests: XCTestCase {
     }
 
     func testHeldLocalWordingApprovalAndUndoPreserveTheVerifiedRecoveryRecording() async throws {
+        let completeReading = "On Thursday the Courier counted 12 green folders before returning to the railway station."
+        let completeTiming = completeReading.split(separator: " ").indices.map { index in
+            let start = Double(index) * 0.35
+            return start..<(start + 0.2)
+        }
+        try await verifyHeldLocalWording(
+            fragments: [(0..<32_000, "On Thursday the Cure accounted 12"),
+                        (32_000..<64_000, "green folders before returning to the"),
+                        (64_000..<96_000, "railway. station.")],
+            smallReading: "The folders were green.",
+            turbo: QualityFixtureModel(text: completeReading, response: .timed, architecture: .largeV3Turbo,
+                timing: completeTiming, weakWordIndex: 3) {},
+            proposed: completeReading, savedWord: "accounted", proposedWord: "Courier")
+
+        let differentlySegmentedReading = "They changed course at first. They moved the small carbon across the quiet room."
+        let partialTiming = differentlySegmentedReading.split(separator: " ").indices.map { index in
+            let start = Double(index) * 0.375
+            return start..<(start + 0.25)
+        }
+        // Only the opening is missing a timestamp. The entire final sentence fits in the 4.25-second window.
+        try await verifyHeldLocalWording(
+            fragments: [(0..<28_000, "A different start..."),
+                        (28_000..<96_000, "They moved the small carton across the quiet room.")],
+            smallReading: differentlySegmentedReading,
+            turbo: QualityFixtureModel(text: differentlySegmentedReading, response: .timed, architecture: .largeV3Turbo,
+                timing: partialTiming, untimedWordIndex: 1, timedWordConfidence: 0.99) {},
+            proposed: "A different start... They moved the small carbon across the quiet room.",
+            savedWord: "carton", proposedWord: "carbon")
+    }
+
+    private func verifyHeldLocalWording(fragments: [(samples: Range<Int64>, text: String)], smallReading: String,
+                                        turbo: QualityFixtureModel, proposed: String,
+                                        savedWord: String, proposedWord: String) async throws {
         let root = try temporaryRoot()
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let services = try await recoveryServices(root)
@@ -2063,8 +2096,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let markers = try await services.timelineMarkers()
         let media = try await services.registeredAudioReader()
 
-        let proposed = "On Thursday the Courier counted 12 green folders before returning to the railway station."
-        let (draft, pcm) = try await makeLocalWordingRecording(services: services, queries: queries, media: media, root: root)
+        let (draft, pcm) = try await makeLocalWordingRecording(services: services, queries: queries, media: media,
+            root: root, fragments: fragments, smallReading: smallReading, savedWord: savedWord)
         let path = try XCTUnwrap(draft.audioPath)
         XCTAssertTrue(AudioRecoveryPath.isRecording(path))
         let registration = try await markers.audioManifest(relativePath: path, recordMetrics: false)
@@ -2072,13 +2105,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let originalBytes = try Data(contentsOf: root.appendingPathComponent(path))
         let beforeReview = try await coordinator.localWordingReview(for: draft)
         XCTAssertNil(beforeReview)
+        let beforeRefinementSearch = try await queries.searchTranscriptions(query: proposedWord)
+        XCTAssertTrue(beforeRefinementSearch.isEmpty)
 
-        let timings = proposed.split(separator: " ").indices.map { index in
-            let start = Double(index) * 0.35
-            return start..<(start + 0.2)
-        }
-        let turbo = QualityFixtureModel(text: proposed, response: .timed, architecture: .largeV3Turbo,
-            timing: timings, weakWordIndex: 3) {}
         let privacy = services.audioPrivacyOutput
         let refinementMedia = AudioRefinementMediaReader(agreement: privacy.readingAgreement,
             privacyPermit: { try privacy.permit() }) { path, source in
@@ -2092,6 +2121,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             automaticReader: { try await services.getAutomaticRefinementSelectionReader() })
         let stats = await refinement.processAllPendingRefinements(maxBatches: 1,
             recentSince: draft.startTime.addingTimeInterval(-1))
+        XCTAssertEqual(stats.attemptedCount, 1)
         XCTAssertEqual(stats.keptCount, 1)
         XCTAssertEqual(stats.refinedCount, 0)
         let input = await turbo.inputs
@@ -2101,10 +2131,13 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let original = try XCTUnwrap(visible)
         XCTAssertEqual(original.text, draft.text)
         XCTAssertEqual(original.transcriptionPass, 1)
-        let heldSearch = try await queries.searchTranscriptions(query: "Courier")
+        let heldSearch = try await queries.searchTranscriptions(query: proposedWord)
         XCTAssertTrue(heldSearch.isEmpty)
         XCTAssertTrue(LocalWordingReviewService.eligible(original))
-        XCTAssertEqual(queries.excerptWindows(rowID: original.id, manifest: manifest, saved: original.text)?.count, 14)
+        let expectedWindows = fragments.flatMap { fragment in
+            Array(repeating: fragment.samples, count: fragment.text.split(whereSeparator: \.isWhitespace).count)
+        }
+        XCTAssertEqual(queries.excerptWindows(rowID: original.id, manifest: manifest, saved: original.text), expectedWindows)
         let proposal = try privacy.readingAgreement.proposals.lookup(rowID: original.id, start: original.startTime,
             saved: original.text, manifest: manifest, privacy: privacy.permit())
         XCTAssertEqual(proposal?.proposed, proposed)
@@ -2148,8 +2181,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
         XCTAssertTrue(confirmed.isConfirmed)
         XCTAssertEqual(confirmed.original, original.text)
         XCTAssertEqual(confirmed.proposed, proposed)
+        XCTAssertTrue(confirmed.recording.text.utf8.elementsEqual(proposed.utf8))
         XCTAssertEqual(confirmed.recording.audioPath, path)
-        let approvedSearch = try await queries.searchTranscriptions(query: "Courier")
+        let approvedSearch = try await queries.searchTranscriptions(query: proposedWord)
         XCTAssertEqual(approvedSearch.map(\.id), [confirmed.recording.id])
         let (approvedStore, approvedAnchors) = try await coordinator.conversationAudioSources(for: [confirmed.recording])
         XCTAssertEqual(approvedStore, manifest.nativeStoreID)
@@ -2182,8 +2216,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let removed = try await queries.getContextEntry(id: confirmed.recording.id)
         XCTAssertEqual(restored, original)
         XCTAssertNil(removed)
-        let restoredSearch = try await queries.searchTranscriptions(query: "accounted")
-        let undoneSearch = try await queries.searchTranscriptions(query: "Courier")
+        let restoredSearch = try await queries.searchTranscriptions(query: savedWord)
+        let undoneSearch = try await queries.searchTranscriptions(query: proposedWord)
         XCTAssertEqual(restoredSearch.map(\.id), [original.id])
         XCTAssertTrue(undoneSearch.isEmpty)
         let restoredPlayback = try await coordinator.verifiedWindowedExcerptAudio(originalSelection)
@@ -2193,7 +2227,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
     }
 
     private func makeLocalWordingRecording(services: ServiceContainer, queries: AudioTranscriptionQueries,
-                                           media: MarkerAudioMediaService, root: URL) async throws -> (AudioTranscription, Data) {
+                                           media: MarkerAudioMediaService, root: URL,
+                                           fragments: [(samples: Range<Int64>, text: String)], smallReading: String,
+                                           savedWord: String) async throws -> (AudioTranscription, Data) {
         let database = await services.database
         let storeID = try await database.activityStoreID()
         let writer = AudioSegmentWriter(storageRoot: root)
@@ -2219,10 +2255,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
             sampleCount: 96_000, sampleRate: 16_000, approximateOrigin: origin)
         let samples = (0..<96_000).map { Int16(truncatingIfNeeded: $0 * 591) }
         let pcm = samples.withUnsafeBytes { Data($0) }
-        let fragments = ["On Thursday the Cure accounted 12", "green folders before returning to the", "railway. station."]
         let lane = NativeMutationFence()
-        for (i, fragment) in fragments.enumerated() {
-            let bounds = Int64(i * 32_000)..<Int64((i + 1) * 32_000)
+        for (bounds, fragment) in fragments {
             let bytes = Int(bounds.lowerBound) * 2..<Int(bounds.upperBound) * 2
             let complete = try XCTUnwrap(preview.submit(identity: identity, samples: bounds, pcm: Data(pcm[bytes]),
                 source: .microphone, lane: lane, output: nil))
@@ -2239,8 +2273,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
         // can legitimately acquire and release the single test permit before any audio arrives.
         let queued = try await queries.getOldestUntranscribedBatch()
         let pending = try XCTUnwrap(queued)
-        XCTAssertEqual(pending.windowedExcerpt?.text, fragments.joined(separator: " "))
-        let small = QualityFixtureModel(text: "The folders were green.", architecture: .small) {}
+        let savedText = fragments.map(\.text).joined(separator: " ")
+        XCTAssertEqual(pending.windowedExcerpt?.text, savedText)
+        let small = QualityFixtureModel(text: smallReading, architecture: .small) {}
         let processing = AudioProcessingManager(transcriptionService: small, transcriptionQueries: queries,
             audioWriter: writer, governor: governor)
         await processing.setWindowedQualityReader(services.windowedQualityReader())
@@ -2253,10 +2288,10 @@ final class WindowedExcerptAudioTests: XCTestCase {
 
         let checkedPCM = await small.inputs
         XCTAssertEqual(checkedPCM, [pcm])
-        let saved = try await queries.searchTranscriptions(query: "accounted")
+        let saved = try await queries.searchTranscriptions(query: savedWord)
         let draft = try XCTUnwrap(saved.first)
         XCTAssertEqual(saved.count, 1)
-        XCTAssertEqual(draft.text, fragments.joined(separator: " "))
+        XCTAssertEqual(draft.text, savedText)
         XCTAssertEqual(draft.transcriptStatus, "needs_review")
         XCTAssertEqual(draft.qualityFlags, AudioPreparationMetadata.reviewedWindowedExcerpt)
         return (draft, pcm)
@@ -2784,12 +2819,14 @@ private actor QualityFixtureModel: TranscriptionProtocol {
     let uncertainPrefix: Int
     let untimedWordIndex: Int?
     let weakWordIndex: Int?
+    let timedWordConfidence: Double
     private var text: String
     let onFirst: @Sendable () async -> Void
     private(set) var inputs: [Data] = []
     init(text: String = "We confirm the approved delivery for tomorrow.", response: Response = .untimed,
          architecture: WhisperModelArchitecture? = nil, timing: [Range<Double>]? = nil, expectedPrompt: String? = nil,
          uncertainPrefix: Int = 0, untimedWordIndex: Int? = nil, weakWordIndex: Int? = nil,
+         timedWordConfidence: Double = 0.97,
          onFirst: @escaping @Sendable () async -> Void) {
         self.response = response
         self.architecture = architecture
@@ -2798,6 +2835,7 @@ private actor QualityFixtureModel: TranscriptionProtocol {
         self.uncertainPrefix = uncertainPrefix
         self.untimedWordIndex = untimedWordIndex
         self.weakWordIndex = weakWordIndex
+        self.timedWordConfidence = timedWordConfidence
         self.text = text
         self.onFirst = onFirst
     }
@@ -2818,7 +2856,7 @@ private actor QualityFixtureModel: TranscriptionProtocol {
                 guard index != untimedWordIndex else { return nil }
                 let start = Double(index) * 0.2
                 let range = timing?[index] ?? start..<(start + 0.18)
-                let confidence = index == weakWordIndex ? 0.88 : (index < uncertainPrefix ? 0.69 : 0.97)
+                let confidence = index == weakWordIndex ? 0.88 : (index < uncertainPrefix ? 0.69 : timedWordConfidence)
                 return TranscriptionWord(word: String(word), start: range.lowerBound,
                                          end: range.upperBound, confidence: confidence)
             }

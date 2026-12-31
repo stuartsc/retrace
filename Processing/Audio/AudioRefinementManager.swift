@@ -1286,7 +1286,7 @@ public actor AudioRefinementManager {
                let bounds = transcriptionQueries.excerptWindows(rowID: id, manifest: originalManifest, saved: saved) {
                 proposal = mediaReader?.agreement?.proposals.prepare(rowID: id, start: recording.startTime,
                     saved: saved, manifest: originalManifest, version: fileVersion, privacy: privacyFence,
-                    reading: transcription, windows: bounds)
+                    reading: transcription, windows: bounds, agreement: mediaReader?.agreement)
                 hint = .init(manifest: originalManifest, runs: CheckedContextWords.runs(saved: saved,
                     windows: bounds, reading: transcription, frameCount: originalManifest.frameCount))
             }

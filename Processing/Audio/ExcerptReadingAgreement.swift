@@ -144,6 +144,18 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         return prior
     }
 
+    /// Require the independent full-file reading, original grant and per-word
+    /// excerpt windows before offering a choice spanning different segmentations.
+    func anchoredChoice(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
+                        privacy: NativeMutationFence, reading: DetailedTranscriptionResult,
+                        windows: [Range<Int64>]) -> String? {
+        guard let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
+                                      privacyFence: privacy, reading: reading),
+              prior.windows == windows else { return nil }
+        return TranscriptRevisionQuality.anchoredListenerChoice(saved: saved, reading: reading,
+                                                               windows: windows, frameCount: manifest.frameCount)
+    }
+
     /// A protected revision must carry the specific evidence it used through the writer wait.
     /// currentWindows reads the in-memory lineage; the writer checks the saved row in SQLite.
     func confirmation(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
