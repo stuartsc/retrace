@@ -82,6 +82,22 @@ class Observations(unittest.TestCase):
                                        "unscorable_trimmed_reads": 0,
                                        "tokens_outside_kept_overlap_interval": 1})
 
+    def test_model_scalar_times_survive_a_join_but_boolean_times_do_not(self):
+        # MLX emits NumPy scalar seconds. Exercise the Real boundary without
+        # requiring any model dependencies in the offline test suite.
+        from fractions import Fraction
+
+        rows = [dict(word="first", start=Fraction(1, 10), end=Fraction(2, 10)),
+                dict(word="seam", start=Fraction(9, 10), end=Fraction(11, 10)),
+                dict(word="wrong", start=True, end=1.2),
+                dict(word="missing", start=1.2, end=float("inf")),
+                dict(word="end", start=1.3, end=1.4)]
+        rate = benchmark.RATE
+        later, diagnostics = benchmark.observation(self.model_result(rows),
+                                                   benchmark.Read(0, 2 * rate, rate, 2 * rate))
+        self.assertEqual(later, ["seam", "end"])
+        self.assertEqual(diagnostics["invalid_word_timing_rows"], 2)
+
     def test_untrimmed_read_keeps_reported_text_with_invalid_or_missing_times(self):
         rows = [dict(word="first", start=0.1, end=0.1), dict(word="seam", start=float("nan"), end=0.2),
                 dict(word="extra", start=0.2, end=0.4)]

@@ -9,6 +9,7 @@ import hashlib
 from importlib.metadata import version
 import json
 import math
+from numbers import Real
 import os
 from pathlib import Path
 import platform
@@ -291,8 +292,11 @@ def observation(value, read):
                     and len(word["word"]) <= 256, "model_timing_word")
             term = tokens(word["word"])
             start, end = word.get("start"), word.get("end")
-            valid = (type(start) in (int, float) and type(end) in (int, float)
-                     and math.isfinite(start) and math.isfinite(end)
+            # Match the worker's in-process MLX boundary. Timings may be
+            # NumPy scalars. Wire-format receipts still require JSON numbers.
+            start, end = (float(t) if isinstance(t, Real) and not isinstance(t, bool) else math.nan
+                          for t in (start, end))
+            valid = (math.isfinite(start) and math.isfinite(end)
                      and previous[0] <= start < end <= (read.end - read.start) / RATE
                      and previous[1] <= end)
             centre = read.start + (round(start * RATE) + round(end * RATE)) / 2 if valid else None
