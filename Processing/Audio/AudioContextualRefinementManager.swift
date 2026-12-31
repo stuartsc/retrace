@@ -58,19 +58,47 @@ public actor AudioContextualRefinementManager {
         return mac.finalize()
     }
 
-    private static func reliable(_ reading: DetailedTranscriptionResult, text: String,
-                                 duration: TimeInterval) -> Bool {
+    static func reliableSavedFollowing(_ reading: DetailedTranscriptionResult, saved: String, text: String,
+                                       duration: TimeInterval) -> Bool {
         guard reading.wordTimingCoverage == .complete, reading.language == "en",
               reading.text.utf8.elementsEqual(text.utf8), !reading.words.isEmpty,
               reading.words.count <= 256 else { return false }
         var edge = 0.0
-        for word in reading.words {
+        var total = 0.0
+        var weakIndex: Int?
+        for (index, word) in reading.words.enumerated() {
             guard edge <= word.start, word.start < word.end, word.end <= duration,
-                  let probability = word.confidence, (0.90...1).contains(probability) else { return false }
+                  let probability = word.confidence, (0.70...1).contains(probability) else { return false }
+            if probability < 0.90 {
+                guard weakIndex == nil else { return false }
+                weakIndex = index
+            }
+            total += probability
             edge = word.end
         }
+        let proposed = text.split(whereSeparator: \.isWhitespace)
         let heard = reading.words.map { $0.word.trimmingCharacters(in: .whitespacesAndNewlines) }
-        return text.split(whereSeparator: \.isWhitespace).map(String.init) == heard
+        guard proposed.map(String.init) == heard else { return false }
+        guard let weakIndex else { return true }
+
+        // A distant unchanged word can be weak only when all the other
+        // evidence supports exactly one new word inside the saved reading.
+        let original = saved.split(whereSeparator: \.isWhitespace)
+        guard original.count >= 8, proposed.count == original.count + 1,
+              total / Double(proposed.count) >= 0.90,
+              zip(proposed, heard).allSatisfy({ $0.0.utf8.elementsEqual($0.1.utf8) }) else { return false }
+        let insertion = zip(original, proposed).prefix { $0.0.utf8.elementsEqual($0.1.utf8) }.count
+        guard insertion > 0, insertion < original.count, abs(weakIndex - insertion) > 1,
+              zip(original.dropFirst(insertion), proposed.dropFirst(insertion + 1)).allSatisfy({
+                  $0.0.utf8.elementsEqual($0.1.utf8)
+              }), TranscriptRevisionQuality.admitsWeakFollowingSupport(proposed[weakIndex], in: text) else { return false }
+
+        func spelling(_ word: Substring) -> String {
+            word.trimmingCharacters(in: .punctuationCharacters.union(.symbols)).lowercased()
+        }
+        let added = spelling(proposed[insertion])
+        return TranscriptRevisionQuality.admitsPlainInsertion(proposed[insertion])
+            && !original.contains { spelling($0) == added }
     }
 
     // Throttling — more conservative than pass-2 since this is idle-only
@@ -687,7 +715,7 @@ public actor AudioContextualRefinementManager {
         if let input, let privacyFence, let authority = AudioTranscriptionQueries.automaticReviewAdmission {
             guard decision.status == .transcribed, decision.qualityFlags.isEmpty,
                   decision.audioVariant == .raw, decision.attempts == 1,
-                  Self.reliable(transcription, text: candidate, duration: decoded.duration) else {
+                  Self.reliableSavedFollowing(transcription, saved: saved, text: candidate, duration: decoded.duration) else {
                 return .keptExisting(reason: "uncertain_following", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
             }
             if confirmation == nil {

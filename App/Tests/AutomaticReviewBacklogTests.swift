@@ -143,6 +143,17 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         try await checkSavedFollowingContext(reading: Self.expanded, independent: Self.expanded)
     }
 
+    func testStandaloneContextPublishesInternalRepairDespiteOneDistantUnchangedWord() async throws {
+        // The last word stays verbatim in the saved, prompted and unprompted readings.
+        try await checkSavedFollowingContext(reading: Self.expanded, independent: Self.expanded,
+            independentScores: [6: 0.992, 11: 0.731])
+    }
+
+    func testStandaloneContextRetainsDraftWhenTheInsertedWordIsWeakOnConfirmation() async throws {
+        try await checkSavedFollowingContext(reading: Self.expanded, independent: Self.expanded,
+            independentScores: [6: 0.831], expectKept: true)
+    }
+
     func testStandaloneContextCannotKeepAnAdditionFromThePromptedReadAlone() async throws {
         try await checkSavedFollowingContext(reading: Self.expanded, independent: Self.original)
     }
@@ -211,6 +222,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     private func checkSavedFollowingContext(reading: String = AutomaticReviewBacklogTests.regression,
                                             independent: String? = nil, invalidFirst: Bool = false,
                                             replaceFile: Bool = false,
+                                            independentScores: [Int: Double] = [:], expectKept: Bool = false,
                                             issue: FollowingContextIssue? = nil) async throws {
         let initial = try await makeRecoveryReviewFixture(paired: false)
         let targetAge: TimeInterval = 36 * 3_600
@@ -330,7 +342,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             XCTAssertEqual(pending, retained, "The contextual result alone cannot settle a proposed change")
             let firstSearch = try await fixture.queries.searchTranscriptions(query: "invoices")
             XCTAssertEqual(firstSearch, [retained])
-            await fixture.model.returnConfidentReading(independent)
+            await fixture.model.returnConfidentReading(independent, scores: independentScores)
             if replaceFile {
                 // The registered bytes still agree, but the old file proof must expire.
                 try followingBytes.write(to: following.fileURL, options: .atomic)
@@ -348,7 +360,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             XCTAssertEqual(checked.map(\.prompt), Array(repeating: Optional(Self.neighbour), count: opportunities) + [nil])
             XCTAssertEqual(checked.map(\.pcm), Array(repeating: targetPCM, count: opportunities + 1))
             XCTAssertEqual(checked.map(\.automaticallyAdmitted), Array(repeating: true, count: opportunities + 1))
-            if independent == reading {
+            if independent == reading && !expectKept {
                 let revised = try await fixture.queries.searchTranscriptions(query: "invoices")
                 XCTAssertEqual(revised.map(\.text), [Self.expanded])
                 XCTAssertEqual(revised.map(\.transcriptionPass), [3])
@@ -2321,7 +2333,11 @@ private actor BacklogReviewTranscriber: TranscriptionProtocol {
     private(set) var calls: [Call] = []
     private var resultGate: AsyncStream<Void>?
     private var confirmedReading: String?
-    func returnConfidentReading(_ value: String) { confirmedReading = value }
+    private var scores: [Int: Double] = [:]
+    func returnConfidentReading(_ value: String, scores: [Int: Double] = [:]) {
+        confirmedReading = value
+        self.scores = scores
+    }
 
     init(text: String, governor: BackgroundProcessingGovernor) {
         self.text = text
@@ -2346,7 +2362,7 @@ private actor BacklogReviewTranscriber: TranscriptionProtocol {
         if let value = confirmedReading {
             let result = value.split(separator: " ").enumerated().map { index, token in
                 let start = Double(index) * 0.3
-                return TranscriptionWord(word: String(token), start: start, end: start + 0.24, confidence: 0.96)
+                return TranscriptionWord(word: String(token), start: start, end: start + 0.24, confidence: scores[index] ?? 0.96)
             }
             return .init(text: value, words: result, language: "en", duration: Double(data.count) / 32_000,
                          wordTimingCoverage: .complete)
