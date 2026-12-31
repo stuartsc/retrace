@@ -285,6 +285,7 @@ public enum AudioTranscriptionRetryPipeline {
         case .transcribed:
             return true
         case .needsReview:
+            guard !decision.qualityFlags.contains(AudioPreparationMetadata.speechWithCaption) else { return false }
             return isReadableShortLiveText(text, language: decision.transcription.language)
         case .probableSilence, .probableJunk, .languageUncertain, .pending, .decodeFailed,
              .refinementFailed, .refinementSkipped:

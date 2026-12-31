@@ -193,6 +193,49 @@ final class AudioTranscriptionCompletenessPolicyTests: XCTestCase {
         XCTAssertTrue(assessment.shouldRetryWithEnhancement)
     }
 
+    func testSpeechAroundSoundLabelsGetsALocalCheckWithoutBeingTreatedAsClean() {
+        let activity = AudioSpeechActivityPolicy.Evaluation(
+            shouldTranscribe: true, isProbablySilence: false, fullBatchRMS: 0.01,
+            activeWindowRMS: 0.012, activeDuration: 1.5
+        )
+        for text in [
+            "[music] I will send the minutes tomorrow. [music]",
+            "(door closes) Can you bring the blue book?",
+            "Please leave the parcel in the hall. [footsteps]",
+            "*keyboard clicks* We have three invoices to check. *cough*",
+            "[I will bring the box to the window]",
+            "(We sent Isabelle the final report.)",
+            "[music] Can you close the door? [music]",
+            "Yes. (music) Absolutely.",
+            "[music] Yes, please. [music]",
+            "No. [ringing]",
+            "[music] ありがとう。 [music]",
+            "(music) Хурал дууслаа. (music)"
+        ] {
+            let assessed = AudioTranscriptQualityPolicy.assess(text: text, language: "en", activity: activity)
+            XCTAssertEqual(assessed.status, .needsReview, text)
+            XCTAssertEqual(assessed.flags, ["speech_with_caption"], text)
+            XCTAssertTrue(assessed.shouldStoreText && assessed.shouldRetryWithEnhancement, text)
+            XCTAssertTrue(AudioTranscriptQualityPolicy.canReviewRetainedWords(text, flags: assessed.flags), text)
+        }
+        for text in [
+            "(music) (phone ringing)", "[doorbell ringing]", "[laughing]", "(footsteps)", "*typing*",
+            "[A firetruck is passing in the distance]", "[music] (phone ringing) [music]",
+            "(knocking at the door)", "[Click] [applause]", "[breathing heavily in the background]",
+            "[music] This is fine [door", "[music] The bell is ringing [music]",
+            "[music] Thanks for watching our latest show. [music]",
+            "[music] I said I said I said I said I said [music]", "[music] [I said yes] [music]",
+            "[music] This is the new report from [_BEG_] [music]"
+        ] {
+            let assessed = AudioTranscriptQualityPolicy.assess(text: text, language: "en", activity: activity)
+            XCTAssertEqual(assessed.status, .probableJunk, text)
+            XCTAssertFalse(AudioTranscriptQualityPolicy.canReviewRetainedWords(text, flags: assessed.flags), text)
+        }
+        XCTAssertFalse(AudioTranscriptQualityPolicy.canReviewRetainedWords(
+            "[music] We have three invoices to check [music]", flags: ["junk_pattern"]
+        ), "Never reinterpret a historical junk receipt as a fresh review handoff")
+    }
+
     func testCommonSoundEffectCaptionsAreStoredAsProbableJunkForManualReview() {
         let captions = [
             "(footsteps)",
@@ -582,6 +625,31 @@ final class AudioTranscriptionCompletenessPolicyTests: XCTestCase {
 
         let prompts = await service.initialPromptsSeen()
         XCTAssertEqual(prompts.first ?? nil, "trusted neighboring transcript")
+    }
+
+    func testMixedCaptionNeverSettlesAFirstPassOrOutranksAReadableReply() async throws {
+        for text in [
+            "[noise] Please check the document tomorrow morning.",
+            "We have to review the draft. [applause]",
+            "(We sent Isabelle the final report.)"
+        ] {
+            let mixed = Self.result(text)
+            let service = ScriptedTranscriptionService(results: [mixed, Self.result("Not approved.")])
+            try await service.initialize()
+            let audio = Self.pcmSine(duration: 1, sampleRate: 16_000, amplitude: 0.02)
+            let first = try await AudioTranscriptionRetryPipeline.transcribeBest(
+                audioData: audio, sampleRate: 16_000, channels: 1, transcriptionService: service,
+                wordLevel: false, initialPrompt: nil, profile: .liveFirstPass)
+            XCTAssertEqual(first.transcription.text, text)
+            XCTAssertEqual(first.attempts, 1)
+            XCTAssertEqual(first.status, .needsReview)
+            XCTAssertTrue(AudioTranscriptionRetryPipeline.needsDeferredFirstPassRepair(first))
+            let repaired = try await AudioTranscriptionRetryPipeline.transcribeBest(
+                audioData: audio, sampleRate: 16_000, channels: 1, transcriptionService: service,
+                wordLevel: false, initialPrompt: nil, profile: .deferredFirstPassRepair, retainedFirstPass: mixed)
+            XCTAssertEqual(repaired.transcription.text, "Not approved.")
+            XCTAssertEqual(repaired.attempts, 1)
+        }
     }
 
     func testLiveFirstPassKeepsCaptionForReviewAndLeavesEnhancementToRepair() async throws {

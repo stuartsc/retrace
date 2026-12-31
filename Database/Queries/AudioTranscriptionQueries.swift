@@ -758,7 +758,10 @@ public actor AudioTranscriptionQueries {
                 AudioTranscriptionQueries.completedShortReplyFlags.contains(rows.first?.qualityFlags ?? "")
         }
 
-        package var requiresRegisteredMedia: Bool { hasLiveWordOrigin || isUnmarkedShortReply }
+        package var requiresRegisteredMedia: Bool {
+            hasLiveWordOrigin || isUnmarkedShortReply ||
+                rows.contains { $0.transcriptionPass == 1 && AudioPreparationMetadata.hasMixedCaption($0.qualityFlags) }
+        }
 
         private var inputRows: [AudioTranscription] {
             if retainedDraftID != nil { return rows }
@@ -1928,6 +1931,14 @@ public actor AudioTranscriptionQueries {
                 if code == SQLITE_DONE { break }
                 guard code == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Audio batch snapshot unavailable") }
                 let row = Self.contextEntry(statement)
+                // Never disclose part of a mixed recording as a complete
+                // first reading, even if it also contains clean sentence rows.
+                if includeRetainedDraft && AudioPreparationMetadata.hasMixedCaption(row.qualityFlags) {
+                    // An empty response means the source is still arriving.
+                    // A finished local-only recording has nothing to poll.
+                    if row.transcriptStatus == "needs_repair" || row.transcriptStatus == "pending" { return [] }
+                    throw EvidenceUnavailableReason.notPermitted
+                }
                 if row.transcriptStatus == "needs_review", row.batchAudioPath == nil {
                     guard includeRetainedDraft, row.isRetainedCompanionDraft, let flags = row.qualityFlags,
                           sqlite3_column_bytes(statement, 2) == row.text.utf8.count,
@@ -3773,10 +3784,17 @@ public actor AudioTranscriptionQueries {
     public func getDistinctBatchPathsForRefinement(limit: Int = 10) throws -> [String] {
         let successorClocks = try RecoveryReviewSources.installed(db)
         let path = "COALESCE(audio_captures.batch_audio_path,audio_captures.audio_path)"
+        // An explicit mixed-speech receipt has already checked the cue
+        // boundary. The old substring veto still applies to unmarked rows.
+        let mixed = """
+            (transcript_status = 'needs_review' AND source IN ('microphone','system')
+              AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.speechWithCaption),') > 0
+              AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.firstPassRepairPending),') = 0)
+            """
         let sql = """
             SELECT DISTINCT \(path) FROM audio_captures
             WHERE transcription_pass = 1
-            AND ((batch_audio_path != '' AND transcript_status = 'transcribed')
+            AND ((batch_audio_path != '' AND (transcript_status = 'transcribed' OR \(mixed)))
                  OR (\(Self.retainedDraftSQL("audio_captures", successorClocks: successorClocks, localReview: true))
                      AND NOT EXISTS (SELECT 1 FROM audio_captures AS existing
                                      WHERE existing.batch_audio_path=audio_captures.audio_path AND existing.source!='word')))
@@ -3790,7 +3808,7 @@ public actor AudioTranscriptionQueries {
                 AND newer.transcription_pass > 1
             )
             AND NOT (
-                substr(ltrim(text), 1, 1) IN ('(', '[', '*')
+                NOT \(mixed) AND substr(ltrim(text), 1, 1) IN ('(', '[', '*')
                 AND substr(rtrim(text), -1) IN (')', ']', '*')
                 AND (
                     lower(text) LIKE '%footstep%'

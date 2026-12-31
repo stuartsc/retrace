@@ -300,6 +300,44 @@ final class AudioRepairPolicyTests: XCTestCase {
         XCTAssertEqual(candidatesAfterMark, [])
     }
 
+    func testMixedSpeechIsReviewableLocallyOnlyAfterRepairAndWithRegisteredMedia() async throws {
+        let queries = try await makeQueries()
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_mixed.m4a"
+        let flags = "speech_with_caption,variant:raw,language_hint:en,attempts:1,"
+        let raw = try await seedRetainedDraft(queries, path: path, start: time,
+            flag: flags + AudioPreparationMetadata.firstPassRepairPending, status: "needs_repair")
+        try await executeAudioFixture("UPDATE audio_captures SET text='[I will bring the letter to Isabelle]' WHERE id=\(raw)")
+        let premature = try await queries.getDistinctBatchPathsForRefinement()
+        XCTAssertTrue(premature.isEmpty)
+        try await executeAudioFixture("""
+            UPDATE audio_captures SET transcript_status='needs_review',
+                quality_flags='\(flags)\(AudioPreparationMetadata.retainedLocalDraft)' WHERE id=\(raw)
+            """)
+        let other = "audio/batch_1800000020000_microphone_linked.m4a"
+        _ = try await queries.insertTranscription(sessionID: nil,
+            text: "(door closes) I have the letter.", startTime: time.addingTimeInterval(20),
+            endTime: time.addingTimeInterval(22), source: .microphone, confidence: 0.8, words: [],
+            audioPath: other, batchAudioPath: other, transcriptStatus: "needs_review",
+            detectedLanguage: "en", qualityFlags: "speech_with_caption,variant:raw,language_hint:en,attempts:2")
+        let manual = try await queries.getDistinctBatchPathsForRefinement()
+        XCTAssertEqual(Set(manual), [path, other])
+        for target in [path, other] {
+            let input = try await queries.automaticRecordingForRefinement(batchAudioPath: target, inputPass: 1)
+            let recording = try XCTUnwrap(input)
+            XCTAssertTrue(recording.requiresRegisteredMedia)
+            do {
+                _ = try await queries.getCompanionFirstPassEntries(batchAudioPath: target)
+                XCTFail("An explicitly local reading must retire its companion candidate")
+            } catch EvidenceUnavailableReason.notPermitted {}
+            let written = try await queries.markWordingReviewed(
+                batchAudioPath: target, expected: recording, mediaIsCurrent: { true })
+            XCTAssertTrue(written)
+        }
+        let completed = try await queries.getDistinctBatchPathsForRefinement()
+        XCTAssertTrue(completed.isEmpty)
+    }
+
     func testRefinementCandidatesExcludeNoiseAndReviewRows() async throws {
         let queries = try await makeQueries()
         let start = Date(timeIntervalSince1970: 72_000)

@@ -1,4 +1,5 @@
 import Foundation
+import Shared
 
 public enum AudioTranscriptStatus: String, Sendable, Equatable {
     case pending
@@ -82,7 +83,8 @@ public enum AudioTranscriptQualityPolicy {
             )
         }
 
-        if isLikelyWhisperJunk(normalizedText) {
+        let pattern = whisperPattern(normalizedText)
+        if pattern == .junk {
             flags.append("junk_pattern")
             return AudioTranscriptQualityAssessment(
                 status: .probableJunk,
@@ -99,6 +101,13 @@ public enum AudioTranscriptQualityPolicy {
                 flags: flags,
                 shouldStoreText: true,
                 shouldRetryWithEnhancement: true
+            )
+        }
+
+        if pattern == .speechWithCaption {
+            return AudioTranscriptQualityAssessment(
+                status: .needsReview, flags: [AudioPreparationMetadata.speechWithCaption],
+                shouldStoreText: true, shouldRetryWithEnhancement: true
             )
         }
 
@@ -168,10 +177,12 @@ public enum AudioTranscriptQualityPolicy {
     }
 
     static func canReviewRetainedWords(_ words: String, flags: [String]) -> Bool {
-        canReviewRetainedFlags(flags) && !isLikelyWhisperJunk(words) && !isLikelyPhoneticVocalizationArtifact(words)
+        canReviewRetainedFlags(flags) && whisperPattern(words) != .junk && !isLikelyPhoneticVocalizationArtifact(words)
     }
 
-    private static func isLikelyWhisperJunk(_ text: String) -> Bool {
+    private enum WhisperPattern { case ordinary, speechWithCaption, junk }
+
+    private static func whisperPattern(_ text: String) -> WhisperPattern {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: ".,!?;:"))
         let lower = trimmed.lowercased()
@@ -193,15 +204,16 @@ public enum AudioTranscriptQualityPolicy {
             "so i'm going to go ahead and"
         ]
         if knownSubstrings.contains(where: { lower.contains($0) }) {
-            return true
+            return .junk
         }
 
-        if isLikelyNonSpeechCaption(lower) {
-            return true
+        let mixed = containsSpeechBesideCaption(lower)
+        if !mixed && isLikelyNonSpeechCaption(lower) {
+            return .junk
         }
 
         let words = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard words.count >= 4 else { return false }
+        guard words.count >= 4 else { return mixed ? .speechWithCaption : .ordinary }
 
         for phraseLength in 2...min(4, words.count / 2) {
             var phraseCounts: [String: Int] = [:]
@@ -210,7 +222,7 @@ public enum AudioTranscriptQualityPolicy {
                 phraseCounts[phrase, default: 0] += 1
             }
             if let maxCount = phraseCounts.values.max(), maxCount > 3 {
-                return true
+                return .junk
             }
         }
 
@@ -219,10 +231,52 @@ public enum AudioTranscriptQualityPolicy {
             wordCounts[word.lowercased(), default: 0] += 1
         }
         if let maxCount = wordCounts.values.max(), Double(maxCount) / Double(words.count) > 0.5 {
-            return true
+            return .junk
         }
 
-        return false
+        return mixed ? .speechWithCaption : .ordinary
+    }
+
+    /// Never strip material from a saved reading. An isolated sound may be
+    /// junk, but an entire sentence beside it warrants another local listen.
+    /// Misleading detector substrings (ring in bring, bell in Isabelle) can
+    /// also occur inside a single quoted sentence.
+    private static func containsSpeechBesideCaption(_ lower: String) -> Bool {
+        guard lower.utf8.count <= 2048, lower.contains(where: { "([*".contains($0) }) else { return false }
+        let pairs: [Character: Character] = ["(": ")", "[": "]", "*": "*"]
+        var remaining = lower[...]
+        var outside = ""
+        var labels = 0
+        while let marker = remaining.firstIndex(where: { "()[]*".contains($0) }) {
+            guard let end = pairs[remaining[marker]], labels < 4 else { return false }
+            outside += remaining[..<marker] + " "
+            let body = remaining[remaining.index(after: marker)...]
+            guard let close = body.firstIndex(where: { "()[]*".contains($0) }), body[close] == end else { return false }
+            let label = body[..<close].trimmingCharacters(in: .whitespacesAndNewlines)
+            remaining = body[body.index(after: close)...]
+            if labels == 0 && marker == lower.startIndex && remaining.isEmpty {
+                guard isLikelyNonSpeechCaption(lower) else { return false }
+                return isDirectSpeech(label)
+            }
+            guard !label.isEmpty, label.utf8.count <= 80, !label.contains("_"),
+                  !isDirectSpeech(label), isLikelyNonSpeechCaption("[" + label + "]") else { return false }
+            labels += 1
+        }
+        outside += remaining
+        // The speech is outside a balanced cue. A short reply or a string
+        // without spaces (e.g. Japanese) can be the whole useful part.
+        guard labels > 0, outside.contains(where: { $0.isLetter || $0.isNumber }) else { return false }
+        if isDirectSpeech(outside) { return true }
+        let words = outside.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        return !words.contains { TranscriptDisplayText.standaloneSoundCues.contains(String($0)) }
+    }
+
+    /// Inside a wrapper, be much stricter. A description like "a firetruck
+    /// in the distance" does not establish that anyone spoke.
+    private static func isDirectSpeech(_ text: String) -> Bool {
+        let words = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        let subjects: Set<Substring> = ["i", "we", "he", "she", "they", "you", "me", "our", "my", "please"]
+        return words.count >= 3 && words.contains(where: subjects.contains)
     }
 
     private static func isLikelyPhoneticVocalizationArtifact(_ text: String) -> Bool {

@@ -110,6 +110,48 @@ final class CompanionDeliveryRecoveryTests: XCTestCase {
         try await service.close(); try await resumed.close(); try await fixture.close()
     }
 
+    func testLocalMixedRecordingCannotPublishACleanSiblingOrCycleInPendingForever() async throws {
+        let fixture = try await Fixture.make()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let path = fixture.root.appendingPathComponent("context.db").path
+        func makeMarkers() -> TimelineMarkerService {
+            TimelineMarkerService(factory: { ContextDatabase(databasePath: path, nativeStoreID: fixture.native) })
+        }
+        let markers = makeMarkers()
+        _ = try await markers.setCompanionEnrollment(enabled: true)
+        _ = try await markers.registerAudioManifest(fixture.manifest)
+        let first = fixture.manifest.sourceRanges[0].source.approximateOrigin
+        func reconcile(_ store: TimelineMarkerService) async throws {
+            try await CompanionBatchReconciler.run(markers: store, readFirstPass: { manifest in
+                try await fixture.audio.getCompanionFirstPassEntries(batchAudioPath: manifest.relativePath)
+            }, publish: { _,_ in
+                XCTFail("No part of the local recording may be sent")
+                throw CompanionError.invalidPayload
+            }, checkAdmission: {}, terminalSourceFailure: CompanionController.isTerminalSourceFailure)
+        }
+        try await reconcile(markers)
+        let later = Date().addingTimeInterval(3_600)
+        let waiting = try await markers.companionBatchCandidates(now: later, limit: 8)
+        XCTAssertEqual(waiting.count, 1, "Actual missing input stays pending")
+        _ = try await fixture.insertRows()
+        _ = try await fixture.audio.insertTranscription(sessionID: nil, text: "[music] No thanks. [music]",
+            startTime: first.addingTimeInterval(2), endTime: first.addingTimeInterval(3), source: .microphone,
+            confidence: nil, words: [], audioPath: fixture.manifest.relativePath,
+            batchAudioPath: fixture.manifest.relativePath, transcriptStatus: "needs_review",
+            qualityFlags: "speech_with_caption,variant:raw,language_hint:en,attempts:2")
+        try await makeDue(markers, manifest: fixture.manifest)
+        try await reconcile(markers)
+        try await markers.close()
+        let resumed = makeMarkers()
+        _ = try await resumed.setCompanionEnrollment(enabled: true)
+        let due = try await resumed.companionBatchCandidates(now: later, limit: 8)
+        XCTAssertTrue(due.isEmpty, "A settled local-only row cannot change on another poll")
+        let originals = try await fixture.audio.getContextBatchEntries(batchAudioPath: fixture.manifest.relativePath)
+        XCTAssertEqual(originals.count, 2, "Retire the companion task only, never either local row")
+        try await resumed.close()
+        try await fixture.close()
+    }
+
     func testRetainedWindowedDraftPublishesOneSpeakerQualityJobAcrossRecovery() async throws {
         enum PublicationInterruption: Error { case receiptLost }
 

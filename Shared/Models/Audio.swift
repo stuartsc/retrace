@@ -70,6 +70,12 @@ public enum AudioPreparationMetadata {
     public static let verifiedBlank = "verified_original_blank_v1"
     public static let lowEnergyPending = "pending_low_energy_v1"
     public static let firstPassRepairPending = "first_pass_repair_pending_v1"
+    /// The original contains a caption alongside possible speech. It can
+    /// be rechecked locally but cannot authorise a name, prompt or command.
+    package static let speechWithCaption = "speech_with_caption"
+    package static func hasMixedCaption(_ flags: String?) -> Bool {
+        flags?.split(separator: ",").contains(Substring(speechWithCaption)) == true
+    }
     /// The decoder produced words and a completed repair kept that recording's
     /// original wording. This does not say a quality comparison has occurred.
     public static let retainedLocalDraft = "retained_local_draft_v1"

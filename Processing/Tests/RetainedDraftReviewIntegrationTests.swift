@@ -78,6 +78,10 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         try await checkReviews(localDraft: true)
     }
 
+    func testMixedSoundAndSpeechKeepsTheOriginalThroughContradictoryLaterPasses() async throws {
+        try await checkLegacyShortResponse(agrees: false, timed: true, mixed: true)
+    }
+
     func testLegacyShortResponseRequiresVerifiedAudioForBothReviews() async throws {
         try await checkLegacyShortResponse(agrees: false, timed: true)
     }
@@ -112,13 +116,13 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         try await checkLegacyShortResponse(agrees: true, timed: false)
     }
 
-    private func checkLegacyShortResponse(agrees: Bool, timed: Bool) async throws {
+    private func checkLegacyShortResponse(agrees: Bool, timed: Bool, mixed: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("legacy-short-response-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let database = DatabaseManager(databasePath: root.appendingPathComponent("private.sqlite").path)
         do {
-            try await exerciseLegacyShortResponse(database: database, root: root, agrees: agrees, timed: timed)
+            try await exerciseLegacyShortResponse(database: database, root: root, agrees: agrees, timed: timed, mixed: mixed)
             try await database.close()
         } catch {
             try? await database.close()
@@ -126,7 +130,7 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         }
     }
 
-    private func exerciseLegacyShortResponse(database: DatabaseManager, root: URL, agrees: Bool, timed: Bool) async throws {
+    private func exerciseLegacyShortResponse(database: DatabaseManager, root: URL, agrees: Bool, timed: Bool, mixed: Bool) async throws {
         try await database.initialize()
         let connection = await database.getConnection()
         let db = try XCTUnwrap(connection)
@@ -135,10 +139,12 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let end = start.addingTimeInterval(3)
         let source: AudioSource = .microphone
-        let original = "No thanks."
+        let original = mixed ? "[music] I did not approve it. [music]" : "No thanks."
         let contradiction = "Yes, please approve the Brisbane proposal."
         let neighbour = "The committee discussed the new shipping contract."
-        let flags = "short_text,variant:raw,language_hint:en,attempts:1"
+        let flags = mixed
+            ? "speech_with_caption,variant:raw,language_hint:en,attempts:1," + AudioPreparationMetadata.retainedLocalDraft
+            : "short_text,variant:raw,language_hint:en,attempts:1"
         let frameCount = 48_000
         let saved = try await writer.writeFullBatch(audioData: Self.signal(frames: frameCount, frequency: 0.09),
             timestamp: start, source: source)
@@ -148,7 +154,7 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         let decoded = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: Int64(frameCount))
         let rawID = try await queries.insertRawBatch(startTime: start, endTime: end, source: source,
             audioPath: path, audioSize: saved.fileSize)
-        // Build 2612.29.1 wrote this terminal row before the retained-local-draft marker existed.
+        // The legacy short answer predates a handoff marker. A newer mixed draft requires one.
         try await queries.updateBatchOutcome(id: rawID, text: original, transcriptStatus: "needs_review",
             detectedLanguage: "en", audioVariant: "raw", qualityFlags: flags)
         let pinned = try SQLiteConnection(db: db).execute(sql: """
@@ -168,7 +174,7 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
             return (manifest, try Data(contentsOf: file))
         }
         let missing = AudioRefinementMediaReader(authorizeLegacy: { _ in
-            XCTFail("An unmarked short response must not receive legacy media access")
+            XCTFail("These drafts require the registered source")
         }) { _, _ in
             throw AudioRefinementMediaError.missingManifest(NativeMutationFence())
         }

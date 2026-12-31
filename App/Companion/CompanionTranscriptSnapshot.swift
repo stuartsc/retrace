@@ -11,6 +11,7 @@ public enum CompanionTranscriptSnapshot {
               let path = rows.first.flatMap(firstPassMediaPath), !path.isEmpty, path.utf8.count <= 1024,
               !path.contains("\0"), rows.allSatisfy({ row in
                   source.isNativeCaptureTrack && row.source == source && row.transcriptionPass == 1 && firstPassMediaPath(row) == path &&
+                  !AudioPreparationMetadata.hasMixedCaption(row.qualityFlags) &&
                   (["transcribed", "needs_repair"].contains(row.transcriptStatus) ||
                       (rows.count == 1 && row.isRetainedCompanionDraft))
               }) else { throw CompanionError.invalidPayload }
@@ -42,7 +43,8 @@ public enum CompanionTranscriptSnapshot {
     /// Search can return rows that are still waiting for local repair.
     /// Their state is normal and must not abort a neighbour's context proof.
     static func permitsContextReference(_ row: AudioTranscription) -> Bool {
-        row.transcriptStatus == "transcribed" || isNativeDraft(row)
+        !AudioPreparationMetadata.hasMixedCaption(row.qualityFlags) &&
+            (row.transcriptStatus == "transcribed" || isNativeDraft(row))
     }
     public static func reference(for row: AudioTranscription, nativeStoreID: UUID) throws -> V23TranscriptReference {
         guard permitsContextReference(row) else { throw CompanionError.invalidPayload }

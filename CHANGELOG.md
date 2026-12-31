@@ -1,8 +1,16 @@
 # Updates and changelog
 
-Last updated 30 December 2026.
+Last updated 31 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Unreleased · 31 December 2026
+
+- Keep Live moving when a newer fragment overtakes a slow preview. Preserve the opening words and the original recording. Check repeated phrases against the shared audio before hiding them.
+- Look back up to a week for missed speech, including short replies, while keeping recent words and the oldest waiting audio moving. Interrupting a check before recognition starts leaves its place available. Avoid repeatedly loading a slow model during short pauses in activity.
+- Show a completed comparison even when the original words win. Distinguish unchecked recordings, disputed wording and unavailable audio. Keep a failure visible until a check succeeds.
+- Protect speech alongside bracketed sounds from being dismissed as noise. Check flagged drafts against the registered audio on this Mac and keep them out of companion delivery. One unavailable hint no longer prevents a different eligible recording from supplying earlier context.
+- See the [transcription journal](docs/transcription-handoff-20261229.md) for replay results, packaging and the separate CPU experiment. These changes still need signed installation and observation in normal use.
 
 ## Unreleased · 30 December 2026
 
