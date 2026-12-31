@@ -105,6 +105,110 @@ an explicit `RETRACE_WHISPER_WORD_TEST_MODEL_PATH`. The tests use authored audio
 cover English/automatic-language cancellation and reuse, and verify timed-word
 coverage. A suite that skips these tests is not native cancellation acceptance.
 
+## CPU review encoder reuse trial
+
+This lab trial reuses the language-detection encoder result for the first
+decode window of the same automatic CPU review. The application gate is
+`localAudioReviewEncoderReuseTrialEnabled`, off by default. The trial also
+requires scheduler admission, timed words, automatic language selection and
+the private entry point in the same loaded Whisper image. Keep the installed
+app and the checkout's vendored libraries untouched. Run with two distinct
+authored speech clips of at least one second each, as headerless signed
+16-bit little-endian mono PCM at 16 kHz, and a local multilingual model.
+
+From the Retrace root, set `upstream_path` to an isolated Whisper source
+checkout at `4979e04f5dcaccb36057e059bbaed8a2f5288315`. Set `model_path`,
+`fixture_a` and `fixture_b` to absolute local paths. Use a clean upstream
+checkout, then run the following in a shell that stops on errors.
+
+```sh
+vendor_path="$PWD/Vendors/whisper"
+trial_path=$(mktemp -d "${TMPDIR:-/tmp}/retrace-review.XXXXXX")
+stock_path="$trial_path/stock"
+build_path="$trial_path/review"
+mkdir "$stock_path" "$build_path"
+cp "$vendor_path/lib"/lib*.dylib "$stock_path/"
+cp "$stock_path"/libggml*.dylib "$build_path/"
+
+(
+  cd "$upstream_path"
+  test "$(git rev-parse HEAD)" = 4979e04f5dcaccb36057e059bbaed8a2f5288315
+  for patch in v1.8.2-cancellable-cpu-graphs.patch v1.8.2-reuse-review-encoder.patch; do
+    git apply --check "$vendor_path/patches/$patch"
+    git apply "$vendor_path/patches/$patch"
+  done
+  xcrun clang++ -std=c++17 -arch arm64 -mmacosx-version-min=13.0 -fPIC -O3 -DNDEBUG \
+    -DGGML_SHARED -DGGML_USE_CPU -DGGML_USE_ACCELERATE -DGGML_USE_BLAS -DGGML_USE_METAL \
+    -DWHISPER_VERSION='"1.8.2"' -DWHISPER_SHARED -DWHISPER_BUILD \
+    -Iinclude -Isrc -Iggml/include src/whisper.cpp -dynamiclib \
+    -install_name @rpath/libwhisper.1.dylib -compatibility_version 1.0.0 \
+    -current_version 1.8.2 -L"$build_path" -lggml -lggml-cpu -lggml-blas \
+    -lggml-metal -lggml-base -Wl,-rpath,@loader_path -o "$build_path/libwhisper.1.dylib"
+)
+ln -s libwhisper.1.dylib "$build_path/libwhisper.dylib"
+codesign --force --sign - --timestamp=none "$build_path/libwhisper.1.dylib"
+codesign --verify --strict "$build_path/libwhisper.1.dylib"
+
+probe="$vendor_path/tests/automatic-review-parity.cpp"
+xcrun clang++ -std=c++17 -arch arm64 -O2 -DRETRACE_STOCK_ONLY -I"$vendor_path/include" \
+  "$probe" -L"$stock_path" -lwhisper "-Wl,-rpath,$stock_path" -o "$trial_path/hashA-stock"
+xcrun clang++ -std=c++17 -arch arm64 -O2 -I"$vendor_path/include" \
+  "$probe" -L"$build_path" -lwhisper "-Wl,-rpath,$build_path" -o "$trial_path/hashA-review"
+
+otool -L "$trial_path/hashA-stock" "$trial_path/hashA-review" "$build_path/libwhisper.1.dylib"
+otool -l "$trial_path/hashA-stock" "$trial_path/hashA-review" "$build_path/libwhisper.1.dylib" |
+  grep -A2 LC_RPATH
+nm -gU "$stock_path/libwhisper.1.dylib" "$build_path/libwhisper.1.dylib" |
+  grep -E 'dylib:|_retrace_whisper_full_review$'
+```
+
+Check that each probe links `@rpath/libwhisper.1.dylib`, with its own private
+library directory as the runpath. The candidate library should use
+`@loader_path`, link the retained ggml names and be the only library exporting
+`retrace_whisper_full_review`. The existing Metal repair travels with the
+copied ggml payload.
+
+```sh
+"$trial_path/hashA-stock" --fingerprints --threads 1 "$model_path" "$fixture_a" "$fixture_b" \
+  > "$trial_path/stock.sha"
+"$trial_path/hashA-review" --fingerprints --threads 1 "$model_path" "$fixture_a" "$fixture_b" \
+  > "$trial_path/review.sha"
+diff -u "$trial_path/stock.sha" "$trial_path/review.sha"
+"$trial_path/hashA-review" --threads 1 "$model_path" "$fixture_a" "$fixture_b"
+```
+
+The first comparison checks exact public results across the two binaries.
+The second checks encoder counts and elapsed and process CPU time under the
+same candidate library, including cancellation, retries and a second decode
+window. On an eligible single-window review, expect two encoder runs on the
+stock entry and one on the trial entry.
+
+Run the application-side checks in a separate private copy of the committed
+Retrace source. Run once with its original vendored libraries and once with
+the candidate copied over the three Whisper aliases inside that private
+copy. Use different SwiftPM scratch paths and `otool -l` on each test binary
+to confirm that the vendored Whisper runpath resolves inside the private copy.
+
+```sh
+mkdir "$trial_path/retrace"
+git archive 8b98584 | tar -xf - -C "$trial_path/retrace"
+(
+  cd "$trial_path/retrace"
+  export RETRACE_TEST_DISABLE_FILE_LOGGING=1 RETRACE_WHISPER_WORD_TEST_MODEL_PATH="$model_path"
+  RETRACE_EXPECT_REVIEW_ENCODER_REUSE=0 swift test --scratch-path "$trial_path/swift-stock" \
+    --filter 'WhisperModelResidencyTests/testAutomaticReviewEncoderReuseTrial'
+  for alias in libwhisper.dylib libwhisper.1.dylib libwhisper.1.8.2.dylib; do
+    cp "$build_path/libwhisper.1.dylib" "Vendors/whisper/lib/$alias"
+  done
+  RETRACE_EXPECT_REVIEW_ENCODER_REUSE=1 swift test --scratch-path "$trial_path/swift-review" \
+    --filter 'WhisperModelResidencyTests/testAutomaticReviewEncoderReuseTrial'
+)
+```
+
+Both tests should execute with the bundled authored WAV. They check default
+and opt-in routing, manual and explicit-language fallback, expired admission,
+cancellation after submission and successful reuse of the model after a retry.
+
 ## License
 
 The upstream MIT license is retained in [LICENSE](LICENSE) and must accompany
