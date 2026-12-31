@@ -1764,28 +1764,34 @@ public actor AppCoordinator {
                 await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(authority.admission) {
                     await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(authority.route == .recoveryOnly) {
                         await priority.runTurn(recentOnly: recentOnly) { lane in
-                            let target = await authority.earlier?.take(lane)
-                            return await AudioTranscriptionQueries.$earlierReview.withValue(target) {
+                            let offer = await authority.earlier?.offer(lane)
+                            guard !permit.cancellation.isCancelled, !Task.isCancelled else { return false }
+                            return await AudioTranscriptionQueries.$earlierReview.withValue(offer?.target) {
                                 let bounds = lane.bounds(recentSince: recentSince)
                                 let fresh = bounds.before == nil
-                                let attempted: Bool
+                                let dispatch: AutomaticReviewDispatch
                                 let committed: Bool
                                 switch lane {
                                 case .recentQuality, .missedQuality, .historicalQuality:
                                     let result = await quality.processAllPendingRefinements(maxBatches: 1,
                                         recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
-                                    attempted = result.attemptedCount > 0
+                                    dispatch = result.automaticDispatch
                                     committed = result.refinedCount > 0 || result.keptCount > 0
                                 case .recentContext, .missedContext, .historicalContext:
                                     let lowPowerGrant = await governor.idleLowPowerContextPermitID(permit)
                                     let result = await context.processAllPendingRefinements(maxBatches: 1,
                                         recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
                                         idleLowPowerPermitID: lowPowerGrant)
-                                    attempted = result.attemptedCount > 0
+                                    dispatch = result.automaticDispatch
                                     committed = result.refinedCount > 0 || result.keptCount > 0
                                 }
+                                let submitted = dispatch == .submitted
+                                let interrupted = dispatch == .interrupted || permit.cancellation.isCancelled || Task.isCancelled
+                                if let offer, submitted || !interrupted {
+                                    await authority.earlier?.finish(offer)
+                                }
                                 if committed && bounds.since != nil { await governor.noteRecentReviewCommitted(permit) }
-                                return attempted
+                                return submitted
                             }
                         }
                     }

@@ -176,8 +176,9 @@ enum LocalAudioRefinementDecode {
     }
 
     static func run(_ audio: AudioFileDecoder.DecodedAudio, service: any TranscriptionProtocol,
-                    prompt: String?) async throws -> AudioTranscriptionDecision {
+                    prompt: String?, dispatch: inout AutomaticReviewDispatch) async throws -> AudioTranscriptionDecision {
         try BackgroundProcessingContext.checkCancellation()
+        dispatch = .submitted
         let result = try await service.transcribeWithTimestamps(audio.data, wordLevel: true,
                                                                 initialPrompt: prompt, languageHint: nil)
         try BackgroundProcessingContext.checkCancellation()
@@ -551,6 +552,14 @@ enum AudioRefinementPhase: String {
     case commit
 }
 
+/// A selected row incurs database work, but only a model request spends
+/// a turn in the six-lane recording rotation.
+public enum AutomaticReviewDispatch: Sendable, Equatable {
+    case noRequest
+    case interrupted
+    case submitted
+}
+
 /// One scheduled lane may look past two unusable candidates, never past a
 /// model call. The extra data reads share the original selection deadline.
 struct RefinementScreening {
@@ -667,26 +676,38 @@ public struct AudioReviewPriority: Sendable {
     public var owesHistoricalTurn: Bool { recentAttempts == 3 }
 
     public mutating func runTurn(recentOnly: Bool = false, attempt: @Sendable (Lane) async -> Bool) async {
+        // Looking for work can be interrupted at any await. Keep the
+        // reservation until a worker actually starts, even if the grant
+        // is revoked during the search. A started attempt counts once.
+        var next = self
+        if await next.serveTurn(recentOnly: recentOnly, attempt: attempt) {
+            self = next
+        }
+    }
+
+    private mutating func serveTurn(recentOnly: Bool, attempt: @Sendable (Lane) async -> Bool) async -> Bool {
         let historyDue = owesHistoricalTurn
         if !historyDue, await tryRecent(attempt) {
             recentAttempts += 1
-            return
+            return true
         }
-        guard !recentOnly, !BackgroundProcessingContext.isCancelled else { return }
+        guard !recentOnly, !BackgroundProcessingContext.isCancelled else { return false }
 
         recentAttempts = 0
         offeredRecentContext = false
         let historical: [Lane] = historicalContextFirst
             ? [.historicalContext, .historicalQuality] : [.historicalQuality, .historicalContext]
         for lane in historical {
-            guard !BackgroundProcessingContext.isCancelled else { return }
+            guard !BackgroundProcessingContext.isCancelled else { return false }
             if await attempt(lane) {
                 historicalContextFirst = lane == .historicalQuality
-                return
+                return true
             }
         }
 
-        if historyDue, await tryRecent(attempt) { recentAttempts = 1 }
+        guard historyDue, await tryRecent(attempt) else { return false }
+        recentAttempts = 1
+        return true
     }
 
     private mutating func tryRecent(_ attempt: @Sendable (Lane) async -> Bool) async -> Bool {
@@ -791,6 +812,7 @@ public actor AudioRefinementManager {
         public let skippedCount: Int
         public let failedCount: Int
         public let totalSentences: Int
+        public internal(set) var automaticDispatch: AutomaticReviewDispatch = .noRequest
     }
 
     public init(
@@ -837,6 +859,7 @@ public actor AudioRefinementManager {
         var batchesInCycle = 0
         var attemptedBatchPaths = Set<String>()
         var screening = RefinementScreening()
+        var dispatch = AutomaticReviewDispatch.noRequest
         var attemptedBatches: Int { screening.attempts }
 
         processingLoop: while !Task.isCancelled {
@@ -854,7 +877,7 @@ public actor AudioRefinementManager {
 
             // Only a supplementary read shares the remainder of the selection
             // budget. A timeout there must not cool down an untouched recording.
-            let retryPoint = screening.isExtraAutomaticLookup ? automaticProgress : nil
+            let retryPoint = scope != nil ? automaticProgress : nil
             let batchPaths: [String]
             var automaticCandidate: AutomaticRefinementProgression.Candidate? = nil
             do {
@@ -905,7 +928,13 @@ public actor AudioRefinementManager {
                 var retryUnattempted = false
                 // Release the turn even when a read or inference is interrupted.
                 defer {
-                    if retryUnattempted, let retryPoint {
+                    if let retryPoint, dispatch != .submitted,
+                       BackgroundProcessingContext.isCancelled || dispatch == .interrupted {
+                        // A cancelled lookup consumed no speech. Keep the
+                        // original cursor and avoid a media-failure cooldown.
+                        automaticProgress = retryPoint
+                        dispatch = .interrupted
+                    } else if retryUnattempted, screening.isExtraAutomaticLookup, let retryPoint {
                         automaticProgress = retryPoint
                         screening.skipBeforeInference()
                     } else if let automaticCandidate {
@@ -951,7 +980,7 @@ public actor AudioRefinementManager {
                 let fileURL = storageRoot.appendingPathComponent(batchPath)
                 let version = SavedAACVersion(fileURL)
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
-                let result = await processSingleBatch(batchPath, recording: recording, fileURL: fileURL,
+                let result = await processSingleBatch(batchPath, recording: recording, dispatch: &dispatch, fileURL: fileURL,
                     fileVersion: version, privacyFence: privacyFence, scoped: scope != nil)
                 if case .failed = result {
                     Log.error("[AudioRefinement] \(result.diagnostic)", category: .processing)
@@ -1029,7 +1058,8 @@ public actor AudioRefinementManager {
             keptCount: totalKept,
             skippedCount: totalSkipped,
             failedCount: totalFailed,
-            totalSentences: totalSentences
+            totalSentences: totalSentences,
+            automaticDispatch: dispatch
         )
     }
 
@@ -1040,7 +1070,7 @@ public actor AudioRefinementManager {
     // MARK: - Private
 
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
-                                    fileURL: URL, fileVersion: SavedAACVersion?,
+                                    dispatch: inout AutomaticReviewDispatch, fileURL: URL, fileVersion: SavedAACVersion?,
                                     privacyFence: NativeMutationFence?, scoped: Bool) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Resolve batch audio path
@@ -1085,7 +1115,8 @@ public actor AudioRefinementManager {
             try privacyFence?.withAdmission {}
             try legacyFence?.withAdmission {}
             if scoped {
-                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService, prompt: nil)
+                decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService,
+                                                               prompt: nil, dispatch: &dispatch)
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
                     audioData: decoded.data, sampleRate: decoded.sampleRate, channels: 1,

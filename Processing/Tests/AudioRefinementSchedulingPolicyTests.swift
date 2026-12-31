@@ -256,6 +256,115 @@ final class AudioRefinementSchedulingPolicyTests: XCTestCase {
         let turns = await probe.turns
         XCTAssertEqual(turns, [.recentQuality])
     }
+
+    func testRevocationBeforeStartingWorkPreservesEachOwedLane() async {
+        let owedTurns: [(chargedAttempts: Int, lane: AudioReviewPriority.Lane)] = [
+            (2, .recentContext),
+            (3, .historicalQuality),
+            (9, .missedQuality),
+            (33, .missedContext)
+        ]
+        for (chargedAttempts, lane) in owedTurns {
+            var policy = AudioReviewPriority()
+            for _ in 0..<chargedAttempts { await policy.runTurn { _ in true } }
+
+            let revokedPermit = BackgroundProcessingPermit(threadCount: 1)
+            let revoked = ReviewTurnProbe(eligible: [])
+            await BackgroundProcessingContext.$permit.withValue(revokedPermit) {
+                await policy.runTurn { offeredLane in
+                    revokedPermit.cancellation.cancel()
+                    return await revoked.attempt(offeredLane)
+                }
+            }
+            let revokedTurns = await revoked.turns
+            XCTAssertEqual(revokedTurns, [lane], "Expected the owed lane after \(chargedAttempts) attempts")
+
+            let retryPermit = BackgroundProcessingPermit(threadCount: 1)
+            let retry = ReviewTurnProbe()
+            await BackgroundProcessingContext.$permit.withValue(retryPermit) {
+                await policy.runTurn { await retry.attempt($0) }
+            }
+            let retryTurns = await retry.turns
+            XCTAssertEqual(retryTurns, [lane], "Revocation forfeited the lane after \(chargedAttempts) attempts")
+        }
+    }
+
+    func testAlreadyRevokedPermitPreservesReservedMissedReview() async {
+        var policy = AudioReviewPriority()
+        for _ in 0..<9 { await policy.runTurn { _ in true } }
+
+        let revokedPermit = BackgroundProcessingPermit(threadCount: 1)
+        revokedPermit.cancellation.cancel()
+        let revoked = ReviewTurnProbe()
+        await BackgroundProcessingContext.$permit.withValue(revokedPermit) {
+            await policy.runTurn { await revoked.attempt($0) }
+        }
+        let revokedTurns = await revoked.turns
+        XCTAssertTrue(revokedTurns.isEmpty)
+
+        let retryPermit = BackgroundProcessingPermit(threadCount: 1)
+        let retry = ReviewTurnProbe()
+        await BackgroundProcessingContext.$permit.withValue(retryPermit) {
+            await policy.runTurn { await retry.attempt($0) }
+        }
+        let retryTurns = await retry.turns
+        XCTAssertEqual(retryTurns, [.missedQuality])
+    }
+
+    func testRevocationDuringHistoricalFallbackPreservesOwedHistory() async {
+        var policy = AudioReviewPriority()
+        for _ in 0..<3 { await policy.runTurn { _ in true } }
+
+        let revokedPermit = BackgroundProcessingPermit(threadCount: 1)
+        let revoked = ReviewTurnProbe(eligible: [])
+        await BackgroundProcessingContext.$permit.withValue(revokedPermit) {
+            await policy.runTurn { lane in
+                if lane == .historicalContext { revokedPermit.cancellation.cancel() }
+                return await revoked.attempt(lane)
+            }
+        }
+        let revokedTurns = await revoked.turns
+        XCTAssertEqual(revokedTurns, [.historicalQuality, .historicalContext])
+        XCTAssertTrue(policy.owesHistoricalTurn)
+
+        let retryPermit = BackgroundProcessingPermit(threadCount: 1)
+        let retry = ReviewTurnProbe()
+        await BackgroundProcessingContext.$permit.withValue(retryPermit) {
+            await policy.runTurn { await retry.attempt($0) }
+        }
+        let retryTurns = await retry.turns
+        XCTAssertEqual(retryTurns, [.historicalQuality])
+        XCTAssertFalse(policy.owesHistoricalTurn)
+    }
+
+    func testStartedAttemptCountsOnceWhenItsPermitIsRevoked() async {
+        var policy = AudioReviewPriority()
+        for _ in 0..<2 { await policy.runTurn { _ in true } }
+
+        let revokedPermit = BackgroundProcessingPermit(threadCount: 1)
+        let started = ReviewTurnProbe()
+        await BackgroundProcessingContext.$permit.withValue(revokedPermit) {
+            await policy.runTurn { lane in
+                let attempted = await started.attempt(lane)
+                revokedPermit.cancellation.cancel()
+                return attempted
+            }
+        }
+        let startedTurns = await started.turns
+        XCTAssertEqual(startedTurns, [.recentContext])
+        XCTAssertTrue(policy.owesHistoricalTurn)
+
+        let nextTurns = ReviewTurnProbe()
+        for _ in 0..<2 {
+            let permit = BackgroundProcessingPermit(threadCount: 1)
+            await BackgroundProcessingContext.$permit.withValue(permit) {
+                await policy.runTurn { await nextTurns.attempt($0) }
+            }
+        }
+        let turns = await nextTurns.turns
+        XCTAssertEqual(turns, [.historicalQuality, .recentQuality])
+    }
+
     func testPass2RefinementYieldsWhenPass1IsActive() {
         let decision = AudioRefinementSchedulingPolicy.decision(
             isPass1Active: true,
