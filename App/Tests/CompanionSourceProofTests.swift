@@ -132,6 +132,40 @@ final class CompanionSourceProofTests: XCTestCase {
         try await fixture.close()
     }
 
+    func testContextSkipsUnsettledRecordingsWithoutLosingMatchingNeighbours() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try await Fixture.make(root)
+        do {
+            let saved = try await fixture.insertFirstPass()
+            let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { fixture.native })
+            let marker = try await markers.createManualMarker(.init(anchoredAt: fixture.time))
+            for (ix, state) in ["needs_review", "needs_repair"].enumerated() {
+                let start = fixture.time.addingTimeInterval(Double(ix + 1) * 10)
+                let path = "audio/unsettled-\(ix).m4a"
+                let id = try await fixture.audio.insertTranscription(sessionID: nil,
+                    text: "[music] He read the original sentence aloud. [music]",
+                    startTime: start, endTime: start.addingTimeInterval(2), source: .microphone,
+                    confidence: nil, words: [], audioPath: path, batchAudioPath: path, transcriptStatus: state,
+                    qualityFlags: ix == 0 ? "speech_with_caption" : "short_text")
+                let hits = try await fixture.audio.getContextPage(from: fixture.time.addingTimeInterval(-1),
+                    to: start.addingTimeInterval(5), limit: 16, before: nil, query: "original")
+                XCTAssertTrue(hits.entries.contains { $0.id == id })
+                let request = try await fixture.reader.contextRequest(
+                    marker: marker, query: "original", verbatimExplanation: "")
+                let context = try XCTUnwrap(request.context)
+                XCTAssertTrue(context.incomplete)
+                XCTAssertEqual(Set(context.evidence.map(\.text)), Set(saved.map(\.text)))
+                try await fixture.reader.revalidate(request)
+            }
+            try await fixture.close()
+        } catch {
+            try? await fixture.close()
+            throw error
+        }
+    }
+
     func testContextPresentationRejectsChangedAndDeletedRealV23SourceRows() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

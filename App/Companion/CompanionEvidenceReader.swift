@@ -167,7 +167,8 @@ public actor CompanionEvidenceReader {
                 incomplete = incomplete || page.scanIncomplete || page.nextCursor != nil
                 for row in page.entries where items.count < 256 {
                     guard !AudioPreparationMetadata.isWindowedExcerpt(row.qualityFlags), !row.isRetainedCompanionDraft,
-                          ["transcribed", "needs_repair", "needs_review"].contains(row.transcriptStatus), !row.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          CompanionTranscriptSnapshot.permitsContextReference(row),
+                          !row.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                           row.source == .microphone || row.source == .system else { continue }
                     let reference = try CompanionTranscriptSnapshot.reference(for: row, nativeStoreID: nativeStoreID)
                     let identity = "v23:" + reference.snapshotSHA256
