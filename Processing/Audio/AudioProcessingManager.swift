@@ -266,7 +266,7 @@ private struct PersistedAudioBatch: Sendable {
     let rawBatchID: Int64?
     let savedBatchPath: String?
     let savedBatchURL: URL?
-    let pendingRecord: UntranscribedBatch?
+    var pendingRecord: UntranscribedBatch?
     var hasSpeechPriority = true
     var windowedExcerpt: RegisteredWindowedExcerpt?
     var awaitingWindow: AwaitingWindowedExcerpt?
@@ -368,6 +368,14 @@ public actor AudioProcessingManager {
     private var awaitWindowedExcerpt: AwaitWindowedExcerpt?
     private var latePublications: [Int64: (source: AudioSource, task: Task<Void, Never>)] = [:]
     private var publishingLate: [Int64: AsyncStream<Void>] = [:]
+    /// One entry per active quiet retry, discarded on every exit. Live can
+    /// publish throughout inference. Only the final compare and commit are
+    /// serialised with later arrivals on that same recording.
+    private struct QuietRetry {
+        var publication: WindowedRecordingExcerpt?
+        var finishing: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)?
+    }
+    private var quietRetries: [Int64: QuietRetry] = [:]
     private var windowedDraftsRequested: @Sendable () -> Bool = { false }
     private var pendingWindowPublications = Set<Int64>()
     private var nativeDraftsRequested: @Sendable () -> Bool = { true }
@@ -1026,13 +1034,19 @@ public actor AudioProcessingManager {
     private func publishLateExcerpt(_ excerpt: WindowedRecordingExcerpt, replacing previous: WindowedRecordingExcerpt?,
                                     row: UntranscribedBatch, pending: AwaitingWindowedExcerpt,
                                     url: URL, queries: AudioTranscriptionQueries) async -> Bool {
+        if let finishing = quietRetries[row.id]?.finishing {
+            for await _ in finishing.stream {}
+        }
         guard !Task.isCancelled, windowedDraftsRequested(), Date() < excerpt.expiresAt else { return false }
         let commit = AsyncStream<Void>.makeStream()
         publishingLate[row.id] = commit.stream
         defer { publishingLate[row.id] = nil; commit.continuation.finish() }
         let published = (try? await queries.publishWindowedExcerpt(excerpt, for: row, registeredMedia: pending.manifest,
             replacing: previous, mediaIsCurrent: { SavedAACVersion(url) == pending.version })) == true
-        if published { NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil) }
+        if published {
+            quietRetries[row.id]?.publication = excerpt
+            NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
+        }
         return published
     }
 
@@ -1774,6 +1788,16 @@ public actor AudioProcessingManager {
         if let media = persistedBatch.verifiedQualityMedia, !media.isCurrent() {
             throw PendingAudioCompletionError.unreadableVerifiedMedia(media.rowID)
         }
+        let retryID = retainedFaintBlank ? persistedBatch.pendingRecord?.id : nil
+        if let retryID {
+            guard quietRetries[retryID] == nil else { return }
+            quietRetries[retryID] = QuietRetry()
+        }
+        defer {
+            if let retryID {
+                quietRetries.removeValue(forKey: retryID)?.finishing?.continuation.finish()
+            }
+        }
         do {
             // Step 1: Always attempt transcription. Silence/junk detection is metadata,
             // never a pre-transcription gate, because missed speech is worse than junk.
@@ -1793,12 +1817,37 @@ public actor AudioProcessingManager {
             try BackgroundProcessingContext.checkCancellation()
             let transcription = decision.transcription
             if awaitWindowedExcerpt != nil, let row = persistedBatch.pendingRecord {
-                // A verified preview can arrive during inference. Reconsider that
-                // row on the next permit with its exact wording and media proof.
-                // The commit still rejects any newer publication that races this read.
+                // Join the current write first. A subsequent arrival waits
+                // for the short commit only, never for model inference.
+                if let retryID { quietRetries[retryID]?.finishing = AsyncStream<Void>.makeStream() }
                 if let commit = publishingLate[row.id] { for await _ in commit {} }
                 try BackgroundProcessingContext.checkCancellation()
-                if let preflightReader, try await !preflightReader.pendingRawBatchMatches(row) { return }
+                if let preflightReader, try await !preflightReader.pendingRawBatchMatches(row) {
+                    // Live must not wait behind this inference. Reuse the result
+                    // only for the same blank and its authenticated original.
+                    // Any other change invalidates the completed attempt.
+                    guard profile == .deferredFirstPassRepair,
+                          let arrival = quietRetries[row.id]?.publication,
+                          let updated = row.replacingBlank(with: arrival),
+                          try await preflightReader.pendingRawBatchMatches(updated) else { return }
+                    if let proof = persistedBatch.verifiedQualityMedia {
+                        guard proof.rowID == updated.id, proof.isCurrent(),
+                              arrival.matchesRegisteredMedia(proof.manifest) else { return }
+                    } else {
+                        // A native AAC row may have been read as plain pending
+                        // audio. Require the registered bytes and identical PCM
+                        // before using its result against the new excerpt.
+                        guard let windowedQualityReader, let url = persistedBatch.savedBatchURL else { return }
+                        let verified = try await windowedQualityReader.decode(updated, at: url)
+                        guard verified.media.isCurrent(), arrival.matchesRegisteredMedia(verified.media.manifest),
+                              batch.channels == 1,
+                              verified.audio.sampleRate == batch.sampleRate,
+                              verified.audio.data == batch.audioData else { return }
+                        persistedBatch.verifiedQualityMedia = verified.media
+                    }
+                    try BackgroundProcessingContext.checkCancellation()
+                    persistedBatch.pendingRecord = updated
+                }
             }
 
             func preserveDraftIfNeeded(_ candidate: String, confidence: Double? = nil,

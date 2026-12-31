@@ -4705,6 +4705,20 @@ public struct UntranscribedBatch: Sendable {
     }
     public let windowedExcerpt: Excerpt?
     public var needsFirstPassRepair: Bool { retainedFirstPass != nil }
+
+    /// Build the expected snapshot from the actual committed Live arrival,
+    /// never from current text that someone could have edited in the meantime.
+    package func replacingBlank(with published: WindowedRecordingExcerpt) -> Self? {
+        guard retainedFirstPass?.text.isEmpty == true, windowedExcerpt == nil,
+              published.recording.rawBatchID == id, published.recording.source == source,
+              published.recording.relativePath.utf8.elementsEqual(audioPath.utf8) else { return nil }
+        return Self(id: id, startTime: startTime, endTime: endTime, source: source,
+            audioPath: audioPath, audioSize: audioSize, startTimeMilliseconds: startTimeMilliseconds,
+            endTimeMilliseconds: endTimeMilliseconds,
+            windowedExcerpt: .init(text: published.text, rawAttempted: true),
+            requiresVerifiedRecoveryPCM: requiresVerifiedRecoveryPCM)
+    }
+
     /// Same test as the fresh queue. Even an oldest-first selection can be
     /// recent. Rows from manual reads receive no automatic scheduling credit.
     public let hasSpeechPriority: Bool

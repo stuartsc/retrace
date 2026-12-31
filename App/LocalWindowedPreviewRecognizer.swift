@@ -389,18 +389,26 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             if let pause { return pause }
             // Before the hard limit only a proven pause can close the passage.
             guard remaining <= frames else { return nil }
-            // An isolated low point in a short ending can be followed by the
-            // rest of the word. Use the same boundary for the early offer and
-            // final assembly so a change in the activity gate cannot split it.
-            guard remaining > Self.maximumSoftEndingFrames else { return upper }
+            if remaining <= Self.maximumSoftEndingFrames {
+                // Keep an isolated quiet dip inside the word. A trough at
+                // the very start followed by a new audible run is different:
+                // moving the cut to the cap would split that new word.
+                // Both early and final assembly see only this fixed prefix.
+                guard best < step, upper >= step * 4,
+                      !AudioSpeechActivityPolicy.evaluate(pcm.prefix(upper * 2),
+                          sampleRate: 16_000, channels: 1).isProbablySilence else { return upper }
+            }
             return energy.isFinite && best < upper - step ? best : upper
         }
 
         /// A fading word can extend just beyond 4.8 s. Carry real samples
         /// through the 5 s boundary, without opening a new silent passage.
-        func softEnding(remaining: Int, cadence: Int) -> Int? {
+        func softEnding(remaining: Int) -> Int? {
             guard remaining > 0, remaining <= Self.maximumSoftEndingFrames else { return nil }
-            let count = cut(remaining: remaining, cadence: cadence) ?? min(remaining, frames)
+            // There is no next passage to carry a rise in a quiet block.
+            // An early reservation must wait if an audible continuation
+            // could give that same prefix to the next passage instead.
+            let count = min(remaining, frames)
             guard count > 0, pcm.prefix(count * 2).contains(where: { $0 != 0 }) else { return nil }
             return count
         }
@@ -566,7 +574,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             var floor = block.pcm
             floor.append(Data(count: 2 * (windowFrames - block.frames)))
             if AudioSpeechActivityPolicy.evaluate(floor, sampleRate: 16_000, channels: 1).isProbablySilence {
-                guard block.softEnding(remaining: remaining, cadence: windowFrames) == cut else { return }
+                guard block.softEnding(remaining: remaining) == cut else { return }
             } else {
                 output.quietOnly = false
                 if !block.detectedSpeech { await notifyScheduler(block) }
@@ -608,13 +616,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
         func consume(_ block: Block) async {
             let activity = AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1)
-            // Wait for a normal block before rescuing soft speech. Do not
-            // amplify Live, pad a short probe or feed the lookback twice.
+            // Detect on the original samples. Do not pad a short probe or
+            // feed the lookback twice.
             if activity.isProbablySilence && !AudioSpeechActivityPolicy.hasQuietVoicePattern(
                 block.pcm, sampleRate: 16_000, channels: 1, activity: activity) {
                 metrics.quietWindows += 1
                 let remaining = Self.maximumPassageSamples - (passage?.frames ?? 0)
-                let ending = block.softEnding(remaining: remaining, cadence: windowFrames) ?? 0
+                let ending = block.softEnding(remaining: remaining) ?? 0
                 if ending > 0 { append(block.slice(0..<ending), quiet: true) }
                 submitPassage()
                 passage = nil
@@ -847,8 +855,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
     private func recognize(_ window: Window) async throws -> VoiceRecognitionUpdate? {
         let source = window.identity
+        // Very short raised previews sometimes return no words. Leave
+        // the opening alone. After 2.4 s use the same single model call
+        // with a gentle lift only on consistently quiet passages.
+        let analysis = window.quietOnly && window.frames >= 38_400
+            ? AudioEnhancer.quietPreviewCopy(window.pcm) : window.pcm
         let appended = AudioCaptureClock.nowNanos()
-        let result = try await model.transcribe(window.pcm, admission: window.first.systemAudioAdmission)
+        let result = try await model.transcribe(analysis, admission: window.first.systemAudioAdmission)
         let returned = AudioCaptureClock.nowNanos()
         try Task.checkCancellation()
         // Decide before the update reaches Live, captions, or the excerpt ledger.

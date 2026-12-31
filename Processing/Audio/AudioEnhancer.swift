@@ -24,6 +24,23 @@ public enum AudioEnhancementVariant: String, Sendable, CaseIterable {
 public enum AudioEnhancer {
     private static let limiterCeiling = 0.98
 
+    /// The first preview has no second candidate to compare against.
+    /// If the 12 dB lift would clip even one sample, use the original.
+    package static func quietPreviewCopy(_ pcm: Data) -> Data {
+        guard pcm.count.isMultiple(of: 2) else { return pcm }
+        var copy = pcm
+        let fits = copy.withUnsafeMutableBytes { bytes -> Bool in
+            let samples = bytes.bindMemory(to: Int16.self)
+            for index in samples.indices {
+                let (value, overflow) = samples[index].multipliedReportingOverflow(by: 4)
+                guard !overflow else { return false }
+                samples[index] = value
+            }
+            return true
+        }
+        return fits ? copy : pcm
+    }
+
     public static func enhance(
         _ audioData: Data,
         variant: AudioEnhancementVariant,

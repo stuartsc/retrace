@@ -51,6 +51,49 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         }
     }
 
+    func testLongQuietPassageLiftsOnlyTheRecognitionCopyOnBothTracks() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let spoken = try AudioFileDecoder.decodeToPCM(fileURL:
+            root.appendingPathComponent("Processing/Tests/Fixtures/WhisperTimedWords/authored.wav"))
+        let samples = spoken.data.prefix(38_400).withUnsafeBytes { bytes in
+            bytes.bindMemory(to: Int16.self).map { (Int16(littleEndian: $0) / 100).littleEndian }
+        }
+        let quiet = samples.withUnsafeBytes { Data($0) }
+        let original = quiet + quiet
+        let raised = AudioEnhancer.enhance(original, variant: .quietVoice, sampleRate: 16_000, channels: 1)
+        XCTAssertNotEqual(original, raised)
+        for source in [AudioSource.microphone, .system] {
+            let governor = BackgroundProcessingGovernor(observeSystem: false)
+            await governor.updateEnvironment(.init(idleSeconds: 0))
+            let model = RecordingWindowModel()
+            let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: source)
+            let identity = (UUID(), UUID(), Date())
+            let observed = AsyncStream<Data>.makeStream()
+            await recognizer.observeWindows { _, _, pcm, _ in
+                observed.continuation.yield(pcm)
+                return nil
+            }
+            let input = AsyncStream<CapturedAudio>.makeStream()
+            for start: Int64 in [0, 19_200] {
+                let p = packet(start, value: 0, ids: identity, source: source, frames: 19_200)
+                input.continuation.yield(.init(timestamp: p.timestamp, audioData: quiet, duration: p.duration,
+                    source: source, sampleIdentity: p.sampleIdentity, systemAudioAdmission: p.systemAudioAdmission))
+            }
+            input.continuation.finish()
+            try await recognizer.run(input: input.stream) { _ in }
+            observed.continuation.finish()
+            var submitted: [Data] = []
+            for await bytes in observed.stream { submitted.append(bytes) }
+            let decoded = await model.windows.map(\.pcm)
+            await governor.close()
+            XCTAssertEqual(submitted.last, original, "Excerpt identity always uses original samples")
+            XCTAssertEqual(decoded.last, raised)
+            XCTAssertEqual(decoded.filter { $0.count == original.count }.count, 1)
+            XCTAssertTrue(decoded.filter { $0.count < original.count }.allSatisfy { $0 == quiet })
+        }
+    }
+
     func testFaintSpeechPatternCannotCombineAcrossRecordingGrants() async throws {
         let identity = (UUID(), UUID(), Date())
         let before = NativeMutationFence(), after = NativeMutationFence()
@@ -666,17 +709,53 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         XCTAssertEqual(delivered.filter { $0.endSample >= 78_080 }.count, 1)
     }
 
-    func testBriefDropoutInQuietEndingKeepsFollowingConsonantInTheFiveSecondPassage() async throws {
+    func testNewWordBeginningOnTheLastSoftBlockStaysWithItsContinuation() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
         let model = RecordingWindowModel()
         let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
         let identity = (UUID(), UUID(), Date())
         let input = AsyncStream<CapturedAudio>.makeStream()
+        // The trough is at the leading edge. The next syllable has already
+        // started by the five-second limit. Give it to the following passage.
+        var original = Data()
+        for (start, count, level) in [(0, 76_800, 900), (76_800, 160, 12), (76_960, 3_040, 130),
+                                      (80_000, 6_400, 250), (86_400, 9_600, 0)] {
+            let captured = packet(Int64(start), value: Int16(level), ids: identity, frames: count)
+            original.append(captured.audioData)
+            input.continuation.yield(captured)
+        }
+        input.continuation.finish()
+        try await recognizer.run(input: input.stream) { _ in }
+        let decoded = await model.windows
+        await governor.close()
+        let following = try XCTUnwrap(decoded.last?.pcm)
+        let split = original.count - following.count
+        XCTAssertTrue((76_800...76_960).contains(split / 2), "Do not start the next window halfway through this word")
+        XCTAssertEqual(following, original.suffix(following.count))
+    }
+
+    func testBriefDropoutInQuietEndingKeepsFollowingConsonantInTheFiveSecondPassage() async throws {
         // The 10 ms dropout at 4.85 s is followed by a quiet consonant
         // through 4.95 s and a nonzero room floor up to the five-second cap.
-        let packets = [(0, 76_800, 900), (76_800, 800, 9), (77_600, 160, 0),
-                       (77_760, 1_440, 15), (79_200, 800, 6), (80_000, 16_000, 0)]
+        try await assertSoftEnding([(76_800, 800, 9), (77_600, 160, 0),
+                                    (77_760, 1_440, 15), (79_200, 800, 6)])
+    }
+
+    func testAudibleRiseAtFiveSecondsStillReachesLiveWhenTheFollowingBlockIsSilent() async throws {
+        // The first 200 ms rise above the speech floor on their own, but
+        // the rest is quiet. There is no second passage to carry the rise.
+        try await assertSoftEnding([(76_800, 160, 0), (76_960, 3_040, 130)])
+    }
+
+    private func assertSoftEnding(_ ending: [(Int, Int, Int)]) async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let model = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let identity = (UUID(), UUID(), Date())
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let packets = [(0, 76_800, 900)] + ending + [(80_000, 16_000, 0)]
         var original = Data()
         for (start, count, value) in packets {
             let captured = packet(Int64(start), value: Int16(value), ids: identity, frames: count)

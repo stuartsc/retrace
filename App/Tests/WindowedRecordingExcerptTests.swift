@@ -967,6 +967,16 @@ final class WindowedRecordingExcerptTests: XCTestCase {
     func testLateExcerptAfterBothFaintReadsAreBlankIsSearchableWithoutAnotherDecode() async throws {
         try await exerciseFaintExcerptRepair(.blank, forceRecoveryPCM: true, publication: .afterQuietRepair)
     }
+
+    func testManualEditDuringQuietRepairCannotBecomeTheLiveComparisonBaseline() async throws {
+        try await exerciseFaintExcerptRepair(.better, forceRecoveryPCM: true, publication: .editedDuringQuietRepair)
+    }
+
+    func testLateExcerptDuringQuietRepairComparesTheInFlightReadingWithoutAnotherDecode() async throws {
+        for outcome in [FaintExcerptResult.better, .blank] {
+            try await exerciseFaintExcerptRepair(outcome, forceRecoveryPCM: true, publication: .duringQuietRepair)
+        }
+    }
     #endif
 
     func testPrivacyHoldRejectsLateExcerptAfterFaintBlankWithoutChangingTheOriginal() async throws {
@@ -978,7 +988,7 @@ final class WindowedRecordingExcerptTests: XCTestCase {
     }
 
     private enum FaintExcerptPublication {
-        case beforeRaw, afterRaw, afterQuietRepair, afterPrivacyHold
+        case beforeRaw, afterRaw, duringQuietRepair, editedDuringQuietRepair, afterQuietRepair, afterPrivacyHold
     }
 
     private func exerciseFaintExcerptRepair(_ outcome: FaintExcerptResult, forceRecoveryPCM: Bool,
@@ -1107,10 +1117,24 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         case .worse: repairWords = "Different words replace the original passage."
         case .same: repairWords = previewWords
         }
-        let repairModel = ExcerptModel("", recognize: { $0 == raised ? repairWords : "" })
+        let repairRelease = AsyncStream<Void>.makeStream()
+        let holdRepair = publication == .duringQuietRepair || publication == .editedDuringQuietRepair
+        let manual = "The blue proposal is still"
+        let repairModel = ExcerptModel("", recognize: { $0 == raised ? repairWords : "" }, first: {
+            if holdRepair { for await _ in repairRelease.stream {} }
+        })
         func runQuietRepair() async throws {
             await manager.updateTranscriptionService(repairModel)
             await governor.grant(1)
+            if holdRepair {
+                defer { repairRelease.continuation.finish() }
+                try await wait { await repairModel.inputs.count == 1 }
+                completion(draft)
+                try await wait { try await queries.getContextEntry(id: pending.id)?.text == previewWords }
+                if publication == .editedDuringQuietRepair {
+                    try await queries.updateTranscriptionText(id: pending.id, text: manual)
+                }
+            }
             try await wait { await governor.releasedKinds.count == 2 }
         }
 
@@ -1151,11 +1175,15 @@ final class WindowedRecordingExcerptTests: XCTestCase {
                 let beforeLive = try await queries.searchTranscriptions(query: previewWords)
                 XCTAssertTrue(beforeLive.isEmpty)
             }
-            completion(draft)
-            if publication == .afterQuietRepair {
-                try await wait { try await queries.searchTranscriptions(query: previewWords).contains { $0.id == pending.id } }
+            if holdRepair {
+                try await runQuietRepair()
             } else {
-                try await wait { try await queries.getOldestRepairBatch()?.windowedExcerpt?.text == previewWords }
+                completion(draft)
+                if publication == .afterQuietRepair {
+                    try await wait { try await queries.searchTranscriptions(query: previewWords).contains { $0.id == pending.id } }
+                } else {
+                    try await wait { try await queries.getOldestRepairBatch()?.windowedExcerpt?.text == previewWords }
+                }
             }
         }
 
@@ -1164,7 +1192,7 @@ final class WindowedRecordingExcerptTests: XCTestCase {
             // on its actual input count, even if it would leave no visible text.
             await governor.grant(1)
             try await wait { await governor.releasedKinds.count == 3 }
-        } else {
+        } else if !holdRepair {
             let retainedDraft = try await queries.getContextEntry(id: pending.id)
             XCTAssertEqual(retainedDraft?.transcriptStatus, "needs_repair")
             XCTAssertTrue(AudioPreparationMetadata.isWindowedExcerpt(retainedDraft?.qualityFlags))
@@ -1185,6 +1213,13 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         let expectedKinds: [BackgroundProcessingKind] = publication == .afterQuietRepair
             ? [.freshTranscription, .recentTranscription, .ambientSpeech] : [.freshTranscription, .recentTranscription]
         XCTAssertEqual(admittedKinds, expectedKinds)
+        if publication == .editedDuringQuietRepair {
+            let edited = try await queries.getContextEntry(id: pending.id)
+            XCTAssertEqual(edited?.text, manual)
+            let full = try await queries.getContextBatchEntries(batchAudioPath: pending.audioPath)
+            XCTAssertTrue(full.isEmpty)
+            return
+        }
         let pendingCount = try await queries.getUntranscribedBatchCount()
         XCTAssertEqual(pendingCount, 0)
         let currentBytes = try Data(contentsOf: root.appendingPathComponent(pending.audioPath))
@@ -1205,6 +1240,8 @@ final class WindowedRecordingExcerptTests: XCTestCase {
             XCTAssertEqual(retained?.text, previewWords)
             XCTAssertEqual(retained?.transcriptStatus, "needs_review")
             XCTAssertEqual(retained?.qualityFlags, AudioPreparationMetadata.reviewedWindowedExcerpt)
+            let hits = try await queries.searchTranscriptions(query: previewWords)
+            XCTAssertEqual(hits.map(\.id), [pending.id])
             let retainedSelection = try XCTUnwrap(WindowedExcerptAudioSelection(try XCTUnwrap(retained)))
             let playback = try await WindowedExcerptAudio.read(retainedSelection, storeID: storeID,
                 queries: queries, markers: registeredAudio.markers, media: registeredAudio.media)

@@ -12,6 +12,17 @@ final class AudioEnhancementPolicyTests: XCTestCase {
         XCTAssertTrue(variants.contains(.highPassBoosted))
     }
 
+    func testPreviewNeverClipsOrPartlyAmplifiesTheLiveOriginal() {
+        let quiet = [Int16(-8_192), 0, 10, 8_191].withUnsafeBytes { Data($0) }
+        let raised = [Int16.min, 0, 40, 32_764].withUnsafeBytes { Data($0) }
+        XCTAssertEqual(AudioEnhancer.quietPreviewCopy(quiet), raised)
+        for peak in [Int16(-8_193), 8_192, Int16.min, Int16.max] {
+            let data = quiet + [peak].withUnsafeBytes { Data($0) }
+            XCTAssertEqual(AudioEnhancer.quietPreviewCopy(data), data)
+        }
+        XCTAssertEqual(AudioEnhancer.quietPreviewCopy(quiet), raised)
+    }
+
     func testQuietRetryRaisesTheVoiceEvenWithAnIsolatedClick() {
         XCTAssertFalse(AudioEnhancementVariant.retryOrder.contains(.quietVoice))
         let samples: [Int16] = [30_000, 0, 1, -5, 7, -30_000, 0]
