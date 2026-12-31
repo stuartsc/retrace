@@ -171,6 +171,7 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertEqual(anchor.samples, originalAnchor.samples)
         XCTAssertEqual(anchor.recognisedRanges, fixture.windows)
         XCTAssertEqual(anchor.excerptGrant, originalAnchor.excerptGrant)
+        XCTAssertNil(anchor.excerptLink)
         XCTAssertTrue(anchor.requiresExactPreviewRange)
         XCTAssertEqual(anchor.recognisedUTF8Lengths,
                        [originalAnchor.recognisedUTF8Lengths[0], originalAnchor.recognisedUTF8Lengths[1] + 1])
@@ -189,6 +190,68 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertTrue(restored.recognisedRanges.isEmpty)
         XCTAssertTrue(restored.recognisedUTF8Lengths.isEmpty)
         XCTAssertEqual(restored.samples, 77..<160_077)
+    }
+
+    func testSpellingRevisionRebindsAnUnchangedLinkedOpening() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true)
+        let raw = fixture.original
+        let originalAnchor = try XCTUnwrap(fixture.lineage.anchors(for: [raw], storeID: fixture.store)[raw.id])
+        let link = try XCTUnwrap(originalAnchor.excerptLink)
+        XCTAssertNotNil(link.extendsInputID)
+        let fence = NativeMutationFence()
+        let inserted = try await queries.saveSpellingReview(fixture.proof(fence), expected: fixture.recording,
+            context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        let id = try XCTUnwrap(inserted.first)
+        let saved = try await queries.getContextEntry(id: id)
+        let row = try XCTUnwrap(saved)
+        let anchor = try XCTUnwrap(fixture.lineage.anchors(for: [row], storeID: fixture.store)[id])
+        XCTAssertEqual(anchor.excerptLink, link)
+        XCTAssertEqual(anchor.recognisedText(at: 0, in: row.text), originalAnchor.recognisedText(at: 0, in: raw.text))
+        XCTAssertEqual(anchor.recognisedText(at: 1, in: row.text), "original wording intact.")
+    }
+
+    func testSpellingRevisionDoesNotRebindAChangedOpening() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true)
+        let fence = NativeMutationFence()
+        let inserted = try await queries.saveSpellingReview(
+            fixture.proof(fence, corrected: "The café keapt its orignal wording intact."), expected: fixture.recording,
+            context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        let id = try XCTUnwrap(inserted.first)
+        let saved = try await queries.getContextEntry(id: id)
+        let row = try XCTUnwrap(saved)
+        let anchor = try XCTUnwrap(fixture.lineage.anchors(for: [row], storeID: fixture.store)[id])
+        XCTAssertNil(anchor.excerptLink)
+        XCTAssertEqual(anchor.recognisedText(at: 0, in: row.text), "The café keapt its")
+    }
+
+    func testSpellingRevisionKeepsTheDraftWhenItsEndingSuppliesALinkedGrowth() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true, outgoing: .draft)
+        try await assertSpellingReviewKeepsDraft(fixture)
+    }
+
+    func testSpellingRevisionKeepsTheDraftWhenTheLinkedSuccessorWasAlreadyCorrected() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true, outgoing: .correctedEnding)
+        try await assertSpellingReviewKeepsDraft(fixture)
+    }
+
+    func testSpellingRevisionIgnoresTheSuccessorsDiscardedOpeningLink() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true, outgoing: .correctedOpening)
+        let fence = NativeMutationFence()
+        let inserted = try await queries.saveSpellingReview(fixture.proof(fence), expected: fixture.recording,
+            context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        XCTAssertEqual(inserted.count, 1)
+    }
+
+    private func assertSpellingReviewKeepsDraft(_ fixture: SpellingRevisionFixture) async throws {
+        let fence = NativeMutationFence()
+        do {
+            _ = try await queries.saveSpellingReview(fixture.proof(fence), expected: fixture.recording,
+                context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+            XCTFail("The worker must be able to distinguish a protected join from a stale write")
+        } catch ConversationAudioLineage.SpellingDisposition.linkedTail {}
+        let retained = try await queries.getContextEntry(id: fixture.original.id)
+        XCTAssertEqual(retained, fixture.original)
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT COUNT(*) FROM audio_captures WHERE transcription_pass=3"), [0])
     }
 
     func testSpellingRevisionRejectsUncheckedEditsAndRechecksEvidenceAtCommit() async throws {
@@ -277,7 +340,9 @@ final class PendingAudioCommitTests: XCTestCase {
         }
     }
 
-    private func makeSpellingRevisionFixture() async throws -> SpellingRevisionFixture {
+    private enum LinkedSuccessor: Equatable { case draft, correctedOpening, correctedEnding }
+
+    private func makeSpellingRevisionFixture(linked: Bool = false, outgoing: LinkedSuccessor? = nil) async throws -> SpellingRevisionFixture {
         let lineage = ConversationAudioLineage()
         queries = AudioTranscriptionQueries(db: connection, conversationLineage: lineage)
         let start = Date(timeIntervalSince1970: 1_800_000_000)
@@ -292,7 +357,7 @@ final class PendingAudioCommitTests: XCTestCase {
             endTime: start - 8, source: .microphone, confidence: nil, words: [], audioPath: earlier, batchAudioPath: earlier)
 
         let store = try await database.activityStoreID()
-        let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 77,
+        let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: linked ? 160_077 : 77,
             sampleCount: 160_000, sampleRate: 16_000, approximateOrigin: start)
         let digest = String(repeating: "a", count: 64)
         let manifest = AudioMediaManifest(nativeStoreID: store, source: batch.source, relativePath: path, sha256: digest,
@@ -301,14 +366,64 @@ final class PendingAudioCommitTests: XCTestCase {
         let native = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: batch.id, relativePath: path, encodedSHA256: digest,
             frameCount: identity.sampleCount, source: batch.source, sampleRate: 16_000, channels: 1,
             ranges: manifest.sourceRanges, mappingIncomplete: false))
+        let lane = NativeMutationFence()
+        let previousLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: nil)
+        let link = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: previousLink.lastInputID)
+        func linkPeer(id: Int64, start: Int64, fragments: [(Range<Int64>, String)],
+                      link: ConversationExcerptLink) throws -> WindowedRecordingExcerpt {
+            let path = "audio/authored-spelling-peer-\(id).m4a"
+            let clock = LiveAudioSampleIdentity(recordingGeneration: identity.recordingGeneration,
+                continuityID: identity.continuityID, startSample: start, sampleCount: 240_000,
+                sampleRate: identity.sampleRate, approximateOrigin: identity.approximateOrigin)
+            let peer = AudioMediaManifest(nativeStoreID: store, source: batch.source, relativePath: path, sha256: digest,
+                frameCount: clock.sampleCount, sourceRanges: [.init(source: clock, batchStartSample: 0)])
+            let recording = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: id, relativePath: path, encodedSHA256: digest,
+                frameCount: clock.sampleCount, source: batch.source, sampleRate: 16_000, channels: 1,
+                ranges: peer.sourceRanges, mappingIncomplete: false))
+            let excerpt = try XCTUnwrap(WindowedRecordingExcerpt(storeID: store, recording: recording,
+                text: fragments.map { $0.1 }.joined(separator: " "), expiresAt: Date() + 120, lane: lane, output: nil,
+                sourceWindows: fragments.map { $0.0 }, sourceUTF8Lengths: fragments.map { $0.1.utf8.count }, excerptLink: link))
+            lineage.register(peer, rawID: id)
+            lineage.savedExcerpt(excerpt, manifest: peer)
+            return excerpt
+        }
+        if linked {
+            _ = try linkPeer(id: 8_101, start: 77, fragments: [(180_077..<210_077, "The café kept")], link: previousLink)
+        }
         let fragments = ["The café kept its", "orignal wording intact."]
-        let windows: [Range<Int64>] = [4_077..<24_077, 40_077..<60_077]
+        let windows: [Range<Int64>] = linked ? [180_077..<240_077, 260_077..<280_077] : [4_077..<24_077, 40_077..<60_077]
         let excerpt = try XCTUnwrap(WindowedRecordingExcerpt(storeID: store, recording: native,
-            text: fragments.joined(separator: " "), expiresAt: Date() + 120, lane: NativeMutationFence(), output: nil,
-            sourceWindows: windows, sourceUTF8Lengths: fragments.map { $0.utf8.count }))
+            text: fragments.joined(separator: " "), expiresAt: Date() + 120, lane: lane, output: nil,
+            sourceWindows: windows, sourceUTF8Lengths: fragments.map { $0.utf8.count }, excerptLink: linked ? link : nil))
         let published = try await queries.publishWindowedExcerpt(excerpt, for: batch, registeredMedia: manifest,
             mediaIsCurrent: { true })
         XCTAssertTrue(published)
+        if let outgoing {
+            let successorLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: link.lastInputID)
+            let successor = try linkPeer(id: 8_102, start: 240_077,
+                fragments: [(260_077..<310_077, "Orignal wording intact, please."), (350_077..<380_077, "Keep the orignal note.")],
+                link: successorLink)
+            if outgoing != .draft {
+                let fixOpening = outgoing == .correctedOpening
+                let corrected = fixOpening ? "Original wording intact, please. Keep the orignal note."
+                    : "Orignal wording intact, please. Keep the original note."
+                func peerRow(_ id: Int64, text: String, revised: Bool) -> AudioTranscription {
+                    .init(id: id, sessionID: nil, text: text, startTime: start + 5, endTime: start + 20,
+                        source: batch.source, confidence: nil, createdAt: start + 5, audioPath: successor.recording.relativePath,
+                        batchAudioPath: revised ? successor.recording.relativePath : nil,
+                        transcriptStatus: "needs_review", audioVariant: "raw",
+                        qualityFlags: revised ? AudioPreparationMetadata.spellingRevision : AudioPreparationMetadata.reviewedWindowedExcerpt,
+                        transcriptionPass: revised ? 3 : 1)
+                }
+                // Stage the already-committed successor in the in-memory cache.
+                let old = peerRow(successor.recording.rawBatchID, text: successor.text, revised: false)
+                let revised = peerRow(8_103, text: corrected, revised: true)
+                let proof = try XCTUnwrap(lineage.prepareSpellingRevision(original: old, revised: revised.text, storeID: store))
+                XCTAssertTrue(try lineage.commitSpellingRevision(proof, id: revised.id, commit: { true }))
+                let anchor = try XCTUnwrap(lineage.anchors(for: [revised], storeID: store)[revised.id])
+                XCTAssertEqual(anchor.excerptLink, fixOpening ? nil : successorLink)
+            }
+        }
         try await queries.updateBatchOutcome(id: batch.id, text: excerpt.text, transcriptStatus: "needs_review",
             detectedLanguage: nil, audioVariant: "raw", qualityFlags:
                 [AudioPreparationMetadata.reviewedWindowedExcerpt, AudioPreparationMetadata.wordReview,
