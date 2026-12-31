@@ -6,6 +6,9 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 31 December 2026
 
+- After a passage break, use spare capacity to show the opening words sooner. Keep one conversation and preserve the original recording and playback when speaker results arrive.
+- Keep word positions we can prove if the recogniser places the last word just beyond the recording. Use the full sentence for playback when the timing is incomplete. An identical partial reading now leaves the draft available for another check.
+- A public speech comparison found that reusing the first audio analysis halved encoder calls with identical output on 11 paired windows. The experiment stays off by default pending sustained performance and accuracy measurements.
 - Keep a quiet ending through a brief dropout at the five-second boundary. Preserve delayed Live words on the same recording if the full reading or its quiet retry found nothing. Show repeated untimed excerpts as partial until there is evidence of more complete speech.
 - Keep each new word with its continuation. Give only longer, consistently quiet previews a gentle lift when it cannot clip the audio. Compare a running repair with Live words that arrive during that repair and reject the result if an edit intervenes.
 - Let very quiet speech reach Live when processing capacity is free. If the first saved reading is empty but still sounds voiced, try a gently raised copy once in the background. Keep the original audio and any words already heard.
