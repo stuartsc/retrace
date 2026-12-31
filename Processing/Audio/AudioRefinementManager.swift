@@ -228,6 +228,24 @@ enum LocalAudioRefinementDecode {
                      languageHint: .auto, qualityFlags: assessment.flags, attempts: 1)
     }
 
+    /// Length alone labels even a clear short answer as needing review.
+    /// End the comparison only on exact agreement backed by each spoken word.
+    static func agreesWithShortReply(_ saved: String, result: DetailedTranscriptionResult,
+                                      duration: TimeInterval) -> Bool {
+        let fields = saved.split(whereSeparator: \.isWhitespace)
+        guard result.wordTimingCoverage == .complete, result.language == "en", result.text == saved,
+              (1...2).contains(fields.count), result.words.count == fields.count,
+              saved.first != "(", saved.first != "[", saved.first != "*" else { return false }
+        var edge = 0.0
+        for (field, word) in zip(fields, result.words) {
+            guard field == word.word.trimmingCharacters(in: .whitespacesAndNewlines),
+                  edge <= word.start, word.start < word.end, word.end <= duration,
+                  let confidence = word.confidence, (0.90...1).contains(confidence) else { return false }
+            edge = word.end
+        }
+        return true
+    }
+
     static func revisionConfidence(_ words: [TranscriptionWord]) -> Double? {
         // A detached comma can have its own time range but no lexical
         // probability. It should neither veto nor strengthen a correction.
@@ -1148,7 +1166,7 @@ public actor AudioRefinementManager {
 
         // 2. Decode the original recording
         guard let fileVersion else { return .unavailableSource(phase: .media) }
-        let requiresManifest = scoped || recording.hasLiveWordOrigin
+        let requiresManifest = scoped || recording.requiresRegisteredMedia
         let manual = BackgroundProcessingContext.explicitRequest
         let decoded: AudioFileDecoder.DecodedAudio
         let legacyFence: NativeMutationFence?
@@ -1157,7 +1175,7 @@ public actor AudioRefinementManager {
             try privacyFence?.withAdmission {}
             if requiresManifest {
                 guard let mediaReader else { return .deferred(phase: .media, reason: "reader_unavailable") }
-                let legacy = manual && !recording.hasLiveWordOrigin ? (storageRoot, recording.startTime) : nil
+                let legacy = manual && !recording.requiresRegisteredMedia ? (storageRoot, recording.startTime) : nil
                 (decoded, legacyFence, originalManifest) = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL,
                     version: fileVersion, legacy: legacy)
             } else {
@@ -1250,6 +1268,12 @@ public actor AudioRefinementManager {
             // Agreement needs no new timestamp. Keep the current link and
             // finish this review without queuing a fictional disagreement.
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
+        }
+        if recording.isUnmarkedShortReply {
+            let agreed = originalManifest != nil && decision.status == .needsReview &&
+                decision.qualityFlags == ["short_text"] && decision.audioVariant == .raw && decision.attempts == 1 &&
+                LocalAudioRefinementDecode.agreesWithShortReply(saved, result: transcription, duration: decoded.duration)
+            return .keptExisting(reason: agreed ? "no_local_improvement" : "revision_quality", legacyFence: legacyFence)
         }
         guard quality.accept else {
             var hint: AudioTranscriptionQueries.CheckedHint?

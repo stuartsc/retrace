@@ -602,10 +602,50 @@ public actor AudioTranscriptionQueries {
         " AND +raw.batch_audio_path IS NULL AND +raw.transcription_pass=1 AND raw.source!='word'"
     }
 
+    // Build 2612.29.1 removed the repair flag when it kept the original.
+    // Match the exact finished English raw attempt and only the receipts our
+    // local reviewer can subsequently append. This grants no companion access.
+    private static let completedShortReplyFlags: [String] = {
+        let original = "short_text,variant:raw,language_hint:en,attempts:1"
+        let reviewed = original + "," + AudioPreparationMetadata.wordReview
+        let pending = reviewed + "," + AudioPreparationMetadata.contextRequested
+        return [original, reviewed, pending, pending + "," + AudioPreparationMetadata.contextReview]
+    }()
+
+    private static let completedShortReplySQLFlags = completedShortReplyFlags.map { "'\($0)'" }.joined(separator: ",")
+    private static let soundCuesSQL = TranscriptDisplayText.standaloneSoundCues.sorted()
+        .map { "'" + $0.replacingOccurrences(of: "'", with: "''") + "'" }.joined(separator: ",")
+
+    private static func completedShortReplySQL(_ alias: String) -> String {
+        let words = alias + ".text"
+        // The recogniser's hint describes the decoder setting, not the
+        // alphabet used by the speaker. Allow Unicode but exclude controls
+        // and alternate separators instead of counting them as one word.
+        let separators = "\u{1}-\u{1f}\u{7f}-\u{a0}\u{1680}\u{2000}-\u{200b}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+        // Only used by local checks. Do not grant visibility, supersession
+        // or export privileges based on these older, less precise flags.
+        return """
+        COALESCE((\(alias).quality_flags IN (\(completedShortReplySQLFlags))
+            AND \(alias).pipeline_version=9 AND \(alias).detected_language='en'
+            AND \(alias).audio_path GLOB ('audio/[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/batch_' ||
+                \(alias).start_time || '_' || \(alias).source || '_?*.m4a')
+            AND instr(substr(\(alias).audio_path,18),'/')=0
+            AND typeof(\(words))='text' AND length(CAST(\(words) AS BLOB)) BETWEEN 1 AND 512
+            AND \(words)=trim(\(words)) AND (\(words) GLOB '*[A-Za-z0-9]*' OR \(words) GLOB '*[^ -~]*')
+            AND \(words) NOT GLOB '* * *' AND \(words) NOT GLOB '*[\(separators)]*' AND instr(\(words),char(0))=0
+            AND lower(\(words)) NOT IN ('[hallucination]','[decode_error]','[_beg_]')
+            AND lower(\(words)) NOT GLOB '[[]_tt_*'
+            AND CASE WHEN substr(\(words),1,1)||substr(\(words),-1) IN ('()','[]','**')
+                     THEN lower(trim(substr(\(words),2,length(\(words))-2))) NOT IN (\(soundCuesSQL))
+                     ELSE 1 END),0)
+        """
+    }
+
     /// Only recogniser drafts kept after the pending/repair owner finished are
     /// eligible here. A raw row alone, or a sound classification, is no proof.
     private static func retainedDraftSQL(_ alias: String, seekByAudioPath: Bool = false,
-                                         successorClocks: Bool = false) -> String {
+                                         successorClocks: Bool = false, localReview: Bool = false) -> String {
+        let shortReply = localReview ? " OR " + completedShortReplySQL(alias) : ""
         let batchColumn = (seekByAudioPath ? "+" : "") + alias + ".batch_audio_path"
         let flags = "(',' || COALESCE(\(alias).quality_flags, '') || ',')"
         // Publication leaves the successor's encoded size NULL. Only its
@@ -632,7 +672,7 @@ public actor AudioTranscriptionQueries {
                OR (instr(\(flags), ',\(AudioPreparationMetadata.retainedLocalDraft),')>0
                    AND instr(\(flags), ',\(AudioPreparationMetadata.nativeFirstPassPending),')=0
                    AND instr(\(flags), ',\(AudioPreparationMetadata.reviewedWindowedExcerpt),')=0
-                   AND instr(\(flags), ',\(AudioPreparationMetadata.windowedExcerpt),')=0)))
+                   AND instr(\(flags), ',\(AudioPreparationMetadata.windowedExcerpt),')=0)\(shortReply)))
         """
     }
 
@@ -710,6 +750,15 @@ public actor AudioTranscriptionQueries {
                         Substring(AudioPreparationMetadata.untimedLiveOrigin)) == true
             }
         }
+
+        /// These replies have no explicit handoff or word locations. They
+        /// can receive local check receipts, never a rewritten reading.
+        package var isUnmarkedShortReply: Bool {
+            retainedDraftID != nil &&
+                AudioTranscriptionQueries.completedShortReplyFlags.contains(rows.first?.qualityFlags ?? "")
+        }
+
+        package var requiresRegisteredMedia: Bool { hasLiveWordOrigin || isUnmarkedShortReply }
 
         private var inputRows: [AudioTranscription] {
             if retainedDraftID != nil { return rows }
@@ -793,10 +842,14 @@ public actor AudioTranscriptionQueries {
         if !foundInput {
             guard inputPass == 1, rows.count == 1, let row = rows.first, row.batchAudioPath == nil,
                   row.audioPath == batchAudioPath else { return nil }
+            if Self.completedShortReplyFlags.contains(row.qualityFlags ?? "") {
+                guard let words = TranscriptDisplayText.spokenWords(row.text),
+                      (1...2).contains(words.split(whereSeparator: \.isWhitespace).count) else { return nil }
+            }
             let successorClocks = try RecoveryReviewSources.isSuccessorPath(batchAudioPath) && RecoveryReviewSources.installed(db)
             let check = try NativeAudioPrivacyRead.prepare(db, sql:
                 "SELECT 1 FROM audio_captures AS r WHERE r.id=? AND " +
-                    Self.retainedDraftSQL("r", successorClocks: successorClocks), continuing: parent)
+                    Self.retainedDraftSQL("r", successorClocks: successorClocks, localReview: true), continuing: parent)
             defer { sqlite3_finalize(check) }
             sqlite3_bind_int64(check, 1, row.id)
             let step = sqlite3_step(check)
@@ -890,6 +943,7 @@ public actor AudioTranscriptionQueries {
         guard !transcriptions.contains(where: { Self.hasSpellingRevisionFlag($0.qualityFlags) }) else { return [] }
 
         if let expectedRecording {
+            guard !expectedRecording.isUnmarkedShortReply else { return [] }
             if expectedRecording.retainedDraftID != nil {
                 guard mediaIsCurrent != nil, transcriptions.allSatisfy({ $0.audioPath == batchAudioPath }) else { return [] }
             }
@@ -3647,7 +3701,7 @@ public actor AudioTranscriptionQueries {
                            ) AS path_rank
                     FROM scan CROSS JOIN audio_captures AS c ON c.id = scan.id
                     WHERE c.source IN ('microphone','system')
-                      AND (c.batch_audio_path != '' OR (\(Self.retainedDraftSQL("c", successorClocks: successorClocks))
+                      AND (c.batch_audio_path != '' OR (\(Self.retainedDraftSQL("c", successorClocks: successorClocks, localReview: true))
                           AND NOT EXISTS (SELECT 1 FROM audio_captures AS existing
                               WHERE existing.batch_audio_path=c.audio_path AND existing.source!='word')))
                       AND \(recordingPath) != ?6 \(exclusions) \(recoveryPaths)
@@ -3723,7 +3777,7 @@ public actor AudioTranscriptionQueries {
             SELECT DISTINCT \(path) FROM audio_captures
             WHERE transcription_pass = 1
             AND ((batch_audio_path != '' AND transcript_status = 'transcribed')
-                 OR (\(Self.retainedDraftSQL("audio_captures", successorClocks: successorClocks))
+                 OR (\(Self.retainedDraftSQL("audio_captures", successorClocks: successorClocks, localReview: true))
                      AND NOT EXISTS (SELECT 1 FROM audio_captures AS existing
                                      WHERE existing.batch_audio_path=audio_captures.audio_path AND existing.source!='word')))
             AND source NOT IN ('word')

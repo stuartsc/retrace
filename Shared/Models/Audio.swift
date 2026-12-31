@@ -32,17 +32,18 @@ public enum TranscriptDisplayText {
               (words.first == "[" && words.last == "]") ||
               (words.first == "*" && words.last == "*") else { return words }
         let cue = words.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch cue {
-        case "silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
-             "background noise", "fire crackling", "water running", "clicking", "door closes", "sighs", "music", "applause",
-             "alarm", "background", "beep", "bell", "breathing", "chime", "click", "clapping", "cough", "coughing",
-             "crackle", "crackling", "door", "doorbell", "fire", "footstep", "footsteps", "inaudible", "keyboard",
-             "knock", "laugh", "laughter", "mouse", "noise", "notification", "ring", "ringing", "sigh", "sound",
-             "sounds", "static", "typing", "waves", "wind", "笑", "笑い":
-            return nil
-        default: return words
-        }
+        return standaloneSoundCues.contains(cue) ? nil : words
     }
+
+    // Also used by local review to avoid treating a caption as a short reply.
+    package static let standaloneSoundCues: Set<String> = [
+        "silence", "silent", "blank audio", "blank_audio", "no audio", "no sound", "no speech",
+        "background noise", "fire crackling", "water running", "clicking", "door closes", "sighs", "music", "applause",
+        "alarm", "background", "beep", "bell", "breathing", "chime", "click", "clapping", "cough", "coughing",
+        "crackle", "crackling", "door", "doorbell", "fire", "footstep", "footsteps", "inaudible", "keyboard",
+        "knock", "laugh", "laughter", "mouse", "noise", "notification", "ring", "ringing", "sigh", "sound",
+        "sounds", "static", "typing", "waves", "wind", "笑", "笑い"
+    ]
 }
 
 /// Versioned queue metadata in the existing audio quality_flags column. These
