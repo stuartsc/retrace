@@ -2674,12 +2674,17 @@ public actor AudioTranscriptionQueries {
         try selectAutomaticBatch(status: "needs_repair", newestFirst: false, after: after)
     }
 
-    /// Newest repair-pending row first (the owner's recent days), for admission without a companion owner.
+    /// Shared by repair selection, admission rechecks and both follow-up
+    /// readings. Older recordings still have the independent oldest turn.
+    /// The fresh first-pass window and its CPU allowance are unchanged.
+    public static let missedReviewWindow: TimeInterval = 7 * 86_400
+
+    /// Newest repair-pending row first, for admission without a companion owner.
     /// The optional descending keyset lets the caller step past rows in failure backoff.
     public func getNewestRepairBatch(before: (startTimeMilliseconds: Int64, id: Int64)? = nil,
                                      recentAt now: Date? = nil) throws -> UntranscribedBatch? {
         let range = try now.map { now -> (Int64, Int64) in
-            let lower = now.addingTimeInterval(-86_400).timeIntervalSince1970 * 1_000
+            let lower = now.addingTimeInterval(-Self.missedReviewWindow).timeIntervalSince1970 * 1_000
             let upper = now.timeIntervalSince1970 * 1_000
             guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
                 throw DatabaseError.queryExecutionFailed("Repair selection requires a representable clock")

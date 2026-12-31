@@ -580,7 +580,7 @@ public actor AudioProcessingManager {
     private func localRecentRepair(_ id: Int64, from reader: any PendingAudioQueueReading) async throws -> UntranscribedBatch? {
         guard !isRepairInBackoff(id),
               let row = try await reader.selectPendingAudio(.reservedRepair(id: id)), row.id == id,
-              (0...86_400).contains(Date().timeIntervalSince(row.startTime)),
+              (0...AudioTranscriptionQueries.missedReviewWindow).contains(Date().timeIntervalSince(row.startTime)),
               row.needsFirstPassRepair || row.windowedExcerpt?.rawAttempted == true,
               await deferredRepairOwner?(id) != true else { return nil }
         return row

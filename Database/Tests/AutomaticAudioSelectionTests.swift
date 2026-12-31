@@ -374,14 +374,23 @@ final class AutomaticAudioSelectionTests: XCTestCase {
     }
 
     func testRecentRepairCursorDoesNotPromoteAncientOrFutureWorkToRecent() async throws {
-        let old = try await seed(at: now.addingTimeInterval(-90_000), status: "needs_repair")
+        let week = now.addingTimeInterval(-7 * 86_400)
+        let old = try await seed(at: week.addingTimeInterval(-0.010), status: "needs_repair")
+        let boundary = try await seed(at: week, status: "needs_repair")
+        let yesterday = try await seed(at: now.addingTimeInterval(-90_000), status: "needs_repair")
         let current = try await seed(at: now.addingTimeInterval(-100), status: "needs_repair")
         _ = try await seed(at: now.addingTimeInterval(30), status: "needs_repair")
         let result = try await queries.getNewestRepairBatch(recentAt: now)
         XCTAssertEqual(result?.id, current)
         let row = try XCTUnwrap(result)
         let earlier = try await queries.getNewestRepairBatch(before: (row.startTimeMilliseconds, row.id), recentAt: now)
-        XCTAssertNil(earlier)
+        XCTAssertEqual(earlier?.id, yesterday)
+        let next = try XCTUnwrap(earlier)
+        let last = try await queries.getNewestRepairBatch(before: (next.startTimeMilliseconds, next.id), recentAt: now)
+        XCTAssertEqual(last?.id, boundary)
+        let edge = try XCTUnwrap(last)
+        let past = try await queries.getNewestRepairBatch(before: (edge.startTimeMilliseconds, edge.id), recentAt: now)
+        XCTAssertNil(past)
         let backlog = try await queries.getOldestRepairBatch()
         XCTAssertEqual(backlog?.id, old)
     }

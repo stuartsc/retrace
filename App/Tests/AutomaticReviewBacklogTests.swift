@@ -20,11 +20,11 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     private static let unclassifiedCount = 1_031
 
     func testAutomaticQualityAndContextKeepFinishedDraftDespitePendingBacklog() async throws {
-        try await checkBacklog(lowPowerDuringCatchUp: false)
+        try await checkBacklog(missedHours: 2, lowPowerDuringCatchUp: false)
     }
 
-    func testQuietLowPowerGrantReviewsMissedContextAtOrdinaryPace() async throws {
-        try await checkBacklog(lowPowerDuringCatchUp: true)
+    func testQuietLowPowerGrantReviews36HourOldDraftAtOrdinaryPace() async throws {
+        try await checkBacklog(missedHours: 36, lowPowerDuringCatchUp: true)
     }
 
     func testOrdinaryGrantReviewsPlayableDraftAfterMissingQualityMedia() async throws {
@@ -338,7 +338,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     func testPairedReviewReservesFourthTurnForOldestEarlierRecording() async throws {
         let fixture = try await makeRecoveryReviewFixture()
         try await fixture.owner.configure(nil)
-        let oldest = try await fixedAAC(fixture, age: 172_800)
+        let oldest = try await fixedAAC(fixture, age: 8 * 86_400)
         _ = try await fixture.media.register(oldest)
         let missed = try await fixedAAC(fixture, age: 7_200, text: Self.missedDraft)
         _ = try await fixture.media.register(missed)
@@ -365,9 +365,9 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     func testPairedReviewKeepsEarlierMissedSpeechEligibleAndUsesOnlyItsOwnManifest() async throws {
         let fixture = try await makeRecoveryReviewFixture()
         try await fixture.owner.configure(nil)
-        let oldest = try await fixedAAC(fixture, age: 172_800, text: Self.olderDraft)
+        let oldest = try await fixedAAC(fixture, age: 8 * 86_400, text: Self.olderDraft)
         let otherManifest = try await fixture.media.register(oldest)
-        let missed = try await fixedAAC(fixture, age: 7_200)
+        let missed = try await fixedAAC(fixture, age: 7 * 86_400)
         _ = try await fixture.media.register(missed)
         let authority = try await pairAgain(fixture)
         let scan = try XCTUnwrap(authority.earlier)
@@ -1053,7 +1053,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         XCTAssertEqual(reviewFlags(playableAfter), reviewFlags(playableBefore).union(receiptFlags))
     }
 
-    private func checkBacklog(lowPowerDuringCatchUp: Bool) async throws {
+    private func checkBacklog(missedHours: Int, lowPowerDuringCatchUp: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("automatic-review-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                attributes: [.posixPermissions: 0o700])
@@ -1074,12 +1074,12 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let writer = AudioSegmentWriter(storageRoot: root)
         let recording = try await saveFinishedDraft(start: start, writer: writer, queries: queries, root: root)
         try await saveContext(start: start.addingTimeInterval(-10), writer: writer, queries: queries)
-        let missedStart = now.addingTimeInterval(-2 * 3_600)
+        let missedStart = now.addingTimeInterval(-Double(missedHours) * 3_600)
         let missed = try await saveFinishedDraft(start: missedStart, writer: writer, queries: queries,
             root: root, text: Self.missedDraft, frames: 64_000)
         try await saveContext(start: missedStart.addingTimeInterval(-10), writer: writer, queries: queries)
         // Put a reviewable recording before the blank rows so the old history-first fallback can reach it.
-        let older = try await saveFinishedDraft(start: now.addingTimeInterval(-7 * 86_400), writer: writer,
+        let older = try await saveFinishedDraft(start: now.addingTimeInterval(-8 * 86_400), writer: writer,
             queries: queries, root: root, text: Self.olderDraft, frames: 32_000)
 
         let storeID = try await database.activityStoreID()
@@ -1089,6 +1089,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let manifest = try await media.registerAuthoredBatch(recording)
         let missedManifest = try await media.registerAuthoredBatch(missed)
         _ = try await media.registerAuthoredBatch(older)
+        let missedAAC = try Data(contentsOf: missed.fileURL)
         let originalAAC = try Data(contentsOf: recording.fileURL)
         let decoded = try AudioFileDecoder.decodeVerified(originalAAC, expectedFrames: manifest.frameCount)
         let mediaReader = verifiedMediaReader(markers: markers, media: media)
@@ -1184,15 +1185,17 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             context: missedContextManager, now: now, expectedRest: .seconds(lowPowerDuringCatchUp ? 15 : 3))
         let missedAfterQuality = try await reader.getRetainedFirstPassEntry(id: missed.rawBatchID)
         guard reviewFlags(missedAfterQuality).contains(AudioPreparationMetadata.wordReview) else {
-            return XCTFail("Pass 2 should review the two-hour-old draft before the historical quality candidate")
+            return XCTFail("Pass 2 should review the \(missedHours)-hour-old draft before the historical quality candidate")
         }
         XCTAssertEqual(missedAfterQuality?.text, Self.missedDraft)
         XCTAssertEqual(reviewFlags(missedAfterQuality), reviewFlags(first))
 
+        let missedScope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: now.addingTimeInterval(-7 * 86_400), before: since)
         let missedContext = try await reader.selectAutomaticRefinement(inputPass: 2,
-            recentSince: missedStart, before: nil, excluding: [], requireNearbyContext: true)
+            scope: missedScope, cursor: nil, excluding: [], requireNearbyContext: true)
         guard case .candidate(let eligible) = missedContext else {
-            return XCTFail("The reviewed two-hour-old draft should be eligible for Pass 3")
+            return XCTFail("The reviewed \(missedHours)-hour-old draft should be eligible for Pass 3")
         }
         XCTAssertEqual(eligible.path, missed.relativePath)
 
@@ -1214,8 +1217,18 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             reviewFlags(missedAfterQuality).union([AudioPreparationMetadata.contextReview]))
         let olderSearchResults = try await queries.searchTranscriptions(query: "archive")
         XCTAssertEqual(olderSearchResults.map(\.id), [older.rawBatchID])
+        XCTAssertEqual(olderSearchResults.map(\.text), [Self.olderDraft])
         XCTAssertEqual(reviewFlags(olderSearchResults.first), [AudioPreparationMetadata.nativeFirstPassPending])
-        let missedAAC = try Data(contentsOf: missed.fileURL)
+        let reviewedStart = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: missedStart, before: missedStart.addingTimeInterval(1))
+        for pass in [1, 2] {
+            let next = try await reader.selectAutomaticRefinement(inputPass: pass, scope: reviewedStart,
+                cursor: nil, excluding: [], requireNearbyContext: pass == 2)
+            guard case .exhausted = next else {
+                return XCTFail("The missed draft was eligible again for Pass \(pass + 1)")
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: missed.fileURL), missedAAC)
         let missedPCM = try AudioFileDecoder.decodeVerified(missedAAC, expectedFrames: missedManifest.frameCount).data
         let missedCalls = await model.calls.dropFirst(calls.count)
         XCTAssertEqual(missedCalls.map(\.prompt), [nil, Self.neighbour])
