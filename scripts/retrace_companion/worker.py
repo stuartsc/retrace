@@ -112,12 +112,13 @@ class Processor:
         return result
 
     def cache(self, stage):
-        # The key identifies the immutable job/baseline contract. Keep the
-        # v5 namespace so an outstanding repair still resolves the exact
-        # quality evidence it was issued against. Only uncached jobs change.
+        # An outstanding repair still needs its exact v5 quality receipt.
+        # Give newly issued repairs their own recipe so pre-fix confidence
+        # flags cannot leak in from an earlier acoustic cache entry.
+        version = "v6-repair-word-confidence" if stage == "repair" else "v5-exact-quality"
         recipe = hashlib.sha256(encode({
             "stage": stage,
-            "recipe": "mlx-large-v3-pyannote-exclusive-voices-v5-exact-quality",
+            "recipe": f"mlx-large-v3-pyannote-exclusive-voices-{version}",
             "pins": Path(__file__).parents[1].joinpath("audio_worker/runtime-pins.json").read_text(),
         })).hexdigest()
         return self.root / "audio-results" / recipe
@@ -201,7 +202,7 @@ class Processor:
         }
 
     def repair(self, parsed, wav, baseline):
-        from .repair import accept_repair, overlaps
+        from .repair import accept_repair, overlaps, review_reasons
 
         started = time.monotonic()
         evidence = baseline["qualityEvidence"]
@@ -214,6 +215,20 @@ class Processor:
         result = deepcopy({key: value for key, value in baseline.items() if key != "qualityEvidence"})
         accepted = bool(candidate.get("words")) and accept_repair(original, candidate, evidence["averageLogprob"], score)
         if accepted:
+            # The quality receipt describes the previous reading. Keep the
+            # recording-level warnings, then score the words we actually send.
+            # An improved mean alone cannot vouch for every token.
+            original_reasons = baseline.get("reviewReasons", ())
+            selected = dict(candidate, turns=evidence["turns"])
+            reasons = review_reasons(selected, score, faint="faint" in original_reasons)
+            for reason in ("overlap", "uncertainName", "disagreement"):
+                if reason in original_reasons and reason not in reasons:
+                    reasons.append(reason)
+            if "lowConfidence" not in reasons and any(
+                word.get("asrProbability") is None for word in selected["words"]
+            ):
+                reasons.append("lowConfidence")
+            result["reviewReasons"] = reasons
             result.update({key: candidate[key] for key in fields})
             result["segments"] = align_words(candidate["words"], evidence["turns"], job_id=parsed.identifier,
                                              continuity=evidence["continuity"])
@@ -262,8 +277,11 @@ class Processor:
         else:
             proof = quality_evidence_sha256(result)
             tail = result["qualityEvidence"].get("tailRecovery")
-            if "disagreement" not in reasons and preview_disagrees(preview, result["text"]):
-                reasons.append("disagreement")
+        # The same PCM may have several Live hypotheses. Check only the
+        # exact request interval, after the acoustic cache read and outside
+        # its evidence digest, for either an accepted or a retained reading.
+        if "disagreement" not in reasons and preview_disagrees(preview, result["text"]):
+            reasons.append("disagreement")
         return {
             "reviewReasons": reasons,
             "qualityEvidenceSHA256": proof,

@@ -50,6 +50,12 @@ remote command execution, automatic model download, or automatic speaker naming.
   failed jobs retain a categorical reason and a 30-second retry delay. Audio jobs
   reuse immutable results when only first-pass text changes. Original first-pass
   text stays in the App request and its hash binds every enhancement.
+- A new repair scores its own words and keeps unresolved recording and speaker
+  warnings. A missing word probability counts as uncertain. The recorder still
+  decides which wording is safe to show. Both stages compare each response with
+  the Live words only when both cover exactly the same interval. The original
+  quality cache stays at v5 for pending jobs. New repair work uses a separate v6
+  cache. Already published results remain immutable.
 - Microphone jobs are bounded to 60 seconds of exact UUID generation/continuity
   samples at 16 kHz. Verified AAC objects and their sample offsets remain separate
   from approximate wall-clock placement. Producers must choose exact source ranges;

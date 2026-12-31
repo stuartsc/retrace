@@ -101,6 +101,56 @@ class RepairTests(unittest.TestCase):
         )
 
 
+    def test_accepted_retry_rechecks_the_words_that_leave_the_worker(self):
+        # A higher mean score can still conceal one weak word.
+        job = SimpleNamespace(identifier="a" * 64, sample_count=32000, source="microphone")
+        processor = Processor(Path("."), None)
+        original = {"text": "blue", "language": "en", "segments": [{"words": [
+            {"text": "blue", "start": 0.1, "end": 0.4, "asrProbability": 0.95}
+        ]}], "unplacedWords": 0, "reviewReasons": ["faint", "disagreement"],
+            "qualityEvidence": {"averageLogprob": -0.8, "continuity": {},
+                                "turns": [{"start": 0, "end": 2, "cluster": "A"}]},
+            "processingSeconds": 0.1, "totalSeconds": 0.2, "processPeakResidentBytes": 1}
+        for confidence, expected in [(None, True), (0.15, True), (0.99, False)]:
+            with self.subTest(confidence=confidence):
+                def retry(_wav, _duration, baseline):
+                    baseline["text"] = "blue bird"
+                    word = {"text": "bird", "start": 0.5, "end": 1.0}
+                    if confidence is not None:
+                        word["asrProbability"] = confidence
+                    baseline["words"].append(word)
+                    return baseline, -0.2
+
+                processor.audio = SimpleNamespace(repair=retry)
+                repaired = processor.repair(job, None, original)
+                self.assertEqual(repaired["repairDisposition"], "accepted")
+                self.assertIn("faint", repaired["reviewReasons"])
+                self.assertIn("disagreement", repaired["reviewReasons"])
+                self.assertEqual("lowConfidence" in repaired["reviewReasons"], expected)
+                self.assertEqual(original["reviewReasons"], ["faint", "disagreement"])
+                self.assertEqual(repaired["repairQualityEvidenceSHA256"], quality_evidence_sha256(original))
+
+    def test_resolved_blank_has_new_word_evidence_and_keeps_voice_uncertainty(self):
+        processor = Processor(Path("."), None)
+        job = SimpleNamespace(source="microphone", sample_count=32000, identifier="a" * 64)
+        first = {"text": "", "language": "en", "segments": [], "unplacedWords": 0,
+                 "reviewReasons": ["blank", "uncertainName", "faint", "lowConfidence"],
+                 "qualityEvidence": {"averageLogprob": None, "continuity": {},
+                                     "turns": [{"start": 0.0, "end": 2.0, "cluster": "A"}]},
+                 "processingSeconds": 0.2, "totalSeconds": 0.3, "processPeakResidentBytes": 1}
+
+        def retry(_wav, _duration, candidate):
+            candidate.update(text="Hello", words=[
+                {"text": "Hello", "start": 0.1, "end": 1.1, "asrProbability": .98}
+            ])
+            return candidate, -0.12
+
+        processor.audio = SimpleNamespace(repair=retry)
+        result = processor.repair(job, None, first)
+        self.assertEqual(result["repairDisposition"], "accepted")
+        self.assertCountEqual(result["reviewReasons"], ["uncertainName", "faint"])
+        self.assertIn("blank", first["reviewReasons"])
+
     def test_specific_reasons_and_unchanged_retry(self):
         ordinary = {"text": "Send it to Stuart.", "words": [{"asrProbability": .22}], "turns": []}
         self.assertEqual(review_reasons(ordinary, -.4, preview="Send it to Stewart"), ["disagreement", "lowConfidence"])
@@ -348,6 +398,8 @@ class TailRepairTests(unittest.TestCase):
                 retry_id = hashlib.sha256(encode(retry)).hexdigest()
                 repaired = processor.process(retry_id, retry)["speakerEnrichment"]
                 self.assertEqual(repaired["repairDisposition"], "retained")
+                self.assertIn("disagreement", enrichment["reviewReasons"])
+                self.assertEqual(repaired["reviewReasons"], enrichment["reviewReasons"])
                 self.assertEqual(repaired["turns"], enrichment["turns"])
                 self.assertNotIn("tailRecovery", repaired)
                 self.assertEqual(repaired["qualityEvidenceSHA256"], proof)

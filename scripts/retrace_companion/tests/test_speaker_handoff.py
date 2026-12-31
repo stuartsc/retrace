@@ -72,6 +72,16 @@ class SpeakerHandoffTests(unittest.TestCase):
             job["speaker"]["sourceIdentity"]["sampleCount"] = 32000
             job["speaker"]["media"][0]["countSamples"] = 32000
             processor = Processor(root, root)
+            def v5_cache(stage):
+                recipe = hashlib.sha256(encode({
+                    "stage": stage,
+                    "recipe": "mlx-large-v3-pyannote-exclusive-voices-v5-exact-quality",
+                    "pins": (HERE / "runtime-pins.json").read_text(),
+                })).hexdigest()
+                return root / "audio-results" / recipe
+            self.assertEqual(processor.cache("quality"), v5_cache("quality"))
+            with self.subTest(cache="repair"):
+                self.assertNotEqual(processor.cache("repair"), v5_cache("repair"))
             processor.audio = SimpleNamespace(
                 pins=json.loads((HERE / "runtime-pins.json").read_bytes()),
                 last_average_logprob=-1.4,
@@ -116,16 +126,35 @@ class SpeakerHandoffTests(unittest.TestCase):
             self.assertFalse(list(root.rglob("*.candidate.json")))
             def retry_acoustic(wav, duration, original):
                 self.assertEqual(original["words"], [{"text":"blue","start":0,"end":.3}])
-                return (dict(original, text="blue bird", words=[{"text":"blue", "start":0, "end":.3},
-                                                                {"text":"bird", "start":.3, "end":.6}]), -.2)
+                return (dict(original, text="blue bird", words=[
+                    {"text": "blue", "start": 0, "end": .3, "asrProbability": .95},
+                    {"text": "bird", "start": .3, "end": .6, "asrProbability": .96},
+                ]), -.2)
             processor.audio.repair = retry_acoustic
             corrected = processor.process(hashlib.sha256(encode(retry)).hexdigest(), retry)["speakerEnrichment"]
             self.assertEqual((corrected["repairDisposition"], corrected["enhancedText"]), ("accepted", "blue bird"))
+            self.assertNotIn("lowConfidence", corrected["reviewReasons"])
+            self.assertIn("lowConfidence", answer["speakerEnrichment"]["reviewReasons"])
             self.assertEqual(corrected["qualityEvidenceSHA256"], proof)
+            self.assertIn("disagreement", corrected["reviewReasons"])
             self.assertEqual(corrected["turns"][0]["continuitySpeakerID"], turns[0]["continuitySpeakerID"])
             self.assertEqual([w["text"] for w in corrected["turns"][0]["words"]], ["blue","bird"])
             backend.repair = lambda *_: self.fail("An accepted replay started a second acoustic retry")
             self.assertEqual(processor.process(hashlib.sha256(encode(retry)).hexdigest(), retry)["speakerEnrichment"], corrected)
+            # The media cache does not contain a particular Live reading.
+            # Reusing it with the right words or a longer original must not
+            # inherit an unrelated mismatch or start another inference.
+            for selected in (
+                dict(job["speaker"], firstPassText="Blue bird."),
+                dict(job["speaker"], firstPassSourceIdentity=dict(
+                    job["speaker"]["sourceIdentity"], sampleCount=48000)),
+            ):
+                alternative = dict(retry, speaker=selected)
+                key = hashlib.sha256(encode(alternative)).hexdigest()
+                replay = processor.process(key, alternative)["speakerEnrichment"]
+                self.assertEqual(replay["qualityEvidenceSHA256"], proof)
+                self.assertNotIn("disagreement", replay["reviewReasons"])
+                self.assertEqual(replay["enhancedText"], "blue bird")
             quality_file, = processor.cache("quality").glob("*.json")
             quality = json.loads(quality_file.read_bytes())
             self.assertEqual(quality["text"], "blue")
