@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.31.4"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.31.5"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "b4036fd03c2f67a43937ea9649fde5d98dd2251cd9d812f173e17801a30cd5d9"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "ffb8782cea7e8299cf28b18d85fb6ea2487aecc2146964f4dc3028e80f7b0e36"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioPrivacyManagedStores.swift",
@@ -545,6 +545,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/Companion/CompanionTranscriptSelection.swift",
     "App/Companion/CompanionTranscriptSnapshot.swift",
     "App/Companion/CompanionWire.swift",
+    "App/Companion/EarlierRecordingReview.swift",
     "App/ConversationOverlapVerifier.swift",
     "App/DataAdapter.swift",
     "App/LiveAudioContextReader.swift",
@@ -564,6 +565,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/RetraceCommands/RetraceSpeakerCommands.swift",
     "App/RollingLiveSpeechRecognizer.swift",
     "App/ServiceContainer.swift",
+    "App/TimelineMarkerService.swift",
     "App/TranscriptPreparation.swift",
     "App/VoiceMarkers/AudioPrivacyMediaRetirement.swift",
     "App/VoiceMarkers/MarkerAudioMediaService.swift",
@@ -574,6 +576,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Database/AudioPrivacyInterval.swift",
     "Database/AudioPrivacyMediaDelivery.swift",
     "Database/Companion/CompanionDeliveryDatabase.swift",
+    "Database/Context/CompanionCandidatePersistence.swift",
     "Database/Context/ContextDatabase.swift",
     "Database/DatabaseManager.swift",
     "Database/Queries/AudioTranscriptionQueries.swift",
@@ -668,6 +671,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "Capture/Tests/MicrophoneInputRoutingTests.swift",
     "Database/Tests/AudioRepairPolicyTests.swift",
     "Database/Tests/AutomaticAudioSelectionTests.swift",
+    "Database/Tests/CompanionEligibilityTests.swift",
     "Database/Tests/PendingAudioCommitTests.swift",
     "Database/Tests/PreviousRecoveryRecordingTests.swift",
     "Database/Tests/RecoveryRecordingCommitTests.swift",
@@ -694,7 +698,9 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "Storage/Tests/RecoveryRecordingStoreTests.swift",
     "Storage/Tests/VerifiedBlankPublicationTests.swift",
     "UI/Tests/ConversationReadingTests.swift",
+    "UI/Tests/DashboardSavedRecordingsTests.swift",
     "UI/Tests/LiveContextNativeViewTests.swift",
+    "UI/Tests/LiveContextRecordingFixture.swift",
     "UI/Tests/LiveContextScrollInteractionTests.swift",
     "UI/Tests/LiveContextWorkspaceTests.swift",
     "UI/Tests/LiveConversationTests.swift",
@@ -709,6 +715,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
 }
 VERIFIED_TRANSCRIPTION_NEW_FILES = {
     "App/Companion/CompanionTranscriptSelection.swift",
+    "App/Companion/EarlierRecordingReview.swift",
     "App/ManualTranscriptReviews.swift",
     "App/RecoveryAudioPlayback.swift",
     "App/RecoveryReviewReconciliation.swift",
@@ -737,6 +744,7 @@ VERIFIED_TRANSCRIPTION_NEW_FILES = {
     "Storage/Tests/AudioEncoderRecoveryTests.swift",
     "Storage/Tests/RecordingPCMTests.swift",
     "Storage/Tests/RecoveryRecordingStoreTests.swift",
+    "UI/Tests/LiveContextRecordingFixture.swift",
     "UI/Tests/ManualRefinementPresentationTests.swift",
 }
 VERIFIED_TRANSCRIPTION_SUPPORT = {

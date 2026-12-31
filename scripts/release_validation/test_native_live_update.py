@@ -110,7 +110,12 @@ class NativeLiveUpdateTests(unittest.TestCase):
             self.assertIn(f"{component}/Tests/RecoveryReviewReconciliationTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
         self.assertIn("Database/RecoveryReviewSources.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("Processing/Tests/RecoverySuccessorFirstPassTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
-        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.31.4")
+        self.assertIn("App/Companion/EarlierRecordingReview.swift", bundle.VERIFIED_TRANSCRIPTION_NEW_FILES)
+        self.assertIn("App/Companion/EarlierRecordingReview.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
+        self.assertIn("Database/Context/CompanionCandidatePersistence.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
+        self.assertIn("Database/Tests/CompanionEligibilityTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
+        self.assertIn("UI/Tests/LiveContextRecordingFixture.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
+        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.31.5")
         required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
         changes = {path: "A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else "M" for path in required}
         self.assertEqual(bundle.verified_transcription_sources(changes), sorted(bundle.VERIFIED_TRANSCRIPTION_SOURCES))
