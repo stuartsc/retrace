@@ -45,6 +45,10 @@ public actor AudioTranscriptionQueries {
     private let db: OpaquePointer
     private let conversationLineage: ConversationAudioLineage?
 
+    package nonisolated func hasLinkedOpening(_ batch: UntranscribedBatch) -> Bool {
+        conversationLineage?.hasLinkedOpening(batch) == true
+    }
+
     public nonisolated func excerptWindows(rowID: Int64, manifest: AudioMediaManifest, saved: String) -> [Range<Int64>]? {
         conversationLineage?.excerptWindows(rowID: rowID, manifest: manifest, saved: saved)
     }
