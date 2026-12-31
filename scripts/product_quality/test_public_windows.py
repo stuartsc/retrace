@@ -270,7 +270,20 @@ class InputGuards(unittest.TestCase):
                 benchmark.checked_model()
             versions.assert_any_call("tiktoken")
             versions.side_effect = lambda name: "1"
+            (model / "README.md").write_text("Model documentation")
+            (model / ".gitattributes").write_text("*.npz filter=lfs")
             self.assertEqual(benchmark.checked_model(), (model, "fixed"))
+            extra = model / "weights.safetensors"
+            extra.write_bytes(b"unlocked model")
+            with self.assertRaisesRegex(benchmark.InputError, "^model_files$"):
+                benchmark.checked_model()
+            extra.unlink()
+            metadata = model / "README.md"
+            metadata.unlink()
+            metadata.mkdir()
+            with self.assertRaisesRegex(benchmark.InputError, "^model_files$"):
+                benchmark.checked_model()
+            metadata.rmdir()
             weights.write_bytes(b"wrong weights")
             with self.assertRaisesRegex(benchmark.InputError, "^model_digest$"):
                 benchmark.checked_model()

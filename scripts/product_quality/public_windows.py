@@ -231,7 +231,12 @@ def checked_model():
     require(all(version(name) == lock["packages"][name]["version"] for name in PACKAGES), "package_version")
     pin = pins["models"][MODEL_NAME]
     model = Path.home() / ".cache/huggingface/hub" / ("models--" + MODEL_NAME.replace("/", "--")) / "snapshots" / pin["revision"]
-    require(model.is_dir() and {path.name for path in model.iterdir()} == set(pin["files"]), "model_files")
+    require(model.is_dir(), "model_files")
+    entries = {path.name: path for path in model.iterdir()}
+    metadata = entries.keys() - pin["files"].keys()
+    require(pin["files"].keys() <= entries.keys()
+            and metadata <= {"README.md", ".gitattributes"}
+            and all(entries[name].is_file() for name in metadata), "model_files")
     for name, digest in pin["files"].items():
         path = model / name
         require(path.is_file() and file_sha(path) == digest, "model_digest")
