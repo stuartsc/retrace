@@ -78,7 +78,8 @@ actor ConversationOverlapVerifier {
                   current.storeID == candidate.storeID, current.source == candidate.source,
                   current.earlierFile == candidate.earlierFile, current.laterFile == candidate.laterFile,
                   current.earlierTextSHA256 == candidate.earlierTextSHA256, current.laterTextSHA256 == candidate.laterTextSHA256,
-                  current.samples == candidate.samples, current.words == candidate.words,
+                  current.samples == candidate.samples, current.verificationWindow == candidate.verificationWindow,
+                  current.words == candidate.words,
                   current.laterFinalSpelling == candidate.laterFinalSpelling,
                   current.earlierWords == candidate.earlierWords, current.laterWords == candidate.laterWords,
                   earlierMedia == evidence.earlierMedia, laterMedia == evidence.laterMedia,
@@ -317,7 +318,8 @@ actor ConversationOverlapVerifier {
                     try await service.prepareConversationModel()
                     return try await Self.verifyRecordedAudio(candidate, earlierAAC: earlierAAC, laterAAC: laterAAC) { pcm in
                         try fence.withAdmission {}
-                        return try await service.recogniseConversationSegment(pcm, languageHint: languageHint)
+                        return try await service.recogniseConversationSegment(pcm, languageHint: languageHint,
+                            locatingWords: candidate.verificationWindow != nil)
                     }
                 } catch is TranscriptionError {
                     try BackgroundProcessingContext.checkCancellation()
@@ -356,14 +358,27 @@ actor ConversationOverlapVerifier {
         }
         // The two encoders can render the same edge differently. Retry only an uncertain
         // decode against the other file's exact same sample interval, never a neighbour.
-        let shared = [slice(earlier, candidate.earlierFile, candidate.samples),
-                      slice(later, candidate.laterFile, candidate.samples)]
+        let interval = candidate.verificationWindow ?? candidate.samples
+        let shared = [slice(earlier, candidate.earlierFile, interval),
+                      slice(later, candidate.laterFile, interval)]
         var sharedConfirmed = false
+        var located: [Range<Int64>]?
         for pcm in shared where hasVoiceEnergy(pcm) {
             try BackgroundProcessingContext.checkCancellation()
             let recognition = try await recognise(pcm)
             guard recognition.hasConfidentSpeech else { continue }
             let words = ConversationOverlapCandidate.normalisedWords(recognition.text)
+            if candidate.verificationWindow != nil {
+                guard words.count <= 128 else { return nil }
+                let occurrences = matches(candidate.words, in: words)
+                guard occurrences.count <= 1 else { return nil }
+                if occurrences.isEmpty { continue }
+                guard let placement = Self.locate(candidate.words, in: recognition, origin: interval.lowerBound,
+                                                  count: Int64(interval.count)) else { return nil }
+                located = placement
+                sharedConfirmed = true
+                break
+            }
             switch sharedOccurrence(of: candidate.words, in: words, alternate: candidate.laterFinalSpelling) {
             case .ambiguous: return nil
             case .confirmed: sharedConfirmed = true
@@ -372,6 +387,27 @@ actor ConversationOverlapVerifier {
             break
         }
         guard sharedConfirmed else { return nil }
+        if candidate.verificationWindow != nil {
+            // A repetition can straddle either cut. Read each original intact
+            // instead of asking whether either half contains the entire repeat.
+            // Use the same two calls as the usual disjoint outside checks.
+            guard var common = located else { return nil }
+            for (original, file) in [(earlier, candidate.earlierFile), (later, candidate.laterFile)] {
+                try BackgroundProcessingContext.checkCancellation()
+                let result = try await recognise(original)
+                guard let placement = Self.locate(candidate.words, in: result,
+                    origin: file.startSample, count: file.sampleCount) else { return nil }
+                // A sole match elsewhere in either file could be a repeat
+                // which the cropped recogniser never had a chance to hear.
+                for index in common.indices {
+                    guard common[index].overlaps(placement[index]) else { return nil }
+                    common[index] = common[index].clamped(to: placement[index])
+                }
+            }
+            try BackgroundProcessingContext.checkCancellation()
+            return .init(candidate: candidate, recognisedSamples: interval,
+                         checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive)
+        }
         let early = slice(earlier, candidate.earlierFile, candidate.earlierExclusive)
         let late = slice(later, candidate.laterFile, candidate.laterExclusive)
         for pcm in [early, late] {
@@ -385,6 +421,30 @@ actor ConversationOverlapVerifier {
         try BackgroundProcessingContext.checkCancellation()
         return .init(candidate: candidate, recognisedSamples: candidate.samples,
                      checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive)
+    }
+
+    private static func locate(_ target: [String], in result: ConversationSegmentRecognition,
+                               origin: Int64, count: Int64) -> [Range<Int64>]? {
+        guard result.hasConfidentSpeech, result.words.count <= 128 else { return nil }
+        let words = ConversationOverlapCandidate.normalisedWords(result.text)
+        let located = result.words.filter { !ConversationOverlapCandidate.normalisedWord($0.word[...]).isEmpty }
+        guard !located.isEmpty, words == located.map({ ConversationOverlapCandidate.normalisedWord($0.word[...]) })
+        else { return nil }
+        let occurrences = matches(target, in: words)
+        guard occurrences.count == 1, let hit = occurrences.first,
+              !repeats(target, in: Array(words[..<hit.lowerBound])),
+              !repeats(target, in: Array(words[hit.upperBound...])) else { return nil }
+        var ranges: [Range<Int64>] = []
+        var previousEnd: Int64 = 0
+        for word in located[hit] {
+            guard let probability = word.confidence, (0.45...1.0).contains(probability),
+                  word.start >= 0, word.start < word.end, word.end <= Double(count) / 16_000 else { return nil }
+            let start = Int64((word.start * 16_000).rounded()), end = Int64((word.end * 16_000).rounded())
+            guard previousEnd <= start, start < end, end <= count else { return nil }
+            ranges.append((origin + start)..<(origin + end))
+            previousEnd = end
+        }
+        return ranges
     }
 
     /// Reject DC shifts and short clicks. Whisper independently assesses whether the signal is speech.

@@ -1,8 +1,25 @@
 # Updates and changelog
 
-Last updated 30 December 2026.
+Last updated 31 December 2026.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Unreleased · 31 December 2026
+
+- When a refined sentence meets a Live excerpt, check for the same words at the same position in both originals before showing them once. Keep the two readings if the sound or timing is uncertain.
+- Give the opening of a conversation a third check when a later recording contains independently confirmed words entirely outside the opening. A later hint can only support the exact wording the earlier recording produced without it. Keep the original if that check fails or access changes.
+- Keep short borrowed phrases, introduced repeats and changes between “unable” and “able” out of automatic corrections.
+- After a passage break, use spare capacity to show the opening words sooner. Keep one conversation and preserve the original recording and playback when speaker results arrive.
+- Keep word positions we can prove if the recogniser places the last word just beyond the recording. Use the full sentence for playback when the timing is incomplete. An identical partial reading now leaves the draft available for another check.
+- A public speech comparison found that reusing the first audio analysis halved encoder calls with identical output on 11 paired windows. The experiment stays off by default pending sustained performance and accuracy measurements.
+- Keep a quiet ending through a brief dropout at the five-second boundary. Preserve delayed Live words on the same recording if the full reading or its quiet retry found nothing. Show repeated untimed excerpts as partial until there is evidence of more complete speech.
+- Keep each new word with its continuation. Give only longer, consistently quiet previews a gentle lift when it cannot clip the audio. Compare a running repair with Live words that arrive during that repair and reject the result if an edit intervenes.
+- Let very quiet speech reach Live when processing capacity is free. If the first saved reading is empty but still sounds voiced, try a gently raised copy once in the background. Keep the original audio and any words already heard.
+- Keep Live moving when a newer fragment overtakes a slow preview. Preserve the opening words and the original recording. Check repeated phrases against the shared audio before hiding them.
+- Look back up to a week for missed speech, including short replies, while keeping recent words and the oldest waiting audio moving. Interrupting a check before recognition starts leaves its place available. Avoid repeatedly loading a slow model during short pauses in activity.
+- Show a completed comparison even when the original words win. Distinguish unchecked recordings, disputed wording and unavailable audio. Keep a failure visible until a check succeeds.
+- Protect speech alongside bracketed sounds from being dismissed as noise. Check flagged drafts against the registered audio on this Mac and keep them out of companion delivery. One unavailable hint no longer prevents a different eligible recording from supplying earlier context.
+- See the [transcription journal](https://github.com/stuartsc/retrace/blob/e4f2fd33561155f2d6cb20a99633f8a84c101c27/docs/transcription-handoff-20261229.md) for replay results, packaging and the separate CPU experiment. These changes still need signed installation and observation in normal use.
 
 ## Unreleased · 30 December 2026
 
@@ -13,7 +30,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 - Let the contextual review run on mains in Low Power Mode after five idle minutes and a macOS grant. Keep the normal rest between checks. Unplugging or live speech stops that extra work.
 - Recheck the oldest recent speech after a successful review. When a delayed draft appears near the top of yesterday’s queue, give it a turn while continuing through older recordings.
 - Wait for another operation to finish before registering a new recording on the shared database. Only report a save when the recording has its own row. An unrelated rollback or an ignored insert could previously leave a file without the promised transcription job.
-- When a third reading has only repeated words as context, try another recording. Scheduled and manual reviews can screen up to three recordings in one turn without decoding audio for duplicate hints. The [transcription checks](docs/transcription-handoff-20261229.md) cover test recordings, search, deadlines and manual review limits.
+- When a third reading has only repeated words as context, try another recording. Scheduled and manual reviews can screen up to three recordings in one turn without decoding audio for duplicate hints. The [transcription checks](https://github.com/stuartsc/retrace/blob/e4f2fd33561155f2d6cb20a99633f8a84c101c27/docs/transcription-handoff-20261229.md) cover test recordings, search, deadlines and manual review limits.
 - Let the Mac check another recent recording sooner when it is idle, plugged in and still has background time. A new recording needing text can interrupt that extra check. Slow reviews, older work and active use keep their usual breaks.
 - Keep a spoken draft eligible for review when an attempted repair keeps the original wording and its detected language. Skip standalone sound labels.
 - Give missed recordings from the past day a second listening and a contextual check when needed. Preserve regular turns for the oldest recordings, even while newer speech keeps arriving.
@@ -38,7 +55,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 - Check recent speech before older repairs, including recordings whose original draft survived a rejected replacement. Keep the checked outcome separate from a wording change. Reject proposed changes that lose critical wording, quantities or repetition. Context comes from verified nearby recordings on the same track.
 - Give **Process now** a bounded turn on recent quality and context work before historical backfill. Report retained wording, interruptions and errors. **Live → Details** explains the current wait for local review when the scheduler has a request.
 - Keep speech input in order during native start-up. Use one early preview for new speech without letting a speculative fragment become saved history. Check the graphics backend before allocating an accelerated model and measure host recovery from regular CPU samples.
-- Add [repeatable operator checks](scripts/product_quality/README.md) for the running build, recording and review queues, resource pressure and replay failures. See the [verification journal](docs/transcription-handoff-20261229.md) for deployment and acceptance limits.
+- Add [repeatable operator checks](scripts/product_quality/README.md) for the running build, recording and review queues, resource pressure and replay failures. See the [verification journal](https://github.com/stuartsc/retrace/blob/e4f2fd33561155f2d6cb20a99633f8a84c101c27/docs/transcription-handoff-20261229.md) for deployment and acceptance limits.
 
 ## Installed screen update · 29 December 2026
 

@@ -13,6 +13,9 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
     public let earlierTextSHA256: String
     public let laterTextSHA256: String
     public let samples: Range<Int64>
+    /// For mixed readings, the part of the five seconds both readers actually heard.
+    /// A full-overlap certificate alone cannot identify a shorter phrase.
+    public let verificationWindow: Range<Int64>?
     public let words: [String]
     /// Set only for a long verbatim prefix with a known regional spelling at its end.
     /// The two saved strings, their hashes and their exact word ranges stay distinct.
@@ -20,14 +23,14 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
     public let earlierWords: Range<Int>
     public let laterWords: Range<Int>
 
-    public var earlierExclusive: Range<Int64> { earlierFile.startSample..<samples.lowerBound }
-    public var laterExclusive: Range<Int64> { samples.upperBound..<(laterFile.startSample + laterFile.sampleCount) }
+    public var earlierExclusive: Range<Int64> { earlierFile.startSample..<(verificationWindow ?? samples).lowerBound }
+    public var laterExclusive: Range<Int64> { (verificationWindow ?? samples).upperBound..<(laterFile.startSample + laterFile.sampleCount) }
 
     public init?(storeID: UUID, source: AudioSource, earlierRowID: Int64, laterRowID: Int64,
                  earlierFile: LiveAudioSampleIdentity, laterFile: LiveAudioSampleIdentity,
                  earlierTextSHA256: String, laterTextSHA256: String, samples: Range<Int64>,
                  words: [String], earlierWords: Range<Int>, laterWords: Range<Int>,
-                 laterFinalSpelling: String? = nil) {
+                 laterFinalSpelling: String? = nil, verificationWindow: Range<Int64>? = nil) {
         guard source.isNativeCaptureTrack, earlierFile.isValid, laterFile.isValid,
               earlierFile.recordingGeneration == laterFile.recordingGeneration,
               earlierFile.continuityID == laterFile.continuityID, earlierFile.sampleRate == laterFile.sampleRate,
@@ -47,6 +50,12 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
         if let alternate = laterFinalSpelling {
             guard words.count >= 11, let end = words.last, Self.regionalSpellings(end, alternate) else { return nil }
         }
+        if let verificationWindow {
+            guard laterFinalSpelling == nil, verificationWindow.lowerBound >= samples.lowerBound,
+                  verificationWindow.upperBound <= samples.upperBound,
+                  verificationWindow.count >= earlierFile.sampleRate / 2 else { return nil }
+        }
+        self.verificationWindow = verificationWindow
         self.laterFinalSpelling = laterFinalSpelling
         self.storeID = storeID
         self.source = source
@@ -130,6 +139,7 @@ public struct ConversationOverlapProof: Equatable, Sendable {
                  checkedEarlierExclusive: Range<Int64>, checkedLaterExclusive: Range<Int64>) {
         guard !recognisedSamples.isEmpty, candidate.samples.lowerBound <= recognisedSamples.lowerBound,
               recognisedSamples.upperBound <= candidate.samples.upperBound,
+              candidate.verificationWindow.map({ $0 == recognisedSamples }) ?? true,
               checkedEarlierExclusive == candidate.earlierExclusive,
               checkedLaterExclusive == candidate.laterExclusive else { return nil }
         self.candidate = candidate

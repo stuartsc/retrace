@@ -986,6 +986,11 @@ public actor AudioTranscriptionQueries {
         }
 
         guard !transcriptions.contains(where: { Self.hasProtectedWordingFlag($0.qualityFlags) }) else { return [] }
+        if let contextProof, contextProof.usesFollowingWords {
+            guard transcriptions.count <= 256,
+                  transcriptions.allSatisfy({ $0.text.utf8.count <= 4096 }),
+                  contextProof.supportsWording(transcriptions.map(\.text).joined(separator: " ")) else { return [] }
+        }
 
         if let expectedRecording {
             guard !expectedRecording.isUnmarkedShortReply else { return [] }
@@ -1025,7 +1030,9 @@ public actor AudioTranscriptionQueries {
 
             return insertedIDs
         }
-        conversationLineage?.savedSentences(inserted, transcriptions)
+        let retained = contextProof != nil && expectedRecording?.isRetainedWindowedExcerpt == true
+        conversationLineage?.savedSentences(inserted, transcriptions, replacing: nil,
+            retaining: retained ? expectedRecording?.inputText : nil)
         return inserted
     }
 
@@ -1051,7 +1058,7 @@ public actor AudioTranscriptionQueries {
                                     mediaIsCurrent: @escaping @Sendable () -> Bool) throws -> [Int64] {
         let manifest = review.media.manifest
         let batchAudioPath = manifest.relativePath
-        guard !context.isEmpty, let lineage = conversationLineage,
+        guard !context.isEmpty, contextProof?.usesFollowingWords != true, let lineage = conversationLineage,
               expected.isRetainedWindowedExcerpt, expected.awaitingContext,
               let original = expected.rows.first, original.isConversationOverlapRecording,
               review.media.privacyFence === privacyFence, review.media.rowID == original.id,
@@ -4480,49 +4487,74 @@ public actor AudioTranscriptionQueries {
     public struct CheckedHint: Sendable {
         let manifest: AudioMediaManifest
         let runs: [Range<Int>]
+        // Lives only until the writer commits the review. The reader retains
+        // a keyed fingerprint, never a second copy of the model output.
+        let unprompted: String?
 
         public init(manifest: AudioMediaManifest, runs: [Range<Int>]) {
+            self.init(manifest: manifest, runs: runs, unprompted: nil)
+        }
+
+        package init(manifest: AudioMediaManifest, runs: [Range<Int>], unprompted: String?) {
             self.manifest = manifest
             self.runs = runs
+            self.unprompted = unprompted
         }
     }
 
     private func checkedNeighbourTextRows(_ pair: ConversationAudioLineage.HintPair,
                                           continuing parent: OpaquePointer?) throws -> RefinementRecording? {
-        if let parent {
+        if parent != nil {
             guard !Self.automaticRecoveryOnly, Self.earlierReview == nil else { return nil }
-            return try readRefinementRows(batchAudioPath: pair.earlier.path, inputPass: 1, pinned: nil, continuing: parent)
+        } else if let pinned = Self.earlierReview {
+            guard pinned.pass == 2, pinned.candidate.rowID == pair.target.rowID,
+                  Self.permitsReviewMedia(pair.target.manifest) else { return nil }
+        } else if Self.automaticRecoveryOnly && !Self.isAutomaticRecoveryPath(pair.neighbour.path) {
+            return nil
         }
-        guard let pinned = Self.earlierReview else {
-            return try recordingForRefinement(batchAudioPath: pair.earlier.path, inputPass: 1)
-        }
-        guard pinned.pass == 2, pinned.candidate.rowID == pair.target.rowID,
-              Self.permitsReviewMedia(pair.target.manifest) else { return nil }
-        return try readRefinementRows(batchAudioPath: pair.earlier.path, inputPass: 1, pinned: nil)
+        return try readRefinementRows(batchAudioPath: pair.neighbour.path,
+            inputPass: pair.neighbour.hasSettled ? 3 : 1, pinned: nil, continuing: parent)
     }
 
     private func checkedHintText(_ pair: ConversationAudioLineage.HintPair,
                                  recording: RefinementRecording,
                                  lineage: ConversationAudioLineage,
                                  continuing parent: OpaquePointer? = nil) throws -> String? {
-        let earlier = pair.earlier, target = pair.target
+        let neighbour = pair.neighbour, target = pair.target
         guard recording.awaitingContext, recording.retainedWindowedExcerptID == target.rowID,
               recording.source == target.manifest.source, recording.startTime == target.start,
               try RecallSQL.nativeStore(db) == target.manifest.nativeStoreID,
-              let previous = try checkedNeighbourTextRows(pair, continuing: parent),
-              previous.retainedWindowedExcerptID == earlier.rowID,
-              previous.startTime == earlier.start, previous.source == earlier.manifest.source,
-              previous.orderedInput.first?.qualityFlags?.split(separator: ",")
-                .contains(Substring(Self.reviewedWordingFlag)) == true,
-              lineage.excerptWindows(rowID: target.rowID, manifest: target.manifest, saved: recording.inputText) != nil,
-              lineage.excerptWindows(rowID: earlier.rowID, manifest: earlier.manifest, saved: previous.inputText) != nil
+              let checked = try checkedNeighbourTextRows(pair, continuing: parent),
+              checked.startTime == neighbour.start, checked.source == neighbour.manifest.source,
+              let raw = checked.rows.first, raw.id == neighbour.rowID, raw.batchAudioPath == nil,
+              raw.audioPath == neighbour.path, raw.transcriptionPass == 1,
+              raw.qualityFlags?.split(separator: ",").contains(Substring(Self.reviewedWordingFlag)) == true,
+              lineage.excerptWindows(rowID: target.rowID, manifest: target.manifest, saved: recording.inputText) != nil
         else { return nil }
-        let words = previous.inputText.split(whereSeparator: \.isWhitespace)
-        guard pair.words.lowerBound >= 0, pair.words.upperBound <= words.count else { return nil }
-        let snippet = words[pair.words].joined(separator: " ")
-        guard !AudioRefinementHint.independentContext(snippet, saved: recording.inputText).isEmpty,
-              lineage.stillCurrent(pair) else { return nil }
-        return snippet
+        if neighbour.hasSettled {
+            guard pair.isFollowing, checked.rows.count == checked.orderedInput.count + 1,
+                  lineage.matchesPublished(neighbour, original: raw.text, rows: checked.orderedInput) else { return nil }
+        } else {
+            guard checked.retainedWindowedExcerptID == neighbour.rowID,
+                  lineage.excerptWindows(rowID: neighbour.rowID, manifest: neighbour.manifest, saved: checked.inputText) != nil
+            else { return nil }
+        }
+        let words = checked.inputText.split(whereSeparator: \.isWhitespace)
+        // All ranges were checked against the original sound. A repeated
+        // phrase can cover the nearest one without invalidating the others.
+        func triples(_ text: String) -> Set<[Substring]> {
+            let fields = AudioRefinementHint.comparableText(text).split(separator: " ")
+            return Set(fields.indices.dropLast(2).map { Array(fields[$0..<($0 + 3)]) })
+        }
+        let existing = pair.isFollowing ? triples(recording.inputText) : []
+        for run in pair.options {
+            guard run.words.lowerBound >= 0, run.words.upperBound <= words.count else { return nil }
+            let snippet = words[run.words].joined(separator: " ")
+            guard !AudioRefinementHint.independentContext(snippet, saved: recording.inputText).isEmpty,
+                  !pair.isFollowing || existing.isDisjoint(with: triples(snippet)) else { continue }
+            return lineage.stillCurrent(pair) ? snippet : nil
+        }
+        return nil
     }
 
     private func checkedContextSelection(lineage: ConversationAudioLineage, since cutoff: Date,
@@ -4577,13 +4609,23 @@ public actor AudioTranscriptionQueries {
         fileprivate let rows: [Int64]
         fileprivate let reviews: [UUID]
         fileprivate var mediaCheck: (@Sendable () -> Bool)? = nil
+        fileprivate var targetReading: (@Sendable (String) -> Bool)? = nil
+
+        // A following phrase may help recover alignment. It may never supply
+        // the words being saved for an earlier recording.
+        package var usesFollowingWords: Bool { targetReading != nil }
+
+        package func supportsWording(_ candidate: String) -> Bool {
+            targetReading?(candidate) ?? true
+        }
 
         // Synchronous. Safe immediately before native inference, which must
         // never suspend an actor while it owns the model pointer.
         public func admitsMedia() -> Bool { mediaCheck?() ?? true }
 
         public static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.rows == rhs.rows && lhs.reviews == rhs.reviews && lhs.text.utf8.elementsEqual(rhs.text.utf8)
+            lhs.rows == rhs.rows && lhs.reviews == rhs.reviews && lhs.usesFollowingWords == rhs.usesFollowingWords &&
+                lhs.text.utf8.elementsEqual(rhs.text.utf8)
         }
     }
 
@@ -4604,14 +4646,24 @@ public actor AudioTranscriptionQueries {
             !AudioRefinementHint.independentContext(confirmed.text, saved: recording.inputText).isEmpty {
             return (confirmed, nil)
         }
-        guard recording.awaitingContext, let lineage = conversationLineage,
-              let pair = lineage.checkedPairs(for: path).first,
-              try recordingForRefinement(batchAudioPath: path, inputPass: 1) == recording,
-              let text = try checkedHintText(pair, recording: recording, lineage: lineage)
-        else { return confirmed.map { ($0, nil) } }
-        return (.init(text: text, rows: [pair.earlier.rowID, pair.target.rowID],
-                      reviews: [pair.earlier.token, pair.target.token],
-                      mediaCheck: { [weak lineage] in lineage?.stillCurrent(pair) == true }), pair)
+        if recording.awaitingContext, let lineage = conversationLineage {
+            let pairs = lineage.checkedPairs(for: path)
+            if !pairs.isEmpty, try recordingForRefinement(batchAudioPath: path, inputPass: 1) == recording {
+                for pair in pairs {
+                    guard let text = try checkedHintText(pair, recording: recording, lineage: lineage) else { continue }
+                    var proof = RefinementContext(text: text, rows: [pair.neighbour.rowID, pair.target.rowID],
+                        reviews: [pair.neighbour.token, pair.target.token],
+                        mediaCheck: { [weak lineage] in lineage?.stillCurrent(pair) == true })
+                    if pair.isFollowing {
+                        proof.targetReading = { [weak lineage] candidate in
+                            lineage?.matchesUnprompted(candidate, for: pair) == true
+                        }
+                    }
+                    return (proof, pair)
+                }
+            }
+        }
+        return confirmed.map { ($0, nil) }
     }
 
     private func transcribedContext(path: String, recording: RefinementRecording) throws -> RefinementContext? {

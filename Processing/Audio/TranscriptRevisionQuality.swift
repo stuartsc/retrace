@@ -26,7 +26,7 @@ public struct TranscriptRevisionQuality: Sendable {
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
     ]
     private static let critical: Set<String> = Set([
-        "yes", "no", "not", "without", "never", "neither", "nor", "none", "nothing", "cannot",
+        "yes", "no", "not", "without", "never", "neither", "nor", "none", "nothing", "cannot", "unable",
         "dont", "doesnt", "didnt", "cant", "couldnt", "wont", "wouldnt", "shouldnt", "isnt", "arent",
         "wasnt", "werent", "hasnt", "havent", "hadnt", "mustnt", "unless", "except", "only",
         "aint", "neednt", "mightnt", "shant", "hardly", "barely", "scarcely", "rarely", "seldom", "nope",

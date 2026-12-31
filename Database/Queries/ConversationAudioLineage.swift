@@ -107,6 +107,22 @@ public final class ConversationAudioLineage: @unchecked Sendable {
     // In-memory only. A checked recording stays provisional. Keep indices,
     // sample limits and media ownership here, never a second copy of the text.
     // The existing 128-recording limit per source also bounds these entries.
+    struct CheckedRun: Equatable, Sendable {
+        let words: Range<Int>
+        let samples: Range<Int64>
+    }
+
+    fileprivate struct PublishedCheck: Sendable {
+        struct Row: Sendable {
+            let id: Int64
+            let start: Int64
+            let end: Int64
+            let signature: HashedAuthenticationCode<SHA256>
+        }
+        let original: HashedAuthenticationCode<SHA256>
+        let rows: [Row]
+    }
+
     struct ReviewedExcerpt: Sendable {
         let token: UUID
         let rowID: Int64
@@ -114,7 +130,10 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let manifest: AudioMediaManifest
         let samples: LiveAudioSampleIdentity
         let previewGrant: ConversationExcerptGrant
-        let runs: [(words: Range<Int>, end: Int64)]
+        let runs: [CheckedRun]
+        fileprivate let published: PublishedCheck?
+        var hasSettled: Bool { published != nil }
+        fileprivate let unprompted: HashedAuthenticationCode<SHA256>?
         let fence: NativeMutationFence
         let currentFile: @Sendable () -> Bool
         let expires: ContinuousClock.Instant
@@ -123,76 +142,149 @@ public final class ConversationAudioLineage: @unchecked Sendable {
     }
 
     struct HintPair: Sendable {
-        let earlier: ReviewedExcerpt
+        let neighbour: ReviewedExcerpt
         let target: ReviewedExcerpt
-        let words: Range<Int>
+        let options: [CheckedRun]
+        let isFollowing: Bool
+    }
+
+    private struct SampleClock: Hashable {
+        let store: UUID
+        let source: AudioSource
+        let generation: UUID
+        let continuity: UUID
+        let rate: Int
+        let origin: Date
+
+        init(_ recording: Recording) {
+            store = recording.manifest.nativeStoreID
+            source = recording.manifest.source
+            generation = recording.identity.recordingGeneration
+            continuity = recording.identity.continuityID
+            rate = recording.identity.sampleRate
+            origin = recording.identity.approximateOrigin
+        }
+    }
+
+    private func immediateFollowingPaths(in registrations: [String: Recording]) -> [String: String] {
+        let clocks = Dictionary(grouping: registrations.values, by: SampleClock.init)
+        var paths: [String: String] = [:]
+        for track in clocks.values {
+            let positions = Dictionary(grouping: track) { $0.identity.startSample }
+            let ordered = positions.keys.sorted()
+            for (lower, upper) in zip(ordered, ordered.dropFirst()) {
+                // An unchecked recording between these starts, or a second
+                // registration at either start, defeats adjacency.
+                guard let earlier = positions[lower], earlier.count == 1,
+                      let latest = positions[upper], latest.count == 1 else { continue }
+                paths[earlier[0].manifest.relativePath] = latest[0].manifest.relativePath
+            }
+        }
+        return paths
     }
 
     func rememberReview(_ checked: AudioTranscriptionQueries.CheckedHint, rowID: Int64, start: Date,
                         saved: String, fence: NativeMutationFence, currentFile: @escaping @Sendable () -> Bool) {
         let manifest = checked.manifest
+        let path = manifest.relativePath
         guard let samples = manifest.sourceRanges.first?.source,
               checked.runs.count <= 8,
+              let excerpt = lock.withLock({ byPath[path]?.excerpt }),
               let windows = excerptWindows(rowID: rowID, manifest: manifest, saved: saved),
               !windows.isEmpty, currentFile(), (try? fence.withAdmission { true }) == true else { return }
-        var runs: [(words: Range<Int>, end: Int64)] = []
+        var runs: [CheckedRun] = []
         for range in checked.runs {
             guard range.lowerBound >= 0, range.upperBound <= windows.count, (3...12).contains(range.count),
                   let first = windows[range].first, windows[range].allSatisfy({ $0 == first }) else { return }
-            runs.append((range, samples.startSample + first.upperBound))
+            let absolute = (samples.startSample + first.lowerBound)..<(samples.startSample + first.upperBound)
+            runs.append(CheckedRun(words: range, samples: absolute))
         }
-        let path = manifest.relativePath
+        let unprompted = checked.unprompted.flatMap { unpromptedSignature($0) }
         lock.withLock {
             guard let item = byPath[path], !item.conflicted, item.rawID == rowID,
                   item.manifest == manifest, item.sentencePass == 0,
-                  let grant = item.excerpt?.grant else { return }
+                  item.excerpt == excerpt else { return }
             byPath[path]?.checked = ReviewedExcerpt(token: UUID(), rowID: rowID, start: start, manifest: manifest,
-                samples: samples, previewGrant: grant, runs: runs, fence: fence, currentFile: currentFile,
-                expires: .now.advanced(by: .seconds(900)))
+                samples: samples, previewGrant: excerpt.grant, runs: runs, published: nil, unprompted: unprompted, fence: fence,
+                currentFile: currentFile, expires: .now.advanced(by: .seconds(900)))
         }
     }
 
-    /// Only the immediate predecessor on the original sample clock can
-    /// contribute. A phrase extending into the shared five seconds is excluded
-    /// in full, even if the reader placed its final word before the boundary.
+    private func unpromptedSignature(_ text: String) -> HashedAuthenticationCode<SHA256>? {
+        guard !text.isEmpty, text.utf8.prefix(4097).count <= 4096 else { return nil }
+        return HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: key)
+    }
+
+    func matchesUnprompted(_ candidate: String, for pair: HintPair) -> Bool {
+        guard let expected = pair.target.unprompted else { return false }
+        return unpromptedSignature(candidate) == expected
+    }
+
+    /// Prefer the checked predecessor. A checked successor may contribute only
+    /// from a whole preview window after the target's original audio ends.
     func checkedPairs(for path: String? = nil) -> [HintPair] {
-        let entries = lock.withLock { byPath.values.compactMap { item -> ReviewedExcerpt? in
-            guard !item.conflicted, item.sentencePass == 0 else { return nil }
-            return item.checked
-        } }
+        let registrations = lock.withLock { byPath }
+        let entries = registrations.values.compactMap { item -> ReviewedExcerpt? in
+            guard !item.conflicted, let checked = item.checked,
+                  item.sentencePass == (checked.hasSettled ? 3 : 0) else { return nil }
+            return checked
+        }
         let now = ContinuousClock.now
         let tracks = Dictionary(grouping: entries) { $0.manifest.source }
         var pairs: [HintPair] = []
+        var followingPaths: [String: String]?
         for track in tracks.values {
             let ordered = track.sorted { $0.start < $1.start }
             let counts = Dictionary(grouping: ordered, by: \.start)
-            for (earlier, target) in zip(ordered, ordered.dropFirst()) {
-                let a = earlier.samples, b = target.samples
-                let interval = target.start.timeIntervalSince(earlier.start)
-                guard path == nil || target.path == path,
-                      counts[earlier.start]?.count == 1, counts[target.start]?.count == 1,
-                      earlier.expires > now, target.expires > now,
-                      earlier.previewGrant == target.previewGrant,
-                      earlier.fence === target.fence, earlier.rowID != target.rowID,
-                      earlier.manifest.nativeStoreID == target.manifest.nativeStoreID,
+            for (earlier, later) in zip(ordered, ordered.dropFirst()) {
+                let a = earlier.samples, b = later.samples
+                let earlierEnd = a.startSample + a.sampleCount
+                let interval = later.start.timeIntervalSince(earlier.start)
+                guard path == nil || earlier.path == path || later.path == path,
+                      counts[earlier.start]?.count == 1, counts[later.start]?.count == 1,
+                      earlier.expires > now, later.expires > now,
+                      earlier.previewGrant == later.previewGrant,
+                      earlier.fence === later.fence, earlier.rowID != later.rowID,
+                      earlier.manifest.nativeStoreID == later.manifest.nativeStoreID,
                       a.recordingGeneration == b.recordingGeneration, a.continuityID == b.continuityID,
                       a.sampleRate == b.sampleRate, a.approximateOrigin == b.approximateOrigin,
-                      a.startSample < b.startSample, a.startSample + a.sampleCount >= b.startSample,
+                      a.startSample < b.startSample, earlierEnd >= b.startSample,
                       interval > 0, interval <= 30,
-                      abs(interval - Double(b.startSample - a.startSample) / Double(b.sampleRate)) < 0.003,
-                      let last = earlier.runs.filter({ $0.end <= b.startSample })
-                        .max(by: { ($0.end, $0.words.upperBound) < ($1.end, $1.words.upperBound) }) else { continue }
-                pairs.append(.init(earlier: earlier, target: target, words: last.words))
+                      abs(interval - Double(b.startSample - a.startSample) / Double(b.sampleRate)) < 0.003 else { continue }
+                if !earlier.hasSettled, !later.hasSettled, path == nil || later.path == path {
+                    let options = earlier.runs.filter { $0.samples.upperBound <= b.startSample }.sorted {
+                        ($0.samples.upperBound, $0.words.upperBound) > ($1.samples.upperBound, $1.words.upperBound)
+                    }
+                    if !options.isEmpty {
+                        pairs.append(.init(neighbour: earlier, target: later, options: options, isFollowing: false))
+                    }
+                }
+                if (path == nil || earlier.path == path), earlier.unprompted != nil {
+                    let options = later.runs.filter { $0.samples.lowerBound >= earlierEnd }.sorted {
+                        ($0.samples.lowerBound, $0.words.lowerBound) < ($1.samples.lowerBound, $1.words.lowerBound)
+                    }
+                    guard !options.isEmpty else { continue }
+                    if followingPaths == nil { followingPaths = immediateFollowingPaths(in: registrations) }
+                    guard followingPaths?[earlier.path] == later.path else { continue }
+                    pairs.append(.init(neighbour: later, target: earlier, options: options, isFollowing: true))
+                }
             }
         }
-        return pairs.sorted { $0.target.start > $1.target.start }
+        return pairs.sorted {
+            if $0.target.start != $1.target.start { return $0.target.start > $1.target.start }
+            if $0.target.rowID != $1.target.rowID { return $0.target.rowID > $1.target.rowID }
+            return !$0.isFollowing && $1.isFollowing
+        }
     }
 
     func stillCurrent(_ pair: HintPair) -> Bool {
-        guard pair.earlier.currentFile(), pair.target.currentFile(),
-              (try? pair.target.fence.withAdmission { true }) == true,
-              let now = checkedPairs(for: pair.target.path).first else { return false }
-        return now.earlier.token == pair.earlier.token && now.target.token == pair.target.token
+        guard pair.neighbour.currentFile(), pair.target.currentFile(),
+              (try? pair.target.fence.withAdmission { true }) == true else { return false }
+        return checkedPairs(for: pair.target.path).contains { now in
+            now.neighbour.token == pair.neighbour.token && now.target.token == pair.target.token &&
+                now.target.fence === pair.target.fence && now.isFollowing == pair.isFollowing &&
+                now.options == pair.options
+        }
     }
 
     /// Reopen an original by its own file clock. Saved sentences have UTC
@@ -301,8 +393,10 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             let path = manifest.relativePath
             guard let existing = byPath[path], existing.manifest == manifest, !existing.conflicted,
                   existing.rawID == excerpt.recording.rawBatchID, existing.sentencePass == 0 else { return }
-            byPath[path]?.excerpt = Excerpt(windows: excerpt.sourceWindows, utf8Lengths: excerpt.sourceUTF8Lengths,
-                                          signature: signature, grant: excerpt.conversationGrant, link: excerpt.excerptLink)
+            let replacement = Excerpt(windows: excerpt.sourceWindows, utf8Lengths: excerpt.sourceUTF8Lengths,
+                                      signature: signature, grant: excerpt.conversationGrant, link: excerpt.excerptLink)
+            if existing.excerpt != replacement { byPath[path]?.checked = nil }
+            byPath[path]?.excerpt = replacement
         }
     }
 
@@ -374,7 +468,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
     private func reading(_ ids: [Int64], _ records: [AudioTranscriptionQueries.TranscriptionBatchRecord],
                          recording: Recording, replacing batch: UntranscribedBatch?) -> Reading? {
         guard let excerpt = recording.excerpt, !excerpt.windows.isEmpty, let first = records.first,
-              first.transcriptionPass < 3, records.reduce(0, { $0 + $1.text.utf8.count + 1 }) <= 4097
+              first.transcriptionPass <= 3, records.reduce(0, { $0 + $1.text.utf8.count + 1 }) <= 4097
         else { return nil }
         let saved = records.map(\.text).joined(separator: " ")
         let fields = saved.split(whereSeparator: \.isWhitespace)
@@ -427,8 +521,74 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                        windows: windows)
     }
 
+    // A newer recording is deliberately served first. If it settles, a
+    // pending opener can still use the *same* independently checked clue.
+    // No words introduced by the prompted pass can become a new hint.
+    private func survivingCheck(_ reading: Reading, records: [AudioTranscriptionQueries.TranscriptionBatchRecord],
+                                recording: Recording, original: String) -> ReviewedExcerpt? {
+        guard recording.sentencePass == 0, let checked = recording.checked, !checked.hasSettled,
+              checked.expires > .now, let signature = recording.excerpt?.signature,
+              signature == unpromptedSignature(original), records.allSatisfy({
+                  !$0.words.isEmpty && $0.transcriptStatus == "transcribed" &&
+                  $0.detectedLanguage == "en" && $0.audioVariant == "raw"
+              }) else { return nil }
+        let before = original.split(whereSeparator: \.isWhitespace)
+        let after = records.flatMap { $0.text.split(whereSeparator: \.isWhitespace) }
+        guard after.count == reading.windows.count else { return nil }
+        func key(_ field: Substring) -> String { AudioRefinementHint.comparableText(String(field)) }
+        let keys = after.map(key)
+        var retained: [CheckedRun] = []
+        for run in checked.runs {
+            guard run.words.lowerBound >= 0, run.words.upperBound <= before.count,
+                  run.words.count <= after.count else { continue }
+            let words = before[run.words]
+            let phrase = words.map(key)
+            // Case/punctuation variants elsewhere still make it ambiguous.
+            let matches = (0...(after.count - words.count)).filter { keys[$0...].starts(with: phrase) }
+            guard matches.count == 1, let start = matches.first else { continue }
+            let range = start..<(start + words.count)
+            guard after[range].elementsEqual(words, by: { $0.utf8.elementsEqual($1.utf8) }),
+                  reading.windows[range].allSatisfy({ relative in
+                      guard let relative else { return false }
+                      let origin = checked.samples.startSample
+                      return origin + relative.lowerBound >= run.samples.lowerBound &&
+                          origin + relative.upperBound <= run.samples.upperBound
+                  }) else { continue }
+            retained.append(.init(words: range, samples: run.samples))
+        }
+        guard !retained.isEmpty else { return nil }
+        var rows: [PublishedCheck.Row] = []
+        for (id, row) in zip(reading.ids, records) {
+            guard let hash = unpromptedSignature(row.text) else { return nil }
+            rows.append(.init(id: id, start: Schema.dateToTimestamp(row.startTime),
+                end: Schema.dateToTimestamp(row.endTime), signature: hash))
+        }
+        return ReviewedExcerpt(token: UUID(), rowID: checked.rowID, start: checked.start,
+            manifest: checked.manifest, samples: checked.samples, previewGrant: checked.previewGrant,
+            runs: retained, published: .init(original: signature, rows: rows), unprompted: nil,
+            fence: checked.fence, currentFile: checked.currentFile, expires: checked.expires)
+    }
+
+    func matchesPublished(_ neighbour: ReviewedExcerpt, original: String, rows: [AudioTranscription]) -> Bool {
+        guard let receipt = neighbour.published, receipt.rows.count == rows.count,
+              receipt.original == unpromptedSignature(original) else { return false }
+        return zip(receipt.rows, rows).allSatisfy { check, row in
+            row.id == check.id && row.source == neighbour.manifest.source &&
+                row.batchAudioPath == neighbour.path && row.audioPath == neighbour.path &&
+                row.transcriptionPass == 3 && row.audioVariant == "raw" &&
+                row.transcriptStatus == "transcribed" && row.detectedLanguage == "en" &&
+                row.startTime == Schema.timestampToDate(check.start) && row.endTime == Schema.timestampToDate(check.end) &&
+                unpromptedSignature(row.text) == check.signature
+        }
+    }
+
     func savedSentences(_ ids: [Int64], _ records: [AudioTranscriptionQueries.TranscriptionBatchRecord],
                         replacing batch: UntranscribedBatch? = nil) {
+        savedSentences(ids, records, replacing: batch, retaining: nil)
+    }
+
+    func savedSentences(_ ids: [Int64], _ records: [AudioTranscriptionQueries.TranscriptionBatchRecord],
+                        replacing batch: UntranscribedBatch?, retaining original: String?) {
         guard ids.count == records.count, records.count <= 128, let first = records.first,
               let path = first.batchAudioPath, first.transcriptionPass > 0,
               let recording = lock.withLock({ byPath[path] }), !recording.conflicted else { return }
@@ -464,10 +624,16 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         // A filtered read cannot establish these positions. Only classify the
         // complete commit, and leave ambiguous or incompletely timed passes unknown.
         var acceptedReading: Reading?
+        var surviving: ReviewedExcerpt?
         if current.count == records.count {
             // Compare the original times inside reading(). A shared boundary
             // can round outwards to a one-sample overlap in the UI envelopes.
-            acceptedReading = reading(ids, records, recording: recording, replacing: batch)
+            if pass < 3 {
+                acceptedReading = reading(ids, records, recording: recording, replacing: batch)
+            } else if pass == 3, let original,
+                      let revised = reading(ids, records, recording: recording, replacing: nil) {
+                surviving = survivingCheck(revised, records: records, recording: recording, original: original)
+            }
             let ordered = current.sorted { $0.value.samples.lowerBound < $1.value.samples.lowerBound }
             if zip(ordered, ordered.dropFirst()).allSatisfy({ $0.value.samples.upperBound <= $1.value.samples.lowerBound }) {
                 for (index, entry) in ordered.enumerated() {
@@ -489,6 +655,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             byPath[path]?.sentences = current
             byPath[path]?.sentencePass = pass
             byPath[path]?.reading = acceptedReading
+            byPath[path]?.checked = latest.checked?.token == recording.checked?.token ? surviving : nil
             byPath[path]?.reboundExcerpt = nil
         }
     }

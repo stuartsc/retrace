@@ -453,7 +453,7 @@ enum ConversationRecordingOverlap {
     }
 
     fileprivate struct Neighbour: Hashable {
-        enum ComparisonKind { case recording, sentence, boundarySentence }
+        enum ComparisonKind { case recording, sentence, boundarySentence, sentenceToExcerpt }
         let pair: Pair
         let kind: ComparisonKind
 
@@ -523,6 +523,8 @@ enum ConversationRecordingOverlap {
                 case .recording: match = compareEdges(earlier, later)
                 case .sentence, .boundarySentence:
                     match = compareSentences(earlier, later, atBoundary: neighbour.kind == .boundarySentence)
+                case .sentenceToExcerpt:
+                    match = compareSentenceToExcerpt(earlier, later)
                 }
                 comparison = Comparison(match: match)
                 cache.comparisons[neighbour] = comparison
@@ -572,13 +574,22 @@ enum ConversationRecordingOverlap {
                   earlier.file.lowerBound < later.file.lowerBound, earlier.file.upperBound < later.file.upperBound,
                   PreparedTranscriptProjection.sameClockOrigin(earlier.anchor.identity.approximateOrigin,
                                                                later.anchor.identity.approximateOrigin) else { continue }
-            if earlyRows.count == 1, laterRows.count == 1, earlier.isWholeRecordingReading, later.isWholeRecordingReading {
+            // A single timed sentence has the same positioning obligation
+            // as the last sentence of a split recording.
+            let mixed = laterRows.count == 1 && later.row.transcriptionPass == 1 &&
+                later.anchor.requiresExactPreviewRange && earlier.sentenceSamples != nil
+            if !mixed, earlyRows.count == 1, laterRows.count == 1, earlier.isWholeRecordingReading, later.isWholeRecordingReading {
                 neighbours.append(Neighbour(earlier, later, kind: .recording))
                 continue
             }
             let first = earlyRows.count == 1 ? orderedSentences(earlyRows, original: earlier) : splitRecordings[start]
+            guard let first else { continue }
+            if mixed, let tail = first.last {
+                neighbours.append(Neighbour(tail.recording, later, kind: .sentenceToExcerpt))
+                continue
+            }
             let second = laterRows.count == 1 ? orderedSentences(laterRows, original: later) : splitRecordings[next]
-            guard let first, let second else { continue }
+            guard let second else { continue }
             let shared = later.file.lowerBound..<earlier.file.upperBound
             neighbours.append(contentsOf: sentenceNeighbours(first, second, shared: shared))
         }
@@ -681,6 +692,28 @@ enum ConversationRecordingOverlap {
         return corroboratedMatch(earlier, later, words: allWords, shared: shared)
     }
 
+    private static func compareSentenceToExcerpt(_ earlier: Recording, _ later: Recording) -> Match? {
+        let sentence = earlier.anchor.samples
+        guard earlier.anchor.identity.sampleRate == 16_000, earlier.anchor.recognisedRanges == [sentence],
+              Excerpt(index: later.index, row: later.row, anchor: later.anchor) != nil,
+              let head = later.edgeInput(leading: true) else { return nil }
+        let shared = later.file.lowerBound..<earlier.file.upperBound
+        let opening = max(head.samples.lowerBound, shared.lowerBound)
+        let lower = max(sentence.lowerBound, opening)
+        let upper = min(sentence.upperBound, head.samples.upperBound, shared.upperBound)
+        // The committed position also accounts for an earlier sentence missing from the page.
+        switch earlier.anchor.sentencePosition {
+        case .only: break
+        case .last(let precedingEnd) where precedingEnd <= opening: break
+        default: return nil
+        }
+        guard upper - lower >= 8_000,
+              let range = matchingEdge(earlier.words, later.words, minimum: 2, allowTrailingWord: false,
+                                       tailCount: nil, headCount: head.count) else { return nil }
+        // A phrase heard elsewhere in the shared audio cannot verify these two readings.
+        return corroboratedMatch(earlier, later, words: range, shared: shared, verificationWindow: lower..<upper)
+    }
+
     private static func compareEdges(_ earlier: Recording, _ later: Recording) -> Match? {
         if let a = earlier.anchor.excerptGrant, let b = later.anchor.excerptGrant, a != b { return nil }
         let shared = later.file.lowerBound..<earlier.file.upperBound
@@ -751,7 +784,8 @@ enum ConversationRecordingOverlap {
     }
 
     private static func corroboratedMatch(_ earlier: Recording, _ later: Recording, words range: Range<Int>,
-                                          shared: Range<Int64>, extendSpelling: Bool = false) -> Match? {
+                                          shared: Range<Int64>, extendSpelling: Bool = false,
+                                          verificationWindow: Range<Int64>? = nil) -> Match? {
         let words = Array(earlier.words[range])
         let earlierRange = range.lowerBound..<(range.upperBound + (extendSpelling ? 1 : 0))
         let laterRange = 0..<earlierRange.count
@@ -762,7 +796,8 @@ enum ConversationRecordingOverlap {
                 laterFile: later.anchor.identity, earlierTextSHA256: ConversationOverlapCandidate.textSHA256(earlier.row.text),
                 laterTextSHA256: ConversationOverlapCandidate.textSHA256(later.row.text), samples: shared,
                 words: Array(earlier.words[earlierRange]), earlierWords: earlierRange, laterWords: laterRange,
-                laterFinalSpelling: extendSpelling ? later.words[range.count] : nil) else { return nil }
+                laterFinalSpelling: extendSpelling ? later.words[range.count] : nil,
+                verificationWindow: verificationWindow) else { return nil }
         return Match(earlierWords: earlierRange, laterCount: laterRange.count, alternateEnding: nil, candidate: candidate)
     }
 

@@ -1137,9 +1137,16 @@ final class RecordingLevelTimingTests: XCTestCase {
             saved: before, candidate: after, prompt: "The green"))
         XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
             saved: before, candidate: after, prompt: "It was green. Folder to archive."))
-        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+        // “green folder” itself is a copied sentence ending, regardless
+        // of whether “then” would have completed a cross-sentence triple.
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
             saved: "Move the blue folder. Then call the front desk.",
             candidate: "Move the green folder. Then call the front desk.", prompt: "Green folder then goes to archive."))
+        // Only “folder next” crosses the stop. No changed pair within
+        // either sentence came from this hint.
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "Move the blue folder. Then call the front desk.",
+            candidate: "Move the blue folder. Next call the front desk.", prompt: "Blue folder next week."))
     }
 
     func testContextualRevisionDoesNotRemoveNegation() {
@@ -1155,6 +1162,105 @@ final class RecordingLevelTimingTests: XCTestCase {
         XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
             saved: "We should send the payment out on Monday.",
             candidate: "We shouldn't send the payment out on Monday.", prompt: ""))
+    }
+
+    func testContextualRevisionRejectsAPromptFragmentAtTheEndOfTheRecording() {
+        let saved = "We placed the old cabinet by the garage door."
+        let candidate = "We placed the old cabinet by the loading door."
+        let words = candidate.split(separator: " ").enumerated().map { index, word in
+            let start = Double(index) * 0.25
+            return TranscriptionWord(word: String(word), start: start, end: start + 0.20, confidence: 0.99)
+        }
+        let windows: [Range<Double>?] = words.map { $0.start..<$0.end }
+        let reading = DetailedTranscriptionResult(text: candidate, words: words, language: "en", duration: 4,
+                                                  wordTimingCoverage: .complete)
+        let quality = TranscriptRevisionQuality.evaluateRecording(stage: .context, saved: saved, candidate: candidate,
+            result: reading, candidateIsClean: true, verifiedExcerptDuration: 4, excerptWindows: windows)
+        XCTAssertTrue(quality.accept, quality.diagnostic)
+
+        for neighbour in ["A loading door needed a new lock.", "Someone had locked a loading door downstairs."] {
+            let prompt = AudioContextualRefinementManager.independentContext(neighbour, saved: saved)
+            XCTAssertEqual(prompt, neighbour)
+            XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+                saved: saved, candidate: candidate, prompt: prompt), neighbour)
+        }
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: saved, candidate: candidate, prompt: "Someone inspected a storage gate downstairs."))
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: saved, candidate: candidate, prompt: "Did they keep loading? Door repairs are scheduled."))
+    }
+
+    func testContextualRevisionProtectsTheEndOfEachSentence() {
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "We placed the old cabinet by the garage door. Then everyone headed outside.",
+            candidate: "We placed the old cabinet by the loading door. Then everyone headed outside.",
+            prompt: "A loading door needed a new lock."))
+    }
+
+    func testAConfidentReaderCannotReverseTheMeaningOfUnableAtAnyStage() {
+        let positive = "We are able to locate the red folder."
+        let negative = "We are unable to locate the red folder."
+        for (saved, candidate) in [(negative, positive), (positive, negative)] {
+            let words = candidate.split(separator: " ").enumerated().map { i, token in
+                TranscriptionWord(word: String(token), start: Double(i) * 0.5, end: Double(i) * 0.5 + 0.4, confidence: 0.99)
+            }
+            let result = DetailedTranscriptionResult(text: candidate, words: words, language: "en", duration: 4)
+            for stage in [TranscriptRevisionQuality.Stage.firstPass, .quality, .context] {
+                let check = TranscriptRevisionQuality.evaluateRecording(stage: stage, saved: saved, candidate: candidate,
+                    result: result, candidateIsClean: true, verifiedExcerptDuration: 4, excerptWindows: words.map { $0.start..<$0.end })
+                XCTAssertFalse(check.accept, check.diagnostic)
+            }
+        }
+    }
+
+    func testContextualRevisionRejectsWordsAddedFromThePrompt() {
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "We filed the revised report with operations.",
+            candidate: "We filed the revised report with operations this morning.",
+            prompt: "Someone spoke this morning near reception."))
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "We met near the office during the afternoon.",
+            candidate: "We met mira near the office during the afternoon.", prompt: "Mira brought a blue notebook."))
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "We met near the office during the afternoon.",
+            candidate: "We met early near the office during the afternoon.", prompt: "Mira brought a blue notebook."))
+    }
+
+    func testContextualRevisionPreservesNegativeMeaningOfAnOrdinaryWord() {
+        let negative = "We are unable to locate the red folder."
+        let affirmative = "We are able to locate the red folder."
+        let prompt = "An earlier speaker discussed filing."
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: negative, candidate: affirmative, prompt: prompt))
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: affirmative, candidate: negative, prompt: prompt))
+    }
+
+    func testContextualRevisionDoesNotReinstateASeparatedDuplicatePhrase() {
+        let original = "We logged the error near reception before lunch."
+        let repeated = "We logged the error near reception before lunch, near reception."
+        let prompt = "Someone was waiting at the main entrance."
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: original, candidate: repeated, prompt: prompt))
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: repeated, candidate: "We logged the fault near reception before lunch, near reception.", prompt: prompt))
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "We checked the file.", candidate: "We checked the file during lunch and the file.", prompt: prompt))
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: "We checked the file.", candidate: "We checked the file during lunch and took notes.", prompt: prompt))
+    }
+
+    func testContextualRevisionDoesNotRestoreOverlappingTextTrimmedFromThePrompt() {
+        let saved = "We filed the revised report with operations yesterday."
+        let neighbour = "Stock count finished. We filed the revised report with operations yesterday upstairs."
+        let prompt = AudioContextualRefinementManager.independentContext(neighbour, saved: saved)
+        XCTAssertEqual(prompt, "Stock count finished.")
+        XCTAssertFalse(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: saved, candidate: "We filed the revised report with operations yesterday upstairs.",
+            prompt: prompt, originalHint: neighbour))
+        XCTAssertTrue(AudioContextualRefinementManager.acceptsContextualRevision(
+            saved: saved, candidate: "We filed the updated report with operations yesterday.",
+            prompt: prompt, originalHint: neighbour))
     }
 
     func testOnlyNonOverlappingContextIsGivenToTheRecognizer() {
