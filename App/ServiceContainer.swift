@@ -1181,6 +1181,7 @@ public actor ServiceContainer {
             case .activeInput: condition = "a pause in Mac activity"
             case .liveSpeech: condition = "a pause in live speech"
             case .cooldown: condition = "the pause between review turns to end"
+            case .longerPause: condition = "a longer pause after two checks ran out of time"
             case .lowPowerMode: condition = "a longer idle period in Low Power Mode"
             case .macOS: condition = "macOS background time"
             case .admission: condition = "its next turn"
