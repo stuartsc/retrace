@@ -385,6 +385,21 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         return elapsed >= 0 && elapsed < Self.reviewTurnBudget
     }
 
+    /// Revisit a previously rejected reading only in a scheduled quiet window.
+    /// A short pause or a request to process now does not widen the queue.
+    func olderCaptionPowerCheck(_ permit: BackgroundProcessingPermit) -> (@Sendable () -> Bool)? {
+        guard active?.id == permit.id, active?.cancellation === permit.cancellation,
+              activeKind == .localAudioRefinement, !activeExplicitRequest, activeUsesScheduledWindow,
+              let review = automaticReview, review.admission == .quietWindow, !review.usedShortRest, !review.revoked,
+              !processNow, !environment.lowPowerMode, reviewOnMains(),
+              automaticReviewRevocationReason == nil else { return nil }
+        // Only an actual caption check has the additional power restriction.
+        // Ordinary quality work on this same permit retains its own policy.
+        return { [reviewOnMains, observeSystem] in
+            reviewOnMains() && (!observeSystem || !ProcessInfo.processInfo.isLowPowerModeEnabled)
+        }
+    }
+
     /// A normal review can start during a short pause. In Low Power Mode
     /// contextual inference needs an actual quiet grant and the full rest.
     func idleLowPowerContextPermitID(_ permit: BackgroundProcessingPermit) -> UUID? {

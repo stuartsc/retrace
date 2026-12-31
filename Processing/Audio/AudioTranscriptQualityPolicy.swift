@@ -197,6 +197,23 @@ public enum AudioTranscriptQualityPolicy {
         return whisperPattern(text) == .mixedStockSpeech
     }
 
+    /// Identify older readings that warrant a second listen to the original recording.
+    package static func canRecheckOlderCaption(_ text: String) -> Bool {
+        olderCaptionSpeech(text) != nil
+    }
+
+    static func olderCaptionSpeech(_ text: String) -> RecordedCaption.Speech? {
+        guard let speech = RecordedCaption.savedSpeech(text),
+              whisperPattern(text) == .speechWithCaption,
+              whisperPattern(speech.text) == .ordinary else { return nil }
+        let words = speech.text.lowercased().split(whereSeparator: \.isWhitespace).map {
+            $0.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?"))
+        }
+        guard words.count >= 3, words.contains(where: isIndependentStockWord),
+              !hasRepetition(words, rejectAdjacentLoops: true) else { return nil }
+        return speech
+    }
+
     private enum WhisperPattern { case ordinary, speechWithCaption, mixedStockSpeech, junk }
 
     private static let mixedStockByteLimit = 2048
@@ -343,7 +360,18 @@ public enum AudioTranscriptQualityPolicy {
             scalar.value == 0x02BC
     }
 
-    private static func hasRepetition(_ words: [String]) -> Bool {
+    private static func hasRepetition(_ words: [String], rejectAdjacentLoops: Bool = false) -> Bool {
+        if rejectAdjacentLoops, words.count >= 3 {
+            // Check all adjacent phrase lengths within the older-caption byte limit.
+            // The ordinary quality check preserves intentional repetitions.
+            for size in 1...words.count / 2 {
+                var matchingWords = 0
+                for index in 0..<(words.count - size) {
+                    matchingWords = words[index] == words[index + size] ? matchingWords + 1 : 0
+                    if matchingWords >= max(2, size) { return true }
+                }
+            }
+        }
         guard words.count >= 4 else { return false }
 
         for phraseLength in 2...min(4, words.count / 2) {

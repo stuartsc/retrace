@@ -35,7 +35,13 @@ public enum AudioContextReadError: Error, Sendable, Equatable {
 public actor AudioTranscriptionQueries {
     /// Only automatic local review carries this revocable enrolment authority.
     @TaskLocal package static var automaticReviewAdmission: NativeMutationFence?
+    @TaskLocal package static var olderCaptionReview: (@Sendable (String) -> Bool)?
 
+    private static var olderCaptionClassifier: (@Sendable (String) -> Bool)? {
+        guard automaticReviewAdmission != nil, !automaticRecoveryOnly, earlierReview == nil,
+              !BackgroundProcessingContext.explicitRequest else { return nil }
+        return olderCaptionReview
+    }
 
     /// Includes the unconsumed lookahead row. No request drains old history to
     /// prove that a long recording cannot overlap the selected interval.
@@ -63,6 +69,9 @@ public actor AudioTranscriptionQueries {
                                                     manifest: manifest, saved: recording.inputText)
     }
     private let contextReaderID = UUID()
+    // Selection and publication own different database connections. The
+    // comparison key is process-local, shared by those two readers only in memory.
+    private static let olderCaptionSelectionKey = SymmetricKey(size: .bits256)
     #if DEBUG
     private var pendingTransactionWillCommitForTesting: (@Sendable () -> Void)?
     func setPendingTransactionWillCommitForTesting(_ hook: (@Sendable () -> Void)?) {
@@ -94,7 +103,8 @@ public actor AudioTranscriptionQueries {
 
     private static func hasProtectedWordingFlag(_ flags: String?) -> Bool {
         flags?.split(separator: ",").contains {
-            $0 == AudioPreparationMetadata.spellingRevisionToken || $0 == AudioPreparationMetadata.localConfirmedWording
+            $0 == AudioPreparationMetadata.spellingRevisionToken || $0 == AudioPreparationMetadata.localConfirmedWording ||
+                $0.hasPrefix(olderCaptionPromotionToken)
         } == true
     }
 
@@ -683,6 +693,93 @@ public actor AudioTranscriptionQueries {
         """
     }
 
+    private static let olderRawCaptionFlags = "junk_pattern,variant:raw,language_hint:en,attempts:1"
+    private static let olderBatchedCaptionFlags = "junk_pattern,variant:raw,language_hint:en,attempts:2"
+    private static let olderCaptionPromotionToken = "older_caption_promoted_v1:"
+    private static let olderCaptionPromotionPrefix = olderRawCaptionFlags + "," + olderCaptionPromotionToken
+
+    private static func isOlderBatchedCaption(_ row: AudioTranscription) -> Bool {
+        row.transcriptionPass == 1 && row.transcriptStatus == "probable_junk" &&
+            (row.qualityFlags == olderBatchedCaptionFlags ||
+             row.qualityFlags == olderBatchedCaptionFlags + "," + reviewedWordingFlag)
+    }
+
+    private static func olderRawCaptionSQL(_ alias: String) -> String {
+        """
+        (\(alias).batch_audio_path IS NULL
+          AND \(alias).transcript_status='needs_review' AND \(alias).quality_flags='\(olderRawCaptionFlags)'
+          AND typeof(\(alias).audio_size)='integer' AND \(alias).audio_size>0)
+        """
+    }
+
+    private static func olderCaptionRecordingSQL(_ alias: String) -> String {
+        let path = "\(alias).audio_path"
+        return """
+        (\(alias).transcription_pass=1 AND \(alias).source IN ('microphone','system')
+          AND \(alias).audio_variant='raw' AND \(alias).detected_language='en'
+          AND \(alias).confidence IS NULL AND \(alias).session_id IS NULL
+          AND typeof(\(alias).start_time)='integer' AND typeof(\(alias).end_time)='integer'
+          AND typeof(\(alias).created_at)='integer'
+          AND \(alias).end_time-\(alias).start_time BETWEEN 1 AND 16000
+          AND typeof(\(alias).text)='text' AND length(CAST(\(alias).text AS BLOB)) BETWEEN 1 AND 2048
+          AND instr(\(alias).text,char(0))=0 AND instr(\(path),char(0))=0
+          AND \(canonicalRecordingStartSQL(path: path, exactTrack: "\(alias).source"))=\(alias).start_time)
+        """
+    }
+
+    /// Both selection and publication must prove that this is the complete
+    /// saved input for this exact file. A hidden or legacy sibling vetoes it.
+    private static func olderMixedCaptionSQL(_ alias: String) -> String {
+        let path = "\(alias).audio_path"
+        return """
+        ((\(olderRawCaptionSQL(alias))
+               OR (\(alias).batch_audio_path=\(path) AND \(alias).audio_size IS NULL
+                   AND \(alias).transcript_status='probable_junk' AND \(alias).quality_flags='\(olderBatchedCaptionFlags)'))
+          AND \(olderCaptionRecordingSQL(alias))
+          AND NOT EXISTS (SELECT 1 FROM main.audio_captures AS linked
+                          WHERE linked.batch_audio_path=\(path) AND linked.id<>\(alias).id)
+          AND NOT EXISTS (SELECT 1 FROM main.audio_captures AS sibling
+                          WHERE sibling.transcript_status IN (\(recordingStatusesSQL))
+                            AND sibling.audio_path=\(path) AND sibling.id<>\(alias).id)
+          AND NOT EXISTS (
+              SELECT count(*) FROM (
+                  SELECT word.end_time, word.source, word.batch_audio_path
+                  FROM main.audio_captures AS word INDEXED BY idx_audio_captures_time
+                  WHERE word.start_time BETWEEN \(alias).start_time AND \(alias).end_time
+                  LIMIT 513
+              ) AS prefix
+              HAVING count(*)>512 OR MAX(CASE WHEN prefix.end_time<=\(alias).end_time AND prefix.source='word'
+                  AND (prefix.batch_audio_path IS NULL OR prefix.batch_audio_path='') THEN 1 ELSE 0 END)=1))
+        """
+    }
+
+    // Its fields have fixed SQLite types and the source, flags and path were
+    // checked above. The path and bounded raw UTF-8 text are hashed separately.
+    private static func olderCaptionMetadataSQL(_ alias: String) -> String {
+        """
+        (\(alias).id || ',' || \(alias).start_time || ',' || \(alias).end_time || ',' || \(alias).created_at ||
+            ',' || \(alias).source || ',' || COALESCE(\(alias).audio_size,'-') || ',' || \(alias).quality_flags)
+        """
+    }
+
+    private func olderCaptionDigest(_ statement: OpaquePointer, textColumn: Int32, metadataColumn: Int32,
+                                    path: String, classifier: @Sendable (String) -> Bool) throws -> Data? {
+        let count = Int(sqlite3_column_bytes(statement, textColumn))
+        guard (1...2048).contains(count), let bytes = sqlite3_column_text(statement, textColumn),
+              let text = String(bytes: UnsafeBufferPointer(start: bytes, count: count), encoding: .utf8),
+              !text.contains("\0"), let metadata = sqlite3_column_text(statement, metadataColumn),
+              let authority = Self.automaticReviewAdmission else { return nil }
+        try BackgroundProcessingContext.checkCancellation()
+        guard try authority.withJoinedAdmission({ classifier(text) }) else { return nil }
+        var hash = HMAC<SHA256>(key: Self.olderCaptionSelectionKey)
+        hash.update(data: Data(path.utf8))
+        hash.update(data: Data([0]))
+        hash.update(data: Data(String(cString: metadata).utf8))
+        hash.update(data: Data([0]))
+        hash.update(data: Data(text.utf8))
+        return Data(hash.finalize())
+    }
+
     /// Only recogniser drafts kept after the pending/repair owner finished are
     /// eligible here. A raw row alone, or a sound classification, is no proof.
     private static func retainedDraftSQL(_ alias: String, seekByAudioPath: Bool = false,
@@ -720,15 +817,18 @@ public actor AudioTranscriptionQueries {
 
     /// A canonical batch name encodes the recording start, independently of the
     /// first spoken word. A legacy name needs an agreeing retained raw start.
-    private static func canonicalRecordingStartSQL(path: String) -> String {
-        """
+    private static func canonicalRecordingStartSQL(path: String, exactTrack: String? = nil) -> String {
+        let exactFile = exactTrack.map {
+            "AND stamp=CAST(CAST(stamp AS INTEGER) AS TEXT) AND value GLOB ('batch_' || stamp || '_' || \($0) || '_?*.m4a')"
+        } ?? ""
+        return """
         (WITH RECURSIVE components(value) AS (
             SELECT \(path) UNION ALL SELECT substr(value,instr(value,'/')+1) FROM components WHERE instr(value,'/')>0
         )
         SELECT CAST(stamp AS INTEGER) FROM (
-            SELECT substr(value,7,instr(substr(value,7),'_')-1) AS stamp FROM components
+            SELECT substr(value,7,instr(substr(value,7),'_')-1) AS stamp,value FROM components
             WHERE instr(value,'/')=0 AND substr(value,1,6)='batch_' AND instr(substr(value,7),'_')>1
-        ) WHERE length(stamp) BETWEEN 1 AND 18 AND stamp NOT GLOB '*[^0-9]*')
+        ) WHERE length(stamp) BETWEEN 1 AND 18 AND stamp NOT GLOB '*[^0-9]*' \(exactFile))
         """
     }
 
@@ -763,6 +863,22 @@ public actor AudioTranscriptionQueries {
         fileprivate let startMilliseconds: Int64
         public let inputPass: Int
         fileprivate let rows: [AudioTranscription]
+        fileprivate var olderCaptionSnapshot: Data? = nil
+        package fileprivate(set) var olderCaptionAudioSize: Int64? = nil
+        package fileprivate(set) var olderCaptionDurationMilliseconds: Int64? = nil
+        package var isOlderMixedCaption: Bool { olderCaptionSnapshot != nil }
+
+        package func matchesOlderCaptionMedia(_ manifest: AudioMediaManifest, fileSize: Int64) -> Bool {
+            guard isOlderMixedCaption, !manifest.hasRecoveryPCMOrigin, manifest.source == source,
+                  rows.first?.audioPath?.utf8.elementsEqual(manifest.relativePath.utf8) == true,
+                  manifest.sourceRanges.count == 1, let range = manifest.sourceRanges.first,
+                  range.batchStartSample == 0, range.source.isValid, range.source.sampleCount == manifest.frameCount,
+                  manifest.sampleRate == 16_000, (1...256_000).contains(manifest.frameCount),
+                  let milliseconds = olderCaptionDurationMilliseconds, (1...16_000).contains(milliseconds),
+                  // Dates round separately to milliseconds at capture.
+                  abs(milliseconds * 16 - manifest.frameCount) <= 16, fileSize > 0 else { return false }
+            return olderCaptionAudioSize.map { $0 == fileSize } ?? true
+        }
 
         // Set only by recordingForRefinement after checking the saved row,
         // its media identity, and absence of a competing batch or raw input.
@@ -802,7 +918,7 @@ public actor AudioTranscriptionQueries {
         }
 
         package var requiresRegisteredMedia: Bool {
-            hasLiveWordOrigin || isUnmarkedShortReply ||
+            isOlderMixedCaption || hasLiveWordOrigin || isUnmarkedShortReply ||
                 rows.contains { $0.transcriptionPass == 1 && AudioPreparationMetadata.hasMixedCaption($0.qualityFlags) }
         }
 
@@ -857,7 +973,34 @@ public actor AudioTranscriptionQueries {
                   earlier.candidate.inputPass == inputPass else { return nil }
         } else if Self.automaticRecoveryOnly && !Self.isAutomaticRecoveryPath(batchAudioPath) { return nil }
 
+        if inputPass == 1, let classifier = Self.olderCaptionClassifier,
+           let recording = try readOlderCaptionRecording(path: batchAudioPath, classifier: classifier) {
+            return recording
+        }
         return try readRefinementRows(batchAudioPath: batchAudioPath, inputPass: inputPass, pinned: Self.earlierReview)
+    }
+
+    private func readOlderCaptionRecording(path: String, classifier: @Sendable (String) -> Bool) throws -> RefinementRecording? {
+        guard !path.contains("\0") else { return nil }
+        let sql = "SELECT " + Self.contextColumnList + """
+            , c.audio_size, \(Self.olderCaptionMetadataSQL("c")) FROM audio_captures AS c
+            WHERE c.transcript_status IN ('needs_review','probable_junk')
+               AND c.audio_path=?1 AND \(Self.olderMixedCaptionSQL("c")) LIMIT 1
+            """
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, path, -1, SQLITE_TRANSIENT)
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW else { throw DatabaseError.queryExecutionFailed("Unable to read older caption recording") }
+        guard let snapshot = try olderCaptionDigest(statement, textColumn: 2, metadataColumn: 16,
+            path: path, classifier: classifier) else { return nil }
+        let row = Self.contextEntry(statement)
+        let start = sqlite3_column_int64(statement, 3)
+        let audioSize: Int64? = sqlite3_column_type(statement, 15) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, 15)
+        return .init(source: row.source, startMilliseconds: start, inputPass: 1, rows: [row],
+                     olderCaptionSnapshot: snapshot, olderCaptionAudioSize: audioSize,
+                     olderCaptionDurationMilliseconds: sqlite3_column_int64(statement, 4) - start)
     }
 
     /// Text rows only. The normal entry point enforces the current media route.
@@ -904,6 +1047,7 @@ public actor AudioTranscriptionQueries {
             rows.append(row)
         }
         guard pinned == nil || sawPinnedRow else { return nil }
+        if inputPass == 1, rows.contains(where: Self.isOlderBatchedCaption) { return nil }
         if !foundInput {
             guard inputPass == 1, rows.count == 1, let row = rows.first, row.batchAudioPath == nil,
                   row.audioPath == batchAudioPath else { return nil }
@@ -958,18 +1102,66 @@ public actor AudioTranscriptionQueries {
         }
     }
 
+    /// Evidence for exactly one older AAC file. Generic replacement calls do
+    /// not carry this proof and cannot publish a recovered reading.
+    public struct OlderCaptionEvidence: Sendable {
+        fileprivate let snapshot: Data
+        fileprivate let reading: DetailedTranscriptionResult
+
+        package init?(recording: RefinementRecording, manifest: AudioMediaManifest, fileSize: Int64,
+                      reading: DetailedTranscriptionResult) {
+            guard let snapshot = recording.olderCaptionSnapshot,
+                  recording.matchesOlderCaptionMedia(manifest, fileSize: fileSize),
+                  let speech = RecordedCaption.savedSpeech(recording.inputText),
+                  RecordedCaption.confirms(reading, speech: speech, duration: Double(manifest.frameCount) / 16_000)
+            else { return nil }
+            self.snapshot = snapshot
+            self.reading = reading
+        }
+
+        fileprivate func verifies(_ records: [TranscriptionBatchRecord], against recording: RefinementRecording,
+                                  path: String) -> Bool {
+            guard recording.olderCaptionSnapshot == snapshot, !records.isEmpty,
+                  records.count <= reading.words.count else { return false }
+            var cursor = 0
+            for row in records {
+                guard row.sessionID == nil, row.transcriptionPass == 2, row.source == recording.source,
+                      row.audioPath?.utf8.elementsEqual(path.utf8) == true,
+                      row.batchAudioPath?.utf8.elementsEqual(path.utf8) == true, row.transcriptStatus == "transcribed",
+                      row.detectedLanguage == "en", row.audioVariant == "raw",
+                      let first = row.words.first, let last = row.words.last,
+                      row.startTime == recording.startTime.addingTimeInterval(first.start),
+                      row.endTime == recording.startTime.addingTimeInterval(last.end),
+                      row.words.count <= reading.words.count - cursor else { return false }
+                for word in row.words {
+                    let recognised = reading.words[cursor]
+                    guard word.start == recognised.start, word.end == recognised.end,
+                          word.confidence == recognised.confidence,
+                          word.word.utf8.elementsEqual(recognised.word.utf8) else { return false }
+                    cursor += 1
+                }
+                let spoken = row.words.map { $0.word.trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
+                guard row.text.utf8.elementsEqual(spoken.utf8) else { return false }
+            }
+            return cursor == reading.words.count &&
+                records.map(\.text).joined(separator: " ").utf8.elementsEqual(reading.text.utf8)
+        }
+    }
+
     /// Insert pass-2 rows for a batch while preserving pass-1 rows for audit/debugging.
     /// Product reads select the latest pass, so old passes are retained but not normally surfaced.
     @discardableResult
     public func replacePass1RecordsForBatch(
         batchAudioPath: String,
         with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording? = nil,
+        olderCaption: OlderCaptionEvidence? = nil,
         privacyFence: NativeMutationFence? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> [Int64] {
         try insertVersionedRecordsForBatch(
             batchAudioPath: batchAudioPath,
-            with: transcriptions, expectedRecording: expectedRecording, privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent
+            with: transcriptions, expectedRecording: expectedRecording, olderCaption: olderCaption,
+            privacyFence: privacyFence, mediaIsCurrent: mediaIsCurrent
         )
     }
 
@@ -997,6 +1189,7 @@ public actor AudioTranscriptionQueries {
         with transcriptions: [TranscriptionBatchRecord], expectedRecording: RefinementRecording?,
         expectedContext: String? = nil,
         contextProof: RefinementContext? = nil,
+        olderCaption: OlderCaptionEvidence? = nil,
         privacyFence: NativeMutationFence?,
         mediaIsCurrent: (@Sendable () -> Bool)?
     ) throws -> [Int64] {
@@ -1014,6 +1207,11 @@ public actor AudioTranscriptionQueries {
 
         if let expectedRecording {
             guard !expectedRecording.isUnmarkedShortReply else { return [] }
+            if expectedRecording.isOlderMixedCaption {
+                guard privacyFence != nil, mediaIsCurrent != nil, expectedContext == nil, contextProof == nil,
+                      olderCaption?.verifies(transcriptions, against: expectedRecording, path: batchAudioPath) == true
+                else { return [] }
+            }
             if expectedRecording.retainedDraftID != nil {
                 guard mediaIsCurrent != nil, transcriptions.allSatisfy({ $0.audioPath == batchAudioPath }) else { return [] }
             }
@@ -1046,6 +1244,18 @@ public actor AudioTranscriptionQueries {
                     qualityFlags: transcription.qualityFlags
                 )
                 insertedIDs.append(id)
+            }
+            if let expectedRecording, expectedRecording.isOlderMixedCaption,
+               let originalID = expectedRecording.retainedDraftID, let promotedID = insertedIDs.first {
+                // Join the immutable source to this particular publication.
+                // The file/current-policy checks commit both writes or roll back both.
+                try PipelineSQL.execute(db, """
+                    UPDATE audio_captures SET quality_flags=? WHERE id=? AND quality_flags=?
+                    """, [.text(Self.olderCaptionPromotionPrefix + String(promotedID)),
+                          .integer(originalID), .text(Self.olderRawCaptionFlags)])
+                guard sqlite3_changes(db) == 1 else {
+                    throw DatabaseError.queryExecutionFailed("Older caption promotion lost its original row")
+                }
             }
 
             return insertedIDs
@@ -1265,6 +1475,7 @@ public actor AudioTranscriptionQueries {
 
     private static let unconfirmedWordingSQL = """
         instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.localConfirmedWording),') = 0
+        AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(olderCaptionPromotionToken)') = 0
         """
 
     private static func isLocalWordingText(_ text: String) -> Bool {
@@ -1344,9 +1555,12 @@ public actor AudioTranscriptionQueries {
         defer { sqlite3_mutex_leave(mutex) }
         try executeStatement("BEGIN IMMEDIATE TRANSACTION;")
         do {
-            if let recording, try recordingForRefinement(batchAudioPath: batchAudioPath, inputPass: recording.inputPass) != recording {
-                try executeStatement("ROLLBACK;")
-                return stale
+            if let recording {
+                guard let current = try recordingForRefinement(batchAudioPath: batchAudioPath, inputPass: recording.inputPass),
+                      current == recording else {
+                    try executeStatement("ROLLBACK;")
+                    return stale
+                }
             }
             // Reopen both rows under the same writer transaction. A provisional
             // neighbour needs its own file and privacy proof through COMMIT.
@@ -1442,7 +1656,9 @@ public actor AudioTranscriptionQueries {
     }
 
     private static func visibleRawDraftSQL(_ alias: String, successorClocks: Bool = false) -> String {
-        """
+        let prefix = olderCaptionPromotionPrefix
+        let flags = "\(alias).quality_flags"
+        return """
         (NOT \(retainedDraftSQL(alias, successorClocks: successorClocks)) OR NOT EXISTS (
             SELECT 1 FROM audio_captures AS promoted
             WHERE promoted.batch_audio_path=\(alias).audio_path
@@ -1450,6 +1666,14 @@ public actor AudioTranscriptionQueries {
               AND length(trim(promoted.text))>0
               AND promoted.transcript_status IN ('transcribed','needs_repair','needs_review','language_uncertain')
         ))
+        AND CASE WHEN substr(\(flags),1,\(prefix.count))='\(prefix)' THEN NOT EXISTS (
+            SELECT 1 FROM audio_captures AS linked
+            WHERE linked.id=CAST(substr(\(flags),\(prefix.count + 1)) AS INTEGER)
+              AND \(flags)='\(prefix)' || linked.id AND linked.id>\(alias).id
+              AND linked.batch_audio_path=\(alias).audio_path AND linked.audio_path=\(alias).audio_path
+              AND linked.source=\(alias).source AND linked.transcription_pass=2
+              AND linked.transcript_status='transcribed' AND length(trim(linked.text))>0
+        ) ELSE 1 END
         """
     }
 
@@ -2231,6 +2455,7 @@ public actor AudioTranscriptionQueries {
                 let row = Self.contextEntry(statement)
                 // Never disclose part of a mixed recording as a complete
                 // first reading, even if it also contains clean sentence rows.
+                if Self.isOlderBatchedCaption(row) { throw EvidenceUnavailableReason.notPermitted }
                 if includeRetainedDraft && AudioPreparationMetadata.hasMixedCaption(row.qualityFlags) {
                     // An empty response means the source is still arriving.
                     // A finished local-only recording has nothing to poll.
@@ -3372,6 +3597,15 @@ public actor AudioTranscriptionQueries {
         fileprivate let end: Int64
         fileprivate let rowID: Int64
         fileprivate var recoveryKey: RecoveryCatalogKey?
+        fileprivate var olderCaptionSnapshot: Data? = nil
+
+        package func matchesOlderCaptionSelection(_ recording: RefinementRecording) -> Bool {
+            guard let olderCaptionSnapshot else { return !recording.isOlderMixedCaption }
+            return recording.olderCaptionSnapshot == olderCaptionSnapshot &&
+                recording.inputPass == inputPass && recording.startMilliseconds == start &&
+                recording.rows.first?.id == rowID &&
+                recording.rows.first?.audioPath?.utf8.elementsEqual(path.utf8) == true
+        }
     }
 
     fileprivate struct RecoveryCatalogKey: Sendable, Equatable {
@@ -3882,6 +4116,12 @@ public actor AudioTranscriptionQueries {
         let nearestStatusTime = oldestFirst ? "MIN" : "MAX"
         let nearestStatusComparison = oldestFirst ? ">=" : "<="
         let contextual = inputPass == 2 && includeReviewedFirstPass
+        let classifier: (@Sendable (String) -> Bool)?
+        if case .missed = scope, inputPass == 1, !requireNearbyContext, !includeReviewedFirstPass {
+            classifier = Self.olderCaptionClassifier
+        } else {
+            classifier = nil
+        }
         let quality = inputPass == 1
             ? "AND c.transcript_status IN ('transcribed','needs_review','language_uncertain')"
             : """
@@ -3902,12 +4142,15 @@ public actor AudioTranscriptionQueries {
             OR EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources m WHERE m.path=\(recordingPath) AND m.is_successor=1)
             """ : ""
         let recoveryPaths = recoveryOnly ? "AND (\(recordingPath) GLOB '*_recovery.wav' \(successorPath))" : ""
-        let pickLimit = recoveryOnly ? "" : "LIMIT 1"
-        let boundaryCondition = recoveryOnly ? "" : "WHERE NOT EXISTS (SELECT 1 FROM picked)"
+        // The older caption classifier receives only the exact shaped inputs
+        // on this bounded page. Rejections must reach the same chronological edge.
+        let screenInSwift = recoveryOnly || classifier != nil
+        let pickLimit = screenInSwift ? "" : "LIMIT 1"
+        let boundaryCondition = screenInSwift ? "" : "WHERE NOT EXISTS (SELECT 1 FROM picked)"
         let catalogOrder = registeredPaths.isEmpty ? "" : """
             (SELECT m.start_time FROM main.retrace_recovery_review_sources m WHERE m.path=result.path) \(order), path \(order),
             """
-        let resultOrder = recoveryOnly ? "ORDER BY path IS NULL, \(catalogOrder) start_time \(order), end_time \(order), id \(order)" : ""
+        let resultOrder = screenInSwift ? "ORDER BY path IS NULL, \(catalogOrder) start_time \(order), end_time \(order), id \(order)" : ""
         // The pass index can prove a sparse pass-2 queue without walking recent pass-1 rows.
         // If it overflows, seek the capture-time index and resume past each inspected page.
         // These probes only produce row keys. All candidate and context reads use the privacy fence.
@@ -3923,7 +4166,9 @@ public actor AudioTranscriptionQueries {
             WHERE transcription_pass = 2 \(probeWindow)
             """ : "SELECT 0 AS id WHERE 0"
         let passFits = usePassProbe ? "SELECT count(*) <= 8192 AS fits FROM pass_probe" : "SELECT 0 AS fits"
-        let statusBounds = ["transcribed", "needs_review", "language_uncertain"].map { status in
+        var statuses = ["transcribed", "needs_review", "language_uncertain"]
+        if classifier != nil { statuses.append("probable_junk") }
+        let statusBounds = statuses.map { status in
             """
             SELECT \(nearestStatusTime)(start_time) AS t FROM main.audio_captures INDEXED BY idx_audio_captures_transcript_status
             WHERE transcript_status = '\(status)' AND \(timeBounds) \(seekTime)
@@ -4008,6 +4253,19 @@ public actor AudioTranscriptionQueries {
                   AND raw.audio_path = source.path AND raw.batch_audio_path IS NULL AND \(forTrack("raw"))
                 """
         }
+        let olderInputs = classifier == nil ? "" : """
+            older_captions AS MATERIALIZED (
+                SELECT c.id, c.text, \(Self.olderCaptionMetadataSQL("c")) AS metadata
+                FROM scan CROSS JOIN audio_captures AS c ON c.id=scan.id
+                WHERE c.transcript_status IN ('needs_review','probable_junk')
+                  AND \(Self.olderMixedCaptionSQL("c"))
+            ),
+            """
+        let olderJoin = classifier == nil ? "" : "LEFT JOIN older_captions AS older ON older.id=c.id"
+        let olderText = classifier == nil ? "NULL" : "older.text"
+        let olderMetadata = classifier == nil ? "NULL" : "older.metadata"
+        let admitOlder = classifier == nil ? "" : "OR older.id IS NOT NULL"
+        let olderOrigin = classifier == nil ? "" : "OR candidate.older_text IS NOT NULL"
         // A page may contain many eligible sentences from one recording. Keep its
         // first eligible key in this scan direction before checking path-wide evidence.
         let sql = """
@@ -4015,39 +4273,42 @@ public actor AudioTranscriptionQueries {
                 WITH pass_probe AS MATERIALIZED (\(passProbe)),
                 pass_fits AS MATERIALIZED (\(passFits)),
                 scan AS MATERIALIZED (\(scanSource)),
+                \(olderInputs)
                 ranked AS (
                     SELECT \(recordingPath) AS path, scan.start_time, scan.end_time, scan.id, c.transcription_pass,
+                           \(olderText) AS older_text, \(olderMetadata) AS older_metadata,
                            ROW_NUMBER() OVER (
                                PARTITION BY \(recordingPath), c.transcription_pass
                                ORDER BY scan.start_time \(order), scan.end_time \(order), scan.id \(order)
                            ) AS path_rank
                     FROM scan CROSS JOIN audio_captures AS c ON c.id = scan.id
+                    \(olderJoin)
                     WHERE c.source IN ('microphone','system')
-                      AND (c.batch_audio_path != '' OR (\(Self.retainedDraftSQL("c", successorClocks: successorClocks, localReview: true))
-                          AND NOT EXISTS (SELECT 1 FROM audio_captures AS existing
-                              WHERE existing.batch_audio_path=c.audio_path AND existing.source!='word')))
                       AND \(recordingPath) != ?6 \(exclusions) \(recoveryPaths)
                       AND c.text NOT IN ('', '[silence]', '[hallucination]', '[decode_error]')
-                      AND ((c.transcription_pass = ?5 \(quality) AND \(reviewed) = 0) \(retained))
+                      AND (((c.batch_audio_path != '' OR (\(Self.retainedDraftSQL("c", successorClocks: successorClocks, localReview: true))
+                              AND NOT EXISTS (SELECT 1 FROM audio_captures AS existing
+                                              WHERE existing.batch_audio_path=c.audio_path AND existing.source!='word')))
+                            AND ((c.transcription_pass = ?5 \(quality) AND \(reviewed) = 0) \(retained))) \(admitOlder))
                 ),
                 representatives AS MATERIALIZED (
-                    SELECT path, start_time, end_time, id, transcription_pass
+                    SELECT path, start_time, end_time, id, transcription_pass, older_text, older_metadata
                     FROM ranked WHERE path_rank = 1
                 ),
                 picked AS MATERIALIZED (
-                    SELECT path, start_time, end_time, id, transcription_pass
+                    SELECT path, start_time, end_time, id, transcription_pass, older_text, older_metadata
                     FROM representatives AS candidate
                     WHERE NOT EXISTS (
                         SELECT 1 FROM audio_captures AS newer
                         WHERE newer.batch_audio_path = candidate.path
                           AND newer.source != 'word' AND newer.transcription_pass > candidate.transcription_pass
                       )
-                      AND \(origin) IS NOT NULL
+                      AND (\(origin) IS NOT NULL \(olderOrigin))
                     ORDER BY start_time \(order), end_time \(order), id \(order) \(pickLimit)
                 )
-                SELECT path, start_time, end_time, id, transcription_pass FROM picked
+                SELECT path, start_time, end_time, id, transcription_pass, older_text, older_metadata FROM picked
                 UNION ALL
-                SELECT NULL, start_time, end_time, id, ?5 FROM (
+                SELECT NULL, start_time, end_time, id, ?5, NULL, NULL FROM (
                     SELECT start_time, end_time, id FROM scan
                     ORDER BY start_time \(order), end_time \(order), id \(order) LIMIT 1 OFFSET \(limit - 1)
                 ) \(boundaryCondition)
@@ -4084,9 +4345,16 @@ public actor AudioTranscriptionQueries {
                 guard path.utf8.count == Int(sqlite3_column_bytes(statement, 0)),
                       Self.isAutomaticRecoveryPath(path) else { continue }
             }
+            var snapshot: Data?
+            if let classifier, sqlite3_column_type(statement, 5) != SQLITE_NULL {
+                guard let path, path.utf8.count == Int(sqlite3_column_bytes(statement, 0)),
+                      let accepted = try olderCaptionDigest(statement, textColumn: 5, metadataColumn: 6,
+                          path: path, classifier: classifier) else { continue }
+                snapshot = accepted
+            }
             let boundary = AutomaticRefinementCandidate(path: path ?? "", inputPass: Int(sqlite3_column_int(statement, 4)),
-                start: sqlite3_column_int64(statement, 1),
-                end: sqlite3_column_int64(statement, 2), rowID: sqlite3_column_int64(statement, 3))
+                start: sqlite3_column_int64(statement, 1), end: sqlite3_column_int64(statement, 2),
+                rowID: sqlite3_column_int64(statement, 3), olderCaptionSnapshot: snapshot)
             return path == nil ? .scanIncomplete(before: boundary) : .candidate(boundary)
         }
     }
@@ -4174,6 +4442,11 @@ public actor AudioTranscriptionQueries {
                                     checkedHint: CheckedHint? = nil,
                                     privacyFence: NativeMutationFence? = nil,
                                     mediaIsCurrent: @Sendable @escaping () -> Bool) throws -> Bool {
+        if expected.isOlderMixedCaption {
+            guard !needsContext, privacyFence != nil, expectedContext == nil, contextProof == nil, checkedHint == nil else {
+                return false
+            }
+        }
         let retained = expected.inputPass == 1 && expectedContext != nil
         guard !retained || expected.awaitingContext else { return false }
         let flag = retained ? Self.contextReviewedFlag : Self.reviewedWordingFlag
@@ -4225,7 +4498,7 @@ public actor AudioTranscriptionQueries {
         privacyFence: NativeMutationFence? = nil,
         mediaIsCurrent: (@Sendable () -> Bool)? = nil
     ) throws -> Int {
-        guard !Self.hasProtectedWordingFlag(qualityFlag) else { return 0 }
+        guard !Self.hasProtectedWordingFlag(qualityFlag), expectedRecording?.isOlderMixedCaption != true else { return 0 }
         func update() throws -> Int {
             let sql = """
                 UPDATE audio_captures
@@ -4731,6 +5004,7 @@ public actor AudioTranscriptionQueries {
 
     private func nearbyContext(path: String, recording: RefinementRecording) throws
         -> (proof: RefinementContext, pair: ConversationAudioLineage.HintPair?)? {
+        guard !recording.isOlderMixedCaption else { return nil }
         let confirmed = try transcribedContext(path: path, recording: recording)
         if let confirmed, (!recording.awaitingContext && !Self.canCheckSavedFollowingContext) ||
             !AudioRefinementHint.independentContext(confirmed.text, saved: recording.inputText).isEmpty {

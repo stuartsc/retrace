@@ -338,6 +338,344 @@ final class AudioRepairPolicyTests: XCTestCase {
         XCTAssertTrue(completed.isEmpty)
     }
 
+    func testOlderMixedCaptionReviewUsesOnlyBoundedMissedScopeAndPreservesTheRawRow() async throws {
+        let queries = try await makeQueries()
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_older_caption.m4a"
+        let accepted = "(door closes) I have the letter."
+        let id = try await seedOlderMixedCaption(queries, path: path, start: since, text: accepted)
+        let rejected = "audio/batch_1800000020000_microphone_caption_only.m4a"
+        let rejectedID = try await seedOlderMixedCaption(queries, path: rejected,
+            start: since.addingTimeInterval(20), text: "(door closes)")
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: since, before: since.addingTimeInterval(40))
+        let classifier: @Sendable (String) -> Bool = { $0 == accepted }
+
+        let manual = try await queries.getDistinctBatchPathsForRefinement()
+        XCTAssertTrue(manual.isEmpty)
+        let withoutAdmission = try await AudioTranscriptionQueries.$olderCaptionReview.withValue(classifier) {
+            try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil, excluding: [])
+        }
+        guard case .exhausted = withoutAdmission else { return XCTFail("Review admission is required") }
+
+        try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(NativeMutationFence()) {
+            let withoutClassifier = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope,
+                cursor: nil, excluding: [])
+            guard case .exhausted = withoutClassifier else { return XCTFail("An explicit classifier is required") }
+            try await AudioTranscriptionQueries.$olderCaptionReview.withValue(classifier) {
+                let recent = try await queries.automaticRefinementSelection(inputPass: 1, scope: .newestSince(since),
+                    cursor: nil, excluding: [])
+                guard case .exhausted = recent else { return XCTFail("The extension is scoped to missed review") }
+                let contextual = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil,
+                    excluding: [], requireNearbyContext: true)
+                guard case .exhausted = contextual else { return XCTFail("The extension requires standalone review") }
+                let recovery = try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+                    try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil, excluding: [])
+                }
+                guard case .exhausted = recovery else { return XCTFail("The extension excludes recovery-only work") }
+                let selected = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil, excluding: [])
+                guard case .candidate(let candidate) = selected else { return XCTFail("Expected eligible mixed speech") }
+                XCTAssertEqual(candidate.path, path)
+                let input = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                let recording = try XCTUnwrap(input)
+                XCTAssertTrue(recording.isOlderMixedCaption)
+                XCTAssertTrue(recording.requiresRegisteredMedia)
+                XCTAssertEqual(recording.inputText, accepted)
+                let context = try await queries.automaticRefinementContext(forBatchPath: path, recording: recording)
+                XCTAssertNil(context)
+
+                let withoutPrivacyFence = try await queries.markWordingReviewed(batchAudioPath: path, expected: recording,
+                    needsContext: false, mediaIsCurrent: { true })
+                XCTAssertFalse(withoutPrivacyFence)
+                let privacy = NativeMutationFence()
+                let contextRequested = try await queries.markWordingReviewed(batchAudioPath: path, expected: recording,
+                    needsContext: true, privacyFence: privacy, mediaIsCurrent: { true })
+                XCTAssertFalse(contextRequested)
+                let staleMedia = try await queries.markWordingReviewed(batchAudioPath: path, expected: recording,
+                    needsContext: false, privacyFence: privacy, mediaIsCurrent: { false })
+                XCTAssertFalse(staleMedia)
+                try await executeAudioFixture("UPDATE audio_captures SET audio_size=48001 WHERE id=\(id)")
+                let staleSize = try await queries.markWordingReviewed(batchAudioPath: path, expected: recording,
+                    needsContext: false, privacyFence: privacy, mediaIsCurrent: { true })
+                XCTAssertFalse(staleSize)
+                try await executeAudioFixture("UPDATE audio_captures SET audio_size=48000 WHERE id=\(id)")
+                let written = try await queries.markWordingReviewed(batchAudioPath: path, expected: recording,
+                    needsContext: false, privacyFence: privacy, mediaIsCurrent: { true })
+                XCTAssertTrue(written)
+                let retry = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil, excluding: [])
+                guard case .exhausted = retry else { return XCTFail("The kept recording already has its receipt") }
+            }
+        }
+
+        let original = try await queries.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(original?.text, accepted)
+        XCTAssertEqual(original?.transcriptStatus, "needs_review")
+        XCTAssertEqual(original?.qualityFlags,
+            "junk_pattern,variant:raw,language_hint:en,attempts:1," + AudioPreparationMetadata.wordReview)
+        let captionOnly = try await queries.getRetainedFirstPassEntry(id: rejectedID)
+        XCTAssertEqual(captionOnly?.qualityFlags, "junk_pattern,variant:raw,language_hint:en,attempts:1")
+    }
+
+    func testOlderBatchedMixedCaptionRequiresExactCurrentRecordingBeforePublishingPassTwo() async throws {
+        let queries = try await makeQueries()
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_older_batched.m4a"
+        let originalText = "(door closes) I have the letter."
+        let id = try await seedOlderMixedCaption(queries, path: path, start: since, text: originalText, batched: true)
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: since, before: since.addingTimeInterval(40))
+        let authority = NativeMutationFence()
+        let privacy = NativeMutationFence()
+
+        do {
+            _ = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+            XCTFail("The exact old junk input cannot be published")
+        } catch EvidenceUnavailableReason.notPermitted {}
+        do {
+            _ = try await queries.getContextBatchEntries(batchAudioPath: path)
+            XCTFail("The exact old junk input cannot back a context proof")
+        } catch EvidenceUnavailableReason.notPermitted {}
+
+        try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(authority) {
+            try await AudioTranscriptionQueries.$olderCaptionReview.withValue({ $0 == originalText }) {
+                let selected = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil, excluding: [])
+                guard case .candidate(let candidate) = selected else { return XCTFail("Expected eligible batched speech") }
+                XCTAssertEqual(candidate.path, path)
+                let input = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                let recording = try XCTUnwrap(input)
+                XCTAssertTrue(recording.isOlderMixedCaption)
+                XCTAssertTrue(recording.requiresRegisteredMedia)
+                let corrected = Self.captionReplacement(since: since, path: path)
+                let proof = try Self.captionEvidence(corrected, recording: recording)
+                let missing = try await queries.replacePass1RecordsForBatch(batchAudioPath: path,
+                    with: [corrected], expectedRecording: recording, privacyFence: privacy, mediaIsCurrent: { true })
+                XCTAssertTrue(missing.isEmpty)
+                var wrongWords = corrected
+                wrongWords.text = "I found the letter."
+                var wrongTime = corrected
+                wrongTime.startTime = since.addingTimeInterval(1.0 / 16_000)
+                var missingWords = corrected
+                missingWords.words.removeLast()
+                for tampered in [wrongWords, wrongTime, missingWords] {
+                    let rejected = try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [tampered],
+                        expectedRecording: recording, olderCaption: proof, privacyFence: privacy, mediaIsCurrent: { true })
+                    XCTAssertTrue(rejected.isEmpty)
+                }
+                let noMedia = try await queries.replacePass1RecordsForBatch(batchAudioPath: path,
+                    with: [corrected], expectedRecording: recording, olderCaption: proof, privacyFence: privacy)
+                XCTAssertTrue(noMedia.isEmpty)
+                try await executeAudioFixture("""
+                    INSERT INTO audio_captures(text,start_time,end_time,source,batch_audio_path)
+                    VALUES ('letter',1800000000000,1800000001000,'word','\(path)')
+                    """)
+                let stale = try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [corrected],
+                    expectedRecording: recording, olderCaption: proof, privacyFence: privacy, mediaIsCurrent: { true })
+                XCTAssertTrue(stale.isEmpty)
+                try await executeAudioFixture("DELETE FROM audio_captures WHERE source='word' AND batch_audio_path='\(path)'")
+                let revoked = NativeMutationFence()
+                revoked.invalidate()
+                let withdrawn = try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [corrected],
+                    expectedRecording: recording, olderCaption: proof, privacyFence: revoked, mediaIsCurrent: { true })
+                XCTAssertTrue(withdrawn.isEmpty)
+                let inserted = try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [corrected],
+                    expectedRecording: recording, olderCaption: proof, privacyFence: privacy, mediaIsCurrent: { true })
+                XCTAssertEqual(inserted.count, 1)
+                let original = try await queries.getRetainedFirstPassEntry(id: id)
+                XCTAssertEqual(original?.text, originalText)
+                XCTAssertEqual(original?.transcriptStatus, "probable_junk")
+                XCTAssertEqual(original?.qualityFlags, "junk_pattern,variant:raw,language_hint:en,attempts:2")
+                let retry = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil, excluding: [])
+                guard case .exhausted = retry else { return XCTFail("A later pass already exists") }
+            }
+        }
+    }
+
+    func testOlderCaptionSelectionRejectsChangedTextAndSwapsToAndFromOrdinaryReview() async throws {
+        let queries = try await makeQueries()
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_swapped_caption.m4a"
+        let id = try await seedOlderMixedCaption(queries, path: path, start: since,
+            text: "(door closes) I have the letter.")
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: since, before: since.addingTimeInterval(40))
+        try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(NativeMutationFence()) {
+            try await AudioTranscriptionQueries.$olderCaptionReview.withValue({ _ in true }) {
+                let selection = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil,
+                    excluding: [])
+                guard case .candidate(let captured) = selection else { return XCTFail("Expected older caption candidate") }
+                let first = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                let original = try XCTUnwrap(first)
+                XCTAssertTrue(captured.matchesOlderCaptionSelection(original))
+                XCTAssertEqual(original.olderCaptionAudioSize, 48_000)
+                XCTAssertEqual(original.olderCaptionDurationMilliseconds, 15_000)
+                try await executeAudioFixture("UPDATE audio_captures SET text='(door closes) I found the letter.' WHERE id=\(id)")
+                let edited = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                XCTAssertFalse(captured.matchesOlderCaptionSelection(try XCTUnwrap(edited)))
+
+                try await executeAudioFixture("""
+                    UPDATE audio_captures SET quality_flags='\(AudioPreparationMetadata.retainedLocalDraft)' WHERE id=\(id)
+                    """)
+                let ordinarySelection = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil,
+                    excluding: [])
+                guard case .candidate(let ordinaryCandidate) = ordinarySelection else {
+                    return XCTFail("Expected the ordinary retained draft")
+                }
+                let ordinaryInput = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                let ordinary = try XCTUnwrap(ordinaryInput)
+                XCTAssertTrue(ordinaryCandidate.matchesOlderCaptionSelection(ordinary))
+                XCTAssertFalse(captured.matchesOlderCaptionSelection(ordinary))
+                XCTAssertFalse(ordinaryCandidate.matchesOlderCaptionSelection(original))
+            }
+        }
+    }
+
+    func testOlderCaptionFailsClosedWhenTheLegacyWordCheckWouldExceedItsBound() async throws {
+        let queries = try await makeQueries()
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_dense_caption.m4a"
+        _ = try await seedOlderMixedCaption(queries, path: path, start: since, text: "(door closes) I have the letter.")
+        try await executeAudioFixture("""
+            WITH RECURSIVE words(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM words WHERE n<512)
+            INSERT INTO audio_captures(text,start_time,end_time,source,batch_audio_path)
+            SELECT 'invented',1800000000000+n,1800000001000+n,'word','other_path' FROM words
+            """)
+        try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(NativeMutationFence()) {
+            try await AudioTranscriptionQueries.$olderCaptionReview.withValue({ _ in true }) {
+                let overflow = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                XCTAssertNil(overflow)
+                try await executeAudioFixture("""
+                    DELETE FROM audio_captures WHERE source='word' AND start_time=1800000000512
+                    """)
+                let bounded = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                XCTAssertTrue(try XCTUnwrap(bounded).isOlderMixedCaption)
+            }
+        }
+    }
+
+    func testOlderRawCaptionPassTwoSupersedesSearchAndTimelineWithoutDeletingTheOriginal() async throws {
+        let queries = try await makeQueries()
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/batch_1800000000000_microphone_promoted_caption.m4a"
+        let original = "(door closes) I have the letter."
+        let id = try await seedOlderMixedCaption(queries, path: path, start: since, text: original)
+        let before = try await queries.searchTranscriptions(query: "letter")
+        XCTAssertEqual(before.map(\.id), [id])
+        let replacement = Self.captionReplacement(since: since, path: path)
+        let unrelated = try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [replacement])
+        let unlinkedSearch = try await queries.searchTranscriptions(query: "letter")
+        XCTAssertEqual(Set(unlinkedSearch.map(\.id)), Set(unrelated + [id]))
+        let unrelatedID = try XCTUnwrap(unrelated.first)
+        let removed = try await queries.deleteTranscription(id: unrelatedID)
+        XCTAssertTrue(removed)
+        let promoted = try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(NativeMutationFence()) {
+            try await AudioTranscriptionQueries.$olderCaptionReview.withValue({ $0 == original }) {
+                let input = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+                let recording = try XCTUnwrap(input)
+                let proof = try Self.captionEvidence(replacement, recording: recording)
+                let refused = try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [replacement],
+                    expectedRecording: recording, olderCaption: proof, privacyFence: NativeMutationFence(), mediaIsCurrent: { false })
+                XCTAssertTrue(refused.isEmpty)
+                let preserved = try await queries.getRetainedFirstPassEntry(id: id)
+                XCTAssertEqual(preserved, before.first)
+                return try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [replacement],
+                    expectedRecording: recording, olderCaption: proof, privacyFence: NativeMutationFence(), mediaIsCurrent: { true })
+            }
+        }
+        XCTAssertEqual(promoted.count, 1)
+        let search = try await queries.searchTranscriptions(query: "letter")
+        XCTAssertEqual(search.map(\.id), promoted)
+        let timeline = try await queries.getTranscriptions(from: since, to: since.addingTimeInterval(16))
+        XCTAssertEqual(timeline.map(\.id), promoted)
+        let retained = try await queries.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(retained?.text, original)
+        XCTAssertEqual(retained?.transcriptStatus, before.first?.transcriptStatus)
+        let exactID = try XCTUnwrap(promoted.first)
+        XCTAssertTrue(retained?.qualityFlags?.hasSuffix("older_caption_promoted_v1:\(exactID)") == true)
+        let linkedRemoved = try await queries.deleteTranscription(id: exactID)
+        XCTAssertTrue(linkedRemoved)
+        let differentP2 = try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [replacement])
+        let afterDeletion = try await queries.searchTranscriptions(query: "letter")
+        XCTAssertEqual(Set(afterDeletion.map(\.id)), Set(differentP2 + [id]))
+        do {
+            try await queries.updateBatchOutcome(id: id, text: original, transcriptStatus: "needs_review",
+                detectedLanguage: "en", audioVariant: "raw", qualityFlags: retained?.qualityFlags)
+            XCTFail("Ordinary writers cannot mint the linked promotion receipt")
+        } catch DatabaseError.queryExecutionFailed {}
+    }
+
+    func testOlderMixedCaptionMalformedMetadataNeverReachesClassifier() async throws {
+        let queries = try await makeQueries()
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        let invalid = [
+            "detected_language='fr'", "session_id='a session'", "confidence=0.5", "source='zoom'",
+            "audio_variant='normalized'", "audio_size=0", "audio_size='invalid'", "end_time=start_time+16001",
+            "end_time=start_time", "text=''", "text=text||char(0)||'suffix'", "text=hex(zeroblob(1025))",
+            "quality_flags=quality_flags||',unknown'", "audio_path=replace(audio_path,'.m4a','.wav')",
+            "audio_path=replace(audio_path,'_microphone_','_system_')"
+        ]
+        for (index, mutation) in invalid.enumerated() {
+            let offset = index * 20
+            let path = "audio/batch_\(1_800_000_000_000 + offset * 1000)_microphone_invalid.m4a"
+            let id = try await seedOlderMixedCaption(queries, path: path, start: since.addingTimeInterval(Double(offset)),
+                text: "(door closes) I have the letter.")
+            try await executeAudioFixture("UPDATE audio_captures SET \(mutation) WHERE id=\(id)")
+        }
+        let scope = AudioTranscriptionQueries.AutomaticRefinementScope.missed(
+            since: since, before: since.addingTimeInterval(310))
+        try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(NativeMutationFence()) {
+            try await AudioTranscriptionQueries.$olderCaptionReview.withValue({ _ in
+                XCTFail("Malformed input must be rejected before lexical classification")
+                return false
+            }) {
+                let result = try await queries.automaticRefinementSelection(inputPass: 1, scope: scope, cursor: nil,
+                    excluding: [])
+                guard case .exhausted = result else { return XCTFail("Malformed input cannot reach review") }
+            }
+        }
+    }
+
+    private static func captionReplacement(since: Date, path: String) -> AudioTranscriptionQueries.TranscriptionBatchRecord {
+        let text = "I have the letter."
+        let words = text.split(separator: " ").enumerated().map { i, word in
+            TranscriptionWord(word: String(word), start: Double(i) * 0.5, end: Double(i + 1) * 0.5, confidence: 0.96)
+        }
+        return (nil, text, since, since.addingTimeInterval(2), .microphone, 0.96, words, path, 2, path,
+                "transcribed", "en", "raw", "variant:raw,language_hint:auto,attempts:1")
+    }
+
+    private static func captionEvidence(
+        _ row: AudioTranscriptionQueries.TranscriptionBatchRecord,
+        recording: AudioTranscriptionQueries.RefinementRecording
+    ) throws -> AudioTranscriptionQueries.OlderCaptionEvidence {
+        let manifest = AudioMediaManifest(id: UUID(), nativeStoreID: UUID(), source: .microphone,
+            relativePath: try XCTUnwrap(row.audioPath), sha256: String(repeating: "a", count: 64),
+            frameCount: 240_000, sourceRanges: [
+                .init(source: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+                    sampleCount: 240_000, sampleRate: 16_000, approximateOrigin: row.startTime), batchStartSample: 0)
+            ])
+        let reading = DetailedTranscriptionResult(text: row.text, words: row.words, language: "en",
+            duration: 15, wordTimingCoverage: .complete, whisperArchitecture: .largeV3Turbo)
+        return try XCTUnwrap(.init(recording: recording, manifest: manifest, fileSize: 48_000, reading: reading))
+    }
+
+    private func seedOlderMixedCaption(_ queries: AudioTranscriptionQueries, path: String, start: Date,
+                                       text: String, batched: Bool = false) async throws -> Int64 {
+        let end = start.addingTimeInterval(15)
+        if batched {
+            return try await queries.insertTranscription(sessionID: nil, text: text, startTime: start,
+                endTime: end, source: .microphone, confidence: nil, words: [], audioPath: path,
+                batchAudioPath: path, transcriptStatus: "probable_junk", detectedLanguage: "en",
+                qualityFlags: "junk_pattern,variant:raw,language_hint:en,attempts:2")
+        }
+        let id = try await queries.insertRawBatch(startTime: start, endTime: end, source: .microphone,
+            audioPath: path, audioSize: 48_000)
+        try await executeAudioFixture("""
+            UPDATE audio_captures SET text='\(text)', transcript_status='needs_review', detected_language='en',
+                quality_flags='junk_pattern,variant:raw,language_hint:en,attempts:1' WHERE id=\(id)
+            """)
+        return id
+    }
+
     func testRefinementCandidatesExcludeNoiseAndReviewRows() async throws {
         let queries = try await makeQueries()
         let start = Date(timeIntervalSince1970: 72_000)

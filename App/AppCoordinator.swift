@@ -1825,8 +1825,19 @@ public actor AppCoordinator {
                                 let committed: Bool
                                 switch lane {
                                 case .recentQuality, .missedQuality, .historicalQuality:
-                                    let result = await quality.processAllPendingRefinements(maxBatches: 1,
-                                        recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
+                                    let captionCheck: (@Sendable (String) -> Bool)?
+                                    let captionPower = lane == .missedQuality && authority.route == .standalone
+                                        ? await governor.olderCaptionPowerCheck(permit) : nil
+                                    if captionPower != nil {
+                                        captionCheck = { AudioTranscriptQualityPolicy.canRecheckOlderCaption($0) }
+                                    } else {
+                                        captionCheck = nil
+                                    }
+                                    let result = await AudioTranscriptionQueries.$olderCaptionReview.withValue(captionCheck) {
+                                        await quality.processAllPendingRefinements(maxBatches: 1,
+                                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
+                                            olderCaptionPower: captionPower)
+                                    }
                                     dispatch = result.automaticDispatch
                                     empty = result.emptySelection
                                     committed = result.refinedCount > 0 || result.keptCount > 0

@@ -498,6 +498,109 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         XCTAssertEqual(current, replacement)
     }
 
+    func testQuietCatchUpRecoversPreviouslyFlaggedSpeechInRawAndBatchedAAC() async throws {
+        try await checkMissedCaption()
+        try await checkMissedCaption(batched: true)
+        try await checkMissedCaption(wrapped: true)
+    }
+
+    func testOlderCaptionDisagreementGetsOneCheckAndKeepsOriginal() async throws {
+        try await checkMissedCaption(issue: .changedWords)
+    }
+
+    func testOlderCaptionNeedsStandaloneQuietPowerAndRegisteredOriginal() async throws {
+        for issue in [MissedCaptionIssue.unregistered, .shortPause, .lowPower, .paired, .recent, .ordinaryNoise,
+                      .truncatedInterval, .wrongByteCount, .unplugged] {
+            try await checkMissedCaption(issue: issue)
+        }
+    }
+
+    private enum MissedCaptionIssue { case unregistered, shortPause, lowPower, paired, recent, ordinaryNoise, changedWords
+        case truncatedInterval, wrongByteCount, unplugged }
+
+    private func checkMissedCaption(batched: Bool = false, wrapped: Bool = false, issue: MissedCaptionIssue? = nil) async throws {
+        let grant = ConsumableBackgroundGrant()
+        let fixture = try await makeRecoveryReviewFixture(power: issue == .unplugged ? PairedReviewMains() : nil,
+            paired: issue == .paired, privacy: AudioPrivacyOutput(),
+            scheduler: grant, lowPower: issue == .lowPower)
+        let authority = try XCTUnwrap(fixture.owner.localReviewAuthority)
+        let receipt = try await fixedAAC(fixture, age: issue == .recent ? 45 : 36 * 3_600, prepareDraft: false)
+        let original = try Data(contentsOf: receipt.fileURL)
+        let pcm = try AudioFileDecoder.decodeVerified(original, expectedFrames: receipt.frameCount).data
+        let spoken = wrapped ? "We should bring the invoices in today." : Self.original
+        let first = wrapped ? "(" + spoken + ")" :
+            (issue == .ordinaryNoise ? "(door closes)" : "(door closes) " + Self.original)
+        let flags = "junk_pattern,variant:raw,language_hint:en,attempts:" + (batched ? "2" : "1")
+        let id = receipt.rawBatchID
+        try await fixture.queries.updateBatchOutcome(id: id, text: first,
+            transcriptStatus: batched ? "probable_junk" : "needs_review",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: flags)
+        if batched {
+            let db = await fixture.database.getConnection()
+            let changed = try SQLiteConnection(db: XCTUnwrap(db)).execute(sql:
+                "UPDATE audio_captures SET batch_audio_path=audio_path,audio_size=NULL WHERE id=\(id) AND audio_size>0")
+            XCTAssertEqual(changed, 1)
+        }
+        if issue == .truncatedInterval || issue == .wrongByteCount {
+            let db = await fixture.database.getConnection()
+            let mutation = issue == .truncatedInterval ? "end_time=start_time+200" : "audio_size=audio_size+1"
+            let changed = try SQLiteConnection(db: XCTUnwrap(db)).execute(sql:
+                "UPDATE audio_captures SET \(mutation) WHERE id=\(id)")
+            XCTAssertEqual(changed, 1)
+        }
+        if issue != .unregistered { _ = try await fixture.media.register(receipt) }
+        await fixture.model.returnConfidentReading(issue == .changedWords ? Self.regression : spoken, turbo: true)
+        // Ordinary automatic and explicit selection must stay narrow.
+        let ordinary = try await fixture.queries.getDistinctBatchPathsForRefinement()
+        XCTAssertFalse(ordinary.contains(receipt.relativePath))
+        if issue == nil || issue == .changedWords {
+            XCTAssertTrue(AudioTranscriptQualityPolicy.canRecheckOlderCaption(first))
+            try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(authority.admission) {
+                try await AudioTranscriptionQueries.$olderCaptionReview.withValue({
+                    AudioTranscriptQualityPolicy.canRecheckOlderCaption($0)
+                }) {
+                    let selected = try await fixture.reader.selectAutomaticRefinement(inputPass: 1,
+                        scope: .missed(since: fixture.now.addingTimeInterval(-604_800), before: fixture.now.addingTimeInterval(-900)),
+                        cursor: nil, excluding: [], requireNearbyContext: false)
+                    guard case .candidate(let candidate) = selected else { return XCTFail("Expected an eligible saved caption") }
+                    XCTAssertEqual(candidate.path, receipt.relativePath)
+                    let loaded = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: candidate.path, inputPass: 1)
+                    XCTAssertTrue(loaded?.isOlderMixedCaption == true)
+                }
+            }
+        }
+        func quietTurn() async throws {
+            if issue != .shortPause {
+                fixture.clock.advance(60)
+                grant.grant()
+                await fixture.governor.updateEnvironment(.init(idleSeconds: 600, lowPowerMode: issue == .lowPower,
+                    resourceUsage: .init(observedAt: fixture.now, sampleUptime: fixture.clock.now, cpuPercent: 12,
+                        systemFiveSecondCPUPercent: 25,
+                        oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
+            }
+            _ = try await runTurn(priority: .init(), governor: fixture.governor, quality: fixture.quality,
+                context: fixture.context, now: fixture.now, authority: authority,
+                expectedRest: issue == nil || issue == .changedWords ? .seconds(3) : .seconds(15))
+        }
+        try await quietTurn()
+        let calls = await fixture.model.calls
+        let expected = issue == .changedWords || issue == nil ? 1 : 0
+        XCTAssertEqual(calls.count, expected, String(describing: issue))
+        XCTAssertTrue(calls.allSatisfy { $0.pcm == pcm && $0.prompt == nil && $0.automaticallyAdmitted })
+        let results = try await fixture.queries.searchTranscriptions(query: "invoices")
+        if issue == nil {
+            XCTAssertEqual(results.map(\.text), [spoken])
+            XCTAssertEqual(results.map(\.transcriptionPass), [2])
+            XCTAssertEqual(results.map(\.audioPath), [receipt.relativePath])
+        } else {
+            XCTAssertTrue(results.allSatisfy { $0.text == first && $0.transcriptionPass == 1 })
+            let row = try await fixture.queries.getRetainedFirstPassEntry(id: id)
+            XCTAssertEqual(row?.text, first)
+            XCTAssertEqual(row?.qualityFlags, issue == .changedWords ? flags + "," + AudioPreparationMetadata.wordReview : flags)
+        }
+        XCTAssertEqual(try Data(contentsOf: receipt.fileURL), original)
+    }
+
     private func checkRegisteredShortReply(agree: Bool) async throws {
         let fixture = try await makeRecoveryReviewFixture()
         try await fixture.owner.configure(nil)
@@ -1440,7 +1543,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         }
 
         let clock = QuietGrantClock()
-        let governor = BackgroundProcessingGovernor(scheduler: scheduler, monotonicNow: { clock.now })
+        let governor = BackgroundProcessingGovernor(scheduler: scheduler, monotonicNow: { clock.now },
+            reviewOnMains: { power?.onAC ?? true })
         addTeardownBlock { await governor.close() }
         await governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: .init(observedAt: now,
             sampleUptime: clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
@@ -2429,7 +2533,9 @@ private actor BacklogReviewTranscriber: TranscriptionProtocol {
     private var resultGate: AsyncStream<Void>?
     private var confirmedReading: String?
     private var scores: [Int: Double] = [:]
-    func returnConfidentReading(_ value: String, scores: [Int: Double] = [:]) {
+    private var turbo = false
+    func returnConfidentReading(_ value: String, scores: [Int: Double] = [:], turbo: Bool = false) {
+        self.turbo = turbo
         confirmedReading = value
         self.scores = scores
     }
@@ -2460,7 +2566,7 @@ private actor BacklogReviewTranscriber: TranscriptionProtocol {
                 return TranscriptionWord(word: String(token), start: start, end: start + 0.24, confidence: scores[index] ?? 0.96)
             }
             return .init(text: value, words: result, language: "en", duration: Double(data.count) / 32_000,
-                         wordTimingCoverage: .complete)
+                         wordTimingCoverage: .complete, whisperArchitecture: turbo ? .largeV3Turbo : nil)
         }
         let words = text.split(separator: " ").map {
             TranscriptionWord(word: String($0), start: 0.1, end: 0.35, confidence: 0.95)
