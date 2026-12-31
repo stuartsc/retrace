@@ -2505,18 +2505,9 @@ public actor AudioTranscriptionQueries {
                 if day.lower > Int64.min,
                    let missed = try newerMissedSpeech(before: day.lower, excluding: ids) { return missed }
             } else {
-                // Fresh arrivals have their own turns before either sweep wraps.
-                let freshStart = Int64(now.addingTimeInterval(-Self.freshFirstPassInterval).timeIntervalSince1970 * 1_000)
-                let upper = freshStart - 1
-                let (historical, nextHistoricalSweep) = try speechSweepPage(from: historicalSpeechSweep,
-                    in: (lower: Int64.min, upper: upper), excluding: ids)
-                historicalSpeechSweep = nextHistoricalSweep
-                if let historical { return historical }
-
-                let (missedRecent, nextRecoverySweep) = try speechSweepPage(from: recoverySpeechSweep,
-                    in: (lower: day.lower, upper: upper), excluding: ids)
-                recoverySpeechSweep = nextRecoverySweep
-                if let missedRecent { return missedRecent }
+                if let reserved = try reservedSpeech(now: now, dayStart: day.lower, excluding: ids) {
+                    return reserved
+                }
             }
         }
         return try selectAutomaticBatch(status: "pending", newestFirst: false, excluding: ids)
@@ -2567,6 +2558,45 @@ public actor AudioTranscriptionQueries {
             if newerMissedPages == 0 { newerMissedRecheck = nil }
         }
         return row
+    }
+
+    // The owner keeps three ordinary turns for new speech and alternates
+    // reserved speech with the very oldest recording, including quiet audio.
+    // Rotate *within* the reserved speech turns. A busy ascending sweep must
+    // leave room for both ends of the one-day cutoff. On the fourth
+    // selection allow one extra bounded page. A miss must not delay
+    // either cursor wrapping or rechecking a changed clock.
+    private var reservedSpeechPhase = 0
+
+    private func reservedSpeech(now: Date, dayStart: Int64, excluding ids: [Int64]) throws -> UntranscribedBatch? {
+        let freshStart = Int64(now.addingTimeInterval(-Self.freshFirstPassInterval).timeIntervalSince1970 * 1_000)
+        let upper = freshStart - 1
+        let phase = reservedSpeechPhase
+        let selected: UntranscribedBatch?
+        switch phase {
+        case 2:
+            selected = try daySpeech() ?? oldestSpeech()
+        case 3 where dayStart > Int64.min:
+            selected = try newerMissedSpeech(before: dayStart, excluding: ids) ?? oldestSpeech() ?? daySpeech()
+        default:
+            selected = try oldestSpeech() ?? daySpeech()
+        }
+        reservedSpeechPhase = (phase + 1) % 4
+        return selected
+
+        func oldestSpeech() throws -> UntranscribedBatch? {
+            let (row, next) = try speechSweepPage(from: historicalSpeechSweep,
+                in: (lower: Int64.min, upper: upper), excluding: ids)
+            historicalSpeechSweep = next
+            return row
+        }
+
+        func daySpeech() throws -> UntranscribedBatch? {
+            let (row, next) = try speechSweepPage(from: recoverySpeechSweep,
+                in: (lower: dayStart, upper: upper), excluding: ids)
+            recoverySpeechSweep = next
+            return row
+        }
     }
 
     private var historicalSpeechSweep: PendingSpeechSweep?

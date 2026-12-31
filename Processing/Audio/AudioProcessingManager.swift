@@ -371,6 +371,7 @@ public actor AudioProcessingManager {
     private var recentRepairCursor: (startTimeMilliseconds: Int64, id: Int64)?
     /// Walk past the previous spoken comparison even as newer drafts arrive.
     private var spokenDraftCursor: (startTimeMilliseconds: Int64, id: Int64)?
+    private var seekSpokenDraftHead = false
     private var hasMoreRepairCandidates = false
     /// Alternates repair and overdue turns when both can start (idle window open).
     private var lastAutomaticTurnWasRepair = false
@@ -501,6 +502,7 @@ public actor AudioProcessingManager {
         deferredRepairCursor = nil
         recentRepairCursor = nil
         spokenDraftCursor = nil
+        seekSpokenDraftHead = false
         interruptedRepairID = nil
         hasMoreRepairCandidates = false
         return true
@@ -545,15 +547,27 @@ public actor AudioProcessingManager {
         return TranscriptDisplayText.spokenWords(text) != nil
     }
 
+    enum RepairScan {
+        case anyEligible, spokenTail, spokenHead
+    }
+
     func nextUnownedRepair(_ reader: any PendingAudioQueueReading, recentAt now: Date? = nil,
-                           spokenOnly: Bool = false) async throws -> UntranscribedBatch? {
+                           scan: RepairScan = .anyEligible) async throws -> UntranscribedBatch? {
         hasMoreRepairCandidates = false
         let isRecent = now != nil
-        var cursor = spokenOnly ? spokenDraftCursor : (isRecent ? recentRepairCursor : deferredRepairCursor)
+        var cursor: (startTimeMilliseconds: Int64, id: Int64)? = switch scan {
+        case .anyEligible: isRecent ? recentRepairCursor : deferredRepairCursor
+        case .spokenTail: spokenDraftCursor
+        case .spokenHead: nil
+        }
         func resume(at value: (startTimeMilliseconds: Int64, id: Int64)?) {
-            if spokenOnly { spokenDraftCursor = value }
-            else if isRecent { recentRepairCursor = value }
-            else { deferredRepairCursor = value }
+            switch scan {
+            case .anyEligible:
+                if isRecent { recentRepairCursor = value }
+                else { deferredRepairCursor = value }
+            case .spokenTail: spokenDraftCursor = value
+            case .spokenHead: break
+            }
         }
         // Keep scanning past companion-owned or deferred rows across turns.
         for _ in 0..<64 {
@@ -566,7 +580,7 @@ public actor AudioProcessingManager {
                 return nil
             }
             if (!isRecent || row.needsFirstPassRepair || row.windowedExcerpt?.rawAttempted == true),
-               (!spokenOnly || Self.hasSpokenDraft(row)),
+               (scan == .anyEligible || Self.hasSpokenDraft(row)),
                !isRepairInBackoff(row.id), await deferredRepairOwner?(row.id) != true {
                 return row
             }
@@ -589,20 +603,29 @@ public actor AudioProcessingManager {
     /// Repay a save interruption after its fresh batch gets a turn. Even if
     /// fresh rows never run out, look for a comparison after two 3:1 cycles.
     /// A paced CPU rest must never keep a fresh recording waiting behind it.
-    private func owedRecentRepair(_ reader: any PendingAudioQueueReading, freshWaiting: Bool) async throws -> UntranscribedBatch? {
+    private func owedRecentRepair(_ reader: any PendingAudioQueueReading, freshWaiting: Bool) async throws
+        -> (row: UntranscribedBatch, advancesCursor: Bool)? {
         guard interruptedRepairID != nil || firstPassAttemptsSinceRepair >= Self.repairSpacing else { return nil }
         if freshWaiting {
             guard !freshArrivalPending, !lastAutomaticTurnWasRepair,
                   await governor?.isRestingPacedTranscription(.recentTranscription) != true else { return nil }
         }
         if let id = interruptedRepairID {
-            if let row = try await localRecentRepair(id, from: reader), Self.hasSpokenDraft(row) { return row }
+            if let row = try await localRecentRepair(id, from: reader), Self.hasSpokenDraft(row) {
+                return (row, false)
+            }
             interruptedRepairID = nil
         }
         guard firstPassAttemptsSinceRepair >= Self.repairSpacing else { return nil }
-        let candidate = try await nextUnownedRepair(reader, recentAt: Date(), spokenOnly: true)
-        if candidate == nil, !hasMoreRepairCandidates { firstPassAttemptsSinceRepair = 0 }
-        return candidate
+        // Revisit newly saved drafts above the cursor every other protected turn.
+        // Each lookup can scan one bounded page and the tail keeps its position.
+        let scan: RepairScan = seekSpokenDraftHead ? .spokenHead : .spokenTail
+        if let candidate = try await nextUnownedRepair(reader, recentAt: Date(), scan: scan) {
+            return (candidate, scan == .spokenTail)
+        }
+        seekSpokenDraftHead = scan == .spokenTail && hasMoreRepairCandidates
+        if scan == .spokenTail, !hasMoreRepairCandidates { firstPassAttemptsSinceRepair = 0 }
+        return nil
     }
 
     /// Join accepted capture writes, pending admission and the native inference callback.
@@ -631,6 +654,7 @@ public actor AudioProcessingManager {
             deferredRepairCursor = nil
             recentRepairCursor = nil
             spokenDraftCursor = nil
+            seekSpokenDraftHead = false
             interruptedRepairID = nil
             firstPassAttemptsSinceRepair = 0
         }
@@ -1243,6 +1267,7 @@ public actor AudioProcessingManager {
             var kind: BackgroundProcessingKind
             var recentRepair = false
             var protectRepair = false
+            var protectedRepairAdvancesCursor = false
             var divertedPermit: BackgroundProcessingPermit?
             do {
                 let deferred = deferredMediaIDs()
@@ -1285,9 +1310,10 @@ public actor AudioProcessingManager {
                 }
                 let oldestReserved = !preferRecent && kind.isPacedTranscription
                 if !oldestReserved, let owed = try await owedRecentRepair(queueReader, freshWaiting: currentSpeech != nil) {
-                    fresh = owed
+                    fresh = owed.row
                     recentRepair = true
                     protectRepair = true
+                    protectedRepairAdvancesCursor = owed.advancesCursor
                     kind = .recentTranscription
                 } else if repairDue {
                     let recent = try await nextUnownedRepair(queueReader, recentAt: Date())
@@ -1456,7 +1482,10 @@ public actor AudioProcessingManager {
                                 if Self.hasSpokenDraft(row) {
                                     firstPassAttemptsSinceRepair = 0
                                     if protectRepair, interruptedRepairID != row.id {
-                                        spokenDraftCursor = (row.startTimeMilliseconds, row.id)
+                                        if protectedRepairAdvancesCursor {
+                                            spokenDraftCursor = (row.startTimeMilliseconds, row.id)
+                                        }
+                                        seekSpokenDraftHead = protectedRepairAdvancesCursor
                                     }
                                 }
                                 if interruptedRepairID == row.id { interruptedRepairID = nil }

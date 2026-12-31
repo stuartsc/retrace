@@ -173,6 +173,43 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertLessThanOrEqual(earlier.count, 3, "Successful reads also owe a newer check")
     }
 
+    func testReservedSpeechFindsYesterdayWhileLiveAndBothOlderQueuesStayBusy() async throws {
+        let quiet = try await seed(at: now.addingTimeInterval(-60 * 86_400))
+        try exec("UPDATE audio_captures SET quality_flags='pending_low_energy_v1' WHERE id=\(quiet)")
+        var old: Set<Int64> = [], today: Set<Int64> = []
+        for index in 0..<12 {
+            old.insert(try await seed(at: now.addingTimeInterval(-30 * 86_400 + Double(index))))
+            today.insert(try await seed(at: now.addingTimeInterval(-3_600 + Double(index))))
+        }
+        let yesterday = try await seed(at: now.addingTimeInterval(-28 * 3_600))
+        let edge = Schema.dateToTimestamp(now.addingTimeInterval(-26 * 3_600))
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM quiet WHERE i<580)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(edge),\(edge)+10,'microphone','audio/batch_quiet_'||i,'pending',
+                   'pending_low_energy_v1' FROM quiet
+            """)
+        var seen: [Int64] = []
+        for turn in 1...8 {
+            let clock = now.addingTimeInterval(Double(turn * 10))
+            let live = try await seed(at: clock.addingTimeInterval(-10))
+            let normal = try await queries.getFirstPassPendingBatch(now: clock, preferSpeech: true)
+            XCTAssertEqual(normal?.id, live)
+            let selected = try await queries.getFirstPassPendingBatch(preferRecent: false, now: clock, preferSpeech: true)
+            let id = try XCTUnwrap(selected?.id)
+            let admitted = try await queries.selectPendingAudio(.reservedFirstPass(id: id, excluding: []))
+            XCTAssertEqual(admitted?.id, id)
+            seen.append(id)
+            let oldest = try await queries.getFirstPassPendingBatch(preferRecent: false, now: clock, preferSpeech: false)
+            XCTAssertEqual(oldest?.id, quiet, "Speech recovery cannot spend the separate oldest turn")
+            try await queries.deleteTranscription(id: id)
+            try await queries.deleteTranscription(id: live)
+        }
+        XCTAssertTrue(seen.contains(yesterday), "Occupied first-pass queues cannot postpone yesterday until the oldest sweep wraps")
+        XCTAssertFalse(old.isDisjoint(with: seen))
+        XCTAssertFalse(today.isDisjoint(with: seen), "Missed speech from the last day also needs a turn")
+    }
+
     func testReservedSpeechTurnRecoversThePastDayAndStillAdvancesThroughHistory() async throws {
         let start = Schema.dateToTimestamp(now.addingTimeInterval(-5 * 86_400))
         try exec("""
