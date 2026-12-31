@@ -102,7 +102,7 @@ delay line fails validation.
 
 A replay qualifies for timing at up to 200 ms of feed delay, 10% of the
 two-second goal. Above that ceiling, late input can distort controller
-latency. The report omits both preview timing sections and still scores word
+latency. The report omits the preview timing sections and still scores word
 accuracy and any automatic review. Older digest-linked replays with no
 delay in the presentation input still score accuracy and report
 `missing_bound_feed_delay`. Legacy unlinked receipts produce no timing fields.
@@ -170,6 +170,44 @@ latency. Each remaining provisional match reports a band from the latest
 and earliest onset candidates to the same controller poll. The p50 and p95
 bands rank the two endpoints separately over provisional matches. Read the
 counts alongside these estimates.
+
+### First lexical text at the controller poll
+
+The same eligibility check also admits `acoustic_onset_first_text_timing`.
+It reports the first observed span containing word tokens for a clip,
+regardless of whether its wording matches the public reference. Each
+provisional band measures from the latest and earliest estimated onset to
+that controller poll. These are poll timings. Change receipts contain no
+earlier unchanged poll, UI display time or word-level audio landmark. The
+p50 and p95 bands describe the measurable subset, which can differ from
+the correct-opening subsets.
+
+A span must be wholly contained in the clip. The diagnostic ignores
+prior-side crossing input only when both the poll and the end of that input
+are at or before the earliest estimated onset. A later span that overlaps
+that ignored input still earns no timing. Other boundary-crossing spans
+and multiple qualifying spans at the first poll make the result ambiguous.
+The diagnostic excludes all fully wrapped text. Live itself can show a
+bracketed sentence when it contains ordinary speech. This conservative
+exclusion keeps the report independent of the app’s changing sound cue
+list. Timings therefore describe only unwrapped, attributable spans.
+The report also counts missing, onset-unresolved, wrapped, pre-existing
+and unsafe pre-onset or onset-overlapping observations. An ambiguous or
+unsafe first observation cannot turn into a timing result through a later
+rewrite.
+
+Each measured first text is compared separately with the existing correct
+opening word and opening phrase. The comparison counts a match in the same
+poll, an earlier first text followed by a match, or earlier first text
+without a match when the existing opening result is an unambiguous miss.
+An earlier text followed by a matching rewrite requires a later span with
+the same input start and an unbroken, non-shrinking range through the
+intervening snapshots. At least one earlier word occurrence must be absent
+from the later span. Adding words
+counts as a later match. Partly overlapping ranges with different starts,
+ambiguous matches and other exclusions leave the comparison unresolved.
+The report emits clip numbers, bands and counts. These fields are independent
+of the existing opening timing, accuracy, and review gates.
 
 The early polls model Live wording before the test's final Conversation
 projection. They provide no historical view updates or visible pixel times.

@@ -16,7 +16,7 @@ from unittest.mock import patch
 from paced_report import (
     DraftWindow, ExcerptLink, InputError, ObservedGrowth, ONSET_WINDOW_FRAMES, PRESENTATION_TEST, RATE, REPLAY_TEST,
     ReferenceClip, SavedRow, Span, display_gate, estimate_onset, evaluate, load_reference, main,
-    minimum_edit_matches, onset_timing,
+    first_text_timing, minimum_edit_matches, onset_timing,
     passage_texts, preview_openings, preview_timing,
     reconstruct_live, replay_records, review_report, score_layers,
     validate_recordings, verify_linkage, verify_test_receipts, verify_xctest, wire,
@@ -220,6 +220,114 @@ class PacedTimingTests(unittest.TestCase):
             self.assertEqual(result["under_2_seconds_clips"], 1)
             self.assertEqual(result["under_2_seconds_fraction_of_eligible_clips"], 1 / 3)
             self.assertEqual(result["under_2_seconds_fraction_of_all_clips"], 1 / 3)
+
+
+class PacedFirstTextTests(unittest.TestCase):
+    def setUp(self):
+        self.start = RATE
+        words = ("green", "lanterns", "glimmer")
+        pcm = pcm_windows(0, 0, 0, 1000, 1000, 1000)
+        self.clip = ReferenceClip(self.start, self.start + RATE, words, estimate_onset(pcm))
+
+    def report(self, *changes, clip=None):
+        clip = self.clip if clip is None else clip
+        observations = []
+        reconstruct_live([snapshot(1), *changes], clip.end, observations=observations)
+        return first_text_timing(preview_openings([clip], observations), observations)
+
+    def test_earlier_lexical_text_has_its_own_band_and_later_rewrite_counts(self):
+        start = self.start
+        report = self.report(
+            snapshot(start + 2400, span(start, start + 2000, "Violet ribbons flutter")),
+            snapshot(start + 3800, span(start, start + 3400, "Green lanterns glimmer")),
+        )
+        self.assertEqual(report["clip_status_counts"], {"provisional_text": 1})
+        self.assertEqual(report["provisional_seconds_p50_nearest_rank_band"], [0.07, 0.09])
+        row = report["clips"][0]
+        self.assertEqual(row["modelled_poll_latency_band_seconds"], (0.07, 0.09))
+        for key in ("opening_word_match", "unique_opening_phrase"):
+            self.assertEqual(row[key], "earlier_then_rewritten_match")
+            self.assertEqual(report[key]["clip_relation_counts"], {"earlier_then_rewritten_match": 1})
+        serialized = json.dumps(report).casefold()
+        for word in ("violet", "ribbons", "flutter", *self.clip.words):
+            self.assertNotIn(word, serialized)
+
+    def test_disjoint_later_match_same_poll_and_unmatched_text_stay_distinct(self):
+        start = self.start
+        early = span(start, start + 1900, "Violet ribbons flutter")
+        correct = span(start + 2000, start + 3000, "Green lanterns glimmer")
+        for changes, expected in (
+            ((snapshot(start + 2200, early),), "earlier_without_opening_match"),
+            ((snapshot(start + 2200, early), snapshot(start + 3400, early, correct)), "earlier_then_matched"),
+            ((snapshot(start + 2200, early),
+              snapshot(start + 3400, span(start + 1, start + 3000, "Green lanterns glimmer"))),
+             "opening_timing_unresolved"),
+            ((snapshot(start + 3400, correct),), "same_poll"),
+        ):
+            with self.subTest(expected=expected):
+                row = self.report(*changes)["clips"][0]
+                self.assertEqual(row["opening_word_match"], expected)
+                self.assertEqual(row["unique_opening_phrase"], expected)
+
+    def test_growing_or_prepend_only_text_is_not_counted_as_correcting_earlier_words(self):
+        start = self.start
+        early = snapshot(start + 2200, span(start, start + 1900, "Violet ribbons flutter"))
+        for text in ("Violet ribbons flutter green lanterns glimmer", "Green lanterns glimmer violet ribbons flutter"):
+            with self.subTest(text=text):
+                row = self.report(early, snapshot(start + 3400, span(start, start + 3000, text)))["clips"][0]
+                self.assertEqual(row["opening_word_match"], "earlier_then_matched")
+                self.assertEqual(row["unique_opening_phrase"], "earlier_then_matched")
+
+    def test_missing_or_retreating_input_cannot_be_called_a_matching_rewrite(self):
+        start = self.start
+        marker = span(start - 1000, start - 500, "Marker")
+        early = snapshot(start + 2200, marker, span(start, start + 1900, "Violet ribbons flutter"))
+        final = snapshot(start + 3400, marker, span(start, start + 3000, "Green lanterns glimmer"))
+        for middle in (
+            snapshot(start + 2500, marker),
+            snapshot(start + 2500, marker, span(start, start + 1700, "Violet ribbon")),
+        ):
+            with self.subTest(middle=middle):
+                row = self.report(early, middle, final)["clips"][0]
+                self.assertEqual(row["status"], "provisional_text")
+                self.assertEqual(row["opening_word_match"], "opening_timing_unresolved")
+                self.assertEqual(row["unique_opening_phrase"], "opening_timing_unresolved")
+
+    def test_exclusions_withhold_timing_even_when_a_contained_match_follows(self):
+        start = self.start
+        text = "Violet ribbons flutter"
+        later = snapshot(start + 4000, span(start, start + 3800, "Green lanterns glimmer"))
+        for changes, clip, expected in (
+            ((snapshot(start - 20, span(start - 400, start - 40, text)),), self.clip, "missed"),
+            ((later,), replace(self.clip, onset=None), "onset_unresolved"),
+            ((snapshot(start + 900, span(start, start + 800, text)), later), self.clip, "pre_existing"),
+            ((snapshot(start + 2000, span(start, start + 960, text)), later), self.clip, "pre_onset_input"),
+            ((snapshot(start + 2500, span(start, start + 1280, text)), later), self.clip, "onset_overlap"),
+            ((snapshot(start + 1280, span(start, start + 1250, text)), later), self.clip, "onset_overlap"),
+            ((snapshot(start + 2500, span(start, start + 2400, f"[{text}]")), later), self.clip, "wrapped_text"),
+            ((snapshot(start + 2500, span(start - 1, start + 2400, text)), later),
+             self.clip, "boundary_ambiguous"),
+            ((snapshot(start + 2500, span(start, start + 2400, text),
+                       span(start + 2400, start + 2500, "Some words")), later),
+             self.clip, "simultaneous_ambiguous"),
+        ):
+            with self.subTest(expected=expected):
+                report = self.report(*changes, clip=clip)
+                self.assertEqual(report["clip_status_counts"], {expected: 1})
+                self.assertIsNone(report["provisional_seconds_p95_nearest_rank_band"])
+                self.assertIsNone(report["clips"][0]["modelled_poll_latency_band_seconds"])
+
+    def test_pre_onset_carry_cannot_earn_timing_through_clipping_its_input(self):
+        start = self.start
+        carry = span(start - 400, start + 800, "Violet ribbons flutter")
+        carried = snapshot(start + 900, carry)
+        for candidate, expected in (
+            (span(start + 700, start + 2000, "Violet ribbons flutter"), "overlapping_pre_onset_input"),
+            (span(start + 800, start + 2000, "Green lanterns glimmer"), "provisional_text"),
+        ):
+            with self.subTest(expected=expected):
+                report = self.report(carried, snapshot(start + 2500, candidate))
+                self.assertEqual(report["clip_status_counts"], {expected: 1})
 
 
 class PacedOnsetTests(unittest.TestCase):
@@ -996,6 +1104,7 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         legacy = self.evaluate([], legacy=True, with_envelopes=False)
         self.assertNotIn("controller_preview_timing", legacy)
         self.assertNotIn("acoustic_onset_preview_timing", legacy)
+        self.assertNotIn("acoustic_onset_first_text_timing", legacy)
         self.assertNotIn("controller_preview_timing_eligibility", legacy)
         self.assertEqual(legacy["layers"], report["layers"])
         self.assertEqual(review["automatic_review"]["context_status"], "promoted")
@@ -1165,6 +1274,7 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                 })
                 self.assertEqual("controller_preview_timing" in report, eligible)
                 self.assertEqual("acoustic_onset_preview_timing" in report, eligible)
+                self.assertEqual("acoustic_onset_first_text_timing" in report, eligible)
                 self.assertEqual(report["layers"], baseline["layers"])
                 self.assertEqual(report["automatic_quality_replay"], baseline["automatic_quality_replay"])
 
@@ -1188,6 +1298,7 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual(report["automatic_quality_replay"], baseline["automatic_quality_replay"])
         self.assertNotIn("controller_preview_timing", report)
         self.assertNotIn("acoustic_onset_preview_timing", report)
+        self.assertNotIn("acoustic_onset_first_text_timing", report)
         self.assertEqual(report["controller_preview_timing_eligibility"], {
             "max_feed_delay_ns": None,
             "max_allowed_feed_delay_ns": 200_000_000,

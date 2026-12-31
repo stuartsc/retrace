@@ -6,6 +6,7 @@ import base64
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import hashlib
+from itertools import groupby
 import json
 import math
 from pathlib import Path
@@ -327,14 +328,17 @@ def timing_summary(results, total):
     }
 
 
-def preview_openings(clips, observations):
-    updates = []
+def first_span_updates(observations):
     observed = set()
     for seen, spans in observations:
         for span in spans:
             if span not in observed:
                 observed.add(span)
-                updates.append((seen, span, tuple(tokens(span.text))))
+                yield seen, span, tuple(tokens(span.text))
+
+
+def preview_openings(clips, observations):
+    updates = list(first_span_updates(observations))
     openings = []
     reference = tuple(word for clip in clips for word in clip.words)
     for clip in clips:
@@ -425,6 +429,123 @@ def onset_timing(openings):
             report[key][f"provisional_seconds_{label}_nearest_rank_band"] = (
                 [values[rank] for values in endpoints] if bands else None
             )
+    return report
+
+
+def first_text_observation(clip, updates):
+    bounds = clip.onset.bounds if clip.onset else None
+    pre_onset_carry_end = clip.start
+    touching = (update for update in updates if update[1].start < clip.end and update[1].end > clip.start)
+    for seen, changes in groupby(touching, key=lambda update: update[0]):
+        if bounds is None:
+            return "onset_unresolved", None
+        first, last = (clip.start + frame for frame in bounds)
+        candidates = []
+        for update in changes:
+            _, span, _ = update
+            # Prior-clip input that was already observed before this clip's
+            # earliest onset cannot carry this clip's speech. Retain its
+            # range so a cropped or extended copy cannot earn timing.
+            if span.start < clip.start and span.end <= first and seen <= first:
+                pre_onset_carry_end = max(pre_onset_carry_end, span.end)
+            else:
+                candidates.append(update)
+        if not candidates:
+            continue
+        if any(span.start < clip.start or span.end > clip.end for _, span, _ in candidates):
+            return "boundary_ambiguous", None
+        if len(candidates) != 1:
+            return "simultaneous_ambiguous", None
+        update = candidates[0]
+        _, span, _ = update
+        text = span.text.strip()
+        if text[:1] + text[-1:] in {"[]", "()", "**"}:
+            return "wrapped_text", None
+        if seen <= first:
+            return "pre_existing", None
+        if span.end <= first:
+            return "pre_onset_input", None
+        if seen <= last or span.end <= last:
+            return "onset_overlap", None
+        if span.start < pre_onset_carry_end:
+            return "overlapping_pre_onset_input", None
+        return "provisional_text", update
+    return ("pre_onset_carry_only" if pre_onset_carry_end > clip.start else "missed"), None
+
+
+def continuous_span(observations, first_seen, first_span, match):
+    end = first_span.end
+    for seen, spans in observations:
+        if seen <= first_seen:
+            continue
+        current = next((span for span in spans if span.start == first_span.start), None)
+        if current is None or current.end < end:
+            return False
+        if seen == match.seen:
+            return current == match.span
+        end = current.end
+    return False
+
+
+def first_text_opening_relation(clip, observed, opening, wanted, observations):
+    if observed is None:
+        return "first_text_unresolved"
+    seen, span, words = observed
+    status, _ = onset_latency(clip, opening)
+    if status == "ineligible":
+        return "opening_ineligible"
+    if status == "missed" and not occurrences(words, wanted):
+        return "earlier_without_opening_match"
+    if status != "provisional_match":
+        return "opening_timing_unresolved"
+    match, _ = opening
+    if match.seen == seen and match.span == span:
+        return "same_poll"
+    if match.seen <= seen or occurrences(words, wanted):
+        return "opening_timing_unresolved"
+    if match.span.start == span.start:
+        if not continuous_span(observations, seen, span, match):
+            return "opening_timing_unresolved"
+        removed = Counter(words) - Counter(tokens(match.span.text))
+        return "earlier_then_rewritten_match" if removed else "earlier_then_matched"
+    if match.span.start >= span.end:
+        return "earlier_then_matched"
+    return "opening_timing_unresolved"
+
+
+def first_text_timing(openings, observations):
+    updates = list(first_span_updates(observations))
+    clips, bands = [], []
+    criteria = (("opening_word_match", 1), ("unique_opening_phrase", OPENING_PHRASE_WORDS))
+    for index, (clip, results) in enumerate(openings, 1):
+        status, observed = first_text_observation(clip, updates)
+        band = None
+        if observed is not None:
+            seen, _, _ = observed
+            first, last = clip.onset.bounds
+            band = ((seen - clip.start - last) / RATE, (seen - clip.start - first) / RATE)
+            bands.append(band)
+        clips.append({
+            "clip_index": index,
+            "status": status,
+            "modelled_poll_latency_band_seconds": band,
+            **{key: first_text_opening_relation(clip, observed, results[key], clip.words[:length], observations)
+               for key, length in criteria},
+        })
+
+    report = {
+        "basis": "first_attributable_lexical_span_at_controller_poll_from_estimated_acoustic_onset",
+        "reference_clips": len(clips),
+        "clip_status_counts": dict(Counter(row["status"] for row in clips)),
+        "clips": clips,
+        **{key: {"clip_relation_counts": dict(Counter(row[key] for row in clips))} for key, _ in criteria},
+    }
+    endpoints = [sorted(values) for values in zip(*bands)]
+    for label, quantile in (("p50", 0.5), ("p95", 0.95)):
+        rank = math.ceil(quantile * len(bands)) - 1
+        report[f"provisional_seconds_{label}_nearest_rank_band"] = (
+            [values[rank] for values in endpoints] if bands else None
+        )
     return report
 
 
@@ -1558,6 +1679,7 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
         openings = preview_openings(clips[spacing], observations)
         report["controller_preview_timing"] = preview_timing(openings)
         report["acoustic_onset_preview_timing"] = onset_timing(openings)
+        report["acoustic_onset_first_text_timing"] = first_text_timing(openings, observations)
     if review:
         report["automatic_quality_replay"] = review_report(
             review, linkage=linkage, sequence=handoff.get("sequenceSHA256"), recording_count=rows,
