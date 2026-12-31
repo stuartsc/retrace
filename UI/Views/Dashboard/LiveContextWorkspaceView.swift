@@ -45,8 +45,6 @@ struct LiveContextWorkspaceView: View {
     @State private var copyPartial = false
     @State private var copyBudgetNotice: String?
     @State private var searchAudio: AudioTranscription?
-    @State private var showingSpeakers = false
-    @State private var selectedSpeaker: CompanionSpeakerPresentation?
     @State private var actionMessage: String?
     @State private var actionTask: Task<Void, Never>?
     @State private var actionID: UUID?
@@ -64,7 +62,8 @@ struct LiveContextWorkspaceView: View {
         _search = StateObject(wrappedValue: LiveContextSearchModel(service: { try await coordinator.liveContextSearch() },
             rangePresentations: { try await coordinator.contextRanges() }))
         _companion = StateObject(wrappedValue: CompanionWorkspaceModel(service: { try await coordinator.companion() },
-            playbackService: { try await coordinator.companionTurnPlayback() }))
+            playbackService: { try await coordinator.companionTurnPlayback() },
+            privacyFence: { try coordinator.audioPresentationFence() }))
         validateScreenReference = { reference in
             guard let service = try? await coordinator.progressiveRecall(),
                   let retained = await service.retainedScreen(reference, for: .localUser) else { return false }
@@ -220,18 +219,15 @@ struct LiveContextWorkspaceView: View {
             if !active { stopPresentation() }
         }
         .onChange(of: model.presentationReady) { ready in
-            if ready { companion.adopt(model.speakers, interval: model.interval) }
-            else { stopPresentation(resetSearch: false) }
+            if !ready { stopPresentation(resetSearch: false) }
         }
         .onChange(of: search.revision) { _ in
             dismissCopyPreview()
             searchAudio = nil
-            selectedSpeaker = nil; showingSpeakers = false
             playback.stop(reason: .selectionChanged)
-            companion.stopPlayback()
+            companion.hide()
         }
         .onChange(of: model.transcriptRevision) { _ in
-            companion.adopt(model.speakers, interval: model.interval)
             if !expandedWaitingRuns.isEmpty {
                 expandedWaitingRuns.formIntersection(model.transcriptFeed.rows.compactMap { row in
                     if case .waiting(let run) = row { return run.id }
@@ -239,14 +235,9 @@ struct LiveContextWorkspaceView: View {
                 })
             }
         }
-        .onChange(of: companion.savedRevision) { _ in
-            if let current = companion.selectedPresentation { model.replaceSpeaker(current) }
-        }
         .onChange(of: model.sourceInvalidationRevision) { _ in
             dismissCopyPreview(); playback.stop(reason: .selectionChanged); companion.hide()
-            selectedSpeaker = nil; showingSpeakers = false
             presenter.close(model: evidence); completedScreen = nil
-            if canPresentEvidence { companion.adopt(model.speakers, interval: model.interval) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .dataSourceDidChange)) { _ in
             stopPresentation()
@@ -260,8 +251,9 @@ struct LiveContextWorkspaceView: View {
         .sheet(isPresented: Binding(get: { copyPreview != nil }, set: { if !$0 { dismissCopyPreview() } })) {
             copyPreviewSheet
         }
-        .sheet(isPresented: $showingSpeakers) {
-            CompanionSpeakerView(model: companion, selected: selectedSpeaker) { showingSpeakers = false; selectedSpeaker = nil }
+        .sheet(isPresented: Binding(get: { companion.presentsEditor }, set: { if !$0 { companion.hide() } })) {
+            CompanionSpeakerView(model: companion, dismiss: companion.hide)
+                .id(companion.editorSessionID)
         }
     }
 
@@ -287,7 +279,8 @@ struct LiveContextWorkspaceView: View {
 
     @ViewBuilder private var readingFeedback: some View {
         if canPresentEvidence {
-            if let message = actionMessage ?? companion.playbackMessage ?? playback.state.message {
+            if let message = actionMessage ?? companion.playbackMessage ?? playback.state.message ??
+                (companion.editingScope == nil ? companion.message : nil) {
                 Text(message).foregroundStyle(Color.retraceWarning)
             }
             if let savedMarker = voice.acknowledgedMarker, let acknowledgedAt = voice.status?.lastAcknowledgedAt,
@@ -325,7 +318,7 @@ struct LiveContextWorkspaceView: View {
 
     private func returnToLive() {
         playback.stop(reason: .selectionChanged)
-        companion.stopPlayback()
+        companion.hide()
         presenter.close(model: evidence)
         selectedRange = .history
         searchText = ""
@@ -341,6 +334,7 @@ struct LiveContextWorkspaceView: View {
             passageAction("live-screens-\(passage.id)", "Show screens at this time", "rectangle.on.rectangle") {
                 selectRecording(recording, showScreens: true)
             }
+            recordingReviewMenu(recording)
         case .turn(let turn):
             let active = companion.playingTurn == turn.reference || companion.loadingTurn == turn.reference
             passageAction("live-play-\(passage.id)", active ? "Stop playback" : "Play this speaker",
@@ -351,12 +345,16 @@ struct LiveContextWorkspaceView: View {
             Menu {
                 Button("Show screens at this time") { selectTurn(turn, showScreen: true) }
                 Button("Edit words or speaker") { editSpeaker(turn.presentation) }
+                if let recording = passage.retainedExcerpt, CompanionWorkspaceModel.canReviewWording(recording) {
+                    recordingReviewAction(recording)
+                }
             } label: { Image(systemName: "ellipsis") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("More actions for this speaker turn")
         case .original(let original):
             if let recording = passage.retainedExcerpt {
                 recordingPlaybackAction(recording, id: "live-play-original-\(passage.id)")
+                recordingReviewMenu(recording)
             }
             passageAction("live-speaker-\(passage.id)", "Review speakers in this recording", "person.crop.circle") {
                 editSpeaker(original.presentation)
@@ -373,6 +371,22 @@ struct LiveContextWorkspaceView: View {
             let playTitle = request.requiresVerifiedExcerpt ? "Play full recording" : "Play recording"
             passageAction(id, active ? "Pause recording" : playTitle,
                           active ? "pause.fill" : "play.fill") { togglePlayback(recording) }
+        }
+    }
+
+    private func recordingReviewAction(_ recording: AudioTranscription) -> some View {
+        Button("Review wording") { openSpeakerEditor(.recording(recording)) }
+    }
+
+    @ViewBuilder private func recordingReviewMenu(_ recording: AudioTranscription) -> some View {
+        if CompanionWorkspaceModel.canReviewWording(recording) {
+            Menu {
+                recordingReviewAction(recording)
+            } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("More actions for this recording")
+                .help("Review wordings for the saved draft")
+                .accessibilityIdentifier("live-recording-actions-\(recording.id)")
         }
     }
 
@@ -402,8 +416,8 @@ struct LiveContextWorkspaceView: View {
                         Button("Undo") { markers.delete(marker) }.controlSize(.small).disabled(markers.isSaving)
                     }.font(.caption)
                 }
-                if let actionMessage {
-                    Text(actionMessage).font(.caption).foregroundStyle(Color.retraceWarning)
+                if let message = actionMessage ?? (companion.editingScope == nil ? companion.message : nil) {
+                    Text(message).font(.caption).foregroundStyle(Color.retraceWarning)
                 }
                 if let message = markers.message {
                     HStack {
@@ -570,10 +584,11 @@ struct LiveContextWorkspaceView: View {
 
     private var speakerStatus: some View {
         Button {
-            selectedSpeaker = nil; showingSpeakers = true
+            if let interval = model.interval { openSpeakerEditor(.history(interval)) }
         } label: {
             Label("Edit transcript or speakers", systemImage: "pencil")
-        }.buttonStyle(.plain).help("Review available labels and correct a name for a specific recording")
+        }.buttonStyle(.plain).disabled(!canPresentEvidence || model.interval == nil)
+            .help("Review suggested wording and correct words or names for a specific recording")
     }
 
     private var recordingStatus: some View {
@@ -667,6 +682,7 @@ struct LiveContextWorkspaceView: View {
                     let row = try await service.resolveTranscript(reference)
                     guard !Task.isCancelled, token == search.revision else { return }
                     playback.stop(reason: .selectionChanged)
+                    companion.hide()
                     searchAudio = row; model.selectAudio(row)
                 case .screen(let reference): openEvidence(.screen(reference))
                 case .metadata(let record):
@@ -675,9 +691,7 @@ struct LiveContextWorkspaceView: View {
                     openEvidence(.screen(reference))
                 case .marker(let marker), .range(let marker, _): try await openMarker(marker)
                 case .speaker(let presentation):
-                    try await companion.select(jobID: presentation.jobID)
-                    guard !Task.isCancelled, token == search.revision else { return }
-                    selectedSpeaker = presentation; showingSpeakers = true
+                    openSpeakerEditor(.job(presentation.jobID, search.interval))
                 default: break
                 }
             } catch { if !Task.isCancelled { actionMessage = "This result changed or its exact evidence is unavailable. Run the search again." } }
@@ -961,6 +975,7 @@ struct LiveContextWorkspaceView: View {
                     .help(playing ? "Pause this recording" : "Play this exact saved recording")
                     .accessibilityLabel(playing ? "Pause recording" : "Play recording from \(Self.recordingDate(row.startTime))")
                 }
+                recordingReviewMenu(row)
                 Button { selectRecording(row, showScreens: true) } label: { Image(systemName: "rectangle.on.rectangle") }
                     .buttonStyle(.borderless).frame(width: 22, height: 20)
                     .help("Show screens from this recording")
@@ -1001,8 +1016,9 @@ struct LiveContextWorkspaceView: View {
 
     private func selectRecording(_ row: AudioTranscription, showScreens: Bool) {
         guard canPresentEvidence else { return }
+        actionTask?.cancel()
         playback.stop(reason: .selectionChanged)
-        companion.stopPlayback()
+        companion.hide()
         presenter.close(model: evidence)
         model.selectAudio(row)
         if showScreens { compactPane = "Screen"; showDetails() }
@@ -1012,12 +1028,14 @@ struct LiveContextWorkspaceView: View {
         guard canPresentEvidence else { return }
         let request = TranscriptAudioRequest(transcription: row)
         model.pauseFollowing()
-        companion.stopPlayback()
+        let turnStop = companion.stopPlayback()
         if playback.state.request == request && [.playing, .loading].contains(playback.state.phase) {
             playback.toggle(request)
             return
         }
         performAction {
+            await turnStop?.value
+            guard !Task.isCancelled else { return }
             guard await model.validateForAction([row]) else {
                 if !Task.isCancelled { actionMessage = "This recording changed or is no longer available. Refresh the interval." }
                 return
@@ -1075,7 +1093,10 @@ struct LiveContextWorkspaceView: View {
                 Text("Saved wording from the first transcription pass.")
                     .font(.caption2).foregroundStyle(.secondary)
                 if let recording = original.retainedExcerpt {
-                    recordingPlaybackAction(recording, id: "details-play-original-\(original.id)")
+                    HStack(spacing: 5) {
+                        recordingPlaybackAction(recording, id: "details-play-original-\(original.id)")
+                        recordingReviewMenu(recording)
+                    }
                 }
             }
         }.font(.caption)
@@ -1083,7 +1104,7 @@ struct LiveContextWorkspaceView: View {
 
     private func selectTurn(_ item: LiveTranscriptTurn, showScreen: Bool) {
         guard canPresentEvidence else { return }
-        playback.stop(reason: .selectionChanged); companion.stopPlayback(); presenter.close(model: evidence)
+        playback.stop(reason: .selectionChanged); companion.hide(); presenter.close(model: evidence)
         performAction {
             do {
                 try await model.selectTurn(item.reference)
@@ -1113,15 +1134,16 @@ struct LiveContextWorkspaceView: View {
     }
 
     private func editSpeaker(_ presentation: CompanionSpeakerPresentation) {
+        openSpeakerEditor(.job(presentation.jobID, model.interval))
+    }
+
+    private func openSpeakerEditor(_ scope: CompanionWorkspaceModel.EditScope) {
         guard canPresentEvidence else { return }
         model.pauseFollowing()
-        performAction {
-            do {
-                try await companion.select(jobID: presentation.jobID)
-                guard canPresentEvidence, !Task.isCancelled else { return }
-                selectedSpeaker = presentation; showingSpeakers = true
-            } catch { if !Task.isCancelled { actionMessage = "This recording's speaker evidence is no longer available." } }
-        }
+        actionTask?.cancel()
+        actionMessage = nil
+        playback.stop(reason: .selectionChanged)
+        companion.open(scope)
     }
 
     private var screenContextPane: some View {
@@ -1154,6 +1176,9 @@ struct LiveContextWorkspaceView: View {
                         ForEach(model.screens) { row in
                             Button {
                                 guard model.selectedScreenID != row.id else { return }
+                                actionTask?.cancel()
+                                playback.stop(reason: .selectionChanged)
+                                companion.hide()
                                 presenter.close(model: evidence)
                                 model.selectScreen(row)
                             } label: {
@@ -1234,7 +1259,7 @@ struct LiveContextWorkspaceView: View {
         copyBudgetNotice = nil
         if resetSearch { search.reset() }
         searchAudio = nil
-        companion.hide(); showingSpeakers = false; selectedSpeaker = nil
+        companion.hide()
         actionMessage = nil
         showingMarkers = false
         markers.hide()

@@ -463,6 +463,9 @@ public struct CompanionSpeakerPresentation: Sendable {
     public let pendingWording: [TranscriptWordingHypothesis]
     public let turnSamples: [Int: LiveAudioSampleIdentity]
     public let wordingSnapshot: String?
+    /// A legacy receipt can still be read and labelled without the indexed
+    /// turn store required for wording changes and reversible voice links.
+    public let supportsTurnEdits: Bool
     public let processingStage: CompanionJobRequest.ProcessingStage
     public func manualName(for turn: CompanionSpeakerTurn) -> String? {
         corrections.first { $0.speakerID == turn.speakerID }?.displayName ?? linkedVoices[turn.speakerID]?.displayName
@@ -477,7 +480,9 @@ public struct CompanionSpeakerPresentation: Sendable {
                 sourceDependencies: NativeSourceDependencies = .unknown,
                 firstPassReferences: [V23TranscriptReference] = [], turnReferences: [CompanionTurnReference] = [],
                 processingStage: CompanionJobRequest.ProcessingStage = .quality, wordingRevisions: [Int: UUID] = [:],
-                turnSamples: [Int: LiveAudioSampleIdentity] = [:], wordingSnapshot: String? = nil, linkedVoices: [String: CompanionLinkedVoice] = [:], pendingWording: [TranscriptWordingHypothesis] = []) {
+                turnSamples: [Int: LiveAudioSampleIdentity] = [:], wordingSnapshot: String? = nil, linkedVoices: [String: CompanionLinkedVoice] = [:],
+                pendingWording: [TranscriptWordingHypothesis] = [], supportsTurnEdits: Bool = false) {
+        self.supportsTurnEdits = supportsTurnEdits
         self.pendingWording = pendingWording
         self.linkedVoices = linkedVoices
         self.wordingRevisions = wordingRevisions; self.turnSamples = turnSamples; self.wordingSnapshot = wordingSnapshot

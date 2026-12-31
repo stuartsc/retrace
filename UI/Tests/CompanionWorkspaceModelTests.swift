@@ -10,93 +10,339 @@ import XCTest
 @MainActor
 final class CompanionWorkspaceModelTests: XCTestCase {
     func testUnconfiguredAndDisconnectedCatalogRetainsValidatedLabelsAndManualCorrection() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("companion-workspace-ui-\(UUID())")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let path = root.appendingPathComponent("recordings.db").path
-        let database = DatabaseManager(databasePath: path)
-        try await database.initialize()
-        let connection = await database.getConnection()
-        let audio = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
-        let adapter = DataAdapter(retraceConnection: try await database.makeRecallReadConnection(),
-            retraceConfig: .init(dateFormatter: nil, storageRoot: root.path, source: .native, cutoffDate: nil),
-            retraceImageExtractor: HEVCStorageExtractor(storageRoot: root.path), database: database)
-        try await adapter.initialize()
-        let native = try await adapter.evidenceStoreID(source: .native)
-        let recall = ProgressiveRecallService(database: database, adapter: adapter, configuration: { CaptureConfig() },
-            imageReader: { _ in throw EvidenceUnavailableReason.recordingMissing })
-        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { native })
-        let time = Date(timeIntervalSince1970: 1_800_000_000)
-        let samples = (0..<32_000).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16_000) * 4_000) }
-        let media = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(
-            audioData: samples.withUnsafeBytes { Data($0) }, timestamp: time, source: .microphone)
-        let bytes = try Data(contentsOf: root.appendingPathComponent(media.filePath))
-        let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
-            startSample: 0, sampleCount: 32_000, sampleRate: 16_000, approximateOrigin: time)
-        let manifest = try await markers.registerAudioManifest(.init(nativeStoreID: native,
-            relativePath: media.filePath, sha256: CompanionWire.digest(bytes), frameCount: 32_000,
-            sourceRanges: [.init(source: identity, batchStartSample: 0)]))
-        let rowID = try await audio.insertTranscription(sessionID: nil, text: "Authored first pass words", startTime: time,
-            endTime: time.addingTimeInterval(2), source: .microphone, confidence: nil, words: [],
-            audioPath: media.filePath, transcriptionPass: 1, batchAudioPath: media.filePath)
-        let rows = try await audio.getContextBatchEntries(batchAudioPath: media.filePath)
-        let request = CompanionJobRequest(sourceStoreID: native, observedAt: time,
-            speaker: .init(sourceIdentity: identity, firstPassText: rows.map(\.text).joined(separator: "\n"),
-                media: [.init(sha256: manifest.sha256, byteCount: bytes.count,
-                    mediaID: CompanionWire.digest(Data(manifest.id.uuidString.lowercased().utf8)),
-                    offsetSamples: 0, countSamples: 32_000, sourceStartSample: 0)],
-                firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native)))
-        let requestData = try CompanionWire.encode(request), id = CompanionWire.digest(requestData)
-        let canonical = try CompanionWire.decode(CompanionJobRequest.self, data: requestData, limit: 768 * 1024)
-        let source = try XCTUnwrap(canonical.speaker)
-        let sourceObject = try JSONSerialization.jsonObject(with: CompanionWire.encode(source.sourceIdentity))
-        let speakerID = id + ":state:unknown"
-        let result: [String: Any] = ["version": 1, "jobID": id, "kind": "speaker", "sourceStoreID": native.uuidString,
-            "speakerEnrichment": ["sourceIdentity": sourceObject,
-                "firstPassSHA256": CompanionWire.digest(Data(source.firstPassText.utf8)), "enhancedText": "Authored refined words",
-                "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "c", count: 64),
-                "turns": [["start": 0, "end": 2, "text": "Authored refined words", "speakerID": speakerID,
-                           "speakerLabel": "Unknown speaker", "speakerStatus": "unknown"]]]]
-        let resultData = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
-        let companionRoot = root.appendingPathComponent("companion")
-        let spool = CompanionSpool(root: companionRoot.appendingPathComponent("delivery"), nativeStoreID: native)
-        do {
-            let writer = try spool.acquire()
-            defer { Darwin.close(writer) }
-            try spool.initialize()
-            try spool.publish(requestData, to: spool.path("requests", id))
-            try spool.publish(resultData, to: spool.path("results", id))
-            try spool.publish(Data(CompanionWire.digest(resultData).utf8), to: spool.path("receipts", id, suffix: ".imported"))
-        }
-        let owner = CompanionController(storageRoot: companionRoot, nativeStoreID: native, databasePath: path,
-            adapter: adapter, recall: recall, markers: markers, verifiedBytes: { retained in
-                guard retained == manifest else { throw CompanionError.staleEvidence }
-                let current = try Data(contentsOf: root.appendingPathComponent(retained.relativePath))
-                guard CompanionWire.digest(current) == retained.sha256 else { throw CompanionError.staleEvidence }
-                return current
-            }, policy: {})
-        let model = CompanionWorkspaceModel(service: { owner })
-        let interval = DateInterval(start: time, duration: 2)
-        await model.refresh(interval: interval)
-        XCTAssertEqual(model.presentations.map(\.jobID), [id], "Saved labels must be available before any connection is configured")
+        let fixture = try await Fixture.make()
+        let model = CompanionWorkspaceModel(service: { fixture.owner })
+        await model.open(.history(fixture.interval)).value
+        XCTAssertEqual(model.presentations.map(\.jobID), [fixture.jobID])
         XCTAssertEqual(model.title, "Companion not configured")
-        try await model.select(jobID: id)
-        let presentation = try XCTUnwrap(model.selectedPresentation)
-        XCTAssertEqual(presentation.firstPassText, "Authored first pass words")
+        let presentation = try XCTUnwrap(model.presentations.first)
+        XCTAssertEqual(presentation.firstPassText, fixture.row.text)
+        let legacyTurn = try XCTUnwrap(presentation.turnReferences.first)
+        XCTAssertEqual(model.wordingEditIssue(for: legacyTurn), .legacy)
+        model.correctWords(legacyTurn, text: "This legacy recording has no correction index.")
+        XCTAssertFalse(model.isSaving)
+
+        let speakerID = try XCTUnwrap(presentation.enhancement.turns.first?.speakerID)
+        let before = model.savedRevision
         model.correct(presentation, speakerID: speakerID, name: "Alex (authored fixture)")
         await model.finishPendingWrite()
-        try await owner.configure(nil)
-        await model.refresh(interval: interval)
-        XCTAssertEqual(model.presentations.map(\.jobID), [id])
-        XCTAssertEqual(model.selectedPresentation?.corrections.first?.displayName, "Alex (authored fixture)")
-        XCTAssertEqual(model.selectedPresentation?.firstPassText, "Authored first pass words")
-        let state = await owner.status()
+        XCTAssertNotNil(model.editingScope)
+        XCTAssertNotEqual(model.savedRevision, before)
+        XCTAssertEqual(model.presentations.first?.corrections.first?.displayName, "Alex (authored fixture)")
+        XCTAssertNotNil(model.message)
+        try await fixture.owner.configure(nil)
+        await model.open(.job(fixture.jobID, fixture.interval)).value
+        XCTAssertEqual(model.presentations.map(\.jobID), [fixture.jobID])
+        XCTAssertEqual(model.presentations.first?.corrections.first?.displayName, "Alex (authored fixture)")
+        XCTAssertEqual(model.presentations.first?.firstPassText, fixture.row.text)
+        let state = await fixture.owner.status()
         XCTAssertEqual(state.state, .unconfigured, "Reading retained labels must not configure a transport")
-        _ = try await audio.deleteTranscription(id: rowID)
-        await model.refresh(interval: interval)
+
+        _ = try await fixture.audio.deleteTranscription(id: fixture.row.id)
+        fixture.owner.sourceChanged(.init(.init(targets: [.audioRow(fixture.row.id)])))
+        XCTAssertNil(model.editingScope, "Source invalidation closes admission before the MainActor dismissal runs")
+        XCTAssertTrue(model.presentations.isEmpty)
+        await model.open(.recording(fixture.row)).value
         XCTAssertTrue(model.presentations.isEmpty, "Disconnection cannot bypass current canonical source validation")
-        XCTAssertNil(model.selectedPresentation)
         model.hide()
-        try await owner.close(); try await markers.close(); await adapter.shutdown(); try await database.close()
+        try await fixture.close()
+    }
+
+    func testHeldWordingCanBeAuditionedSavedAsShownAndUndone() async throws {
+        let suggested = "Please do approve the payment."
+        let fixture = try await Fixture.make(suggested: suggested, indexed: true)
+        let model = CompanionWorkspaceModel(service: { fixture.owner }, playbackService: { fixture.playback })
+        XCTAssertTrue(CompanionWorkspaceModel.canReviewWording(fixture.row))
+        let preferred = try await fixture.owner.speakerHistory(from: fixture.interval.start, to: fixture.interval.end)
+        XCTAssertTrue(preferred.items.isEmpty)
+        XCTAssertTrue(model.presentations.isEmpty)
+
+        await model.open(.history(fixture.interval)).value
+        XCTAssertEqual(model.presentations.map(\.jobID), [fixture.jobID], "First open must read proposals independently from the preferred history")
+        XCTAssertEqual(model.heldJobIDs, [fixture.jobID], "Global review must label the held wording too")
+        model.hide()
+
+        await model.open(.recording(fixture.row)).value
+        let proposal = try XCTUnwrap(model.presentations.first)
+        XCTAssertEqual(model.presentations.map(\.jobID), [fixture.jobID])
+        XCTAssertEqual(model.heldJobIDs, [fixture.jobID])
+        XCTAssertEqual(proposal.firstPassText, fixture.row.text)
+        XCTAssertEqual(proposal.enhancement.enhancedText, suggested)
+        let originalReference = try XCTUnwrap(model.playableReference(proposal, index: 0))
+        model.toggleEditorPlayback(originalReference)
+        try await waitUntil { model.playingTurn == originalReference }
+        let playing = await fixture.playback.snapshot()
+        XCTAssertEqual(playing.reference, originalReference)
+        XCTAssertTrue(playing.isPlaying)
+        model.toggleEditorPlayback(originalReference)
+        await model.stopPlayback()?.value
+        let stopped = await fixture.playback.snapshot()
+        XCTAssertFalse(stopped.isPlaying)
+        XCTAssertNil(model.playingTurn)
+
+        model.correctWords(originalReference, text: String(repeating: "界", count: 2731))
+        XCTAssertEqual(model.message, CompanionWorkspaceModel.WordingEditIssue.tooLong.message)
+        XCTAssertFalse(model.isSaving)
+        XCTAssertEqual(model.presentations.first?.turnReferences.first, originalReference, "Invalid input leaves the editor and draft available")
+
+        let previous = model.savedRevision
+        model.correctWords(originalReference, text: suggested)
+        await model.finishPendingWrite()
+        XCTAssertNotNil(model.editingScope)
+        XCTAssertNotEqual(previous, model.savedRevision)
+        XCTAssertNotNil(model.message, "A successful edit acknowledges the save and refreshes its own sheet")
+        let saved = try XCTUnwrap(model.presentations.first)
+        XCTAssertEqual(saved.enhancement.turns.first?.text, suggested)
+        XCTAssertNotNil(saved.wordingRevisions[0], "Saving unchanged suggestion text explicitly records the user's approval")
+        XCTAssertTrue(model.heldJobIDs.isEmpty)
+        let savedReference = try XCTUnwrap(model.playableReference(saved, index: 0))
+        XCTAssertNotEqual(savedReference, originalReference)
+        model.toggleEditorPlayback(originalReference)
+        XCTAssertNil(model.loadingTurn, "An older turn reference cannot start playback from the new editor")
+        let beforeUndo = model.savedRevision
+        model.correctWords(savedReference, text: nil)
+        await model.finishPendingWrite()
+        XCTAssertNotNil(model.editingScope)
+        XCTAssertNotEqual(beforeUndo, model.savedRevision)
+        XCTAssertEqual(model.heldJobIDs, [fixture.jobID], "Undo restores the held status and leaves the original draft current")
+        XCTAssertTrue(try XCTUnwrap(model.presentations.first).wordingRevisions.isEmpty)
+
+        model.hide()
+        XCTAssertTrue(model.presentations.isEmpty)
+        XCTAssertTrue(model.heldJobIDs.isEmpty)
+        try await fixture.close()
+    }
+
+    func testLateOpenDoesNotReplaceAnotherEditorScope() async throws {
+        let fixture = try await Fixture.make()
+        let hold = CompanionEditorReadHold()
+        let entered = expectation(description: "First editor's owner lookup is held")
+        let model = CompanionWorkspaceModel(service: {
+            await hold.pauseFirst { entered.fulfill() }
+            return fixture.owner
+        })
+
+        let superseded = model.open(.history(fixture.interval))
+        await fulfillment(of: [entered], timeout: 3)
+        model.hide()
+        let later = DateInterval(start: fixture.interval.end.addingTimeInterval(100), duration: 5)
+        await model.open(.history(later)).value
+        await hold.release()
+        await superseded.value
+
+        guard case .history(let actual) = model.editingScope else { return XCTFail("The newer editor must stay open") }
+        XCTAssertEqual(actual, later)
+        XCTAssertTrue(model.presentations.isEmpty)
+        XCTAssertTrue(model.heldJobIDs.isEmpty)
+        XCTAssertFalse(model.isLoading)
+        model.hide()
+        try await fixture.close()
+    }
+
+    func testPrivacyRevocationPreventsPublicationOfAnInFlightProposal() async throws {
+        let hold = CompanionEditorReadHold()
+        let entered = expectation(description: "The proposal read has reached the App completion boundary")
+        let fixture = try await Fixture.make(metric: { action, _ in
+            if action == "operation" { await hold.pauseFirst { entered.fulfill() } }
+        })
+        let privacy = NativeMutationFence()
+        let model = CompanionWorkspaceModel(service: { fixture.owner }, privacyFence: { privacy })
+        let read = model.open(.history(fixture.interval))
+        await fulfillment(of: [entered], timeout: 3)
+        privacy.invalidate()
+        XCTAssertNil(model.editingScope)
+        await hold.release()
+        await read.value
+        XCTAssertTrue(model.presentations.isEmpty)
+        XCTAssertTrue(model.heldJobIDs.isEmpty)
+        XCTAssertFalse(model.isLoading)
+        model.hide()
+        try await fixture.close()
+    }
+
+    func testDismissedEditorCannotCommitQueuedWording() async throws {
+        let fixture = try await Fixture.make(suggested: "Please do approve the payment.", indexed: true)
+        let hold = CompanionEditorReadHold(after: 1)
+        let entered = expectation(description: "The save is held before acquiring its App owner")
+        let model = CompanionWorkspaceModel(service: {
+            await hold.pauseFirst { entered.fulfill() }
+            return fixture.owner
+        })
+        await model.open(.recording(fixture.row)).value
+        let reference = try XCTUnwrap(model.presentations.first?.turnReferences.first)
+        model.correctWords(reference, text: "An edit that must never be committed.")
+        await fulfillment(of: [entered], timeout: 3)
+        model.hide()
+        await hold.release()
+        await model.finishPendingWrite()
+        let current = try await fixture.owner.speakerPresentation(jobID: fixture.jobID)
+        XCTAssertTrue(try XCTUnwrap(current).wordingRevisions.isEmpty)
+        XCTAssertNil(model.editingScope)
+        XCTAssertTrue(model.presentations.isEmpty)
+        try await fixture.close()
+    }
+
+    func testLaterMicrophonePassesCanOpenReviewForSpokenWords() {
+        func recording(pass: Int, source: AudioSource = .microphone, text: String = "Saved words") -> AudioTranscription {
+            let time = Date(timeIntervalSince1970: 1_800_000_000)
+            return .init(id: 1, sessionID: nil, text: text, startTime: time, endTime: time.addingTimeInterval(1),
+                         source: source, confidence: nil, createdAt: time, transcriptionPass: pass)
+        }
+        for pass in 1...3 { XCTAssertTrue(CompanionWorkspaceModel.canReviewWording(recording(pass: pass))) }
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(recording(pass: 0)))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(recording(pass: 2, source: .system)))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(recording(pass: 2, text: "[silence]")))
+    }
+
+    func testWordingEditsUseExactOverlapBoundariesAndUTF8Limit() {
+        let origin = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: 64_000, sampleRate: 16_000, approximateOrigin: Date(timeIntervalSince1970: 1_800_000_000))
+        let turns = [
+            CompanionSpeakerTurn(start: 0, end: 1, text: "First", speakerID: "first", speakerLabel: "First", speakerStatus: .unknown),
+            CompanionSpeakerTurn(start: 0.5, end: 1.5, text: "Second", speakerID: "second", speakerLabel: "Second", speakerStatus: .unknown),
+            CompanionSpeakerTurn(start: 1.5, end: 2, text: "Adjacent", speakerID: "first", speakerLabel: "First", speakerStatus: .unknown),
+            CompanionSpeakerTurn(start: 2, end: 3, text: "Flagged", speakerID: "first", speakerLabel: "First", speakerStatus: .overlap),
+            CompanionSpeakerTurn(start: 3, end: 4, text: "Retimed", speakerID: "first", speakerLabel: "First", speakerStatus: .unknown)
+        ]
+        let retimed = LiveAudioSampleIdentity(recordingGeneration: origin.recordingGeneration, continuityID: origin.continuityID,
+            startSample: 47_999, sampleCount: 16_001, sampleRate: origin.sampleRate, approximateOrigin: origin.approximateOrigin)
+        let enhancement = CompanionSpeakerEnrichment(sourceIdentity: origin, firstPassSHA256: "", enhancedText: "",
+            turns: turns, automaticNamesCalibrated: false, modelFingerprint: "")
+        let presentation = CompanionSpeakerPresentation(jobID: "fixture", nativeStoreID: UUID(), firstPassText: "",
+            enhancement: enhancement, corrections: [], turnSamples: [4: retimed], supportsTurnEdits: true)
+        XCTAssertEqual(CompanionWorkspaceModel.wordingEditIssues(in: presentation), [0: .overlap, 1: .overlap, 3: .overlap, 4: .overlap])
+        XCTAssertNil(CompanionWorkspaceModel.wordingInputIssue(" " + String(repeating: "é", count: 4096) + " "))
+        XCTAssertEqual(CompanionWorkspaceModel.wordingInputIssue(String(repeating: "é", count: 4097)), .tooLong)
+        XCTAssertEqual(CompanionWorkspaceModel.wordingInputIssue("  "), .empty)
+        XCTAssertEqual(CompanionWorkspaceModel.wordingInputIssue("word\0word"), .unsupportedCharacter)
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition())
+    }
+
+    private struct Fixture {
+        let root: URL
+        let database: DatabaseManager
+        let audio: AudioTranscriptionQueries
+        let adapter: DataAdapter
+        let markers: TimelineMarkerService
+        let owner: CompanionController
+        let playback: CompanionTurnPlayback
+        let row: AudioTranscription
+        let jobID: String
+        let interval: DateInterval
+
+        static func make(suggested: String? = nil, indexed: Bool = false,
+                         metric: @escaping CompanionController.Metric = { _, _ in }) async throws -> Fixture {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("companion-workspace-ui-\(UUID())")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let path = root.appendingPathComponent("recordings.db").path
+            let database = DatabaseManager(databasePath: path)
+            try await database.initialize()
+            let connection = await database.getConnection()
+            let audio = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+            let adapter = DataAdapter(retraceConnection: try await database.makeRecallReadConnection(),
+                retraceConfig: .init(dateFormatter: nil, storageRoot: root.path, source: .native, cutoffDate: nil),
+                retraceImageExtractor: HEVCStorageExtractor(storageRoot: root.path), database: database)
+            try await adapter.initialize()
+            let native = try await adapter.evidenceStoreID(source: .native)
+            let recall = ProgressiveRecallService(database: database, adapter: adapter, configuration: { CaptureConfig() },
+                imageReader: { _ in throw EvidenceUnavailableReason.recordingMissing })
+            let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { native })
+            let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { native })
+            let time = Date(timeIntervalSince1970: 1_800_000_000)
+            let end = time.addingTimeInterval(2)
+            let original = "Please do not approve the payment."
+            let resultWords = suggested ?? original
+            let samples = (0..<32_000).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16_000) * 4_000) }
+            let recording = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(
+                audioData: samples.withUnsafeBytes { Data($0) }, timestamp: time, source: .microphone)
+            let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+                startSample: 0, sampleCount: 32_000, sampleRate: 16_000, approximateOrigin: time)
+            let rowID = try await audio.insertTranscription(sessionID: nil, text: original, startTime: time,
+                endTime: end, source: .microphone, confidence: nil, words: [],
+                audioPath: recording.filePath, transcriptionPass: 1, batchAudioPath: recording.filePath)
+            let manifest = try await media.register(.init(rawBatchID: rowID, relativePath: recording.filePath,
+                fileURL: root.appendingPathComponent(recording.filePath), fileSize: recording.fileSize, frameCount: 32_000,
+                sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: time, endTimestamp: end,
+                sourceRanges: [.init(source: identity, batchStartSample: 0)]))
+            let rows = try await audio.getContextBatchEntries(batchAudioPath: recording.filePath)
+            let row = try XCTUnwrap(rows.first { $0.id == rowID })
+            let request = CompanionJobRequest(sourceStoreID: native, observedAt: time,
+                speaker: .init(sourceIdentity: identity, firstPassText: original,
+                    media: [.init(sha256: manifest.sha256, byteCount: Int(recording.fileSize),
+                        mediaID: CompanionController.mediaID(manifest), offsetSamples: 0, countSamples: 32_000, sourceStartSample: 0)],
+                    firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native)))
+            let requestData = try CompanionWire.encode(request)
+            let jobID = CompanionWire.digest(requestData)
+            let sourceObject = try JSONSerialization.jsonObject(with: CompanionWire.encode(identity))
+            let result: [String: Any] = ["version": 1, "jobID": jobID, "kind": "speaker", "sourceStoreID": native.uuidString,
+                "speakerEnrichment": ["sourceIdentity": sourceObject,
+                    "firstPassSHA256": CompanionWire.digest(Data(original.utf8)), "enhancedText": resultWords,
+                    "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "c", count: 64),
+                    "turns": [["start": 0, "end": 2, "text": resultWords, "speakerID": jobID + ":state:unknown",
+                               "speakerLabel": "Unknown speaker", "speakerStatus": "unknown"]]]]
+            let resultData = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+            let companionRoot = root.appendingPathComponent("companion")
+            let spool = CompanionSpool(root: companionRoot.appendingPathComponent("delivery"), nativeStoreID: native)
+            try spool.initialize()
+            if indexed {
+                let index = CompanionDeliveryDatabase(databasePath: spool.root.appendingPathComponent("delivery.db").path,
+                                                      nativeStoreID: native)
+                try await index.initialize()
+                try await index.importLegacy(requestPayload: requestData, resultPayload: resultData, stage: .imported)
+                try await index.completeLegacyMigration()
+                try await index.close()
+            } else {
+                let writer = try spool.acquire()
+                defer { Darwin.close(writer) }
+                try spool.publish(requestData, to: spool.path("requests", jobID))
+                try spool.publish(resultData, to: spool.path("results", jobID))
+                try spool.publish(Data(CompanionWire.digest(resultData).utf8), to: spool.path("receipts", jobID, suffix: ".imported"))
+            }
+            let owner = CompanionController(storageRoot: companionRoot, nativeStoreID: native, databasePath: path,
+                adapter: adapter, recall: recall, markers: markers, verifiedBytes: { try await media.verifiedBytes(for: $0) },
+                policy: {}, metric: metric)
+            let playback = CompanionTurnPlayback(controller: owner, media: media, gate: RetracePlaybackGate(), mutedForTesting: true)
+            return .init(root: root, database: database, audio: audio, adapter: adapter, markers: markers,
+                         owner: owner, playback: playback, row: row, jobID: jobID, interval: .init(start: time, end: end))
+        }
+
+        func close() async throws {
+            await playback.close()
+            try await owner.close()
+            try await markers.close()
+            await adapter.shutdown()
+            try await database.close()
+            try FileManager.default.removeItem(at: root)
+        }
+    }
+}
+
+private actor CompanionEditorReadHold {
+    private var remaining: Int
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(after calls: Int = 0) { remaining = calls }
+
+    func pauseFirst(entered: @Sendable () -> Void) async {
+        let hold = remaining == 0
+        remaining -= 1
+        guard hold else { return }
+        await withCheckedContinuation {
+            continuation = $0
+            entered()
+        }
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
     }
 }

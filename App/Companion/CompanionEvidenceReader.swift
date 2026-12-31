@@ -37,6 +37,38 @@ public actor CompanionEvidenceReader {
         try begin(); defer { end() }
         return try await resolveOwned(reference)
     }
+    /// Resolve only the exact latest native row selected in Live. A batch
+    /// path can shortlist the originals, never authorise a job or playback.
+    /// The controller must also prove the full original manifest, PCM range
+    /// and ordered revision set, then check this mapping once more.
+    func reviewOriginals(for selected: AudioTranscription) async throws -> [V23TranscriptReference] {
+        try begin(); defer { end() }
+        guard selected.transcriptionPass >= 1, selected.source.isNativeCaptureTrack,
+              !AudioPreparationMetadata.hasMixedCaption(selected.qualityFlags) else { return [] }
+        let reference = try CompanionTranscriptSnapshot.recordingReference(for: selected, nativeStoreID: nativeStoreID)
+        try await checkSource()
+        let query = try reader()
+        guard let current = try await query.getContextEntry(id: selected.id),
+              try CompanionTranscriptSnapshot.matchesRecording(reference, record: current, nativeStoreID: nativeStoreID),
+              !current.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              current.startTime < current.endTime else { return [] }
+        if current.transcriptionPass == 1 {
+            try await checkSource()
+            return [reference]
+        }
+        guard let path = current.batchAudioPath, !path.isEmpty else { return [] }
+        if current.isSpellingRevision, try await !query.matchesRetainedSpellingRevision(current) { return [] }
+        let rows = try await query.getCompanionFirstPassEntries(batchAudioPath: path)
+        guard !rows.isEmpty, rows.allSatisfy({ row in
+            row.source == current.source && row.id < current.id &&
+                CompanionTranscriptSnapshot.firstPassMediaPath(row)?.utf8.elementsEqual(path.utf8) == true
+        }) else { return [] }
+        let proofs = try CompanionTranscriptSnapshot.firstPassReferences(for: rows,
+            nativeStoreID: nativeStoreID, source: current.source)
+        try await checkSource()
+        return proofs
+    }
+
     private func resolveOwned(_ reference: V23TranscriptReference) async throws -> AudioTranscription {
         try await checkSource()
         let queries = try reader()

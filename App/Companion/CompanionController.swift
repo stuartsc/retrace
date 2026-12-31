@@ -662,7 +662,8 @@ public actor CompanionController {
             corrections: corrections, firstPassSourceIdentity: speaker.firstPassSourceIdentity, sourceDependencies: dependencies,
             firstPassReferences: speaker.firstPassReferences, turnReferences: references,
             processingStage: immutable.publishedStage(for: request), wordingRevisions: wording.revisions,
-            turnSamples: wording.samples, wordingSnapshot: wording.snapshot, linkedVoices: voiceLinks, pendingWording: wording.pending)
+            turnSamples: wording.samples, wordingSnapshot: wording.snapshot, linkedVoices: voiceLinks, pendingWording: wording.pending,
+            supportsTurnEdits: overlay != nil)
     }
     private struct PageCursor: Codable { let snapshot: String; let offset: Int }
     /// Indexed literal phrase search; each result is revalidated against current native sources.
@@ -711,13 +712,56 @@ public actor CompanionController {
                                      before: nil, limit: 32, mode: .reference)
     }
 
+    /// A comparison is scoped to the actual saved draft. The row index is only
+    /// a shortlist. Check the revision, native media and entire input span before
+    /// offering a wording, including when the worker and recorder disagreed.
+    public func speakerProposalsForEditing(for recording: AudioTranscription) async throws -> [CompanionSpeakerPresentation] {
+        guard recording.transcriptionPass >= 1, recording.source.isNativeCaptureTrack else { return [] }
+        let epoch = speakerChanges.snapshot()
+        let proposals: [CompanionSpeakerPresentation] = try await performLocal { catalog in
+            let proofs = try await catalog.reader.reviewOriginals(for: recording)
+            guard let first = proofs.first else { return [] }
+            let ids = try await catalog.publishedOwnerIDs(rowIDs: [first.rowID], forEditing: true)
+            guard ids.count <= 32 else { throw CompanionError.capacityExceeded }
+            var items: [CompanionSpeakerPresentation] = []
+            for id in ids {
+                try Task.checkCancellation()
+                do {
+                    guard let item = try await self.presentation(id, catalog: catalog, mode: .reference),
+                          item.enhancement.captureTrack == recording.source,
+                          PreparedTranscriptProjection.coversOriginal(item),
+                          !item.enhancement.turns.isEmpty else { continue }
+                    if recording.transcriptionPass == 1 {
+                        guard item.firstPassReferences.contains(first) else { continue }
+                    } else {
+                        guard item.firstPassReferences == proofs else { continue }
+                        let pcm = item.firstPassSourceIdentity
+                        let rate = Double(pcm.sampleRate)
+                        let start = pcm.approximateOrigin.addingTimeInterval(Double(pcm.startSample) / rate)
+                        let end = start.addingTimeInterval(Double(pcm.sampleCount) / rate)
+                        // V23 stores dates to milliseconds. Do not offer an
+                        // overlapping neighbour or a partial recording.
+                        guard recording.startTime >= start.addingTimeInterval(-0.001),
+                              recording.endTime <= end.addingTimeInterval(0.001) else { continue }
+                    }
+                    items.append(item)
+                } catch where Self.isUnavailableCatalogEntry(error) { continue }
+            }
+            guard try await catalog.reader.reviewOriginals(for: recording) == proofs else { throw CompanionError.staleEvidence }
+            return items
+        }
+        try Task.checkCancellation()
+        try speakerChanges.check(epoch)
+        return proposals
+    }
+
     private func speakerPage(from: Date, to: Date, before: String?, limit: Int,
                              mode: CompanionSpeakerCatalog.ReadingMode) async throws -> CompanionSpeakerPage {
         try CompanionBounds.date(from); try CompanionBounds.date(to)
         guard from <= to, (1...64).contains(limit) else { throw CompanionError.invalidPayload }
         let epoch = speakerChanges.snapshot()
         let result: CompanionSpeakerPage = try await performLocal { catalog in
-            if var page = try await catalog.indexedPage(from: from, to: to, before: before, limit: limit) {
+            if var page = try await catalog.indexedPage(from: from, to: to, before: before, limit: limit, forEditing: mode == .reference) {
                 var items: [CompanionSpeakerPresentation] = [], scanned = 0
                 while true {
                     for id in page.jobIDs {
@@ -730,7 +774,7 @@ public actor CompanionController {
                         return .init(items: items, nextCursor: page.nextCursor, incomplete: true)
                     }
                     guard let following = try await catalog.indexedPage(from: from, to: to, before: next,
-                        limit: min(limit - items.count, 64 - scanned)) else { throw CompanionError.staleEvidence }
+                        limit: min(limit - items.count, 64 - scanned), forEditing: mode == .reference) else { throw CompanionError.staleEvidence }
                     page = following
                 }
             }
@@ -819,13 +863,15 @@ public actor CompanionController {
         }
     }
 
-    public func correctSpeaker(_ command: CompanionSpeakerCorrectionCommand) async throws -> CompanionSpeakerCorrection {
+    public func correctSpeaker(_ command: CompanionSpeakerCorrectionCommand,
+                               mutationFence: NativeMutationFence? = nil) async throws -> CompanionSpeakerCorrection {
+        try mutationFence?.withAdmission {}
         let permit = evidenceAdmission.permit()
         return try await performLocal { catalog in
             guard let current = try await self.presentation(command.jobID, catalog: catalog),
                   current.enhancement.turns.contains(where: { $0.speakerID == command.speakerID }) else { throw CompanionError.staleEvidence }
             let saved = try await self.corrections.apply(command, sourceIdentity: current.enhancement.sourceIdentity, source: current.enhancement.captureTrack,
-                admission: { try Task.checkCancellation(); try permit {} })
+                admission: Self.editAdmission(permit, mutationFence))
             self.speakerChanges.invalidate(.correction(jobID: command.jobID, speakerID: command.speakerID))
             self.presentationHolder.invalidate()
             await self.speakerChanges.drain()

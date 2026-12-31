@@ -1377,15 +1377,6 @@ final class LiveContextWorkspaceModel: ObservableObject {
         if result.proof != nil || evicted?.proof != nil { projectConversation() }
     }
 
-    /// An explicit name correction may update its retained rows while history stays pinned.
-    func replaceSpeaker(_ presentation: CompanionSpeakerPresentation) {
-        guard active, let index = speakers.firstIndex(where: { $0.jobID == presentation.jobID }),
-              !Self.sameSpeaker(speakers[index], presentation) else { return }
-        speakers[index] = presentation
-        if selectedTurn?.reference.jobID == presentation.jobID { selectedTurn = nil; selectedScreenID = nil; screens = []; invalidate(clear: false) }
-        projectTranscript()
-    }
-
     private static func dependencies(for row: AudioTranscription) -> NativeSourceDependencies {
         .init(targets: Set([NativeSourceTarget.audioRow(row.id)] +
             [row.audioPath, row.batchAudioPath].compactMap { $0.map(NativeSourceTarget.audioBatch) }))

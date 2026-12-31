@@ -110,7 +110,7 @@ struct CompanionSpool: Sendable {
         }
         return data
     }
-    func publish(_ data: Data, to destination: URL) throws {
+    func publish(_ data: Data, to destination: URL, admission: TranscriptCommitAdmission = { try $0() }) throws {
         let temp = destination.deletingLastPathComponent().appendingPathComponent(".publish-" + UUID().uuidString)
         let descriptor = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw CompanionError.unsafeStorage }
@@ -128,9 +128,17 @@ struct CompanionSpool: Sendable {
         // An exclusive rename publishes the complete, private, single-link file
         // atomically. link()+unlink() exposes an otherwise valid destination with
         // two links to independent offline readers between those system calls.
-        let published = Darwin.renamex_np(temp.path, destination.path, UInt32(RENAME_EXCL)) == 0
+        // Guard only the atomic publication. Never hold the editor or
+        // privacy admission across the two filesystem syncs. Preserve errno
+        // here because releasing a guard may make other system calls.
+        var publicationError: Int32?
+        try admission {
+            publicationError = Darwin.renamex_np(temp.path, destination.path, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+        }
+        guard let publicationError else { throw CompanionError.staleEvidence }
+        let published = publicationError == 0
         if !published {
-            guard errno == EEXIST, try read(destination, limit: data.count) == data else { throw CompanionError.conflictingPublication }
+            guard publicationError == EEXIST, try read(destination, limit: data.count) == data else { throw CompanionError.conflictingPublication }
             guard Darwin.unlink(temp.path) == 0 else { throw CompanionError.unsafeStorage }
         }
 #if DEBUG

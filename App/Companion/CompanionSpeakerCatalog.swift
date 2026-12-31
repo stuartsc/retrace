@@ -14,7 +14,7 @@ struct CompanionSpeakerCatalog: Sendable {
 
     /// A bounded fixed-receipt keyset page. A missing/unpublished database falls back
     /// to the bounded legacy catalog; a ready database is always authoritative.
-    func indexedPage(from: Date, to: Date, before: String?, limit: Int) async throws -> IndexedPage? {
+    func indexedPage(from: Date, to: Date, before: String?, limit: Int, forEditing: Bool = false) async throws -> IndexedPage? {
         guard let index = try await openIndex() else { return nil }
         do {
             let cursor: CompanionDeliveryCursor?
@@ -24,7 +24,7 @@ struct CompanionSpeakerCatalog: Sendable {
                       value.version == 1 else { throw CompanionError.staleEvidence }
                 cursor = value.catalog
             } else { cursor = nil }
-            let page = try await index.speakerPage(from: from, to: to, before: cursor, limit: limit)
+            let page = try await index.speakerPage(from: from, to: to, before: cursor, limit: limit, forEditing: forEditing)
             let next = try page.nextCursor.map { try CompanionWire.encode(IndexedCursor(version: 1, catalog: $0)).base64EncodedString() }
             try await index.close()
             return .init(jobIDs: page.records.map(\.jobID), nextCursor: next)
@@ -66,10 +66,10 @@ struct CompanionSpeakerCatalog: Sendable {
         } catch { try? await index.close(); throw error }
     }
 
-    func publishedOwnerIDs(rowIDs: Set<Int64>) async throws -> [String] {
+    func publishedOwnerIDs(rowIDs: Set<Int64>, forEditing: Bool = false) async throws -> [String] {
         if let index = try await openIndex() {
             do {
-                let records = try await index.publishedSpeakerOwners(rowIDs: Array(rowIDs))
+                let records = try await index.publishedSpeakerOwners(rowIDs: Array(rowIDs), forEditing: forEditing)
                 try await index.close()
                 return records.map(\.jobID)
             } catch { try? await index.close(); throw error }
