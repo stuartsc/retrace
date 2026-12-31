@@ -856,6 +856,113 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTFail("The native draft needs a paced comparison while fresh speech continues")
     }
 
+    func testProtectedDraftTurnsRevisitNewSavesAndAdvanceOlderBacklog() async throws {
+        let now = Date()
+        let text = "The invoice total is twelve dollars."
+        let initial = try await seedNativeDraft(at: now.addingTimeInterval(-23 * 3_600), text: text)
+        let older = try await seedNativeDraft(at: now.addingTimeInterval(-2 * 86_400), text: text)
+        let oldestDraft = try await seedNativeDraft(at: now.addingTimeInterval(-6 * 86_400), text: text)
+        for index in 0..<32 {
+            _ = try await seed(at: now.addingTimeInterval(-Double(index + 10)))
+        }
+        for index in 0..<10 {
+            _ = try await seed(at: now.addingTimeInterval(-8 * 86_400 - Double(index)))
+        }
+        let governor = FreshnessTestGovernor()
+        let service = FreshnessTestTranscriber()
+        _ = startAcknowledgedCapture(service: service, governor: governor)
+
+        var expectedDrafts = [initial]
+        var compared = 0
+        for turn in 1...32 {
+            let fresh = try await queries.getFreshPendingBatch()
+            XCTAssertNotNil(fresh, "Every repair must compete with queued fresh speech")
+            await governor.grantOne()
+            let completed = await eventually { await governor.releaseCount == turn }
+            guard completed else { return XCTFail("Expected an admitted transcription to finish") }
+            let requests = await governor.requestedKinds
+            guard requests[turn - 1] == .recentTranscription else { continue }
+
+            let draft = expectedDrafts[compared]
+            let repaired = try await queries.getContextBatchEntries(batchAudioPath: draft.audioPath)
+            guard repaired.map(\.transcriptStatus) == ["transcribed"] else {
+                return XCTFail("Protected turn \(compared + 1) did not compare its expected draft")
+            }
+            XCTAssertEqual(repaired.map(\.text), [text])
+            compared += 1
+            switch compared {
+            case 1:
+                let newlySaved = try await seedNativeDraft(at: now.addingTimeInterval(-1_800), text: text)
+                expectedDrafts.append(newlySaved)
+            case 2:
+                // This save sits between the previous head and tail selections.
+                // A cursor moved by the head lookup would select it on the tail turn.
+                _ = try await seedNativeDraft(at: now.addingTimeInterval(-3_600), text: text)
+                expectedDrafts.append(older)
+            default:
+                let stillPending = try await queries.getRetainedFirstPassEntry(id: oldestDraft.id)
+                XCTAssertEqual(stillPending?.transcriptStatus, "needs_repair")
+                return
+            }
+        }
+        XCTFail("Expected three paced draft comparisons while fresh speech was still queued")
+    }
+
+    func testProtectedDraftHeadResumesBeyondAFullPageOfCompanionDrafts() async throws {
+        let now = Date()
+        let text = "The invoice total is twelve dollars."
+        let initial = try await seedNativeDraft(at: now.addingTimeInterval(-23 * 3_600), text: text)
+        let tail = try await seedNativeDraft(at: now.addingTimeInterval(-2 * 86_400), text: text)
+        for index in 0..<30 {
+            _ = try await seed(at: now.addingTimeInterval(-Double(index + 10)))
+        }
+        for index in 0..<8 {
+            _ = try await seed(at: now.addingTimeInterval(-8 * 86_400 - Double(index)))
+        }
+        var companions: [Int64] = []
+        for index in 0..<64 {
+            companions.append(try await seed(at: now.addingTimeInterval(-Double(index + 300))))
+        }
+        let companionIDs = Set(companions)
+        let governor = FreshnessTestGovernor()
+        let service = FreshnessTestTranscriber()
+        _ = startAcknowledgedCapture(service: service, governor: governor, repairOwner: { companionIDs.contains($0) })
+
+        var expectedDrafts = [initial, tail]
+        var compared = 0
+        for turn in 1...32 {
+            let fresh = try await queries.getFreshPendingBatch()
+            guard fresh != nil else { return XCTFail("Fresh speech must remain queued throughout the repairs") }
+            await governor.grantOne()
+            let completed = await eventually { await governor.releaseCount == turn }
+            guard completed else { return XCTFail("Expected an admitted transcription to finish") }
+            let requests = await governor.requestedKinds
+            guard requests[turn - 1] == .recentTranscription else { continue }
+
+            let draft = expectedDrafts[compared]
+            let entries = try await queries.getContextBatchEntries(batchAudioPath: draft.audioPath)
+            guard entries.map(\.transcriptStatus) == ["transcribed"] else {
+                return XCTFail("Protected turn \(compared + 1) did not compare its expected draft")
+            }
+            XCTAssertEqual(entries.map(\.text), [text])
+            compared += 1
+            if compared == 1 {
+                // Publish the hidden draft and its newer companions after the tail cursor is set.
+                expectedDrafts.append(try await seedNativeDraft(at: now.addingTimeInterval(-1_800), text: text))
+                let flags = [AudioPreparationMetadata.nativeFirstPassPending, AudioPreparationMetadata.firstPassRepairPending]
+                for id in companions {
+                    try await queries.updateBatchOutcome(id: id, text: text, transcriptStatus: "needs_repair",
+                        detectedLanguage: nil, audioVariant: "raw", qualityFlags: flags.joined(separator: ","))
+                }
+            } else if compared == 3 {
+                let pending = try await queries.getUntranscribedBatches(limit: 100)
+                XCTAssertTrue(companionIDs.isSubset(of: Set(pending.map(\.id))))
+                return
+            }
+        }
+        XCTFail("The resumed head page must find the hidden newer draft after the older tail progresses")
+    }
+
     func testReopenedOverdueTurnPrecedesDueDraftRepairWhileSpeechIsQueued() async throws {
         let now = Date()
         let text = "The invoice total is twelve dollars."
@@ -924,6 +1031,75 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(compared.map(\.transcriptStatus), ["transcribed"])
     }
 
+    func testFreshOvertakePreservesTheFourthReservedSpeechTurn() async throws {
+        let now = Date()
+        let oldestSpeech = try await seed(at: now.addingTimeInterval(-60 * 86_400))
+        let secondOldestSpeech = try await seed(at: now.addingTimeInterval(-50 * 86_400))
+        let otherHistoricalSpeech = try await seed(at: now.addingTimeInterval(-30 * 86_400))
+        let missedSpeech = try await seed(at: now.addingTimeInterval(-28 * 3_600))
+        let oldestWithinDay = try await seed(at: now.addingTimeInterval(-4 * 3_600))
+        let otherSpeechWithinDay = try await seed(at: now.addingTimeInterval(-3_600))
+        var quiet: [Int64] = []
+        for day in (98...100).reversed() {
+            let id = try await seed(at: now.addingTimeInterval(-Double(day) * 86_400))
+            try await queries.updateBatchOutcome(id: id, text: "", transcriptStatus: "pending",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.lowEnergyPending)
+            quiet.append(id)
+        }
+        var freshIDs: [Int64] = []
+        // Fresh speech is served by ascending start. The new 15-second
+        // recording must start after all these rows even on a fast host.
+        for seconds in (40..<64).reversed() {
+            freshIDs.append(try await seed(at: now.addingTimeInterval(-Double(seconds))))
+        }
+
+        let governor = FreshnessTestGovernor()
+        let service = FreshnessTestTranscriber()
+        let input = startAcknowledgedCapture(service: service, governor: governor)
+        var pendingBefore = Set(try await queries.getUntranscribedBatches(limit: 100).map(\.id))
+        let precedingReservations = [oldestSpeech, quiet[0], secondOldestSpeech, quiet[1], oldestWithinDay, quiet[2]]
+        let cycle: [BackgroundProcessingKind] = [.freshTranscription, .freshTranscription,
+            .freshTranscription, .overdueTranscription]
+        var requests: [BackgroundProcessingKind] = []
+        for (index, reservation) in precedingReservations.enumerated() {
+            requests += cycle
+            for _ in 0..<3 { await governor.grantOne() }
+            await assertRequests(requests, from: governor)
+            await governor.grantOne()
+            let completed = await eventually { await governor.releaseCount == requests.count }
+            guard completed else { return XCTFail("Expected three fresh attempts and one reserved attempt") }
+            let pending = Set(try await queries.getUntranscribedBatches(limit: 100).map(\.id))
+            let firstFresh = index * 3
+            let expected = Set(Array(freshIDs[firstFresh..<(firstFresh + 3)]) + [reservation])
+            XCTAssertEqual(pendingBefore.subtracting(pending), expected)
+            pendingBefore = pending
+        }
+
+        for _ in 0..<3 { await governor.grantOne() }
+        requests += cycle
+        await assertRequests(requests, from: governor)
+        let beforeOvertake = await governor.releaseCount
+        XCTAssertEqual(beforeOvertake, 27, "The fourth speech reservation must be waiting for admission")
+        let pending = try await queries.getUntranscribedBatches(limit: 100)
+        let saved = try await saveFreshSpeech(paddedSpeechPCM(), through: input, excluding: pending.map(\.id))
+        requests.append(.freshTranscription)
+        await assertRequests(requests, from: governor)
+        await governor.grantOne()
+        requests.append(.overdueTranscription)
+        await assertRequests(requests, from: governor)
+        let afterOvertake = Set(try await queries.getUntranscribedBatches(limit: 100).map(\.id))
+        XCTAssertEqual(Set(pending.map(\.id)).subtracting(afterOvertake), [freshIDs[21]])
+        XCTAssertTrue(afterOvertake.contains(missedSpeech), "The fresh grant cannot spend the reserved speech turn")
+
+        await governor.grantOne()
+        let completed = await eventually { await governor.releaseCount == 29 }
+        guard completed else { return XCTFail("The owed speech turn must run immediately after one fresh overtake") }
+        let remaining = Set(try await queries.getUntranscribedBatches(limit: 100).map(\.id))
+        XCTAssertEqual(afterOvertake.subtracting(remaining), [missedSpeech],
+            "The fourth reserved speech attempt must compare the newest speech beyond one day")
+        XCTAssertTrue(remaining.isSuperset(of: [otherHistoricalSpeech, otherSpeechWithinDay, saved.id]))
+    }
+
     func testReservedSpeechPermitNeverMovesToAnotherRecordingWhileWaiting() async throws {
         let now = Date()
         let first = try await seed(at: now.addingTimeInterval(-72 * 3_600))
@@ -967,13 +1143,20 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         let first = await eventually { await governor.releaseCount == 1 }
         XCTAssertTrue(first)
         let afterFirst = try await queries.getUntranscribedBatches(limit: 100)
-        XCTAssertEqual(Set(afterFirst.map(\.id)), Set(speech.dropLast() + [quiet]))
-        for _ in 2...8 { await governor.grantOne() }
+        XCTAssertEqual(Set(afterFirst.map(\.id)), Set(speech.dropFirst() + [quiet]),
+                       "Ordinary turns start with the newest missed speech")
+        for _ in 2...4 { await governor.grantOne() }
+        let fourth = await eventually { await governor.releaseCount == 4 }
+        XCTAssertTrue(fourth)
+        let afterFourth = try await queries.getUntranscribedBatches(limit: 100)
+        XCTAssertEqual(Set(afterFourth.map(\.id)), Set(speech.dropFirst(3).dropLast() + [quiet]),
+                       "The reserved speech turn starts with the oldest eligible speech")
+        for _ in 5...8 { await governor.grantOne() }
         let eighth = await eventually { await governor.releaseCount == 8 }
         await stop(run)
         XCTAssertTrue(eighth)
         let remaining = try await queries.getUntranscribedBatches(limit: 100)
-        XCTAssertEqual(remaining.map(\.id), [speech[0]])
+        XCTAssertEqual(remaining.map(\.id), [speech[6]], "The quiet row gets its turn after six newest and one oldest speech reads")
     }
 
     func testRepairRowClaimedWhileDivertedKeepsWorkerAliveForOverdueWork() async throws {

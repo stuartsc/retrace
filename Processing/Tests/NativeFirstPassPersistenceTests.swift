@@ -34,8 +34,8 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
             await probe.receive(batch)
             return .init(batch: batch, text: "Stuart confirmed twelve dollars.")
         })
-        // Age the fixture beyond the 24-hour recent-repair window before exercising a historical restart.
-        run.continuation.yield(sample(origin: Date().addingTimeInterval(-2 * 86_400)))
+        // Age the fixture beyond the week of missed repairs before exercising a historical restart.
+        run.continuation.yield(sample(origin: Date().addingTimeInterval(-8 * 86_400)))
         try await wait { ((try? await self.queries.getOldestRepairBatch()) != nil) }
         let capturedProof = await probe.batch
         let proof = try XCTUnwrap(capturedProof)

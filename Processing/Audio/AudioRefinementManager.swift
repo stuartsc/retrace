@@ -638,7 +638,7 @@ enum AudioRefinementBatchResult {
     }
 }
 
-/// Look first for current speech, then for missed speech from the past day.
+/// Look first for current speech, then for missed speech from the past week.
 /// Together they may use three attempts before the oldest backlog gets a turn.
 public struct AudioReviewPriority: Sendable {
     public static let recentWindow: TimeInterval = 15 * 60
@@ -649,7 +649,8 @@ public struct AudioReviewPriority: Sendable {
             switch self {
             case .recentQuality, .recentContext: return (cutoff, nil)
             case .missedQuality, .missedContext:
-                return (cutoff.addingTimeInterval(AudioReviewPriority.recentWindow - 86_400), cutoff)
+                let admission = cutoff.addingTimeInterval(AudioReviewPriority.recentWindow)
+                return (admission.addingTimeInterval(-AudioTranscriptionQueries.missedReviewWindow), cutoff)
             case .historicalQuality, .historicalContext: return (nil, cutoff)
             }
         }
@@ -711,7 +712,7 @@ public struct AudioReviewPriority: Sendable {
     private mutating func tryMissed(_ attempt: @Sendable (Lane) async -> Bool) async -> Bool {
         freshSinceMissedCheck = 0
         // While missed second readings are plentiful, reserve every third
-        // attempt here for contextual review of the same day's words.
+        // attempt here for contextual review of those recordings.
         let missed: [Lane] = missedQualityAttempts >= 2
             ? [.missedContext, .missedQuality] : [.missedQuality, .missedContext]
         for lane in missed {
@@ -1133,7 +1134,10 @@ public actor AudioRefinementManager {
             if transcription.wordTimingCoverage == .partial, candidate == transcription.text {
                 partialTiming = agreement.partialTiming(rowID: rowID, start: recording.startTime, saved: saved,
                     manifest: originalManifest, privacyFence: privacyFence, reading: transcription, windows: currentWindows())
-            } else if transcription.wordTimingCoverage == .complete {
+            }
+            // Keep the ordinary timing ticket when available. The fallback
+            // only supports a spelling edit and cannot complete word timing.
+            if partialTiming == nil {
                 partialTiming = agreement.spellingTiming(rowID: rowID, start: recording.startTime, saved: saved,
                     manifest: originalManifest, privacyFence: privacyFence, reading: transcription, windows: currentWindows())
             }

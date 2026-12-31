@@ -60,7 +60,7 @@ final class AudioRefinementSchedulingPolicyTests: XCTestCase {
         }
     }
 
-    func testMissedDayGetsBothChecksAndStillReservesOldestWork() async {
+    func testMissedWorkGetsBothChecksAndStillReservesOldestWork() async {
         var policy = AudioReviewPriority()
         let expected: [AudioReviewPriority.Lane] = [
             .missedQuality, .missedQuality, .missedContext, .historicalQuality,
@@ -103,19 +103,26 @@ final class AudioRefinementSchedulingPolicyTests: XCTestCase {
     }
 
     func testMissedBoundsFollowTheTimeOfAdmission() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let cutoff = now.addingTimeInterval(-900)
-        for lane in [AudioReviewPriority.Lane.missedQuality, .missedContext] {
-            let span = lane.bounds(recentSince: cutoff)
-            XCTAssertEqual(span.since, now.addingTimeInterval(-86_400))
-            XCTAssertEqual(span.before, cutoff)
+        let firstAdmission = Date(timeIntervalSince1970: 1_800_000_000)
+        for now in [firstAdmission, firstAdmission.addingTimeInterval(1)] {
+            let freshCutoff = now.addingTimeInterval(-15 * 60)
+            let missedCutoff = now.addingTimeInterval(-7 * 86_400)
+            for lane in [AudioReviewPriority.Lane.missedQuality, .missedContext] {
+                let span = lane.bounds(recentSince: freshCutoff)
+                XCTAssertEqual(span.since, missedCutoff)
+                XCTAssertEqual(span.before, freshCutoff)
+            }
+            for lane in [AudioReviewPriority.Lane.recentQuality, .recentContext] {
+                let span = lane.bounds(recentSince: freshCutoff)
+                XCTAssertEqual(span.since, freshCutoff)
+                XCTAssertNil(span.before)
+            }
+            for lane in [AudioReviewPriority.Lane.historicalQuality, .historicalContext] {
+                let span = lane.bounds(recentSince: freshCutoff)
+                XCTAssertNil(span.since)
+                XCTAssertEqual(span.before, freshCutoff)
+            }
         }
-        let fresh = AudioReviewPriority.Lane.recentQuality.bounds(recentSince: cutoff)
-        XCTAssertEqual(fresh.since, cutoff)
-        XCTAssertNil(fresh.before)
-        let oldest = AudioReviewPriority.Lane.historicalQuality.bounds(recentSince: cutoff)
-        XCTAssertNil(oldest.since)
-        XCTAssertEqual(oldest.before, cutoff)
     }
 
     func testRecentOnlyTurnCanServeMissedWorkAndSkipsHistoricalFallback() async {
