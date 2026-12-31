@@ -12,11 +12,15 @@ public struct WindowedExcerptAudioSelection: Equatable, Sendable {
     private let flag, status: String
 
     public init?(_ row: AudioTranscription) {
-        guard let flag = row.qualityFlags, AudioPreparationMetadata.isWindowedExcerpt(flag),
+        let chosen = AudioPreparationMetadata.isLocalConfirmedWording(row.qualityFlags)
+        guard let flag = row.qualityFlags, chosen || AudioPreparationMetadata.isWindowedExcerpt(flag),
               row.id > 0, row.source.isNativeCaptureTrack, row.audioVariant == "raw", let path = row.audioPath,
               row.confidence == nil, row.sessionID == nil, row.detectedLanguage == nil,
               !row.text.isEmpty, row.endTime >= row.startTime else { return nil }
-        if !row.isSpellingRevision {
+        if chosen {
+            guard row.transcriptionPass == 3, row.transcriptStatus == "transcribed",
+                  row.batchAudioPath?.utf8.elementsEqual(path.utf8) == true else { return nil }
+        } else if !row.isSpellingRevision {
             guard row.transcriptionPass == 1, row.batchAudioPath == nil,
                   !flag.split(separator: ",").contains(Substring(AudioPreparationMetadata.spellingRevisionToken)) else { return nil }
         }
@@ -89,23 +93,26 @@ enum WindowedExcerptAudio {
     static func withRegisteredMedia<T: Sendable>(_ selection: WindowedExcerptAudioSelection, storeID: UUID,
         queries: AudioTranscriptionQueries, markers: TimelineMarkerService,
         read: @Sendable (AudioMediaManifest) async throws -> T) async throws -> T {
-        func isCurrent() async throws -> Bool {
+        func isCurrent(_ manifest: AudioMediaManifest) async throws -> Bool {
             guard let row = try await queries.getContextEntry(id: selection.rowID),
                   WindowedExcerptAudioSelection(row) == selection else { return false }
+            if AudioPreparationMetadata.isLocalConfirmedWording(row.qualityFlags) {
+                return try await queries.originalForLocalWording(row, manifest: manifest) != nil
+            }
             if row.isSpellingRevision {
                 guard row.audioPath?.utf8.elementsEqual(selection.path.utf8) == true else { return false }
                 return try await queries.matchesRetainedSpellingRevision(row)
             }
             return true
         }
-        guard try await isCurrent(), let manifest = try await markers.audioManifest(relativePath: selection.path),
+        guard let manifest = try await markers.audioManifest(relativePath: selection.path),
               manifest.nativeStoreID == storeID, manifest.relativePath.utf8.elementsEqual(selection.path.utf8),
               manifest.source == selection.source, manifest.sampleRate == 16_000,
               manifest.sourceRanges.count == 1, let range = manifest.sourceRanges.first,
               range.batchStartSample == 0, range.source.isValid,
-              range.source.sampleCount == manifest.frameCount else { throw MarkerAudioMediaError.unavailable }
+              range.source.sampleCount == manifest.frameCount, try await isCurrent(manifest) else { throw MarkerAudioMediaError.unavailable }
         let value = try await read(manifest)
-        guard try await isCurrent() else { throw MarkerAudioMediaError.unavailable }
+        guard try await isCurrent(manifest) else { throw MarkerAudioMediaError.unavailable }
         try Task.checkCancellation()
         return value
     }

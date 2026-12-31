@@ -93,6 +93,9 @@ public enum TranscriptPreparation {
 
     private static func checkedWordingLabel(_ row: AudioTranscription, revision: AudioTranscriptRevision?) -> String? {
         if row.qualityFlags == AudioPreparationMetadata.verifiedBlank { return "Verified blank" }
+        if revision?.stage == .resolved, AudioPreparationMetadata.isLocalConfirmedWording(row.qualityFlags) {
+            return "Wording you confirmed"
+        }
         guard let revision, let qualityFlags = row.qualityFlags else { return nil }
         if qualityFlags == AudioPreparationMetadata.windowedExcerpt {
             return row.transcriptStatus == "needs_repair" ? "Draft excerpt · full transcript being checked" : "Draft excerpt · full transcript pending"
@@ -164,7 +167,8 @@ extension TranscriptPreparation {
             let checked = pass >= 2 || kept
             // The same receipt is appended to the original input when a
             // comparison keeps pass one, or a contextual read keeps pass two.
-            let contextual = pass == 3 || (pass == 2 && kept) ||
+            let contextual = (pass == 3 && !AudioPreparationMetadata.isLocalConfirmedWording(row.qualityFlags)) ||
+                (pass == 2 && kept) ||
                 (pass == 1 && checked && flags.contains(Substring(AudioPreparationMetadata.contextReview)))
             let requested = pass == 1 && kept && flags.contains(Substring(AudioPreparationMetadata.contextRequested))
             let key = Recording(source: row.source, path: Data(path.utf8))

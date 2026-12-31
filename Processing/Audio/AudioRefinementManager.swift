@@ -659,7 +659,8 @@ enum AudioRefinementBatchResult {
     case keptExisting(reason: String, contextSnapshot: AudioTranscriptionQueries.RefinementContext? = nil,
                       legacyFence: NativeMutationFence? = nil,
                       timing: ExcerptReadingAgreement.PartialTiming? = nil,
-                      checkedHint: AudioTranscriptionQueries.CheckedHint? = nil)
+                      checkedHint: AudioTranscriptionQueries.CheckedHint? = nil,
+                      proposal: LocalWordingProposals.Offer? = nil)
     case failed(phase: AudioRefinementPhase, reason: String)
 
     /// fileExists alone cannot distinguish a missing file from denied access.
@@ -700,7 +701,7 @@ enum AudioRefinementBatchResult {
             return "phase=commit outcome=committed sentences=\(count)"
         case .skipped(let reason):
             return "phase=quality reason=\(reason) outcome=skipped"
-        case .keptExisting(let reason, _, _, _, _):
+        case .keptExisting(let reason, _, _, _, _, _):
             return "phase=quality reason=\(reason) outcome=kept_existing"
         case .failed(let phase, let reason):
             return "phase=\(phase.rawValue) reason=\(reason) outcome=failed"
@@ -1087,7 +1088,7 @@ public actor AudioRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting(let reason, _, let legacyFence, let timing, let checkedHint):
+                case .keptExisting(let reason, _, let legacyFence, let timing, let checkedHint, let proposal):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
@@ -1097,6 +1098,7 @@ public actor AudioRefinementManager {
                                 mediaIsCurrent() && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
                             })
                         if committed, let timing { mediaReader?.agreement?.didRetain(timing) }
+                        if committed, let proposal { mediaReader?.agreement?.proposals.didRetain(proposal) }
                     } catch {
                         if !BackgroundProcessingContext.isCancelled, !(error is CancellationError),
                            AutomaticRefinementProgression.deferralReason(error) == nil {
@@ -1277,15 +1279,19 @@ public actor AudioRefinementManager {
         }
         guard quality.accept else {
             var hint: AudioTranscriptionQueries.CheckedHint?
+            var proposal: LocalWordingProposals.Offer?
             if scoped, !manual, decision.status == .transcribed, decision.qualityFlags.isEmpty,
-               decision.audioVariant == .raw, decision.attempts == 1, privacyFence != nil, let originalManifest,
+               decision.audioVariant == .raw, decision.attempts == 1, let privacyFence, let originalManifest,
                let id = recording.retainedWindowedExcerptID,
                let bounds = transcriptionQueries.excerptWindows(rowID: id, manifest: originalManifest, saved: saved) {
+                proposal = mediaReader?.agreement?.proposals.prepare(rowID: id, start: recording.startTime,
+                    saved: saved, manifest: originalManifest, version: fileVersion, privacy: privacyFence,
+                    reading: transcription, windows: bounds, agreement: mediaReader?.agreement)
                 hint = .init(manifest: originalManifest, runs: CheckedContextWords.runs(saved: saved,
                     windows: bounds, reading: transcription, frameCount: originalManifest.frameCount))
             }
             return .keptExisting(reason: "revision_quality", legacyFence: legacyFence, timing: partialTiming,
-                                 checkedHint: hint)
+                                 checkedHint: hint, proposal: proposal)
         }
         if scoped, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)

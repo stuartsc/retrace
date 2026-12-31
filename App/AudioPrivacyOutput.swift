@@ -6,6 +6,7 @@ import Shared
 /// privacy click revokes existing references and rejects fresh ones until the durable fence exists.
 final class AudioPrivacyOutput: @unchecked Sendable {
     let readingAgreement = ExcerptReadingAgreement()
+    let wordingSessions = LocalWordingSessions()
     private let lock = NSLock()
     private var current: NativeMutationFence? = NativeMutationFence()
 

@@ -664,14 +664,7 @@ extension ContextDatabase {
         guard !requests.isEmpty else { return [:] }
         guard requests.count <= 512 else { throw ContextStoreError.invalidInput }
         let grouped = Dictionary(grouping: requests, by: \.path)
-        let paths = grouped.keys.sorted()
-        let parameters = Array(repeating: "?", count: paths.count).joined(separator: ",")
-        let manifests = try readMany(AudioMediaManifest.self, sql: """
-            SELECT json_remove(CAST(payload AS TEXT),'$.privacySampleMap','$.originalZeroCoverage')
-            FROM audio_media_manifests WHERE relative_path IN (\(parameters))
-            AND relative_path = json_extract(CAST(payload AS TEXT),'$.relativePath')
-            AND json_array_length(CAST(payload AS TEXT),'$.sourceRanges')=1
-            """, bindings: paths.map(Binding.text))
+        let manifests = try conversationClockManifests(grouped.keys.sorted())
         var result = [Int64: ConversationAudioAnchor]()
         for manifest in manifests {
             guard manifest.nativeStoreID == nativeStoreID, manifest.sourceRanges.count == 1,
@@ -683,6 +676,22 @@ extension ContextDatabase {
             }
         }
         return result
+    }
+
+    /// Clock and media identity only. Batch a page in one indexed read. The stripped
+    /// fields mean these manifests cannot be used for playback or deletion.
+    package func conversationClockManifests(_ paths: [String]) throws -> [AudioMediaManifest] {
+        try requireInitialized()
+        guard !paths.isEmpty else { return [] }
+        guard paths.count <= 512, paths.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1024 && !$0.utf8.contains(0) })
+        else { throw ContextStoreError.invalidInput }
+        let parameters = Array(repeating: "?", count: paths.count).joined(separator: ",")
+        return try readMany(AudioMediaManifest.self, sql: """
+            SELECT json_remove(CAST(payload AS TEXT),'$.privacySampleMap','$.originalZeroCoverage')
+            FROM audio_media_manifests WHERE relative_path IN (\(parameters))
+            AND relative_path = json_extract(CAST(payload AS TEXT),'$.relativePath')
+            AND json_array_length(CAST(payload AS TEXT),'$.sourceRanges')=1
+            """, bindings: paths.map(Binding.text))
     }
 
     public func audioManifests(intersecting anchor: SpokenMarkerAnchor, limit: Int) throws -> [AudioMediaManifest] {

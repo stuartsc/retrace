@@ -50,6 +50,7 @@ public actor ServiceContainer {
     private var markerAudioMedia: MarkerAudioMediaService?
     private var markerAudioPlayback: MarkerAudioPlayback?
     private var companionTurnPlaybackOwner: CompanionTurnPlayback?
+    private var audioObservation: Task<Void, Error>?
     private var companionOwner: CompanionController?
     private var companionSettingsOwner: CompanionSettingsService?
     private var sourceConfigurationOwner: SourceConfigurationService?
@@ -1048,6 +1049,22 @@ public actor ServiceContainer {
         return try await reader.verifiedBytes(for: manifest, recordMetrics: false)
     }
 
+    /// Local playback and corrections can open before the companion service. Install
+    /// one relay per connection even if both readers initialise at the same time.
+    func observeNativeAudio() async throws {
+        guard !markerAccessClosed, !liveAudioContextClosing else { throw CancellationError() }
+        if let audioObservation { return try await audioObservation.value }
+        let sessions = audioPrivacyOutput.wordingSessions
+        let task = Task { [database, ftsEngine] in
+            try await database.setSourceMutationObserver { [weak sessions] in sessions?.sourceChanged($0) }
+            try await ftsEngine.setSourceMutationObserver { [weak sessions] in sessions?.sourceChanged($0) }
+        }
+        audioObservation = task
+        do { try await task.value }
+        catch { audioObservation = nil; throw error }
+        guard !markerAccessClosed, !liveAudioContextClosing else { throw CancellationError() }
+    }
+
     func localReviewAuthority() -> LocalReviewAuthority? {
         guard !liveAudioContextClosing, !markerAccessClosed else { return nil }
         return companionOwner?.localReviewAuthority
@@ -1396,8 +1413,8 @@ public actor ServiceContainer {
         let settings = CompanionSettingsService(controller: owner, nativeStoreID: nativeID)
         // Writer callbacks only revoke a cheap transmission epoch. They never perform a read,
         // enqueue inference, or enter an App actor while SQLite owns its connection mutex.
-        try await database.setSourceMutationObserver { [weak owner] change in owner?.sourceChanged(change) }
-        try await ftsEngine.setSourceMutationObserver { [weak owner] change in owner?.sourceChanged(change) }
+        try await observeNativeAudio()
+        audioPrivacyOutput.wordingSessions.attach(owner)
         let installed = await audioProcessing.setCommittedBatchHandler { receipt in
             guard receipt.source.isNativeCaptureTrack else { return }
             // The durable enrollment/candidate ledger owns delivery. This callback

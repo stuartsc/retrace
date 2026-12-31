@@ -163,6 +163,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
         let created, start, end: Date
         let file, batch: String?
         let pass: Int
+        let confirmedWordingOriginalID: Int64?
         let anchor: ConversationAudioAnchor?
         let passageID: String?
 
@@ -170,6 +171,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
             id = row.id; source = row.source; session = row.sessionID
             created = row.createdAt; start = row.startTime; end = row.endTime
             file = row.audioPath; batch = row.batchAudioPath; pass = row.transcriptionPass
+            confirmedWordingOriginalID = AudioPreparationMetadata.localConfirmedWordingOriginalID(row.qualityFlags)
             self.anchor = anchor; self.passageID = passageID
         }
 
@@ -179,10 +181,27 @@ final class LiveContextWorkspaceModel: ObservableObject {
         }
 
         func isSuccessor(_ row: AudioTranscription, _ current: ConversationAudioAnchor?) -> Bool {
-            guard let anchor, let current, row.source == source, row.transcriptionPass >= pass else { return false }
+            guard let anchor, let current, row.source == source else { return false }
             let lhs = anchor.identity, rhs = current.identity
             guard RecordingClock(anchor) == RecordingClock(current),
                   PreparedTranscriptProjection.sameClockOrigin(lhs.approximateOrigin, rhs.approximateOrigin) else { return false }
+            let nextOriginalID = AudioPreparationMetadata.localConfirmedWordingOriginalID(row.qualityFlags)
+            if confirmedWordingOriginalID != nil || nextOriginalID != nil {
+                // An explicit approval can replace its own draft, and only Undo can
+                // move that slot back. Both rows must have the same registered recording.
+                guard let file, row.audioPath?.utf8.elementsEqual(file.utf8) == true,
+                      row.startTime == start, row.endTime == end, row.sessionID == session else { return false }
+                let whole = lhs.startSample..<(lhs.startSample + lhs.sampleCount)
+                if let confirmedWordingOriginalID {
+                    return nextOriginalID == nil && row.id == confirmedWordingOriginalID && pass == 3 &&
+                        row.transcriptionPass == 1 && row.batchAudioPath == nil && batch == file &&
+                        AudioPreparationMetadata.isReviewedWindowedExcerpt(row.qualityFlags) &&
+                        anchor.samples == whole && anchor.recognisedRanges.isEmpty
+                }
+                return nextOriginalID == id && pass == 1 && row.transcriptionPass == 3 &&
+                    batch == nil && row.batchAudioPath == file && current.samples == whole && current.recognisedRanges.isEmpty
+            }
+            guard row.transcriptionPass >= pass else { return false }
             if anchor.samples == current.samples { return true }
             // A provisional excerpt can acquire the full original's words. Only
             // the same canonical original and its complete bounds own the slot.

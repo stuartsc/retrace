@@ -43,6 +43,8 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
 
     typealias Spelling = AudioTranscriptionQueries.SpellingReview
 
+    /// Separate, expiring listener choices. Never feed these back into corroboration.
+    package let proposals: LocalWordingProposals
     private let lock = NSLock()
     private let key = SymmetricKey(size: .bits256)
     private let now: @Sendable () -> ContinuousClock.Instant
@@ -50,10 +52,12 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
 
     public init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.now = now
+        proposals = LocalWordingProposals(now: now)
     }
 
     public func clear() {
         lock.withLock { recent.removeAll() }
+        proposals.clear()
     }
 
     private func fingerprint(saved: String, full: String, spelling: Bool = false) -> HashedAuthenticationCode<SHA256>? {
@@ -138,6 +142,18 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
               let fingerprint = fingerprint(saved: saved, full: reading.text, spelling: spelling),
               (spelling ? prior.spelling : prior.fingerprint) == fingerprint else { return nil }
         return prior
+    }
+
+    /// Require the independent full-file reading, original grant and per-word
+    /// excerpt windows before offering a choice spanning different segmentations.
+    func anchoredChoice(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
+                        privacy: NativeMutationFence, reading: DetailedTranscriptionResult,
+                        windows: [Range<Int64>]) -> String? {
+        guard let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
+                                      privacyFence: privacy, reading: reading),
+              prior.windows == windows else { return nil }
+        return TranscriptRevisionQuality.anchoredListenerChoice(saved: saved, reading: reading,
+                                                               windows: windows, frameCount: manifest.frameCount)
     }
 
     /// A protected revision must carry the specific evidence it used through the writer wait.

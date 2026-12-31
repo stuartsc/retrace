@@ -2051,6 +2051,252 @@ final class WindowedExcerptAudioTests: XCTestCase {
         try await services.shutdown()
     }
 
+    func testHeldLocalWordingApprovalAndUndoPreserveTheVerifiedRecoveryRecording() async throws {
+        let completeReading = "On Thursday the Courier counted 12 green folders before returning to the railway station."
+        let completeTiming = completeReading.split(separator: " ").indices.map { index in
+            let start = Double(index) * 0.35
+            return start..<(start + 0.2)
+        }
+        try await verifyHeldLocalWording(
+            fragments: [(0..<32_000, "On Thursday the Cure accounted 12"),
+                        (32_000..<64_000, "green folders before returning to the"),
+                        (64_000..<96_000, "railway. station.")],
+            smallReading: "The folders were green.",
+            turbo: QualityFixtureModel(text: completeReading, response: .timed, architecture: .largeV3Turbo,
+                timing: completeTiming, weakWordIndex: 3) {},
+            proposed: completeReading, savedWord: "accounted", proposedWord: "Courier")
+
+        let differentlySegmentedReading = "They changed course at first. They moved the small carbon across the quiet room."
+        let partialTiming = differentlySegmentedReading.split(separator: " ").indices.map { index in
+            let start = Double(index) * 0.375
+            return start..<(start + 0.25)
+        }
+        // Only the opening is missing a timestamp. The entire final sentence fits in the 4.25-second window.
+        try await verifyHeldLocalWording(
+            fragments: [(0..<28_000, "A different start..."),
+                        (28_000..<96_000, "They moved the small carton across the quiet room.")],
+            smallReading: differentlySegmentedReading,
+            turbo: QualityFixtureModel(text: differentlySegmentedReading, response: .timed, architecture: .largeV3Turbo,
+                timing: partialTiming, untimedWordIndex: 1, timedWordConfidence: 0.99) {},
+            proposed: "A different start... They moved the small carbon across the quiet room.",
+            savedWord: "carton", proposedWord: "carbon")
+    }
+
+    private func verifyHeldLocalWording(fragments: [(samples: Range<Int64>, text: String)], smallReading: String,
+                                        turbo: QualityFixtureModel, proposed: String,
+                                        savedWord: String, proposedWord: String) async throws {
+        let root = try temporaryRoot()
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let services = try await recoveryServices(root)
+        addTeardownBlock { try await services.shutdown() }
+        let coordinator = AppCoordinator(services: services)
+        let database = await services.database
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection), conversationLineage: services.conversationLineage)
+        let markers = try await services.timelineMarkers()
+        let media = try await services.registeredAudioReader()
+
+        let (draft, pcm) = try await makeLocalWordingRecording(services: services, queries: queries, media: media,
+            root: root, fragments: fragments, smallReading: smallReading, savedWord: savedWord)
+        let path = try XCTUnwrap(draft.audioPath)
+        XCTAssertTrue(AudioRecoveryPath.isRecording(path))
+        let registration = try await markers.audioManifest(relativePath: path, recordMetrics: false)
+        let manifest = try XCTUnwrap(registration)
+        let originalBytes = try Data(contentsOf: root.appendingPathComponent(path))
+        let beforeReview = try await coordinator.localWordingReview(for: draft)
+        XCTAssertNil(beforeReview)
+        let beforeRefinementSearch = try await queries.searchTranscriptions(query: proposedWord)
+        XCTAssertTrue(beforeRefinementSearch.isEmpty)
+
+        let privacy = services.audioPrivacyOutput
+        let refinementMedia = AudioRefinementMediaReader(agreement: privacy.readingAgreement,
+            privacyPermit: { try privacy.permit() }) { path, source in
+                guard let manifest = try await markers.audioManifest(relativePath: path, recordMetrics: false),
+                      try await queries.recoveryReviewMediaMatches(manifest) else { throw MarkerAudioMediaError.invalidMedia }
+                let bytes = try await ServiceContainer.verifiedReviewBytes(for: manifest, source: source, reader: media)
+                return (manifest, bytes)
+            }
+        let refinement = AudioRefinementManager(transcriptionService: turbo, transcriptionQueries: queries,
+            audioWriter: AudioSegmentWriter(storageRoot: root), storageRoot: root, mediaReader: refinementMedia,
+            automaticReader: { try await services.getAutomaticRefinementSelectionReader() })
+        let stats = await refinement.processAllPendingRefinements(maxBatches: 1,
+            recentSince: draft.startTime.addingTimeInterval(-1))
+        XCTAssertEqual(stats.attemptedCount, 1)
+        XCTAssertEqual(stats.keptCount, 1)
+        XCTAssertEqual(stats.refinedCount, 0)
+        let input = await turbo.inputs
+        XCTAssertEqual(input, [pcm])
+
+        let visible = try await queries.getContextEntry(id: draft.id)
+        let original = try XCTUnwrap(visible)
+        XCTAssertEqual(original.text, draft.text)
+        XCTAssertEqual(original.transcriptionPass, 1)
+        let heldSearch = try await queries.searchTranscriptions(query: proposedWord)
+        XCTAssertTrue(heldSearch.isEmpty)
+        XCTAssertTrue(LocalWordingReviewService.eligible(original))
+        let expectedWindows = fragments.flatMap { fragment in
+            Array(repeating: fragment.samples, count: fragment.text.split(whereSeparator: \.isWhitespace).count)
+        }
+        XCTAssertEqual(queries.excerptWindows(rowID: original.id, manifest: manifest, saved: original.text), expectedWindows)
+        let proposal = try privacy.readingAgreement.proposals.lookup(rowID: original.id, start: original.startTime,
+            saved: original.text, manifest: manifest, privacy: privacy.permit())
+        XCTAssertEqual(proposal?.proposed, proposed)
+        let verifiedRawAnchor = try await queries.localWordingAnchor(original, manifest: manifest)
+        XCTAssertNotNil(verifiedRawAnchor)
+        let comparison = try await coordinator.localWordingReview(for: original)
+        let held = try XCTUnwrap(comparison)
+        XCTAssertEqual(held.recording, original)
+        XCTAssertEqual(held.original, original.text)
+        XCTAssertEqual(held.proposed, proposed)
+        XCTAssertFalse(held.isConfirmed)
+        let forged = AudioTranscription(id: original.id, sessionID: nil, text: proposed,
+            startTime: original.startTime, endTime: original.endTime, source: original.source, confidence: nil,
+            createdAt: original.createdAt, audioPath: path, transcriptStatus: original.transcriptStatus,
+            qualityFlags: original.qualityFlags)
+        do {
+            _ = try await coordinator.localWordingReview(for: forged)
+            XCTFail("A fabricated recording snapshot cannot disclose the held wording")
+        } catch MarkerAudioMediaError.unavailable {}
+        let originalSelection = try XCTUnwrap(WindowedExcerptAudioSelection(held.recording))
+        let heldPlayback = try await coordinator.verifiedWindowedExcerptAudio(originalSelection)
+        XCTAssertEqual(heldPlayback, originalBytes)
+        XCTAssertEqual(try AudioFileDecoder.decodeRecoveryPCM(heldPlayback, expectedFrames: manifest.frameCount).data, pcm)
+
+        let commits = OSAllocatedUnfairLock(initialState: [Bool]())
+        let observer = NotificationCenter.default.addObserver(forName: .retraceAudioTextCommitted, object: nil, queue: nil) { _ in
+            commits.withLock { $0.append(Thread.isMainThread) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let fabricated = LocalWordingReview(id: held.id, recording: original, original: original.text,
+            proposed: "Fabricated wording", isConfirmed: false, current: { true })
+        let editor = NativeMutationFence()
+        do {
+            _ = try await coordinator.changeLocalWording(fabricated, editorFence: editor)
+            XCTFail("Display fields cannot authorise a local wording write")
+        } catch is CancellationError {}
+        XCTAssertTrue(commits.withLock { $0.isEmpty })
+
+        let approval = try await coordinator.changeLocalWording(held, editorFence: editor)
+        let confirmed = try XCTUnwrap(approval)
+        XCTAssertTrue(confirmed.isConfirmed)
+        XCTAssertEqual(confirmed.original, original.text)
+        XCTAssertEqual(confirmed.proposed, proposed)
+        XCTAssertTrue(confirmed.recording.text.utf8.elementsEqual(proposed.utf8))
+        XCTAssertEqual(confirmed.recording.audioPath, path)
+        let approvedSearch = try await queries.searchTranscriptions(query: proposedWord)
+        XCTAssertEqual(approvedSearch.map(\.id), [confirmed.recording.id])
+        let (approvedStore, approvedAnchors) = try await coordinator.conversationAudioSources(for: [confirmed.recording])
+        XCTAssertEqual(approvedStore, manifest.nativeStoreID)
+        XCTAssertEqual(approvedAnchors[confirmed.recording.id]?.samples, 0..<manifest.frameCount)
+        XCTAssertEqual(approvedAnchors[confirmed.recording.id]?.recognisedRanges, [])
+        let approvedSelection = try XCTUnwrap(WindowedExcerptAudioSelection(confirmed.recording))
+        let approvedPlayback = try await coordinator.verifiedWindowedExcerptAudio(approvedSelection)
+        XCTAssertEqual(approvedPlayback, originalBytes)
+        XCTAssertFalse(held.isCurrent)
+        do {
+            _ = try await coordinator.localWordingReview(for: original)
+            XCTFail("An out-of-date recording selection cannot disclose wording")
+        } catch MarkerAudioMediaError.unavailable {}
+        do {
+            _ = try await coordinator.changeLocalWording(held, editorFence: editor)
+            XCTFail("A consumed comparison cannot approve twice")
+        } catch is CancellationError {}
+        XCTAssertEqual(commits.withLock { $0 }, [true])
+
+        XCTAssertTrue(confirmed.isCurrent, "Stale reads of the original must not invalidate Undo")
+        let undone = try await coordinator.changeLocalWording(confirmed, editorFence: editor)
+        XCTAssertNil(undone)
+        XCTAssertFalse(confirmed.isCurrent)
+        do {
+            _ = try await coordinator.changeLocalWording(confirmed, editorFence: editor)
+            XCTFail("A consumed comparison cannot undo twice")
+        } catch is CancellationError {}
+        XCTAssertEqual(commits.withLock { $0 }, [true, true])
+        let restored = try await queries.getContextEntry(id: original.id)
+        let removed = try await queries.getContextEntry(id: confirmed.recording.id)
+        XCTAssertEqual(restored, original)
+        XCTAssertNil(removed)
+        let restoredSearch = try await queries.searchTranscriptions(query: savedWord)
+        let undoneSearch = try await queries.searchTranscriptions(query: proposedWord)
+        XCTAssertEqual(restoredSearch.map(\.id), [original.id])
+        XCTAssertTrue(undoneSearch.isEmpty)
+        let restoredPlayback = try await coordinator.verifiedWindowedExcerptAudio(originalSelection)
+        XCTAssertEqual(restoredPlayback, originalBytes)
+        let previousOffer = try await coordinator.localWordingReview(for: original)
+        XCTAssertNil(previousOffer)
+    }
+
+    private func makeLocalWordingRecording(services: ServiceContainer, queries: AudioTranscriptionQueries,
+                                           media: MarkerAudioMediaService, root: URL,
+                                           fragments: [(samples: Range<Int64>, text: String)], smallReading: String,
+                                           savedWord: String) async throws -> (AudioTranscription, Data) {
+        let database = await services.database
+        let storeID = try await database.activityStoreID()
+        let writer = AudioSegmentWriter(storageRoot: root)
+        await writer.simulateUnsupportedAACForTesting()
+        let released = expectation(description: "The local first-pass worker kept the original words")
+        let governor = LimitedQualityPermits(released: released)
+        let capture = AudioProcessingManager(transcriptionService: MockTranscriptionService(), transcriptionQueries: queries,
+            audioWriter: writer, governor: governor, config: .init(maxBufferDuration: 6))
+        let installed = await capture.setPersistedBatchRegistration { receipt in
+            let manifest = try await media.register(receipt)
+            if !receipt.sourceMappingIncomplete {
+                services.conversationLineage.register(manifest, rawID: receipt.rawBatchID)
+            }
+            return manifest
+        }
+        XCTAssertTrue(installed)
+
+        let preview = WindowedRecordingExcerpts(storeID: storeID)
+        let windowsInstalled = await capture.setWindowedExcerptProvider { preview.take(for: $0, originalPCM: $1) }
+        XCTAssertTrue(windowsInstalled)
+        let origin = Date().addingTimeInterval(-10)
+        let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 96_000, sampleRate: 16_000, approximateOrigin: origin)
+        let samples = (0..<96_000).map { Int16(truncatingIfNeeded: $0 * 591) }
+        let pcm = samples.withUnsafeBytes { Data($0) }
+        let lane = NativeMutationFence()
+        for (bounds, fragment) in fragments {
+            let bytes = Int(bounds.lowerBound) * 2..<Int(bounds.upperBound) * 2
+            let complete = try XCTUnwrap(preview.submit(identity: identity, samples: bounds, pcm: Data(pcm[bytes]),
+                source: .microphone, lane: lane, output: nil))
+            complete(.init(source: identity, startSample: bounds.lowerBound, endSample: bounds.upperBound,
+                text: fragment, tokens: [], isFinal: false))
+        }
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        input.continuation.yield(CapturedAudio(timestamp: origin, audioData: pcm, duration: 6, source: .microphone,
+                                               sampleIdentity: identity))
+        input.continuation.finish()
+        await capture.startProcessing(audioStream: input.stream)
+
+        // Start the quality worker after capture has joined the saved draft. An idle queue
+        // can legitimately acquire and release the single test permit before any audio arrives.
+        let queued = try await queries.getOldestUntranscribedBatch()
+        let pending = try XCTUnwrap(queued)
+        let savedText = fragments.map(\.text).joined(separator: " ")
+        XCTAssertEqual(pending.windowedExcerpt?.text, savedText)
+        let small = QualityFixtureModel(text: smallReading, architecture: .small) {}
+        let processing = AudioProcessingManager(transcriptionService: small, transcriptionQueries: queries,
+            audioWriter: writer, governor: governor)
+        await processing.setWindowedQualityReader(services.windowedQualityReader())
+        await processing.setStandaloneExcerptReviewAvailability { _ in .ready }
+        let idle = AsyncStream<CapturedAudio>.makeStream()
+        let worker = Task { await processing.startProcessing(audioStream: idle.stream) }
+        await fulfillment(of: [released], timeout: 5)
+        idle.continuation.finish()
+        await worker.value
+
+        let checkedPCM = await small.inputs
+        XCTAssertEqual(checkedPCM, [pcm])
+        let saved = try await queries.searchTranscriptions(query: savedWord)
+        let draft = try XCTUnwrap(saved.first)
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertEqual(draft.text, savedText)
+        XCTAssertEqual(draft.transcriptStatus, "needs_review")
+        XCTAssertEqual(draft.qualityFlags, AudioPreparationMetadata.reviewedWindowedExcerpt)
+        return (draft, pcm)
+    }
+
     func testManualAndAutomaticFirstPassVerifyALACPrivacySurvivorAndSavePlayableSentence() async throws {
         for route in Route.allCases {
             let root = try temporaryRoot()
@@ -2573,12 +2819,14 @@ private actor QualityFixtureModel: TranscriptionProtocol {
     let uncertainPrefix: Int
     let untimedWordIndex: Int?
     let weakWordIndex: Int?
+    let timedWordConfidence: Double
     private var text: String
     let onFirst: @Sendable () async -> Void
     private(set) var inputs: [Data] = []
     init(text: String = "We confirm the approved delivery for tomorrow.", response: Response = .untimed,
          architecture: WhisperModelArchitecture? = nil, timing: [Range<Double>]? = nil, expectedPrompt: String? = nil,
          uncertainPrefix: Int = 0, untimedWordIndex: Int? = nil, weakWordIndex: Int? = nil,
+         timedWordConfidence: Double = 0.97,
          onFirst: @escaping @Sendable () async -> Void) {
         self.response = response
         self.architecture = architecture
@@ -2587,6 +2835,7 @@ private actor QualityFixtureModel: TranscriptionProtocol {
         self.uncertainPrefix = uncertainPrefix
         self.untimedWordIndex = untimedWordIndex
         self.weakWordIndex = weakWordIndex
+        self.timedWordConfidence = timedWordConfidence
         self.text = text
         self.onFirst = onFirst
     }
@@ -2607,7 +2856,7 @@ private actor QualityFixtureModel: TranscriptionProtocol {
                 guard index != untimedWordIndex else { return nil }
                 let start = Double(index) * 0.2
                 let range = timing?[index] ?? start..<(start + 0.18)
-                let confidence = index == weakWordIndex ? 0.88 : (index < uncertainPrefix ? 0.69 : 0.97)
+                let confidence = index == weakWordIndex ? 0.88 : (index < uncertainPrefix ? 0.69 : timedWordConfidence)
                 return TranscriptionWord(word: String(word), start: range.lowerBound,
                                          end: range.upperBound, confidence: confidence)
             }

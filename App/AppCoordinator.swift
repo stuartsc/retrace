@@ -647,6 +647,42 @@ public actor AppCoordinator {
             markers: services.timelineMarkers(), media: services.registeredAudioReader(), privacy: privacy)
     }
 
+    package func prepareNativeAudioObservation() async throws {
+        guard !commandAccessClosed else { throw CancellationError() }
+        try await services.observeNativeAudio()
+    }
+
+    package nonisolated func observeAudioChange(_ listener: @escaping @Sendable (NativeSourceMutation) -> Void) -> UUID {
+        services.audioPrivacyOutput.wordingSessions.observe(listener)
+    }
+
+    package nonisolated func removeAudioObservation(_ id: UUID) {
+        services.audioPrivacyOutput.wordingSessions.remove(id)
+    }
+
+    private func localWordingService() async throws -> LocalWordingReviewService {
+        try await prepareNativeAudioObservation()
+        guard !commandAccessClosed, let connection = await services.database.getConnection() else {
+            throw MarkerAudioMediaError.unavailable
+        }
+        let queries = AudioTranscriptionQueries(db: connection, conversationLineage: services.conversationLineage)
+        let service = try await LocalWordingReviewService(storeID: services.database.activityStoreID(),
+            root: getAudioStorageDirectory(), queries: queries, markers: services.timelineMarkers(),
+            media: services.registeredAudioReader(), output: services.audioPrivacyOutput)
+        guard !commandAccessClosed else { throw CancellationError() }
+        return service
+    }
+
+    public func localWordingReview(for recording: AudioTranscription) async throws -> LocalWordingReview? {
+        guard LocalWordingReviewService.eligible(recording) else { return nil }
+        return try await localWordingService().read(recording)
+    }
+
+    public func changeLocalWording(_ review: LocalWordingReview,
+                                   editorFence: NativeMutationFence) async throws -> LocalWordingReview? {
+        try await localWordingService().change(review, editorFence: editorFence)
+    }
+
     public func verifiedWindowedExcerptAudio(_ selection: WindowedExcerptAudioSelection) async throws -> Data {
         guard !commandAccessClosed, let queries = await getAudioTranscriptionQueries() else {
             throw MarkerAudioMediaError.unavailable
@@ -1052,6 +1088,21 @@ public actor AppCoordinator {
             if let markers = try? await timelineMarkers(),
                let restored = try? await markers.conversationRecordingAnchors(requests) {
                 anchors.merge(restored.filter { $0.value.storeID == store }) { current, _ in current }
+            }
+        }
+        // The usual clock lookup already covers ordinary historical AAC drafts.
+        // Get only missing verified anchors, with one bounded marker read per page.
+        let unresolved = rows.prefix(512).filter { anchors[$0.id] == nil && LocalWordingReviewService.eligible($0) }
+        if !unresolved.isEmpty, let queries = await getAudioTranscriptionQueries(),
+           let markers = try? await services.timelineMarkers() {
+            let paths = Set(unresolved.compactMap(\.audioPath))
+            let clocks = (try? await markers.conversationClocks(paths.sorted())) ?? []
+            let grouped = Dictionary(grouping: clocks, by: \.relativePath)
+            for row in unresolved {
+                try fence.withJoinedAdmission {}
+                guard let path = row.audioPath, let records = grouped[path], records.count == 1,
+                      let manifest = records.first, manifest.nativeStoreID == store else { continue }
+                anchors[row.id] = try? await queries.localWordingAnchor(row, manifest: manifest)
             }
         }
         guard !commandAccessClosed else { throw RetraceCommandError.unavailable }

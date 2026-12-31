@@ -141,7 +141,7 @@ final class CompanionWorkspaceModelTests: XCTestCase {
 
     func testPrivacyRevocationPreventsPublicationOfAnInFlightProposal() async throws {
         let hold = CompanionEditorReadHold()
-        let entered = expectation(description: "The proposal read has reached the App completion boundary")
+        let entered = XCTestExpectation(description: "The proposal read has reached the App completion boundary")
         let fixture = try await Fixture.make(metric: { action, _ in
             if action == "operation" { await hold.pauseFirst { entered.fulfill() } }
         })
@@ -257,27 +257,40 @@ final class CompanionWorkspaceModelTests: XCTestCase {
             let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { native })
             let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { native })
             let time = Date(timeIntervalSince1970: 1_800_000_000)
-            let end = time.addingTimeInterval(2)
+            // The pinned AAC contains 171,707 valid mono frames, excluding encoder priming and remainder.
+            let validFrames: Int64 = 171_707
+            let end = time.addingTimeInterval(Double(validFrames) / 16_000)
             let original = "Please do not approve the payment."
             let resultWords = suggested ?? original
-            let samples = (0..<32_000).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16_000) * 4_000) }
-            let recording = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(
-                audioData: samples.withUnsafeBytes { Data($0) }, timestamp: time, source: .microphone)
+            // The companion accepts AAC only. A runtime encode can return a local recovery WAV instead.
+            let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+            let bytes = try Data(contentsOf: project.appendingPathComponent(
+                "docs/fixtures/responsiveness/2026-09-28/authored-codec-output/existing-quality-based.m4a"))
+            guard CompanionWire.digest(bytes) == "56006cfef72a014ceaaf2753340e972291d43a2b62a37b15107dff0aeddf891c" else {
+                throw CompanionError.unsafeStorage
+            }
+            let relative = "audio/2027/01/15/batch_1800000000000_\(AudioSource.microphone.rawValue)_DD99_01234567.m4a"
+            let url = root.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try bytes.write(to: url, options: .withoutOverwriting)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
-                startSample: 0, sampleCount: 32_000, sampleRate: 16_000, approximateOrigin: time)
+                startSample: 0, sampleCount: validFrames, sampleRate: 16_000, approximateOrigin: time)
             let rowID = try await audio.insertTranscription(sessionID: nil, text: original, startTime: time,
                 endTime: end, source: .microphone, confidence: nil, words: [],
-                audioPath: recording.filePath, transcriptionPass: 1, batchAudioPath: recording.filePath)
-            let manifest = try await media.register(.init(rawBatchID: rowID, relativePath: recording.filePath,
-                fileURL: root.appendingPathComponent(recording.filePath), fileSize: recording.fileSize, frameCount: 32_000,
+                audioPath: relative, transcriptionPass: 1, batchAudioPath: relative)
+            let manifest = try await media.register(.init(rawBatchID: rowID, relativePath: relative,
+                fileURL: url, fileSize: Int64(bytes.count), frameCount: validFrames,
                 sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: time, endTimestamp: end,
                 sourceRanges: [.init(source: identity, batchStartSample: 0)]))
-            let rows = try await audio.getContextBatchEntries(batchAudioPath: recording.filePath)
+            let rows = try await audio.getContextBatchEntries(batchAudioPath: relative)
             let row = try XCTUnwrap(rows.first { $0.id == rowID })
             let request = CompanionJobRequest(sourceStoreID: native, observedAt: time,
                 speaker: .init(sourceIdentity: identity, firstPassText: original,
-                    media: [.init(sha256: manifest.sha256, byteCount: Int(recording.fileSize),
-                        mediaID: CompanionController.mediaID(manifest), offsetSamples: 0, countSamples: 32_000, sourceStartSample: 0)],
+                    media: [.init(sha256: manifest.sha256, byteCount: bytes.count,
+                        mediaID: CompanionController.mediaID(manifest), offsetSamples: 0, countSamples: validFrames, sourceStartSample: 0)],
                     firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native)))
             let requestData = try CompanionWire.encode(request)
             let jobID = CompanionWire.digest(requestData)
@@ -307,7 +320,10 @@ final class CompanionWorkspaceModelTests: XCTestCase {
                 try spool.publish(Data(CompanionWire.digest(resultData).utf8), to: spool.path("receipts", jobID, suffix: ".imported"))
             }
             let owner = CompanionController(storageRoot: companionRoot, nativeStoreID: native, databasePath: path,
-                adapter: adapter, recall: recall, markers: markers, verifiedBytes: { try await media.verifiedBytes(for: $0) },
+                adapter: adapter, recall: recall, markers: markers, verifiedBytes: { manifest in
+                    guard !manifest.hasRecoveryPCMOrigin else { throw CompanionError.unsafeStorage }
+                    return try await media.verifiedBytes(for: manifest)
+                },
                 policy: {}, metric: metric)
             let playback = CompanionTurnPlayback(controller: owner, media: media, gate: RetracePlaybackGate(), mutedForTesting: true)
             return .init(root: root, database: database, audio: audio, adapter: adapter, markers: markers,
