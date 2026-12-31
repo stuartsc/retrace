@@ -1,9 +1,7 @@
 import AppKit
-import AVFoundation
 import CryptoKit
 import Database
 import Shared
-import Storage
 import SwiftUI
 import XCTest
 @testable import Retrace
@@ -49,7 +47,7 @@ final class DashboardSavedRecordingsTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["RETRACE_TEST_NATIVE_AUDIO_VIEW"] == "1" else {
             throw XCTSkip("Set RETRACE_TEST_NATIVE_AUDIO_VIEW=1 in a session with native SwiftUI accessibility support")
         }
-        let fixture = try await makeRecording()
+        let fixture = try AuthoredLegacyAAC.make()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         let database = DatabaseManager(databasePath: ":memory:")
         try await database.initialize()
@@ -260,7 +258,7 @@ final class DashboardSavedRecordingsTests: XCTestCase {
     }
 
     func testRefreshReplacesPendingWithPreparedRowsAndDeletionStopsNativePlayback() async throws {
-        let fixture = try await makeRecording()
+        let fixture = try AuthoredLegacyAAC.make()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         let database = DatabaseManager(databasePath: ":memory:")
         try await database.initialize()
@@ -315,25 +313,6 @@ final class DashboardSavedRecordingsTests: XCTestCase {
             source: .microphone, audioPath: "audio/batch_\(Int(start.timeIntervalSince1970 * 1_000))_microphone_fixture.m4a", audioSize: 60_598)
     }
 
-    private func makeRecording() async throws -> (root: URL, path: String, size: Int64) {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("retrace-live-audio-\(UUID())")
-        if let fixturePath = ProcessInfo.processInfo.environment["RETRACE_AUDIO_VISIBILITY_FIXTURE_AAC"] {
-            let bytes = try Data(contentsOf: URL(fileURLWithPath: fixturePath))
-            let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-            guard hash == "12d984dc71bad6e5bacab2f8fceb4423911a46e7ae5a23c9c1c41c349f8830dd" else {
-                throw NSError(domain: "AuthoredAACFixtureHashMismatch", code: 1)
-            }
-            try FileManager.default.createDirectory(at: root.appendingPathComponent("audio"), withIntermediateDirectories: true)
-            let path = "audio/batch_1800000000000_microphone_authored.m4a"
-            try bytes.write(to: root.appendingPathComponent(path))
-            return (root, path, Int64(bytes.count))
-        }
-        let samples = (0..<48_000).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16_000) * 4_000) }
-        let result = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(
-            audioData: samples.withUnsafeBytes { Data($0) }, timestamp: base, source: .microphone)
-        return (root, result.filePath, result.fileSize)
-    }
-
     private func waitUntil(_ predicate: @MainActor () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
@@ -362,6 +341,34 @@ final class DashboardSavedRecordingsTests: XCTestCase {
     private static func accessibleText(_ element: NSObject) -> String {
         [NSAccessibility.Attribute.title, .description, .value]
             .compactMap { element.accessibilityAttributeValue($0) as? String }.joined(separator: " ")
+    }
+}
+
+enum AuthoredLegacyAAC {
+    static func make() throws -> (root: URL, path: String, size: Int64) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("retrace-live-audio-\(UUID())")
+        let url: URL
+        let expected: String
+        if let fixturePath = ProcessInfo.processInfo.environment["RETRACE_AUDIO_VISIBILITY_FIXTURE_AAC"] {
+            url = URL(fileURLWithPath: fixturePath)
+            expected = "12d984dc71bad6e5bacab2f8fceb4423911a46e7ae5a23c9c1c41c349f8830dd"
+        } else {
+            // Keep this fixture on the legacy URL playback path even on a Mac
+            // that falls back to protected WAVE when AAC encoding fails.
+            let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+            url = project.appendingPathComponent(
+                "docs/fixtures/responsiveness/2026-09-28/authored-codec-output/existing-quality-based.m4a")
+            expected = "56006cfef72a014ceaaf2753340e972291d43a2b62a37b15107dff0aeddf891c"
+        }
+        let bytes = try Data(contentsOf: url)
+        guard SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == expected else {
+            throw NSError(domain: "AuthoredAACFixtureHashMismatch", code: 1)
+        }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("audio"), withIntermediateDirectories: true)
+        let path = "audio/batch_1800000000000_microphone_authored.m4a"
+        try bytes.write(to: root.appendingPathComponent(path), options: .withoutOverwriting)
+        return (root, path, Int64(bytes.count))
     }
 }
 

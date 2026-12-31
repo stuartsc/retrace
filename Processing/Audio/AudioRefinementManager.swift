@@ -36,7 +36,7 @@ public struct AudioRefinementMediaReader: Sendable {
             return (audio, fence, nil)
         }
         guard manifest.relativePath == path, manifest.source == source, manifest.sampleRate == 16_000,
-              !AudioTranscriptionQueries.automaticRecoveryOnly || manifest.hasRecoveryPCMOrigin,
+              AudioTranscriptionQueries.permitsReviewMedia(manifest),
               SavedAACVersion(file) == version else {
             throw AudioRefinementMediaError.changed
         }
@@ -276,6 +276,16 @@ struct AutomaticRefinementProgression {
     mutating func selectForReview(inputPass: Int, scope: AudioTranscriptionQueries.AutomaticRefinementScope,
                                   freshOnly: Bool, requireNearbyContext: Bool,
                                   component: String, reader: AutomaticAudioReviewReader) async throws -> Candidate? {
+        if AudioTranscriptionQueries.earlierReview != nil {
+            // The earlier-recording probe owns its own cursors. Never displace
+            // an interrupted WAVE scan with an unrelated AAC row.
+            let paths = exclusions(at: .now)
+            let result = try await reader().selectAutomaticRefinement(inputPass: inputPass, scope: scope,
+                cursor: nil, excluding: paths, requireNearbyContext: requireNearbyContext)
+            guard case .candidate(let current) = result,
+                  current == AudioTranscriptionQueries.earlierReview?.candidate else { return nil }
+            return current
+        }
         // A cursor on the narrower queue can cross unexamined ordinary audio.
         // Discard it when the companion configuration changes or a manual
         // request temporarily opens the full set.
@@ -461,7 +471,7 @@ struct AutomaticRefinementProgression {
         // turn should see speech which became eligible behind it. Keep the
         // continuation for full screened pages and unsuccessful attempts.
         if !needsCooldown, oldestRecentCursor == candidate { checkOldestHead = true }
-        if moveCursor {
+        if moveCursor && AudioTranscriptionQueries.earlierReview == nil {
             if before != nil || cursor == nil { cursor = candidate; scanTurns += 1 }
             else { scanTurns = 0 }
         }

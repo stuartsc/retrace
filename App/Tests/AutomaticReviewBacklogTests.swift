@@ -1,6 +1,8 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Shared
+import SQLCipher
 import Storage
 import XCTest
 @testable import App
@@ -144,12 +146,372 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         XCTAssertEqual(after, recording)
     }
 
+    // Use an authored, pre-encoded mono batch in ownership tests so the
+    // reader, registration and review run even on a host with no AAC encoder.
+    // The packet table declares 171,707 valid frames after priming and padding.
+    private func fixedAAC(_ fixture: RecoveryReviewFixture, age: TimeInterval,
+                          text: String = AutomaticReviewBacklogTests.original) async throws -> PersistedAudioBatchReceipt {
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let input = project.appendingPathComponent(
+            "docs/fixtures/responsiveness/2026-09-28/authored-codec-output/existing-quality-based.m4a")
+        let bytes = try Data(contentsOf: input)
+        XCTAssertEqual(SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+                       "56006cfef72a014ceaaf2753340e972291d43a2b62a37b15107dff0aeddf891c")
+        let start = fixture.now.addingTimeInterval(-age)
+        let frames: Int64 = 171_707
+        let end = start.addingTimeInterval(Double(frames) / 16_000)
+        let path = "audio/2026/12/01/batch_\(Int64(start.timeIntervalSince1970 * 1000))_microphone_\(UUID()).m4a"
+        let file = fixture.root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: file, options: .withoutOverwriting)
+        let id = try await fixture.queries.insertRawBatch(startTime: start, endTime: end, source: .microphone,
+            audioPath: path, audioSize: Int64(bytes.count))
+        try await preserveReviewDraft(id: id, text: text, queries: fixture.queries, reader: fixture.reader)
+        return .init(rawBatchID: id, relativePath: path, fileURL: file, fileSize: Int64(bytes.count), frameCount: frames,
+            sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: start, endTimestamp: end, sourceRanges: [
+                .init(source: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+                    sampleCount: frames, sampleRate: 16_000, approximateOrigin: start), batchStartSample: 0)
+            ])
+    }
+
+    private func pairAgain(_ fixture: RecoveryReviewFixture) async throws -> LocalReviewAuthority {
+        try await fixture.owner.configure(.init(endpoint: URL(string: "http://127.0.0.1:9013/retrace-companion")!,
+            bearerToken: String(repeating: "x", count: 48)))
+        return try XCTUnwrap(fixture.owner.localReviewAuthority)
+    }
+
+    func testPairedReviewKeepsEarlierUnassignedAACLocalAndDoesNotTouchEnrolledAudio() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let prior = try await fixedAAC(fixture, age: 75)
+        let first = try await fixture.media.register(prior)
+        let authority = try await pairAgain(fixture)
+        let fresh = try await fixedAAC(fixture, age: 20, text: Self.olderDraft)
+        let second = try await fixture.media.register(fresh)
+        let unchanged = try await fixture.reader.getRetainedFirstPassEntry(id: fresh.rawBatchID)
+        let scan = try XCTUnwrap(authority.earlier)
+        let eligible = try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        XCTAssertTrue(eligible)
+        _ = try await runTurn(priority: AudioReviewPriority(), governor: fixture.governor, quality: fixture.quality,
+            context: fixture.context, now: fixture.now, authority: authority)
+        let reviewed = try await fixture.reader.getRetainedFirstPassEntry(id: prior.rawBatchID)
+        XCTAssertEqual(reviewed?.text, Self.original)
+        XCTAssertTrue(reviewFlags(reviewed).contains(AudioPreparationMetadata.wordReview))
+        let reads = await fixture.reads.events
+        XCTAssertTrue(reads.contains(.verified(prior.relativePath)))
+        XCTAssertFalse(reads.contains(.lookup(fresh.relativePath)))
+        let untouched = try await fixture.reader.getRetainedFirstPassEntry(id: fresh.rawBatchID)
+        XCTAssertEqual(untouched, unchanged)
+        let previousJob = try await fixture.markers.companionBatchCandidate(manifestID: first.id)
+        let currentJob = try await fixture.markers.companionBatchCandidate(manifestID: second.id)
+        XCTAssertNil(previousJob)
+        XCTAssertEqual(currentJob?.manifest, second)
+    }
+
+    func testRetainedFirstPassCannotRetireAnEditDeletionOrCancelledRepair() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let prior = try await fixedAAC(fixture, age: 75)
+        let id = prior.rawBatchID
+        func setPending(_ text: String, _ flags: [String] = []) async throws {
+            let values = flags + [AudioPreparationMetadata.firstPassRepairPending]
+            try await fixture.queries.updateBatchOutcome(id: id, text: text, transcriptStatus: "needs_repair",
+                detectedLanguage: "en", audioVariant: "raw", qualityFlags: values.joined(separator: ","))
+        }
+        try await setPending(Self.original)
+        let selected = try await fixture.reader.selectPendingAudio(.oldestRepair(after: nil))
+        let pending = try XCTUnwrap(selected)
+        let before = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        await fixture.queries.setPendingTransactionWillCommitForTesting { permit.cancellation.cancel() }
+        do {
+            _ = try await BackgroundProcessingContext.$permit.withValue(permit) {
+                try await preserveFirstPassDraft(pending, queries: fixture.queries, media: nil)
+            }
+            XCTFail("A cancelled repair published")
+        } catch is CancellationError {}
+        await fixture.queries.setPendingTransactionWillCommitForTesting(nil)
+        let cancelled = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(cancelled, before)
+        try await setPending("A correction made after selection.")
+        let edited = try await preserveFirstPassDraft(pending, queries: fixture.queries, media: nil)
+        XCTAssertFalse(edited)
+        let saved = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(saved?.text, "A correction made after selection.")
+        XCTAssertEqual(saved?.transcriptStatus, "needs_repair")
+        try await setPending(Self.original, ["junk_pattern"])
+        let completed = try await preserveFirstPassDraft(pending, queries: fixture.queries, media: nil)
+        XCTAssertTrue(completed)
+        let classified = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(classified?.qualityFlags, "junk_pattern", "Current exclusions must survive an older model response")
+        try await setPending(Self.original)
+        let removed = try await fixture.queries.deleteTranscription(id: id)
+        XCTAssertTrue(removed)
+        let late = try await preserveFirstPassDraft(pending, queries: fixture.queries, media: nil)
+        XCTAssertFalse(late)
+        let absent = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+        XCTAssertNil(absent)
+    }
+
+    func testRetainedFirstPassFinishesOnceThroughBriefWriterContention() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let prior = try await fixedAAC(fixture, age: 75)
+        _ = try await fixture.media.register(prior)
+        let flags = [AudioPreparationMetadata.nativeFirstPassPending,
+                     AudioPreparationMetadata.firstPassRepairPending].joined(separator: ",")
+        try await fixture.queries.updateBatchOutcome(id: prior.rawBatchID, text: Self.original,
+            transcriptStatus: "needs_repair", detectedLanguage: "en", audioVariant: "raw", qualityFlags: flags)
+        let selected = try await fixture.reader.selectPendingAudio(.oldestRepair(after: nil))
+        let pending = try XCTUnwrap(selected)
+        let connection = await fixture.database.getConnection()
+        let mutexAddress = UInt(bitPattern: try XCTUnwrap(sqlite3_db_mutex(try XCTUnwrap(connection))))
+        let joined = DispatchGroup()
+        joined.enter()
+        defer { joined.wait() }
+        await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                let mutex = OpaquePointer(bitPattern: mutexAddress)
+                sqlite3_mutex_enter(mutex)
+                started.resume()
+                // Hold the real connection while a completed inference tries
+                // to retain the original words. No actual device is needed.
+                Thread.sleep(forTimeInterval: 0.12)
+                sqlite3_mutex_leave(mutex)
+                joined.leave()
+            }
+        }
+        let finished = try await preserveFirstPassDraft(pending, queries: fixture.queries, media: nil)
+        XCTAssertTrue(finished)
+        let repeated = try await preserveFirstPassDraft(pending, queries: fixture.queries, media: nil)
+        XCTAssertFalse(repeated)
+        let saved = try await fixture.reader.getRetainedFirstPassEntry(id: pending.id)
+        XCTAssertEqual(saved?.text, Self.original)
+        XCTAssertEqual(saved?.transcriptStatus, "needs_review")
+        XCTAssertEqual(saved?.detectedLanguage, "en")
+        XCTAssertEqual(saved?.qualityFlags, AudioPreparationMetadata.nativeFirstPassPending)
+    }
+
+    func testPairedReviewMovesPastEnrolledRowsWithoutWaitingForAFullReviewCyclePerPage() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let prior = try await fixedAAC(fixture, age: 800)
+        _ = try await fixture.media.register(prior)
+        _ = try await pairAgain(fixture)
+        // A previous pairing can own a long run of newer, unfinished jobs.
+        // Neither re-pairing nor its local metadata walk should reopen those files.
+        for index in 0..<28 {
+            let enrolled = try await fixedAAC(fixture, age: TimeInterval(20 + 15 * index))
+            _ = try await fixture.media.register(enrolled)
+        }
+        try await fixture.owner.configure(nil)
+        let authority = try await pairAgain(fixture)
+        let scan = try XCTUnwrap(authority.earlier)
+        let initial = try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        XCTAssertFalse(initial, "The first search must be bounded")
+        let deferred = LiveAudioContextReader(openConnection: { throw AudioContextReadError.budgetExceeded })
+        let readyDuringDeferral = try await scan.prepare(reader: deferred, recoveryWaiting: false, now: fixture.now,
+                                                         continuing: true)
+        await deferred.close()
+        XCTAssertFalse(readyDuringDeferral)
+        for _ in 0..<6 {
+            let advancing = await scan.hasMoreToCheck
+            XCTAssertTrue(advancing)
+            if try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now,
+                                      continuing: true) { break }
+        }
+        let finished = await scan.hasMoreToCheck
+        XCTAssertFalse(finished)
+        let busy = LiveAudioContextReader(openConnection: { throw AudioContextReadError.connectionBusy })
+        let buffered = try await scan.prepare(reader: busy, recoveryWaiting: false, now: fixture.now)
+        await busy.close()
+        XCTAssertTrue(buffered, "A busy reader must not hide an already identified local recording")
+        let target = await scan.take(.recentQuality)
+        XCTAssertEqual(target?.candidate.path, prior.relativePath, "A full six-lane wait per page strands earlier audio")
+        let reads = await fixture.reads.events
+        let calls = await fixture.model.calls
+        XCTAssertTrue(reads.isEmpty)
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    func testPairedReviewReservesFourthTurnForOldestEarlierRecording() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let oldest = try await fixedAAC(fixture, age: 172_800)
+        _ = try await fixture.media.register(oldest)
+        let missed = try await fixedAAC(fixture, age: 7_200, text: Self.missedDraft)
+        _ = try await fixture.media.register(missed)
+        let recent = try await fixedAAC(fixture, age: 75, text: Self.olderDraft)
+        _ = try await fixture.media.register(recent)
+        let authority = try await pairAgain(fixture)
+        let scan = try XCTUnwrap(authority.earlier)
+        for _ in 0..<4 {
+            _ = try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        }
+        var priority = AudioReviewPriority()
+        for _ in 0..<3 { await priority.runTurn { $0 == .recentQuality } }
+        XCTAssertTrue(priority.owesHistoricalTurn)
+        _ = try await runTurn(priority: priority, governor: fixture.governor, quality: fixture.quality,
+            context: fixture.context, now: fixture.now, authority: authority)
+        let checked = try await fixture.reader.getRetainedFirstPassEntry(id: oldest.rawBatchID)
+        XCTAssertTrue(reviewFlags(checked).contains(AudioPreparationMetadata.wordReview))
+        let reads = await fixture.reads.events
+        XCTAssertTrue(reads.contains(.verified(oldest.relativePath)))
+        XCTAssertFalse(reads.contains(.lookup(recent.relativePath)))
+        XCTAssertFalse(reads.contains(.lookup(missed.relativePath)))
+    }
+
+    func testPairedReviewKeepsEarlierMissedSpeechEligibleAndUsesOnlyItsOwnManifest() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let oldest = try await fixedAAC(fixture, age: 172_800, text: Self.olderDraft)
+        let otherManifest = try await fixture.media.register(oldest)
+        let missed = try await fixedAAC(fixture, age: 7_200)
+        _ = try await fixture.media.register(missed)
+        let authority = try await pairAgain(fixture)
+        let scan = try XCTUnwrap(authority.earlier)
+        for _ in 0..<3 {
+            _ = try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        }
+        let target = await scan.take(.missedQuality)
+        let selected = try XCTUnwrap(target)
+        XCTAssertEqual(selected.candidate.path, missed.relativePath)
+        try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+            try await AudioTranscriptionQueries.$earlierReview.withValue(selected) {
+                XCTAssertFalse(AudioTranscriptionQueries.permitsReviewMedia(otherManifest))
+                let wrong = try await fixture.reader.automaticRecordingForRefinement(
+                    batchAudioPath: oldest.relativePath, inputPass: 1)
+                XCTAssertNil(wrong)
+            }
+        }
+        // A pre-empted turn is only an in-memory hint. Rediscover it with a
+        // fresh authority and the same original recording after a reconnect.
+        try await fixture.owner.configure(nil)
+        let reconnected = try await pairAgain(fixture)
+        let after = try XCTUnwrap(reconnected.earlier)
+        for _ in 0..<4 {
+            _ = try await after.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        }
+        _ = try await runTurn(priority: AudioReviewPriority(), governor: fixture.governor, quality: fixture.quality,
+            context: fixture.context, now: fixture.now, authority: reconnected)
+        let checked = try await fixture.reader.getRetainedFirstPassEntry(id: missed.rawBatchID)
+        XCTAssertTrue(reviewFlags(checked).contains(AudioPreparationMetadata.wordReview))
+        let reads = await fixture.reads.events
+        XCTAssertTrue(reads.contains(.verified(missed.relativePath)))
+        XCTAssertFalse(reads.contains(.lookup(oldest.relativePath)))
+    }
+
+    func testPairedReviewRejectsARecordingReviewedBetweenSelectionAndLoad() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let prior = try await fixedAAC(fixture, age: 75)
+        _ = try await fixture.media.register(prior)
+        let authority = try await pairAgain(fixture)
+        let scan = try XCTUnwrap(authority.earlier)
+        _ = try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        let next = await scan.take(.recentQuality)
+        let target = try XCTUnwrap(next)
+        try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+            try await AudioTranscriptionQueries.$earlierReview.withValue(target) {
+                let selected = try await fixture.reader.selectAutomaticRefinement(inputPass: 1,
+                    scope: .newestSince(fixture.now.addingTimeInterval(-900)),
+                    cursor: nil, excluding: [], requireNearbyContext: false)
+                guard case .candidate(let candidate) = selected else { return XCTFail("Missing selected recording") }
+                XCTAssertEqual(candidate, target.candidate)
+                let before = try await fixture.reader.automaticRecordingForRefinement(
+                    batchAudioPath: prior.relativePath, inputPass: 1)
+                let changed = try await fixture.queries.markWordingReviewed(batchAudioPath: prior.relativePath,
+                    expected: XCTUnwrap(before), mediaIsCurrent: { true })
+                XCTAssertTrue(changed)
+                let stale = try await fixture.reader.automaticRecordingForRefinement(
+                    batchAudioPath: prior.relativePath, inputPass: 1)
+                XCTAssertNil(stale, "Review eligibility changed while waiting to load the selected recording")
+            }
+        }
+    }
+
+    func testPairedReviewRechecksTheExactRowBeforeStartingTheModel() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let prior = try await fixedAAC(fixture, age: 75)
+        _ = try await fixture.media.register(prior)
+        let authority = try await pairAgain(fixture)
+        let scan = try XCTUnwrap(authority.earlier)
+        let eligible = try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        XCTAssertTrue(eligible)
+        let original = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: prior.relativePath, inputPass: 1)
+        let reviewed = try await fixture.queries.markWordingReviewed(batchAudioPath: prior.relativePath,
+            expected: XCTUnwrap(original), mediaIsCurrent: { true })
+        XCTAssertTrue(reviewed)
+        _ = try await runTurn(priority: AudioReviewPriority(), governor: fixture.governor, quality: fixture.quality,
+            context: fixture.context, now: fixture.now, authority: authority)
+        let calls = await fixture.model.calls
+        let reads = await fixture.reads.events
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(reads.isEmpty)
+    }
+
+    func testPairedReviewRetiresEarlierAACDuringInferenceWithoutChangingSavedWords() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let prior = try await fixedAAC(fixture, age: 75)
+        _ = try await fixture.media.register(prior)
+        let initial = try await fixture.reader.getRetainedFirstPassEntry(id: prior.rawBatchID)
+        let authority = try await pairAgain(fixture)
+        let scan = try XCTUnwrap(authority.earlier)
+        let eligible = try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        XCTAssertTrue(eligible)
+        let gate = AsyncStream<Void>.makeStream()
+        await fixture.model.holdNextResult(until: gate.stream)
+        let task = Task {
+            var priority = AudioReviewPriority()
+            return await AppCoordinator.runLocalAudioRefinementTurn(priority: &priority, governor: fixture.governor,
+                quality: fixture.quality, context: fixture.context, authority: authority, stillEnabled: { true })
+        }
+        defer { gate.continuation.finish(); task.cancel() }
+        try await waitForReviewFixture("The earlier AAC must reach the model without a companion job") {
+            await fixture.model.calls.count == 1
+        }
+        let next = fixture.owner.reserveConfiguration()
+        gate.continuation.finish()
+        _ = await task.value
+        try await fixture.owner.configure(nil, reservation: next)
+        let after = try await fixture.reader.getRetainedFirstPassEntry(id: prior.rawBatchID)
+        XCTAssertEqual(initial, after)
+    }
+
+    func testPairedReviewChecksEarlierContextWithoutChangingTheFirstReading() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let prior = try await fixedAAC(fixture, age: 75)
+        let manifest = try await fixture.media.register(prior)
+        try await saveContext(start: fixture.now.addingTimeInterval(-85), writer: fixture.writer, queries: fixture.queries)
+        let initial = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: prior.relativePath, inputPass: 1)
+        let marked = try await fixture.queries.markWordingReviewed(batchAudioPath: prior.relativePath,
+            expected: XCTUnwrap(initial), mediaIsCurrent: { true })
+        XCTAssertTrue(marked)
+        let authority = try await pairAgain(fixture)
+        let scan = try XCTUnwrap(authority.earlier)
+        _ = try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        let eligible = try await scan.prepare(reader: fixture.reader, recoveryWaiting: false, now: fixture.now)
+        XCTAssertTrue(eligible)
+        _ = try await runTurn(priority: AudioReviewPriority(), governor: fixture.governor, quality: fixture.quality,
+            context: fixture.context, now: fixture.now, authority: authority)
+        let calls = await fixture.model.calls
+        XCTAssertEqual(calls.map(\.prompt), [Self.neighbour])
+        let result = try await fixture.reader.getRetainedFirstPassEntry(id: prior.rawBatchID)
+        XCTAssertEqual(result?.text, Self.original)
+        XCTAssertTrue(reviewFlags(result).contains(AudioPreparationMetadata.contextReview))
+        let assignment = try await fixture.markers.companionBatchCandidate(manifestID: manifest.id)
+        XCTAssertNil(assignment)
+    }
+
     func testRecoveryOnlyQualityReviewsRetainedWaveAheadOfNewerAAC() async throws {
         let fixture = try await makeRecoveryReviewFixture()
         let recovered = try await captureRecoveryWave(fixture)
         try await preserveReviewDraft(id: recovered.batch.id, text: Self.original, queries: fixture.queries, media: recovered.proof)
-        let ordinary = try await saveFinishedDraft(start: fixture.now.addingTimeInterval(-20), writer: fixture.writer,
-            queries: fixture.queries, root: fixture.root, text: Self.olderDraft, frames: 64_000)
+        let ordinary = try await fixedAAC(fixture, age: 20, text: Self.olderDraft)
         let ordinaryManifest = try await fixture.media.register(ordinary)
         XCTAssertEqual(ordinary.fileURL.pathExtension, "m4a")
         let enrolled = try await fixture.markers.companionBatchCandidate(manifestID: ordinaryManifest.id)
@@ -242,6 +604,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     }
 
     private struct RecoveryReviewFixture {
+        let database: DatabaseManager
         let owner: CompanionController
         let root: URL
         let now: Date
@@ -309,7 +672,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let context = AudioContextualRefinementManager(transcriptionService: inference, transcriptionQueries: queries,
             audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: automaticReader,
             power: { (true, false) })
-        return .init(owner: owner, root: root, now: now, queries: queries, reader: reader, writer: writer, markers: markers,
+        return .init(database: database, owner: owner, root: root, now: now, queries: queries, reader: reader, writer: writer, markers: markers,
             media: media, governor: governor, model: model, reads: reads, quality: quality, context: context)
     }
 
@@ -921,11 +1284,13 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     }
 
     private func preserveReviewDraft(id: Int64, text: String, queries: AudioTranscriptionQueries,
+                                     reader: LiveAudioContextReader? = nil,
                                      media: UntranscribedBatch.VerifiedMedia? = nil) async throws {
         try await queries.updateBatchOutcome(id: id, text: text, transcriptStatus: "needs_repair",
             detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.nativeFirstPassPending
                 + "," + AudioPreparationMetadata.firstPassRepairPending)
-        let pending = try await queries.getOldestRepairBatch()
+        let queue: any PendingAudioQueueReading = reader ?? queries
+        let pending = try await queue.selectPendingAudio(.oldestRepair(after: nil))
         let row = try XCTUnwrap(pending)
         XCTAssertEqual(row.id, id)
         let finished = try await preserveFirstPassDraft(row, queries: queries, media: media)

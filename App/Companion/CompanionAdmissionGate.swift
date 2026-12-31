@@ -21,7 +21,12 @@ final class LocalReviewAuthority: @unchecked Sendable {
     private var active: BackgroundProcessingPermit?
     private var retired = false
 
-    init(_ route: LocalReviewRoute) { self.route = route }
+    let earlier: EarlierRecordingReview?
+
+    init(_ route: LocalReviewRoute, earlier: EarlierRecordingReview? = nil) {
+        self.route = route
+        self.earlier = earlier
+    }
 
     /// A route change must also remove an outstanding request from the
     /// governor's queue. A returned permit is always finished by the caller.
@@ -76,10 +81,11 @@ public final class CompanionAdmissionGate: @unchecked Sendable {
 
     var reviewAuthority: LocalReviewAuthority? { lock.withLock { localReview } }
 
-    func establishLocalReview(_ route: LocalReviewRoute, reservation: UUID) throws {
+    func establishLocalReview(_ route: LocalReviewRoute, reservation: UUID,
+                              earlier: EarlierRecordingReview? = nil) throws {
         try lock.withLock {
             guard generation == reservation, localReview == nil else { throw CompanionError.staleEvidence }
-            localReview = LocalReviewAuthority(route)
+            localReview = LocalReviewAuthority(route, earlier: earlier)
         }
     }
 

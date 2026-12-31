@@ -160,12 +160,15 @@ public enum AudioTranscriptQualityPolicy {
     /// A kept draft is still readable even when it is a caption. Only
     /// spend a spoken-word review on candidates that passed the decoder's
     /// artifact checks. Older repair records can lack individual flags.
-    static func canReviewRetainedWords(_ words: String, flags: [String]) -> Bool {
-        guard !flags.contains(where: {
+    static func canReviewRetainedFlags(_ flags: [String]) -> Bool {
+        !flags.contains {
             ["junk_pattern", "empty_text", "punctuation_artifact", "vocalization_artifact",
              "unsupported_script_artifact"].contains($0)
-        }) else { return false }
-        return !isLikelyWhisperJunk(words) && !isLikelyPhoneticVocalizationArtifact(words)
+        }
+    }
+
+    static func canReviewRetainedWords(_ words: String, flags: [String]) -> Bool {
+        canReviewRetainedFlags(flags) && !isLikelyWhisperJunk(words) && !isLikelyPhoneticVocalizationArtifact(words)
     }
 
     private static func isLikelyWhisperJunk(_ text: String) -> Bool {

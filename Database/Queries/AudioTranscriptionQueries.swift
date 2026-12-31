@@ -134,6 +134,29 @@ public actor AudioTranscriptionQueries {
         return committed
     }
 
+    /// An expensive repair already ran. Read its retained metadata inside the
+    /// same fenced writer transaction that retires the pending flag. A brief
+    /// busy foreground read must not turn this into another inference job.
+    package func finishRetainedRepair(_ batch: UntranscribedBatch,
+        cancellation: BackgroundProcessingCancellation?, media: UntranscribedBatch.VerifiedMedia?,
+        flags: @Sendable (AudioTranscription) -> String?) throws -> Bool {
+        guard let draft = batch.retainedFirstPass, batch.windowedExcerpt == nil else { return false }
+        do {
+            return try mutatePendingRawBatch(batch, cancellation: cancellation, verifiedExcerptMedia: media) {
+                guard let row = try readContextEntry(id: batch.id, latestOnly: false),
+                      row.batchAudioPath == nil, row.transcriptStatus == "needs_repair",
+                      row.source == batch.source, row.audioPath?.utf8.elementsEqual(batch.audioPath.utf8) == true,
+                      row.text.utf8.elementsEqual(draft.text.utf8), row.detectedLanguage == draft.language
+                else { throw RetainedRepairConflict.changedRow }
+                try updateBatchOutcome(id: row.id, text: row.text, transcriptStatus: "needs_review",
+                    detectedLanguage: row.detectedLanguage, audioVariant: row.audioVariant ?? "raw", qualityFlags: flags(row))
+                recordPreparationMetric(outcome: "repair_completed", source: batch.source)
+            }
+        } catch RetainedRepairConflict.changedRow { return false }
+    }
+
+    private enum RetainedRepairConflict: Error { case changedRow }
+
     /// Classify only the same pending row; deleted/completed audio cannot be resurrected.
     public func updatePendingRawBatchOutcome(
         _ batch: UntranscribedBatch, text: String, transcriptStatus: String,
@@ -713,12 +736,25 @@ public actor AudioTranscriptionQueries {
 
     /// Keep the exact visible first-pass and input rows until the replacement commits.
     public func recordingForRefinement(batchAudioPath: String, inputPass: Int) throws -> RefinementRecording? {
-        guard (1...2).contains(inputPass),
-              !Self.automaticRecoveryOnly || Self.isAutomaticRecoveryPath(batchAudioPath) else { return nil }
+        guard (1...2).contains(inputPass) else { return nil }
+        if let earlier = Self.earlierReview {
+            guard Self.automaticRecoveryOnly,
+                  earlier.candidate.path.utf8.elementsEqual(batchAudioPath.utf8),
+                  earlier.candidate.inputPass == inputPass else { return nil }
+        } else if Self.automaticRecoveryOnly && !Self.isAutomaticRecoveryPath(batchAudioPath) { return nil }
+
+        return try readRefinementRows(batchAudioPath: batchAudioPath, inputPass: inputPass, pinned: Self.earlierReview)
+    }
+
+    /// Text rows only. The normal entry point enforces the current media route.
+    /// A checked neighbour may supply words without becoming a model input.
+    private func readRefinementRows(batchAudioPath: String, inputPass: Int,
+                                    pinned: EarlierReview?, continuing parent: OpaquePointer? = nil) throws -> RefinementRecording? {
+        var sawPinnedRow = false
         let sql = Self.contextColumns + " AS original WHERE original.batch_audio_path=?1 AND original.source!='word'" +
             " UNION ALL " + Self.contextColumns + " AS raw WHERE " + Self.rawOriginalPredicate(path: "?1") +
             " ORDER BY id LIMIT 1025"
-        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, continuing: parent)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_text(statement, 1, batchAudioPath, -1, SQLITE_TRANSIENT)
         var rows: [AudioTranscription] = []
@@ -733,6 +769,17 @@ public actor AudioTranscriptionQueries {
             textBytes += Int(sqlite3_column_bytes(statement, 2))
             guard rows.count < 1024, textBytes <= 262_144 else { return nil }
             let row = Self.contextEntry(statement)
+            if let pinned, row.id == pinned.candidate.rowID {
+                // Keep this read cursor open while checking current flags and
+                // context. A same-path sibling cannot stand in for a retired row.
+                guard row.transcriptionPass == inputPass,
+                      sqlite3_column_int64(statement, 3) == pinned.candidate.start,
+                      sqlite3_column_int64(statement, 4) == pinned.candidate.end,
+                      try currentEarlierCandidate(pinned, requireNearbyContext: pinned.pass == 2,
+                        includeReviewedFirstPass: pinned.pass == 2,
+                        until: ContinuousClock.now.advanced(by: .milliseconds(250)), continuing: statement) else { return nil }
+                sawPinnedRow = true
+            }
             if row.batchAudioPath == nil { rawStarts.insert(sqlite3_column_int64(statement, 3)) }
             guard row.transcriptionPass <= inputPass else { return nil }
             if row.transcriptionPass == 1 {
@@ -742,13 +789,14 @@ public actor AudioTranscriptionQueries {
             if row.transcriptionPass == inputPass && row.batchAudioPath == batchAudioPath { foundInput = true }
             rows.append(row)
         }
+        guard pinned == nil || sawPinnedRow else { return nil }
         if !foundInput {
             guard inputPass == 1, rows.count == 1, let row = rows.first, row.batchAudioPath == nil,
                   row.audioPath == batchAudioPath else { return nil }
             let successorClocks = try RecoveryReviewSources.isSuccessorPath(batchAudioPath) && RecoveryReviewSources.installed(db)
             let check = try NativeAudioPrivacyRead.prepare(db, sql:
                 "SELECT 1 FROM audio_captures AS r WHERE r.id=? AND " +
-                    Self.retainedDraftSQL("r", successorClocks: successorClocks))
+                    Self.retainedDraftSQL("r", successorClocks: successorClocks), continuing: parent)
             defer { sqlite3_finalize(check) }
             sqlite3_bind_int64(check, 1, row.id)
             let step = sqlite3_step(check)
@@ -2896,6 +2944,36 @@ public actor AudioTranscriptionQueries {
     /// a registered recovery manifest and the current recording bytes.
     @TaskLocal package static var automaticRecoveryOnly = false
 
+    /// An exception for a single earlier, never-enrolled recording on a paired
+    /// Mac. Keep the paired restriction in force, including the ban on legacy
+    /// file reads without a manifest. The owner revokes the epoch on re-pair.
+    package struct EarlierReview: Sendable {
+        package let candidate: AutomaticRefinementCandidate
+        package let pass: Int
+        let manifestID: UUID
+        let storeID: UUID
+
+        package init?(candidate: AutomaticRefinementCandidate, pass: Int, manifest: AudioMediaManifest) {
+            guard (1...2).contains(pass), (1...pass).contains(candidate.inputPass),
+                  !manifest.hasRecoveryPCMOrigin, !AudioRecoveryPath.isRecording(candidate.path),
+                  candidate.path.utf8.elementsEqual(manifest.relativePath.utf8),
+                  candidate.path.hasSuffix(".m4a") || candidate.path.hasSuffix(".aac") else { return nil }
+            self.candidate = candidate
+            self.pass = pass
+            manifestID = manifest.id
+            storeID = manifest.nativeStoreID
+        }
+    }
+
+    @TaskLocal package static var earlierReview: EarlierReview?
+
+    package static func permitsReviewMedia(_ manifest: AudioMediaManifest) -> Bool {
+        guard let earlier = earlierReview else { return !automaticRecoveryOnly || manifest.hasRecoveryPCMOrigin }
+        return automaticRecoveryOnly && !manifest.hasRecoveryPCMOrigin
+            && manifest.id == earlier.manifestID && manifest.nativeStoreID == earlier.storeID
+            && manifest.relativePath.utf8.elementsEqual(earlier.candidate.path.utf8)
+    }
+
     private var recoveryRecentProbe = [Int: AutomaticRefinementCandidate]()
     private var recoveryHistoryProbe = [Int: AutomaticRefinementCandidate]()
     private var catalogRecentProbe = [Int: AutomaticRefinementCandidate]()
@@ -3111,6 +3189,31 @@ public actor AudioTranscriptionQueries {
             includeReviewedFirstPass: includeReviewedFirstPass)
     }
 
+    /// Recheck a single prior registration through the privacy reader. The
+    /// scoped exceptions cover only synchronous row reads, never media access.
+    private func currentEarlierCandidate(_ earlier: EarlierReview, requireNearbyContext: Bool,
+        includeReviewedFirstPass: Bool, until deadline: ContinuousClock.Instant,
+        continuing parent: OpaquePointer? = nil) throws -> Bool {
+        let hint = earlier.candidate
+        guard Self.automaticRecoveryOnly, (1...2).contains(earlier.pass),
+              ContinuousClock.now < deadline else { return false }
+        return try Self.$earlierReview.withValue(nil) {
+            try Self.$automaticRecoveryOnly.withValue(false) {
+                let floor = Schema.timestampToDate(hint.start)
+                let result = try readRefinementSelection(inputPass: earlier.pass,
+                    scope: .newestSince(floor.addingTimeInterval(-1)), cursor: nil, excluding: [],
+                    requireNearbyContext: requireNearbyContext, includeReviewedFirstPass: includeReviewedFirstPass,
+                    exactCandidateID: hint.rowID, continuing: parent)
+                if case .candidate(let current) = result { return current == hint }
+                guard earlier.pass == 2, hint.inputPass == 1, includeReviewedFirstPass, requireNearbyContext,
+                      let conversationLineage else { return false }
+                return try checkedContextSelection(lineage: conversationLineage, since: floor,
+                    before: nil, through: nil, excluding: [], until: deadline,
+                    registeredPaths: [hint.path], continuing: parent) == hint
+            }
+        }
+    }
+
     public func automaticRefinementSelection(inputPass: Int, scope: AutomaticRefinementScope,
         cursor: AutomaticRefinementCandidate?, excluding paths: [String],
         requireNearbyContext: Bool = false, includeReviewedFirstPass: Bool = false) throws -> AutomaticRefinementSelection {
@@ -3119,7 +3222,20 @@ public actor AudioTranscriptionQueries {
         let maximum = ContinuousClock.now.advanced(by: .milliseconds(250))
         let deadline = min(Self.reviewSelectionDeadline ?? maximum, maximum)
         guard ContinuousClock.now < deadline else { throw AudioContextReadError.budgetExceeded }
-        let page = try withContextReadDeadline(automaticRefinement: true, until: deadline) { expires in
+        let page: AutomaticRefinementSelection = try withContextReadDeadline(automaticRefinement: true, until: deadline) { expires in
+            if let earlier = Self.earlierReview {
+                // A permit may arrive long after selection. Revalidate the same
+                // row, date range and current flags through the normal privacy
+                // view. An invalidated hint never opens up a wider search.
+                let hint = earlier.candidate
+                guard Self.automaticRecoveryOnly, earlier.pass == inputPass,
+                      !paths.contains(hint.path), Self.recoveryScope(scope, contains: hint.start) else {
+                    return .exhausted
+                }
+                guard try currentEarlierCandidate(earlier, requireNearbyContext: requireNearbyContext,
+                    includeReviewedFirstPass: includeReviewedFirstPass, until: expires) else { return .exhausted }
+                return .candidate(hint)
+            }
             if Self.automaticRecoveryOnly {
                 var indexed: AutomaticRefinementSelection = .exhausted
                 if try RecoveryReviewSources.installed(db) {
@@ -3141,8 +3257,15 @@ public actor AudioTranscriptionQueries {
             let ordinary = try readRefinementSelection(inputPass: inputPass, scope: scope, cursor: cursor,
                 excluding: paths, requireNearbyContext: requireNearbyContext,
                 includeReviewedFirstPass: includeReviewedFirstPass)
-            guard case .newestSince(let cutoff) = scope, inputPass == 2,
-                  includeReviewedFirstPass, requireNearbyContext, let conversationLineage else { return ordinary }
+            guard inputPass == 2, includeReviewedFirstPass, requireNearbyContext,
+                  let conversationLineage else { return ordinary }
+            let cutoff: Date
+            let upper: Date?
+            switch scope {
+            case .newestSince(let since): (cutoff, upper) = (since, nil)
+            case .missed(let since, let before): (cutoff, upper) = (since, before)
+            default: return ordinary
+            }
             // Check the portion of the queue this page just crossed. Waiting
             // for the last page can leave a recent draft above every cursor.
             let lower: AutomaticRefinementCandidate?
@@ -3151,7 +3274,7 @@ public actor AudioTranscriptionQueries {
             case .scanIncomplete(let edge), .candidate(let edge): lower = edge
             }
             if let checked = try checkedContextSelection(lineage: conversationLineage, since: cutoff, before: cursor,
-                through: lower, excluding: paths, until: expires) { return .candidate(checked) }
+                through: lower, excluding: paths, until: expires, upper: upper) { return .candidate(checked) }
             return ordinary
         }
         // A night of completed empty rows can otherwise spend several grants
@@ -3268,7 +3391,8 @@ public actor AudioTranscriptionQueries {
         cursor: AutomaticRefinementCandidate?, excluding paths: [String],
         requireNearbyContext: Bool, includeReviewedFirstPass: Bool = false,
         recentInsertionsOnly: Bool = false, scanLimit limit: Int = AudioTranscriptionQueries.refinementScanLimit,
-        registeredPaths: [String] = [], exactCandidateID: Int64? = nil) throws -> AutomaticRefinementSelection {
+        registeredPaths: [String] = [], exactCandidateID: Int64? = nil,
+        continuing parent: OpaquePointer? = nil) throws -> AutomaticRefinementSelection {
         let oldestFirst: Bool
         let cutoff: Date
         let cutoffComparison: String
@@ -3461,7 +3585,7 @@ public actor AudioTranscriptionQueries {
             ) AS result
             \(resultOrder);
             """
-        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql)
+        let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, continuing: parent)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, Schema.dateToTimestamp(cutoff))
         if let cursor {
@@ -3932,14 +4056,29 @@ public actor AudioTranscriptionQueries {
         }
     }
 
+    private func checkedNeighbourTextRows(_ pair: ConversationAudioLineage.HintPair,
+                                          continuing parent: OpaquePointer?) throws -> RefinementRecording? {
+        if let parent {
+            guard !Self.automaticRecoveryOnly, Self.earlierReview == nil else { return nil }
+            return try readRefinementRows(batchAudioPath: pair.earlier.path, inputPass: 1, pinned: nil, continuing: parent)
+        }
+        guard let pinned = Self.earlierReview else {
+            return try recordingForRefinement(batchAudioPath: pair.earlier.path, inputPass: 1)
+        }
+        guard pinned.pass == 2, pinned.candidate.rowID == pair.target.rowID,
+              Self.permitsReviewMedia(pair.target.manifest) else { return nil }
+        return try readRefinementRows(batchAudioPath: pair.earlier.path, inputPass: 1, pinned: nil)
+    }
+
     private func checkedHintText(_ pair: ConversationAudioLineage.HintPair,
                                  recording: RefinementRecording,
-                                 lineage: ConversationAudioLineage) throws -> String? {
+                                 lineage: ConversationAudioLineage,
+                                 continuing parent: OpaquePointer? = nil) throws -> String? {
         let earlier = pair.earlier, target = pair.target
         guard recording.awaitingContext, recording.retainedWindowedExcerptID == target.rowID,
               recording.source == target.manifest.source, recording.startTime == target.start,
               try RecallSQL.nativeStore(db) == target.manifest.nativeStoreID,
-              let previous = try recordingForRefinement(batchAudioPath: earlier.path, inputPass: 1),
+              let previous = try checkedNeighbourTextRows(pair, continuing: parent),
               previous.retainedWindowedExcerptID == earlier.rowID,
               previous.startTime == earlier.start, previous.source == earlier.manifest.source,
               previous.orderedInput.first?.qualityFlags?.split(separator: ",")
@@ -3958,18 +4097,26 @@ public actor AudioTranscriptionQueries {
     private func checkedContextSelection(lineage: ConversationAudioLineage, since cutoff: Date,
         before cursor: AutomaticRefinementCandidate?, through lower: AutomaticRefinementCandidate?,
         excluding paths: [String], until deadline: ContinuousClock.Instant,
-        registeredPaths: [String]? = nil) throws -> AutomaticRefinementCandidate? {
+        registeredPaths: [String]? = nil, upper: Date? = nil,
+        continuing parent: OpaquePointer? = nil) throws -> AutomaticRefinementCandidate? {
         let recoveryOnly = Self.automaticRecoveryOnly
+        func targetRows(_ path: String) throws -> RefinementRecording? {
+            guard let parent else { return try recordingForRefinement(batchAudioPath: path, inputPass: 1) }
+            // The one exact recheck shares its private, stepped SELECT.
+            guard !recoveryOnly, Self.earlierReview == nil, registeredPaths == [path] else { return nil }
+            return try readRefinementRows(batchAudioPath: path, inputPass: 1, pinned: nil, continuing: parent)
+        }
         var selected: AutomaticRefinementCandidate?
         for pair in lineage.checkedPairs() {
             let item = pair.target
             try BackgroundProcessingContext.checkCancellation()
             guard ContinuousClock.now < deadline else { throw AudioContextReadError.budgetExceeded }
+            if let upper, Schema.dateToTimestamp(item.start) >= Schema.dateToTimestamp(upper) { continue }
             if let cursor, item.start > Schema.timestampToDate(cursor.start) { continue }
             if let floor = selected ?? lower, item.start < Schema.timestampToDate(floor.start) { break }
             guard item.start >= cutoff, !paths.contains(item.path), registeredPaths?.contains(item.path) ?? true,
                   !recoveryOnly || Self.isAutomaticRecoveryPath(item.path),
-                  let recording = try recordingForRefinement(batchAudioPath: item.path, inputPass: 1),
+                  let recording = try targetRows(item.path),
                   recording.awaitingContext, let row = recording.orderedInput.first else { continue }
             let start = recording.startMilliseconds, end = Schema.dateToTimestamp(row.endTime)
             if let cursor, (start, end, item.rowID) >= (cursor.start, cursor.end, cursor.rowID) { continue }
@@ -3982,7 +4129,7 @@ public actor AudioTranscriptionQueries {
                 } else if (start, end, item.rowID) <= (selected.start, selected.end, selected.rowID) { continue }
             }
             if item.path == lower?.path { continue }
-            guard try checkedHintText(pair, recording: recording, lineage: lineage) != nil else { continue }
+            guard try checkedHintText(pair, recording: recording, lineage: lineage, continuing: parent) != nil else { continue }
             let candidate = AutomaticRefinementCandidate(path: item.path, inputPass: 1, start: start, end: end, rowID: item.rowID)
             if !recoveryOnly { return candidate }
             // The lineage is ordered by start time. Use the full cursor key

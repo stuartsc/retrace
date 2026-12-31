@@ -245,7 +245,7 @@ final class TranscriptAudioPlaybackTests: XCTestCase {
     }
 
     func testClosingDuringPreparationCannotStartLatePlayback() async throws {
-        let fixture = try await makeRecording()
+        let fixture = try AuthoredLegacyAAC.make()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         let request = request(path: fixture.path)
         let clip = try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: fixture.root)

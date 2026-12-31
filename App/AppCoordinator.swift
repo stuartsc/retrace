@@ -1710,8 +1710,25 @@ public actor AppCoordinator {
                 }
             }
             if shouldStartAutomaticRefinementLoop(), let authority = await services.localReviewAuthority() {
-                let eligible = authority.route == .standalone ? true : await services.hasRecoveryRecordingsForReview(authority)
-                if eligible, let managers = await localAudioReviewManagers(services: services) {
+                let nextCheck = ContinuousClock.now.advanced(by: interval)
+                var availability: ServiceContainer.PairedReviewAvailability =
+                    authority.route == .standalone ? .ready : await services.pairedReviewAvailability(authority)
+                // Bounded idle-only metadata continuation. Never hold a model
+                // permit or delay the next normal check for new recovery work.
+                if availability == .checkingEarlier {
+                    for _ in 0..<6 {
+                        guard ContinuousClock.now.advanced(by: .seconds(1)) < nextCheck else { break }
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                        let status = await governor.snapshot()
+                        guard shouldStartAutomaticRefinementLoop(), !status.isClosed,
+                              !status.processNow, !status.originalSpoolUnderPressure, !status.isRunning,
+                              status.waitingCount == 0, status.waitReason == nil else { break }
+                        availability = await services.pairedReviewAvailability(authority, continuing: true)
+                        if availability != .checkingEarlier { break }
+                    }
+                    interval = max(.seconds(1), ContinuousClock.now.duration(to: nextCheck))
+                }
+                if availability == .ready, let managers = await localAudioReviewManagers(services: services) {
                     interval = await runLocalAudioRefinementTurn(priority: &priority, governor: governor,
                         quality: managers.quality, context: managers.context, authority: authority) {
                         guard shouldStartAutomaticRefinementLoop() else { return false }
@@ -1747,26 +1764,29 @@ public actor AppCoordinator {
                 await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(authority.admission) {
                     await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(authority.route == .recoveryOnly) {
                         await priority.runTurn(recentOnly: recentOnly) { lane in
-                            let bounds = lane.bounds(recentSince: recentSince)
-                            let fresh = bounds.before == nil
-                            let attempted: Bool
-                            let committed: Bool
-                            switch lane {
-                            case .recentQuality, .missedQuality, .historicalQuality:
-                                let result = await quality.processAllPendingRefinements(maxBatches: 1,
-                                    recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
-                                attempted = result.attemptedCount > 0
-                                committed = result.refinedCount > 0 || result.keptCount > 0
-                            case .recentContext, .missedContext, .historicalContext:
-                                let lowPowerGrant = await governor.idleLowPowerContextPermitID(permit)
-                                let result = await context.processAllPendingRefinements(maxBatches: 1,
-                                    recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
-                                    idleLowPowerPermitID: lowPowerGrant)
-                                attempted = result.attemptedCount > 0
-                                committed = result.refinedCount > 0 || result.keptCount > 0
+                            let target = await authority.earlier?.take(lane)
+                            return await AudioTranscriptionQueries.$earlierReview.withValue(target) {
+                                let bounds = lane.bounds(recentSince: recentSince)
+                                let fresh = bounds.before == nil
+                                let attempted: Bool
+                                let committed: Bool
+                                switch lane {
+                                case .recentQuality, .missedQuality, .historicalQuality:
+                                    let result = await quality.processAllPendingRefinements(maxBatches: 1,
+                                        recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
+                                    attempted = result.attemptedCount > 0
+                                    committed = result.refinedCount > 0 || result.keptCount > 0
+                                case .recentContext, .missedContext, .historicalContext:
+                                    let lowPowerGrant = await governor.idleLowPowerContextPermitID(permit)
+                                    let result = await context.processAllPendingRefinements(maxBatches: 1,
+                                        recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
+                                        idleLowPowerPermitID: lowPowerGrant)
+                                    attempted = result.attemptedCount > 0
+                                    committed = result.refinedCount > 0 || result.keptCount > 0
+                                }
+                                if committed && bounds.since != nil { await governor.noteRecentReviewCommitted(permit) }
+                                return attempted
                             }
-                            if committed && bounds.since != nil { await governor.noteRecentReviewCommitted(permit) }
-                            return attempted
                         }
                     }
                 }

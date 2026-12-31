@@ -324,6 +324,15 @@ public actor TimelineMarkerService {
         }
     }
 
+    func neverEnrolledRecording(relativePath: String, enrollmentID: UUID) async throws -> AudioMediaManifest? {
+        try await perform(.listMedia, recordMetrics: false) { store in
+            guard let native = store as? ContextDatabase,
+                  let manifest = try await native.neverEnrolledRecording(relativePath: relativePath, enrollmentID: enrollmentID),
+                  manifest.id == MarkerAudioMediaService.manifestID(storeID: manifest.nativeStoreID, path: relativePath, hash: manifest.sha256) else { return nil }
+            return manifest
+        }
+    }
+
     public func setCompanionEnrollment(enabled: Bool) async throws -> CompanionEnrollment? {
         try await perform(.companionEnrollment) { try await $0.setCompanionEnrollment(enabled: enabled) }
     }

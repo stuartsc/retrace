@@ -167,33 +167,34 @@ func firstPassRevisionConfidence(_ sentences: [SentenceSegmenter.Sentence]) -> D
 func preserveFirstPassDraft(_ batch: UntranscribedBatch, queries: AudioTranscriptionQueries,
                             media: UntranscribedBatch.VerifiedMedia?) async throws -> Bool {
     try BackgroundProcessingContext.checkCancellation()
-    var retained: AudioTranscription?
-    if batch.windowedExcerpt == nil {
-        guard let expected = batch.retainedFirstPass,
-              let current = try await queries.getRetainedFirstPassEntry(id: batch.id),
-              current.audioPath == batch.audioPath, current.source == batch.source,
-              current.text == expected.text, current.detectedLanguage == expected.language else { return false }
-        retained = current
+    let cancellation = BackgroundProcessingContext.permit?.cancellation
+    let committed: Bool
+    if batch.windowedExcerpt != nil {
+        // An empty result for an excerpt advances to its one verified repair
+        // or retains the reviewed excerpt. Keep its distinct media rules.
+        committed = try await queries.updatePendingRawBatchOutcome(batch, text: "",
+            transcriptStatus: AudioTranscriptStatus.needsReview.rawValue, detectedLanguage: nil,
+            audioVariant: "raw", qualityFlags: nil, cancellation: cancellation, verifiedExcerptMedia: media)
+    } else {
+        guard let draft = batch.retainedFirstPass else { return false }
+        // Do the lexical work before acquiring the writer. The transaction
+        // verifies the same words and uses only the current flags and variant.
+        let reviewable = TranscriptDisplayText.spokenWords(draft.text).map {
+            AudioTranscriptQualityPolicy.canReviewRetainedWords($0, flags: [])
+        } ?? false
+        committed = try await queries.finishRetainedRepair(batch, cancellation: cancellation, media: media) { retained in
+            var flags = retained.qualityFlags?.split(separator: ",").map(String.init) ?? []
+            if reviewable, retained.audioVariant == "raw",
+               flags.contains(AudioPreparationMetadata.firstPassRepairPending),
+               !flags.contains(AudioPreparationMetadata.nativeFirstPassPending),
+               !flags.contains(AudioPreparationMetadata.retainedLocalDraft),
+               AudioTranscriptQualityPolicy.canReviewRetainedFlags(flags) {
+                flags.append(AudioPreparationMetadata.retainedLocalDraft)
+            }
+            flags.removeAll { $0 == AudioPreparationMetadata.firstPassRepairPending }
+            return flags.isEmpty ? nil : flags.joined(separator: ",")
+        }
     }
-    // The excerpt's empty outcome advances to its one verified repair or keeps
-    // it as reviewed. Native and ordinary raw drafts keep their original row.
-    var flags = retained?.qualityFlags?.split(separator: ",").map(String.init) ?? []
-    // Only the owner finishing a verified recogniser repair can attest to a
-    // retained local draft. Do not infer this from arbitrary stored text.
-    if let retained, retained.transcriptStatus == "needs_repair", retained.audioVariant == "raw",
-       flags.contains(AudioPreparationMetadata.firstPassRepairPending),
-       !flags.contains(AudioPreparationMetadata.nativeFirstPassPending),
-       !flags.contains(AudioPreparationMetadata.retainedLocalDraft),
-       let words = TranscriptDisplayText.spokenWords(retained.text),
-       AudioTranscriptQualityPolicy.canReviewRetainedWords(words, flags: flags) {
-        flags.append(AudioPreparationMetadata.retainedLocalDraft)
-    }
-    flags.removeAll { $0 == AudioPreparationMetadata.firstPassRepairPending }
-    let committed = try await queries.updatePendingRawBatchOutcome(batch, text: retained?.text ?? "",
-        transcriptStatus: AudioTranscriptStatus.needsReview.rawValue,
-        detectedLanguage: retained?.detectedLanguage, audioVariant: retained?.audioVariant ?? "raw",
-        qualityFlags: flags.isEmpty ? nil : flags.joined(separator: ","),
-        cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: media)
     if committed { NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil) }
     return committed
 }

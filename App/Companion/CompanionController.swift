@@ -237,9 +237,10 @@ public actor CompanionController {
             _ = try await markers.setCompanionEnrollment(enabled: false)
             try Task.checkCancellation(); try gate.checkReservation(generation)
         }
-        _ = try await markers.setCompanionEnrollment(enabled: true)
+        let enrollment = try await markers.setCompanionEnrollment(enabled: true)
         try Task.checkCancellation()
-        try gate.establishLocalReview(.recoveryOnly, reservation: generation)
+        let earlier = enrollment.flatMap { $0.active ? EarlierRecordingReview(enrollment: $0, markers: self.markers) : nil }
+        try gate.establishLocalReview(.recoveryOnly, reservation: generation, earlier: earlier)
         try gate.activate(generation)
         let gate = self.gate, policy = self.policy
         let markers = self.markers, native = nativeStoreID, verified = verifiedBytes
