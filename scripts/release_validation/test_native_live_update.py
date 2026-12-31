@@ -115,7 +115,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertIn("Database/Context/CompanionCandidatePersistence.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("Database/Tests/CompanionEligibilityTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
         self.assertIn("UI/Tests/LiveContextRecordingFixture.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
-        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.31.15")
+        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.31.16")
         required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
         changes = {path: "A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else "M" for path in required}
         changes.update({path: status for path, (status, _, _) in bundle.VERIFIED_TRANSCRIPTION_WHISPER_FILES.items()})
