@@ -123,7 +123,7 @@ enum CheckedContextWords {
         field.trimmingCharacters(in: edgeMarks).lowercased()
     }
 
-    private static func isEligible(_ field: Substring) -> Bool {
+    static func isEligible(_ field: Substring) -> Bool {
         guard (1...48).contains(field.utf8.count),
               field.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) }) else { return false }
         let lower = field.lowercased()

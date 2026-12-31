@@ -278,7 +278,7 @@ public actor AudioContextualRefinementManager {
                     committed = true
                     totalRefined += 1
                     totalSentences += sentenceCount
-                case .keptExisting(_, let snapshot, let legacyFence, _, _):
+                case .keptExisting(_, let snapshot, let legacyFence, _, _, _):
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,

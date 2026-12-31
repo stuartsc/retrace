@@ -19,14 +19,14 @@ extension AudioTranscriptionQueries: PendingAudioQueueReading {}
 
 /// Recheck the same regular file at SQLite commit after decoding and hashing its
 /// bytes. A changed inode, length or nanosecond change time invalidates the read.
-struct SavedAACVersion: Equatable, Sendable {
+package struct SavedAACVersion: Equatable, Sendable {
     let device: dev_t
     let inode: ino_t
     let size: off_t
     let changedSeconds: Int
     let changedNanos: Int
 
-    init?(_ url: URL) {
+    package init?(_ url: URL) {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         device = info.st_dev

@@ -469,6 +469,58 @@ public struct TranscriptRevisionQuality: Sendable {
             before.utf8.dropFirst(prefix).elementsEqual(after.utf8.dropFirst(prefix + 1))
     }
 
+    /// A bounded comparison a listener can explicitly choose. Never an automatic promotion.
+    /// Require the unprompted reading to account for every field, with the disputed words
+    /// actually inside the source windows that produced the excerpt.
+    static func canOfferLocalWording(saved: String, reading: DetailedTranscriptionResult,
+                                     windows: [Range<Int64>], frameCount: Int64) -> Bool {
+        guard reading.whisperArchitecture == .largeV3Turbo, reading.language == "en",
+              reading.wordTimingCoverage == .complete, (1...248_000).contains(frameCount),
+              (6...128).contains(windows.count), reading.words.count == windows.count,
+              saved.utf8.count <= 4096, reading.text.utf8.count <= 4096,
+              reading.words.allSatisfy({ $0.word.utf8.count <= 128 }),
+              TranscriptionWordTimingCoverage.comparing(reading.text, with: reading.words) == .complete else { return false }
+        let old = tokens(saved), new = tokens(reading.text)
+        let draft = saved.split(whereSeparator: \.isWhitespace)
+        let spoken = reading.text.split(whereSeparator: \.isWhitespace)
+        guard old.count == windows.count, new.count == old.count, draft.count == old.count,
+              spoken.count == new.count, !hasPromptLanguage(new.map(\.value)),
+              repetitions(old).isEmpty, repetitions(new).isEmpty else { return false }
+        var changed = [Int]()
+        var total = 0.0
+        var lastEnd = 0.0
+        for i in old.indices {
+            let word = reading.words[i]
+            let window = windows[i]
+            guard let score = word.confidence, (0...1).contains(score),
+                  word.start >= lastEnd, word.start < word.end, word.end <= Double(frameCount) / 16_000,
+                  !window.isEmpty, window.lowerBound >= 0, window.upperBound <= frameCount,
+                  i == 0 || windows[i - 1] == window || windows[i - 1].upperBound <= window.lowerBound,
+                  word.word.trimmingCharacters(in: .whitespaces) == spoken[i] else { return false }
+            total += score
+            lastEnd = word.end
+            if old[i].value == new[i].value {
+                // A period between earlier preview fragments can disappear on the complete reading.
+                guard draft[i] == spoken[i] || (draft[i].last == "." && draft[i].dropLast() == spoken[i]) else { return false }
+                continue
+            }
+            guard i >= 2, i + 2 < old.count, score >= 0.65, changed.count < 2,
+                  changed.last.map({ $0 + 1 == i }) ?? true,
+                  word.start * 16_000 >= Double(window.lowerBound), word.end * 16_000 <= Double(window.upperBound),
+                  !new.contains(where: { $0.value == old[i].value }),
+                  !old.contains(where: { $0.value == new[i].value }) else { return false }
+            for field in [draft[i], spoken[i]] {
+                let value = field.lowercased()
+                guard CheckedContextWords.isEligible(field), field.count >= 3,
+                      !field.dropFirst().contains(where: \.isUppercase),
+                      !critical.contains(value), !relativeDays.contains(value),
+                      !modalVerbs.contains(value), !corroborationProtectedWords.contains(value) else { return false }
+            }
+            changed.append(i)
+        }
+        return !changed.isEmpty && changed.count * 5 <= old.count && total / Double(old.count) >= 0.85
+    }
+
     private static func hasPromptLanguage(_ words: [String]) -> Bool {
         let terms = Set(words)
         return (terms.contains("instructions") && !terms.isDisjoint(with: ["ignore", "disregard", "override", "forget"])) ||
