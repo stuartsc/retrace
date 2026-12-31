@@ -320,21 +320,32 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
 
             let start = whisper_full_get_segment_t0(ctx, segment)
             let end = whisper_full_get_segment_t1(ctx, segment)
+            var missingTokenText = false
             let tokens = (0..<whisper_full_n_tokens(ctx, segment)).compactMap { index -> WordToken? in
                 let data = whisper_full_get_token_data(ctx, segment, index)
-                guard data.id < endOfText, let value = whisper_full_get_token_text(ctx, segment, index) else { return nil }
+                guard data.id < endOfText else { return nil }
+                guard let value = whisper_full_get_token_text(ctx, segment, index) else {
+                    missingTokenText = true
+                    return nil
+                }
                 return WordToken(text: String(cString: value), start: data.t0, end: data.t1, confidence: Double(data.p))
             }
-            guard let timed = Self.timedWords(text: cleaned, tokens: tokens, start: start, end: end,
-                                              after: previousSegmentEnd, limit: timestampLimit,
-                                              finalSampleCount: segment == segmentCount - 1 ? samples.count : nil) else {
-                // Whisper can place a whole segment in decoder padding. Its text
-                // survives, but individual words from that alignment cannot be placed.
+            let finalSampleCount = segment == segmentCount - 1 ? samples.count : nil
+            if let timed = Self.timedWords(text: cleaned, tokens: tokens, start: start, end: end,
+                                         after: previousSegmentEnd, limit: timestampLimit,
+                                         finalSampleCount: finalSampleCount) {
+                words.append(contentsOf: timed)
+                previousSegmentEnd = end
+            } else {
+                if !withheldTiming, !missingTokenText, let prefix = Self.timedPrefixAtPaddedFinalFrame(
+                    text: cleaned, tokens: tokens, start: start, end: end, after: previousSegmentEnd,
+                    limit: timestampLimit, finalSampleCount: finalSampleCount,
+                    earlierWords: words, fullText: Self.stripControlTokens(fullText)
+                ) {
+                    words.append(contentsOf: prefix)
+                }
                 withheldTiming = true
-                continue
             }
-            words.append(contentsOf: timed)
-            previousSegmentEnd = end
         }
 
         // Get detected language
@@ -448,9 +459,7 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         if end > limit {
             // The last segment can end at the next 20 ms decoder boundary.
             // Every lexical token must still fit within the recorded samples.
-            guard let finalSampleCount, finalSampleCount > 0,
-                  Int64(finalSampleCount / 160) == limit, !finalSampleCount.isMultiple(of: 320),
-                  end == 2 * (Int64(finalSampleCount / 320) + 1) else { return nil }
+            guard isRoundedFinalSegmentEnd(end, limit: limit, sampleCount: finalSampleCount) else { return nil }
         }
         let tokenLimit = min(end, limit)
         var result: [TranscriptionWord] = []
@@ -497,6 +506,48 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         }
         guard finishWord(), !nativeWords.isEmpty, nativeWords.joined(separator: " ") == text else { return nil }
         return result
+    }
+
+    /// Keep only independently supported words when the final decoder token
+    /// extends to the next 20 ms boundary. Validate the entire alignment there
+    /// before withholding the terminal word, including any attached punctuation.
+    static func timedPrefixAtPaddedFinalFrame(text: String, tokens: [WordToken], start: Int64, end: Int64,
+                                             after previousSegmentEnd: Int64, limit: Int64,
+                                             finalSampleCount: Int?, earlierWords: [TranscriptionWord] = [],
+                                             fullText: String? = nil) -> [TranscriptionWord]? {
+        guard end > limit, isRoundedFinalSegmentEnd(end, limit: limit, sampleCount: finalSampleCount),
+              let edge = tokens.last, edge.start < limit, edge.end == end,
+              tokens.allSatisfy({ token in token.text.contains { !$0.isWhitespace } }),
+              zip(tokens, tokens.dropFirst()).allSatisfy({ $0.end <= $1.start }) else { return nil }
+
+        // Verify the native fragments as well as the strict validator's word
+        // grouping. Trimming each fragment can otherwise hide word boundaries.
+        let nativeText = tokens.map(\.text).joined().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard nativeText.utf8.elementsEqual(text.utf8),
+              let placed = timedWords(text: text, tokens: tokens, start: start, end: end,
+                                      after: previousSegmentEnd, limit: end),
+              placed.count > 1, let last = placed.last,
+              TranscriptionWordTimingCoverage.comparing(text, with: placed) == .complete,
+              // The native decoder can split a word across two segments.
+              // A local match alone does not prove a standalone word.
+              TranscriptionWordTimingCoverage.comparing(fullText ?? text, with: earlierWords + placed) == .complete
+        else { return nil }
+
+        func lexicalLabel(_ word: String) -> String {
+            word.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let finalLabel = lexicalLabel(last.word)
+        let prefix = placed.dropLast()
+        guard !finalLabel.isEmpty,
+              !prefix.contains(where: { lexicalLabel($0.word) == finalLabel }),
+              !earlierWords.contains(where: { lexicalLabel($0.word) == finalLabel }) else { return nil }
+        return Array(prefix)
+    }
+
+    private static func isRoundedFinalSegmentEnd(_ end: Int64, limit: Int64, sampleCount: Int?) -> Bool {
+        guard let sampleCount, sampleCount > 0 else { return false }
+        return Int64(sampleCount / 160) == limit && !sampleCount.isMultiple(of: 320)
+            && end == 2 * (Int64(sampleCount / 320) + 1)
     }
 
     /// Strip whisper.cpp control tokens like [_BEG_], [BLANK_AUDIO], [_TT_500], [no audio] etc.
