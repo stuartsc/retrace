@@ -138,48 +138,68 @@ final class WhisperModelResidencyTests: XCTestCase {
         let modelPath = try Self.requiredEnvironment("RETRACE_WHISPER_WORD_TEST_MODEL_PATH")
         let audio = try Self.authoredReviewAudio()
         let prompt = "The blue proposal and the green proposal."
-        let stock = WhisperCppTranscriptionService(modelPath: modelPath, samplingStrategy: .beamSearch(beamSize: 5),
-            useGPU: false)
-        let stockSubmission = await observeReviewEncoderSubmission(stock, expectedReuse: false)
-        try await stock.initialize()
-        addTeardownBlock { await stock.cleanup() }
-        let baseline = try await runAuthoredReview(audio, service: stock, prompt: prompt)
-        await fulfillment(of: [stockSubmission], timeout: 1)
-        await stock.cleanup()
-        XCTAssertFalse(baseline.text.isEmpty)
-        XCTAssertTrue(baseline.words.contains { $0.confidence != nil },
-            "The authored fixture must exercise placed words with native scores")
+        // whisper.cpp's fallback sampler is stateful. Compare identical
+        // request sequences, including each warmed call, across two contexts.
+        // Even the shipped decoder can change scores between calls 1 and 2.
+        func sequence(trial: Bool) async throws -> [DetailedTranscriptionResult] {
+            let service = WhisperCppTranscriptionService(modelPath: modelPath, samplingStrategy: .beamSearch(beamSize: 5),
+                useGPU: false, reviewEncoderReuseTrial: trial)
+            try await service.initialize()
+            addTeardownBlock { await service.cleanup() }
+            let automaticSubmission = await observeReviewEncoderSubmission(service,
+                expectedReuse: trial && Self.expectsReviewEncoderReuse)
+            let automatic = try await runAuthoredReview(audio, service: service, prompt: prompt)
+            await fulfillment(of: [automaticSubmission], timeout: 1)
 
-        let trial = WhisperCppTranscriptionService(modelPath: modelPath, samplingStrategy: .beamSearch(beamSize: 5),
-            useGPU: false, reviewEncoderReuseTrial: true)
-        let automaticSubmission = await observeReviewEncoderSubmission(trial, expectedReuse: Self.expectsReviewEncoderReuse)
-        try await trial.initialize()
-        addTeardownBlock { await trial.cleanup() }
-        let automatic = try await runAuthoredReview(audio, service: trial, prompt: prompt)
-        await fulfillment(of: [automaticSubmission], timeout: 1)
-        assertExactReviewResult(automatic, matches: baseline)
+            let explicitSubmission = await observeReviewEncoderSubmission(service, expectedReuse: false)
+            let explicit = try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+                try await runAuthoredReview(audio, service: service, prompt: prompt)
+            }
+            await fulfillment(of: [explicitSubmission], timeout: 1)
 
-        let explicitSubmission = await observeReviewEncoderSubmission(trial, expectedReuse: false)
-        let explicit = try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
-            try await runAuthoredReview(audio, service: trial, prompt: prompt)
+            let noScheduler = await observeReviewEncoderSubmission(service, expectedReuse: false)
+            let unowned = try await runAuthoredReview(audio, service: service, prompt: prompt, admission: nil)
+            await fulfillment(of: [noScheduler], timeout: 1)
+
+            let manualSubmission = await observeReviewEncoderSubmission(service, expectedReuse: false)
+            let manual = try await runAuthoredReview(audio, service: service, prompt: prompt, automatic: false)
+            await fulfillment(of: [manualSubmission], timeout: 1)
+
+            let warmedSubmission = await observeReviewEncoderSubmission(service,
+                expectedReuse: trial && Self.expectsReviewEncoderReuse)
+            let warmed = try await runAuthoredReview(audio, service: service, prompt: nil)
+            await fulfillment(of: [warmedSubmission], timeout: 1)
+            await service.cleanup()
+            return [automatic, explicit, unowned, manual, warmed]
         }
-        await fulfillment(of: [explicitSubmission], timeout: 1)
-        assertExactReviewResult(explicit, matches: baseline)
 
-        let noScheduler = await observeReviewEncoderSubmission(trial, expectedReuse: false)
-        let unowned = try await runAuthoredReview(audio, service: trial, prompt: prompt, admission: nil)
-        await fulfillment(of: [noScheduler], timeout: 1)
-        assertExactReviewResult(unowned, matches: baseline)
-
-        let manualSubmission = await observeReviewEncoderSubmission(trial, expectedReuse: false)
-        let manual = try await runAuthoredReview(audio, service: trial, prompt: prompt, automatic: false)
-        await fulfillment(of: [manualSubmission], timeout: 1)
-        assertExactReviewResult(manual, matches: baseline)
+        let baseline = try await sequence(trial: false)
+        let trial = try await sequence(trial: true)
+        XCTAssertEqual(baseline.count, 5)
+        XCTAssertEqual(trial.count, baseline.count)
+        // The fixture must exercise measured timing. Some recognisers can
+        // withhold it on later calls, which must still match exactly.
+        XCTAssertTrue(try XCTUnwrap(baseline.first).words.contains { $0.confidence != nil })
+        for (observed, reference) in zip(trial, baseline) {
+            XCTAssertFalse(reference.text.isEmpty)
+            assertExactReviewResult(observed, matches: reference)
+        }
     }
 
     func testAutomaticReviewEncoderReuseTrialCancelsAfterSubmissionAndKeepsModelUsable() async throws {
         let modelPath = try Self.requiredEnvironment("RETRACE_WHISPER_WORD_TEST_MODEL_PATH")
         let audio = try Self.authoredReviewAudio()
+        // A cancelled submission must leave the next two reads identical
+        // to the corresponding cold and warm reads of an untouched decoder.
+        let stock = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: false)
+        try await stock.initialize()
+        addTeardownBlock { await stock.cleanup() }
+        let cold = try await BackgroundProcessingContext.$permit.withValue(.init(threadCount: 2)) {
+            try await stock.transcribeWithTimestamps(audio.data, wordLevel: true, initialPrompt: nil, languageHint: nil)
+        }
+        let warm = try await runAuthoredReview(audio, service: stock, prompt: nil)
+        await stock.cleanup()
+
         let trial = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: false, reviewEncoderReuseTrial: true)
         try await trial.initialize()
         addTeardownBlock { await trial.cleanup() }
@@ -229,7 +249,9 @@ final class WhisperModelResidencyTests: XCTestCase {
         let retrySubmission = await observeReviewEncoderSubmission(trial, expectedReuse: Self.expectsReviewEncoderReuse)
         let retry = try await runAuthoredReview(audio, service: trial, prompt: nil)
         await fulfillment(of: [retrySubmission], timeout: 1)
-        assertExactReviewResult(retry, matches: ordinary)
+        XCTAssertFalse(retry.text.isEmpty)
+        assertExactReviewResult(ordinary, matches: cold)
+        assertExactReviewResult(retry, matches: warm)
     }
 
     private static var expectsReviewEncoderReuse: Bool {

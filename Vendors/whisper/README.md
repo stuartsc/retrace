@@ -113,8 +113,9 @@ decode window of the same automatic CPU review. The application gate is
 requires scheduler admission, timed words, automatic language selection and
 the private entry point in the same loaded Whisper image. Keep the installed
 app and the checkout's vendored libraries untouched. Run with two distinct
-authored speech clips of at least one second each, as headerless signed
+authored speech clips of 1–120 seconds each, as headerless signed
 16-bit little-endian mono PCM at 16 kHz, and a local multilingual model.
+Use clips under 30 seconds to check the single-window encoder count.
 
 From the Retrace root, set `upstream_path` to an isolated Whisper source
 checkout at `4979e04f5dcaccb36057e059bbaed8a2f5288315`. Set `model_path`,
@@ -191,10 +192,11 @@ to confirm that the vendored Whisper runpath resolves inside the private copy.
 
 ```sh
 mkdir "$trial_path/retrace"
-git archive 8b98584 | tar -xf - -C "$trial_path/retrace"
+git archive HEAD | tar -xf - -C "$trial_path/retrace"
 (
   cd "$trial_path/retrace"
-  export RETRACE_TEST_DISABLE_FILE_LOGGING=1 RETRACE_WHISPER_WORD_TEST_MODEL_PATH="$model_path"
+  export RETRACE_TEST_DISABLE_FILE_LOGGING=1 RETRACE_TEST_NONINTERACTIVE=1
+  export RETRACE_WHISPER_WORD_TEST_MODEL_PATH="$model_path"
   RETRACE_EXPECT_REVIEW_ENCODER_REUSE=0 swift test --scratch-path "$trial_path/swift-stock" \
     --filter 'WhisperModelResidencyTests/testAutomaticReviewEncoderReuseTrial'
   for alias in libwhisper.dylib libwhisper.1.dylib libwhisper.1.8.2.dylib; do
@@ -206,8 +208,19 @@ git archive 8b98584 | tar -xf - -C "$trial_path/retrace"
 ```
 
 Both tests should execute with the bundled authored WAV. They check default
-and opt-in routing, manual and explicit-language fallback, expired admission,
-cancellation after submission and successful reuse of the model after a retry.
+and opt-in routing, manual and explicit requests, missing or expired admission,
+cancellation
+after submission and a subsequent retry. Compare the same calls in the same
+order on each fresh decoder. Repeated runs of the stock decoder within a
+session can differ in text, placement and confidence.
+
+On 31 December 2026 the M1 Max trial used 342.01 s of processor time
+against 669.16 s for the shipped library on ten public Australian recordings
+(149.52 seconds of 16 kHz PCM including overlaps). Elapsed times were
+351.40 and 693.96 s. Both runs used the same Turbo model and inputs.
+All ten result fingerprints matched including token scores and timestamps.
+This measures automatic CPU reviews in isolation. It does not establish
+sustained dual-source throughput, energy, GPU performance or app acceptance.
 
 ## License
 
