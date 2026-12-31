@@ -522,13 +522,28 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.31.14"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.31.15"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "5f1cd595e43e0f3edf2aebf14b525161b80e1f684e9d2b5da8c723af924a0bf3"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "741fada963e9e674e0c63c20caa2cdfcb87627def7e84ae5b770ad501fcc525d"
+VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY = "libwhisper.1.dylib"
+_REVIEWED_WHISPER_DYLIB_SHA256 = "ad9745629c9063c89af1320b2cf45cbf73df739aabcaba775b75b2d6cf8fadc6"
+# Each entry pins the change status, Git mode and bytes independently of Swift.
+VERIFIED_TRANSCRIPTION_WHISPER_FILES = {
+    "Vendors/whisper/README.md": ("M", b"100644", "7980df053109aeef960d5da1e49a14c909ab238ea77dc18654d864b4d3cd820c"),
+    "Vendors/whisper/patches/v1.8.2-reuse-review-encoder.patch": (
+        "A", b"100644", "484e400a4b3de50eb5ac9ca139cf31123f52ce8cb81c7f6a1d3568da7b382fee"),
+    "Vendors/whisper/tests/automatic-review-parity.cpp": (
+        "A", b"100644", "f55ca94251e5f803db9f3b4ebb77d3e14d8054e6be87b6a7ed827d6d67e2d036"),
+    **{f"Vendors/whisper/lib/{name}": ("M", b"100755", _REVIEWED_WHISPER_DYLIB_SHA256)
+       for name in ("libwhisper.1.8.2.dylib", VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY, "libwhisper.dylib")},
+}
+VERIFIED_TRANSCRIPTION_WHISPER_SHA256 = {
+    path: digest for path, (_, _, digest) in VERIFIED_TRANSCRIPTION_WHISPER_FILES.items()
+}
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioPrivacyManagedStores.swift",
@@ -921,12 +936,13 @@ def check_quiet_background_predecessor(repo, commit, installed, binary_and_plist
 
 
 def verified_transcription_sources(changes):
-    required = VERIFIED_TRANSCRIPTION_SOURCES | VERIFIED_TRANSCRIPTION_TESTS
+    swift = VERIFIED_TRANSCRIPTION_SOURCES | VERIFIED_TRANSCRIPTION_TESTS
+    required = swift | VERIFIED_TRANSCRIPTION_WHISPER_FILES.keys()
     names = set(changes)
     require(required <= names <= required | VERIFIED_TRANSCRIPTION_SUPPORT,
             "The transcription update must match the exact reviewed production, test and support scope")
-    require(all(status == ("A" if path in VERIFIED_TRANSCRIPTION_NEW_FILES else "M")
-                for path, status in changes.items() if path in required)
+    require(all(changes[path] == ("A" if path in VERIFIED_TRANSCRIPTION_NEW_FILES else "M") for path in swift)
+            and all(changes[path] == status for path, (status, _, _) in VERIFIED_TRANSCRIPTION_WHISPER_FILES.items())
             and all(changes[path] in {"A", "M"} for path in names - required),
             "The transcription update must preserve the reviewed file additions and modifications")
     return sorted(VERIFIED_TRANSCRIPTION_SOURCES)
@@ -945,19 +961,25 @@ def verified_transcription_source(repo, commit):
     raw_tree = run("/usr/bin/git", "-C", repo, "ls-tree", "-r", "-z", commit, "--",
                    *sorted(changes), raw=True)
     entries = [entry.split(b"\t", 1) for entry in raw_tree.split(b"\0") if entry]
-    modes = {os.fsdecode(path): metadata.split()[0] for metadata, path in entries}
+    modes = {os.fsdecode(path): metadata.split()[0] for metadata, path in entries if metadata.split()[1] == b"blob"}
     require(modes.keys() == changes.keys() and all(
-        mode == b"100644" or (path in VERIFIED_TRANSCRIPTION_SUPPORT and mode == b"100755")
-        for path, mode in modes.items()), "Reviewed transcription files must be regular tracked files")
+        modes[path] == mode for path, (_, mode, _) in VERIFIED_TRANSCRIPTION_WHISPER_FILES.items())
+        and all(mode == b"100644" or (path in VERIFIED_TRANSCRIPTION_SUPPORT and mode == b"100755")
+                for path, mode in modes.items() if path not in VERIFIED_TRANSCRIPTION_WHISPER_FILES),
+        "Reviewed transcription files must be regular tracked files with their reviewed modes")
     hashes = {path: digest(tracked(repo, commit, path)) for path in sorted(
         VERIFIED_TRANSCRIPTION_SOURCES | VERIFIED_TRANSCRIPTION_TESTS)}
     require(manifest_hash(hashes) == VERIFIED_TRANSCRIPTION_SWIFT_SHA256,
             "The transcription update differs from the reviewed Swift source or tests")
+    vendor_hashes = {path: digest(tracked(repo, commit, path)) for path in VERIFIED_TRANSCRIPTION_WHISPER_FILES}
+    require(vendor_hashes == VERIFIED_TRANSCRIPTION_WHISPER_SHA256,
+            "The transcription update differs from the reviewed Whisper vendor bytes")
     return {
         "verifiedTranscriptionBaseSource": VERIFIED_TRANSCRIPTION_BASE,
         "verifiedTranscriptionBaseTree": VERIFIED_TRANSCRIPTION_BASE_TREE,
         "changedProductionSources": native,
         "changedProductionSourceSHA256": {path: hashes[path] for path in native},
+        "changedWhisperVendorSHA256": vendor_hashes,
     }
 
 
@@ -1283,7 +1305,8 @@ def clean_transcription_snapshot(repo, commit, changed):
             "sourceStillFrozen": True,
             "packageLockSHA256": digest(tracked(repo, commit, "Package.resolved")),
             "changedProductionSources": changed["changedProductionSources"],
-            "changedProductionSourceSHA256": changed["changedProductionSourceSHA256"]}
+            "changedProductionSourceSHA256": changed["changedProductionSourceSHA256"],
+            "changedWhisperVendorSHA256": changed["changedWhisperVendorSHA256"]}
 
 
 def clean_transcription_host():
@@ -1824,6 +1847,11 @@ def main():
             receipt.update(packagingMethod="clean_optimised_swiftpm_build", **native_updates)
             if build_receipt_bytes is not None:
                 receipt["cleanBuildReceiptSHA256"] = sha(build_receipt_bytes)
+        if transcription:
+            name = VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY
+            require(native[name] == VERIFIED_TRANSCRIPTION_WHISPER_SHA256[f"Vendors/whisper/lib/{name}"],
+                    "The packaged Whisper input differs from the reviewed library")
+            receipt["packagedWhisperLibrarySHA256"] = digest(libs / name)
         check_freeze()
         if transcription:
             clean_transcription_snapshot(repo, expected, native_updates)

@@ -60,6 +60,24 @@ class StageTranscriptionTests(unittest.TestCase):
             new_directory.assert_not_called()
             execute.assert_not_called()
 
+    def test_preflight_rejects_unreviewed_whisper_before_host_checks_or_builds(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(staging.bundle, "verified_transcription_source",
+                           side_effect=ValueError("differs from the reviewed Whisper vendor bytes")) as verify,
+              patch.object(staging.bundle, "clean_transcription_snapshot") as snapshot,
+              patch.object(staging, "sparkle_archive") as archive,
+              patch.object(staging.tempfile, "mkdtemp") as new_directory,
+              patch.object(staging.subprocess, "run") as execute):
+            repo, commit = Path(directory), "1" * 40
+            for check_only in (True, False):
+                with self.assertRaisesRegex(ValueError, "reviewed Whisper vendor bytes"):
+                    staging.stage(repo, commit, check_only=check_only)
+            verify.assert_called_with(repo, commit)
+            snapshot.assert_not_called()
+            archive.assert_not_called()
+            new_directory.assert_not_called()
+            execute.assert_not_called()
+
     def test_failed_clean_test_stops_before_optimised_build_or_signing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

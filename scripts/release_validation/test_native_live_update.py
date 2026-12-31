@@ -115,21 +115,24 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertIn("Database/Context/CompanionCandidatePersistence.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("Database/Tests/CompanionEligibilityTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
         self.assertIn("UI/Tests/LiveContextRecordingFixture.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
-        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.31.14")
+        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.31.15")
         required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
         changes = {path: "A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else "M" for path in required}
+        changes.update({path: status for path, (status, _, _) in bundle.VERIFIED_TRANSCRIPTION_WHISPER_FILES.items()})
         self.assertEqual(bundle.verified_transcription_sources(changes), sorted(bundle.VERIFIED_TRANSCRIPTION_SOURCES))
         for extra in ("Package.resolved", "UI/Retrace.entitlements", "Database/Schema.swift",
                       "scripts/audio_worker/worker.py", "App/Other.swift", "App/Tests/Other.swift",
+                      "Vendors/whisper/lib/libggml.dylib", "Vendors/whisper/include/whisper.h",
                       "docs/fixtures/release-validation/review-2612.28.3-signing.json"):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "exact reviewed"):
                 bundle.verified_transcription_sources({**changes, extra: "A"})
-        for path in required:
+        for path in changes:
             with self.subTest(path=path):
                 with self.assertRaisesRegex(ValueError, "exact reviewed"):
                     bundle.verified_transcription_sources({key: status for key, status in changes.items() if key != path})
-                with self.assertRaisesRegex(ValueError, "reviewed file additions"):
-                    bundle.verified_transcription_sources({**changes, path: "D"})
+                for status in {"A", "M", "D"} - {changes[path]}:
+                    with self.assertRaisesRegex(ValueError, "reviewed file additions"):
+                        bundle.verified_transcription_sources({**changes, path: status})
 
     def testVerifiedTranscriptionUsesTheExactSignedScreenUpdatePredecessor(self):
         record = "docs/fixtures/release-validation/review-2612.29.1-signing.json"
@@ -164,25 +167,34 @@ class NativeLiveUpdateTests(unittest.TestCase):
     def testVerifiedTranscriptionNeedsTheReviewedAncestorAndRegularSourceFiles(self):
         repo, commit = Path("/authored/root"), "a" * 40
         required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
-        raw_diff = b"".join((b"A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else b"M")
-                            + b"\0" + path.encode() + b"\0" for path in sorted(required))
-        raw_tree = b"".join(b"100644 blob " + b"e" * 40 + b"\t" + path.encode() + b"\0" for path in sorted(required))
+        status = {path: "A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else "M" for path in required}
+        status.update({path: status for path, (status, _, _) in bundle.VERIFIED_TRANSCRIPTION_WHISPER_FILES.items()})
+        records = {path: b"100644" for path in required}
+        records.update({path: mode for path, (_, mode, _) in bundle.VERIFIED_TRANSCRIPTION_WHISPER_FILES.items()})
+
+        def tree_entry(path, mode):
+            return mode + b" blob " + b"e" * 40 + b"\t" + path.encode() + b"\0"
+
+        raw_diff = b"".join(f"{status[path]}\0{path}\0".encode() for path in sorted(status))
+        raw_tree = b"".join(tree_entry(path, records[path]) for path in sorted(records))
         response = [bundle.VERIFIED_TRANSCRIPTION_BASE_TREE, "", raw_diff, raw_tree]
         review = {path: sha(path.encode()) for path in required}
         expected = bundle.manifest_hash(review)
+        vendor = bundle.VERIFIED_TRANSCRIPTION_WHISPER_SHA256
+        hashes = {**review, **vendor}
         with (patch.object(bundle, "run", side_effect=response) as git,
               patch.object(bundle, "VERIFIED_TRANSCRIPTION_SWIFT_SHA256", expected),
               patch.object(bundle, "tracked", side_effect=lambda _, __, path: path),
-              patch.object(bundle, "digest", side_effect=lambda path: sha(path.encode()))):
+              patch.object(bundle, "digest", side_effect=hashes.__getitem__)):
             result = bundle.verified_transcription_source(repo, commit)
             git.assert_any_call("/usr/bin/git", "-C", repo, "merge-base", "--is-ancestor", bundle.VERIFIED_TRANSCRIPTION_BASE, commit)
             self.assertEqual(result["verifiedTranscriptionBaseTree"], bundle.VERIFIED_TRANSCRIPTION_BASE_TREE)
             self.assertEqual(result["changedProductionSourceSHA256"], {
                 path: sha(path.encode()) for path in bundle.VERIFIED_TRANSCRIPTION_SOURCES})
+            self.assertEqual(result["changedWhisperVendorSHA256"], vendor)
         # A different candidate can touch the very same reviewed files.
         for group in (bundle.VERIFIED_TRANSCRIPTION_SOURCES, bundle.VERIFIED_TRANSCRIPTION_TESTS):
-            altered = dict(review)
-            altered[min(group)] = sha(b"unreviewed bytes")
+            altered = {**hashes, min(group): sha(b"unreviewed bytes")}
             with (self.subTest(changed=min(group)),
                   patch.object(bundle, "run", side_effect=response),
                   patch.object(bundle, "VERIFIED_TRANSCRIPTION_SWIFT_SHA256", expected),
@@ -190,6 +202,23 @@ class NativeLiveUpdateTests(unittest.TestCase):
                   patch.object(bundle, "digest", side_effect=altered.__getitem__)):
                 with self.assertRaisesRegex(ValueError, "reviewed Swift"):
                     bundle.verified_transcription_source(repo, "b" * 40)
+        for path in vendor:
+            altered = {**hashes, path: sha(b"changed vendor bytes")}
+            with (self.subTest(path=path),
+                  patch.object(bundle, "run", side_effect=response),
+                  patch.object(bundle, "VERIFIED_TRANSCRIPTION_SWIFT_SHA256", expected),
+                  patch.object(bundle, "tracked", side_effect=lambda _, __, path: path),
+                  patch.object(bundle, "digest", side_effect=altered.__getitem__),
+                  self.assertRaisesRegex(ValueError, "reviewed Whisper vendor bytes")):
+                bundle.verified_transcription_source(repo, commit)
+            mode = records[path]
+            wrong_regular_mode = b"100755" if mode == b"100644" else b"100644"
+            for replacement in (b"", tree_entry(path, b"120000"), tree_entry(path, wrong_regular_mode)):
+                rejected = raw_tree.replace(tree_entry(path, mode), replacement)
+                with (self.subTest(path=path, replacement=replacement),
+                      patch.object(bundle, "run", side_effect=[*response[:-1], rejected]),
+                      self.assertRaisesRegex(ValueError, "regular tracked files")):
+                    bundle.verified_transcription_source(repo, commit)
         with patch.object(bundle, "run", side_effect=["unreviewed tree"]):
             with self.assertRaisesRegex(ValueError, "baseline differs"):
                 bundle.verified_transcription_source(repo, commit)
@@ -201,7 +230,8 @@ class NativeLiveUpdateTests(unittest.TestCase):
         root = Path("/authored/root")
         scratch = bundle.clean_transcription_scratch(root, "release")
         commit, binary, host = "a" * 40, "b" * 64, "c" * 64
-        frozen = {"sourceCommit": commit, "sourceTree": "d" * 40, "sourceStillFrozen": True}
+        frozen = {"sourceCommit": commit, "sourceTree": "d" * 40, "sourceStillFrozen": True,
+                  "changedWhisperVendorSHA256": bundle.VERIFIED_TRANSCRIPTION_WHISPER_SHA256}
         dependencies = {"sparkle": "e" * 40}
         test_log = (b"Build complete! (10s)\nTest Suite 'All tests' passed at 2026-12-29 19:00:00.123.\n"
                     b"\t Executed 2233 tests, with 36 tests skipped and 0 failures (0 unexpected) in 12.1 (12.2) seconds\n")
@@ -221,11 +251,15 @@ class NativeLiveUpdateTests(unittest.TestCase):
             for invalid in ({**tests, "mode": "release"}, {**tests, "exit": False},
                             {**tests, "firstPartyArtifactsReused": True}, {**tests, "sourceCommit": "f" * 40},
                             {**tests, "buildHostFingerprintSHA256": "f" * 64},
+                            {**tests, "changedWhisperVendorSHA256": {}},
                             {**tests, "command": tests["command"] + ["--filter", "OneTest"]}):
                 with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "debug receipt differs"):
                     check(root, scratch, commit, {}, binary, build_log, build, test_log, invalid)
             with self.assertRaisesRegex(ValueError, "release receipt differs"):
                 check(root, scratch, commit, {}, "3" * 64, build_log, build, test_log, tests)
+            with self.assertRaisesRegex(ValueError, "release receipt differs"):
+                check(root, scratch, commit, {}, binary, build_log,
+                      {**build, "changedWhisperVendorSHA256": {}}, test_log, tests)
             with self.assertRaisesRegex(ValueError, "debug receipt differs"):
                 check(root, scratch, commit, {}, binary, build_log, build, test_log + b"\n", tests)
             with self.assertRaisesRegex(ValueError, "isolated release scratch"):

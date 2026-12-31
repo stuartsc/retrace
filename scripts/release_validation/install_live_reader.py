@@ -38,7 +38,7 @@ from verify_signed_bundle import (
     TRANSCRIPT_QUALITY_SOURCES, TRANSCRIPT_QUALITY_FOLLOW_UP_BUILD, TRANSCRIPT_QUALITY_FOLLOW_UP_COMMIT,
     TRANSCRIPT_QUALITY_FOLLOW_UP_SIGNING_RECEIPT_SHA256, TRANSCRIPT_QUALITY_FOLLOW_UP_SOURCES,
     VERIFIED_TRANSCRIPTION_BASE, VERIFIED_TRANSCRIPTION_BASE_TREE, VERIFIED_TRANSCRIPTION_BUILD,
-    VERIFIED_TRANSCRIPTION_SOURCES,
+    VERIFIED_TRANSCRIPTION_SOURCES, VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY, VERIFIED_TRANSCRIPTION_WHISPER_SHA256,
     designated_requirement, digest, rename_exclusive, require, run, sha, signature,
 )
 
@@ -254,6 +254,13 @@ def verified_transcription_pair(receipt, receipt_bytes, candidate, predecessor):
             and isinstance(hashes, dict) and hashes.keys() == VERIFIED_TRANSCRIPTION_SOURCES
             and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in hashes.values()),
             "The verified transcription production scope changed")
+    name = VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY
+    inputs = receipt.get("whisperInputSHA256")
+    packaged = receipt.get("packagedWhisperLibrarySHA256")
+    require(receipt.get("changedWhisperVendorSHA256") == VERIFIED_TRANSCRIPTION_WHISPER_SHA256
+            and isinstance(inputs, dict) and inputs.get(name) == VERIFIED_TRANSCRIPTION_WHISPER_SHA256[f"Vendors/whisper/lib/{name}"]
+            and isinstance(packaged, str) and re.fullmatch(r"[a-f0-9]{64}", packaged),
+            "The verified transcription Whisper vendor evidence changed")
     worker = receipt.get("worker")
     preview = receipt.get("optionalLivePreview")
     require(isinstance(worker, dict) and worker.get("manifestSHA256") == PREDECESSOR_WORKER_MANIFEST_SHA256
@@ -488,6 +495,11 @@ def verify_bundle(app, receipt, candidate):
     require(info.get("CFBundleIdentifier") == "io.retrace.app" and info.get("CFBundleVersion") == expected[0]
             and info.get("RetraceSourceCommit") == info.get("RetraceBuildGitRevision") == expected[1]
             and digest(info_file) == expected[2] and digest(executable) == expected[3], "Application differs from the signed release")
+    if candidate and expected[0] == VERIFIED_TRANSCRIPTION_BUILD:
+        library = app / "Contents/lib" / VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY
+        require(library.is_file() and library.resolve() == library
+                and digest(library) == receipt["packagedWhisperLibrarySHA256"],
+                "The packaged Whisper library differs from the verified transcription signing receipt")
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", "--all-architectures", app)
     identifier, team, authority, hardened = signature(app)
     require(identifier == "io.retrace.app" and team == TEAM and hardened and authority

@@ -232,12 +232,20 @@ class LiveReaderInstallTests(unittest.TestCase):
         self.enterContext(patch.dict(installer.SMALLER_SCREENSHOTS_RELEASES, {older: old}))
         worker = "0ebd0b2fac1457afd40de7de3ea2a8ad304b2d42c2cb11f4be82b9cd8b9ecfcb"
         sources = sorted(installer.VERIFIED_TRANSCRIPTION_SOURCES)
+        name = installer.VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY
+        vendor = installer.VERIFIED_TRANSCRIPTION_WHISPER_SHA256
+        library = self.candidate / "Contents/lib" / name
+        library.parent.mkdir()
+        library.write_bytes(b"authored packaged Whisper library")
         self.receipt.update(
             compatiblePredecessorBuild=older, signedPredecessorSourceCommit=old[0],
             verifiedTranscriptionBaseSource=installer.VERIFIED_TRANSCRIPTION_BASE,
             verifiedTranscriptionBaseTree=installer.VERIFIED_TRANSCRIPTION_BASE_TREE,
             changedProductionSources=sources,
             changedProductionSourceSHA256={path: "a" * 64 for path in sources},
+            changedWhisperVendorSHA256=vendor,
+            whisperInputSHA256={name: vendor[f"Vendors/whisper/lib/{name}"]},
+            packagedWhisperLibrarySHA256=installer.digest(library),
             packagingMethod=installer.LIVE_REPAIR_PACKAGING, cleanBuildReceiptSHA256="b" * 64,
             rawReleaseBinarySHA256="c" * 64, releaseBuildLogSHA256="d" * 64,
             fullTestReceiptSHA256="e" * 64, fullTestLogSHA256="f" * 64,
@@ -845,6 +853,7 @@ class LiveReaderInstallTests(unittest.TestCase):
         version = installer.VERIFIED_TRANSCRIPTION_BUILD
         sources = self.receipt["changedProductionSources"]
         hashes = self.receipt["changedProductionSourceSHA256"]
+        vendor = self.receipt["changedWhisperVendorSHA256"]
         summary = self.receipt["fullTestSummary"]
         changes = (
             {"installedBuildAtPreparation": installer.QUIET_BACKGROUND_BUILD},
@@ -863,6 +872,15 @@ class LiveReaderInstallTests(unittest.TestCase):
             {"changedProductionSources": sorted([*sources, sources[0]])},
             {"changedProductionSourceSHA256": {}},
             {"changedProductionSourceSHA256": {**hashes, sources[0]: "wrong"}},
+            {"changedWhisperVendorSHA256": None},
+            {"changedWhisperVendorSHA256": {**vendor, "Vendors/whisper/LICENSE": "4" * 64}},
+            *({"changedWhisperVendorSHA256": {**vendor, path: "4" * 64}} for path in vendor),
+            *({"changedWhisperVendorSHA256": {key: value for key, value in vendor.items() if key != path}}
+              for path in vendor),
+            {"whisperInputSHA256": {installer.VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY: "4" * 64}},
+            {"whisperInputSHA256": {}},
+            {"packagedWhisperLibrarySHA256": None},
+            {"packagedWhisperLibrarySHA256": "malformed"},
             {"predecessorWorkerManifestSHA256": "4" * 64, "worker": {"manifestSHA256": "4" * 64,
                                                                     "workerExecuted": False}},
             {"worker": {**self.receipt["worker"], "workerExecuted": True}},
@@ -914,6 +932,25 @@ class LiveReaderInstallTests(unittest.TestCase):
                         path.write_bytes(data)
                     self.assertFalse(self.recovery.exists())
                     self.assertEqual(initial_database, (installer.database_metadata(self.library), installer.digest(self.database)))
+
+    def testVerifiedTranscriptionRefusesChangedMissingOrLinkedPackagedWhisper(self):
+        packages, receipts = self.author_verified_transcription_pair()
+        library = self.candidate / "Contents/lib" / installer.VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY
+        original = library.read_bytes()
+        elsewhere = self.root / "same-bytes.dylib"
+        elsewhere.write_bytes(original)
+        with (patch.dict(installer.VERIFIED_TRANSCRIPTION_RELEASES, packages),
+              patch.dict(installer.VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS, receipts)):
+            library.write_bytes(original + b"changed")
+            with self.assertRaisesRegex(ValueError, "packaged Whisper library differs"):
+                self.prepare()
+            library.unlink()
+            with self.assertRaisesRegex(ValueError, "packaged Whisper library differs"):
+                self.prepare()
+            library.symlink_to(elsewhere)
+            with self.assertRaisesRegex(ValueError, "packaged Whisper library differs"):
+                self.prepare()
+        self.assertFalse(self.recovery.exists())
 
     def testVerifiedTranscriptionInstallAndRollbackPreserveReceiptAndAuthoredHistory(self):
         self.requireExchange()
