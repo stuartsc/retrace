@@ -1,0 +1,107 @@
+diff --git a/src/whisper.cpp b/src/whisper.cpp
+index d3ada79..5474dda 100644
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -6826,12 +6826,13 @@ static bool whisper_vad(
+     return true;
+ }
+
+-int whisper_full_with_state(
++static int whisper_full_with_state_impl(
+         struct whisper_context * ctx,
+           struct whisper_state * state,
+     struct whisper_full_params   params,
+                    const float * samples,
+-                           int   n_samples) {
++                           int   n_samples,
++                          bool   allow_detected_audio) {
+     // clear old results
+     auto & result_all = state->result_all;
+
+@@ -6845,6 +6846,10 @@ int whisper_full_with_state(
+         }
+     }
+
++    // Only the private review entry can use this single-call shortcut.
++    // Language detection encodes offset zero before params.audio_ctx is set.
++    // Its SOT decode reads kv_cross and writes the independent self cache.
++    bool detected_audio = false;
+     // auto-detect language if not specified
+     if (params.language == nullptr || strlen(params.language) == 0 || strcmp(params.language, "auto") == 0 || params.detect_language) {
+         std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
+@@ -6855,6 +6860,7 @@ int whisper_full_with_state(
+             WHISPER_LOG_ERROR("%s: failed to auto-detect language\n", __func__);
+             return -3;
+         }
++        detected_audio = allow_detected_audio;
+         state->lang_id = lang_id;
+         params.language = whisper_lang_str(lang_id);
+
+@@ -7054,8 +7060,15 @@ int whisper_full_with_state(
+             }
+         }
+
+-        // encode audio features starting at offset seek
+-        if (!whisper_encode_internal(*ctx, *state, seek, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
++        // Reuse only the already materialised cross-attention cache. Never
++        // keep encoder scratch or reuse anything on another iteration.
++        const bool use_detection = detected_audio && seek == 0;
++        detected_audio = false;
++        if (use_detection) {
++            if (params.abort_callback && params.abort_callback(params.abort_callback_user_data)) {
++                return -6;
++            }
++        } else if (!whisper_encode_internal(*ctx, *state, seek, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
+             WHISPER_LOG_ERROR("%s: failed to encode\n", __func__);
+             return -6;
+         }
+@@ -7778,6 +7791,49 @@ int whisper_full_with_state(
+     return 0;
+ }
+
++int whisper_full_with_state(
++        struct whisper_context * ctx,
++          struct whisper_state * state,
++    struct whisper_full_params   params,
++                   const float * samples,
++                           int   n_samples) {
++    return whisper_full_with_state_impl(ctx, state, params, samples, n_samples, false);
++}
++
++// Retrace owns this context exclusively. Any encoder-begin and abort
++// callbacks must only read the cancellation token and must never re-enter.
++extern "C" WHISPER_API int retrace_whisper_full_review(
++        struct whisper_context * ctx,
++    struct whisper_full_params   params,
++                   const float * samples,
++                           int   n_samples) {
++    if (!ctx || !ctx->state || (!samples && n_samples > 0)) {
++        return -1;
++    }
++    auto * state = ctx->state;
++    if (!samples || n_samples <= 0 || params.vad || params.detect_language ||
++        params.offset_ms != 0 || params.audio_ctx != 0 || state->exp_n_audio_ctx != 0 ||
++        params.progress_callback || params.new_segment_callback || params.logits_filter_callback ||
++        ctx->params.use_gpu || ctx->params.dtw_token_timestamps || whisper_encode_external(*state) ||
++        state->backends.empty() ||
++        !std::all_of(state->backends.begin(), state->backends.end(), [](ggml_backend_t backend) {
++            auto * device = ggml_backend_get_device(backend);
++            if (!device) {
++                return false;
++            }
++            auto type = ggml_backend_dev_type(device);
++            if (type == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                return true;
++            }
++            auto * reg = ggml_backend_dev_backend_reg(device);
++            return type == GGML_BACKEND_DEVICE_TYPE_ACCEL && reg &&
++                strcmp(ggml_backend_reg_name(reg), "BLAS") == 0;
++        })) {
++        return whisper_full(ctx, params, samples, n_samples);
++    }
++    return whisper_full_with_state_impl(ctx, state, params, samples, n_samples, true);
++}
++
+ int whisper_full(
+         struct whisper_context * ctx,
+     struct whisper_full_params   params,

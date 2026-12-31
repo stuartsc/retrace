@@ -27,6 +27,100 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         try await checkBacklog(missedHours: 36, lowPowerDuringCatchUp: true)
     }
 
+    func testScheduledWhisperReviewEncoderReuseMatchesStockThroughApp() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let modelPath = environment["RETRACE_WHISPER_WORD_TEST_MODEL_PATH"] else {
+            throw XCTSkip("Supply a local Whisper model for the authored CPU review")
+        }
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        // Three seconds of authored speech, pinned by the audio worker readiness check.
+        let wave = try Data(contentsOf: project.appendingPathComponent("scripts/audio_worker/readiness.wav"))
+        XCTAssertEqual(SHA256.hash(data: wave).map { String(format: "%02x", $0) }.joined(),
+            "219f45e81868debd31b2d248fa6769facdae1f4b069212724421c18ae41ffbed")
+        let pcm = Data(wave.dropFirst(44))
+        XCTAssertEqual(pcm.count, 48_000 * MemoryLayout<Int16>.size)
+
+        func runReviews(trial: Bool) async throws -> [DetailedTranscriptionResult] {
+            let fixture = try await makeRecoveryReviewFixture()
+            try await fixture.owner.configure(nil)
+            let authority = try XCTUnwrap(fixture.owner.localReviewAuthority)
+            let recording = try await captureRecoveryWave(fixture, authoredPCM: pcm)
+            try await preserveReviewDraft(id: recording.batch.id, text: Self.original, queries: fixture.queries,
+                media: recording.proof)
+            await fixture.writer.simulateUnsupportedAACForTesting()
+            try await saveContext(start: recording.batch.startTime.addingTimeInterval(-10),
+                writer: fixture.writer, queries: fixture.queries)
+
+            let model = WhisperCppTranscriptionService(modelPath: modelPath, samplingStrategy: .beamSearch(beamSize: 5),
+                useGPU: false, reviewEncoderReuseTrial: trial)
+            let wrapper = BackgroundTranscriptionService(service: model, governor: fixture.governor,
+                qualityModelURL: URL(fileURLWithPath: modelPath))
+            addTeardownBlock { await wrapper.cleanup() }
+            let submissions = expectation(description: "Second and third reviews both submit to native Whisper")
+            submissions.expectedFulfillmentCount = 2
+            submissions.assertForOverFulfill = true
+            let usesReuse = trial && environment["RETRACE_EXPECT_REVIEW_ENCODER_REUSE"] == "1"
+            await model.setReviewEncoderReuseProbeForTesting { reuse in
+                XCTAssertEqual(reuse, usesReuse)
+                submissions.fulfill()
+            }
+            try await wrapper.initialize()
+            let observer = ObservedWhisperReviews(wrapper)
+            let reader = verifiedMediaReader(markers: fixture.markers, media: fixture.media)
+            let automaticReader: AutomaticAudioReviewReader = { fixture.reader }
+            let quality = AudioRefinementManager(transcriptionService: observer, transcriptionQueries: fixture.queries,
+                audioWriter: fixture.writer, storageRoot: fixture.root, mediaReader: reader, automaticReader: automaticReader)
+            let context = AudioContextualRefinementManager(transcriptionService: observer, transcriptionQueries: fixture.queries,
+                audioWriter: fixture.writer, storageRoot: fixture.root, mediaReader: reader, automaticReader: automaticReader,
+                power: { (true, false) })
+
+            let priority = try await runTurn(priority: .init(), governor: fixture.governor, quality: quality,
+                context: context, now: fixture.now, authority: authority, timeout: .seconds(180))
+            let second = try await fixture.reader.getRetainedFirstPassEntry(id: recording.batch.id)
+            XCTAssertTrue(reviewFlags(second).contains(AudioPreparationMetadata.wordReview))
+            let afterSecond = await observer.reads
+            XCTAssertEqual(afterSecond.map(\.prompt), [nil])
+
+            fixture.clock.advance(60)
+            await fixture.governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: .init(observedAt: fixture.now,
+                sampleUptime: fixture.clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
+                oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
+            _ = try await runTurn(priority: priority, governor: fixture.governor, quality: quality,
+                context: context, now: fixture.now, authority: authority, timeout: .seconds(180))
+            let third = try await fixture.reader.getRetainedFirstPassEntry(id: recording.batch.id)
+            XCTAssertTrue(reviewFlags(third).contains(AudioPreparationMetadata.contextReview))
+            XCTAssertEqual(third?.text, Self.original)
+            XCTAssertEqual(try Data(contentsOf: recording.file), recording.bytes)
+            let reads = await observer.reads
+            XCTAssertEqual(reads.map(\.prompt), [nil, Self.neighbour])
+            XCTAssertTrue(reads.allSatisfy { $0.pcm == pcm && $0.threadCount == 1 })
+            await fulfillment(of: [submissions], timeout: 1)
+            await wrapper.cleanup()
+            return reads.map(\.result)
+        }
+
+        let stock = try await runReviews(trial: false)
+        let trial = try await runReviews(trial: true)
+        XCTAssertEqual(stock.count, 2)
+        XCTAssertEqual(trial.count, 2)
+        let first = try XCTUnwrap(stock.first)
+        let referenceWords = Set(first.text.lowercased().split(whereSeparator: { !$0.isLetter }))
+        XCTAssertTrue(["blue", "proposal", "draft"].allSatisfy { referenceWords.contains(Substring($0)) })
+        for (expected, actual) in zip(stock, trial) {
+            XCTAssertEqual(expected.language, "en")
+            XCTAssertTrue(expected.words.contains { $0.end > $0.start && $0.confidence != nil })
+            XCTAssertEqual(actual.text, expected.text)
+            XCTAssertEqual(actual.language, expected.language)
+            XCTAssertEqual(actual.duration, expected.duration)
+            XCTAssertEqual(actual.wordTimingCoverage, expected.wordTimingCoverage)
+            XCTAssertEqual(actual.words.map(\.word), expected.words.map(\.word))
+            XCTAssertEqual(actual.words.map(\.start), expected.words.map(\.start))
+            XCTAssertEqual(actual.words.map(\.end), expected.words.map(\.end))
+            XCTAssertEqual(actual.words.map(\.confidence), expected.words.map(\.confidence))
+        }
+    }
+
     func testAutomaticReviewsKeepRegisteredUnmarkedShortReply() async throws {
         try await checkRegisteredShortReply(agree: false)
     }
@@ -999,8 +1093,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     }
 
     private func captureRecoveryWave(_ fixture: RecoveryReviewFixture, age: TimeInterval = 35,
-                                     frames: Int = 48_000) async throws -> RecoveryReviewRecording {
-        let pcm = signal(frames: frames)
+                                     frames: Int = 48_000, authoredPCM: Data? = nil) async throws -> RecoveryReviewRecording {
+        let pcm = authoredPCM ?? signal(frames: frames)
         let start = fixture.now.addingTimeInterval(-age)
         let duration = Double(frames) / 16_000
         let waveWriter = AudioSegmentWriter(storageRoot: fixture.root)
@@ -1636,7 +1730,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
                          quality: AudioRefinementManager, context: AudioContextualRefinementManager, now: Date,
                          authority: LocalReviewAuthority = .init(.standalone),
                          after fresh: BackgroundProcessingPermit? = nil,
-                         expectedRest: Duration = .seconds(15)) async throws -> AudioReviewPriority {
+                         expectedRest: Duration = .seconds(15),
+                         timeout: Duration = .seconds(5)) async throws -> AudioReviewPriority {
         try await withThrowingTaskGroup(of: AudioReviewPriority.self) { group in
             group.addTask {
                 var next = priority
@@ -1647,7 +1742,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
                 return next
             }
             group.addTask {
-                try await Task.sleep(for: .seconds(5))
+                try await Task.sleep(for: timeout)
                 throw ReviewTimeout()
             }
             defer { group.cancelAll() }
@@ -1800,6 +1895,40 @@ private final class PairedReviewMains: @unchecked Sendable {
     }
 
     func restore() { lock.withLock { connected = true } }
+}
+
+private actor ObservedWhisperReviews: TranscriptionProtocol {
+    struct Read: Sendable {
+        let pcm: Data
+        let prompt: String?
+        let threadCount: Int?
+        let result: DetailedTranscriptionResult
+    }
+
+    let wrapper: BackgroundTranscriptionService
+    private(set) var reads: [Read] = []
+
+    init(_ wrapper: BackgroundTranscriptionService) { self.wrapper = wrapper }
+
+    func initialize() async throws { try await wrapper.initialize() }
+    func cleanup() async { await wrapper.cleanup() }
+    func transcribe(_ data: Data) async throws -> TranscriptionResult { try await wrapper.transcribe(data) }
+
+    func transcribeWithTimestamps(_ data: Data, wordLevel: Bool,
+                                  initialPrompt: String?) async throws -> DetailedTranscriptionResult {
+        try await transcribeWithTimestamps(data, wordLevel: wordLevel, initialPrompt: initialPrompt, languageHint: nil)
+    }
+
+    func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?,
+                                  languageHint: String?) async throws -> DetailedTranscriptionResult {
+        XCTAssertTrue(wordLevel)
+        XCTAssertNil(languageHint)
+        let result = try await wrapper.transcribeWithTimestamps(data, wordLevel: wordLevel,
+            initialPrompt: initialPrompt, languageHint: languageHint)
+        reads.append(.init(pcm: data, prompt: initialPrompt,
+            threadCount: BackgroundProcessingContext.permit?.threadCount, result: result))
+        return result
+    }
 }
 
 private actor BacklogReviewTranscriber: TranscriptionProtocol {
