@@ -1233,6 +1233,25 @@ final class WindowedExcerptAudioTests: XCTestCase {
     func testAutomaticContextSpellingKeepsTheUntimedDraftAndOriginalRecording() async throws {
         enum Scenario: CaseIterable {
             case aligned, missingAnchor, lostAgreement, firstDisagrees, hintContainsRepair, drift, weakAnchor
+            case partialQualityAndContext, partialQualityWithCompleteContext
+            case partialQualityMissingTarget, partialQualityMissingAnchor, partialQualityWrongWindow
+
+            var qualityUntimedWord: Int? {
+                switch self {
+                case .partialQualityAndContext, .partialQualityWithCompleteContext, .partialQualityWrongWindow: 1
+                case .partialQualityMissingTarget: 8
+                case .partialQualityMissingAnchor: 7
+                default: nil
+                }
+            }
+
+            var contextUntimedWord: Int? {
+                switch self {
+                case .partialQualityWithCompleteContext: nil
+                case .missingAnchor: 7
+                default: 0
+                }
+            }
         }
 
         for scenario in Scenario.allCases {
@@ -1282,8 +1301,10 @@ final class WindowedExcerptAudioTests: XCTestCase {
                       manifest.source == source else { throw MarkerAudioMediaError.invalidMedia }
                 return (manifest, try await store.media.verifiedBytes(for: manifest))
             }
+            var qualityTiming = timing
+            if scenario == .partialQualityWrongWindow { qualityTiming[7] = 3.61..<3.70 }
             let qualityModel = QualityFixtureModel(text: full, response: .timed, architecture: .largeV3Turbo,
-                                                    timing: timing) {}
+                timing: qualityTiming, untimedWordIndex: scenario.qualityUntimedWord) {}
             let quality = AudioRefinementManager(transcriptionService: qualityModel, transcriptionQueries: store.queries,
                 audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: { liveReader })
             let since = recording.startTimestamp.addingTimeInterval(-1)
@@ -1310,12 +1331,14 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 privacy.allowCheckedReads()
             }
 
-            var contextualTiming = timing
+            // Both reads agree even in the wrong-window case. Only the
+            // recorded Live boundaries can reject that misplaced anchor.
+            var contextualTiming = qualityTiming
             // Same Live window, with the positive read still overlapping 90%.
             let movement = scenario == .drift ? 0.045 : 0.020
             contextualTiming[8] = (timing[8].lowerBound + movement)..<(timing[8].upperBound + movement)
             let contextModel = QualityFixtureModel(text: full, response: .timed, architecture: .largeV3Turbo,
-                timing: contextualTiming, expectedPrompt: prompt, untimedWordIndex: scenario == .missingAnchor ? 7 : 0,
+                timing: contextualTiming, expectedPrompt: prompt, untimedWordIndex: scenario.contextUntimedWord,
                 weakWordIndex: scenario == .weakAnchor ? 7 : nil) {}
             let context = AudioContextualRefinementManager(transcriptionService: contextModel,
                 transcriptionQueries: store.queries, audioWriter: writer, storageRoot: root, mediaReader: mediaReader,
@@ -1327,7 +1350,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 let readPCM = await model.inputs
                 XCTAssertEqual(readPCM, [expectedPCM], "\(scenario)")
             }
-            let accepted = scenario == .aligned
+            let accepted = [.aligned, .partialQualityAndContext, .partialQualityWithCompleteContext].contains(scenario)
             XCTAssertEqual(third.attemptedCount, 1, "\(scenario)")
             XCTAssertEqual(third.refinedCount, accepted ? 1 : 0, "\(scenario)")
             XCTAssertEqual(third.keptCount, accepted ? 0 : 1, "\(scenario)")

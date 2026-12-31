@@ -210,10 +210,11 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         return PartialTiming(evidenceID: prior.id, rowID: rowID, words: positions, scores: scores, spellingOnly: false)
     }
 
-    // Validate the timing labels against this exact reading. A contextual
-    // pass may lack one distant label. Never infer its time from a neighbour.
+    // Validate the timing labels against this exact reading. Either pass may
+    // lack one uniquely mapped label. Spelling requires both readings to
+    // have every label near the edit, and does not infer any missing time.
     private func spellingPositions(_ reading: DetailedTranscriptionResult, prior: Evidence,
-                                   rowID: Int64, contextual: Bool) -> PartialTiming? {
+                                   rowID: Int64) -> PartialTiming? {
         let count = prior.windows.count
         guard (6...32).contains(count), reading.text.utf8.count <= 1024,
               (count - 1...count).contains(reading.words.count),
@@ -223,7 +224,7 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         guard fields.count == count else { return nil }
         let timed = reading.words.map { $0.word.trimmingCharacters(in: .whitespacesAndNewlines) }
         var skipped = count
-        if contextual, reading.wordTimingCoverage == .partial, timed.count == count - 1 {
+        if reading.wordTimingCoverage == .partial, timed.count == count - 1 {
             let matches = fields.indices.filter { skipped in
                 fields.indices.lazy.filter { $0 != skipped }.map { String(fields[$0]) }.elementsEqual(timed)
             }
@@ -250,11 +251,10 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
     func spellingTiming(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
                         privacyFence: NativeMutationFence, reading: DetailedTranscriptionResult,
                         windows: [Range<Int64>]?) -> PartialTiming? {
-        guard reading.wordTimingCoverage == .complete,
-              let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
+        guard let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
                                       privacyFence: privacyFence, reading: reading, spelling: true),
               windows == prior.windows else { return nil }
-        return spellingPositions(reading, prior: prior, rowID: rowID, contextual: false)
+        return spellingPositions(reading, prior: prior, rowID: rowID)
     }
 
     /// Only the edit and its immediate, unchanged neighbours supply position
@@ -266,7 +266,7 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
               let prior = sameReading(rowID: rowID, start: start, saved: saved, manifest: manifest,
                                       privacyFence: privacyFence, reading: reading, spelling: true),
               let timing = prior.timing, timing.spellingOnly,
-              let next = spellingPositions(reading, prior: prior, rowID: rowID, contextual: true),
+              let next = spellingPositions(reading, prior: prior, rowID: rowID),
               let change = TranscriptRevisionQuality.localSpelling(saved: saved, full: reading.text),
               let fields = TranscriptRevisionQuality.spellingAgreementWords(reading.text),
               !prompt.lowercased().split(whereSeparator: { !$0.isLetter }).contains(where: { $0 == fields[change.index] })

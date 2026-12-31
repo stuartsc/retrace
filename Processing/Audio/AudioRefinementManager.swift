@@ -1133,7 +1133,10 @@ public actor AudioRefinementManager {
             if transcription.wordTimingCoverage == .partial, candidate == transcription.text {
                 partialTiming = agreement.partialTiming(rowID: rowID, start: recording.startTime, saved: saved,
                     manifest: originalManifest, privacyFence: privacyFence, reading: transcription, windows: currentWindows())
-            } else if transcription.wordTimingCoverage == .complete {
+            }
+            // Keep the ordinary timing ticket when available. The fallback
+            // only supports a spelling edit and cannot complete word timing.
+            if partialTiming == nil {
                 partialTiming = agreement.spellingTiming(rowID: rowID, start: recording.startTime, saved: saved,
                     manifest: originalManifest, privacyFence: privacyFence, reading: transcription, windows: currentWindows())
             }
