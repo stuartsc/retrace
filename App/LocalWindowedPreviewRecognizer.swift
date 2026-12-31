@@ -264,6 +264,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         let offset: Int64
         var completion: WindowedRecordingExcerpts.Completion?
         var excerptLane: NativeMutationFence?
+        var quietOnly = false
 
         /// Assembly only appends to a continuous, single-source passage. Keep a
         /// new lookback, privacy grant or recording distinct even at equal offsets.
@@ -286,6 +287,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     /// Keep the original packet anchors only for the current activity block.
     /// Splitting at a pause keeps the hardware clock of each resulting onset.
     private struct Block {
+        private static let maximumSoftEndingFrames = 3_200 // 200 ms at 16 kHz
         var pcm = Data()
         var positions: [Position] = []
         private var probedFrames = 0
@@ -322,8 +324,8 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         }
 
         /// Cut between words when a measured pause is available near the bound.
-        /// Otherwise select the quietest short interval in the newest audio. A
-        /// published prefix is never shortened or attributed to the next passage.
+        /// A short ending with no proven pause runs to the hard limit. For a
+        /// longer block, the quietest interval is still the fallback split.
         func cut(remaining: Int, cadence: Int) -> Int? {
             let upper = min(remaining, frames)
             guard upper > 0 else { return 0 }
@@ -385,11 +387,30 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 }
             }
             if let pause { return pause }
-            // At equal energy a continuous sound has no preferred boundary.
-            // Keep the latest endpoint unless there is a suitably quiet trough.
-            if energy <= 64 * 64 { return best }
-            if remaining <= frames { return energy.isFinite && best < upper - step ? best : upper }
-            return nil
+            // Before the hard limit only a proven pause can close the passage.
+            guard remaining <= frames else { return nil }
+            if remaining <= Self.maximumSoftEndingFrames {
+                // Keep an isolated quiet dip inside the word. A trough at
+                // the very start followed by a new audible run is different:
+                // moving the cut to the cap would split that new word.
+                // Both early and final assembly see only this fixed prefix.
+                guard best < step, upper >= step * 4,
+                      !AudioSpeechActivityPolicy.evaluate(pcm.prefix(upper * 2),
+                          sampleRate: 16_000, channels: 1).isProbablySilence else { return upper }
+            }
+            return energy.isFinite && best < upper - step ? best : upper
+        }
+
+        /// A fading word can extend just beyond 4.8 s. Carry real samples
+        /// through the 5 s boundary, without opening a new silent passage.
+        func softEnding(remaining: Int) -> Int? {
+            guard remaining > 0, remaining <= Self.maximumSoftEndingFrames else { return nil }
+            // There is no next passage to carry a rise in a quiet block.
+            // An early reservation must wait if an audible continuation
+            // could give that same prefix to the next passage instead.
+            let count = min(remaining, frames)
+            guard count > 0, pcm.prefix(count * 2).contains(where: { $0 != 0 }) else { return nil }
+            return count
         }
     }
 
@@ -430,7 +451,14 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 displaced = true
             } else {
                 displaced = windows.count == 2
-                if displaced { windows.removeFirst().completion?(nil) }
+                if displaced {
+                    // Spare-capacity probes must never displace an audible passage.
+                    if window.quietOnly, windows.first?.quietOnly != true {
+                        window.completion?(nil)
+                        return false
+                    }
+                    windows.removeFirst().completion?(nil)
+                }
             }
             windows.append(window)
             wake.continuation.yield(())
@@ -526,8 +554,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             if work.put(output) { metrics.supersededPendingWindows += 1 }
         }
 
-        func append(_ window: Window) {
+        func append(_ window: Window, quiet: Bool) {
+            let quietOnly = quiet && (passage?.quietOnly ?? true)
             if passage == nil { passage = window } else { passage?.pcm.append(window.pcm) }
+            passage?.quietOnly = quietOnly
         }
 
         // Once the hard limit is present, cut() reads only that immutable
@@ -543,9 +573,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                   let cut = block.cut(remaining: remaining, cadence: windowFrames), cut > 0 else { return }
             var floor = block.pcm
             floor.append(Data(count: 2 * (windowFrames - block.frames)))
-            guard !AudioSpeechActivityPolicy.evaluate(floor, sampleRate: 16_000, channels: 1).isProbablySilence else { return }
+            if AudioSpeechActivityPolicy.evaluate(floor, sampleRate: 16_000, channels: 1).isProbablySilence {
+                guard block.softEnding(remaining: remaining) == cut else { return }
+            } else {
+                output.quietOnly = false
+                if !block.detectedSpeech { await notifyScheduler(block) }
+            }
             output.pcm.append(block.pcm.prefix(cut * 2))
-            if !block.detectedSpeech { await notifyScheduler(block) }
             // Leave assembly intact for the next onset. submittedThrough
             // suppresses the identical input when consume() closes the block.
             submitPassage(output)
@@ -582,27 +616,33 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
         func consume(_ block: Block) async {
             let activity = AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1)
-            if activity.isProbablySilence {
+            // Detect on the original samples. Do not pad a short probe or
+            // feed the lookback twice.
+            if activity.isProbablySilence && !AudioSpeechActivityPolicy.hasQuietVoicePattern(
+                block.pcm, sampleRate: 16_000, channels: 1, activity: activity) {
                 metrics.quietWindows += 1
+                let remaining = Self.maximumPassageSamples - (passage?.frames ?? 0)
+                let ending = block.softEnding(remaining: remaining) ?? 0
+                if ending > 0 { append(block.slice(0..<ending), quiet: true) }
                 submitPassage()
                 passage = nil
-                let retained = min(block.frames, Int(LiveDraftLookback.frameLimit))
-                quietTail = block.slice((block.frames - retained)..<block.frames)
+                let retained = min(block.frames - ending, Int(LiveDraftLookback.frameLimit))
+                quietTail = retained > 0 ? block.slice((block.frames - retained)..<block.frames) : nil
                 return
             }
-            if !block.detectedSpeech {
+            if !block.detectedSpeech && !activity.isProbablySilence {
                 // A short final block can become audible before a full probe.
                 await notifyScheduler(block)
             }
-            if let prefix = quietTail { append(prefix); quietTail = nil }
+            if let prefix = quietTail { append(prefix, quiet: true); quietTail = nil }
             let remaining = Self.maximumPassageSamples - (passage?.frames ?? 0)
             if let cut = block.cut(remaining: remaining, cadence: windowFrames) {
-                if cut > 0 { append(block.slice(0..<cut)) }
+                if cut > 0 { append(block.slice(0..<cut), quiet: activity.isProbablySilence) }
                 submitPassage()
                 passage = nil
-                if cut < block.frames { append(block.slice(cut..<block.frames)) }
+                if cut < block.frames { append(block.slice(cut..<block.frames), quiet: activity.isProbablySilence) }
             } else {
-                append(block.slice(0..<block.frames))
+                append(block.slice(0..<block.frames), quiet: activity.isProbablySilence)
             }
             if let passage, passage.frames >= windowFrames { submitPassage() }
         }
@@ -707,7 +747,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             metrics.privacyRevoked += 1
             return nil
         }
-        guard let permit = try await acquireForPreview() else { metrics.admissionDeferred += 1; return nil }
+        let permit: BackgroundProcessingPermit?
+        if work.selected?.quietOnly == true {
+            permit = try await (governor as? any LivePreviewSpeechScheduling)?.tryAcquireQuietPreview()
+        } else {
+            permit = try await acquireForPreview()
+        }
+        guard let permit else { metrics.admissionDeferred += 1; return nil }
         guard revision == pressureRevision, !pausedForPressure, work === pendingWindows,
               !work.failed else {
             await governor.release(permit)
@@ -809,8 +855,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
 
     private func recognize(_ window: Window) async throws -> VoiceRecognitionUpdate? {
         let source = window.identity
+        // Very short raised previews sometimes return no words. Leave
+        // the opening alone. After 2.4 s use the same single model call
+        // with a gentle lift only on consistently quiet passages.
+        let analysis = window.quietOnly && window.frames >= 38_400
+            ? AudioEnhancer.quietPreviewCopy(window.pcm) : window.pcm
         let appended = AudioCaptureClock.nowNanos()
-        let result = try await model.transcribe(window.pcm, admission: window.first.systemAudioAdmission)
+        let result = try await model.transcribe(analysis, admission: window.first.systemAudioAdmission)
         let returned = AudioCaptureClock.nowNanos()
         try Task.checkCancellation()
         // Decide before the update reaches Live, captions, or the excerpt ledger.

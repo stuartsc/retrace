@@ -4,6 +4,9 @@ import Foundation
 /// Raw audio remains the source of truth on disk.
 public enum AudioEnhancementVariant: String, Sendable, CaseIterable {
     case raw
+    // Only for a retained blank with a positive voicing check. Exclude
+    // from the general retry order so normal repairs keep their budget.
+    case quietVoice
     case normalized
     case boostedLimiter
     case aggressiveBoostedLimiter
@@ -21,6 +24,23 @@ public enum AudioEnhancementVariant: String, Sendable, CaseIterable {
 public enum AudioEnhancer {
     private static let limiterCeiling = 0.98
 
+    /// The first preview has no second candidate to compare against.
+    /// If the 12 dB lift would clip even one sample, use the original.
+    package static func quietPreviewCopy(_ pcm: Data) -> Data {
+        guard pcm.count.isMultiple(of: 2) else { return pcm }
+        var copy = pcm
+        let fits = copy.withUnsafeMutableBytes { bytes -> Bool in
+            let samples = bytes.bindMemory(to: Int16.self)
+            for index in samples.indices {
+                let (value, overflow) = samples[index].multipliedReportingOverflow(by: 4)
+                guard !overflow else { return false }
+                samples[index] = value
+            }
+            return true
+        }
+        return fits ? copy : pcm
+    }
+
     public static func enhance(
         _ audioData: Data,
         variant: AudioEnhancementVariant,
@@ -30,6 +50,11 @@ public enum AudioEnhancer {
         switch variant {
         case .raw:
             return audioData
+        case .quietVoice:
+            // About +12 dB. An isolated loud click must not prevent us
+            // from lifting the remaining speech on the analysis copy.
+            let raised = int16Samples(from: audioData).map { Int16(clamping: Int($0) * 4) }
+            return raised.withUnsafeBytes { Data($0) }
         case .normalized:
             return applyGain(audioData, targetPeak: 0.72, maximumGain: 24.0)
         case .boostedLimiter:

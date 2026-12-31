@@ -20,7 +20,7 @@ public struct AudioSpeechActivityPolicy: Sendable {
     private static let fullBatchRMSFloor = 0.003
     private static let activeWindowRMSFloor = 0.004
     private static let activeWindowDuration: TimeInterval = 0.25
-    // A blank first pass below both ceilings is "no speech", not "needs repair".
+    // Below both ceilings a blank needs another signal to warrant a retry.
     // Measured (same 0.25 s RMS): blank rows full p50 0.0039/p90 0.0072, max window p50 0.0066/p90 0.0158;
     // transcribed rows full p25 0.0081/p50 0.0142, max window p25 0.0188/p50 0.0359. 75% of blanks, 15% of spoken fall under both.
     static let noiseLevelFullBatchRMSCeiling = 0.006
@@ -79,16 +79,29 @@ public struct AudioSpeechActivityPolicy: Sendable {
 }
 
 extension AudioSpeechActivityPolicy {
-    /// Positive scheduling hint for a new saved batch. Keep the RMS assessment
-    /// used for blank results, live preview and retry completely independent.
+    /// A positive hint can raise saved work in the queue. It never changes
+    /// the RMS assessment or suppresses a recording or a Live preview.
     static func shouldPrioritiseSavedSpeech(_ data: Data, sampleRate: Int, channels: Int) -> Bool {
         let activity = evaluate(data, sampleRate: sampleRate, channels: channels)
-        guard activity.isProbablySilence else { return true }
+        return !activity.isProbablySilence ||
+            hasQuietVoicePattern(data, sampleRate: sampleRate, channels: channels, activity: activity)
+    }
+
+    /// Use only the original, contiguous block currently under consideration.
+    /// This can admit a quiet preview or a single check after a blank reading.
+    package static func hasQuietVoicePattern(_ data: Data, sampleRate: Int, channels: Int, activity: Evaluation) -> Bool {
         // The buffer keeps the packet that crosses 15 seconds. Allow up to
         // one extra second, keeping the pitch analysis bounded for long imports.
         guard sampleRate == 16_000, channels == 1, data.count.isMultiple(of: 2),
               (12_800...512_000).contains(data.count), activity.activeWindowRMS >= 0.0004 else { return false }
-        return data.withUnsafeBytes { hasVoicedBursts($0.bindMemory(to: Int16.self)) }
+        return data.withUnsafeBytes { bytes in
+            let samples = bytes.bindMemory(to: Int16.self)
+            // A syllable can straddle the 40 ms analysis grid. A second
+            // alignment uses the same samples and thresholds, without
+            // retaining audio or stitching across blocks or consent changes.
+            return hasVoicedBursts(samples) ||
+                hasVoicedBursts(UnsafeBufferPointer(rebasing: samples.dropFirst(320)))
+        }
     }
 
     /// Look for two short, internally stable voiced sounds with a dip between

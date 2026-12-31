@@ -413,6 +413,107 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(SHA256.hash(data: try Data(contentsOf: root.appendingPathComponent(original.audioPath))), originalHash)
     }
 
+    func testBlankRawPassOnFaintVoicedAACQueuesRepairAcrossRestartAndRecoversWords() async throws {
+        let databasePath = root.appendingPathComponent("faint-voice.sqlite").path
+        try await reopenDatabase(at: databasePath)
+        let speech = try faintVoicedPCM()
+        let firstService = FreshnessTestTranscriber(recognize: { audio in
+            let activity = AudioSpeechActivityPolicy.evaluate(audio, sampleRate: 16_000, channels: 1)
+            XCTAssertTrue(activity.isProbablySilence, "The raw inference must see the quiet recording")
+            XCTAssertTrue(activity.isBackgroundNoiseLevel)
+            return ""
+        })
+        let firstGovernor = FreshnessTestGovernor()
+        let first = start(service: firstService, governor: firstGovernor)
+        let now = Date()
+        first.continuation.yield(.init(timestamp: now.addingTimeInterval(-20), audioData: speech,
+            duration: Double(speech.count) / 32_000, source: .microphone))
+        let freshRequested = await eventually { await firstGovernor.requestedKinds.last == .freshTranscription }
+        guard freshRequested else {
+            await stop(first)
+            let requests = await firstGovernor.requestedKinds
+            return XCTFail("Expected a fresh permit. Requests \(requests)")
+        }
+        let readsBeforeGrant = await firstService.callCount
+        XCTAssertEqual(readsBeforeGrant, 0)
+        guard let original = try? await queries.getFreshPendingBatch(now: now) else {
+            await stop(first)
+            return XCTFail("A fresh request must have a saved recording")
+        }
+        let media = root.appendingPathComponent(original.audioPath)
+        let beforeGrant = try? Data(contentsOf: media)
+
+        await firstGovernor.grantOne()
+        let firstFinished = await eventually { await firstGovernor.releaseCount == 1 }
+        await stop(first)
+        XCTAssertTrue(firstFinished)
+        let firstCalls = await firstService.callCount
+        XCTAssertEqual(firstCalls, 1, "The fresh permit must only run the raw pass")
+        let originalBytes = try XCTUnwrap(beforeGrant)
+        let frameCount = Int64(speech.count / 2)
+        if AudioRecoveryPath.isRecording(original.audioPath) {
+            XCTAssertNotEqual(fixtureExtension, "m4a")
+            try checkNativeRefusal(for: speech)
+            let restored = try ExactAudioDecoder.decodeRecording(originalBytes, expectedFrames: frameCount)
+            XCTAssertEqual(restored, speech)
+        } else {
+            XCTAssertEqual(media.pathExtension, "m4a")
+            let decoded = try ExactAudioDecoder.decodeRegisteredAAC(originalBytes, expectedFrames: frameCount)
+            XCTAssertEqual(decoded.count, speech.count)
+        }
+        let decoded = try AudioFileDecoder.decodeToPCM(fileURL: media)
+
+        try await reopenDatabase(at: databasePath)
+        let saved = try await queries.getRetainedFirstPassEntry(id: original.id)
+        XCTAssertEqual(saved?.audioPath, original.audioPath)
+        XCTAssertEqual(saved?.text, "")
+        XCTAssertEqual(saved?.audioVariant, "raw")
+        XCTAssertEqual(saved?.transcriptStatus, "needs_repair")
+        XCTAssertEqual(saved?.qualityFlags, AudioPreparationMetadata.faintBlankPending)
+        XCTAssertTrue(saved?.qualityFlags?.split(separator: ",")
+            .contains(Substring(AudioPreparationMetadata.firstPassRepairPending)) == true)
+        let recoveredWork = try await queries.getNewestRepairBatch(recentAt: now)
+        XCTAssertEqual(recoveredWork?.id, original.id)
+        guard recoveredWork?.needsFirstPassRepair == true else {
+            return XCTFail("The reopened queue must retain the blank raw attempt for enhancement")
+        }
+
+        let sentence = "The blue proposal is still a draft."
+        let samples = decoded.data.withUnsafeBytes { buffer in
+            buffer.bindMemory(to: Int16.self).map { Int16(clamping: Int($0) * 4) }
+        }
+        let raised = samples.withUnsafeBytes { Data($0) }
+        XCTAssertNotEqual(raised, decoded.data)
+        let repairService = FreshnessTestTranscriber(recognize: { audio in audio == raised ? sentence : "" })
+        let repairGovernor = FreshnessTestGovernor()
+        let repair = start(service: repairService, governor: repairGovernor)
+        let repairRequested = await eventually { await repairGovernor.requestedKinds.last == .recentTranscription }
+        guard repairRequested else {
+            await stop(repair)
+            return XCTFail("The reopened recording must request its own repair permit")
+        }
+        let repairReadsBeforeGrant = await repairService.callCount
+        XCTAssertEqual(repairReadsBeforeGrant, 0)
+        await repairGovernor.grantOne()
+        let repairFinished = await eventually { await repairGovernor.releaseCount == 1 }
+        await stop(repair)
+        XCTAssertTrue(repairFinished)
+        let repairCalls = await repairService.callCount
+        XCTAssertEqual(repairCalls, 1, "The retained raw attempt lets repair start directly with enhancement")
+        let remaining = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(remaining, 0)
+        let review = try await queries.automaticRefinementCandidate(inputPass: 1,
+            recentSince: now.addingTimeInterval(-60), before: nil, excluding: [])
+        XCTAssertEqual(review?.path, original.audioPath)
+        let recording = try await queries.recordingForRefinement(batchAudioPath: original.audioPath, inputPass: 1)
+        XCTAssertEqual(recording?.inputText, sentence)
+        let entries = try await queries.getContextBatchEntries(batchAudioPath: original.audioPath)
+        XCTAssertEqual(entries.map(\.text), [sentence])
+        XCTAssertEqual(entries.map(\.audioVariant), ["quietVoice"])
+        XCTAssertEqual(entries.first?.detectedLanguage, "en")
+        XCTAssertEqual(try Data(contentsOf: media), originalBytes)
+    }
+
     func testDeferredRepairPreservesPriorTextAcrossDatabaseReopenCancellationAndWorseResults() async throws {
         // Close and reopen an actual on-disk store, not just the manager, so the
         // retained candidate must be recovered from its durable row.
@@ -1792,6 +1893,7 @@ private actor FreshnessTestTranscriber: TranscriptionProtocol {
     private let words: [TranscriptionWord]
     private let texts: [String]
     private let language: String
+    private let recognize: (@Sendable (Data) -> String)?
     private let firstInferenceEntered: XCTestExpectation?
     private let holdCancellationCleanup: Bool
     private var cancellationCleanupContinuation: CheckedContinuation<Void, Never>?
@@ -1803,12 +1905,14 @@ private actor FreshnessTestTranscriber: TranscriptionProtocol {
     private(set) var nonNilPromptCount = 0
 
     init(hold: Bool = false, failCalls: Set<Int> = [], words: [TranscriptionWord] = [], holdCancellationCleanup: Bool = false,
-         texts: [String] = [], language: String = "en", firstInferenceEntered: XCTestExpectation? = nil) {
+         texts: [String] = [], language: String = "en", firstInferenceEntered: XCTestExpectation? = nil,
+         recognize: (@Sendable (Data) -> String)? = nil) {
         self.hold = hold
         self.failCalls = failCalls
         self.words = words
         self.texts = texts
         self.language = language
+        self.recognize = recognize
         self.firstInferenceEntered = firstInferenceEntered
         self.holdCancellationCleanup = holdCancellationCleanup
     }
@@ -1838,9 +1942,9 @@ private actor FreshnessTestTranscriber: TranscriptionProtocol {
             }
             throw error
         }
-        let text = texts.isEmpty
+        let text = recognize?(audioData) ?? (texts.isEmpty
             ? (words.isEmpty ? "The invoice total is twelve dollars." : words.map(\.word).joined(separator: " "))
-            : texts[min(callCount - 1, texts.count - 1)]
+            : texts[min(callCount - 1, texts.count - 1)])
         return .init(text: text, words: words, language: language, duration: 1)
     }
     func allowCompletion() { hold = false }

@@ -277,6 +277,13 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         let running = await governor.automaticReviewStatus()
         XCTAssertEqual(running, .admitted)
 
+        for _ in 0..<3 {
+            let probe = try await governor.tryAcquireQuietPreview()
+            XCTAssertNil(probe)
+            XCTAssertFalse(permit.cancellation.isCancelled)
+        }
+        let stillRunning = await governor.automaticReviewStatus()
+        XCTAssertEqual(stillRunning, .admitted)
         await governor.livePreviewSpeechWindowArrived()
         let revoked = await governor.automaticReviewStatus()
         XCTAssertEqual(revoked, .idle)

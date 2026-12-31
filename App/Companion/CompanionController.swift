@@ -868,7 +868,7 @@ public actor CompanionController {
         default: return false
         }
     }
-    private nonisolated static func isTerminalSourceFailure(_ error: any Error) -> Bool {
+    nonisolated static func isTerminalSourceFailure(_ error: any Error) -> Bool {
         switch error {
         case CompanionError.staleEvidence, CompanionError.nativeStoreMismatch,
              EvidenceUnavailableReason.notPermitted, EvidenceUnavailableReason.evidenceDeleted,

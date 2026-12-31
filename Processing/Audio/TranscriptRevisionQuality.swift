@@ -276,6 +276,15 @@ public struct TranscriptRevisionQuality: Sendable {
                  candidateIsClean: candidateIsClean, wordEvidence: wordEvidence, timing: .ordinary)
     }
 
+    /// A second reading of the same short excerpt is not evidence that the
+    /// rest of the file was covered. A genuine extension must still pass
+    /// the normal first-reading comparison, including the protected terms.
+    static func evaluateExcerptRepair(saved: String, candidate: String,
+                                      confidence: Double?, candidateIsClean: Bool) -> Self {
+        evaluate(stage: .firstPass, saved: saved, candidate: candidate, confidence: confidence,
+                 candidateIsClean: candidateIsClean, wordEvidence: [], timing: .untimedRepair)
+    }
+
     /// Only for an unfinished input still competing for its first save. The
     /// caller verifies the same start sample, a longer range and both hashes.
     /// Never use this to revise an already published or edited transcript.
@@ -307,7 +316,7 @@ public struct TranscriptRevisionQuality: Sendable {
         return true
     }
 
-    private enum Timing { case ordinary, timedExcerpt, timedFullReading, unverifiedExcerpt }
+    private enum Timing { case ordinary, timedExcerpt, timedFullReading, unverifiedExcerpt, untimedRepair }
 
     private static func plainWords(_ text: String, count: Int) -> [Substring]? {
         let words = text.split(whereSeparator: \.isWhitespace).map { field in
@@ -757,7 +766,9 @@ public struct TranscriptRevisionQuality: Sendable {
             // original words survive in order, subject to the checks below.
             return verdict(false, .unsupported)
         }
-        if matched == oldCount && matched == newCount { return verdict(true, .equivalent) }
+        if matched == oldCount && matched == newCount {
+            return timing == .untimedRepair ? verdict(false, .unsupported) : verdict(true, .equivalent)
+        }
         if let confidence, !confidence.isFinite || confidence > 1 || confidence < 0.65 {
             return verdict(false, .confidence)
         }
