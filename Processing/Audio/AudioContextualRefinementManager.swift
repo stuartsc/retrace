@@ -416,7 +416,7 @@ public actor AudioContextualRefinementManager {
         }
 
         guard let fileVersion else { return .unavailableSource(phase: .media) }
-        let requiresManifest = scoped || recording.hasLiveWordOrigin
+        let requiresManifest = scoped || recording.requiresRegisteredMedia
         let decoded: AudioFileDecoder.DecodedAudio
         let legacyFence: NativeMutationFence?
         let originalManifest: AudioMediaManifest?
@@ -424,7 +424,7 @@ public actor AudioContextualRefinementManager {
             try privacyFence?.withAdmission {}
             if requiresManifest {
                 guard let mediaReader else { return .deferred(phase: .media, reason: "reader_unavailable") }
-                let legacy = manual && !recording.hasLiveWordOrigin ? (storageRoot, recording.startTime) : nil
+                let legacy = manual && !recording.requiresRegisteredMedia ? (storageRoot, recording.startTime) : nil
                 (decoded, legacyFence, originalManifest) = try await mediaReader.decode(path: batchPath, source: recording.source, file: fileURL,
                     version: fileVersion, legacy: legacy)
             } else {
@@ -535,7 +535,7 @@ public actor AudioContextualRefinementManager {
         }
         let selected = repair.map(TranscriptRevisionQuality.spellingMeasurement) ?? quality
         Log.info("[AudioRevision] " + selected.diagnostic, category: .processing)
-        guard selected.accept else {
+        guard selected.accept, !recording.isUnmarkedShortReply else {
             return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
         guard Self.acceptsContextualRevision(saved: saved, candidate: repair?.text ?? candidate,

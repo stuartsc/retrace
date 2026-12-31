@@ -63,6 +63,26 @@ final class ProgressiveRecallSearchTests: XCTestCase {
         }
     }
 
+    func testLegacyShortReplyStillSearchesWhenAnOldLanguageGuessIsNotSearchable() async throws {
+        try await withStore(source: .native) { fixture in
+            let queries = AudioTranscriptionQueries(db: fixture.nativeConnection.getConnection()!)
+            let path = "audio/2023/11/14/batch_1700000000000_microphone_issued.m4a"
+            let id = try await queries.insertRawBatch(startTime: self.start, endTime: self.start.addingTimeInterval(15),
+                source: .microphone, audioPath: path, audioSize: 30)
+            try await queries.updateBatchOutcome(id: id, text: "Cedar thanks", transcriptStatus: "needs_review",
+                detectedLanguage: "en", audioVariant: "raw", qualityFlags: "short_text,variant:raw,language_hint:en,attempts:1")
+            try fixture.nativeConnection.execute(sql: "UPDATE audio_captures SET pipeline_version=9 WHERE id=\(id)")
+            let query = SearchQuery(text: "Cedar")
+            let before = try await fixture.adapter.searchAudio(query: query)
+            XCTAssertEqual(before.hits.map(\.record.id), [id])
+            _ = try await queries.insertTranscription(sessionID: nil, text: "Cedar other words", startTime: self.start,
+                endTime: self.start.addingTimeInterval(2), source: .microphone, confidence: 0.6, words: [],
+                audioPath: path, transcriptionPass: 2, batchAudioPath: path, transcriptStatus: "language_uncertain")
+            let after = try await fixture.adapter.searchAudio(query: query)
+            XCTAssertEqual(after.hits.map(\.record.id), [id])
+        }
+    }
+
     func testPromotedRawDraftAppearsOnceAndEarlierSearchProofCannotReopenIt() async throws {
         try await withStore(source: .native) { fixture in
             let queries = AudioTranscriptionQueries(db: fixture.nativeConnection.getConnection()!)

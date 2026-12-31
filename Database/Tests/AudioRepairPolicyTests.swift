@@ -813,6 +813,101 @@ final class AudioRepairPolicyTests: XCTestCase {
         XCTAssertFalse(late)
     }
 
+    func testCompletedLegacyShortAnswerCanBeCheckedLocallyWithoutEnrollingOrRewritingIt() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/2027/01/15/batch_1800000000000_microphone_original.m4a"
+        let id = try await seedLegacyAnswer(queries, path: path, start: start)
+        let first = try await queries.automaticRefinementSelection(inputPass: 1,
+            scope: .missed(since: start, before: start.addingTimeInterval(900)), cursor: nil, excluding: [])
+        guard case .candidate(let chosen) = first else { return XCTFail("A finished short answer should reach local review") }
+        XCTAssertEqual(chosen.path, path)
+        let snapshot = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let original = try XCTUnwrap(snapshot)
+        XCTAssertEqual(original.inputText, "No thanks.")
+        XCTAssertFalse(original.isRetainedWindowedExcerpt)
+        let speakerRows = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+        XCTAssertTrue(speakerRows.isEmpty)
+
+        try await executeAudioFixture("UPDATE audio_captures SET text='Correction' WHERE id=\(id)")
+        let stale = try await queries.markWordingReviewed(batchAudioPath: path, expected: original, mediaIsCurrent: { true })
+        XCTAssertFalse(stale)
+        let corrected = try await queries.getContextEntry(id: id)
+        XCTAssertEqual(corrected?.text, "Correction")
+        XCTAssertFalse(corrected?.qualityFlags?.contains(AudioPreparationMetadata.wordReview) ?? true)
+    }
+
+    func testLegacyShortReplyAcceptsNormalApostrophesAndDiacriticsButCannotRewriteByItself() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/2027/01/15/batch_1800000000000_microphone_curly.m4a"
+        let id = try await seedLegacyAnswer(queries, path: path, start: start)
+        try await executeAudioFixture("UPDATE audio_captures SET text='I’m José' WHERE id=\(id)")
+        let current = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let input = try XCTUnwrap(current)
+        let rejected = try await queries.replacePass1RecordsForBatch(batchAudioPath: path, with: [
+            (nil, "I’m Joseph instead.", start, start.addingTimeInterval(2), .microphone,
+             0.99, [], path, 2, path, "transcribed", "en", "raw", nil)
+        ], expectedRecording: input, mediaIsCurrent: { true })
+        XCTAssertTrue(rejected.isEmpty)
+        let visible = try await queries.getTranscriptions(from: start, to: start.addingTimeInterval(15))
+        XCTAssertEqual(visible.map(\.text), ["I’m José"])
+    }
+
+    func testLegacyReviewDoesNotUseAlphabetAsAProxyForSpeechOrAuthoriseAName() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let path = "audio/2027/01/15/batch_1800000000000_microphone_uncertain.m4a"
+        let id = try await seedLegacyAnswer(queries, path: path, start: start)
+        try await executeAudioFixture("UPDATE audio_captures SET text='[大丈夫]' WHERE id=\(id)")
+        let selected = try await queries.automaticRefinementCandidate(inputPass: 1, recentSince: start,
+            before: nil, excluding: [])
+        XCTAssertEqual(selected?.path, path)
+        let input = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+        XCTAssertEqual(input?.inputText, "[大丈夫]")
+        XCTAssertEqual(input?.requiresRegisteredMedia, true)
+        let exposed = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+        XCTAssertTrue(exposed.isEmpty)
+    }
+
+    func testLegacyShortAnswerExcludesPendingJunkAndAmbiguousRecordings() async throws {
+        let queries = try await makeQueries()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let flags = "short_text,variant:raw,language_hint:en,attempts:1"
+        let changes = [
+            "quality_flags='short_text'", "quality_flags='\(flags),junk_pattern'",
+            "quality_flags='\(flags),\(AudioPreparationMetadata.firstPassRepairPending)'",
+            "quality_flags='\(flags),\(AudioPreparationMetadata.contextRequested)'",
+            "pipeline_version=8", "transcript_status='needs_repair'", "detected_language='ja'",
+            "audio_size=NULL", "audio_variant='enhanced'", "confidence=0.95", "start_time=start_time+1",
+            "text='Three separate words'", "text='(clicking)'", "text='[silence]'",
+            "text='*music*'", "text='[_TT_23]'", "text='[decode_error]'", "text='[hallucination]'",
+            "text='No' || char(0) || 'thanks'", "text='No' || char(9) || 'thanks please'",
+            "text='No' || char(160) || 'thanks please'", "text='No' || char(10) || 'thanks'",
+            "text='...'", "text='   '", "text='? []'", "text='[ SOUND ]'", "text='[笑い]'", "text='(笑)'",
+            "text='[　]'", "text='[é]' || char(10) || 'hi'"
+        ]
+        for (i, change) in changes.enumerated() {
+            let path = "audio/2027/01/15/batch_1800000000000_microphone_unverified_\(i).m4a"
+            let id = try await seedLegacyAnswer(queries, path: path, start: start)
+            try await executeAudioFixture("UPDATE audio_captures SET \(change) WHERE id=\(id)")
+            let input = try await queries.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+            XCTAssertNil(input, "Ineligible legacy row \(i)")
+        }
+        let selected = try await queries.automaticRefinementCandidate(inputPass: 1, recentSince: start, before: nil, excluding: [])
+        XCTAssertNil(selected)
+    }
+
+    private func seedLegacyAnswer(_ queries: AudioTranscriptionQueries, path: String, start: Date) async throws -> Int64 {
+        let id = try await seedRetainedDraft(queries, path: path, start: start,
+            flag: "short_text,variant:raw,language_hint:en,attempts:1")
+        try await executeAudioFixture("""
+            UPDATE audio_captures SET text='No thanks.', detected_language='en',
+                audio_variant='raw', pipeline_version=9 WHERE id=\(id)
+            """)
+        return id
+    }
+
     func testPendingRepairAndUnrecognisedRawTextCannotMasqueradeAsRetainedDrafts() async throws {
         let queries = try await makeQueries()
         let start = Date(timeIntervalSince1970: 1_800_000_000)

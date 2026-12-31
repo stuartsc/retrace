@@ -78,6 +78,162 @@ final class RetainedDraftReviewIntegrationTests: XCTestCase {
         try await checkReviews(localDraft: true)
     }
 
+    func testLegacyShortResponseRequiresVerifiedAudioForBothReviews() async throws {
+        try await checkLegacyShortResponse(agrees: false, timed: true)
+    }
+
+    func testLegacyShortResponseWithStrongAgreementCompletesAfterOneReview() async throws {
+        try await checkLegacyShortResponse(agrees: true, timed: true)
+    }
+
+    func testLegacyShortResponseRequiresEachWordToBeConfidentAndTimedWithinTheRecording() {
+        func agrees(word: String = "thanks.", start: Double = 0.3, end: Double = 0.6,
+                    confidence: Double? = 0.90, language: String? = "en") -> Bool {
+            let words = [TranscriptionWord(word: "No", start: 0, end: 0.3, confidence: 1),
+                         TranscriptionWord(word: word, start: start, end: end, confidence: confidence)]
+            let reading = DetailedTranscriptionResult(text: "No thanks.", words: words, language: language,
+                                                       wordTimingCoverage: .complete)
+            return LocalAudioRefinementDecode.agreesWithShortReply("No thanks.", result: reading, duration: 0.6)
+        }
+        XCTAssertTrue(agrees())
+        XCTAssertFalse(agrees(confidence: 0.89))
+        XCTAssertFalse(agrees(confidence: nil))
+        XCTAssertFalse(agrees(confidence: .nan))
+        XCTAssertFalse(agrees(confidence: 1.1))
+        XCTAssertFalse(agrees(word: "proceed."))
+        XCTAssertFalse(agrees(language: nil))
+        XCTAssertFalse(agrees(start: 0.29))
+        XCTAssertFalse(agrees(start: 0.6))
+        XCTAssertFalse(agrees(end: 0.61))
+        XCTAssertFalse(agrees(end: .nan))
+    }
+
+    func testLegacyShortResponseWithUncertainTimingStillRequestsContext() async throws {
+        try await checkLegacyShortResponse(agrees: true, timed: false)
+    }
+
+    private func checkLegacyShortResponse(agrees: Bool, timed: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("legacy-short-response-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = DatabaseManager(databasePath: root.appendingPathComponent("private.sqlite").path)
+        do {
+            try await exerciseLegacyShortResponse(database: database, root: root, agrees: agrees, timed: timed)
+            try await database.close()
+        } catch {
+            try? await database.close()
+            throw error
+        }
+    }
+
+    private func exerciseLegacyShortResponse(database: DatabaseManager, root: URL, agrees: Bool, timed: Bool) async throws {
+        try await database.initialize()
+        let connection = await database.getConnection()
+        let db = try XCTUnwrap(connection)
+        let queries = AudioTranscriptionQueries(db: db)
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let end = start.addingTimeInterval(3)
+        let source: AudioSource = .microphone
+        let original = "No thanks."
+        let contradiction = "Yes, please approve the Brisbane proposal."
+        let neighbour = "The committee discussed the new shipping contract."
+        let flags = "short_text,variant:raw,language_hint:en,attempts:1"
+        let frameCount = 48_000
+        let saved = try await writer.writeFullBatch(audioData: Self.signal(frames: frameCount, frequency: 0.09),
+            timestamp: start, source: source)
+        let path = saved.filePath
+        let file = root.appendingPathComponent(path)
+        let bytes = try Data(contentsOf: file)
+        let decoded = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: Int64(frameCount))
+        let rawID = try await queries.insertRawBatch(startTime: start, endTime: end, source: source,
+            audioPath: path, audioSize: saved.fileSize)
+        // Build 2612.29.1 wrote this terminal row before the retained-local-draft marker existed.
+        try await queries.updateBatchOutcome(id: rawID, text: original, transcriptStatus: "needs_review",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: flags)
+        let pinned = try SQLiteConnection(db: db).execute(sql: """
+            UPDATE audio_captures SET pipeline_version = 9 WHERE id = \(rawID) AND audio_size > 0
+            """)
+        XCTAssertEqual(pinned, 1)
+
+        let manifest = AudioMediaManifest(nativeStoreID: try await database.activityStoreID(), source: source,
+            relativePath: path, sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+            frameCount: Int64(frameCount), sourceRanges: [
+                .init(source: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+                    sampleCount: Int64(frameCount), sampleRate: 16_000, approximateOrigin: start),
+                    batchStartSample: 0)
+            ])
+        let verified = AudioRefinementMediaReader { requestedPath, requestedSource in
+            guard requestedPath == path, requestedSource == source else { throw CocoaError(.fileReadNoSuchFile) }
+            return (manifest, try Data(contentsOf: file))
+        }
+        let missing = AudioRefinementMediaReader(authorizeLegacy: { _ in
+            XCTFail("An unmarked short response must not receive legacy media access")
+        }) { _, _ in
+            throw AudioRefinementMediaError.missingManifest(NativeMutationFence())
+        }
+        let model = RetainedDraftReviewModel(text: agrees ? original : contradiction, timed: timed)
+
+        func reviewQuality(using reader: AudioRefinementMediaReader) async -> AudioRefinementManager.RefinementResult {
+            let manager = AudioRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                audioWriter: writer, storageRoot: root, mediaReader: reader)
+            return await manager.processAllPendingRefinements(maxBatches: 1, recentSince: start)
+        }
+
+        func reviewContext(using reader: AudioRefinementMediaReader) async -> AudioContextualRefinementManager.RefinementResult {
+            let manager = AudioContextualRefinementManager(transcriptionService: model, transcriptionQueries: queries,
+                audioWriter: writer, storageRoot: root, mediaReader: reader)
+            return await manager.processAllPendingRefinements(runMode: .manual, maxBatches: 1, recentSince: start)
+        }
+
+        try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            let missingQuality = await reviewQuality(using: missing)
+            XCTAssertEqual(missingQuality.failedCount, 1)
+            let unchanged = try await queries.getRetainedFirstPassEntry(id: rawID)
+            XCTAssertEqual(unchanged?.qualityFlags, flags)
+
+            let quality = await reviewQuality(using: verified)
+            XCTAssertEqual(quality.attemptedCount, 1)
+            XCTAssertEqual(quality.keptCount, 1)
+            XCTAssertEqual(quality.refinedCount, 0)
+            let afterQuality = try await queries.getRetainedFirstPassEntry(id: rawID)
+            if agrees && timed {
+                XCTAssertEqual(afterQuality?.text, original)
+                XCTAssertEqual(afterQuality?.qualityFlags, flags + "," + AudioPreparationMetadata.wordReview)
+                let followup = await reviewQuality(using: verified)
+                XCTAssertEqual(followup.attemptedCount, 0)
+                return
+            }
+            let reviewedFlags = [flags, AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested]
+            XCTAssertEqual(afterQuality?.text, original)
+            XCTAssertEqual(afterQuality?.qualityFlags, reviewedFlags.joined(separator: ","))
+
+            try await saveNeighbour(neighbour, source: source, start: start.addingTimeInterval(-10), writer: writer,
+                queries: queries)
+            let missingContext = await reviewContext(using: missing)
+            XCTAssertEqual(missingContext.failedCount, 1)
+
+            let context = await reviewContext(using: verified)
+            XCTAssertEqual(context.attemptedCount, 1)
+            XCTAssertEqual(context.keptCount, 1)
+            XCTAssertEqual(context.refinedCount, 0)
+            let retainedRow = try await queries.getRetainedFirstPassEntry(id: rawID)
+            let retained = try XCTUnwrap(retainedRow)
+            XCTAssertEqual(retained.text, original)
+            XCTAssertEqual(retained.transcriptionPass, 1)
+            XCTAssertEqual(retained.transcriptStatus, "needs_review")
+            XCTAssertEqual(retained.qualityFlags, (reviewedFlags + [AudioPreparationMetadata.contextReview]).joined(separator: ","))
+            XCTAssertEqual(retained.audioPath, path)
+            XCTAssertNil(retained.batchAudioPath)
+            let visible = try await queries.getTranscriptions(from: start, to: end)
+            XCTAssertEqual(visible, [retained])
+        }
+        let calls = await model.calls
+        XCTAssertEqual(calls.map(\.prompt), agrees && timed ? [nil] : [nil, neighbour])
+        XCTAssertEqual(calls.map(\.pcm), agrees && timed ? [decoded.data] : [decoded.data, decoded.data])
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
     func testContextSubstitutionAfterRejectedQualityReviewOnFullRecording() async throws {
         try await checkContextSubstitution(retainedExcerpt: false)
     }

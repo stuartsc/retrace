@@ -27,6 +27,94 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         try await checkBacklog(missedHours: 36, lowPowerDuringCatchUp: true)
     }
 
+    func testAutomaticReviewsKeepRegisteredUnmarkedShortReply() async throws {
+        try await checkRegisteredShortReply(agree: false)
+    }
+
+    func testAutomaticReviewFinishesRegisteredShortReplyOnStrongAgreement() async throws {
+        try await checkRegisteredShortReply(agree: true)
+    }
+
+    private func checkRegisteredShortReply(agree: Bool) async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        try await fixture.owner.configure(nil)
+        let authority = try XCTUnwrap(fixture.owner.localReviewAuthority)
+        let original = "No thanks."
+        let originalFlags = "short_text,variant:raw,language_hint:en,attempts:1"
+        let receipt = try await fixedAAC(fixture, age: 35, prepareDraft: false)
+        let start = receipt.startTimestamp
+        let end = receipt.endTimestamp
+        let path = receipt.relativePath
+        let file = receipt.fileURL
+        let bytes = try Data(contentsOf: file)
+        let pcm = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: receipt.frameCount).data
+        let id = receipt.rawBatchID
+        // Seed the finished 2612.29.1 row before the retained-local-draft flag existed.
+        try await fixture.queries.updateBatchOutcome(id: id, text: original, transcriptStatus: "needs_review",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: originalFlags)
+        let connection = await fixture.database.getConnection()
+        let pinned = try SQLiteConnection(db: XCTUnwrap(connection)).execute(sql:
+            "UPDATE audio_captures SET pipeline_version=9 WHERE id=\(id) AND audio_size>0")
+        XCTAssertEqual(pinned, 1)
+        let manifest = try await fixture.media.register(receipt)
+        let earlier = start.addingTimeInterval(-15)
+        let contextPath = "audio/batch_\(Int64(earlier.timeIntervalSince1970 * 1000))_microphone_context.m4a"
+        try FileManager.default.copyItem(at: file, to: fixture.root.appendingPathComponent(contextPath))
+        for pass in [1, 3] {
+            _ = try await fixture.queries.insertTranscription(sessionID: nil, text: Self.neighbour,
+                startTime: earlier, endTime: earlier.addingTimeInterval(1), source: .microphone, confidence: nil,
+                words: [], audioPath: contextPath, transcriptionPass: pass, batchAudioPath: contextPath)
+        }
+        if agree { await fixture.model.returnConfidentReading(original) }
+
+        try await assertDefaultReviewPicks(path, pass: 1, fixture: fixture)
+        let priority = try await runTurn(priority: AudioReviewPriority(), governor: fixture.governor,
+            quality: fixture.quality, context: fixture.context, now: fixture.now, authority: authority)
+        let afterQuality = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+        if agree {
+            XCTAssertEqual(afterQuality?.text, original)
+            XCTAssertEqual(afterQuality?.qualityFlags, originalFlags + "," + AudioPreparationMetadata.wordReview)
+            let calls = await fixture.model.calls
+            XCTAssertEqual(calls.count, 1)
+            XCTAssertTrue(calls.allSatisfy { $0.automaticallyAdmitted && $0.pcm == pcm && $0.prompt == nil })
+            let next = try await fixture.queries.automaticRefinementCandidate(inputPass: 2,
+                recentSince: earlier, before: nil, excluding: [])
+            XCTAssertNil(next)
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+            return
+        }
+        let qualityFlags = [originalFlags, AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested]
+        XCTAssertEqual(afterQuality?.qualityFlags, qualityFlags.joined(separator: ","))
+        XCTAssertEqual(afterQuality?.text, original)
+
+        try await assertDefaultReviewPicks(path, pass: 2, fixture: fixture)
+        fixture.clock.advance(60)
+        await fixture.governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: .init(observedAt: fixture.now,
+            sampleUptime: fixture.clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
+            oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
+        _ = try await runTurn(priority: priority, governor: fixture.governor, quality: fixture.quality,
+            context: fixture.context, now: fixture.now, authority: authority)
+
+        let afterContext = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+        let retained = try XCTUnwrap(afterContext)
+        XCTAssertEqual(retained.qualityFlags, (qualityFlags + [AudioPreparationMetadata.contextReview]).joined(separator: ","))
+        XCTAssertEqual(retained.text, original)
+        XCTAssertEqual(retained.transcriptionPass, 1)
+        XCTAssertEqual(retained.transcriptStatus, "needs_review")
+        XCTAssertEqual(retained.audioPath, path)
+        XCTAssertNil(retained.batchAudioPath)
+        let found = try await fixture.queries.searchTranscriptions(query: "thanks")
+        XCTAssertEqual(found, [retained])
+        let calls = await fixture.model.calls
+        XCTAssertEqual(calls.map(\.prompt), [nil, Self.neighbour])
+        XCTAssertTrue(calls.allSatisfy { $0.pcm == pcm && $0.automaticallyAdmitted })
+        let reads = await fixture.reads.events
+        XCTAssertTrue(reads.contains(.verified(path)))
+        let registered = try await fixture.markers.audioManifest(relativePath: path)
+        XCTAssertEqual(registered, manifest)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
     func testOrdinaryGrantReviewsPlayableDraftAfterMissingQualityMedia() async throws {
         try await checkMissingMedia(.missingFile, needsContext: false)
     }
@@ -150,7 +238,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     // reader, registration and review run even on a host with no AAC encoder.
     // The packet table declares 171,707 valid frames after priming and padding.
     private func fixedAAC(_ fixture: RecoveryReviewFixture, age: TimeInterval,
-                          text: String = AutomaticReviewBacklogTests.original) async throws -> PersistedAudioBatchReceipt {
+                          text: String = AutomaticReviewBacklogTests.original,
+                          prepareDraft: Bool = true) async throws -> PersistedAudioBatchReceipt {
         let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let input = project.appendingPathComponent(
@@ -167,7 +256,9 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         try bytes.write(to: file, options: .withoutOverwriting)
         let id = try await fixture.queries.insertRawBatch(startTime: start, endTime: end, source: .microphone,
             audioPath: path, audioSize: Int64(bytes.count))
-        try await preserveReviewDraft(id: id, text: text, queries: fixture.queries, reader: fixture.reader)
+        if prepareDraft {
+            try await preserveReviewDraft(id: id, text: text, queries: fixture.queries, reader: fixture.reader)
+        }
         return .init(rawBatchID: id, relativePath: path, fileURL: file, fileSize: Int64(bytes.count), frameCount: frames,
             sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: start, endTimestamp: end, sourceRanges: [
                 .init(source: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
@@ -1722,6 +1813,8 @@ private actor BacklogReviewTranscriber: TranscriptionProtocol {
     let governor: BackgroundProcessingGovernor
     private(set) var calls: [Call] = []
     private var resultGate: AsyncStream<Void>?
+    private var confirmedReading: String?
+    func returnConfidentReading(_ value: String) { confirmedReading = value }
 
     init(text: String, governor: BackgroundProcessingGovernor) {
         self.text = text
@@ -1742,6 +1835,14 @@ private actor BacklogReviewTranscriber: TranscriptionProtocol {
             resultGate = nil
             var iterator = gate.makeAsyncIterator()
             _ = await iterator.next()
+        }
+        if let value = confirmedReading {
+            let result = value.split(separator: " ").enumerated().map { index, token in
+                let start = Double(index) * 0.3
+                return TranscriptionWord(word: String(token), start: start, end: start + 0.24, confidence: 0.96)
+            }
+            return .init(text: value, words: result, language: "en", duration: Double(data.count) / 32_000,
+                         wordTimingCoverage: .complete)
         }
         let words = text.split(separator: " ").map {
             TranscriptionWord(word: String($0), start: 0.1, end: 0.35, confidence: 0.95)
