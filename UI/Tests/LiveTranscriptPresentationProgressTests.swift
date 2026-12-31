@@ -1,3 +1,4 @@
+import App
 import Database
 import Foundation
 import Shared
@@ -125,6 +126,100 @@ final class LiveTranscriptPresentationProgressTests: XCTestCase {
         XCTAssertEqual(excerptOnly.latestDraft?.stage, .preview)
         XCTAssertNil(excerptOnly.latestCompleted)
         XCTAssertEqual(LiveTranscriptFeed.readableWords("  25  "), "25")
+    }
+
+    func testLoadedChecksDistinguishRetainedDraftsFromCompletedContext() {
+        let word = AudioPreparationMetadata.wordReview
+        let context = AudioPreparationMetadata.contextReview
+        let requested = AudioPreparationMetadata.contextRequested
+        let excerpt = AudioPreparationMetadata.reviewedWindowedExcerpt
+        let rows = [
+            row(1, text: "Still a draft"),
+            row(2, text: "Original words kept", status: "needs_review", flags: "\(excerpt),\(word)"),
+            row(3, text: "Waiting for context", flags: "\(word),\(requested)"),
+            row(4, text: "Context kept the original wording", flags: "\(word),\(requested),\(context)"),
+            row(5, text: "Second pass words", pass: 2),
+            row(6, text: "Second pass context checked", pass: 2, flags: word),
+            row(7, text: "Third pass words", pass: 3)
+        ]
+
+        assertLoadedChecks(rows, withWords: 7, checked: 6, withContext: 3, keptDraft: 3, awaitingContext: 1)
+        assertLoadedChecks(rows.filter { $0.id != 3 }, withWords: 6, checked: 5, withContext: 3,
+                           keptDraft: 2, awaitingContext: 0)
+    }
+
+    func testLoadedChecksUseExactRecordingAndSourceAndKeepOnlyTheHighestStage() {
+        let batch = "audio/batch.m4a"
+        let word = AudioPreparationMetadata.wordReview
+        let requested = AudioPreparationMetadata.contextRequested
+        let rows = [
+            row(1, text: "First sentence", flags: "\(word),\(requested)", batchAudioPath: batch),
+            row(2, text: "Second sentence", hasAudioPath: false, batchAudioPath: batch),
+            row(3, text: "Review superseded both sentences", pass: 3, audioPath: batch, batchAudioPath: ""),
+            row(4, text: "Separate system audio", source: .system, batchAudioPath: batch),
+            row(5, text: "First filename", audioPath: "audio/caf\u{00E9}.m4a"),
+            row(6, text: "Distinct filename bytes", audioPath: "audio/cafe\u{0301}.m4a")
+        ]
+
+        assertLoadedChecks(rows, withWords: 4, checked: 1, withContext: 1, keptDraft: 0, awaitingContext: 0)
+        assertLoadedChecks(Array(rows.reversed()), withWords: 4, checked: 1, withContext: 1,
+                           keptDraft: 0, awaitingContext: 0)
+        // Conflicting sentence receipts cannot prove the entire recording was checked.
+        assertLoadedChecks(rows.filter { $0.id != 3 }, withWords: 4, checked: 0, withContext: 0,
+                           keptDraft: 0, awaitingContext: 0)
+        assertLoadedChecks(rows.filter { $0.id > 3 || $0.id == 1 }, withWords: 4, checked: 1, withContext: 0,
+                           keptDraft: 1, awaitingContext: 1)
+    }
+
+    func testUncertainAndUnchangedFirstReadingsRemainVisibleAfterAFollowUp() {
+        let word = AudioPreparationMetadata.wordReview
+        let request = AudioPreparationMetadata.contextRequested
+        let context = AudioPreparationMetadata.contextReview
+        let uncertain = row(1, text: "Saved draft", status: "language_uncertain", flags: "\(word),\(request)")
+        let completed = row(1, text: "Saved draft", status: "language_uncertain", flags: "\(word),\(request),\(context)")
+        let failed = row(2, text: "Failed to improve", status: "refinement_failed")
+        let skipped = row(3, text: "Skipped for now", status: "refinement_skipped")
+        assertLoadedChecks([uncertain, failed, skipped], withWords: 3, checked: 1, withContext: 0,
+                           keptDraft: 1, awaitingContext: 1)
+        assertLoadedChecks([completed, failed, skipped], withWords: 3, checked: 1, withContext: 1,
+                           keptDraft: 1, awaitingContext: 0)
+    }
+
+    func testFailedThirdAttemptDoesNotUndoPublishedSecondPassOrSettleARequest() {
+        let failed = row(1, text: "Saved second pass", status: "refinement_failed", pass: 2)
+        let requested = row(2, text: "Request alone", flags: AudioPreparationMetadata.contextRequested)
+        let unauthorised = row(3, text: "Marker alone", flags: AudioPreparationMetadata.contextReview)
+        assertLoadedChecks([failed, requested, unauthorised], withWords: 3, checked: 1, withContext: 0,
+                           keptDraft: 0, awaitingContext: 0)
+    }
+
+    func testLoadedChecksRejectUnusableRecordingsAndLookalikeReceipts() {
+        let word = AudioPreparationMetadata.wordReview
+        let context = AudioPreparationMetadata.contextReview
+        let requested = AudioPreparationMetadata.contextRequested
+        let unusable = [
+            row(1, text: "Missing audio link", pass: 3, hasAudioPath: false),
+            row(2, text: "Empty audio links", pass: 3, audioPath: "", batchAudioPath: ""),
+            row(3, text: "Third-party words", pass: 3, source: .zoom),
+            row(4, text: "Broken output", status: "refinement_failed", pass: 3),
+            row(5, text: "(water running)", pass: 3),
+            row(6, text: "[BLANK_AUDIO]", pass: 3),
+            row(7, text: "  ", pass: 3),
+            row(8, text: "Unknown pass", pass: 4, flags: word),
+            row(9, text: "Invalid pass", pass: 0, flags: word)
+        ]
+        assertLoadedChecks(unusable, withWords: 0, checked: 0, withContext: 0, keptDraft: 0, awaitingContext: 0)
+
+        let fakeWord = row(10, text: "Draft", flags: "prefix_\(word),\(requested)")
+        let fakeContext = row(11, text: "Still waiting", flags: "\(word),\(requested),\(context)_suffix")
+        let fakeRequest = row(12, text: "Draft kept", flags: "\(word),\(requested)_suffix")
+        let repairPending = row(13, text: "Conflicting receipt", pass: 2,
+                                flags: "\(word),\(AudioPreparationMetadata.firstPassRepairPending)")
+        assertLoadedChecks([fakeWord, fakeContext, fakeRequest], withWords: 3, checked: 2,
+                           withContext: 0, keptDraft: 2, awaitingContext: 1)
+        let repair = TranscriptPreparation.loadedChecks([repairPending])
+        XCTAssertEqual(repair.checked, 0)
+        XCTAssertEqual(repair.withContext, 0)
     }
 
     func testExplicitSearchPagesPastPendingAudioWithABudgetAndRetainsThePinnedScope() async throws {
@@ -371,12 +466,24 @@ final class LiveTranscriptPresentationProgressTests: XCTestCase {
         model.setActive(false)
     }
 
+    private func assertLoadedChecks(_ rows: [AudioTranscription], withWords: Int, checked: Int, withContext: Int,
+                                    keptDraft: Int, awaitingContext: Int, file: StaticString = #filePath, line: UInt = #line) {
+        let counts = TranscriptPreparation.loadedChecks(rows)
+        XCTAssertEqual(counts.withWords, withWords, file: file, line: line)
+        XCTAssertEqual(counts.checked, checked, file: file, line: line)
+        XCTAssertEqual(counts.withContext, withContext, file: file, line: line)
+        XCTAssertEqual(counts.keptDraft, keptDraft, file: file, line: line)
+        XCTAssertEqual(counts.awaitingContext, awaitingContext, file: file, line: line)
+    }
+
     private func row(_ id: Int64, text: String = "", status: String = "transcribed",
                      pass: Int = 1, source: AudioSource = .microphone, flags: String? = nil,
-                     offset: TimeInterval = 0) -> AudioTranscription {
+                     offset: TimeInterval = 0, audioPath: String? = nil, hasAudioPath: Bool = true,
+                     batchAudioPath: String? = nil) -> AudioTranscription {
         let start = day.addingTimeInterval(offset + Double(id) * 10)
+        let recordingPath = hasAudioPath ? (audioPath ?? "audio/authored-\(id).m4a") : nil
         return .init(id: id, sessionID: nil, text: text, startTime: start, endTime: start.addingTimeInterval(15),
-            source: source, confidence: nil, createdAt: day, audioPath: "audio/authored-\(id).m4a",
+            source: source, confidence: nil, createdAt: day, audioPath: recordingPath, batchAudioPath: batchAudioPath,
             transcriptStatus: status, qualityFlags: flags, transcriptionPass: pass)
     }
 }

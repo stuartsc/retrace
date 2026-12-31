@@ -67,10 +67,14 @@ final class RefinementLoopPolicyTests: XCTestCase {
         XCTAssertTrue(cpuEvents.isEmpty)
     }
 
-    private func readinessTurn(manual: Bool = false, clock: QuietGrantClock = QuietGrantClock()) async throws
+    private func readinessTurn(manual: Bool = false, clock: QuietGrantClock = QuietGrantClock(),
+                               atClockRead: @escaping @Sendable () -> Void = {}) async throws
         -> (BackgroundProcessingGovernor, BackgroundProcessingPermit) {
         clock.advance(1)
-        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: {
+            atClockRead()
+            return clock.now
+        })
         let sample = ResourceUsageSnapshot(observedAt: Date(), sampleUptime: 1, cpuPercent: 12,
             systemCPUPercent: 25, systemFiveSecondCPUPercent: 25, logicalCoreCount: 10,
             oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)
@@ -177,6 +181,107 @@ final class RefinementLoopPolicyTests: XCTestCase {
         await assertReadiness(worker, true)
         await worker.cleanup()
         await assertReadiness(worker, false)
+    }
+
+    func testLocalReviewFailureRemainsVisibleUntilAnActualReadingSucceeds() async throws {
+        let (governor, turn) = try await readinessTurn()
+        let backend = QualityReadinessBackend()
+        let worker = BackgroundTranscriptionService(service: backend, governor: governor,
+            qualityModelURL: try readinessModelFile())
+        func check(_ expected: BackgroundTranscriptionService.ReviewFault?,
+                   file: StaticString = #filePath, line: UInt = #line) async {
+            let status = await worker.reviewFault
+            XCTAssertEqual(status, expected, file: file, line: line)
+        }
+        await check(nil)
+        await backend.setReply(.missingModel)
+        do {
+            try await readQuality(worker, on: turn)
+            XCTFail("A missing model cannot check the recording")
+        } catch TranscriptionError.modelLoadFailed {}
+        await check(.model)
+        try await worker.initialize()
+        await check(.model)
+        await backend.setReply(.invalidAudio)
+        do {
+            try await readQuality(worker, on: turn)
+            XCTFail("Invalid audio cannot check the model")
+        } catch TranscriptionError.audioFormatError {}
+        await check(.model)
+
+        let interrupted = BackgroundProcessingPermit(threadCount: 1)
+        await backend.setReply(.cancel(interrupted.cancellation))
+        do {
+            try await readQuality(worker, on: interrupted)
+            XCTFail("A cancelled attempt cannot clear the fault")
+        } catch is CancellationError {}
+        await check(.model)
+        await backend.setReply(.blank)
+        try await readQuality(worker, on: turn)
+        await check(nil)
+        await assertReadiness(worker, false)
+        await backend.setReply(.failure)
+        do {
+            try await readQuality(worker, on: turn, prompt: "Earlier sentence")
+            XCTFail("A failed contextual pass must be visible too")
+        } catch TranscriptionError.transcriptionFailed {}
+        await check(.recognition)
+        await worker.cleanup()
+        await check(nil)
+    }
+
+    func testLosingTheModelBeforeAReadingReportsTheFirstFailure() async throws {
+        let (governor, turn) = try await readinessTurn()
+        let model = try readinessModelFile()
+        let backend = QualityReadinessBackend()
+        let worker = BackgroundTranscriptionService(service: backend, governor: governor, qualityModelURL: model)
+        try FileManager.default.removeItem(at: model)
+        await backend.setReply(.missingModel)
+        do {
+            try await readQuality(worker, on: turn)
+            XCTFail("A failed first attempt must be visible")
+        } catch TranscriptionError.modelLoadFailed {}
+        let fault = await worker.reviewFault
+        XCTAssertEqual(fault, .model)
+    }
+
+    func testRetryCancelledAtTheGovernorRecheckDoesNotClearThePreviousFailure() async throws {
+        let revoke = OSAllocatedUnfairLock(initialState: Optional<BackgroundProcessingCancellation>.none)
+        let (governor, turn) = try await readinessTurn(atClockRead: {
+            let cancellation = revoke.withLock { $0 }
+            cancellation?.cancel()
+        })
+        let model = try readinessModelFile()
+        let backend = QualityReadinessBackend()
+        let worker = BackgroundTranscriptionService(service: backend, governor: governor, qualityModelURL: model)
+        await backend.setReply(.failure)
+        do {
+            try await readQuality(worker, on: turn)
+            XCTFail("Expected the initial failure")
+        } catch TranscriptionError.transcriptionFailed {}
+        await backend.setReply(.speech)
+        revoke.withLock { $0 = turn.cancellation }
+        do {
+            try await readQuality(worker, on: turn)
+            XCTFail("The final governor check revoked this reading")
+        } catch is CancellationError {}
+        let fault = await worker.reviewFault
+        XCTAssertEqual(fault, .recognition)
+        await assertReadiness(worker, false)
+    }
+
+    func testSuccessfulCPUFallbackDoesNotReportAWorkerOutage() async throws {
+        let (governor, turn) = try await readinessTurn()
+        let accelerator = RefinementBackendProbe(failure: .modelLoadFailed("authored"))
+        let cpu = RefinementBackendProbe()
+        let backend = LocalQualityBackend(accelerator: accelerator, cpu: cpu)
+        let worker = BackgroundTranscriptionService(service: backend, governor: governor,
+            qualityModelURL: try readinessModelFile())
+        try await readQuality(worker, on: turn)
+        let calls = await cpu.events
+        XCTAssertEqual(calls, ["infer"])
+        let fault = await worker.reviewFault
+        XCTAssertNil(fault)
     }
 
     func testTurboReadinessRejectsReplacementBeforeAndDuringInference() async throws {
@@ -294,7 +399,7 @@ final class RefinementLoopPolicyTests: XCTestCase {
 
 private actor QualityReadinessBackend: TranscriptionProtocol {
     enum Reply: Sendable {
-        case speech, blank, partial, untimed, invalidAudio, failure, cancel(BackgroundProcessingCancellation), replaceFile(URL)
+        case speech, blank, partial, untimed, invalidAudio, missingModel, failure, cancel(BackgroundProcessingCancellation), replaceFile(URL)
     }
     private var reply: Reply = .speech
 
@@ -309,6 +414,7 @@ private actor QualityReadinessBackend: TranscriptionProtocol {
         case .partial: return .init(text: "Early delivery", words: [.init(word: "Early", start: 0, end: 0.2)], wordTimingCoverage: .partial)
         case .untimed: return .init(text: "Delivery", words: [.init(word: "Delivery", start: 0, end: 0)])
         case .invalidAudio: throw TranscriptionError.audioFormatError
+        case .missingModel: throw TranscriptionError.modelLoadFailed("Private path must stay out of health")
         case .failure: throw TranscriptionError.transcriptionFailed
         case .cancel(let permit): permit.cancel()
         case .replaceFile(let path): try Data([1, 2, 3]).write(to: path, options: .atomic)

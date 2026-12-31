@@ -79,7 +79,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
 
     enum AutomaticReviewWaitReason: Equatable, Sendable {
         case cpuLoad, measurements, temperature, memory, resourcePressure, captureStorage
-        case activityMeasurement, activeInput, liveSpeech, cooldown, lowPowerMode, macOS, admission
+        case activityMeasurement, activeInput, liveSpeech, cooldown, longerPause, lowPowerMode, macOS, admission
     }
 
     private struct AutomaticReviewTurn {
@@ -90,6 +90,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         let recoveringQuietTurn: Bool
         var needsMainsForContext = false
         var checkedRecentRecording = false
+        var submitted = false
+        var timedOutAt: TimeInterval?
+        var reservesHistory = false
+        var onlyEmptyLookups: Bool?
         var revoked = false
     }
 
@@ -135,6 +139,11 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         var servedFresh = false
     }
     private var interruptedReview: InterruptedReview?
+    // Only confirmed native timeouts constrain short pauses. No row,
+    // source or transcript is retained by this machine-wide cost signal.
+    private static let shortReviewRetryInterval: TimeInterval = 300
+    private var lastShortTimeout: TimeInterval?
+    private var shortReviewDeferredAt: TimeInterval?
     /// Whisper's helper threads ignore the caller's utility priority and run level with the
     /// apps in front, spinning while they wait. One thread is the caller's own, so it has none.
     private static let nativeThreads = 1
@@ -322,6 +331,19 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         }
     }
 
+    /// Report after joining the native call, even if this exact permit
+    /// was revoked mid-read. A model load or an empty scan does not count.
+    func noteAutomaticReviewSubmitted(_ permit: BackgroundProcessingPermit) {
+        guard active?.id == permit.id, active?.cancellation === permit.cancellation else { return }
+        automaticReview?.submitted = true
+    }
+
+    func noteAutomaticReviewLookup(_ permit: BackgroundProcessingPermit, empty: Bool) {
+        guard active?.id == permit.id, active?.cancellation === permit.cancellation,
+              automaticReview?.recoveringQuietTurn == true, automaticReview?.onlyEmptyLookups != false else { return }
+        automaticReview?.onlyEmptyLookups = empty
+    }
+
     func noteRecentReviewCommitted(_ permit: BackgroundProcessingPermit) {
         guard active?.id == permit.id else { return }
         automaticReview?.checkedRecentRecording = true
@@ -356,7 +378,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     /// The caller and the governor must both use the selected rest. The
     /// actual admission and fresh resource checks still happen at acquisition.
     func finishAutomaticReview(_ permit: BackgroundProcessingPermit, reservingHistory: Bool = false) async -> Duration {
-        if reservingHistory, active?.id == permit.id { automaticReview?.checkedRecentRecording = false }
+        if reservingHistory, active?.id == permit.id { automaticReview?.reservesHistory = true }
         await release(permit)
         return .seconds(followUp == nil ? Self.ordinaryReviewRest : Self.shortReviewRest)
     }
@@ -366,6 +388,30 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
               active?.id == permit.id, active?.cancellation === permit.cancellation,
               !permit.cancellation.isCancelled, !Task.isCancelled else { return }
         interruptedReview?.committed = permit.id
+    }
+
+    private func finishReviewTiming(_ turn: AutomaticReviewTurn, cancelled: Bool) {
+        let elapsed = monotonicNow() - turn.startedAt
+        if turn.recoveringQuietTurn,
+           turn.onlyEmptyLookups != true || turn.submitted || cancelled || turn.revoked ||
+            !(0..<Self.reviewTurnBudget).contains(elapsed) {
+            // A quick empty selection leaves the original expiry in place.
+            // A revoked turn or time spent beyond the normal budget uses it up.
+            interruptedReview = nil
+        }
+
+        guard turn.submitted, turn.admission != .processNow else { return }
+        if !cancelled, !turn.revoked, turn.checkedRecentRecording, (0..<Self.reviewTurnBudget).contains(elapsed) {
+            lastShortTimeout = nil
+            shortReviewDeferredAt = nil
+        } else if turn.admission == .shortPause, let now = turn.timedOutAt {
+            if let last = lastShortTimeout, (0..<Self.shortReviewRetryInterval).contains(now - last) {
+                shortReviewDeferredAt = now
+                lastShortTimeout = nil
+            } else {
+                lastShortTimeout = now
+            }
+        }
     }
 
     public func release(_ permit: BackgroundProcessingPermit) async {
@@ -394,9 +440,11 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         if activeKind == .localAudioRefinement {
             if permit.cancellation.isCancelled { recordRevocation(.caller) }
             if let review = automaticReview {
+                finishReviewTiming(review, cancelled: Task.isCancelled || permit.cancellation.isCancelled)
                 reviewLog(.released(elapsedMs: elapsedMilliseconds(since: review.startedAt)))
                 if !Task.isCancelled, !permit.cancellation.isCancelled, !review.revoked,
-                   review.checkedRecentRecording, !review.usedShortRest, review.admission == .quietWindow,
+                   review.checkedRecentRecording, !review.reservesHistory, !review.usedShortRest,
+                   review.admission == .quietWindow,
                    (0...5).contains(monotonicNow() - review.startedAt),
                    quietReviewSample != nil {
                     followUp = .init(releasedAt: monotonicNow(), releasedAtContinuous: reviewSampleTime())
@@ -556,6 +604,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         savedAudioMayResumeAt = 0
         nextConversationOverlapAdmission = 0
         nextLocalRefinementAdmission = 0
+        lastShortTimeout = nil
+        shortReviewDeferredAt = nil
         automaticReview = nil
         lastDenialLog = nil
         lastDenialReason = nil
@@ -712,7 +762,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         if now < nextLocalRefinementAdmission && !canUseShortReviewRest { return .cooldown }
         if environment.idleSeconds < 300 {
             if environment.lowPowerMode { return .lowPowerMode }
-            return environment.idleSeconds < 5 ? .activeInput : nil
+            if environment.idleSeconds < 5 { return .activeInput }
+            if let at = shortReviewDeferredAt,
+               (0..<Self.shortReviewRetryInterval).contains(reviewSampleTime() - at) { return .longerPause }
+            return nil
         }
         return quietWindowAvailable ? nil : .macOS
     }
@@ -790,7 +843,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
             let recovering = admission == .quietWindow && activeUsesScheduledWindow && !shortRest &&
                 interruptedReview.map { $0.servedFresh && (0..<300).contains(reviewSampleTime() - $0.at) } == true &&
                 reviewOnMains()
-            interruptedReview = nil
+            if !recovering { interruptedReview = nil }
             automaticReview = .init(startedAt: activeSince, admission: admission,
                                     usedShortRest: shortRest, recoveringQuietTurn: recovering)
             reviewLog(.started)
@@ -842,6 +895,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
            !review.usedShortRest, !review.recoveringQuietTurn, !processNow, reviewOnMains(), quietWindowAvailable {
             interruptedReview = .init(at: reviewSampleTime())
         }
+        if reason == .timeout { automaticReview?.timedOutAt = reviewSampleTime() }
         automaticReview?.revoked = true
         reviewLog(.revoked(reason: reason, elapsedMs: elapsedMilliseconds(since: review.startedAt)))
     }

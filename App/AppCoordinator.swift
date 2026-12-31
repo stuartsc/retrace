@@ -1770,12 +1770,14 @@ public actor AppCoordinator {
                                 let bounds = lane.bounds(recentSince: recentSince)
                                 let fresh = bounds.before == nil
                                 let dispatch: AutomaticReviewDispatch
+                                let empty: Bool
                                 let committed: Bool
                                 switch lane {
                                 case .recentQuality, .missedQuality, .historicalQuality:
                                     let result = await quality.processAllPendingRefinements(maxBatches: 1,
                                         recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
                                     dispatch = result.automaticDispatch
+                                    empty = result.emptySelection
                                     committed = result.refinedCount > 0 || result.keptCount > 0
                                 case .recentContext, .missedContext, .historicalContext:
                                     let lowPowerGrant = await governor.idleLowPowerContextPermitID(permit)
@@ -1783,9 +1785,15 @@ public actor AppCoordinator {
                                         recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
                                         idleLowPowerPermitID: lowPowerGrant)
                                     dispatch = result.automaticDispatch
+                                    empty = result.emptySelection
                                     committed = result.refinedCount > 0 || result.keptCount > 0
                                 }
                                 let submitted = dispatch == .submitted
+                                if submitted {
+                                    await governor.noteAutomaticReviewSubmitted(permit)
+                                } else {
+                                    await governor.noteAutomaticReviewLookup(permit, empty: empty)
+                                }
                                 let interrupted = dispatch.shouldRetryPreparedRecording || permit.cancellation.isCancelled || Task.isCancelled
                                 if let offer, submitted || !interrupted {
                                     await authority.earlier?.finish(offer)

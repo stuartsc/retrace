@@ -754,6 +754,238 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
+    func testSharedDecoderGrantUsesLatestPassageAndKeepsTheNextPassage() async throws {
+        try await assertPendingPassages(blockedBy: .sharedDecoder)
+    }
+
+    func testGovernorGrantUsesLatestPassageAndKeepsTheNextPassage() async throws {
+        try await assertPendingPassages(blockedBy: .governor)
+    }
+
+    func testPressureWithdrawsBothPendingPassagesBeforeTheSharedDecoderGrant() async throws {
+        try await assertPendingPassages(blockedBy: .sharedDecoder, pauseBeforeGrant: true)
+    }
+
+    func testCommittedRecordingKeepsItsPendingPrefixWhenLaterSpeechExtendsPastIt() async throws {
+        let identity = (UUID(), UUID(), Date())
+        let opening = packet(0, value: 4_000, ids: identity, source: .microphone)
+        let widening = packet(16_000, value: 5_000, ids: identity, source: .microphone)
+        let originalSource = try XCTUnwrap(opening.sampleIdentity)
+        let original = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: 1, relativePath: "audio/batch_fixture.m4a",
+            encodedSHA256: String(repeating: "a", count: 64), frameCount: 16_000, source: .microphone,
+            sampleRate: 16_000, channels: 1, ranges: [.init(source: originalSource, batchStartSample: 0)],
+            mappingIncomplete: false))
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let decoder = RecordingWindowModel(responses: ["Saved opening", "Saved opening and later speech"])
+        let shared = LocalWindowedPreviewModel { decoder }
+        let entered = expectation(description: "Playback holds the shared decoder")
+        let gate = AsyncStream<Void>.makeStream()
+        let held = Task {
+            try await shared.withTurn(for: .system) {
+                entered.fulfill()
+                for await _ in gate.stream {}
+                return nil
+            }
+        }
+        await fulfillment(of: [entered], timeout: 3)
+
+        let recognizer = LocalWindowedPreviewRecognizer(model: shared, governor: governor, source: .microphone,
+                                                         windowFrames: 16_000)
+        let ledger = WindowedRecordingExcerpts(storeID: UUID())
+        let lane = NativeMutationFence()
+        let widerRegistered = expectation(description: "Later speech is queued before the decoder is released")
+        await recognizer.observeWindows { source, samples, pcm, output in
+            let completion = ledger.submit(identity: source, samples: samples, pcm: pcm, source: .microphone,
+                                           lane: lane, output: output)
+            XCTAssertNotNil(completion)
+            if samples == 0..<32_000 { widerRegistered.fulfill() }
+            return completion
+        }
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let run = Task { try await recognizer.run(input: input.stream) { _ in } }
+        input.continuation.yield(opening)
+        await waitUntilQueued(.microphone, in: shared)
+        let arrival = ledger.awaitWindow(for: original, originalPCM: opening.audioData)
+        XCTAssertNotNil(arrival, "The committed recording must claim the exact prefix before the next packet arrives")
+
+        input.continuation.yield(widening)
+        await fulfillment(of: [widerRegistered], timeout: 3)
+        input.continuation.finish()
+        gate.continuation.finish()
+        _ = try await held.value
+        try await run.value
+        await governor.close()
+
+        let decoded = await decoder.windows.map(\.pcm)
+        XCTAssertEqual(decoded, [opening.audioData, opening.audioData + widening.audioData])
+        guard let arrival else { return }
+        let delivered = expectation(description: "The saved excerpt returns the exact earlier range")
+        let reader = Task {
+            let excerpt = await arrival.result()
+            delivered.fulfill()
+            return excerpt
+        }
+        await fulfillment(of: [delivered], timeout: 3)
+        reader.cancel()
+        let excerpt = await reader.value
+        XCTAssertEqual(excerpt?.text, "Saved opening")
+        XCTAssertEqual(excerpt?.sourceWindows, [0..<16_000])
+    }
+
+    func testGovernorTimeoutLeavesTheWiderPendingRevisionEligibleForTheNextGrant() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let held = try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            try await governor.acquire(.freshTranscription)
+        }
+        let decoder = RecordingWindowModel()
+        let recognizer = LocalWindowedPreviewRecognizer(service: decoder, governor: governor, source: .system,
+            windowFrames: 16_000, admissionTimeout: .seconds(1))
+        let widerRegistered = expectation(description: "The wider range queues while the first admission is pending")
+        let prefixExpired = expectation(description: "The old range is withdrawn after the first admission expires")
+        prefixExpired.assertForOverFulfill = true
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: fixtureAdmission, feature: nil)
+        await recognizer.observeWindows { _, samples, _, _ in
+            if samples == 0..<32_000 {
+                widerRegistered.fulfill()
+                return .init(grant: grant) { update in XCTAssertEqual(update?.endSample, 32_000) }
+            }
+            guard samples == 0..<16_000 else { return nil }
+            return .init(grant: grant) { update in
+                XCTAssertNil(update)
+                prefixExpired.fulfill()
+            }
+        }
+        let identity = (UUID(), UUID(), Date())
+        let opening = packet(0, value: 4_000, ids: identity)
+        let widening = packet(16_000, value: 5_000, ids: identity)
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let run = Task { try await recognizer.run(input: input.stream) { _ in } }
+        input.continuation.yield(opening)
+        await waitUntilGovernorQueuesPreview(governor)
+        input.continuation.yield(widening)
+        input.continuation.finish()
+
+        await fulfillment(of: [widerRegistered, prefixExpired], timeout: 3, enforceOrder: true)
+        let beforeRelease = await recognizer.metrics
+        XCTAssertEqual(beforeRelease.admissionDeferred, 1)
+        XCTAssertEqual(beforeRelease.inferenceStarted, 0)
+        await governor.release(held)
+        try await run.value
+        await governor.close()
+
+        let decoded = await decoder.windows.map(\.pcm)
+        XCTAssertEqual(decoded, [opening.audioData + widening.audioData])
+        let metrics = await recognizer.metrics
+        XCTAssertEqual(metrics.admissionDeferred, 1)
+        XCTAssertEqual(metrics.submittedResults, 1)
+    }
+
+    private enum PreviewAdmissionBlocker {
+        case sharedDecoder
+        case governor
+    }
+
+    private func assertPendingPassages(blockedBy blocker: PreviewAdmissionBlocker,
+                                       pauseBeforeGrant: Bool = false) async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let decoder = RecordingWindowModel()
+        let shared = LocalWindowedPreviewModel { decoder }
+        let gate = AsyncStream<Void>.makeStream()
+        let heldTurn: Task<Void, Error>?
+        let heldPermit: BackgroundProcessingPermit?
+        switch blocker {
+        case .sharedDecoder:
+            let entered = expectation(description: "Microphone holds the shared decoder turn")
+            heldTurn = Task {
+                _ = try await shared.withTurn(for: .microphone) {
+                    entered.fulfill()
+                    for await _ in gate.stream {}
+                    return nil
+                }
+            }
+            heldPermit = nil
+            await fulfillment(of: [entered], timeout: 3)
+        case .governor:
+            heldTurn = nil
+            heldPermit = try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+                try await governor.acquire(.freshTranscription)
+            }
+        }
+
+        let recognizer = LocalWindowedPreviewRecognizer(model: shared, governor: governor,
+            source: .system, windowFrames: 16_000, admissionTimeout: .seconds(8))
+        let identity = (UUID(), UUID(), Date())
+        let opening = packet(0, value: 4_000, ids: identity)
+        let widening = packet(16_000, value: 5_000, ids: identity)
+        let pause = packet(32_000, value: 0, ids: identity)
+        let next = packet(48_000, value: 6_000, ids: identity)
+        let oldRange: Range<Int64> = 0..<16_000
+        let latestRange: Range<Int64> = 0..<32_000
+        let nextRange: Range<Int64> = 41_600..<64_000
+        let distinctRegistered = expectation(description: "A separate passage is queued behind the cumulative revision")
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: fixtureAdmission, feature: nil)
+        let completions = AsyncStream<(Range<Int64>, Bool)>.makeStream()
+        await recognizer.observeWindows { _, samples, _, _ in
+            if samples == nextRange { distinctRegistered.fulfill() }
+            return .init(grant: grant) { update in
+                completions.continuation.yield((samples, update != nil))
+            }
+        }
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        let live = AsyncStream<Range<Int64>>.makeStream()
+        let run = Task {
+            try await recognizer.run(input: input.stream) { event in
+                if case .update(let update) = event {
+                    live.continuation.yield(update.startSample..<update.endSample)
+                }
+            }
+        }
+        input.continuation.yield(opening)
+        switch blocker {
+        case .sharedDecoder:
+            await waitUntilQueued(.system, in: shared)
+        case .governor:
+            await waitUntilGovernorQueuesPreview(governor)
+        }
+
+        input.continuation.yield(widening)
+        input.continuation.yield(pause)
+        input.continuation.yield(next)
+        await fulfillment(of: [distinctRegistered], timeout: 3)
+        let beforeGrant = await decoder.windows
+        XCTAssertTrue(beforeGrant.isEmpty)
+        if pauseBeforeGrant { await recognizer.setResourcePressure(true) }
+        input.continuation.finish()
+        gate.continuation.finish()
+        if let heldPermit { await governor.release(heldPermit) }
+        try await heldTurn?.value
+        try await run.value
+        await governor.close()
+
+        live.continuation.finish()
+        completions.continuation.finish()
+        var published: [Range<Int64>] = []
+        for await samples in live.stream { published.append(samples) }
+        var completed: [Range<Int64>] = []
+        var withdrawals: [Range<Int64>: Int] = [:]
+        for await (samples, succeeded) in completions.stream {
+            if succeeded { completed.append(samples) } else { withdrawals[samples, default: 0] += 1 }
+        }
+
+        let expectedRanges = pauseBeforeGrant ? [] : [latestRange, nextRange]
+        let expectedPCM = pauseBeforeGrant ? [] :
+            [opening.audioData + widening.audioData, Data(pause.audioData.suffix(6_400 * 2)) + next.audioData]
+        let decoded = await decoder.windows.map(\.pcm)
+        XCTAssertEqual(decoded, expectedPCM, "The decoder must skip the stale prefix and preserve the exact next passage")
+        XCTAssertEqual(published, expectedRanges)
+        XCTAssertEqual(completed, expectedRanges)
+        let expectedWithdrawals = pauseBeforeGrant ? [oldRange: 1, latestRange: 1, nextRange: 1] : [oldRange: 1]
+        XCTAssertEqual(withdrawals, expectedWithdrawals)
+    }
+
     func testWaitingPlaybackCanCancelAndRevocationIsCheckedAgainBeforeAdmission() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
@@ -789,6 +1021,16 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         XCTAssertEqual(metrics.privacyRevoked, 1)
         XCTAssertEqual(metrics.inferenceStarted, 0)
         await governor.close()
+    }
+
+    private func waitUntilGovernorQueuesPreview(_ governor: BackgroundProcessingGovernor) async {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await governor.snapshot().waitingCount == 0, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        let held = await governor.snapshot()
+        XCTAssertEqual(held.waitingCount, 1)
+        XCTAssertEqual(held.activeKind, .freshTranscription)
     }
 
     private func waitUntilQueued(_ source: AudioSource, in model: LocalWindowedPreviewModel) async {

@@ -32,6 +32,9 @@ public actor AudioContextualRefinementManager {
         public let failedCount: Int
         public let totalSentences: Int
         public internal(set) var automaticDispatch: AutomaticReviewDispatch = .noRequest
+        /// A successful automatic lookup found no eligible recording. Failed
+        /// or deferred preparation is deliberately not an empty selection.
+        public internal(set) var emptySelection = false
     }
 
     public enum RunMode: Sendable {
@@ -112,6 +115,7 @@ public actor AudioContextualRefinementManager {
         let requireNearbyContext = runMode == .automatic || BackgroundProcessingContext.explicitRequest
         var screening = RefinementScreening()
         var dispatch = AutomaticReviewDispatch.noRequest
+        var emptySelection = false
         var attemptedBatches: Int { screening.attempts }
 
         processingLoop: while !Task.isCancelled {
@@ -144,7 +148,10 @@ public actor AudioContextualRefinementManager {
                             freshOnly: freshOnly, requireNearbyContext: requireNearbyContext,
                             component: "ContextualRefinement", reader: automaticReader)
                     }
-                    guard let candidate = selected else { break }
+                    guard let candidate = selected else {
+                        emptySelection = screening.selected == 0
+                        break
+                    }
                     automaticCandidate = candidate
                     batchPaths = [candidate.path]
                 } else {
@@ -331,7 +338,8 @@ public actor AudioContextualRefinementManager {
             skippedCount: totalSkipped,
             failedCount: totalFailed,
             totalSentences: totalSentences,
-            automaticDispatch: dispatch
+            automaticDispatch: dispatch,
+            emptySelection: emptySelection
         )
     }
 

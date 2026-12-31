@@ -111,3 +111,84 @@ public enum TranscriptPreparation {
         return "Reviewed · original draft kept"
     }
 }
+
+extension TranscriptPreparation {
+    /// Local comparison receipts describe work performed, independent of which
+    /// wording is displayed. A rejected replacement can leave a draft unchanged.
+    package struct LoadedChecks: Equatable, Sendable {
+        package fileprivate(set) var withWords = 0
+        package fileprivate(set) var checked = 0
+        package fileprivate(set) var withContext = 0
+        package fileprivate(set) var keptDraft = 0
+        package fileprivate(set) var awaitingContext = 0
+    }
+
+    /// One authorised snapshot of one store. Sentence rows share a recording.
+    /// Never use overlapping times or equal text to deduplicate different files.
+    package static func loadedChecks(_ rows: [AudioTranscription]) -> LoadedChecks {
+        struct Recording: Hashable {
+            let source: AudioSource
+            let path: Data
+        }
+        struct Reading {
+            let pass: Int
+            var checked: Bool
+            var contextual: Bool
+            var requested: Bool
+        }
+        var readings: [Recording: Reading] = [:]
+        for row in rows {
+            if Task.isCancelled { return .init() }
+            guard row.source.isNativeCaptureTrack, (1...3).contains(row.transcriptionPass),
+                  row.endTime > row.startTime,
+                  let path = row.batchAudioPath.flatMap({ $0.isEmpty ? nil : $0 }) ?? row.audioPath,
+                  !path.isEmpty, path.utf8.count <= 1024, !path.utf8.contains(0),
+                  row.text.utf8.count <= 131_072, TranscriptDisplayText.spokenWords(row.text) != nil else { continue }
+            let pass = row.transcriptionPass
+            switch row.transcriptStatus {
+            case "transcribed", "needs_review", "language_uncertain": break
+            // A failed attempt leaves the previously saved wording intact.
+            case "refinement_failed" where pass < 3, "refinement_skipped" where pass < 3: break
+            case "pending" where pass == 1 && row.qualityFlags == AudioPreparationMetadata.windowedExcerpt: break
+            case "needs_repair" where pass == 1: break
+            default: continue
+            }
+            let flags = (row.qualityFlags ?? "").split(separator: ",")
+            if flags.contains(Substring(AudioPreparationMetadata.spellingRevisionToken)) && !row.isSpellingRevision { continue }
+            let provisional = row.transcriptStatus == "pending" || row.transcriptStatus == "needs_repair" ||
+                flags.contains(Substring(AudioPreparationMetadata.firstPassRepairPending)) ||
+                flags.contains(Substring(AudioPreparationMetadata.windowedExcerpt))
+            if pass > 1 && provisional { continue }
+            let kept = !provisional && !row.transcriptStatus.hasPrefix("refinement_") &&
+                flags.contains(Substring(AudioPreparationMetadata.wordReview))
+            let checked = pass >= 2 || kept
+            // The same receipt is appended to the original input when a
+            // comparison keeps pass one, or a contextual read keeps pass two.
+            let contextual = pass == 3 || (pass == 2 && kept) ||
+                (pass == 1 && checked && flags.contains(Substring(AudioPreparationMetadata.contextReview)))
+            let requested = pass == 1 && kept && flags.contains(Substring(AudioPreparationMetadata.contextRequested))
+            let key = Recording(source: row.source, path: Data(path.utf8))
+            var value = Reading(pass: pass, checked: checked, contextual: contextual, requested: requested)
+            if let saved = readings[key] {
+                if saved.pass > pass { continue }
+                if saved.pass == pass {
+                    // A partial or inconsistent set of receipts cannot prove a
+                    // whole recording was checked. Require every loaded sentence.
+                    value.checked = checked && saved.checked
+                    value.contextual = contextual && saved.contextual
+                    value.requested = requested && saved.requested
+                }
+            }
+            readings[key] = value
+        }
+        var result = LoadedChecks()
+        result.withWords = readings.count
+        for reading in readings.values where reading.checked {
+            result.checked += 1
+            if reading.pass == 1 { result.keptDraft += 1 }
+            if reading.contextual { result.withContext += 1 }
+            else if reading.requested { result.awaitingContext += 1 }
+        }
+        return result
+    }
+}

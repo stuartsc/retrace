@@ -746,7 +746,7 @@ struct LiveContextWorkspaceView: View {
                     }
                     .font(.caption)
                 }
-                preparationDetails
+                preparationDetails(isVisible: isVisible)
                 if let message = model.audioError {
                     HStack { Text(message); Button("Retry") { Task { await model.refresh() } } }
                         .font(.caption).foregroundStyle(Color.retraceWarning)
@@ -782,21 +782,22 @@ struct LiveContextWorkspaceView: View {
         .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var preparationDetails: some View {
+    private func preparationDetails(isVisible: Bool) -> some View {
         DisclosureGroup("Preparation details", isExpanded: $showingPreparation) {
             VStack(alignment: .leading, spacing: 3) {
                 if showingPreparation {
                     LiveConversationHealth(model: model.conversation)
                         .padding(.bottom, 6)
+                    if isVisible && canPresentEvidence {
+                        LocalCheckCounts(rows: model.transcripts, revision: model.transcriptRevision)
+                            .padding(.bottom, 4)
+                    }
                 }
-                Text("\(model.transcripts.count) recordings loaded in this view")
                 if let refined = model.transcriptFeed.latestCompleted {
                     Text("Latest refined words in this view · \(Self.recordingDate(refined.recordingTime))")
-                } else if model.transcriptFeed.latestDraft != nil {
-                    Text("The loaded words are still drafts.")
                 }
                 if let preparation = model.preparationStatus {
-                    Text("\(preparation.pendingCountLowerBound)\(preparation.hasMorePending ? "+" : "") waiting for text · \(preparation.repairCountLowerBound)\(preparation.hasMoreRepair ? "+" : "") for further review")
+                    Text("Whole library · \(preparation.pendingCountLowerBound)\(preparation.hasMorePending ? "+" : "") waiting for text · \(preparation.repairCountLowerBound)\(preparation.hasMoreRepair ? "+" : "") for further review")
                     if let oldest = preparation.oldestPendingAt {
                         Text("Oldest waiting · \(Self.recordingDate(oldest))")
                     }
@@ -1370,6 +1371,40 @@ struct LiveContextWorkspaceView: View {
                 }.keyboardShortcut(.defaultAction).disabled(actionTask != nil)
             }
         }.padding(22).frame(width: 680, height: 520)
+    }
+}
+
+/// Only Details needs comparison counts. Opening it uses the rows already
+/// authorised for this view and leaves live updates and scrolling alone.
+private struct LocalCheckCounts: View {
+    let rows: [AudioTranscription]
+    let revision: UInt64
+    @State private var snapshot: (revision: UInt64, counts: TranscriptPreparation.LoadedChecks)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let snapshot, snapshot.revision == revision, snapshot.counts.withWords > 0 {
+                let checks = snapshot.counts
+                Text("Local checks on loaded recordings with words")
+                    .fontWeight(.medium)
+                Text("\(checks.checked) of \(checks.withWords) checked again · \(checks.withContext) with context")
+                    .accessibilityIdentifier("live-loaded-recording-checks")
+                if checks.keptDraft > 0 {
+                    Text("Original draft kept after checking · \(checks.keptDraft)")
+                }
+                if checks.awaitingContext > 0 {
+                    Text("Context check requested · \(checks.awaitingContext)")
+                }
+            }
+        }
+        .task(id: revision) {
+            let counts = await withTaskGroup(of: TranscriptPreparation.LoadedChecks.self) { group in
+                group.addTask(priority: .utility) { [rows] in TranscriptPreparation.loadedChecks(rows) }
+                return await group.next()
+            }
+            guard !Task.isCancelled, let counts else { return }
+            snapshot = (revision, counts)
+        }
     }
 }
 

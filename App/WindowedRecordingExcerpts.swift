@@ -8,6 +8,7 @@ import Shared
 public final class WindowedRecordingExcerpts: @unchecked Sendable {
     struct Completion: Sendable {
         let grant: ConversationExcerptGrant
+        var withdrawIfUnclaimed: (@Sendable () -> Bool)? = nil
         let finish: @Sendable (VoiceRecognitionUpdate?) -> Void
         func callAsFunction(_ update: VoiceRecognitionUpdate?) { finish(update) }
     }
@@ -152,9 +153,25 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
             track.windows.append(window)
             finishIfEmpty(&track)
             tracks[source] = track
-            return Completion(grant: publicationGrant) { [weak self] value in
-                self?.complete(window.id, source: source, value: value, now: Date())
+            let id = window.id
+            return Completion(grant: publicationGrant, withdrawIfUnclaimed: { [weak self] in
+                self?.withdrawIfUnclaimed(id, source: source) ?? true
+            }) { [weak self] value in
+                self?.complete(id, source: source, value: value, now: Date())
             }
+        }
+    }
+
+    /// Race commit under the same lock as awaitWindow. Once a recording owns
+    /// this exact input a longer future input cannot stand in for its words.
+    private func withdrawIfUnclaimed(_ id: UUID, source: AudioSource) -> Bool {
+        lock.withLock {
+            guard var track = tracks[source],
+                  let i = track.windows.firstIndex(where: { $0.id == id }) else { return true }
+            guard track.windows[i].owner == nil, track.windows[i].text == nil else { return false }
+            track.windows.remove(at: i)
+            tracks[source] = track
+            return true
         }
     }
 

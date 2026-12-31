@@ -31,6 +31,29 @@ final class ColdLivePreviewTests: XCTestCase {
 }
 
 final class AuthoredPreviewInputTests: XCTestCase {
+    func testReplaySelectsNewestMissedAndOldestSpeechWithoutModels() async throws {
+        var opened: OpaquePointer?
+        let result = sqlite3_open_v2(":memory:", &opened,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+        defer { if let opened { XCTAssertEqual(sqlite3_close_v2(opened), SQLITE_OK) } }
+        XCTAssertEqual(result, SQLITE_OK)
+        let db = try XCTUnwrap(opened)
+        try await MigrationRunner(db: db).runMigrations()
+        let queue = AudioTranscriptionQueries(db: db)
+        let rows = try await AuthoredPreviewReplay.seedPendingQueue(queue)
+        let changes = sqlite3_total_changes(db)
+        for poll in 1...20 {
+            let (selection, expected) = AuthoredPreviewReplay.backlogProbe(
+                poll: poll, oldestID: try XCTUnwrap(rows.first), newestID: try XCTUnwrap(rows.last))
+            let fresh = try await queue.selectPendingAudio(.fresh(excluding: []))
+            let actual = try await queue.selectPendingAudio(selection)
+            XCTAssertNil(fresh)
+            XCTAssertEqual(actual?.id, poll.isMultiple(of: 4) ? rows.first : rows.last)
+            XCTAssertEqual(actual?.id, expected)
+        }
+        XCTAssertEqual(sqlite3_total_changes(db), changes)
+    }
+
     func testWaitsForEachPublishedAudioRangeWithoutWaitingForCorrectWords() async throws {
         let targets: [AudioSource: Int64] = [.microphone: 96_000, .system: 76_800]
         let origin = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
@@ -302,9 +325,11 @@ private final class AuthoredPreviewReplay {
             let authoredStart = AudioCaptureClock.nowNanos()
             let length = try XCTUnwrap(tracks.values.map(\.count).max())
             let oldestID = try XCTUnwrap(seededIDs.first)
+            let newestID = try XCTUnwrap(seededIDs.last)
             let feedStart = AsyncStream<ContinuousClock.Instant>.makeStream(bufferingPolicy: .bufferingOldest(1))
             defer { feedStart.continuation.finish() }
-            async let selectorReads = Self.exercisePendingSelector(queue, governor: governor, oldestID: oldestID, startSignal: feedStart.stream)
+            async let selectorReads = Self.exercisePendingSelector(queue, governor: governor,
+                oldestID: oldestID, newestID: newestID, startSignal: feedStart.stream)
             var feedBegan: ContinuousClock.Instant?
             var firstWords = [AudioSource: Duration]()
             var openings = [AudioSource: [String]]()
@@ -427,7 +452,7 @@ private final class AuthoredPreviewReplay {
         await governor.close()
     }
 
-    private static func seedPendingQueue(_ queue: AudioTranscriptionQueries) async throws -> [Int64] {
+    static func seedPendingQueue(_ queue: AudioTranscriptionQueries) async throws -> [Int64] {
         let start = Date().addingTimeInterval(-172_800)
         var ids: [Int64] = []
         for i in 0..<500 {
@@ -461,19 +486,31 @@ private final class AuthoredPreviewReplay {
         var governed: [ContinuousClock.Instant] = []
     }
 
+    // All 500 candidates are over a day old. Probe both the
+    // newest missed speech and the oldest speech during the feed.
+    static func backlogProbe(poll: Int, oldestID: Int64, newestID: Int64)
+        -> (AudioTranscriptionQueries.PendingAudioSelection, Int64) {
+        let recent = !poll.isMultiple(of: 4)
+        return (.firstPass(preferRecent: recent, excluding: [], preferSpeech: true),
+                recent ? newestID : oldestID)
+    }
+
     private static func exercisePendingSelector(_ queue: AudioTranscriptionQueries,
-                                                governor: BackgroundProcessingGovernor, oldestID: Int64,
+                                                governor: BackgroundProcessingGovernor,
+                                                oldestID: Int64, newestID: Int64,
                                                 startSignal: AsyncStream<ContinuousClock.Instant>) async throws -> SelectorReads {
         var iterator = startSignal.makeAsyncIterator()
         guard let start = await iterator.next() else { throw CancellationError() }
         var reads = SelectorReads()
-        let selection = AudioTranscriptionQueries.PendingAudioSelection.firstPass(
-            preferRecent: true, excluding: [], preferSpeech: true)
         for poll in 1...20 {
+            let (selection, expected) = backlogProbe(poll: poll, oldestID: oldestID, newestID: newestID)
             try await Task.sleep(until: start.advanced(by: .milliseconds(100 * poll)), clock: .continuous)
             let fresh = try await queue.selectPendingAudio(.fresh(excluding: []))
             let candidate = try await queue.selectPendingAudio(selection)
-            guard fresh == nil, candidate?.id == oldestID else { throw VoiceRecognitionError.invalidInput }
+            guard fresh == nil, candidate?.id == expected else {
+                XCTFail("Poll \(poll) expected no fresh audio and backlog ID \(expected), got \(String(describing: fresh?.id)) and \(String(describing: candidate?.id))")
+                throw VoiceRecognitionError.invalidInput
+            }
             reads.selections.append(.now)
 
             // The production worker inspects the queue before admission, then
@@ -482,8 +519,10 @@ private final class AuthoredPreviewReplay {
             let exact: Bool
             do {
                 exact = try await BackgroundProcessingContext.$permit.withValue(permit) {
-                    let admitted = try await queue.selectPendingAudio(selection)
-                    guard let admitted, admitted.id == oldestID else { return false }
+                    let admission: AudioTranscriptionQueries.PendingAudioSelection = expected == oldestID
+                        ? .reservedFirstPass(id: oldestID, excluding: []) : selection
+                    let admitted = try await queue.selectPendingAudio(admission)
+                    guard let admitted, admitted.id == expected else { return false }
                     return try await queue.automaticPendingRawBatchMatches(admitted, isRepair: false)
                 }
             } catch {
@@ -492,7 +531,10 @@ private final class AuthoredPreviewReplay {
                 throw error
             }
             await governor.release(permit)
-            guard exact else { throw VoiceRecognitionError.invalidInput }
+            guard exact else {
+                XCTFail("The governed selector did not revalidate backlog ID \(expected) on poll \(poll)")
+                throw VoiceRecognitionError.invalidInput
+            }
             reads.governed.append(.now)
         }
         return reads

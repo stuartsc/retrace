@@ -94,6 +94,12 @@ actor BackgroundTranscriptionService: TranscriptionProtocol {
     private var qualityFileChanged = false
     private var cleanupsInFlight = 0
 
+    /// Operational status of the shared second and third reading service.
+    /// Never retain error strings, paths or text. A working decoder may still
+    /// be too slow or produce too little usable speech to vouch for a draft.
+    enum ReviewFault: Equatable, Sendable { case model, recognition }
+    private(set) var reviewFault: ReviewFault?
+
     init(service: any TranscriptionProtocol, governor: any BackgroundProcessingProtocol,
          qualityModelURL: URL? = nil, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.service = service
@@ -128,26 +134,33 @@ actor BackgroundTranscriptionService: TranscriptionProtocol {
     }
 
     private func observingQuality<Value: Sendable>(
+        reading: Bool = false,
         provesQuality: (@Sendable (Value) -> Bool)? = nil,
         operation: @Sendable () async throws -> Value
     ) async throws -> Value {
         guard qualityModelURL != nil else { return try await operation() }
         try BackgroundProcessingContext.checkCancellation()
-        let generation = qualityGeneration
         let canProve = provesQuality != nil && cleanupsInFlight == 0 && qualityModelFileIsCurrent()
+        // A model replacement invalidates readiness before this attempt starts.
+        let generation = qualityGeneration
         do {
             let value = try await operation()
             try BackgroundProcessingContext.checkCancellation()
+            var proof: (timely: Bool, cancellation: BackgroundProcessingCancellation)?
             if canProve, provesQuality?(value) == true, let permit = BackgroundProcessingContext.permit,
                let owner = governor as? BackgroundProcessingGovernor {
-                let timely = await owner.canVouchForShortReview(permit)
-                try BackgroundProcessingContext.checkCancellation()
-                if generation == qualityGeneration, qualityModelFileIsCurrent() {
-                    if timely && !BackgroundProcessingContext.explicitRequest {
-                        lastQualityResult = (now(), permit.cancellation)
-                    } else {
-                        invalidateQualityResult()
-                    }
+                proof = (await owner.canVouchForShortReview(permit), permit.cancellation)
+            }
+            // A retry may be revoked while waiting on the governor. Only an
+            // uncancelled read from the current worker can announce recovery.
+            try BackgroundProcessingContext.checkCancellation()
+            guard generation == qualityGeneration, cleanupsInFlight == 0 else { return value }
+            if reading { reviewFault = nil }
+            if let proof, qualityModelFileIsCurrent() {
+                if proof.timely && !BackgroundProcessingContext.explicitRequest {
+                    lastQualityResult = (now(), proof.cancellation)
+                } else {
+                    invalidateQualityResult()
                 }
             }
             return value
@@ -158,6 +171,14 @@ actor BackgroundTranscriptionService: TranscriptionProtocol {
             throw TranscriptionError.audioFormatError
         } catch {
             try BackgroundProcessingContext.checkCancellation()
+            if generation == qualityGeneration, cleanupsInFlight == 0 {
+                switch error {
+                case TranscriptionError.modelLoadFailed, TranscriptionError.notInitialized:
+                    reviewFault = .model
+                default:
+                    reviewFault = .recognition
+                }
+            }
             invalidateQualityResult()
             throw error
         }
@@ -178,6 +199,7 @@ actor BackgroundTranscriptionService: TranscriptionProtocol {
 
     func cleanup() async {
         cleanupsInFlight += 1
+        reviewFault = nil
         invalidateQualityResult()
         await service.cleanup()
         cleanupsInFlight -= 1
@@ -210,10 +232,10 @@ actor BackgroundTranscriptionService: TranscriptionProtocol {
     ) async throws -> Value {
         if BackgroundProcessingContext.permit != nil {
             try BackgroundProcessingContext.checkCancellation()
-            return try await observingQuality(provesQuality: provesQuality, operation: operation)
+            return try await observingQuality(reading: true, provesQuality: provesQuality, operation: operation)
         }
         return try await BackgroundProcessingContext.run(governor: governor, kind: .refinement) { [self] in
-            try await observingQuality(provesQuality: provesQuality, operation: operation)
+            try await observingQuality(reading: true, provesQuality: provesQuality, operation: operation)
         }
     }
 }
