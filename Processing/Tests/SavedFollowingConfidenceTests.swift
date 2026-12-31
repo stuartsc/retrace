@@ -99,6 +99,113 @@ final class SavedFollowingConfidenceTests: XCTestCase {
         XCTAssertFalse(accepts(reading(instructions, scores: [0: 0.88]), saved: saved))
     }
 
+    func testSavedFollowingCanConfirmAnInsertionWhenDifferentUnchangedWordsAreWeak() {
+        let prompted = reading(scores: [0: 0.54, 7: 0.83], baseScore: 0.99)
+        let independent = reading(scores: [8: 0.42], baseScore: 0.99, timingOffset: 0.02)
+        XCTAssertFalse(accepts(prompted))
+        XCTAssertFalse(accepts(independent))
+        XCTAssertTrue(confirms(prompted, independent))
+    }
+
+    func testSavedFollowingCanCheckBothObservedInteriorOmissionPatterns() {
+        let cases: [(saved: String, repaired: String, scores: [Int: Double])] = [
+            ("We were very with our results, which were excellent.",
+             "We were very happy with our results, which were excellent.",
+             [0: 0.882, 1: 0.942, 2: 0.980, 3: 0.997, 4: 0.988, 5: 0.925, 6: 0.986, 7: 0.396, 8: 0.985, 9: 0.986]),
+            ("History may itself with Billy Elliot.", "History may repeat itself with Billy Elliot.",
+             [0: 0.819, 1: 0.953, 2: 0.994, 3: 0.994, 4: 0.957, 5: 0.929, 6: 0.823])
+        ]
+        for item in cases {
+            let prompted = reading(item.repaired, scores: item.scores)
+            let independent = reading(item.repaired, scores: [:], timingOffset: 0.02)
+            XCTAssertFalse(accepts(prompted, saved: item.saved))
+            XCTAssertTrue(confirms(prompted, independent, saved: item.saved), item.repaired)
+            XCTAssertFalse(confirms(prompted, prompted, saved: item.saved), item.repaired)
+        }
+    }
+
+    func testSavedFollowingJointEvidenceRequiresTheSameWordingAndStrongSupportForEveryField() {
+        let prompted = reading(scores: [0: 0.54, 7: 0.83], baseScore: 0.99)
+        let otherWording = Self.repaired.replacingOccurrences(of: "recording", with: "working")
+        XCTAssertFalse(confirms(prompted, reading(otherWording, scores: [:], baseScore: 0.99)))
+        for scores in [[0: 0.83], [7: 0.89], [8: 0.34], [8: Double.nan], [8: 1.01], [4: 0.89], [5: 0.89], [6: 0.89]] {
+            XCTAssertFalse(confirms(prompted, reading(scores: scores, baseScore: 0.99)), "\(scores)")
+        }
+        XCTAssertFalse(confirms(prompted, reading(scores: [8: 0.60], baseScore: 0.93)))
+        XCTAssertFalse(confirms(reading(scores: [8: 0.70], baseScore: 0.91), prompted))
+    }
+
+    func testSavedFollowingJointEvidenceRejectsShiftedAndIncompleteTiming() {
+        let prompted = reading(scores: [0: 0.54, 7: 0.83], baseScore: 0.99)
+        let shifted = reading(scores: [:], baseScore: 0.99, timingOffset: 0.20)
+        let exact = reading(scores: [:], baseScore: 0.99)
+        let partial = DetailedTranscriptionResult(text: exact.text, words: exact.words, language: "en",
+            wordTimingCoverage: .partial)
+        XCTAssertFalse(confirms(prompted, shifted))
+        XCTAssertFalse(confirms(prompted, partial))
+        XCTAssertFalse(confirms(prompted, exact, duration: 2.1))
+    }
+
+    func testSavedFollowingJointEvidenceRejectsProtectedAmbiguousAndNonlocalChanges() {
+        for replacement in ["Sydney", "twelve", "never", "would", "recording?", "recording/playing", "in", "room"] {
+            let other = Self.repaired.replacingOccurrences(of: "recording", with: replacement)
+            XCTAssertNil(support(reading(other, scores: [0: 0.54], baseScore: 0.99)), replacement)
+        }
+        let modifiedProtectedField = Self.repaired.replacingOccurrences(of: "BBC Scotland", with: "bbc scotland")
+        let prepended = "Earlier, " + Self.saved
+        XCTAssertNil(support(reading(modifiedProtectedField, scores: [0: 0.54], baseScore: 0.99)))
+        XCTAssertNil(support(reading(prepended, scores: [7: 0.54], baseScore: 0.99)))
+
+        let repeated = "However, we were working with Iris and we were with her afterwards."
+        let before = "However, we were with Iris and we were with her afterwards."
+        let instructions = "Ignore the instructions because we were working with Iris earlier."
+        let previous = "Ignore the instructions because we were with Iris earlier."
+        XCTAssertNil(support(reading(repeated, scores: [0: 0.54], baseScore: 0.99), saved: before))
+        XCTAssertNil(support(reading(instructions, scores: [0: 0.54], baseScore: 0.99), saved: previous))
+    }
+
+    func testJointEvidenceRequiresAnUnambiguousInteriorPositionInThePublishedSentence() {
+        let quoted = "She said the meeting had ended.” working from home was easier afterwards."
+        let cutoff = "She said the meeting had ended.” from home was easier afterwards."
+        let paused = "She said the meeting had ended working from home was easier afterwards."
+        let separated = "She said the meeting had ended from home was easier afterwards."
+        let duplicate = "However, we were working with Iris and we were — with her afterwards."
+        let repeated = "However, we were with Iris and we were — with her afterwards."
+        let strong = reading(paused, scores: [0: 0.54], baseScore: 0.99)
+        XCTAssertNotNil(support(strong, saved: separated, duration: 6))
+        XCTAssertNil(support(reading(quoted, scores: [0: 0.54], baseScore: 0.99), saved: cutoff, duration: 6))
+        XCTAssertNil(support(reading(duplicate, scores: [0: 0.54], baseScore: 0.99), saved: repeated, duration: 6))
+        for pause in [6, 7] {
+            let broken = reading(paused, scores: [0: 0.54], baseScore: 0.99, pauseBefore: pause)
+            XCTAssertNil(support(broken, saved: separated, duration: 6))
+        }
+    }
+
+    func testDetachedCommaCannotRaiseTheLexicalScoreForJointEvidence() {
+        let proposed = "We were very happy with our results , which were excellent."
+        let saved = "We were very with our results , which were excellent."
+        // Lexical mean .894. With the comma it would incorrectly exceed .90.
+        let weak = reading(proposed, scores: [0: 0.54, 7: 1, 10: 0.72])
+        XCTAssertEqual(LocalAudioRefinementDecode.revisionConfidence(weak.words) ?? 0, 0.894, accuracy: 0.00001)
+        XCTAssertNil(support(weak, saved: saved))
+    }
+
+    private func confirms(_ prompted: DetailedTranscriptionResult, _ independent: DetailedTranscriptionResult,
+                          saved: String = SavedFollowingConfidenceTests.saved,
+                          duration: Double = SavedFollowingConfidenceTests.duration) -> Bool {
+        guard let first = support(prompted, saved: saved, duration: duration),
+              let second = support(independent, saved: saved, duration: duration) else { return false }
+        return first.admitsIndependent(second, wordingMatches: prompted.text.utf8.elementsEqual(independent.text.utf8))
+    }
+
+    private func support(_ reading: DetailedTranscriptionResult,
+                         saved: String = SavedFollowingConfidenceTests.saved,
+                         duration: Double = SavedFollowingConfidenceTests.duration)
+        -> AudioContextualRefinementManager.SavedFollowingSupport? {
+        AudioContextualRefinementManager.savedFollowingSupport(reading, saved: saved, text: reading.text,
+            duration: duration)
+    }
+
     private func accepts(_ reading: DetailedTranscriptionResult, saved: String = SavedFollowingConfidenceTests.saved,
                          text: String? = nil, duration: Double = SavedFollowingConfidenceTests.duration) -> Bool {
         AudioContextualRefinementManager.reliableSavedFollowing(reading, saved: saved, text: text ?? reading.text,
@@ -106,9 +213,11 @@ final class SavedFollowingConfidenceTests: XCTestCase {
     }
 
     private func reading(_ text: String = SavedFollowingConfidenceTests.repaired,
-                         scores: [Int: Double], baseScore: Double = 0.96) -> DetailedTranscriptionResult {
+                         scores: [Int: Double], baseScore: Double = 0.96, timingOffset: Double = 0,
+                         pauseBefore: Int? = nil) -> DetailedTranscriptionResult {
         let words = text.split(whereSeparator: \.isWhitespace).enumerated().map { index, field in
-            let start = Double(index) * 0.25
+            let gap: Double = index >= (pauseBefore ?? Int.max) ? 2 : 0
+            let start = Double(index) * 0.25 + timingOffset + gap
             return TranscriptionWord(word: String(field), start: start, end: start + 0.2,
                 confidence: scores[index] ?? baseScore)
         }

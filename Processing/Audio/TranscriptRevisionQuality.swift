@@ -608,6 +608,12 @@ public struct TranscriptRevisionQuality: Sendable {
         field.allSatisfy(\.isLowercase) && eligibleChoice(field)
     }
 
+    /// An exact, double-read following insertion must be prose rather than a
+    /// lowercased name or words that could carry prompt instructions.
+    static func admitsCorroboratedFollowingInsertion(_ field: Substring, in text: String) -> Bool {
+        isContentWord(field, in: text) && !hasPromptLanguage(tokens(text).map(\.value))
+    }
+
     /// A word already present in both saved and reread text can be weak
     /// support only if it does not carry a name, quantity or commitment.
     static func admitsWeakFollowingSupport(_ field: Substring, in text: String) -> Bool {
