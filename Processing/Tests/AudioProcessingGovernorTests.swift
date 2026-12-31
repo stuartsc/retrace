@@ -20,6 +20,43 @@ final class AudioProcessingGovernorTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testPartialTimedRepairCannotRetireAnIdenticalStandaloneLiveExcerpt() async throws {
+        let queries = try await makeQueries()
+        let now = Date()
+        let text = "Check the invoice."
+        let clock = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 43_040, sampleRate: 16_000, approximateOrigin: now)
+        let pending = UntranscribedBatch(id: 1, startTime: now, endTime: now.addingTimeInterval(2.69),
+            source: .microphone, audioPath: "audio/batch.m4a", audioSize: 7_000,
+            retainedFirstPass: .init(text: "", words: []))
+        let recording = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: pending.id, relativePath: pending.audioPath,
+            encodedSHA256: String(repeating: "a", count: 64), frameCount: clock.sampleCount,
+            source: .microphone, sampleRate: 16_000, channels: 1,
+            ranges: [.init(source: clock, batchStartSample: 0)], mappingIncomplete: false))
+        let live = try XCTUnwrap(WindowedRecordingExcerpt(storeID: UUID(), recording: recording,
+            text: text, expiresAt: now.addingTimeInterval(90), lane: NativeMutationFence(), output: nil))
+        let batch = try XCTUnwrap(pending.replacingBlank(with: live))
+        XCTAssertFalse(queries.hasLinkedOpening(batch))
+        let words: [TranscriptionWord] = [
+            .init(word: "Check", start: 0, end: 0.5, confidence: 0.99),
+            .init(word: "the", start: 0.5, end: 0.9, confidence: 0.99),
+            .init(word: "invoice.", start: 1, end: 2.6, confidence: 0.99)
+        ]
+        // Neither an empty alignment nor a timed prefix can locate the last
+        // word. A complete, publishable alignment can still settle this line.
+        for count in [0, 2, 3] {
+            let result = DetailedTranscriptionResult(text: text, words: Array(words.prefix(count)),
+                                                     language: "en", duration: 2.69)
+            let decision = AudioTranscriptionDecision(transcription: result, status: .transcribed,
+                audioVariant: .raw, languageHint: .auto, qualityFlags: [], attempts: 1)
+            for hasTiming in [false, true] {
+                let held = decision.rejectedFirstPassRevision(of: batch, candidate: text, confidence: nil,
+                                                             hasSavedTiming: hasTiming, queries: queries)
+                XCTAssertEqual(held == nil, hasTiming && count == words.count, "timed words = \(count), publishable = \(hasTiming)")
+            }
+        }
+    }
+
     func testDeferredAudioPersistsWithoutInvokingModelAndResumesOnceAdmitted() async throws {
         let queries = try await makeQueries()
         let service = GovernorTestTranscriber()

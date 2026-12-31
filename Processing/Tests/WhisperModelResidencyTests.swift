@@ -562,6 +562,140 @@ final class WhisperModelResidencyTests: XCTestCase {
         XCTAssertNil(aligned(after: 1), "A final segment must still follow its predecessor")
     }
 
+    func testFinalFrameOverhangRetainsFourteenWordTimesAndFullSentenceFallback() throws {
+        typealias Service = WhisperCppTranscriptionService
+        typealias Token = Service.WordToken
+        // Replay the decoder's sample and final-frame bounds with invented text.
+        let prefix = ["The", "blue-green", "folder", "holds", "an", "older", "copy", "of", "our",
+                      "quarterly", "\"notes\"", "for", "the", "budget"]
+        let text = prefix.joined(separator: " ") + " meeting."
+        let starts = prefix.indices.map { Int64(1_962 + $0 * 36) }
+        let tokens = zip(prefix, starts).flatMap { word, start -> [Token] in
+            switch word {
+            case "blue-green":
+                return [Token(text: " blue", start: start, end: start + 11, confidence: 0.9),
+                        Token(text: "-", start: start + 11, end: start + 11, confidence: 0.99),
+                        Token(text: "green", start: start + 11, end: start + 29, confidence: 0.92)]
+            case "\"notes\"":
+                return [Token(text: " \"", start: start, end: start, confidence: 0.99),
+                        Token(text: "notes", start: start, end: start + 29, confidence: 0.9),
+                        Token(text: "\"", start: start + 29, end: start + 29, confidence: 0.99)]
+            default:
+                return [Token(text: " " + word, start: start, end: start + 29, confidence: 0.9)]
+            }
+        } + [Token(text: " meeting.", start: 2_482, end: 2_506, confidence: 0.99)]
+        let samples = 400_800
+        let limit = Int64(samples / 160)
+
+        XCTAssertNil(Service.timedWords(text: text, tokens: tokens, start: 1_962, end: 2_506,
+                                       after: 1_962, limit: limit, finalSampleCount: samples))
+        let words = try XCTUnwrap(Service.timedPrefixAtPaddedFinalFrame(
+            text: text, tokens: tokens, start: 1_962, end: 2_506,
+            after: 1_962, limit: limit, finalSampleCount: samples))
+        XCTAssertEqual(words.count, 14)
+        XCTAssertEqual(words.map(\.word), prefix)
+        XCTAssertEqual(words.map(\.start), starts.map { Double($0) / 100 })
+        XCTAssertEqual(words.map(\.end), starts.map { Double($0 + 29) / 100 })
+        XCTAssertTrue(words.allSatisfy { $0.confidence == 0.9 })
+
+        let coverage = TranscriptionWordTimingCoverage.comparing(text, with: words)
+        XCTAssertEqual(coverage, .partial)
+        let duration = Double(samples) / 16_000
+        let sentences = SentenceSegmenter.segment(words: words, fullText: text, fallbackDuration: duration,
+                                                  wordTimingCoverage: coverage)
+        XCTAssertEqual(sentences.count, 1)
+        let sentence = try XCTUnwrap(sentences.first)
+        XCTAssertEqual(sentence.text, text)
+        XCTAssertEqual(sentence.startTime, 0)
+        XCTAssertEqual(sentence.endTime, duration)
+        XCTAssertTrue(sentence.words.isEmpty)
+        XCTAssertNil(sentence.confidence)
+    }
+
+    func testFinalFramePunctuationOverhangWithholdsTheEntireLastWord() throws {
+        typealias Service = WhisperCppTranscriptionService
+        typealias Token = Service.WordToken
+        let text = "Two notes."
+        let tokens = [
+            Token(text: " Two", start: 0, end: 22, confidence: 0.8),
+            Token(text: " no", start: 240, end: 248, confidence: 0.7),
+            Token(text: "tes", start: 248, end: 268, confidence: 0.95),
+            Token(text: ".", start: 268, end: 270, confidence: 0.99)
+        ]
+        let words = try XCTUnwrap(Service.timedPrefixAtPaddedFinalFrame(
+            text: text, tokens: tokens, start: 0, end: 270, after: 0, limit: 269, finalSampleCount: 43_040))
+        XCTAssertEqual(words.map(\.word), ["Two"])
+        XCTAssertEqual(words.map(\.end), [0.22])
+        XCTAssertEqual(TranscriptionWordTimingCoverage.comparing(text, with: words), .partial)
+    }
+
+    func testFinalFrameRecoveryRequiresTheFullTranscriptToMatchAcrossSegmentBoundaries() {
+        typealias Service = WhisperCppTranscriptionService
+        let tokens: [Service.WordToken] = [
+            .init(text: "thing", start: 100, end: 140, confidence: 0.8),
+            .init(text: " from", start: 140, end: 180, confidence: 0.8),
+            .init(text: " storage.", start: 240, end: 270, confidence: 0.9)
+        ]
+        func recover(_ text: String, opening: String) -> [TranscriptionWord]? {
+            let earlier = opening.split(separator: " ").enumerated().map { i, field in
+                TranscriptionWord(word: String(field), start: Double(i) / 5, end: Double(i + 1) / 5, confidence: 0.99)
+            }
+            return Service.timedPrefixAtPaddedFinalFrame(
+                text: "thing from storage.", tokens: tokens, start: 100, end: 270, after: 100,
+                limit: 269, finalSampleCount: 43_040, earlierWords: earlier, fullText: text)
+        }
+        XCTAssertNil(recover("We need something from storage.", opening: "We need some"))
+        XCTAssertNil(recover("Bring one thing from storage.", opening: "Bring"))
+        XCTAssertNil(recover("Storage, one thing from storage.", opening: "Storage, one"))
+        XCTAssertEqual(recover("Bring one thing from storage.", opening: "Bring one")?.map(\.word), ["thing", "from"])
+    }
+
+    func testFinalFrameOverhangWithholdsPrefixWhenOnlyOneMissingPlacementCannotBeProven() {
+        typealias Service = WhisperCppTranscriptionService
+        typealias Token = Service.WordToken
+        func reject(_ reason: String, _ tokens: [Token], text: String = "Two notes.",
+                    end: Int64 = 270, after: Int64 = 0, samples: Int? = 43_040) {
+            XCTAssertNil(Service.timedPrefixAtPaddedFinalFrame(
+                text: text, tokens: tokens, start: 0, end: end, after: after,
+                limit: Int64((samples ?? 43_040) / 160), finalSampleCount: samples), reason)
+        }
+
+        let first = Token(text: " Two", start: 0, end: 22, confidence: 0.8)
+        let last = Token(text: " notes.", start: 240, end: 270, confidence: 0.9)
+        let valid = [first, last]
+        reject("Earlier native segment", valid, samples: nil)
+        reject("Exact boundary", valid, samples: 43_200)
+        reject("Segment end exceeds the rounded frame", valid, end: 271)
+        reject("Overlapping previous segment", valid, after: 1)
+        reject("Different native text", valid, text: "Two pages.")
+        reject("No prefix", [last], text: "notes.")
+        reject("Disordered token range", [first, Token(text: " notes.", start: 271, end: 270, confidence: 0.9)])
+        reject("Token end exceeds rounded frame", [first, Token(text: " notes.", start: 240, end: 271, confidence: 0.9)])
+        reject("Final token entirely beyond the supported word range",
+               [first, Token(text: " notes.", start: 269, end: 270, confidence: 0.9)])
+        reject("Repeated lexical label after ignoring case and punctuation",
+               [Token(text: " Notes,", start: 0, end: 22, confidence: 0.8), last], text: "Notes, notes.")
+        reject("Multiple words in one token", [Token(text: " Two old", start: 0, end: 22, confidence: 0.8), last],
+               text: "Two old notes.")
+        reject("Extra zero-span word", [first, Token(text: " old", start: 23, end: 23, confidence: 0.9), last],
+               text: "Two old notes.")
+        reject("Internal token overrun",
+               [first, Token(text: " notes", start: 240, end: 270, confidence: 0.9),
+                Token(text: ".", start: 270, end: 270, confidence: 0.9)])
+        reject("End of prefix overlaps the terminal word",
+               [Token(text: " Two", start: 0, end: 241, confidence: 0.8), last])
+        reject("Subword fragments introduce a false token boundary",
+               [Token(text: " Tw ", start: 0, end: 10, confidence: 0.8),
+                Token(text: "o", start: 10, end: 22, confidence: 0.8), last])
+        reject("A whitespace token must not hide a backwards position",
+               [first, Token(text: " ", start: -1, end: 10, confidence: 0.9), last])
+        reject("Do not recover from overlapping subwords",
+               [Token(text: " Tw", start: 0, end: 12, confidence: 0.9),
+                Token(text: "o", start: 10, end: 22, confidence: 0.9), last])
+        reject("Punctuation is not an independent omitted word",
+               [first, Token(text: " .", start: 240, end: 270, confidence: 0.9)], text: "Two .")
+    }
+
     func testUnsupportedSegmentOrLexicalTokenWithholdsTheWholeAlignment() {
         typealias Token = WhisperCppTranscriptionService.WordToken
         let first = Token(text: " The", start: 758, end: 855, confidence: 0.7)

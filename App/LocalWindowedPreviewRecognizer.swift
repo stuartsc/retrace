@@ -152,13 +152,14 @@ actor LocalWindowedPreviewModel {
 
     /// A sibling's in-flight preview should not consume the short admission
     /// budget for external system pressure. Give each source one waiting turn.
-    func withTurn(for source: AudioSource,
+    func withTurn(for source: AudioSource, onlyIfIdle: Bool = false,
                   decode: @Sendable () async throws -> VoiceRecognitionUpdate?) async throws -> VoiceRecognitionUpdate? {
         try Task.checkCancellation()
         let id = UUID()
         if activeTurn == nil {
             activeTurn = id
         } else {
+            guard !onlyIfIdle else { return nil }
             let admitted = await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
                     if let older = waiting.firstIndex(where: { $0.source == source }) {
@@ -265,6 +266,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         var completion: WindowedRecordingExcerpts.Completion?
         var excerptLane: NativeMutationFence?
         var quietOnly = false
+        var onlyIfIdle = false
 
         /// Assembly only appends to a continuous, single-source passage. Keep a
         /// new lookback, privacy grant or recording distinct even at equal offsets.
@@ -641,18 +643,39 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         // activity block for the normal cumulative revision and its saving
         // grant. A speculative read never evicts work or supplies saved text.
         func offerOnset(previousFrames: Int) {
-            let onsetFrames = 9_600 // 600 ms on the converted clock
-            guard passage == nil, previousFrames < onsetFrames, block.frames >= onsetFrames,
-                  windowFrames - block.frames >= 6_400, block.detectedSpeech,
+            guard windowFrames - block.frames >= 6_400, block.detectedSpeech,
                   assemblyRevision == pressureRevision, !pausedForPressure, !Task.isCancelled,
-                  work.windows.isEmpty, !work.failed,
+                  work.windows.isEmpty, !work.failed else { return }
+            // A five-second cut can leave almost a full window of speech.
+            // Its first normal revision otherwise waits an entire extra block.
+            // Cross the ordinary context threshold once, with evidence that
+            // speech continues and enough time left to help before the next tick.
+            let threshold: Int
+            if let passage {
+                guard passage.frames < windowFrames, submittedThrough == passage.start,
+                      !passage.quietOnly, work.selected == nil else { return }
+                threshold = max(probeFrames, windowFrames - passage.frames)
+            } else {
+                threshold = 9_600 // 600 ms on a fresh converted clock
+            }
+            guard previousFrames < threshold, block.frames >= threshold,
                   !AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1).isProbablySilence
             else { return }
-            var onset = block.slice(0..<block.frames)
-            if var prefix = quietTail {
-                prefix.pcm.append(onset.pcm)
-                onset = prefix
+            if let passage {
+                // The previous block may only have been loud BEFORE the cut.
+                // Check the carried samples themselves and require a sustained
+                // continuation. A single click cannot open this extra turn.
+                guard !AudioSpeechActivityPolicy.evaluate(passage.pcm, sampleRate: 16_000, channels: 1).isProbablySilence,
+                      block.sustainedRise(through: probeFrames) else { return }
             }
+            var onset: Window
+            if var prefix = passage ?? quietTail {
+                prefix.pcm.append(block.pcm)
+                onset = prefix
+            } else {
+                onset = block.slice(0..<block.frames)
+            }
+            onset.onlyIfIdle = passage != nil
             onset.excerptLane = priorWindowGrant
             metrics.onsetPreviews += 1
             _ = work.put(onset)
@@ -800,7 +823,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                          receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
         defer { pending.finish() }
         let revision = pressureRevision, runID = pending.id
-        let update = try await model.withTurn(for: source) {
+        let update = try await model.withTurn(for: source, onlyIfIdle: pending.selected?.onlyIfIdle == true) {
             try await self.infer(runID: runID, revision: revision)
         }
         try Task.checkCancellation()
@@ -824,7 +847,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             return nil
         }
         let permit: BackgroundProcessingPermit?
-        if work.selected?.quietOnly == true {
+        if work.selected?.quietOnly == true || work.selected?.onlyIfIdle == true {
             permit = try await (governor as? any LivePreviewSpeechScheduling)?.tryAcquireQuietPreview()
         } else {
             permit = try await acquireForPreview()

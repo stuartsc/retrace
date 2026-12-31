@@ -141,7 +141,12 @@ extension AudioTranscriptionDecision {
         if batch.windowedExcerpt == nil, saved == candidate.trimmingCharacters(in: .whitespacesAndNewlines) { return nil }
         let baseline = batch.windowedExcerpt == nil && Self.isStandaloneNonSpeechCue(saved) ? "" : saved
         let review: TranscriptRevisionQuality
-        if batch.windowedExcerpt?.rawAttempted == true && transcription.words.isEmpty {
+        // A prefix can support individual words without locating the whole
+        // passage. Only a publishable full alignment can settle an equivalent
+        // excerpt without independent evidence from the repair path.
+        let hasCompleteTiming = hasSavedTiming && transcription.wordTimingCoverage == .complete
+            && TranscriptionWordTimingCoverage.comparing(transcription.text, with: transcription.words) == .complete
+        if batch.windowedExcerpt?.rawAttempted == true && !hasCompleteTiming {
             review = .evaluateExcerptRepair(saved: saved, candidate: candidate, confidence: confidence,
                                             candidateIsClean: status == .transcribed)
         } else {
