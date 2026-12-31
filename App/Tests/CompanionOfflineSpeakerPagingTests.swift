@@ -140,12 +140,33 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
         XCTAssertEqual(compatible.items.map(\.jobID), [quality.jobID])
         let incompatible = try await fixture.owner.searchSpeakerPresentations(query: "do approve")
         XCTAssertTrue(incompatible.items.isEmpty, "Worker attestation must not publish \(repairID)")
+        let editor = try await fixture.owner.speakerProposalsForEditing(from: from, to: to)
+        XCTAssertEqual(Set(editor.items.map(\.jobID)), [quality.jobID, repairID],
+            "An explicit comparison must keep the safer reading even when the worker voted to replace it")
+        XCTAssertEqual(editor.items.count, 2)
+        let superseded = try await fixture.owner.speakerProposalsForEditing(for: native)
+        XCTAssertTrue(superseded.isEmpty, "The original is retained as evidence, but its old Live row is no longer current")
+        let selected = try await fixture.audio.getContextEntry(id: passTwoID)
+        let specific = try await fixture.owner.speakerProposalsForEditing(for: XCTUnwrap(selected))
+        XCTAssertEqual(Set(specific.map(\.jobID)), [quality.jobID, repairID])
+        XCTAssertEqual(specific.count, 2)
+        let originalTurn = try XCTUnwrap(specific.first { $0.jobID == quality.jobID }?.turnReferences.first)
+        let proposedTurn = try XCTUnwrap(specific.first { $0.jobID == repairID }?.turnReferences.first)
+        let safe = try await fixture.owner.resolveTurn(originalTurn)
+        let alternative = try await fixture.owner.resolveTurn(proposedTurn)
+        XCTAssertEqual(safe.sourceIdentity, alternative.sourceIdentity)
+        XCTAssertEqual(safe.turn.text, original)
+        XCTAssertEqual(alternative.turn.text, reversed)
         let preferred = try await fixture.owner.preferredRevisions(for: [native])
         XCTAssertEqual(preferred[quality.rowID]?.jobID, quality.jobID)
 
         let nativeHistory = try await fixture.audio.getContextPage(from: from, to: to)
         XCTAssertEqual(nativeHistory.entries.map(\.id), [passTwoID])
         XCTAssertEqual(nativeHistory.entries.map(\.text), [passTwo])
+        let visible = try XCTUnwrap(nativeHistory.entries.first)
+        let offered = try await fixture.owner.speakerProposalsForEditing(for: visible)
+        XCTAssertEqual(Set(offered.map(\.jobID)), [quality.jobID, repairID],
+                       "Open the original and its challenger from the pass the recorder actually shows")
         let nativeSearch = try await fixture.adapter.searchAudio(query: .init(text: "\"do not approve\""))
         XCTAssertEqual(nativeSearch.hits.map(\.record.id), [passTwoID])
         XCTAssertEqual(nativeSearch.hits.map(\.record.text), [passTwo])
@@ -159,6 +180,9 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
         let reference = try await fixture.owner.speakerPresentation(jobID: held.jobID)
         XCTAssertEqual(reference?.enhancement.sourceIdentity.sampleCount, 16_000)
         XCTAssertEqual(reference?.firstPassSourceIdentity.sampleCount, 32_000)
+        let retained = try await fixture.audio.getRetainedFirstPassEntry(id: held.rowID)
+        let proposals = try await fixture.owner.speakerProposalsForEditing(for: XCTUnwrap(retained))
+        XCTAssertTrue(proposals.isEmpty, "A suffix must never be offered as a review of the full recording")
         let from = fixture.time.addingTimeInterval(-1), to = fixture.time.addingTimeInterval(5)
         let page = try await fixture.owner.speakerHistory(from: from, to: to)
         XCTAssertTrue(page.items.isEmpty)
@@ -166,6 +190,90 @@ final class CompanionOfflineSpeakerPagingTests: XCTestCase {
         XCTAssertTrue(hits.items.isEmpty)
         let firstPass = try await fixture.audio.getContextPage(from: from, to: to)
         XCTAssertEqual(firstPass.entries.map(\.id), [held.rowID])
+        try await fixture.close()
+    }
+
+    func testEditorChecksDisplayedNativeRevisionAndWholeSourceAfterPromotion() async throws {
+        let fixture = try await Fixture.make()
+        let saved = try await fixture.publish(offset: 0, text: "We discussed reflection by the drops.",
+            enhancedText: "We discussed refraction by the drops.", turnText: "We discussed refraction by the drops.")
+        try await fixture.indexAndRemoveLegacyFiles([saved.jobID])
+        let retained = try await fixture.audio.getRetainedFirstPassEntry(id: saved.rowID)
+        let original = try XCTUnwrap(retained)
+        func insert(_ pass: Int, shifted: Bool = false) async throws -> AudioTranscription {
+            let id = try await fixture.audio.insertTranscription(sessionID: nil, text: "Saved revision \(pass).",
+                startTime: original.startTime, endTime: original.endTime.addingTimeInterval(shifted ? 10 : 0),
+                source: original.source, confidence: nil, words: [], audioPath: original.audioPath,
+                transcriptionPass: pass, batchAudioPath: original.batchAudioPath)
+            let entry = try await fixture.audio.getContextEntry(id: id)
+            return try XCTUnwrap(entry)
+        }
+        let second = try await insert(2)
+        let options = try await fixture.owner.speakerProposalsForEditing(for: second)
+        XCTAssertEqual(options.map(\.jobID), [saved.jobID])
+        let later = try await insert(3)
+        let stale = try await fixture.owner.speakerProposalsForEditing(for: second)
+        XCTAssertTrue(stale.isEmpty, "A superseded saved sentence cannot open a fresh edit")
+        let latest = try await fixture.owner.speakerProposalsForEditing(for: later)
+        XCTAssertEqual(latest.map(\.jobID), [saved.jobID])
+        let mismatch = try await insert(3, shifted: true)
+        let wrong = try await fixture.owner.speakerProposalsForEditing(for: mismatch)
+        XCTAssertTrue(wrong.isEmpty, "A shared path does not prove sample coverage")
+        let option = try XCTUnwrap(latest.first)
+        let turn = try XCTUnwrap(option.enhancement.turns.first)
+        let fence = NativeMutationFence()
+        fence.invalidate()
+        do {
+            _ = try await fixture.owner.correctSpeaker(.init(jobID: saved.jobID, speakerID: turn.speakerID,
+                displayName: "Ari", expectedRevision: nil), mutationFence: fence)
+            XCTFail("A revoked editor cannot change the speaker")
+        } catch is CancellationError {}
+        let afterClose = try await fixture.owner.speakerPresentation(jobID: saved.jobID)
+        XCTAssertTrue(try XCTUnwrap(afterClose).corrections.isEmpty)
+        try await fixture.close()
+    }
+
+    func testReviewUsesTheOriginalRevisionOnFirstOpenAndRechecksAfterAnEdit() async throws {
+        let fixture = try await Fixture.make()
+        let saved = try await fixture.publish(offset: 0, text: "We discussed reflection by the drops.",
+            enhancedText: "We discussed refraction by the drops.", turnText: "We discussed refraction by the drops.")
+        let neighbour = try await fixture.publish(offset: 2, text: "A different conversation.")
+        try await fixture.indexAndRemoveLegacyFiles([saved.jobID, neighbour.jobID])
+        let firstPass = try await fixture.audio.getRetainedFirstPassEntry(id: saved.rowID)
+        let draft = try XCTUnwrap(firstPass)
+        let hidden = try await fixture.owner.searchSpeakerPresentations(query: "refraction")
+        XCTAssertTrue(hidden.items.isEmpty)
+        let options = try await fixture.owner.speakerProposalsForEditing(for: draft)
+        XCTAssertEqual(options.map(\.jobID), [saved.jobID])
+        let option = try XCTUnwrap(options.first)
+        let turn = try XCTUnwrap(option.turnReferences.first)
+        let rendered = try await fixture.owner.resolveTurn(turn)
+        XCTAssertEqual(rendered.sourceIdentity, option.firstPassSourceIdentity)
+        let proposal = "We discussed refraction by the drops."
+        XCTAssertEqual(rendered.turn.text, proposal)
+        for (text, source, pass) in [("Another saved revision.", AudioSource.microphone, 1),
+                                     (draft.text, .system, 1), (draft.text, .microphone, 2)] {
+            let unrelated = AudioTranscription(id: draft.id, sessionID: draft.sessionID, text: text, startTime: draft.startTime,
+                endTime: draft.endTime, source: source, confidence: draft.confidence, createdAt: draft.createdAt,
+                audioPath: draft.audioPath, batchAudioPath: draft.batchAudioPath, transcriptionPass: pass)
+            let unauthorized = try await fixture.owner.speakerProposalsForEditing(for: unrelated)
+            XCTAssertTrue(unauthorized.isEmpty, "Matching row ID and time alone do not identify a draft")
+        }
+        _ = try await fixture.owner.correctTranscriptWording(turn, text: proposal)
+        let adopted = try await fixture.owner.searchSpeakerPresentations(query: "refraction")
+        XCTAssertEqual(adopted.items.map(\.jobID), [saved.jobID])
+        let edited = try await fixture.owner.speakerProposalsForEditing(for: draft)
+        let replacement = try XCTUnwrap(edited.first?.turnReferences.first)
+        XCTAssertNotEqual(replacement, turn)
+        do {
+            _ = try await fixture.owner.resolveTurn(turn)
+            XCTFail("Old playback reference survived a manual revision")
+        } catch CompanionError.staleEvidence {}
+        _ = try await fixture.owner.correctTranscriptWording(replacement, text: nil)
+        let afterUndo = try await fixture.owner.searchSpeakerPresentations(query: "refraction")
+        XCTAssertTrue(afterUndo.items.isEmpty)
+        let again = try await fixture.owner.speakerProposalsForEditing(for: draft)
+        XCTAssertEqual(again.map(\.jobID), [saved.jobID])
         try await fixture.close()
     }
 

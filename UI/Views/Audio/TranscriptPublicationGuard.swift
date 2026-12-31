@@ -9,6 +9,7 @@ final class TranscriptPublicationGuard: @unchecked Sendable {
     let id = UUID()
     private let lock = NSRecursiveLock()
     private let privacyFence: NativeMutationFence?
+    private let revocationFence: NativeMutationFence?
     private var valid = true
     private var published = false
     private var dependencies = NativeSourceDependencies.unknown
@@ -17,19 +18,24 @@ final class TranscriptPublicationGuard: @unchecked Sendable {
     private var observation: UUID?
     private let remove: @Sendable (UUID) -> Void
 
-    convenience init(owner: CompanionController, privacyFence: NativeMutationFence? = nil) {
+    convenience init(owner: CompanionController, privacyFence: NativeMutationFence? = nil,
+                     revocationFence: NativeMutationFence? = nil) {
         self.init(register: { try owner.addSpeakerChangeObserver(invalidate: $0) },
-                  remove: { owner.removeSpeakerChangeObserver($0) }, privacyFence: privacyFence)
+                  remove: { owner.removeSpeakerChangeObserver($0) }, privacyFence: privacyFence, revocationFence: revocationFence)
     }
 
     init(register: (@escaping @Sendable (CompanionSpeakerChange) -> Void) throws -> UUID,
-         remove: @escaping @Sendable (UUID) -> Void, privacyFence: NativeMutationFence? = nil) {
+         remove: @escaping @Sendable (UUID) -> Void, privacyFence: NativeMutationFence? = nil,
+         revocationFence: NativeMutationFence? = nil) {
         self.privacyFence = privacyFence
+        // When provided, this must be the surface's own fence rather than shared privacy authority.
+        self.revocationFence = revocationFence
         self.remove = remove
         do {
             observation = try register { [weak self] change in self?.invalidate(change) }
         } catch {
             valid = false
+            revocationFence?.closeAdmission()
         }
     }
 
@@ -43,7 +49,10 @@ final class TranscriptPublicationGuard: @unchecked Sendable {
         case .source(let value): affected = !published || value.affects(dependencies)
         case .correction(let jobID, _): affected = !published || (jobs?.contains(jobID) ?? true)
         }
-        if affected { valid = false }
+        if affected {
+            valid = false
+            revocationFence?.closeAdmission()
+        }
         let callback = affected ? onInvalidated : nil
         lock.unlock()
         callback?(change)
@@ -53,7 +62,8 @@ final class TranscriptPublicationGuard: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         var targets = Set(recordings.map { NativeSourceTarget.audioRow($0.id) })
         for row in recordings {
-            if let path = row.batchAudioPath ?? row.audioPath { targets.insert(.audioBatch(path)) }
+            if let path = row.batchAudioPath { targets.insert(.audioBatch(path)) }
+            if let path = row.audioPath { targets.insert(.audioBatch(path)) }
         }
         dependencies = speakers.reduce(NativeSourceDependencies(targets: targets)) { $0.merging($1.sourceDependencies) }
         jobs = Set(speakers.map(\.jobID))

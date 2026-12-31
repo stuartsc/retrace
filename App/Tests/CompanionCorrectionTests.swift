@@ -66,6 +66,32 @@ final class CompanionCorrectionTests: XCTestCase {
         XCTAssertThrowsError(try CompanionTranscriptSnapshot.reference(for: changed, nativeStoreID: native))
         try await second.close()
     }
+    func testClosingNameAdmissionAfterStagingNeverPublishesTheCorrection() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let native = UUID(), source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: 16000, sampleRate: 16000, approximateOrigin: Date())
+        let job = String(repeating: "d", count: 64), speaker = job + ":cluster:0"
+        let command = CompanionSpeakerCorrectionCommand(jobID: job, speakerID: speaker, displayName: "Alex", expectedRevision: nil)
+        let store = CompanionSpeakerCorrectionStore(root: root, nativeStoreID: native)
+        let fence = NativeMutationFence()
+        do {
+            _ = try await store.apply(command, sourceIdentity: source, admission: { publish in
+                let staged = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("requests").path)
+                if staged.contains(where: { $0.hasPrefix(".publish-") }) { fence.invalidate() }
+                try fence.withAdmission { try publish() }
+            })
+            XCTFail("A late change of permission must cancel the atomic publication")
+        } catch is CancellationError {}
+        let contents = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("requests").path)
+        XCTAssertTrue(contents.isEmpty)
+        await store.close()
+        let reopened = CompanionSpeakerCorrectionStore(root: root, nativeStoreID: native)
+        let saved = try await reopened.list(speakerIDs: [speaker], sourceIdentity: source)
+        XCTAssertTrue(saved.isEmpty)
+        await reopened.close()
+    }
+
     func testCorrectionRetryConflictUndoAndReopen() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

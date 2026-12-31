@@ -24,8 +24,8 @@ actor CompanionSpeakerCorrectionStore {
         return speakerIDs.compactMap { current[$0] }.filter { $0.sourceIdentity == sourceIdentity && $0.captureTrack == source }.sorted { $0.speakerID < $1.speakerID }
     }
     func apply(_ command: CompanionSpeakerCorrectionCommand, sourceIdentity: LiveAudioSampleIdentity, source: AudioSource = .microphone,
-               admission: @Sendable () throws -> Void = {}) throws -> CompanionSpeakerCorrection {
-        try admission()
+               admission: TranscriptCommitAdmission = { try $0() }) throws -> CompanionSpeakerCorrection {
+        try Task.checkCancellation()
         let sourceIdentity = try canonicalSource(sourceIdentity)
         try CompanionBounds.text(command.clientID, max: 128)
         try CompanionBounds.digest(command.jobID); try CompanionBounds.text(command.speakerID, max: 160)
@@ -39,7 +39,7 @@ actor CompanionSpeakerCorrectionStore {
         let key = CompanionWire.digest(try CompanionWire.encode([command.clientID, command.requestID.uuidString]))
         if let receipt = receipts[key] {
             guard receipt.digest == digest else { throw CompanionError.conflictingPublication }
-            try admission()
+            try admission {}
             return current[command.speakerID] ?? receipt.correction
         }
         let old = current[command.speakerID]
@@ -53,8 +53,7 @@ actor CompanionSpeakerCorrectionStore {
         // Date's epoch conversion can otherwise move the approximate wall clock by
         // one floating-point unit, while UUIDs and PCM sample offsets stay exact.
         let record = try CompanionWire.decode(Record.self, data: data, limit: 16_384)
-        try admission()
-        do { try spool.publish(data, to: spool.path("requests", key)) }
+        do { try spool.publish(data, to: spool.path("requests", key), admission: admission) }
         catch { ready = false; throw error }
         receipts[key] = record; current[command.speakerID] = record.correction
         return record.correction

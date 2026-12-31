@@ -225,7 +225,8 @@ public actor CompanionDeliveryDatabase {
              order: "j.sample_start DESC,j.id DESC", index: "jobs_source_samples")
         guard records.count <= limit else { throw CompanionError.capacityExceeded }; return records
     }
-    public func speakerPage(from: Date, to: Date, before: CompanionDeliveryCursor? = nil, limit: Int = 32) throws -> CompanionDeliveryPage {
+    public func speakerPage(from: Date, to: Date, before: CompanionDeliveryCursor? = nil, limit: Int = 32,
+                            forEditing: Bool = false) throws -> CompanionDeliveryPage {
         try check(); try CompanionBounds.date(from); try CompanionBounds.date(to)
         guard from <= to, (1...64).contains(limit), let catalogID else { throw CompanionError.invalidPayload }
         if let before {
@@ -238,7 +239,11 @@ public actor CompanionDeliveryDatabase {
         if let before { upper = before.maximumSequence } else { upper = try scalar("SELECT COALESCE(MAX(sequence),0) FROM receipts") }
         var predicate = "WHERE j.kind='speaker' AND j.stage IN ('imported','acknowledged') AND j.import_sequence<=? AND j.source_start>=? AND j.source_start<=? AND j.source_end>=?"
         let hasLinks = try scalar("SELECT count(*) FROM sqlite_master WHERE name='speaker_refinements'") != 0
-        if hasLinks {
+        if hasLinks && forEditing {
+            // Page the two original IDs independently for a user-initiated comparison.
+            // A worker-declined retry only carries a copy of its baseline.
+            predicate += try currentSpeakerFilter(includeQualityFallback: true)
+        } else if hasLinks {
             predicate += " AND NOT EXISTS(SELECT 1 FROM speaker_refinements f WHERE f.repair_id=j.id)"
         }
         var bindings: [Binding] = [.integer(upper), .real(from.timeIntervalSince1970 - 60), .real(to.timeIntervalSince1970), .real(from.timeIntervalSince1970)]
@@ -253,7 +258,7 @@ public actor CompanionDeliveryDatabase {
             next = .init(catalogID: catalogID, nativeStoreID: nativeStoreID, from: from, to: to,
                 maximumSequence: upper, beforeSourceStart: sqlite3_column_double(s, 0), beforeID: last.jobID)
         }
-        if hasLinks {
+        if hasLinks && !forEditing {
             // Page on the original conversation's stable sequence and sort key, even when a
             // better revision arrives between pages. Revalidate its current bytes on read.
             records = try records.map { original in
@@ -303,7 +308,7 @@ public actor CompanionDeliveryDatabase {
         guard try scalar("SELECT count(*) FROM sqlite_master WHERE name='speaker_repair_owners'") == 1 else { return [] }
         return try rows("WHERE j.kind='speaker' AND j.stage!='invalidated' AND j.id IN (SELECT job_id FROM speaker_repair_owners WHERE row_id=?)", [.integer(rowID)], limit: 256)
     }
-    public func publishedSpeakerOwners(rowIDs: [Int64]) throws -> [CompanionDeliveryRecord] {
+    public func publishedSpeakerOwners(rowIDs: [Int64], forEditing: Bool = false) throws -> [CompanionDeliveryRecord] {
         try check()
         guard !rowIDs.isEmpty else { return [] }
         guard rowIDs.count <= 100 else { throw CompanionError.capacityExceeded }
@@ -311,7 +316,8 @@ public actor CompanionDeliveryDatabase {
         let slots = Array(repeating: "?", count: rowIDs.count).joined(separator: ",")
         let records = try rows("""
             WHERE j.kind='speaker' AND j.stage IN ('imported','acknowledged')
-              AND j.id IN (SELECT job_id FROM speaker_repair_owners WHERE row_id IN (\(slots))) \(try currentSpeakerFilter())
+              AND j.id IN (SELECT job_id FROM speaker_repair_owners WHERE row_id IN (\(slots)))
+              \(try currentSpeakerFilter(includeQualityFallback: forEditing))
             """, rowIDs.map(Binding.integer), limit: 257, order: "j.sequence DESC")
         guard records.count <= 256 else { throw CompanionError.capacityExceeded }
         return records
