@@ -126,12 +126,22 @@ runs the same privacy checks without reading logs or reporting any recording
 content or identifiers. It leaves the regular cycle and its comparison alone.
 
 For review work, use `--profile-reviews` with the same database argument. It
-groups the last 24 hours by source and recording, using the same word and
-receipt checks as the regular report. The highest saved pass tracks what was
-published. A reviewer can finish successfully and retain an earlier version.
+defaults to the last 24 hours. Add `--review-days` with an integer from 1 to 7
+to extend this rolling window. Each source and recording is counted once across
+the entire window, including recordings with rows on multiple days. The highest
+saved pass tracks what was published. A reviewer can finish successfully and
+retain an earlier version.
 Compare `words_awaiting_quality_by_kind` with its repair breakdown to separate
-saved sentences, unfinished repairs and drafts that were kept. These are
-metadata counts. The recorder still needs valid media, matching ownership,
+saved sentences, unfinished repairs and drafts that were kept. The existing
+`words_awaiting_quality` total still includes all recordings with readable
+words and no quality-check receipt. Two disjoint counts describe the pass-one
+portion of that total. `unchecked_pass_one_without_junk_flag` counts recordings
+with at least one pass-one row with words and neither junk marker.
+`unchecked_pass_one_with_junk_flag` counts recordings whose pass-one words all
+carry the `probable_junk` status or the exact `junk_pattern` flag. A row with
+words and neither marker takes precedence over a marked row in the same
+recording. Unchecked describes receipt coverage. Eligibility also depends on
+the recorder's junk and repair checks, valid media, matching ownership,
 current visibility and an execution permit.
 
 For outstanding context requests, the report seeks other transcribed batches

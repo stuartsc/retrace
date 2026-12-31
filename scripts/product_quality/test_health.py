@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -548,6 +549,67 @@ class HealthTests(unittest.TestCase):
         for source, counts in profile.items():
             self.assertEqual(counts["context_outstanding"], normal[source]["windows"]["24h"]["context_outstanding"])
 
+    def test_review_profile_deduplicates_the_full_range_including_cross_day_receipts(self):
+        week = 7 * 86400
+        self.add(0, batch="private same recording")
+        self.add(86401, batch="private same recording", flags="word_review_v2")
+        self.add(week, batch="private same recording", stage=2)
+        self.add(week, batch="private seven day edge")
+        self.add(week + 0.001, batch="private just outside")
+        self.add(-0.001, batch="private future")
+        self.add(86401, batch="private same recording", source="system")
+
+        day = self.collect(profile_reviews=True)
+        self.assertEqual(day, self.collect(profile_reviews=True, review_days=1))
+        self.assertEqual(day["sources"]["microphone"]["unchecked_pass_one_without_junk_flag"], 1)
+        result = self.collect(profile_reviews=True, review_days=7)
+        self.assertEqual(result["status"], "ok")
+        mic = result["sources"]["microphone"]
+        system = result["sources"]["system"]
+        self.assertEqual(mic["recordings"], 2)
+        self.assertEqual(mic["recordings_by_highest_saved_pass"], {
+            "first_pass": 1, "second_pass": 1, "third_or_later_pass": 0, "unknown_pass": 0,
+        })
+        self.assertEqual(mic["words_awaiting_quality"], 1)
+        self.assertEqual(mic["unchecked_pass_one_without_junk_flag"], 1)
+        self.assertEqual(system["recordings"], 1)
+        self.assertEqual(system["unchecked_pass_one_without_junk_flag"], 1)
+        encoded = json.dumps(result)
+        for private in ("private", "sensitive words", "word_review_v2", str(NOW)):
+            self.assertNotIn(private, encoded)
+
+    def test_review_profile_splits_unchecked_pass_one_words_with_exact_junk_markers(self):
+        self.add(10, batch="private by status", status="probable_junk")
+        self.add(20, batch="private by token", flags="variant:raw,junk_pattern,attempts:1")
+        self.add(21, batch="private by token", status="probable_junk", flags="junk_pattern")
+        self.add(30, batch="private mixed recording", status="probable_junk")
+        self.add(31, batch="private mixed recording", flags="junk_pattern")
+        self.add(86401, batch="private mixed recording")
+        self.add(40, batch="private similar tokens", flags="almost_junk_pattern,junk_pattern_extra")
+        self.add(50, batch="private repair", status="needs_repair")
+        self.add(60, batch="private flagged repair", status="needs_repair", flags="junk_pattern")
+        self.add(70, batch="private checked flagged", flags="junk_pattern,word_review_v2")
+        self.add(80, batch="private checked clean", stage=2)
+        self.add(90, batch="private cue", text="[silence]", status="probable_junk")
+        self.add(100, batch="private unknown pass", stage=0)
+        self.add(110, batch=None, raw=None, flags="junk_pattern")
+        self.add(120, batch="private clean words and flagged cue")
+        self.add(121, batch="private clean words and flagged cue", text="[silence]", status="probable_junk")
+        self.add(130, batch="private flagged words and clean cue", flags="junk_pattern")
+        self.add(131, batch="private flagged words and clean cue", text="[silence]")
+
+        day = self.collect(profile_reviews=True)["sources"]["microphone"]
+        self.assertEqual(day["unchecked_pass_one_without_junk_flag"], 3)
+        self.assertEqual(day["unchecked_pass_one_with_junk_flag"], 5)
+        week = self.collect(profile_reviews=True, review_days=7)["sources"]["microphone"]
+        self.assertEqual(week["unchecked_pass_one_without_junk_flag"], 4)
+        self.assertEqual(week["unchecked_pass_one_with_junk_flag"], 4)
+        self.assertEqual(week["words_awaiting_quality"], 9)
+        self.assertEqual(week["words_awaiting_quality_by_kind"]["needs_repair"], 2)
+        self.assertEqual(day["words_awaiting_quality"], self.collect()["sources"]["microphone"]["windows"]["24h"][
+            "words_awaiting_quality"
+        ])
+
     def test_review_profile_uses_recording_start_and_labels_estimated_and_unavailable_anchors(self):
         requested = "word_review_v2,context_requested_v1"
 
@@ -627,7 +689,7 @@ class HealthTests(unittest.TestCase):
             return result
 
         with patch.object(health, "_read_review_profile", side_effect=hold_after_read) as read:
-            self.assertEqual(self.collect(profile_reviews=True), {"status": "privacy_blocked"})
+            self.assertEqual(self.collect(profile_reviews=True, review_days=7), {"status": "privacy_blocked"})
             self.assertEqual(self.collect(profile_reviews=True), {"status": "privacy_blocked"})
             read.assert_called_once()
 
@@ -646,7 +708,8 @@ class HealthTests(unittest.TestCase):
 
     @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "Mac sandbox required")
     def test_review_profile_cli_runs_protected_without_logs_and_rejects_conflicting_profiles(self):
-        command = [sys.executable, "-B", health.__file__, "--database", str(self.database), "--profile-reviews"]
+        command = [sys.executable, "-sB", health.__file__, "--database", str(self.database), "--profile-reviews"]
+        self.add(NOW - time.time() + 6 * 86400)
         run = subprocess.run(command, capture_output=True, check=True, timeout=6)
         profile = json.loads(run.stdout)
         self.assertEqual(set(profile), {"status", "sources"})
@@ -654,6 +717,9 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(run.stderr, b"")
         for source in health.SOURCES:
             self.assertEqual(profile["sources"][source]["recordings"], 0)
+        run = subprocess.run(command + ["--review-days", "7"], capture_output=True, check=True, timeout=6)
+        self.assertEqual(json.loads(run.stdout)["sources"]["microphone"]["recordings"], 1)
+        self.assertEqual(run.stderr, b"")
         for flag in ("--profile-pending", "--profile-repairs"):
             conflicting = subprocess.run(command + [flag], capture_output=True, timeout=6)
             self.assertEqual(conflicting.returncode, 2)
@@ -661,6 +727,26 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(self.collect(profile_reviews=True, profile_pending=True), {"status": "invalid_profile"})
         self.assertEqual(self.collect(profile_reviews=True, profile_repairs=True), {"status": "invalid_profile"})
         self.assertIn(b"not allowed with argument", conflicting.stderr)
+
+    def test_review_days_rejects_invalid_ranges_and_other_modes(self):
+        command = [sys.executable, "-sB", health.__file__, "--database", str(self.database)]
+        for value in ("0", "-1", "8", "1.5", str(self.database)):
+            with self.subTest(value=value):
+                run = subprocess.run(command + ["--profile-reviews", "--review-days", value],
+                                     capture_output=True, timeout=6)
+                self.assertEqual(run.returncode, 2)
+                self.assertEqual(run.stdout, b"")
+                self.assertIn(b"expected an integer from 1 to 7", run.stderr)
+                self.assertNotIn(str(self.database).encode(), run.stderr)
+        for other in ([], ["--profile-pending"], ["--profile-repairs"]):
+            with self.subTest(other=other):
+                run = subprocess.run(command + other + ["--review-days", "1"], capture_output=True, timeout=6)
+                self.assertEqual(run.returncode, 2)
+                self.assertEqual(run.stdout, b"")
+                self.assertIn(b"--review-days requires --profile-reviews", run.stderr)
+        for value in (0, 8, True, "7"):
+            self.assertEqual(self.collect(profile_reviews=True, review_days=value), {"status": "invalid_profile"})
+        self.assertEqual(self.collect(review_days=1), {"status": "invalid_profile"})
 
     def create_resource_table(self):
         with closing(sqlite3.connect(self.database)) as db:

@@ -55,6 +55,7 @@ REVIEW_QUALITY_KINDS = (
 REVIEW_REPAIR_KINDS = ("native_first_pass_with_words", "other_with_words", "without_repair_row_words")
 REVIEW_CONTEXT_KINDS = ("potential_earlier", "potential_following_only", "no_potential_nearby")
 REVIEW_ANCHOR_KINDS = ("saved_raw_start", "canonical_batch_start", "estimated_first_row_start", "unavailable")
+MAX_REVIEW_DAYS = 7
 REVIEW_NEARBY_MS = 30_000
 REVIEW_PATH_BYTES = 4096
 NONCANONICAL_BATCH_START = -1
@@ -241,6 +242,11 @@ WITH scoped AS MATERIALIZED (
            MIN(raw_start) AS first_raw, MAX(raw_start) AS last_raw,
            MAX(CASE WHEN typeof(pass) = 'integer' THEN pass END) AS highest_pass,
            {WORDS_SQL} AS words, {QUALITY_CHECKED_SQL} AS quality_checked,
+           -- Zero wins when any pass-one words lack both junk markers.
+           MIN(CASE WHEN pass = 1 AND has_words THEN
+                    CASE WHEN status = 'probable_junk' OR instr(flags, ',junk_pattern,') > 0
+                         THEN 1 ELSE 0 END
+               END) AS pass_one_junk,
            {CONTEXT_REQUESTED_SQL} AS context_requested, {CONTEXT_CHECKED_SQL} AS context_checked,
            {HELD_DRAFT_SQL} AS held_drafts, MAX(status = 'needs_repair' AND has_words) AS repair_words,
            CASE
@@ -261,7 +267,7 @@ WITH scoped AS MATERIALIZED (
                    THEN retrace_batch_start(CAST(recording AS BLOB)) END AS batch_start
     FROM recordings
 ), anchor_kinds AS (
-    -- A name can predate the day when the first sentence crosses its edge.
+    -- A name can predate the window when the first sentence crosses its edge.
     -- Bound this extra lookback while leaving the full 30s around the anchor.
     SELECT *, CASE WHEN context_requested AND NOT context_checked THEN
                 CASE WHEN first_raw = last_raw THEN 'saved_raw_start'
@@ -285,6 +291,10 @@ WITH scoped AS MATERIALIZED (
                 WHEN highest_pass = 2 THEN 'second_pass'
                 WHEN highest_pass = 1 THEN 'first_pass' ELSE 'unknown_pass' END AS pass_kind,
            CASE WHEN words AND NOT quality_checked THEN quality_kind END AS awaiting_kind,
+           CASE WHEN words AND NOT quality_checked THEN
+                CASE pass_one_junk WHEN 0 THEN 'unchecked_pass_one_without_junk_flag'
+                     WHEN 1 THEN 'unchecked_pass_one_with_junk_flag' END
+           END AS unchecked_pass_one_kind,
            CASE WHEN words AND NOT quality_checked AND quality_kind = 'needs_repair' THEN
                 CASE WHEN held_drafts THEN 'native_first_pass_with_words'
                      WHEN repair_words THEN 'other_with_words'
@@ -302,9 +312,9 @@ WITH scoped AS MATERIALIZED (
            END AS context_kind
     FROM anchored AS r
 )
-SELECT source, pass_kind, awaiting_kind, repair_kind, anchor_kind, context_kind, count(*)
+SELECT source, pass_kind, awaiting_kind, unchecked_pass_one_kind, repair_kind, anchor_kind, context_kind, count(*)
 FROM classified
-GROUP BY source, pass_kind, awaiting_kind, repair_kind, anchor_kind, context_kind
+GROUP BY source, pass_kind, awaiting_kind, unchecked_pass_one_kind, repair_kind, anchor_kind, context_kind
 """
 
 # Split the same index range used for the global totals. The date bounds also
@@ -653,7 +663,7 @@ def _read_repair_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -
                                total_key="needs_repair_rows", kinds=REPAIR_KINDS)
 
 
-def _read_review_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -> dict:
+def _read_review_profile(db: sqlite3.Connection, now_ms: int, deadline: float, review_days: int) -> dict:
     _check_deadline(deadline)
     sources = {
         source: {
@@ -662,6 +672,8 @@ def _read_review_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -
             "words_awaiting_quality": 0,
             "words_awaiting_quality_by_kind": dict.fromkeys(REVIEW_QUALITY_KINDS, 0),
             "words_awaiting_quality_repair_by_kind": dict.fromkeys(REVIEW_REPAIR_KINDS, 0),
+            "unchecked_pass_one_without_junk_flag": 0,
+            "unchecked_pass_one_with_junk_flag": 0,
             "context_outstanding": 0,
             "context_outstanding_by_neighbor": dict.fromkeys(REVIEW_CONTEXT_KINDS, 0),
             "context_outstanding_by_anchor": {
@@ -670,8 +682,8 @@ def _read_review_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -
         }
         for source in SOURCES
     }
-    for source, stage, awaiting, repair, anchor, context, count in db.execute(REVIEW_PROFILE_QUERY, {
-        "day": now_ms - WINDOWS["24h"] * 1000,
+    for source, stage, awaiting, unchecked, repair, anchor, context, count in db.execute(REVIEW_PROFILE_QUERY, {
+        "day": now_ms - review_days * WINDOWS["24h"] * 1000,
         "now": now_ms,
         "nearby": REVIEW_NEARBY_MS,
         "path_bytes": REVIEW_PATH_BYTES,
@@ -682,6 +694,8 @@ def _read_review_profile(db: sqlite3.Connection, now_ms: int, deadline: float) -
         if awaiting is not None:
             counts["words_awaiting_quality"] += count
             counts["words_awaiting_quality_by_kind"][awaiting] += count
+        if unchecked is not None:
+            counts[unchecked] += count
         if repair is not None:
             counts["words_awaiting_quality_repair_by_kind"][repair] += count
         if context is not None:
@@ -747,7 +761,8 @@ def _previous_review_windows(db: sqlite3.Connection, prior: int, deadline: float
 
 def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only: bool = False,
                    prior_as_of_ms: int | None = None, profile_pending: bool = False,
-                   profile_repairs: bool = False, profile_reviews: bool = False) -> dict:
+                   profile_repairs: bool = False, profile_reviews: bool = False,
+                   review_days: int = 1) -> dict:
     _check_deadline(deadline)
     uri = database.absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=SQL_LOCK_WAIT_SECONDS)) as db:
@@ -795,7 +810,7 @@ def _read_database(database: Path, now_ms: int, deadline: float, *, privacy_only
                     return None
 
             db.create_function("retrace_batch_start", 1, check_batch_start, deterministic=True)
-            return _read_review_profile(db, now_ms, deadline)
+            return _read_review_profile(db, now_ms, deadline, review_days)
         sources = _read_window_sources(db, now_ms, deadline)
 
         _check_deadline(deadline)
@@ -1150,10 +1165,15 @@ def _read_logs(directory: Path, now: float, deadline: float) -> dict:
 
 def _collect(database: Path, log_directory: Path | None, *, now: float | None = None,
              prior_as_of_ms: int | None = None, profile_pending: bool = False,
-             profile_repairs: bool = False, profile_reviews: bool = False) -> dict:
+             profile_repairs: bool = False, profile_reviews: bool = False,
+             review_days: int | None = None) -> dict:
     """Collect counters without exposing paths, transcripts or log payloads."""
     selected_profiles = sum((profile_pending, profile_repairs, profile_reviews))
     if selected_profiles > 1:
+        return {"status": "invalid_profile"}
+    if review_days is not None and (
+        not profile_reviews or type(review_days) is not int or not 1 <= review_days <= MAX_REVIEW_DAYS
+    ):
         return {"status": "invalid_profile"}
     deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
     now = time.time() if now is None else now
@@ -1166,7 +1186,8 @@ def _collect(database: Path, log_directory: Path | None, *, now: float | None = 
             prior_as_of_ms = None
         result = _read_database(database, now_ms, deadline - SQL_LOCK_WAIT_SECONDS,
                                 prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending,
-                                profile_repairs=profile_repairs, profile_reviews=profile_reviews)
+                                profile_repairs=profile_repairs, profile_reviews=profile_reviews,
+                                review_days=review_days or 1)
         if result["status"] == "ok":
             if not selected_profiles:
                 if log_directory is None:
@@ -1192,23 +1213,24 @@ def _collect(database: Path, log_directory: Path | None, *, now: float | None = 
 
 def collect(database: Path, log_directory: Path | None, *, now: float | None = None,
             prior_as_of_ms: int | None = None, profile_pending: bool = False,
-            profile_repairs: bool = False, profile_reviews: bool = False) -> dict:
+            profile_repairs: bool = False, profile_reviews: bool = False,
+            review_days: int | None = None) -> dict:
     """Deny file writes at OS level. SQLite RO alone can recreate missing WAL sidecars."""
     child = """
 import json, runpy, sys
 from pathlib import Path
-database, logs, now, prior_as_of_ms, profile_pending, profile_repairs, profile_reviews = json.load(sys.stdin)
+database, logs, now, prior_as_of_ms, profile_pending, profile_repairs, profile_reviews, review_days = json.load(sys.stdin)
 probe = runpy.run_path(sys.argv[1])['_collect']
 result = probe(Path(database), Path(logs) if logs is not None else None,
                now=now, prior_as_of_ms=prior_as_of_ms, profile_pending=profile_pending,
-               profile_repairs=profile_repairs, profile_reviews=profile_reviews)
+               profile_repairs=profile_repairs, profile_reviews=profile_reviews, review_days=review_days)
 print(json.dumps(result, allow_nan=False))
 """
     command = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)(deny network*)",
                sys.executable, "-I", "-B", "-c", child, str(Path(__file__).resolve())]
     try:
         arguments = [str(database), str(log_directory) if log_directory is not None else None,
-                     now, prior_as_of_ms, profile_pending, profile_repairs, profile_reviews]
+                     now, prior_as_of_ms, profile_pending, profile_repairs, profile_reviews, review_days]
         run = subprocess.run(command, input=json.dumps(arguments).encode(),
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              timeout=TOTAL_BUDGET_SECONDS + 1, check=True, env={"PATH": "/usr/bin:/bin"})
@@ -1220,6 +1242,16 @@ print(json.dumps(result, allow_nan=False))
         return {"status": "protected_probe_unavailable"}
 
 
+def _parse_review_days(value: str) -> int:
+    try:
+        days = int(value)
+        if 1 <= days <= MAX_REVIEW_DAYS:
+            return days
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(f"expected an integer from 1 to {MAX_REVIEW_DAYS}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, required=True)
@@ -1227,12 +1259,17 @@ def main() -> int:
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--profile-pending", action="store_true", help="report only pending queue counts by age")
     profiles.add_argument("--profile-repairs", action="store_true", help="report only repair queue counts by age")
-    profiles.add_argument("--profile-reviews", action="store_true", help="report only review groups in the last 24 hours")
+    profiles.add_argument("--profile-reviews", action="store_true", help="report only review groups")
+    parser.add_argument("--review-days", type=_parse_review_days, metavar=f"1..{MAX_REVIEW_DAYS}",
+                        help="rolling days to include with --profile-reviews (default: 1)")
     args = parser.parse_args()
+    if args.review_days is not None and not args.profile_reviews:
+        parser.error("--review-days requires --profile-reviews")
     if args.log_directory is None and not (args.profile_pending or args.profile_repairs or args.profile_reviews):
         parser.error("--log-directory is required without a queue profile")
     result = collect(args.database, args.log_directory, profile_pending=args.profile_pending,
-                     profile_repairs=args.profile_repairs, profile_reviews=args.profile_reviews)
+                     profile_repairs=args.profile_repairs, profile_reviews=args.profile_reviews,
+                     review_days=args.review_days)
     print(json.dumps(result, sort_keys=True))
     return 0 if result["status"] == "ok" else 1
 
