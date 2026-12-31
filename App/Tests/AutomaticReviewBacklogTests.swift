@@ -1686,6 +1686,160 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         try await checkSlowMainsRecovery(needsContext: true)
     }
 
+    func testMissedQualityCommitsOnRecoveryDespiteNewerDrafts() async throws {
+        try await checkMissedReviewRecovery(needsContext: false)
+    }
+
+    func testMissedContextCommitsOnRecoveryDespiteNewerDrafts() async throws {
+        try await checkMissedReviewRecovery(needsContext: true)
+    }
+
+    private func checkMissedReviewRecovery(needsContext: Bool) async throws {
+        let grant = ConsumableBackgroundGrant()
+        grant.finish(deferred: true)
+        let fixture = try await makeRecoveryReviewFixture(paired: false, scheduler: grant)
+        let authority = try XCTUnwrap(fixture.owner.localReviewAuthority)
+        XCTAssertEqual(authority.route, .standalone)
+        let governor = fixture.governor, clock = fixture.clock, now = fixture.now
+        let quality = fixture.quality, context = fixture.context, model = fixture.model
+
+        func saveDraft(age: TimeInterval, frames: Int64, contextual: Bool = false) async throws -> PersistedAudioBatchReceipt {
+            let start = now.addingTimeInterval(-age)
+            let draft = try await saveFinishedDraft(start: start, writer: fixture.writer, queries: fixture.queries,
+                root: fixture.root, frames: frames)
+            _ = try await fixture.media.registerAuthoredBatch(draft)
+            if contextual {
+                try await saveContext(start: start.addingTimeInterval(-10), writer: fixture.writer, queries: fixture.queries)
+                let input = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: draft.relativePath, inputPass: 1)
+                let marked = try await fixture.queries.markWordingReviewed(batchAudioPath: draft.relativePath,
+                    expected: XCTUnwrap(input), mediaIsCurrent: { true })
+                XCTAssertTrue(marked)
+            }
+            return draft
+        }
+
+        let interrupted = try await saveDraft(age: 2 * 3_600, frames: 48_000, contextual: needsContext)
+        // A submitted attempt cools its row independently of the lane. Use another
+        // eligible recording in that lane so the test needs no real-time row cooldown.
+        let missed = try await saveDraft(age: 3 * 3_600, frames: 56_000, contextual: needsContext)
+        let history = try await saveDraft(age: 8 * 86_400, frames: 40_000)
+        let recentContext = try await saveDraft(age: 80, frames: 44_000, contextual: true)
+        let newer = try await saveDraft(age: 15, frames: 52_000)
+
+        func refresh(idle: Double) async {
+            await governor.updateEnvironment(.init(idleSeconds: idle, resourceUsage: .init(
+                observedAt: now, sampleUptime: clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
+                oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
+        }
+
+        func heldReview(_ priority: AudioReviewPriority, expires: Bool) async throws -> AudioReviewPriority {
+            let before = await model.calls.count
+            let gate = AsyncStream<Void>.makeStream()
+            await model.holdNextResult(until: gate.stream)
+            return try await withThrowingTaskGroup(of: AudioReviewPriority.self) { group in
+                group.addTask {
+                    var next = priority
+                    let rest = await AppCoordinator.runLocalAudioRefinementTurn(priority: &next, governor: governor,
+                        quality: quality, context: context, now: { now }, authority: authority, stillEnabled: { true })
+                    XCTAssertEqual(rest, .seconds(15))
+                    return next
+                }
+                defer {
+                    gate.continuation.finish()
+                    group.cancelAll()
+                }
+                try await waitForReviewFixture("The review should reach inference before the clock advances") {
+                    await model.calls.count == before + 1
+                }
+                clock.advance(expires ? 15 : 20)
+                await refresh(idle: expires ? 25 : 80)
+                let status = await governor.automaticReviewStatus()
+                XCTAssertEqual(status, expires ? .idle : .admitted)
+                gate.continuation.finish()
+                group.addTask {
+                    try await Task.sleep(for: .seconds(5))
+                    throw ReviewTimeout()
+                }
+                let completed = try await group.next()
+                return try XCTUnwrap(completed)
+            }
+        }
+
+        var priority = AudioReviewPriority()
+        let earlierLanes: [AudioReviewPriority.Lane] = [
+            .recentQuality, .recentQuality, .recentContext, .historicalQuality,
+            .recentQuality, .recentQuality, .recentContext, .historicalContext, .recentQuality,
+        ]
+        for lane in earlierLanes { await priority.runTurn { $0 == lane } }
+
+        // Model unrelated short timeouts through ordinary permits. The actual
+        // missed timeout and each recovery turn go through the app coordinator.
+        func timeout(_ lane: AudioReviewPriority.Lane, after delay: Double = 15) async throws {
+            clock.advance(delay)
+            await refresh(idle: 10)
+            let offer = try await governor.tryAcquire(.localAudioRefinement)
+            let permit = try XCTUnwrap(offer)
+            await governor.noteAutomaticReviewSubmitted(permit)
+            clock.advance(15)
+            await refresh(idle: 25)
+            XCTAssertTrue(permit.cancellation.isCancelled)
+            _ = await governor.finishAutomaticReview(permit)
+            await priority.runTurn { $0 == lane }
+        }
+
+        let interruptedBefore = try await fixture.reader.getRetainedFirstPassEntry(id: interrupted.rawBatchID)
+        let missedBefore = try await fixture.reader.getRetainedFirstPassEntry(id: missed.rawBatchID)
+        let newerBefore = try await fixture.reader.getRetainedFirstPassEntry(id: newer.rawBatchID)
+        await refresh(idle: 10)
+        priority = try await heldReview(priority, expires: true) // #10 missed
+        try await timeout(.recentContext) // #11
+
+        clock.advance(15)
+        await refresh(idle: 60)
+        priority = try await runTurn(priority: priority, governor: governor, quality: quality,
+            context: context, now: now, authority: authority) // #12 historical
+        let historyAfter = try await fixture.reader.getRetainedFirstPassEntry(id: history.rawBatchID)
+        XCTAssertTrue(reviewFlags(historyAfter).contains(AudioPreparationMetadata.wordReview))
+
+        try await timeout(.recentQuality, after: 300) // #13, after the deferral expires
+        try await timeout(.recentQuality) // #14
+        clock.advance(15)
+        await refresh(idle: 60)
+        priority = try await runTurn(priority: priority, governor: governor, quality: quality,
+            context: context, now: now, authority: authority) // #15 recent context
+        let recentAfter = try await fixture.reader.getRetainedFirstPassEntry(id: recentContext.rawBatchID)
+        XCTAssertTrue(reviewFlags(recentAfter).contains(AudioPreparationMetadata.contextReview))
+
+        try await timeout(.historicalContext, after: 300) // #16
+        try await timeout(.recentQuality) // #17
+        clock.advance(15)
+        await refresh(idle: 60)
+        try await assertDefaultReviewPicks(newer.relativePath, pass: 1, fixture: fixture)
+        _ = try await heldReview(priority, expires: false) // #18 missed recovery
+
+        let interruptedAfter = try await fixture.reader.getRetainedFirstPassEntry(id: interrupted.rawBatchID)
+        let missedAfter = try await fixture.reader.getRetainedFirstPassEntry(id: missed.rawBatchID)
+        let newerAfter = try await fixture.reader.getRetainedFirstPassEntry(id: newer.rawBatchID)
+        let receipt = needsContext ? AudioPreparationMetadata.contextReview : AudioPreparationMetadata.wordReview
+        XCTAssertEqual(interruptedAfter, interruptedBefore)
+        XCTAssertFalse(reviewFlags(missedBefore).contains(receipt))
+        XCTAssertTrue(reviewFlags(missedAfter).contains(receipt))
+        XCTAssertEqual(missedAfter?.text, Self.original)
+        XCTAssertEqual(missedAfter?.transcriptionPass, 1)
+        XCTAssertEqual(newerAfter, newerBefore)
+        let calls = await model.calls
+        let verified = await fixture.reads.events.filter {
+            if case .verified = $0 { return true }
+            return false
+        }
+        let expected = [interrupted, history, recentContext, missed]
+        XCTAssertEqual(verified, expected.map { .verified($0.relativePath) })
+        XCTAssertEqual(calls.map(\.pcm.count), expected.map { Int($0.frameCount * 2) })
+        XCTAssertEqual(calls.map(\.prompt), [needsContext ? Self.neighbour : nil, nil, Self.neighbour, needsContext ? Self.neighbour : nil])
+        XCTAssertTrue(calls.allSatisfy(\.automaticallyAdmitted))
+        XCTAssertFalse(grant.allowsProcessing)
+    }
+
     // The prior timeouts describe this host, not a claim against this fresh recording.
     // The next eligible turn must reach a durable decision, without another first-pass
     // request being needed to wake it and without publishing a poorer candidate.

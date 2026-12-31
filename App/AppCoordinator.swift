@@ -1812,9 +1812,11 @@ public actor AppCoordinator {
                       !Task.isCancelled, !permit.cancellation.isCancelled else { return }
                 let recentSince = now().addingTimeInterval(-recentSpeechWindow)
                 let recentOnly = await governor.reviewIsRecentOnly(permit)
+                let missedRetry = await governor.shortReviewOpportunity(permit) == .recovery
+                    ? authority.missedRetry(for: permit) : nil
                 await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(authority.admission) {
                     await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(authority.route == .recoveryOnly) {
-                        await priority.runAutomaticTurn(recentOnly: recentOnly) { lane in
+                        await priority.runAutomaticTurn(recentOnly: recentOnly, recoveringMissed: missedRetry) { lane in
                             let offer = await authority.earlier?.offer(lane)
                             guard !permit.cancellation.isCancelled, !Task.isCancelled else { return .interrupted }
                             return await AudioTranscriptionQueries.$earlierReview.withValue(offer?.target) {
@@ -1860,6 +1862,12 @@ public actor AppCoordinator {
                                     await governor.noteAutomaticReviewSubmitted(permit)
                                 } else {
                                     await governor.noteAutomaticReviewLookup(permit, empty: empty)
+                                }
+                                if lane == .missedQuality || lane == .missedContext {
+                                    let shortDeadline = await governor.shortReviewOpportunity(permit) == .timedOut
+                                    authority.recordMissedCheck(lane, permit: permit, committed: committed,
+                                        shortDeadline: submitted && shortDeadline,
+                                        retrySubmitted: submitted && missedRetry == lane)
                                 }
                                 let interrupted = dispatch.shouldRetryPreparedRecording || permit.cancellation.isCancelled || Task.isCancelled
                                 if let offer, submitted || !interrupted {

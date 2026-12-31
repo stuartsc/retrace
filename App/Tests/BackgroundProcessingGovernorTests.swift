@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import Processing
 import Shared
 @testable import App
 
@@ -856,6 +857,48 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
             await governor.release(try XCTUnwrap(admitted, "\(outcome) must leave short pauses available"))
             await governor.close()
         }
+    }
+
+    func testMissedRetryTracksOnlyTwoPassesForOneStandaloneOwner() {
+        let origin = ContinuousClock.now
+        let owner = LocalReviewAuthority(.standalone)
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        let different = BackgroundProcessingPermit(id: permit.id, threadCount: 1)
+        XCTAssertTrue(owner.begin(permit))
+        func remember(_ lane: AudioReviewPriority.Lane) {
+            owner.recordMissedCheck(lane, permit: permit, committed: false, shortDeadline: true, now: origin)
+        }
+        remember(.recentContext)
+        owner.recordMissedCheck(.missedQuality, permit: different, committed: false, shortDeadline: true)
+        XCTAssertNil(owner.missedRetry(for: permit, now: origin))
+        remember(.missedQuality)
+        remember(.missedContext)
+        remember(.missedContext)
+        XCTAssertEqual(owner.missedRetry(for: permit, now: origin), .missedQuality)
+        XCTAssertNil(owner.missedRetry(for: different, now: origin))
+        owner.recordMissedCheck(.missedQuality, permit: permit, committed: false, shortDeadline: false, now: origin)
+        XCTAssertEqual(owner.missedRetry(for: permit, now: origin), .missedContext)
+        owner.recordMissedCheck(.missedContext, permit: permit, committed: true, shortDeadline: false, now: origin)
+        XCTAssertEqual(owner.missedRetry(for: permit, now: origin), .missedQuality)
+        owner.finish(permit)
+        XCTAssertNil(owner.missedRetry(for: permit, now: origin))
+        let next = BackgroundProcessingPermit(threadCount: 1)
+        XCTAssertTrue(owner.begin(next))
+        XCTAssertEqual(owner.missedRetry(for: next, now: origin.advanced(by: .seconds(1799))), .missedQuality)
+        XCTAssertNil(owner.missedRetry(for: next, now: origin.advanced(by: .seconds(1800))))
+        owner.recordMissedCheck(.missedQuality, permit: next, committed: false, shortDeadline: true)
+        owner.recordMissedCheck(.missedQuality, permit: next, committed: false, shortDeadline: false, retrySubmitted: true)
+        XCTAssertNil(owner.missedRetry(for: next), "A failed but submitted retry must not monopolise future grants")
+        owner.recordMissedCheck(.missedQuality, permit: next, committed: false, shortDeadline: true)
+        owner.retire()
+        XCTAssertNil(owner.missedRetry(for: next))
+
+        let paired = LocalReviewAuthority(.recoveryOnly)
+        let other = BackgroundProcessingPermit(threadCount: 1)
+        XCTAssertTrue(paired.begin(other))
+        paired.recordMissedCheck(.missedQuality, permit: other, committed: false, shortDeadline: true)
+        XCTAssertNil(paired.missedRetry(for: other))
+        paired.retire()
     }
 
     func testShortReviewRecoveryWaitsForRestAndIdleThenLetsFiftySecondReviewFinish() async throws {

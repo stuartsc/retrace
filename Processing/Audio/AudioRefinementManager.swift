@@ -834,11 +834,11 @@ public struct AudioReviewPriority: Sendable {
     /// A failed model load cannot be repaired by immediately running the
     /// same worker for the five other queues. End this permit without
     /// consuming its place. An ineligible context still yields to quality.
-    public mutating func runAutomaticTurn(recentOnly: Bool = false,
+    public mutating func runAutomaticTurn(recentOnly: Bool = false, recoveringMissed: Lane? = nil,
         attempt: @Sendable (Lane) async -> AutomaticReviewDispatch) async {
         struct Unavailable: Error {}
         do {
-            try await runTurn(recentOnly: recentOnly) { lane in
+            try await runTurn(recentOnly: recentOnly, recoveringMissed: recoveringMissed) { lane in
                 let outcome = await attempt(lane)
                 if outcome == .unavailable { throw Unavailable() }
                 return outcome == .submitted
@@ -848,19 +848,21 @@ public struct AudioReviewPriority: Sendable {
         }
     }
 
-    public mutating func runTurn(recentOnly: Bool = false, attempt: @Sendable (Lane) async throws -> Bool) async rethrows {
+    public mutating func runTurn(recentOnly: Bool = false, recoveringMissed: Lane? = nil,
+                                 attempt: @Sendable (Lane) async throws -> Bool) async rethrows {
         // Looking for work can be interrupted at any await. Keep the
         // reservation until a worker actually starts, even if the grant
         // is revoked during the search. A started attempt counts once.
         var next = self
-        if try await next.serveTurn(recentOnly: recentOnly, attempt: attempt) {
+        if try await next.serveTurn(recentOnly: recentOnly, recoveringMissed: recoveringMissed, attempt: attempt) {
             self = next
         }
     }
 
-    private mutating func serveTurn(recentOnly: Bool, attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
+    private mutating func serveTurn(recentOnly: Bool, recoveringMissed: Lane?,
+                                    attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
         let historyDue = owesHistoricalTurn
-        if !historyDue, try await tryRecent(attempt) {
+        if !historyDue, try await tryRecent(attempt, recoveringMissed: recentOnly ? nil : recoveringMissed) {
             recentAttempts += 1
             return true
         }
@@ -883,12 +885,28 @@ public struct AudioReviewPriority: Sendable {
         return true
     }
 
-    private mutating func tryRecent(_ attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
+    private mutating func tryRecent(_ attempt: @Sendable (Lane) async throws -> Bool,
+                                    recoveringMissed: Lane? = nil) async rethrows -> Bool {
         // While all six queues stay busy, reserve the second slot of every
         // third group for missed reviews. The first and third remain fresh,
         // and the oldest work still has the fourth. An empty scan costs no turn.
         let missedDue = recentAttempts == 1 && freshSinceMissedCheck >= 7
-        if missedDue, try await tryMissed(attempt) { return true }
+        // A slow decoder can hit the same short deadline on every missed
+        // turn. Use the second slot of an existing longer grant to revisit
+        // the lane once. Its first submission has already paid for its place
+        // in the quality/context rotation. No row or earlier permit is reused.
+        var offered: Lane?
+        // A normal missed turn, especially a due context read, comes first.
+        if !missedDue, recentAttempts == 1, freshSinceMissedCheck >= 3, let retry = recoveringMissed,
+           retry == .missedQuality || retry == .missedContext {
+            guard !BackgroundProcessingContext.isCancelled else { return false }
+            if try await attempt(retry) {
+                freshSinceMissedCheck = 0
+                return true
+            }
+            offered = retry
+        }
+        if missedDue, try await tryMissed(attempt, excluding: offered) { return true }
         let contextDue = recentAttempts == 2 && !offeredRecentContext
         let recent: [Lane] = contextDue ? [.recentContext, .recentQuality] : [.recentQuality, .recentContext]
         for lane in recent {
@@ -900,16 +918,17 @@ public struct AudioReviewPriority: Sendable {
             }
         }
         guard !missedDue else { return false }
-        return try await tryMissed(attempt)
+        return try await tryMissed(attempt, excluding: offered)
     }
 
-    private mutating func tryMissed(_ attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
+    private mutating func tryMissed(_ attempt: @Sendable (Lane) async throws -> Bool,
+                                    excluding: Lane?) async rethrows -> Bool {
         freshSinceMissedCheck = 0
         // While missed second readings are plentiful, reserve every third
         // attempt here for contextual review of those recordings.
         let missed: [Lane] = missedQualityAttempts >= 2
             ? [.missedContext, .missedQuality] : [.missedQuality, .missedContext]
-        for lane in missed {
+        for lane in missed where lane != excluding {
             guard !BackgroundProcessingContext.isCancelled else { return false }
             if try await attempt(lane) {
                 missedQualityAttempts = lane == .missedQuality ? min(2, missedQualityAttempts + 1) : 0

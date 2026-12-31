@@ -352,6 +352,23 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         }
     }
 
+    enum ShortReviewOpportunity { case ordinary, timedOut, recovery }
+
+    /// A cancellation after submission is not necessarily a short deadline.
+    /// Input, privacy, battery and pressure cancellations cannot earn a retry.
+    func shortReviewOpportunity(_ permit: BackgroundProcessingPermit) -> ShortReviewOpportunity {
+        guard !closed, !processNow, !activeExplicitRequest,
+              active?.id == permit.id, active?.cancellation === permit.cancellation,
+              let review = automaticReview else { return .ordinary }
+        if review.admission == .shortPause, review.submitted, review.timedOutAt != nil {
+            return .timedOut
+        }
+        if review.admission == .shortPauseRecovery, !review.revoked, !permit.cancellation.isCancelled {
+            return .recovery
+        }
+        return .ordinary
+    }
+
     /// Report after joining the native call, even if this exact permit
     /// was revoked mid-read. A model load or an empty scan does not count.
     func noteAutomaticReviewSubmitted(_ permit: BackgroundProcessingPermit) {
