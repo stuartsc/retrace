@@ -6,6 +6,9 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 31 December 2026
 
+- Give a slow local transcription check one minute to finish after two short timeouts, when the Mac has been quiet and has spare capacity on mains power. New speech and foreground work still take priority.
+- Allow a confidently recovered word inside an older sentence when two readings agree exactly and only a distant, unchanged word had weaker support. Keep the draft if the added word or its neighbours are uncertain.
+
 - When an older missed recording has no useful earlier words, check up to three later clues from the same session. Skip neighbours that share audio. Save a proposed correction only when a second read of the original without the clue independently agrees, both reads have reliable word positions and confidence, and the usual wording and privacy checks pass. This runs during standalone catch-up on mains power outside Low Power Mode.
 
 - Compare native encoder work on identical public speech and reject a speed result when the text, word positions, confidence or input sequence changes. The comparison is headless and optional.

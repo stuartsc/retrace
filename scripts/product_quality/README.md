@@ -208,6 +208,16 @@ earn one recovery turn in the next five minutes. This needs mains power,
 five minutes of inactivity and another macOS grant. It stops at 60 seconds
 or earlier if the user returns, speech needs the model, or pressure rises.
 Ordinary quiet work without competing fresh requests can run past 15 seconds.
+
+Separately, if two submitted short reviews time out within five minutes,
+the governor normally waits five minutes before trying another short review.
+During that wait it can make one 60-second attempt on mains power after at
+least one minute without input, outside Low Power Mode, with current CPU
+headroom and enough time left in the wait. Live speech, new or recent audio,
+manual work, fresh OCR, temperature or memory pressure can stop it early.
+A queued historical first pass alone does not prevent this attempt. The
+native cancellation callback and database checks use a clock that counts
+sleep, even before the next resource sample has arrived.
 These observations do not change the cycle's exit
 status. `review_release_elapsed_ms` counts releases with a measured duration,
 shows how many logged at least 15 seconds after rounding to milliseconds

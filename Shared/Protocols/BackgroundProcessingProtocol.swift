@@ -20,8 +20,30 @@ public enum BackgroundProcessingKind: String, Sendable {
 public final class BackgroundProcessingCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var deadline: (at: TimeInterval, now: @Sendable () -> TimeInterval)?
+    private var expired = false
     public init() {}
-    public var isCancelled: Bool { lock.withLock { cancelled } }
+
+    /// Arm once before admission. The synchronous native abort callback and
+    /// final database check can run before the first resource sample after wake.
+    package func expire(at instant: TimeInterval, now: @escaping @Sendable () -> TimeInterval) {
+        lock.withLock {
+            guard !cancelled, !expired, deadline == nil else { return }
+            deadline = (instant, now)
+        }
+    }
+
+    public var isCancelled: Bool {
+        lock.withLock {
+            if !cancelled, !expired, let deadline {
+                let time = deadline.now()
+                expired = !time.isFinite || !(time < deadline.at)
+            }
+            return cancelled || expired
+        }
+    }
+
+    package var didExpire: Bool { lock.withLock { expired } }
     public func cancel() { lock.withLock { cancelled = true } }
 }
 

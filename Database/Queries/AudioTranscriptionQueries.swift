@@ -1393,11 +1393,19 @@ public actor AudioTranscriptionQueries {
 
     private func commitAudioTransaction(privacyFence: NativeMutationFence?,
                                         editorFence: NativeMutationFence? = nil) throws -> Bool {
+        func commit() throws {
+            // The Mac may have slept while acquiring the last reservation.
+            // Recheck inside both fences, before starting the irreversible step.
+            if Self.automaticReviewAdmission != nil {
+                try BackgroundProcessingContext.checkCancellation()
+            }
+            try executeStatement("COMMIT;")
+        }
         func commitWithEditor() throws {
             if let editorFence, privacyFence !== editorFence {
-                try editorFence.withJoinedAdmission { try executeStatement("COMMIT;") }
+                try editorFence.withJoinedAdmission(commit)
             } else {
-                try executeStatement("COMMIT;")
+                try commit()
             }
         }
         // Admission joins only COMMIT. Media checks may acquire their own fences.

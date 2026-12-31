@@ -1549,6 +1549,101 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         XCTAssertNil(delivery)
     }
 
+    func testSlowQualityReviewCommitsAfterShortPauseTimeoutsWithoutAnIdleGrant() async throws {
+        try await checkSlowMainsRecovery(needsContext: false)
+    }
+
+    func testSlowContextReviewCommitsAfterShortPauseTimeoutsWithoutAnIdleGrant() async throws {
+        try await checkSlowMainsRecovery(needsContext: true)
+    }
+
+    // The prior timeouts describe this host, not a claim against this fresh recording.
+    // The next eligible turn must reach a durable decision, without another first-pass
+    // request being needed to wake it and without publishing a poorer candidate.
+    private func checkSlowMainsRecovery(needsContext: Bool) async throws {
+        let grant = ConsumableBackgroundGrant()
+        grant.finish(deferred: true)
+        let fixture = try await makeRecoveryReviewFixture(paired: false, scheduler: grant)
+        let target = try await captureRecoveryWave(fixture)
+        let id = target.batch.id
+        try await preserveReviewDraft(id: id, text: Self.original, queries: fixture.queries, media: target.proof)
+        if needsContext {
+            await fixture.writer.simulateUnsupportedAACForTesting()
+            try await saveContext(start: fixture.now.addingTimeInterval(-45), writer: fixture.writer, queries: fixture.queries)
+            let input = try await fixture.reader.automaticRecordingForRefinement(
+                batchAudioPath: target.batch.audioPath, inputPass: 1)
+            let marked = try await fixture.queries.markWordingReviewed(batchAudioPath: target.batch.audioPath,
+                expected: XCTUnwrap(input), mediaIsCurrent: { true })
+            XCTAssertTrue(marked)
+        }
+        let before = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+        let governor = fixture.governor, clock = fixture.clock
+        func refresh(_ idle: Double) async {
+            await governor.updateEnvironment(.init(idleSeconds: idle, resourceUsage: .init(
+                observedAt: fixture.now, sampleUptime: clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
+                oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
+        }
+        for _ in 0..<2 {
+            await refresh(10)
+            let offer = try await governor.tryAcquire(.localAudioRefinement)
+            let permit = try XCTUnwrap(offer)
+            await governor.noteAutomaticReviewSubmitted(permit)
+            clock.advance(15)
+            await refresh(25)
+            XCTAssertTrue(permit.cancellation.isCancelled)
+            let rest = await governor.finishAutomaticReview(permit)
+            XCTAssertEqual(rest, .seconds(15))
+            clock.advance(15)
+        }
+        clock.advance(20)
+        await refresh(60)
+        let gate = AsyncStream<Void>.makeStream()
+        await fixture.model.holdNextResult(until: gate.stream)
+        let quality = fixture.quality, context = fixture.context, now = fixture.now
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                var priority = AudioReviewPriority()
+                let rest = await AppCoordinator.runLocalAudioRefinementTurn(priority: &priority, governor: governor,
+                    quality: quality, context: context, now: { now }, authority: .init(.standalone), stillEnabled: { true })
+                XCTAssertEqual(rest, .seconds(15))
+            }
+            defer {
+                gate.continuation.finish()
+                group.cancelAll()
+            }
+            try await waitForReviewFixture("Idle recovery could not reach the native read") {
+                await fixture.model.calls.count == 1
+            }
+            for step in [15.0, 35.0] {
+                clock.advance(step)
+                await refresh(step == 15 ? 75 : 110)
+                let status = await governor.automaticReviewStatus()
+                XCTAssertEqual(status, .admitted)
+                let interim = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+                XCTAssertEqual(interim, before)
+            }
+            gate.continuation.finish()
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw ReviewTimeout()
+            }
+            _ = try await group.next()
+        }
+        let calls = await fixture.model.calls
+        XCTAssertEqual(calls.count, 1)
+        let call = try XCTUnwrap(calls.first)
+        XCTAssertTrue(call.automaticallyAdmitted)
+        XCTAssertEqual(call.pcm, target.pcm)
+        XCTAssertEqual(call.prompt, needsContext ? Self.neighbour : nil)
+        let after = try await fixture.reader.getRetainedFirstPassEntry(id: id)
+        let expected = needsContext ? AudioPreparationMetadata.contextReview : AudioPreparationMetadata.wordReview
+        XCTAssertFalse(reviewFlags(before).contains(expected))
+        XCTAssertTrue(reviewFlags(after).contains(expected))
+        XCTAssertEqual(after?.text, Self.original)
+        XCTAssertEqual(after?.transcriptionPass, 1)
+        XCTAssertEqual(try Data(contentsOf: target.file), target.bytes)
+    }
+
     private func checkSlowReviewWithSavedWaiters(needsContext: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("automatic-review-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
