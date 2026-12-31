@@ -632,6 +632,40 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
+    func testQuietConsonantAtTheFiveSecondBoundaryStaysWithTheOpening() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let model = RecordingWindowModel()
+        let decoder = LocalWindowedPreviewRecognizer(service: model, governor: governor)
+        let identity = (UUID(), UUID(), Date())
+        let input = AsyncStream<CapturedAudio>.makeStream()
+        // A fading consonant straddles the last full 1.2 s block. A local
+        // minimum before 4.8 s is not a pause between two words.
+        var pcm = Data()
+        for (start, count, value) in [(0, 76_320, 900), (76_320, 160, 9), (76_480, 320, 15),
+                                      (76_800, 1_280, 6), (78_080, 17_920, 0)] {
+            let p = packet(Int64(start), value: Int16(value), ids: identity, frames: count)
+            pcm.append(p.audioData)
+            input.continuation.yield(p)
+        }
+        input.continuation.finish()
+        let results = AsyncStream<VoiceRecognitionUpdate>.makeStream()
+        try await decoder.run(input: input.stream) { event in
+            if case .update(let update) = event { results.continuation.yield(update) }
+        }
+        results.continuation.finish()
+        var delivered: [VoiceRecognitionUpdate] = []
+        for await item in results.stream { delivered.append(item) }
+        let windows = await model.windows
+        await governor.close()
+        let last = try XCTUnwrap(delivered.last)
+        XCTAssertEqual(last.startSample, 0)
+        XCTAssertGreaterThanOrEqual(last.endSample, 78_080)
+        XCTAssertLessThanOrEqual(last.endSample, 80_000)
+        XCTAssertEqual(windows.last?.pcm, pcm.prefix(Int(last.endSample) * 2))
+        XCTAssertEqual(delivered.filter { $0.endSample >= 78_080 }.count, 1)
+    }
+
     func testPassageEndsInsideTheSampledPauseAndPreservesTheExactFollowingAudioAndClock() async throws {
         try await assertPauseBoundary(floor: 0, dropout: nil)
     }

@@ -386,11 +386,20 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 }
             }
             if let pause { return pause }
-            // At equal energy a continuous sound has no preferred boundary.
-            // Keep the latest endpoint unless there is a suitably quiet trough.
-            if energy <= 64 * 64 { return best }
-            if remaining <= frames { return energy.isFinite && best < upper - step ? best : upper }
-            return nil
+            // A low point alone can be a fading consonant. Until the hard
+            // limit is present, only a pause with speech on both sides can
+            // close the passage. Never split off the last half a step.
+            guard remaining <= frames else { return nil }
+            return energy.isFinite && best < upper - step ? best : upper
+        }
+
+        /// A fading word can extend just beyond 4.8 s. Carry real samples
+        /// through the 5 s boundary, without opening a new silent passage.
+        func softEnding(remaining: Int, cadence: Int) -> Int? {
+            guard remaining > 0, remaining <= 3_200 else { return nil }
+            let count = cut(remaining: remaining, cadence: cadence) ?? min(remaining, frames)
+            guard count > 0, pcm.prefix(count * 2).contains(where: { $0 != 0 }) else { return nil }
+            return count
         }
     }
 
@@ -553,10 +562,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                   let cut = block.cut(remaining: remaining, cadence: windowFrames), cut > 0 else { return }
             var floor = block.pcm
             floor.append(Data(count: 2 * (windowFrames - block.frames)))
-            guard !AudioSpeechActivityPolicy.evaluate(floor, sampleRate: 16_000, channels: 1).isProbablySilence else { return }
+            if AudioSpeechActivityPolicy.evaluate(floor, sampleRate: 16_000, channels: 1).isProbablySilence {
+                guard block.softEnding(remaining: remaining, cadence: windowFrames) == cut else { return }
+            } else {
+                output.quietOnly = false
+                if !block.detectedSpeech { await notifyScheduler(block) }
+            }
             output.pcm.append(block.pcm.prefix(cut * 2))
-            output.quietOnly = false
-            if !block.detectedSpeech { await notifyScheduler(block) }
             // Leave assembly intact for the next onset. submittedThrough
             // suppresses the identical input when consume() closes the block.
             submitPassage(output)
@@ -598,10 +610,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             if activity.isProbablySilence && !AudioSpeechActivityPolicy.hasQuietVoicePattern(
                 block.pcm, sampleRate: 16_000, channels: 1, activity: activity) {
                 metrics.quietWindows += 1
+                let remaining = Self.maximumPassageSamples - (passage?.frames ?? 0)
+                let ending = block.softEnding(remaining: remaining, cadence: windowFrames) ?? 0
+                if ending > 0 { append(block.slice(0..<ending), quiet: true) }
                 submitPassage()
                 passage = nil
-                let retained = min(block.frames, Int(LiveDraftLookback.frameLimit))
-                quietTail = block.slice((block.frames - retained)..<block.frames)
+                let retained = min(block.frames - ending, Int(LiveDraftLookback.frameLimit))
+                quietTail = retained > 0 ? block.slice((block.frames - retained)..<block.frames) : nil
                 return
             }
             if !block.detectedSpeech && !activity.isProbablySilence {
