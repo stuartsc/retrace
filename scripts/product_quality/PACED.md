@@ -311,3 +311,52 @@ requested checks passed. Preview-only runs report Live and saved accuracy
 without a review result. A passing review run can still have errors inherited
 from the initial Live words. Check the absolute error counts and the corpus
 for every comparison.
+
+### Compare the stock and reuse encoder paths
+
+Start two fresh processes with the same pinned models. Verify the resolved
+Whisper library in each process has the same digest and exports
+`_retrace_whisper_full_review` (see the vendored Whisper README).
+Set `RETRACE_PACED_ENCODER=baseline` for the first process and
+`RETRACE_PACED_ENCODER=reuse` for the second. Keep spacing, model files and
+the replay configuration identical. Leave the variable unset for ordinary
+runs.
+
+Keep the `RETRACE_REVIEW_PARITY` lines and the native timing output from
+both runs. Each Turbo reading records the PCM SHA-256 and an input SHA-256
+that also binds the fixed Turbo CPU beam-search configuration, worker
+threads, word timing request, permit and explicit request flags, prompt
+and language hint. Require identical ordered inputs, including any failed
+or interrupted requests, and the same decoder lifecycle. Reordering can
+change stock inference. Match successful outputs by input hash and occurrence.
+A failed call or an output mismatch prevents a speed claim. The output hash binds the full returned text, language, duration,
+timing coverage, model architecture and every ordered word's text, start,
+end and confidence. The diagnostic lines contain no audio or wording.
+The existing review report ignores these lines.
+
+`elapsed_ms` measures the whole Turbo service call, including any model
+load and result extraction. The native timing output separately reports
+encoder run counts. Compare native encoder totals and the actual reuse
+flags. The first and subsequent calls are separate totals. Subsequent
+calls may include another cold start after the 121-second quiet wait.
+Use native encoder totals to compare encoder work.
+The replay fails if an eligible reuse call submits through the stock
+path, if a fixed-language call submits through reuse or if no eligible
+Turbo call completes on the requested path. Calls cancelled before native submission show
+`reuse=-`. Use the existing automatic review totals to verify whether
+both the second and third passes ran.
+
+For full runs use the unmodified output streams, including the single
+XCTest pass and final `PACED_EXIT 0` on each error stream.
+
+```sh
+python3 -sB scripts/product_quality/encoder_comparison.py \
+  --baseline-stdout baseline.log --baseline-stderr baseline.err \
+  --reuse-stdout reuse.log --reuse-stderr reuse.err
+```
+
+The fixture echoes its per-call receipt after each native timing block.
+The comparison checks both streams, the exhausted queue and completed
+quality and context review counts. Omitting both error streams checks
+only the submitted receipts. That mode cannot establish completion or
+speed. The separate paced report still owns accuracy and UI acceptance.

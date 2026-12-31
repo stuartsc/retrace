@@ -33,10 +33,18 @@ enum PublicRecordingReviewRun {
         let scheduler = ConsumableBackgroundGrant()
         let governor = BackgroundProcessingGovernor(scheduler: scheduler, monotonicNow: { clock.now })
         let firstPass = MeasuredWhisper(service: .init(modelPath: small.path, useGPU: false), architecture: .small)
-        let laterPasses = MeasuredWhisper(
-            service: .init(modelPath: turbo.path, samplingStrategy: .beamSearch(beamSize: 5), useGPU: false,
-                           modelResidency: .onDemand(idleTimeout: .seconds(90))),
-            architecture: .largeV3Turbo)
+        let encoderMode = try EncoderMode.fromEnvironment()
+        let turboService = WhisperCppTranscriptionService(
+            modelPath: turbo.path, samplingStrategy: .beamSearch(beamSize: 5), useGPU: false,
+            modelResidency: .onDemand(idleTimeout: .seconds(90)), reviewEncoderReuseTrial: encoderMode == .reuse)
+        #if DEBUG
+        if encoderMode != nil {
+            await turboService.setReviewEncoderReuseProbeForTesting { reuse in
+                EncoderSubmission.current?.record(reuse: reuse)
+            }
+        }
+        #endif
+        let laterPasses = MeasuredWhisper(service: turboService, architecture: .largeV3Turbo, encoderMode: encoderMode)
         let inference = BackgroundTranscriptionService(service: laterPasses, governor: governor, qualityModelURL: turbo)
         let manager = AudioProcessingManager(transcriptionService: firstPass, transcriptionQueries: queries,
             audioWriter: writer, governor: governor, automaticQueueReader: pendingReader)
@@ -87,6 +95,9 @@ enum PublicRecordingReviewRun {
             let review = try await finishReview(governor: governor, scheduler: scheduler, clock: clock, reader: reviewReader,
                 quality: quality, context: context, inference: inference, model: laterPasses,
                 end: end, fixtureLimit: pending.count)
+            #if DEBUG
+            try await laterPasses.validateEncoderParity()
+            #endif
             print("PUBLIC_REVIEW stage=automatic status=\(review.rawValue)")
             try await reportSaved("reviewed", reader: reviewReader, start: start, end: end, paths: paths)
             try await observe("reviewed")
@@ -108,6 +119,10 @@ enum PublicRecordingReviewRun {
         case reviewTurnTimedOut
         case reviewIncomplete
         case unexpectedModel
+        case invalidEncoderMode
+        case encoderParityRequiresDebug
+        case encoderParityMissingSubmission
+        case encoderParityUnexpectedSubmission
     }
 
     private enum ReviewCompletion: String {
@@ -193,6 +208,10 @@ enum PublicRecordingReviewRun {
                                      inference: BackgroundTranscriptionService, model: MeasuredWhisper,
                                      end: Date, fixtureLimit: Int) async throws -> ReviewCompletion {
         var priority = AudioReviewPriority()
+        // Standalone ownership spans turns, including an independent
+        // confirmation of a proposed correction.
+        let authority = LocalReviewAuthority(.standalone)
+        defer { authority.retire() }
         var previous = await model.counts
         var unchanged = 0
         let deadline = ContinuousClock.now + .seconds(1_200)
@@ -208,7 +227,7 @@ enum PublicRecordingReviewRun {
             await governor.updateEnvironment(environment)
             do {
                 priority = try await runTurn(priority, governor: governor, quality: quality, context: context,
-                    now: end, timeout: min(remaining, .seconds(240)))
+                    now: end, authority: authority, timeout: min(remaining, .seconds(240)))
             } catch Failure.reviewTurnTimedOut { return .timedOut }
             let recentSince = end.addingTimeInterval(-AudioReviewPriority.recentWindow)
             let qualityRemaining = try await Eligibility(reader.selectAutomaticRefinement(inputPass: 1,
@@ -237,12 +256,13 @@ enum PublicRecordingReviewRun {
 
     private static func runTurn(_ initial: AudioReviewPriority, governor: BackgroundProcessingGovernor,
                                 quality: AudioRefinementManager, context: AudioContextualRefinementManager,
-                                now: Date, timeout: Duration) async throws -> AudioReviewPriority {
+                                now: Date, authority: LocalReviewAuthority,
+                                timeout: Duration) async throws -> AudioReviewPriority {
         try await withThrowingTaskGroup(of: AudioReviewPriority.self) { group in
             group.addTask {
                 var priority = initial
                 await AppCoordinator.runLocalAudioRefinementTurn(priority: &priority, governor: governor,
-                    quality: quality, context: context, now: { now }, authority: .init(.standalone), stillEnabled: { !Task.isCancelled })
+                    quality: quality, context: context, now: { now }, authority: authority, stillEnabled: { !Task.isCancelled })
                 return priority
             }
             group.addTask {
@@ -254,6 +274,81 @@ enum PublicRecordingReviewRun {
             return priority
         }
     }
+
+    private enum EncoderMode: String, Sendable {
+        case baseline, reuse
+
+        static func fromEnvironment() throws -> Self? {
+            guard let value = ProcessInfo.processInfo.environment["RETRACE_PACED_ENCODER"] else { return nil }
+            #if DEBUG
+            guard let mode = Self(rawValue: value) else { throw Failure.invalidEncoderMode }
+            return mode
+            #else
+            throw Failure.encoderParityRequiresDebug
+            #endif
+        }
+    }
+
+    #if DEBUG
+    /// A synchronous native probe can read the active receipt across the model actor hop.
+    private final class EncoderSubmission: @unchecked Sendable {
+        @TaskLocal static var current: EncoderSubmission?
+        private let lock = NSLock()
+        private var submissions: [Bool] = []
+
+        func record(reuse: Bool) { lock.withLock { submissions.append(reuse) } }
+        var observed: [Bool] { lock.withLock { submissions } }
+    }
+
+    private struct ParityDigest {
+        private var hash = SHA256()
+
+        mutating func append(_ value: UInt64) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { hash.update(bufferPointer: $0) }
+        }
+
+        mutating func append(_ value: String?) {
+            append(UInt64(value == nil ? 0 : 1))
+            if let value {
+                append(UInt64(value.utf8.count))
+                hash.update(data: Data(value.utf8))
+            }
+        }
+
+        mutating func append(_ value: Double?) {
+            append(UInt64(value == nil ? 0 : 1))
+            if let value { append(value.bitPattern) }
+        }
+
+        mutating func append(_ digest: SHA256.Digest) {
+            digest.withUnsafeBytes { hash.update(bufferPointer: $0) }
+        }
+
+        var hex: String { Self.hex(hash.finalize()) }
+
+        static func hex(_ digest: SHA256.Digest) -> String {
+            digest.map { String(format: "%02x", $0) }.joined()
+        }
+
+        static func output(_ result: DetailedTranscriptionResult) -> String {
+            var digest = Self()
+            digest.append(result.text)
+            digest.append(result.language)
+            digest.append(result.duration)
+            digest.append(result.wordTimingCoverage.rawValue)
+            digest.append(result.whisperArchitecture.map { String(describing: $0) })
+            digest.append(UInt64(result.words.count))
+            for word in result.words {
+                digest.append(word.word)
+                digest.append(word.start)
+                digest.append(word.end)
+                digest.append(word.confidence)
+            }
+            return digest.hex
+        }
+    }
+    #endif
 
     private actor MeasuredWhisper: TranscriptionProtocol {
         struct Counts: Equatable, Sendable {
@@ -274,11 +369,19 @@ enum PublicRecordingReviewRun {
         private var previousWords: [Read: SHA256.Digest] = [:]
         private let service: WhisperCppTranscriptionService
         private let architecture: WhisperModelArchitecture
+        private let encoderMode: EncoderMode?
+        #if DEBUG
+        private var encoderCalls = 0
+        private var completedEligibleRead = false
+        private var unexpectedSubmission = false
+        #endif
         private(set) var counts = Counts()
 
-        init(service: WhisperCppTranscriptionService, architecture: WhisperModelArchitecture) {
+        init(service: WhisperCppTranscriptionService, architecture: WhisperModelArchitecture,
+             encoderMode: EncoderMode? = nil) {
             self.service = service
             self.architecture = architecture
+            self.encoderMode = encoderMode
         }
 
         func initialize() async throws { try await service.initialize() }
@@ -293,8 +396,8 @@ enum PublicRecordingReviewRun {
         func transcribeWithTimestamps(_ audio: Data, wordLevel: Bool, initialPrompt: String?, languageHint: String?) async throws
             -> DetailedTranscriptionResult {
             do {
-                let result = try await service.transcribeWithTimestamps(audio, wordLevel: wordLevel,
-                    initialPrompt: initialPrompt, languageHint: languageHint)
+                let result = try await read(audio, wordLevel: wordLevel, initialPrompt: initialPrompt,
+                    languageHint: languageHint)
                 if result.whisperArchitecture != architecture { counts.wrongModel += 1 }
                 if initialPrompt == nil {
                     counts.unprompted += 1
@@ -313,5 +416,85 @@ enum PublicRecordingReviewRun {
                 throw error
             }
         }
+
+        private func read(_ audio: Data, wordLevel: Bool, initialPrompt: String?, languageHint: String?) async throws
+            -> DetailedTranscriptionResult {
+            #if DEBUG
+            if let encoderMode {
+                return try await readForParity(audio, wordLevel: wordLevel, initialPrompt: initialPrompt,
+                    languageHint: languageHint, mode: encoderMode)
+            }
+            #endif
+            return try await service.transcribeWithTimestamps(audio, wordLevel: wordLevel,
+                initialPrompt: initialPrompt, languageHint: languageHint)
+        }
+
+        #if DEBUG
+        func validateEncoderParity() throws {
+            guard encoderMode != nil else { return }
+            guard !unexpectedSubmission else { throw Failure.encoderParityUnexpectedSubmission }
+            guard completedEligibleRead else { throw Failure.encoderParityMissingSubmission }
+        }
+
+        private func readForParity(_ audio: Data, wordLevel: Bool, initialPrompt: String?, languageHint: String?,
+                                   mode: EncoderMode) async throws -> DetailedTranscriptionResult {
+            let submission = EncoderSubmission()
+            encoderCalls += 1
+            let call = encoderCalls
+            let permit = BackgroundProcessingContext.permit
+            let explicit = BackgroundProcessingContext.explicitRequest
+            let threads = permit?.threadCount ?? (ProcessInfo.processInfo.isLowPowerModeEnabled ? 2 : 4)
+            let eligible = wordLevel && languageHint == nil && permit != nil && !explicit
+            let began = ContinuousClock.now
+            let result: Result<DetailedTranscriptionResult, any Error>
+            do {
+                result = .success(try await EncoderSubmission.$current.withValue(submission) {
+                    try await service.transcribeWithTimestamps(audio, wordLevel: wordLevel,
+                        initialPrompt: initialPrompt, languageHint: languageHint)
+                })
+            } catch {
+                result = .failure(error)
+            }
+            let elapsed = began.duration(to: .now).components
+            let milliseconds = elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000
+            let status: String
+            let output: String
+            switch result {
+            case .success(let reading):
+                status = "ok"
+                output = ParityDigest.output(reading)
+            case .failure(let error):
+                status = error is CancellationError ? "cancelled" : "error"
+                output = "-"
+            }
+            let native = submission.observed
+            let expectedReuse = mode == .reuse && eligible
+            if eligible && status == "ok" && native == [expectedReuse] {
+                completedEligibleRead = true
+            }
+            if native.isEmpty ? status == "ok" : native != [expectedReuse] {
+                unexpectedSubmission = true
+            }
+            let pcm = SHA256.hash(data: audio)
+            var input = ParityDigest()
+            input.append("turbo-cpu-beam5-no-live-preview")
+            input.append(pcm)
+            input.append(UInt64(threads))
+            input.append(UInt64(wordLevel ? 1 : 0))
+            input.append(UInt64(permit == nil ? 0 : 1))
+            input.append(UInt64(explicit ? 1 : 0))
+            input.append(initialPrompt)
+            input.append(languageHint)
+            let receipt = "RETRACE_REVIEW_PARITY mode=\(mode.rawValue) call=\(call) status=\(status) threads=\(threads) "
+                + "word_level=\(wordLevel) prompted=\(initialPrompt != nil) language_hint=\(languageHint != nil) "
+                + "reuse=\(native.first.map { String($0) } ?? "-") elapsed_ms=\(milliseconds) "
+                + "pcm_sha256=\(ParityDigest.hex(pcm)) input_sha256=\(input.hex) output_sha256=\(output)"
+            // Bind each native timing block to the exact same service call on
+            // stdout. Both streams are private to this opt-in authored fixture.
+            FileHandle.standardError.write(Data((receipt + "\n").utf8))
+            print(receipt)
+            return try result.get()
+        }
+        #endif
     }
 }
