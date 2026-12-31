@@ -1,4 +1,5 @@
 import App
+import Foundation
 import Shared
 import SwiftUI
 
@@ -78,6 +79,7 @@ struct CompanionSpeakerView: View {
     }
 
     private func localWordingCard(_ review: LocalWordingReview) -> some View {
+        let comparison = LocalWordingComparison(original: review.original, proposed: review.proposed)
         let request = TranscriptAudioRequest(transcription: review.recording)
         let selected = playback.state.request == request
         let loading = selected && playback.state.phase == .loading
@@ -106,8 +108,8 @@ struct CompanionSpeakerView: View {
                 Text(message).font(.caption).foregroundStyle(Color.retraceWarning)
             }
             HStack(alignment: .top, spacing: 12) {
-                comparisonText(review.isConfirmed ? "Original draft" : "Saved draft", review.original)
-                comparisonText(review.isConfirmed ? "Your saved wording" : "Proposed wording", review.proposed)
+                comparisonText(review.isConfirmed ? "Original draft" : "Saved draft", comparison.original)
+                comparisonText(review.isConfirmed ? "Your saved wording" : "Proposed wording", comparison.proposed)
             }
             if !review.isConfirmed {
                 Text("The draft stays searchable unless you choose the new wording. Suggestions are available for up to 15 minutes after processing.")
@@ -123,10 +125,13 @@ struct CompanionSpeakerView: View {
         }
     }
 
-    private func comparisonText(_ label: String, _ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func comparisonText(_ label: String, _ passage: LocalWordingComparison.Passage) -> some View {
+        let changedWords = passage.changedWords
+        return VStack(alignment: .leading, spacing: 6) {
             Text(label).font(.subheadline.weight(.semibold))
-            Text(text).font(.body).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Text(passage.attributedText).font(.body).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .accessibilityCustomContent(AccessibilityCustomContentKey("Words that differ"),
+                    changedWords.isEmpty ? nil : Text(verbatim: changedWords.joined(separator: ", ")), importance: .high)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .padding(12)
@@ -284,5 +289,69 @@ struct CompanionSpeakerView: View {
 
     private func resetEditorFields() {
         editingJob = nil; editingSpeaker = nil; name = ""; editingWords = nil; words = ""; linking = nil; sharedName = ""
+    }
+}
+
+struct LocalWordingComparison {
+    struct Passage {
+        let text: String
+        fileprivate let changedRanges: [Range<String.Index>]
+
+        var changedWords: [String] { changedRanges.map { String(text[$0]) } }
+
+        var attributedText: AttributedString {
+            var result = AttributedString()
+            var start = text.startIndex
+            for range in changedRanges {
+                result.append(AttributedString(String(text[start..<range.lowerBound])))
+                var word = AttributedString(String(text[range]))
+                word.swiftUI.underlineStyle = .single
+                result.append(word)
+                start = range.upperBound
+            }
+            result.append(AttributedString(String(text[start...])))
+            return result
+        }
+    }
+
+    let original: Passage
+    let proposed: Passage
+
+    init(original: String, proposed: String) {
+        let ranges = Self.changedRanges(original, proposed)
+        self.original = Passage(text: original, changedRanges: ranges?.original ?? [])
+        self.proposed = Passage(text: proposed, changedRanges: ranges?.proposed ?? [])
+    }
+
+    private struct Word {
+        let value: String
+        let range: Range<String.Index>
+    }
+
+    private static func words(_ text: String) -> [Word] {
+        var words = [Word]()
+        // Sentence punctuation and capitalisation may change when preview windows are joined.
+        text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: [.byWords, .substringNotRequired]) {
+            _, range, _, _ in
+            words.append(Word(value: text[range].lowercased(), range: range))
+        }
+        return words
+    }
+
+    private static func changedRanges(_ original: String, _ proposed: String)
+        -> (original: [Range<String.Index>], proposed: [Range<String.Index>])? {
+        guard original.utf8.count <= 4_096, proposed.utf8.count <= 4_096 else { return nil }
+        let left = words(original), right = words(proposed)
+        // The local writer only offers substitutions. A moved or missing
+        // token has no reliable partner and stays plain. Keep view refreshes linear.
+        guard left.count == right.count, (3...256).contains(left.count) else { return nil }
+        let changed = left.indices.filter { left[$0].value != right[$0].value }
+        guard let first = changed.first, let last = changed.last, left.count - changed.count >= 2,
+              last - first < 2 else { return nil }
+        let oldWords = Set(left.map(\.value)), newWords = Set(right.map(\.value))
+        guard changed.allSatisfy({ !newWords.contains(left[$0].value) && !oldWords.contains(right[$0].value) }) else {
+            return nil
+        }
+        return (changed.map { left[$0].range }, changed.map { right[$0].range })
     }
 }

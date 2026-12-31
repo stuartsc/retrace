@@ -1,12 +1,52 @@
 import Database
 import Foundation
 import Shared
+import SwiftUI
 import XCTest
 @testable import App
 @testable import Retrace
 
 @MainActor
 final class LocalWordingReviewTests: XCTestCase {
+    func testComparisonUnderlinesOneReplacementWithoutItsPunctuation() {
+        let original = "We asked the courier, and waited."
+        let proposed = "We asked the clerk, and waited."
+        let comparison = LocalWordingComparison(original: original, proposed: proposed)
+
+        assertPassage(comparison.original, reads: original, underlines: ["courier"])
+        assertPassage(comparison.proposed, reads: proposed, underlines: ["clerk"])
+    }
+
+    func testComparisonUnderlinesBothAdjacentReplacements() {
+        let original = "Their trusted adviser told us."
+        let proposed = "Their local contact told us."
+        let comparison = LocalWordingComparison(original: original, proposed: proposed)
+
+        assertPassage(comparison.original, reads: original, underlines: ["trusted", "adviser"])
+        assertPassage(comparison.proposed, reads: proposed, underlines: ["local", "contact"])
+    }
+
+    func testComparisonLeavesDistantWindowJoinUnmarked() {
+        let original = "We played the first chime.\nLater they asked about the fee."
+        let proposed = "We played the first chime later they asked about the key."
+        let comparison = LocalWordingComparison(original: original, proposed: proposed)
+
+        assertPassage(comparison.original, reads: original, underlines: ["fee"])
+        assertPassage(comparison.proposed, reads: proposed, underlines: ["key"])
+    }
+
+    func testComparisonUsesPlainTextWhenWordAlignmentIsUnclear() {
+        for (original, proposed) in [
+            ("The bell bell rang.", "The bell rang."),
+            ("We picked the lime before noon.", "We picked the before noon lime."),
+            ("No.", "Yes.")
+        ] {
+            let comparison = LocalWordingComparison(original: original, proposed: proposed)
+            assertPassage(comparison.original, reads: original, underlines: [])
+            assertPassage(comparison.proposed, reads: proposed, underlines: [])
+        }
+    }
+
     func testRecordingReviewUsesExactLocalWordingAndUndoesWithoutCompanion() async throws {
         let original = Self.recording()
         let confirmed = Self.recording(id: 52, confirmed: true)
@@ -214,6 +254,17 @@ final class LocalWordingReviewTests: XCTestCase {
             await Task.yield()
         }
         XCTAssertFalse(model.transcripts.contains { $0.id == id })
+    }
+
+    private func assertPassage(_ passage: LocalWordingComparison.Passage, reads original: String,
+                               underlines words: [String], file: StaticString = #filePath, line: UInt = #line) {
+        let attributed = passage.attributedText
+        let markedWords = attributed.runs.compactMap { run in
+            run.swiftUI.underlineStyle == .single ? String(attributed[run.range].characters) : nil
+        }
+        XCTAssertEqual(String(attributed.characters), original, file: file, line: line)
+        XCTAssertEqual(markedWords, words, file: file, line: line)
+        XCTAssertEqual(passage.changedWords, words, file: file, line: line)
     }
 
     private static func recording(id: Int64 = 41, confirmed: Bool = false) -> AudioTranscription {
