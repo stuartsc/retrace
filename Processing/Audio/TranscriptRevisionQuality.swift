@@ -8,12 +8,12 @@ public struct TranscriptRevisionQuality: Sendable {
     public enum Stage: String, Sendable { case preview, firstPass, quality, context }
     private enum Reason: String, Sendable {
         case initial, equivalent, extensionAccepted, correction, corroboratedCorrection, corroboratedExtension, corroboratedTiming
-        case bounds, empty, flagged, confidence, repetition, protectedTerm, loss, unsupported, masking, localSpelling
+        case bounds, empty, flagged, confidence, repetition, protectedTerm, loss, unsupported, masking, localSpelling, linkedOpening
     }
     public let accept: Bool
     /// A clean full read can still drop speech or change a protected word.
     /// Keep this decision typed and separate from the diagnostic string.
-    let rejectsLossOrProtectedTerm: Bool
+    let requiresIndependentReading: Bool
     public let measurement: String
     public var diagnostic: String { "\(measurement) gate=\(accept ? "eligible" : "keep")" }
 
@@ -274,6 +274,17 @@ public struct TranscriptRevisionQuality: Sendable {
                                 wordEvidence: [(String, Double?)] = []) -> Self {
         evaluate(stage: stage, saved: saved, candidate: candidate, confidence: confidence,
                  candidateIsClean: candidateIsClean, wordEvidence: wordEvidence, timing: .ordinary)
+    }
+
+    /// The full recording starts before this continuation. Publishing an
+    /// untimed replacement breaks the shared input link even if every word
+    /// was retained. Hold equivalent and opening-only readings for the
+    /// independent reader. A genuine new ending still uses the usual gate.
+    static func holdLinkedOpening(saved: String, candidate: String, confidence: Double?) -> Self? {
+        let old = tokens(saved), new = tokens(candidate)
+        guard !old.isEmpty, new.suffix(old.count).elementsEqual(old, by: { $0.value == $1.value }) else { return nil }
+        return measured(false, .linkedOpening, stage: .firstPass, confidence: confidence,
+                        oldCount: old.count, newCount: new.count, matched: old.count)
     }
 
     /// A second reading of the same short excerpt is not evidence that the
@@ -828,7 +839,7 @@ public struct TranscriptRevisionQuality: Sendable {
         let event = "stage=\(stage.rawValue) reason=\(reason.rawValue)" +
             " before=\(oldCount) after=\(newCount) matched=\(matched) coveragePct=\(coverage)" +
             " modelConfidencePct=\(score.map(String.init) ?? "na")"
-        return Self(accept: accept, rejectsLossOrProtectedTerm: !accept && (reason == .loss || reason == .protectedTerm),
+        return Self(accept: accept, requiresIndependentReading: !accept && [.loss, .protectedTerm, .linkedOpening].contains(reason),
                     measurement: event)
     }
 

@@ -335,6 +335,30 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         return offset == bytes.count ? ranges : nil
     }
 
+    /// A continuation starts with the exact decoder input of a previous
+    /// recording. An untimed full-file result cannot say which side of the
+    /// join owns its new opening. This is a veto, never a disclosure grant.
+    func hasLinkedOpening(_ batch: UntranscribedBatch) -> Bool {
+        guard let saved = batch.windowedExcerpt?.text, saved.utf8.count <= 4096,
+              !saved.isEmpty else { return false }
+        let signature = HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key)
+        return lock.withLock {
+            guard let item = byPath[batch.audioPath],
+                  item.rawID == batch.id, item.sentencePass == 0, !item.conflicted,
+                  item.manifest.source == batch.source,
+                  item.manifest.relativePath.utf8.elementsEqual(batch.audioPath.utf8),
+                  let excerpt = item.excerpt, excerpt.signature == signature,
+                  let input = excerpt.link?.extendsInputID else { return false }
+            // Only the two original, still-live excerpts can use this join.
+            // At most 128 registrations on this track, never a history scan.
+            return pathsByTrack[batch.source]?.contains { path in
+                guard let prior = byPath[path], !prior.conflicted, prior.sentencePass == 0,
+                      prior.rawID != batch.id, let predecessor = prior.excerpt else { return false }
+                return predecessor.link?.lastInputID == input && predecessor.grant == excerpt.grant
+            } == true
+        }
+    }
+
     func readingWindows(ids: [Int64], pass: Int, manifest: AudioMediaManifest, saved: String) -> [Range<Int64>?]? {
         guard saved.utf8.count <= 4096, let item = lock.withLock({ byPath[manifest.relativePath] }),
               !item.conflicted, item.manifest == manifest, item.sentencePass == pass,

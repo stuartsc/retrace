@@ -121,12 +121,9 @@ public struct WindowedExcerptQualityReader: Sendable {
 }
 
 extension AudioTranscriptionDecision {
-    func rejectsFirstPassRevision(of batch: UntranscribedBatch, candidate: String, confidence: Double? = nil) -> Bool {
-        rejectedFirstPassRevision(of: batch, candidate: candidate, confidence: confidence) != nil
-    }
-
-    fileprivate func rejectedFirstPassRevision(of batch: UntranscribedBatch, candidate: String,
-                                               confidence: Double?) -> TranscriptRevisionQuality? {
+    func rejectedFirstPassRevision(of batch: UntranscribedBatch, candidate: String,
+                                   confidence: Double?, hasSavedTiming: Bool,
+                                   queries: AudioTranscriptionQueries) -> TranscriptRevisionQuality? {
         let earlier = batch.windowedExcerpt?.text ?? batch.retainedFirstPass?.text ?? ""
         let saved = earlier.trimmingCharacters(in: .whitespacesAndNewlines)
         // First observations have no reference. Record the model signal, never
@@ -150,6 +147,13 @@ extension AudioTranscriptionDecision {
         } else {
             review = .evaluate(stage: .firstPass, saved: baseline, candidate: candidate,
                                confidence: confidence, candidateIsClean: status == .transcribed)
+        }
+        // Judge the sentences we would actually publish. Segmentation can
+        // retain a trimmed timed reading or discard unusable intervals.
+        if review.accept, !hasSavedTiming, batch.windowedExcerpt != nil, queries.hasLinkedOpening(batch),
+           let hold = TranscriptRevisionQuality.holdLinkedOpening(saved: saved, candidate: candidate, confidence: confidence) {
+            Log.info("[AudioRevision] \(hold.diagnostic)", category: .processing)
+            return hold
         }
         Log.info("[AudioRevision] \(review.diagnostic)", category: .processing)
         return review.accept ? nil : review
@@ -1851,10 +1855,10 @@ public actor AudioProcessingManager {
             }
 
             func preserveDraftIfNeeded(_ candidate: String, confidence: Double? = nil,
-                                       allowDirectReview: Bool = false) async throws -> Bool {
+                                       hasSavedTiming: Bool = false, allowDirectReview: Bool = false) async throws -> Bool {
                 guard let pending = persistedBatch.pendingRecord, let queries = transcriptionQueries,
                       let rejection = decision.rejectedFirstPassRevision(of: pending, candidate: candidate,
-                                                                           confidence: confidence) else {
+                         confidence: confidence, hasSavedTiming: hasSavedTiming, queries: queries) else {
                     return false
                 }
                 if allowDirectReview, governor != nil, decision.attempts == 1,
@@ -1868,10 +1872,10 @@ public actor AudioProcessingManager {
                     let state = await standaloneExcerptReviewAvailable(media.manifest)
                     // Deferred repair starts with the very same unprompted English
                     // samples and exits on a clean result, before enhancement.
-                    // A disagreement about missing or protected words needs an
+                    // A linked opening, missing words or protected terms need an
                     // independent review. Keep the draft even if that reader is
                     // still loading or disabled. A later review is still eligible.
-                    let repeatedRaw = rejection.rejectsLossOrProtectedTerm && decision.languageHint == .english &&
+                    let repeatedRaw = rejection.requiresIndependentReading && decision.languageHint == .english &&
                         transcription.whisperArchitecture == .small && transcription.language == "en"
                     let direct = !excerpt.rawAttempted && (state == .ready || repeatedRaw)
                     if direct {
@@ -1988,7 +1992,8 @@ public actor AudioProcessingManager {
             }
 
             if try await preserveDraftIfNeeded(sentences.map(\.text).joined(separator: " "),
-                confidence: firstPassRevisionConfidence(sentences), allowDirectReview: true) { return }
+                confidence: firstPassRevisionConfidence(sentences),
+                hasSavedTiming: sentences.allSatisfy { !$0.words.isEmpty }, allowDirectReview: true) { return }
 
             // Step 3: Save to database
             guard let queries = transcriptionQueries else {

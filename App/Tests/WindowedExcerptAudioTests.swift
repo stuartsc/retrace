@@ -179,11 +179,156 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let manifest = try XCTUnwrap(registered)
         restored.register(manifest, rawID: nextRow.id)
         XCTAssertNil(restored.anchors(for: [nextRow], storeID: store.storeID)[nextRow.id]?.excerptLink)
+        let batches = try await store.queries.getUntranscribedBatches()
+        let pending = try XCTUnwrap(batches.first { $0.id == nextRow.id })
+        XCTAssertTrue(store.queries.hasLinkedOpening(pending))
+        let registeredFirst = try await store.markers.audioManifest(relativePath: first.receipt.relativePath)
+        let firstManifest = try XCTUnwrap(registeredFirst)
+        // An ambiguous predecessor can no longer be used for a join.
+        store.lineage.register(firstManifest, rawID: nextRow.id)
+        XCTAssertFalse(store.queries.hasLinkedOpening(pending))
 
         try await store.queries.updateTranscriptionText(id: nextRow.id, text: "An edited reading.")
         let edited = try await store.queries.getContextEntry(id: nextRow.id)
         let editedRow = try XCTUnwrap(edited)
         XCTAssertNil(store.lineage.anchors(for: [editedRow], storeID: store.storeID)[editedRow.id])
+    }
+
+    func testAutomaticFirstPassKeepsTheLinkedLiveOpeningAfterAnUntimedPrefixExtension() async throws {
+        try await verifyLinkedLiveOpening(route: .automatic, reading: .untimedPrefix)
+    }
+
+    func testManualFirstPassKeepsTheLinkedLiveOpeningAfterAnUntimedPrefixExtension() async throws {
+        try await verifyLinkedLiveOpening(route: .manual, reading: .untimedPrefix)
+    }
+
+    func testInvalidFirstPassTimingDoesNotDisplaceTheLinkedLiveOpening() async throws {
+        for route in Route.allCases {
+            try await verifyLinkedLiveOpening(route: route, reading: .overlappingPrefixTiming)
+            try await verifyLinkedLiveOpening(route: route, reading: .outOfBoundsPrefixTiming)
+        }
+    }
+
+    func testFirstPassCanSaveANewSuffixAfterTheLinkedLiveOpeningWithoutAnIndependentReader() async throws {
+        for route in Route.allCases {
+            try await verifyLinkedLiveOpening(route: route, reading: .untimedSuffix)
+        }
+    }
+
+    private enum LinkedReading { case untimedPrefix, overlappingPrefixTiming, outOfBoundsPrefixTiming, untimedSuffix }
+
+    private func verifyLinkedLiveOpening(route: Route, reading: LinkedReading) async throws {
+        let root = try temporaryRoot()
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = try await Store(root, origin: Date().addingTimeInterval(-40))
+        addTeardownBlock { try await store.close() }
+        let preview = WindowedRecordingExcerpts(storeID: store.storeID)
+        let lane = NativeMutationFence()
+        let earlierOpening = "We checked the tide then"
+        let earlierTail = "We planned to visit the b..."
+        let earlierText = "\(earlierOpening) \(earlierTail)"
+        let earlier = try await store.write(source: .microphone, draft: earlierText,
+            liveFragments: [(160_500..<193_400, earlierOpening), (193_400..<228_060, earlierTail)],
+            frameCount: 240_000, preview: preview, lane: lane).receipt
+        try await store.queries.updateBatchOutcome(id: earlier.rawBatchID, text: earlierText,
+            transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+
+        let joinedOpening = "We planned to visit the beach together yesterday."
+        let candidate = reading == .untimedSuffix ? "We planned to visit the beach together yesterday morning."
+            : "Then we planned to visit the beach together yesterday."
+        var timing: [Range<Double>]? = nil
+        if reading == .overlappingPrefixTiming || reading == .outOfBoundsPrefixTiming {
+            // Return every word, but supply either overlapping intervals or
+            // a last word that exceeds the fifteen-second recording.
+            var ranges = [1.92..<2.08, 2.12..<2.26, 2.30..<2.53, 2.57..<2.73, 2.78..<3.02,
+                          3.06..<3.21, 3.25..<3.61, 3.65..<3.94, 4.02..<4.26]
+            if reading == .overlappingPrefixTiming {
+                ranges[0] = 1.92..<2.18
+            } else {
+                ranges[8] = 14.90..<15.15
+            }
+            timing = ranges
+        }
+        let later = try await store.write(source: .microphone, draft: joinedOpening,
+            liveFragments: [(33_400..<112_000, joinedOpening)], frameCount: 240_000,
+            startSample: 160_000, preview: preview, lane: lane).receipt
+        let first = try await store.queries.getContextEntry(id: earlier.rawBatchID)
+        let second = try await store.queries.getContextEntry(id: later.rawBatchID)
+        let originalEarlier = try XCTUnwrap(first)
+        let originalLater = try XCTUnwrap(second)
+        let anchors = store.lineage.anchors(for: [originalEarlier, originalLater], storeID: store.storeID)
+        let earlierLink = try XCTUnwrap(anchors[earlier.rawBatchID]?.excerptLink)
+        let laterLink = try XCTUnwrap(anchors[later.rawBatchID]?.excerptLink)
+        XCTAssertEqual(laterLink.extendsInputID, earlierLink.lastInputID)
+        XCTAssertEqual(originalLater.transcriptStatus, "pending")
+
+        let bytes = try Data(contentsOf: later.fileURL)
+        let pcm = try ExactAudioDecoder.decodeRecording(bytes, expectedFrames: later.frameCount)
+        let response: QualityFixtureModel.Response = timing == nil ? .untimed : .timed
+        let model = QualityFixtureModel(text: candidate, response: response, architecture: .small, timing: timing,
+                                        expectedWordLevel: route == .manual) {}
+        let backfill: AudioBackfillManager?
+        switch route {
+        case .automatic:
+            await runFirstPass(in: store, model: model, availability: reading == .untimedSuffix ? .unavailable : .ready)
+            backfill = nil
+        case .manual:
+            let owner = AudioBackfillManager(transcriptionService: model, transcriptionQueries: store.queries,
+                audioWriter: AudioSegmentWriter(storageRoot: root), storageRoot: root,
+                windowedQualityReader: store.registeredQualityReader())
+            backfill = owner
+            let result = await owner.processAllPendingBatches(maxBatches: 1)
+            XCTAssertEqual(result.keptCount, reading == .untimedSuffix ? 0 : 1, "\(reading)")
+            XCTAssertEqual(result.processedCount, reading == .untimedSuffix ? 1 : 0, "\(reading)")
+            XCTAssertEqual(result.failedCount, 0, "\(reading)")
+        }
+        let inputs = await model.inputs
+        XCTAssertEqual(inputs, [pcm])
+
+        let earlierAfterReading = try await store.queries.getContextEntry(id: earlier.rawBatchID)
+        XCTAssertEqual(earlierAfterReading, originalEarlier)
+        if reading == .untimedSuffix {
+            let saved = try await store.queries.getContextBatchEntries(batchAudioPath: later.relativePath)
+            XCTAssertEqual(saved.map(\.text), [candidate], "\(route)")
+            XCTAssertEqual(saved.map(\.transcriptionPass), [1], "\(route)")
+            return
+        }
+
+        func assertStillLinked() async throws -> AudioTranscription? {
+            let laterAfterReading = try await store.queries.getContextEntry(id: later.rawBatchID)
+            XCTAssertEqual(laterAfterReading?.text, joinedOpening, "\(route), \(reading)")
+            let current = [earlierAfterReading, laterAfterReading].compactMap { $0 }
+            let currentAnchors = store.lineage.anchors(for: current, storeID: store.storeID)
+            XCTAssertEqual(currentAnchors[earlier.rawBatchID]?.excerptLink, earlierLink)
+            XCTAssertEqual(currentAnchors[later.rawBatchID]?.excerptLink, laterLink)
+            let replacements = try await store.queries.getContextBatchEntries(batchAudioPath: later.relativePath)
+            XCTAssertTrue(replacements.isEmpty, "An untimed reading must not displace the linked original row")
+            return laterAfterReading
+        }
+
+        let retained = try await assertStillLinked()
+        if let backfill, retained?.transcriptStatus == "needs_repair" {
+            let pending = try await store.queries.getUntranscribedBatches()
+            XCTAssertEqual(pending.map(\.id), [later.rawBatchID])
+            let retry = await backfill.processAllPendingBatches(maxBatches: 1)
+            XCTAssertEqual(retry.keptCount, 1)
+            XCTAssertEqual(retry.failedCount, 0)
+            let retryInputs = await model.inputs
+            XCTAssertEqual(retryInputs, [pcm, pcm])
+            let afterRetry = try await assertStillLinked()
+            XCTAssertEqual(afterRetry?.transcriptStatus, "needs_review")
+        }
+
+        let reader = LiveAudioContextReader(database: store.database)
+        addTeardownBlock { await reader.close() }
+        let selection = try await reader.selectAutomaticRefinement(inputPass: 1,
+            scope: .newestSince(later.startTimestamp.addingTimeInterval(-1)), cursor: nil,
+            excluding: [], requireNearbyContext: false)
+        guard case .candidate(let independent) = selection else {
+            return XCTFail("The linked original never became eligible for independent review: \(route), \(reading)")
+        }
+        XCTAssertEqual(independent.path, later.relativePath)
     }
 
     private struct PrefixFixture {
@@ -1802,8 +1947,14 @@ final class WindowedExcerptAudioTests: XCTestCase {
 
     private func runFirstPass(in store: Store, text: String, architecture: WhisperModelArchitecture?,
                               availability: StandaloneExcerptReviewAvailability) async -> QualityFixtureModel {
-        let completed = expectation(description: "The first-pass permit was released")
         let model = QualityFixtureModel(text: text, architecture: architecture) {}
+        await runFirstPass(in: store, model: model, availability: availability)
+        return model
+    }
+
+    private func runFirstPass(in store: Store, model: QualityFixtureModel,
+                              availability: StandaloneExcerptReviewAvailability) async {
+        let completed = expectation(description: "The first-pass permit was released")
         let governor = LimitedQualityPermits(released: completed)
         let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: store.queries,
             audioWriter: AudioSegmentWriter(storageRoot: store.root), governor: governor)
@@ -1814,7 +1965,6 @@ final class WindowedExcerptAudioTests: XCTestCase {
         await fulfillment(of: [completed], timeout: 5)
         input.continuation.finish()
         await worker.value
-        return model
     }
 
     func testUnreadableOldestExcerptLetsTheNextVerifiedRecordingThrough() async throws {
@@ -2820,13 +2970,14 @@ private actor QualityFixtureModel: TranscriptionProtocol {
     let untimedWordIndex: Int?
     let weakWordIndex: Int?
     let timedWordConfidence: Double
+    let expectedWordLevel: Bool
     private var text: String
     let onFirst: @Sendable () async -> Void
     private(set) var inputs: [Data] = []
     init(text: String = "We confirm the approved delivery for tomorrow.", response: Response = .untimed,
          architecture: WhisperModelArchitecture? = nil, timing: [Range<Double>]? = nil, expectedPrompt: String? = nil,
          uncertainPrefix: Int = 0, untimedWordIndex: Int? = nil, weakWordIndex: Int? = nil,
-         timedWordConfidence: Double = 0.97,
+         timedWordConfidence: Double = 0.97, expectedWordLevel: Bool = true,
          onFirst: @escaping @Sendable () async -> Void) {
         self.response = response
         self.architecture = architecture
@@ -2836,6 +2987,7 @@ private actor QualityFixtureModel: TranscriptionProtocol {
         self.untimedWordIndex = untimedWordIndex
         self.weakWordIndex = weakWordIndex
         self.timedWordConfidence = timedWordConfidence
+        self.expectedWordLevel = expectedWordLevel
         self.text = text
         self.onFirst = onFirst
     }
@@ -2849,7 +3001,7 @@ private actor QualityFixtureModel: TranscriptionProtocol {
         if response == .failed { throw TranscriptionError.modelLoadFailed("fixture") }
         XCTAssertEqual(initialPrompt, expectedPrompt)
         if response == .timed {
-            XCTAssertTrue(wordLevel)
+            XCTAssertEqual(wordLevel, expectedWordLevel)
             let tokens = text.split(separator: " ")
             if let timing, timing.count != tokens.count { throw MarkerAudioMediaError.invalidMedia }
             let words: [TranscriptionWord] = tokens.enumerated().compactMap { index, word in

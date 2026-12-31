@@ -220,8 +220,10 @@ public actor AudioBackfillManager {
         }
         let transcription = decision.transcription
 
-        func retainDraftIfNeeded(_ candidate: String, confidence: Double? = nil) async -> BatchResult? {
-            guard decision.rejectsFirstPassRevision(of: batch, candidate: candidate, confidence: confidence) else { return nil }
+        func retainDraftIfNeeded(_ candidate: String, confidence: Double? = nil,
+                                 hasSavedTiming: Bool = false) async -> BatchResult? {
+            guard decision.rejectedFirstPassRevision(of: batch, candidate: candidate, confidence: confidence,
+                hasSavedTiming: hasSavedTiming, queries: transcriptionQueries) != nil else { return nil }
             do {
                 guard try await preserveFirstPassDraft(batch, queries: transcriptionQueries, media: verifiedMedia) else {
                     return lostSelection()
@@ -272,7 +274,8 @@ public actor AudioBackfillManager {
         }
 
         if let retained = await retainDraftIfNeeded(sentences.map(\.text).joined(separator: " "),
-            confidence: firstPassRevisionConfidence(sentences)) { return retained }
+            confidence: firstPassRevisionConfidence(sentences),
+            hasSavedTiming: sentences.allSatisfy { !$0.words.isEmpty }) { return retained }
 
         // Keep sentence timing in SQLite while retaining one canonical batch file.
         let transcriptAudioPath = AudioStoragePolicy.canonicalTranscriptPath(
