@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.31.10"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.31.11"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "44f3ad573fdb21ff5f769ef0ab1de7f5bf0a5e6ede330355486f6f4c0c5d77e2"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "916b551554b460a707b119f565d0f6d05192940fd597bb877508ec2d1d807707"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioPrivacyManagedStores.swift",
@@ -542,6 +542,8 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/Companion/CompanionLocalExecutor.swift",
     "App/Companion/CompanionSettingsService.swift",
     "App/Companion/CompanionSpeakerCatalog.swift",
+    "App/Companion/CompanionSpeakerCorrectionStore.swift",
+    "App/Companion/CompanionSpool.swift",
     "App/Companion/CompanionTranscriptSelection.swift",
     "App/Companion/CompanionTranscriptSnapshot.swift",
     "App/Companion/CompanionWire.swift",
@@ -629,6 +631,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "UI/Views/Audio/CompanionTurnWindowController.swift",
     "UI/Views/Audio/TranscriptAudioPlayback.swift",
     "UI/Views/Audio/TranscriptContentView.swift",
+    "UI/Views/Audio/TranscriptPublicationGuard.swift",
     "UI/Views/Dashboard/CompanionSpeakerView.swift",
     "UI/Views/Dashboard/ConversationReadingView.swift",
     "UI/Views/Dashboard/LiveContextScrollInteractionObserver.swift",
@@ -638,6 +641,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "App/Tests/AuthoredSpellingBenchmark.swift",
     "App/Tests/AutomaticReviewBacklogTests.swift",
     "App/Tests/BackgroundProcessingGovernorTests.swift",
+    "App/Tests/CompanionCorrectionTests.swift",
     "App/Tests/CompanionDeliveryRecoveryTests.swift",
     "App/Tests/CompanionOfflineSpeakerPagingTests.swift",
     "App/Tests/CompanionSettingsTests.swift",
@@ -702,6 +706,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "Storage/Tests/RecordingPCMTests.swift",
     "Storage/Tests/RecoveryRecordingStoreTests.swift",
     "Storage/Tests/VerifiedBlankPublicationTests.swift",
+    "UI/Tests/CompanionWorkspaceModelTests.swift",
     "UI/Tests/ConversationReadingTests.swift",
     "UI/Tests/DashboardSavedRecordingsTests.swift",
     "UI/Tests/LiveContextNativeViewTests.swift",
