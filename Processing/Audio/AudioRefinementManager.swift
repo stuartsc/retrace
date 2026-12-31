@@ -1310,8 +1310,11 @@ public actor AudioRefinementManager {
                 proposal = mediaReader?.agreement?.proposals.prepare(rowID: id, start: recording.startTime,
                     saved: saved, manifest: originalManifest, version: fileVersion, privacy: privacyFence,
                     reading: transcription, windows: bounds, agreement: mediaReader?.agreement)
+                let unprompted = transcription.whisperArchitecture == .largeV3Turbo &&
+                    transcription.language == "en" && transcription.text.utf8.elementsEqual(candidate.utf8)
                 hint = .init(manifest: originalManifest, runs: CheckedContextWords.runs(saved: saved,
-                    windows: bounds, reading: transcription, frameCount: originalManifest.frameCount))
+                    windows: bounds, reading: transcription, frameCount: originalManifest.frameCount),
+                    unprompted: unprompted ? candidate : nil)
             }
             return .keptExisting(reason: "revision_quality", legacyFence: legacyFence, timing: partialTiming,
                                  checkedHint: hint, proposal: proposal)

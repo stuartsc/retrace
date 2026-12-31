@@ -12,7 +12,7 @@ enum CheckedContextWords {
     private static let maximumRuns = 8
 
     private static let protected: Set<String> = [
-        "no", "not", "never", "neither", "nor", "none", "nothing", "without", "cannot", "unless", "except",
+        "no", "not", "never", "neither", "nor", "none", "nothing", "without", "cannot", "unable", "unless", "except",
         "nobody", "nowhere", "nope", "nay", "hardly", "barely", "scarcely", "rarely", "seldom", "only",
         "aint", "arent", "cant", "couldnt", "didnt", "doesnt", "dont", "hadnt", "hasnt", "havent", "isnt",
         "mightnt", "mustnt", "neednt", "shant", "shouldnt", "wasnt", "werent", "wont", "wouldnt",

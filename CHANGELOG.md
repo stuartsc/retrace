@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 31 December 2026
 
+- Give the opening of a conversation a third check when a later recording contains independently confirmed words entirely outside the opening. A later hint can only support the exact wording the earlier recording produced without it. Keep the original if that check fails or access changes.
+- Keep short borrowed phrases, introduced repeats and changes between “unable” and “able” out of automatic corrections.
 - After a passage break, use spare capacity to show the opening words sooner. Keep one conversation and preserve the original recording and playback when speaker results arrive.
 - Keep word positions we can prove if the recogniser places the last word just beyond the recording. Use the full sentence for playback when the timing is incomplete. An identical partial reading now leaves the draft available for another check.
 - A public speech comparison found that reusing the first audio analysis halved encoder calls with identical output on 11 paired windows. The experiment stays off by default pending sustained performance and accuracy measurements.

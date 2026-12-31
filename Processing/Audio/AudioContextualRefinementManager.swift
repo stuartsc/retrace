@@ -392,6 +392,8 @@ public actor AudioContextualRefinementManager {
             }
             try BackgroundProcessingContext.checkCancellation()
             guard let nearby else { return .skipped(reason: "no_context") }
+            guard !nearby.usesFollowingWords || (scoped && runMode == .automatic && mediaReader != nil)
+            else { return .skipped(reason: "no_context") }
             contextSnapshot = nearby
             // Prompting with the five seconds shared by adjacent files can
             // make Whisper skip the opening.
@@ -524,6 +526,7 @@ public actor AudioContextualRefinementManager {
             previousWordTimings: recording.inputPass == 2)
         let repair: ExcerptReadingAgreement.Spelling?
         if !quality.accept, completion == nil, automatic, contextSnapshot != nil,
+           contextSnapshot?.usesFollowingWords != true,
            decision.status == .transcribed, decision.qualityFlags.isEmpty,
            decision.audioVariant == .raw, decision.attempts == 1, let privacyFence, let originalManifest,
            let rowID = recording.retainedWindowedExcerptID, let agreement = mediaReader?.agreement {
@@ -535,11 +538,12 @@ public actor AudioContextualRefinementManager {
         }
         let selected = repair.map(TranscriptRevisionQuality.spellingMeasurement) ?? quality
         Log.info("[AudioRevision] " + selected.diagnostic, category: .processing)
-        guard selected.accept, !recording.isUnmarkedShortReply else {
+        guard selected.accept, !recording.isUnmarkedShortReply,
+              contextSnapshot?.supportsWording(candidate) != false else {
             return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
         guard Self.acceptsContextualRevision(saved: saved, candidate: repair?.text ?? candidate,
-                                            prompt: prompt, allowsUnchanged: !scoped) else {
+                                            prompt: prompt, originalHint: contextSnapshot?.text, allowsUnchanged: !scoped) else {
             return .keptExisting(reason: "no_contextual_improvement", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
 
@@ -633,8 +637,10 @@ public actor AudioContextualRefinementManager {
 
     /// Context is a hint for rescuing uncertain words. It supplies no evidence
     /// that words already heard in this recording can be removed.
-    static func acceptsContextualRevision(saved: String, candidate: String, prompt: String, allowsUnchanged: Bool = false) -> Bool {
-        guard saved.utf8.count <= 4_096, candidate.utf8.count <= 4_096, prompt.utf8.count <= 4_096 else { return false }
+    static func acceptsContextualRevision(saved: String, candidate: String, prompt: String, originalHint: String? = nil,
+                                          allowsUnchanged: Bool = false) -> Bool {
+        guard saved.utf8.count <= 4_096, candidate.utf8.count <= 4_096, prompt.utf8.count <= 4_096,
+              (originalHint?.utf8.count ?? 0) <= 4_096 else { return false }
         let apostrophes = CharacterSet(charactersIn: "'")
         let currencyAndPercent = "$£€¥%"
         func words(_ text: String) -> [String] {
@@ -651,31 +657,57 @@ public actor AudioContextualRefinementManager {
         let proposed = sentenceWords(candidate), prior = sentenceWords(prompt)
         let after = proposed.flatMap { $0 }
         let context = prior.flatMap { $0 }
+        // The omitted end of an earlier hint contains overlapping speech.
+        // Those words can veto a reintroduced copy, but never reach inference.
+        let original = originalHint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? prompt
+        let omitted = original.hasPrefix(prompt) ? sentenceWords(String(original.dropFirst(prompt.count))) : []
+        let overlap = omitted.flatMap { $0 }
         guard !before.isEmpty, after.count >= before.count, after.count <= 256,
-              context.count <= 256 else { return false }
+              context.count + overlap.count <= 256 else { return false }
         if before == after { return allowsUnchanged }
 
-        func isPromptExcerpt(_ span: ArraySlice<String>) -> Bool {
-            guard span.count >= 3, span.count <= context.count else { return false }
-            return (0...(context.count - span.count)).contains { start in
-                context[start..<(start + span.count)].elementsEqual(span)
+        func contains(_ span: ArraySlice<String>, in source: [String]) -> Bool {
+            guard !span.isEmpty, span.count <= source.count else { return false }
+            return (0...(source.count - span.count)).contains { start in
+                source[start..<(start + span.count)].elementsEqual(span)
             }
         }
-        guard !isPromptExcerpt(after[...]) else { return false }
-
-        func triples(_ words: [String]) -> [[String]] {
-            words.indices.dropLast(2).map { Array(words[$0..<($0 + 3)]) }
+        func isHintExcerpt(_ span: ArraySlice<String>) -> Bool {
+            contains(span, in: context) || contains(span, in: overlap)
         }
-        let promptTrigrams = Set(triples(context))
-        let phrases = Set(prior.flatMap(triples))
+        guard after.count < 3 || !isHintExcerpt(after[...]) else { return false }
+
+        func phrases(_ words: [String], length: Int) -> [[String]] {
+            words.indices.dropLast(length - 1).map { Array(words[$0..<($0 + length)]) }
+        }
+        let wholeHintTriples = Set(phrases(context, length: 3) + phrases(overlap, length: 3))
+        let hintSentences = prior + omitted
+        let hintTriples = Set(hintSentences.flatMap { phrases($0, length: 3) })
+        let hintPairs = Set(hintSentences.flatMap { phrases($0, length: 2) })
+        let savedPairs = Set(sentences.flatMap { phrases($0, length: 2) })
+        let savedWords = Set(before)
         var sentenceEnds = Set<Int>()
+        var edgePairs = Set<Int>()
         var total = 0
         for sentence in proposed {
+            if sentence.count >= 2 {
+                edgePairs.insert(total)
+                edgePairs.insert(total + sentence.count - 2)
+            }
             total += sentence.count
             sentenceEnds.insert(total)
         }
         func echoesContext(_ changed: ArraySlice<String>, substituting: Bool = false) -> Bool {
-            guard !changed.isEmpty, !promptTrigrams.isEmpty else { return false }
+            guard !changed.isEmpty else { return false }
+            if !substituting, changed.count <= 2, changed.contains(where: { !savedWords.contains($0) }),
+               isHintExcerpt(changed) { return true }
+            // At either edge there may be only one neighbour available to
+            // anchor a copied word. Keep actual sentence breaks on both sides.
+            if edgePairs.contains(where: { i in
+                let edge = i..<(i + 2)
+                return edge.overlaps(changed.startIndex..<changed.endIndex) &&
+                    hintPairs.contains(Array(after[edge]))
+            }) { return true }
             // Check every triple touching a change. Preserve the stricter
             // existing check for whole new phrases, even if repunctuated.
             let start = max(after.startIndex, changed.startIndex - 2)
@@ -683,17 +715,17 @@ public actor AudioContextualRefinementManager {
             return after[start..<end].indices.dropLast(2).contains { i in
                 let triple = Array(after[i..<(i + 3)])
                 if i >= changed.startIndex, i + 3 <= changed.endIndex {
-                    return promptTrigrams.contains(triple)
+                    return wholeHintTriples.contains(triple)
                 }
                 // Don't manufacture a match by joining unrelated sentences.
                 // Pure additions can introduce their own punctuation.
                 if substituting, sentenceEnds.contains(i + 1) || sentenceEnds.contains(i + 2) { return false }
-                return phrases.contains(triple)
+                return hintTriples.contains(triple)
             }
         }
 
         let criticalWords: Set<String> = [
-            "no", "not", "never", "neither", "nor", "without", "cannot",
+            "no", "not", "never", "neither", "nor", "without", "cannot", "unable",
             "dont", "doesnt", "didnt", "cant", "couldnt", "wont", "wouldnt", "shouldnt", "isnt", "arent",
             "wasnt", "werent", "hasnt", "havent", "hadnt", "mustnt",
             "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
@@ -704,16 +736,26 @@ public actor AudioContextualRefinementManager {
             word.contains(where: { $0.isNumber || currencyAndPercent.contains($0) }) ||
                 word.hasSuffix("n't") || criticalWords.contains(word)
         }
+        func copiesSavedPhrase(_ inserted: ArraySlice<String>) -> Bool {
+            inserted.indices.dropLast().contains { i in
+                !sentenceEnds.contains(i + 1) && savedPairs.contains(Array(after[i..<(i + 2)]))
+            }
+        }
         func preservesGap(_ old: ArraySlice<String>, _ new: ArraySlice<String>) -> Bool {
             old.count <= 2 && old.count <= new.count &&
-                old.filter(isCritical) == new.filter(isCritical) && !echoesContext(new, substituting: !old.isEmpty)
+                old.filter(isCritical) == new.filter(isCritical) && !echoesContext(new, substituting: !old.isEmpty) &&
+                (!old.isEmpty || !copiesSavedPhrase(new))
         }
 
         // A fragmentary second pass can be replaced by substantially fuller
         // speech. Do not use that exception to replace a number or negation,
         // or to fill the missing speech with wording from the prompt.
         if before.count <= 5, sentences.count == 1, !before.contains(where: isCritical), after.count >= max(8, before.count * 2) {
-            return !echoesContext(after[...])
+            var matched = 0
+            for word in after where matched < before.count && before[matched] == word {
+                matched += 1
+            }
+            if matched < before.count { return !echoesContext(after[...]) }
         }
 
         // Align shared words in order. A short substitution can repair wording,

@@ -890,24 +890,30 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let privacy: AudioPrivacyOutput
         let mediaReader: AudioRefinementMediaReader
         let target: PersistedAudioBatchReceipt
+        let opening: PersistedAudioBatchReceipt
         let verifiedWords: String
         let targetTiming: [Range<Double>]
 
         var since: Date { target.startTimestamp.addingTimeInterval(-1) }
 
-        func review(using model: QualityFixtureModel) async -> AudioContextualRefinementManager.RefinementResult {
+        func review(using model: QualityFixtureModel, includeOpening: Bool = false) async
+            -> AudioContextualRefinementManager.RefinementResult {
             let context = AudioContextualRefinementManager(transcriptionService: model,
                 transcriptionQueries: store.queries, audioWriter: writer, storageRoot: store.root, mediaReader: mediaReader,
                 automaticReader: { [liveReader] in liveReader }, power: { (true, false) })
             return await BackgroundProcessingContext.$permit.withValue(BackgroundProcessingPermit(threadCount: 1)) {
-                await context.processAllPendingRefinements(maxBatches: 1, recentSince: since)
+                let cutoff = includeOpening ? opening.startTimestamp.addingTimeInterval(-1) : since
+                return await context.processAllPendingRefinements(maxBatches: 1, recentSince: cutoff)
             }
         }
     }
 
     private enum CaptureTransition { case sameGrant, newLane, newFeature }
 
-    private func makeCheckedContextFixture(transition: CaptureTransition = .sameGrant) async throws -> CheckedContextFixture {
+    private func makeCheckedContextFixture(transition: CaptureTransition = .sameGrant,
+                                           followingStart: Int64? = nil,
+                                           openingTail: String? = nil,
+                                           reciprocal: Bool = false, repeatedHint: Bool = false) async throws -> CheckedContextFixture {
         let root = try temporaryRoot()
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let store = try await Store(root, origin: Date().addingTimeInterval(-30))
@@ -934,7 +940,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let audio = item.receipt
             try await store.queries.updateBatchOutcome(id: audio.rawBatchID, text: saved, transcriptStatus: "needs_review",
                 detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
-            let model = QualityFixtureModel(text: reading, response: .timed, architecture: .largeV3Turbo, timing: timing) {}
+            let unplaced = startSample == 0 ? openingTail : nil
+            let model = QualityFixtureModel(text: unplaced.map { saved + " " + $0 } ?? reading,
+                response: unplaced == nil ? .timed : .untimed, architecture: .largeV3Turbo, timing: timing) {}
             let quality = AudioRefinementManager(transcriptionService: model, transcriptionQueries: store.queries,
                 audioWriter: writer, storageRoot: root, mediaReader: mediaReader, automaticReader: { liveReader })
             let stats = await quality.processAllPendingRefinements(maxBatches: 1,
@@ -965,27 +973,183 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let verifiedWords = "bright silver branches followed careful footsteps"
         let overlapWords = "quiet hikers passed beside tall lanterns"
         let targetTiming = wordTimes(start: 0.55) + wordTimes(start: 2.1)
+            + (repeatedHint ? wordTimes(start: 4.1) : [])
+        let firstReading = followingStart == nil || reciprocal ? verifiedWords : "fresh green willows sheltered sleeping fawns"
+        let repeated = repeatedHint ? verifiedWords + " " : ""
+        let laterReading = followingStart == nil ? "\(overlapWords) small boats drifted through steady fog"
+            : "tired workers stood around sheltered gardens " + repeated + "red sails crossed cloudy harbour water"
         let earlier = try await reviewDraft([
             (16_000..<48_000, verifiedWords),
             (64_000..<96_000, "brown sparrows carried seeds across fields"),
             (168_000..<190_000, overlapWords)
         ], startSample: 0, frameCount: 192_000,
-            reading: "\(verifiedWords) yellow ducklings gathered stones near water \(overlapWords)",
+            reading: "\(firstReading) yellow ducklings gathered stones near water \(overlapWords)",
             timing: wordTimes(start: 1.1) + wordTimes(start: 4.1) + wordTimes(start: 10.55))
         preview.discardWindows(source: .microphone)
         if transition == .newFeature {
             preview.setEnabled(false)
             preview.setEnabled(true)
         }
-        let target = try await reviewDraft([
-            (8_000..<32_000, overlapWords),
-            (32_000..<64_000, "red sails crossed cloudy harbour water")
-        ], startSample: 160_000, frameCount: 64_000,
-            reading: "\(overlapWords) small boats drifted through steady fog",
+        var continuation: [(samples: Range<Int64>, text: String)] = [(8_000..<(followingStart ?? 32_000), overlapWords)]
+        if repeatedHint { continuation.append((32_000..<64_000, verifiedWords)) }
+        let lastStart: Int64 = repeatedHint ? 64_000 : (followingStart ?? 32_000)
+        continuation.append((lastStart..<(lastStart + 32_000), "red sails crossed cloudy harbour water"))
+        let target = try await reviewDraft(continuation, startSample: 160_000, frameCount: lastStart + 32_000,
+            reading: laterReading,
             timing: targetTiming)
         XCTAssertGreaterThan(earlier.endTimestamp, target.startTimestamp)
         return .init(store: store, liveReader: liveReader, writer: writer, privacy: privacy, mediaReader: mediaReader,
-                     target: target, verifiedWords: verifiedWords, targetTiming: targetTiming)
+                     target: target, opening: earlier, verifiedWords: verifiedWords, targetTiming: targetTiming)
+    }
+
+    func testFirstRecordingGetsOnlyTheVerifiedWordsAfterItsLastSample() async throws {
+        let fixture = try await makeCheckedContextFixture(followingStart: 32_000)
+        let opening = fixture.opening
+        let reader = fixture.liveReader
+        let selected = try await reader.selectAutomaticRefinement(inputPass: 2,
+            scope: .newestSince(opening.startTimestamp.addingTimeInterval(-1)),
+            cursor: nil, excluding: [], requireNearbyContext: true)
+        guard case .candidate(let candidate) = selected else {
+            return XCTFail("The opening never reached the third pass")
+        }
+        XCTAssertEqual(candidate.path, opening.relativePath)
+        let loaded = try await reader.automaticRecordingForRefinement(batchAudioPath: opening.relativePath, inputPass: 1)
+        let record = try XCTUnwrap(loaded)
+        let snapshot = try await reader.automaticRefinementContext(forBatchPath: opening.relativePath, recording: record)
+        let proof = try XCTUnwrap(snapshot)
+        XCTAssertEqual(proof.text, "red sails crossed cloudy harbour water")
+        XCTAssertTrue(proof.admitsMedia())
+        fixture.privacy.block()
+        XCTAssertFalse(proof.admitsMedia())
+    }
+
+    func testFollowingContextCanOnlyPlaceTheOpeningRecordingsOwnUnpromptedWords() async throws {
+        enum Scenario { case recovered, changedTail, revoked }
+        for scenario in [Scenario.recovered, .changedTail, .revoked] {
+            let fixture = try await makeCheckedContextFixture(followingStart: 32_000, openingTail: "near shore")
+            let earlier = fixture.opening, later = fixture.target
+            let before = try await fixture.store.queries.getContextEntry(id: earlier.rawBatchID)
+            let original = try XCTUnwrap(before)
+            let otherBefore = try await fixture.store.queries.getContextEntry(id: later.rawBatchID)
+            let originalFile = try Data(contentsOf: earlier.fileURL)
+            let expectedPCM = try ExactAudioDecoder.decode(aac: originalFile, expectedFrames: earlier.frameCount)
+            let path = earlier.relativePath
+            let selected = try await fixture.liveReader.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+            let recording = try XCTUnwrap(selected)
+            let issued = try await fixture.liveReader.automaticRefinementContext(forBatchPath: path, recording: recording)
+            let proof = try XCTUnwrap(issued)
+            XCTAssertTrue(proof.usesFollowingWords)
+            XCTAssertEqual(proof.text, "red sails crossed cloudy harbour water")
+            XCTAssertTrue(proof.supportsWording(original.text + " near shore"))
+            XCTAssertFalse(proof.supportsWording(original.text + " near fields"))
+            let text = original.text + (scenario == .changedTail ? " near trees" : " near shore")
+            var timing: [Range<Double>] = []
+            for offset in [1.1, 4.1, 10.55] {
+                for i in 0..<6 {
+                    let start = offset + 0.20 * Double(i)
+                    timing.append(start..<(start + 0.15))
+                }
+            }
+            timing += [11.72..<11.80, 11.82..<11.94]
+            let privacy = fixture.privacy
+            let model = QualityFixtureModel(text: text, response: .timed, architecture: .largeV3Turbo, timing: timing,
+                expectedPrompt: proof.text) {
+                if scenario == .revoked { privacy.block() }
+            }
+            let stats = await fixture.review(using: model, includeOpening: true)
+            let inputs = await model.inputs
+            XCTAssertEqual(inputs, [expectedPCM], "Only the opening file can reach the decoder")
+            XCTAssertEqual(stats.attemptedCount, 1)
+            XCTAssertEqual(stats.refinedCount, scenario == .recovered ? 1 : 0, "\(scenario)")
+            XCTAssertEqual(stats.keptCount, scenario == .changedTail ? 1 : 0, "\(scenario)")
+            XCTAssertEqual(try Data(contentsOf: earlier.fileURL), originalFile)
+            let otherAfter = try await fixture.store.queries.getContextEntry(id: later.rawBatchID)
+            XCTAssertEqual(otherAfter, otherBefore)
+            let rows = try await fixture.store.queries.searchTranscriptions(query: "bright")
+            XCTAssertEqual(rows.map(\.transcriptionPass), [scenario == .recovered ? 3 : 1])
+            XCTAssertEqual(rows.map(\.audioPath), [path])
+            let visible = try await fixture.store.queries.getTranscriptions(
+                from: earlier.startTimestamp.addingTimeInterval(-1), to: later.endTimestamp.addingTimeInterval(1))
+                .filter { $0.audioPath == path }.sorted { $0.startTime < $1.startTime }
+            XCTAssertEqual(visible.map(\.text).joined(separator: " "), scenario == .recovered ? text : original.text)
+            let recovered = try await fixture.store.queries.searchTranscriptions(query: "shore")
+            XCTAssertEqual(recovered.map(\.audioPath), scenario == .recovered ? [path] : [])
+            let unconfirmed = try await fixture.store.queries.searchTranscriptions(query: "trees")
+            XCTAssertTrue(unconfirmed.isEmpty)
+            if scenario == .revoked {
+                XCTAssertFalse(proof.admitsMedia())
+                let after = try await fixture.store.queries.getContextEntry(id: earlier.rawBatchID)
+                XCTAssertEqual(after, original, "Revocation must also block the review receipt")
+            }
+        }
+    }
+
+    func testOpeningRetainsItsIndependentClueWhenTheNewerRecordingSettlesFirst() async throws {
+        let fixture = try await makeCheckedContextFixture(followingStart: 32_000, reciprocal: true)
+        let reader = fixture.liveReader
+        let path = fixture.opening.relativePath
+        let input = try await reader.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let recording = try XCTUnwrap(input)
+        let issued = try await reader.automaticRefinementContext(forBatchPath: path, recording: recording)
+        let before = try XCTUnwrap(issued)
+        XCTAssertEqual(before.text, "red sails crossed cloudy harbour water")
+        let other = try await fixture.store.queries.getContextEntry(id: fixture.target.rawBatchID)
+        let laterText = try XCTUnwrap(other).text + " near shore"
+        let timing = fixture.targetTiming + [3.46..<3.61, 3.70..<3.86]
+        let model = QualityFixtureModel(text: laterText, response: .timed, architecture: .largeV3Turbo,
+            timing: timing, expectedPrompt: fixture.verifiedWords) {}
+        let stats = await fixture.review(using: model, includeOpening: true)
+        XCTAssertEqual(stats.refinedCount, 1)
+        let latest = try await reader.automaticRefinementContext(forBatchPath: path, recording: recording)
+        let fresh = try XCTUnwrap(latest, "Settling the later recording must not strand its opening")
+        XCTAssertEqual(fresh.text, before.text)
+        XCTAssertTrue(fresh.admitsMedia())
+        XCTAssertFalse(before.admitsMedia(), "The old proof cannot cross a revision")
+        XCTAssertNotEqual(fresh, before)
+        let selection = try await reader.selectAutomaticRefinement(inputPass: 2,
+            scope: .newestSince(fixture.opening.startTimestamp.addingTimeInterval(-1)),
+            cursor: nil, excluding: [], requireNearbyContext: true)
+        guard case .candidate(let result) = selection else { return XCTFail("The opening lost its turn") }
+        XCTAssertEqual(result.path, path)
+
+        // A revised sentence can keep the same row ID, path and clock.
+        // Re-reading it must invalidate the certificate, even if the words
+        // used by the hint themselves did not change.
+        let settled = try await fixture.store.queries.getTranscriptions(
+            from: fixture.target.startTimestamp, to: fixture.target.endTimestamp.addingTimeInterval(1))
+            .filter { $0.audioPath == fixture.target.relativePath && $0.transcriptionPass == 3 }
+        let edited = try XCTUnwrap(settled.first { $0.text.contains("shore") })
+        try await fixture.store.queries.updateTranscriptionText(id: edited.id,
+            text: edited.text.replacingOccurrences(of: "shore", with: "land"))
+        let replacement = try await fixture.store.queries.getContextEntry(id: edited.id)
+        XCTAssertTrue(replacement?.text.contains("land") == true)
+        let invalid = try await reader.automaticRefinementContext(forBatchPath: path, recording: recording)
+        XCTAssertNil(invalid)
+        let rescan = try await reader.selectAutomaticRefinement(inputPass: 2,
+            scope: .newestSince(fixture.opening.startTimestamp.addingTimeInterval(-1)),
+            cursor: nil, excluding: [], requireNearbyContext: true)
+        guard case .exhausted = rescan else { return XCTFail("A retired hint was queued again") }
+    }
+
+    func testFollowingContextSkipsARepeatedPhraseAndChecksTheNextIndependentRun() async throws {
+        let fixture = try await makeCheckedContextFixture(followingStart: 32_000, repeatedHint: true)
+        let path = fixture.opening.relativePath
+        let reader = fixture.liveReader
+        let loaded = try await reader.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let recording = try XCTUnwrap(loaded)
+        let proof = try await reader.automaticRefinementContext(forBatchPath: path, recording: recording)
+        XCTAssertEqual(proof?.text, "red sails crossed cloudy harbour water")
+        XCTAssertTrue(proof?.usesFollowingWords == true)
+    }
+
+    func testLaterWordsAreUnusableAcrossOneSharedSampleOrAChangedGrant() async throws {
+        for (change, start) in [(CaptureTransition.sameGrant, Int64(31_999)), (.newLane, 32_000), (.newFeature, 32_000)] {
+            let fixture = try await makeCheckedContextFixture(transition: change, followingStart: start)
+            let selected = try await fixture.liveReader.selectAutomaticRefinement(inputPass: 2,
+                scope: .newestSince(fixture.opening.startTimestamp.addingTimeInterval(-1)),
+                cursor: nil, excluding: [], requireNearbyContext: true)
+            guard case .exhausted = selected else { return XCTFail("Unusable clue admitted at \(start), \(change)") }
+        }
     }
 
     func testAutomaticContextCannotCrossTheOriginalPreviewGrant() async throws {
@@ -1043,9 +1207,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 XCTAssertEqual(proof?.text, fixture.verifiedWords)
                 let pair = try XCTUnwrap(fixture.store.lineage.checkedPairs(for: path).first)
                 let forbidden = try await reader.automaticRecordingForRefinement(
-                    batchAudioPath: pair.earlier.path, inputPass: 1)
+                    batchAudioPath: pair.neighbour.path, inputPass: 1)
                 XCTAssertNil(forbidden)
-                XCTAssertFalse(AudioTranscriptionQueries.permitsReviewMedia(pair.earlier.manifest))
+                XCTAssertFalse(AudioTranscriptionQueries.permitsReviewMedia(pair.neighbour.manifest))
                 fixture.privacy.block()
                 XCTAssertFalse(proof?.admitsMedia() == true)
                 let lost = try await reader.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
