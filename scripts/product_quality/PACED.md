@@ -52,8 +52,23 @@ first span, then uses the new snapshot for the rest. Raw saved uses database
 excerpt text in recording order. History and Live plus History use the
 dashboard's primary projected text in spoken order. Alternatives are excluded.
 Word error rate divides substitutions, deletions and insertions by 218.
-Repeated extra words count as insertions. The loss count identifies reference
-word positions that matched in Live and no longer match in a saved reading.
+Repeated extra words count as insertions. The loss count compares the reference
+positions matched by one selected alignment of each reading.
+
+Each target reading also reports `paired_reference_positions`, keyed by the
+earlier reading. `definite_gains` counts reference positions matched on every
+minimum-edit path for the target and on none for the earlier reading.
+`definite_losses` applies the same test with the readings reversed.
+`alignment_dependent_gains` and `alignment_dependent_losses` count the
+remaining gains and losses from the selected alignments. For example, if a
+repeated word appears twice in Live and once in History, the missing
+occurrence can be clear even when either reference position could account
+for it. The paired counts use the same normalised words and one edit per
+insertion, deletion or substitution. They include all minimum-edit paths,
+even those with fewer exact matches than the selected alignment. The report
+publishes counts only. The display gate continues to use the selected
+alignments and overall edit counts.
+
 Under History and Live plus History, the report counts visible earlier draft
 endings separately from the primary wording used for word error rate.
 It checks trimmed text against the original saved words and corroborates

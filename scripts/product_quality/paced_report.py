@@ -963,9 +963,41 @@ def projection(view, *, spacing, recordings, saved_rows, preview, limit, legacy_
     }
 
 
+def minimum_edit_matches(reference, candidate):
+    """Find reference positions matched in every or any minimum-edit path."""
+    positions = [(word, 1 << index) for index, word in enumerate(reference)]
+    # The two rows stay as short as the reference. Each cell retains the cost
+    # and two bit masks, without storing or enumerating edit paths.
+    previous = [(i, 0, 0) for i in range(len(reference) + 1)]
+    for j, actual in enumerate(candidate, 1):
+        current = [(j, 0, 0)]
+        for i, (expected, position) in enumerate(positions, 1):
+            best, every, possible = previous[i - 1]
+            if expected == actual:
+                every |= position
+                possible |= position
+            else:
+                best += 1
+            for cost, other_every, other_possible in (previous[i], current[-1]):
+                cost += 1
+                if cost < best:
+                    best, every, possible = cost, other_every, other_possible
+                elif cost == best:
+                    every &= other_every
+                    possible |= other_possible
+            current.append((best, every, possible))
+        previous = current
+    _, every, possible = previous[-1]
+    return (
+        {i for i, (_, position) in enumerate(positions) if every & position},
+        {i for i, (_, position) in enumerate(positions) if possible & position},
+    )
+
+
 def score_layers(reference, layers, comparisons=None, *, loss_unit="words"):
     scores = {}
     matches = {}
+    optimal_matches = {}
     for key, texts in layers.items():
         candidate = [word for text in texts for word in tokens(text)]
         counts, alignment = align(reference, candidate)
@@ -978,13 +1010,27 @@ def score_layers(reference, layers, comparisons=None, *, loss_unit="words"):
             "word_error_rate": errors / len(reference),
         }
         matches[key] = set(alignment)
+        # The ordinary alignment above already enforces the input size limit.
+        optimal_matches[key] = minimum_edit_matches(reference, candidate)
     if comparisons is None:
         comparisons = {"live": ("raw_saved", "history", "live_and_history")}
     # Each layer is aligned independently. Ties can assign repeated words
     # to different reference positions even when the wording is retained.
     for baseline, targets in comparisons.items():
+        baseline_every, baseline_possible = optimal_matches[baseline]
         for target in targets:
-            scores[target][f"correct_{baseline}_{loss_unit}_lost"] = len(matches[baseline] - matches[target])
+            losses = len(matches[baseline] - matches[target])
+            gains = len(matches[target] - matches[baseline])
+            target_every, target_possible = optimal_matches[target]
+            definite_losses = len(baseline_every - target_possible)
+            definite_gains = len(target_every - baseline_possible)
+            scores[target][f"correct_{baseline}_{loss_unit}_lost"] = losses
+            scores[target].setdefault("paired_reference_positions", {})[baseline] = {
+                "definite_gains": definite_gains,
+                "definite_losses": definite_losses,
+                "alignment_dependent_gains": gains - definite_gains,
+                "alignment_dependent_losses": losses - definite_losses,
+            }
     return scores
 
 

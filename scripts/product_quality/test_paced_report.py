@@ -3,6 +3,7 @@ from dataclasses import replace
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
+from itertools import product
 import json
 from pathlib import Path
 import struct
@@ -14,7 +15,8 @@ from unittest.mock import patch
 
 from paced_report import (
     DraftWindow, ExcerptLink, InputError, ObservedGrowth, ONSET_WINDOW_FRAMES, PRESENTATION_TEST, RATE, REPLAY_TEST,
-    ReferenceClip, SavedRow, Span, estimate_onset, evaluate, load_reference, main, onset_timing,
+    ReferenceClip, SavedRow, Span, display_gate, estimate_onset, evaluate, load_reference, main,
+    minimum_edit_matches, onset_timing,
     passage_texts, preview_openings, preview_timing,
     reconstruct_live, replay_records, review_report, score_layers,
     validate_recordings, verify_linkage, verify_test_receipts, verify_xctest, wire,
@@ -1008,6 +1010,8 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual(stages["reviewed"]["primary_passage_counts"]["context_review"], 1)
         self.assertEqual(stages["reviewed"]["word_accuracy"]["correct_live_reference_positions_lost"], 1)
         self.assertEqual(stages["reviewed"]["word_accuracy"]["correct_draft_reference_positions_lost"], 1)
+        self.assertEqual(stages["reviewed"]["word_accuracy"]["paired_reference_positions"]["live"]["definite_losses"],
+                         1)
         self.assertEqual(stages["reviewed"]["word_accuracy"]["deletions"], 1)
         self.assertEqual(stages["reviewed"]["word_accuracy"]["word_error_rate"], .25)
         for private in (self.draft, "one three two", self.digest, '"sequence"', '"id"', '"text"'):
@@ -1358,6 +1362,94 @@ class PacedScoringTests(unittest.TestCase):
         self.assertEqual(score["history"]["matching_words"], 3)
         self.assertEqual(score["history"]["correct_live_words_lost"], 1)
         self.assertEqual(score["live_and_history"]["word_error_rate"], .25)
+
+    def test_reports_a_definite_omission_even_when_word_error_improves(self):
+        scores = score_layers("amber birch cedar dog elm".split(), {
+            "live": ["amber birch fox dog frog"], "history": ["amber cedar dog elm"],
+        }, {"live": ("history",)})
+        self.assertLess(scores["history"]["errors"], scores["live"]["errors"])
+        self.assertEqual(scores["history"]["correct_live_words_lost"], 1)
+        self.assertEqual(scores["history"]["paired_reference_positions"]["live"], {
+            "definite_gains": 2, "definite_losses": 1,
+            "alignment_dependent_gains": 0, "alignment_dependent_losses": 0,
+        })
+
+    def test_exact_normalised_and_substituted_readings(self):
+        scores = score_layers(["amber", "café", "cedar"], {
+            "live": ["Amber, CAFÉ", "cedar!"],
+            "history": ["AMBER cafe\u0301 CEDAR"],
+            "reviewed": ["amber elm cedar"],
+        }, {"live": ("history", "reviewed"), "reviewed": ("history",)})
+        history = scores["history"]["paired_reference_positions"]
+        self.assertEqual(history["live"], {
+            "definite_gains": 0, "definite_losses": 0,
+            "alignment_dependent_gains": 0, "alignment_dependent_losses": 0,
+        })
+        self.assertEqual(history["reviewed"]["definite_gains"], 1)
+        self.assertEqual(scores["reviewed"]["substitutions"], 1)
+        self.assertEqual(scores["reviewed"]["paired_reference_positions"]["live"], {
+            "definite_gains": 0, "definite_losses": 1,
+            "alignment_dependent_gains": 0, "alignment_dependent_losses": 0,
+        })
+
+    def test_repeated_word_position_is_debatable_and_still_holds_the_gate(self):
+        earlier = ["go go now west"]
+        later = ["go now north"]
+        scores = score_layers(["go", "go", "now", "north"], {
+            "live": earlier, "live_and_history": earlier, "draft": earlier, "processed": earlier, "reviewed": later,
+        }, {"live": ("live_and_history", "draft", "processed", "reviewed"),
+            "draft": ("processed", "reviewed"), "processed": ("reviewed",), "reviewed": ("live",)},
+            loss_unit="reference_positions")
+        self.assertEqual(scores["reviewed"]["errors"], scores["live"]["errors"])
+        self.assertEqual(scores["reviewed"]["correct_live_reference_positions_lost"], 1)
+        self.assertEqual(scores["reviewed"]["paired_reference_positions"]["live"], {
+            "definite_gains": 1, "definite_losses": 0,
+            "alignment_dependent_gains": 0, "alignment_dependent_losses": 1,
+        })
+        self.assertEqual(scores["live"]["paired_reference_positions"]["reviewed"], {
+            "definite_gains": 0, "definite_losses": 1,
+            "alignment_dependent_gains": 1, "alignment_dependent_losses": 0,
+        })
+        self.assertEqual(display_gate(scores), {"passed": False, "blocking_reasons": [
+            "reviewed_inspect_live_alignment", "reviewed_inspect_draft_alignment",
+            "reviewed_inspect_processed_alignment",
+        ]})
+
+    def test_minimum_edit_paths_include_paths_with_fewer_exact_matches(self):
+        # Two substitutions tie with deleting "amber" and inserting "cedar".
+        # The old alignment chooses the path that matches "birch".
+        scores = score_layers(["amber", "birch"], {
+            "live": ["birch cedar"], "history": ["cedar dog"],
+        }, {"live": ("history",)})
+        self.assertEqual(scores["live"]["matching_words"], 1)
+        self.assertEqual(scores["history"]["correct_live_words_lost"], 1)
+        self.assertEqual(scores["history"]["paired_reference_positions"]["live"], {
+            "definite_gains": 0, "definite_losses": 0,
+            "alignment_dependent_gains": 0, "alignment_dependent_losses": 1,
+        })
+
+    def test_minimum_edit_matches_agree_with_exhaustive_path_oracle(self):
+        def paths(ref, actual, i=0, j=0, edits=0, matches=frozenset()):
+            if i == len(ref) and j == len(actual):
+                yield edits, matches
+            if i < len(ref):
+                yield from paths(ref, actual, i + 1, j, edits + 1, matches)
+            if j < len(actual):
+                yield from paths(ref, actual, i, j + 1, edits + 1, matches)
+            if i < len(ref) and j < len(actual):
+                if ref[i] == actual[j]:
+                    yield from paths(ref, actual, i + 1, j + 1, edits, matches | {i})
+                else:
+                    yield from paths(ref, actual, i + 1, j + 1, edits + 1, matches)
+
+        readings = [words for length in range(4) for words in product(("go", "now"), repeat=length)]
+        for ref, actual in product(readings, repeat=2):
+            with self.subTest(ref=ref, actual=actual):
+                candidates = list(paths(ref, actual))
+                best = min(edits for edits, _ in candidates)
+                optimal = [matches for edits, matches in candidates if edits == best]
+                self.assertEqual(minimum_edit_matches(ref, actual),
+                                 (frozenset.intersection(*optimal), frozenset.union(*optimal)))
 
     def test_rejects_unpinned_pcm(self):
         with TemporaryDirectory() as folder:
