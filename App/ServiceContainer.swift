@@ -1137,7 +1137,20 @@ public actor ServiceContainer {
                 notices.append("Local review unavailable. Check the Whisper Turbo model in Settings.")
                 attention = true
             } else {
-                notices.append(Self.localAudioReviewNotice(await backgroundProcessing.automaticReviewStatus()))
+                let status = await backgroundProcessing.automaticReviewStatus()
+                let fault = await standaloneQualityService?.reviewFault
+                if let fault {
+                    attention = true
+                    switch fault {
+                    case .model:
+                        notices.append("The local speech model couldn’t start. Check Whisper Turbo in Settings.")
+                    case .recognition:
+                        notices.append("The last local transcript check failed. The saved wording is unchanged.")
+                    }
+                }
+                if fault == nil || status != .idle {
+                    notices.append(Self.localAudioReviewNotice(status))
+                }
             }
         }
         return .init(runtime: runtime, microphoneLastSavedAt: saves.dates[.microphone],
@@ -1154,7 +1167,7 @@ public actor ServiceContainer {
         case .idle:
             return "This Mac checks recent speech during pauses and revisits uncertain words with context."
         case .admitted:
-            return "Checking recent speech on this Mac."
+            return "Checking saved speech on this Mac."
         case .waiting(let reason):
             let condition: String
             switch reason {
