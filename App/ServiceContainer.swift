@@ -518,14 +518,16 @@ public actor ServiceContainer {
         let audioTranscriptionQueries = AudioTranscriptionQueries(db: audioDbPointer, conversationLineage: conversationLineage)
         let audioStorageRoot = await storage.getStorageDirectory()
         let audioWriter = audioWriterPolicy.makeWriter(storageRoot: audioStorageRoot)
+        // Independent trials leave dictation, Live and first pass on their own settings.
+        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let trialReuse = defaults.bool(forKey: "localAudioReviewEncoderReuseTrialEnabled")
         func makeTurbo(useGPU: Bool) -> WhisperCppTranscriptionService {
             // The governor spaces busy-Mac reviews by a minute. Keep Turbo
             // warm through that interval plus a short scheduling delay.
             WhisperCppTranscriptionService(modelPath: turboPath.path, samplingStrategy: .beamSearch(beamSize: 5),
-                useGPU: useGPU, modelResidency: .onDemand(idleTimeout: .seconds(90)))
+                useGPU: useGPU, modelResidency: .onDemand(idleTimeout: .seconds(90)),
+                reviewEncoderReuseTrial: trialReuse && !useGPU)
         }
-        // An independent local trial. Keep dictation, preview and first pass on their own settings.
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
         let turboNativeService: any TranscriptionProtocol
         if defaults.bool(forKey: "localAudioRefinementMetalTrialEnabled"), MTLCreateSystemDefaultDevice() != nil {
             turboNativeService = LocalQualityBackend(accelerator: makeTurbo(useGPU: true), cpu: makeTurbo(useGPU: false))
