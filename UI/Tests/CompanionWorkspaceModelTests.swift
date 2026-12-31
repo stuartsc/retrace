@@ -49,8 +49,16 @@ final class CompanionWorkspaceModelTests: XCTestCase {
     }
 
     func testHeldWordingCanBeAuditionedSavedAsShownAndUndone() async throws {
+        try await exerciseHeldWording(for: .microphone)
+    }
+
+    func testSystemRecordingOffersHeldWordingAndUndoPreservesOriginal() async throws {
+        try await exerciseHeldWording(for: .system)
+    }
+
+    private func exerciseHeldWording(for source: AudioSource) async throws {
         let suggested = "Please do approve the payment."
-        let fixture = try await Fixture.make(suggested: suggested, indexed: true)
+        let fixture = try await Fixture.make(suggested: suggested, indexed: true, source: source)
         let model = CompanionWorkspaceModel(service: { fixture.owner }, playbackService: { fixture.playback })
         XCTAssertTrue(CompanionWorkspaceModel.canReviewWording(fixture.row))
         let preferred = try await fixture.owner.speakerHistory(from: fixture.interval.start, to: fixture.interval.end)
@@ -105,7 +113,21 @@ final class CompanionWorkspaceModelTests: XCTestCase {
         XCTAssertNotNil(model.editingScope)
         XCTAssertNotEqual(beforeUndo, model.savedRevision)
         XCTAssertEqual(model.heldJobIDs, [fixture.jobID], "Undo restores the held status and leaves the original draft current")
-        XCTAssertTrue(try XCTUnwrap(model.presentations.first).wordingRevisions.isEmpty)
+        let undone = try XCTUnwrap(model.presentations.first)
+        XCTAssertTrue(undone.wordingRevisions.isEmpty)
+        XCTAssertEqual(undone.firstPassText, fixture.row.text)
+        XCTAssertEqual(undone.enhancement.captureTrack, source)
+        let original = try await fixture.audio.getRetainedFirstPassEntry(id: fixture.row.id)
+        XCTAssertEqual(original, fixture.row)
+        let status = await fixture.owner.status()
+        XCTAssertEqual(status.state, .unconfigured)
+
+        _ = try await fixture.audio.deleteTranscription(id: fixture.row.id)
+        fixture.owner.sourceChanged(.init(.init(targets: [.audioRow(fixture.row.id)])))
+        XCTAssertNil(model.editingScope)
+        XCTAssertTrue(model.presentations.isEmpty)
+        await model.open(.recording(fixture.row)).value
+        XCTAssertTrue(model.presentations.isEmpty, "Opening a deleted recording cannot bring its held wording back")
 
         model.hide()
         XCTAssertTrue(model.presentations.isEmpty)
@@ -194,6 +216,36 @@ final class CompanionWorkspaceModelTests: XCTestCase {
         XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(recording(pass: 2, text: "[silence]")))
     }
 
+    func testSystemCompanionReviewRequiresARecordingLocatorForThatTrack() {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let batch = "audio/2027/01/15/batch_1800000000000_system_DD99_01234567.m4a"
+        func row(pass: Int = 2, source: AudioSource = .system, batchPath: String? = nil, audioPath: String? = nil,
+                 status: String = "transcribed", flags: String? = nil) -> AudioTranscription {
+            .init(id: 1, sessionID: nil, text: "Saved words", startTime: time, endTime: time.addingTimeInterval(1),
+                  source: source, confidence: nil, createdAt: time, audioPath: audioPath, batchAudioPath: batchPath,
+                  transcriptStatus: status, qualityFlags: flags, transcriptionPass: pass)
+        }
+
+        for pass in 1...3 {
+            XCTAssertTrue(CompanionWorkspaceModel.canReviewWording(row(pass: pass, batchPath: batch)))
+        }
+        let recovery = "audio/2027/01/15/batch_1800000000000_system_0d0d095a-51dc-4d86-855c-af92c340152b_recovery.wav"
+        // Recovery WAV has a separate local review route. The companion decodes a MOV container.
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(batchPath: recovery)))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(batchPath: recovery.replacingOccurrences(of: "_system_", with: "_microphone_"))))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(batchPath: recovery.replacingOccurrences(of: "_recovery.wav", with: ".wav"))))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(batchPath: batch.replacingOccurrences(of: "1800000000000", with: "+1800000000000"))))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(batchPath: batch.replacingOccurrences(of: "/2027/", with: "/20\\27/"))))
+        let retained = row(pass: 1, audioPath: batch, status: "needs_review", flags: AudioPreparationMetadata.retainedLocalDraft)
+        XCTAssertTrue(CompanionWorkspaceModel.canReviewWording(retained))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(audioPath: batch)))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(batchPath: "/" + batch)))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(batchPath: batch.replacingOccurrences(of: "_system_", with: "_microphone_"))))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(batchPath: batch.replacingOccurrences(of: "batch_", with: "sentence_"))))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(batchPath: batch, flags: AudioPreparationMetadata.speechWithCaption)))
+        XCTAssertFalse(CompanionWorkspaceModel.canReviewWording(row(source: .zoom, batchPath: batch)))
+    }
+
     func testWordingEditsUseExactOverlapBoundariesAndUTF8Limit() {
         let origin = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
             startSample: 0, sampleCount: 64_000, sampleRate: 16_000, approximateOrigin: Date(timeIntervalSince1970: 1_800_000_000))
@@ -237,7 +289,7 @@ final class CompanionWorkspaceModelTests: XCTestCase {
         let jobID: String
         let interval: DateInterval
 
-        static func make(suggested: String? = nil, indexed: Bool = false,
+        static func make(suggested: String? = nil, indexed: Bool = false, source: AudioSource = .microphone,
                          metric: @escaping CompanionController.Metric = { _, _ in }) async throws -> Fixture {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("companion-workspace-ui-\(UUID())")
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
@@ -270,7 +322,7 @@ final class CompanionWorkspaceModelTests: XCTestCase {
             guard CompanionWire.digest(bytes) == "56006cfef72a014ceaaf2753340e972291d43a2b62a37b15107dff0aeddf891c" else {
                 throw CompanionError.unsafeStorage
             }
-            let relative = "audio/2027/01/15/batch_1800000000000_\(AudioSource.microphone.rawValue)_DD99_01234567.m4a"
+            let relative = "audio/2027/01/15/batch_1800000000000_\(source.rawValue)_DD99_01234567.m4a"
             let url = root.appendingPathComponent(relative)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
@@ -279,11 +331,11 @@ final class CompanionWorkspaceModelTests: XCTestCase {
             let identity = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
                 startSample: 0, sampleCount: validFrames, sampleRate: 16_000, approximateOrigin: time)
             let rowID = try await audio.insertTranscription(sessionID: nil, text: original, startTime: time,
-                endTime: end, source: .microphone, confidence: nil, words: [],
+                endTime: end, source: source, confidence: nil, words: [],
                 audioPath: relative, transcriptionPass: 1, batchAudioPath: relative)
             let manifest = try await media.register(.init(rawBatchID: rowID, relativePath: relative,
                 fileURL: url, fileSize: Int64(bytes.count), frameCount: validFrames,
-                sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: time, endTimestamp: end,
+                sampleRate: 16_000, channels: 1, source: source, startTimestamp: time, endTimestamp: end,
                 sourceRanges: [.init(source: identity, batchStartSample: 0)]))
             let rows = try await audio.getContextBatchEntries(batchAudioPath: relative)
             let row = try XCTUnwrap(rows.first { $0.id == rowID })
@@ -291,16 +343,19 @@ final class CompanionWorkspaceModelTests: XCTestCase {
                 speaker: .init(sourceIdentity: identity, firstPassText: original,
                     media: [.init(sha256: manifest.sha256, byteCount: bytes.count,
                         mediaID: CompanionController.mediaID(manifest), offsetSamples: 0, countSamples: validFrames, sourceStartSample: 0)],
-                    firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native)))
+                    firstPassReferences: try CompanionTranscriptSnapshot.firstPassReferences(for: rows, nativeStoreID: native, source: source),
+                    source: source))
             let requestData = try CompanionWire.encode(request)
             let jobID = CompanionWire.digest(requestData)
             let sourceObject = try JSONSerialization.jsonObject(with: CompanionWire.encode(identity))
-            let result: [String: Any] = ["version": 1, "jobID": jobID, "kind": "speaker", "sourceStoreID": native.uuidString,
-                "speakerEnrichment": ["sourceIdentity": sourceObject,
+            var enrichment: [String: Any] = ["sourceIdentity": sourceObject,
                     "firstPassSHA256": CompanionWire.digest(Data(original.utf8)), "enhancedText": resultWords,
                     "automaticNamesCalibrated": false, "modelFingerprint": String(repeating: "c", count: 64),
                     "turns": [["start": 0, "end": 2, "text": resultWords, "speakerID": jobID + ":state:unknown",
-                               "speakerLabel": "Unknown speaker", "speakerStatus": "unknown"]]]]
+                               "speakerLabel": "Unknown speaker", "speakerStatus": "unknown"]]]
+            if source == .system { enrichment["source"] = source.rawValue }
+            let result: [String: Any] = ["version": 1, "jobID": jobID, "kind": "speaker", "sourceStoreID": native.uuidString,
+                "speakerEnrichment": enrichment]
             let resultData = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
             let companionRoot = root.appendingPathComponent("companion")
             let spool = CompanionSpool(root: companionRoot.appendingPathComponent("delivery"), nativeStoreID: native)
