@@ -434,6 +434,14 @@ public actor AudioContextualRefinementManager {
             }
             guard SavedAACVersion(fileURL) == fileVersion else { return .unavailableSource(phase: .media) }
         } catch {
+            // A decode can fail on the same turn that loses power admission.
+            // Keep the selection available when no inference could start.
+            if automatic, (error as? ExactAudioDecodeError) == .decodeFailed,
+               !BackgroundProcessingContext.isCancelled,
+               !allowsAutomaticTurn(scheduled: scoped, idleLowPowerPermitID: idleLowPowerPermitID) {
+                dispatch = .interrupted
+                return .deferred(phase: .media, reason: "power_changed")
+            }
             return .mediaFailure(error, automatic: automatic, requiresManifest: requiresManifest, privacy: privacyFence)
         }
 

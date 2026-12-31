@@ -470,6 +470,88 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         try await checkPairedReviewRetryAfterRevocation(needsContext: true, power: PairedReviewMains())
     }
 
+    func testPairedContextRetriesInjectedDecodeFailureOnPowerLoss() async throws {
+        try await checkRecoveryContextAfterDecodeFailure(losesMains: true)
+    }
+
+    func testPairedContextMovesOnAfterInjectedDecodeFailureOnMains() async throws {
+        try await checkRecoveryContextAfterDecodeFailure(losesMains: false)
+    }
+
+    func testPairedContextMovesOnAfterInjectedInvalidFormatEvenOnPowerLoss() async throws {
+        try await checkRecoveryContextAfterDecodeFailure(losesMains: true, error: .unsupportedFormat)
+    }
+
+    // Inject at the verified-bytes seam. The retry still has to decode real PCM.
+    private func checkRecoveryContextAfterDecodeFailure(losesMains: Bool, error: ExactAudioDecodeError = .decodeFailed) async throws {
+        let shouldRetry = losesMains && error == .decodeFailed
+        let power = losesMains ? PairedReviewMains() : nil
+        let failure = OneReviewDecodeFailure(error)
+        let fixture = try await makeRecoveryReviewFixture(power: power, decodeFailure: failure)
+        let original = try await captureRecoveryWave(fixture)
+        try await preserveReviewDraft(id: original.batch.id, text: Self.original, queries: fixture.queries, media: original.proof)
+        await failure.arm(path: original.batch.audioPath)
+        await fixture.writer.simulateUnsupportedAACForTesting()
+        try await saveContext(start: fixture.now.addingTimeInterval(-60), writer: fixture.writer, queries: fixture.queries)
+        let originalInput = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: original.batch.audioPath, inputPass: 1)
+        let originalMarked = try await fixture.queries.markWordingReviewed(batchAudioPath: original.batch.audioPath,
+            expected: XCTUnwrap(originalInput), mediaIsCurrent: { true })
+        XCTAssertTrue(originalMarked)
+        let before = try await fixture.reader.getRetainedFirstPassEntry(id: original.batch.id)
+        let authority = try XCTUnwrap(fixture.owner.localReviewAuthority)
+        XCTAssertEqual(authority.route, .recoveryOnly)
+
+        var priority = AudioReviewPriority()
+        for _ in 0..<2 { await priority.runTurn { _ in true } }
+        priority = try await runTurn(priority: priority, governor: fixture.governor, quality: fixture.quality,
+            context: fixture.context, now: fixture.now, authority: authority)
+        let firstReads = await fixture.reads.events
+        XCTAssertEqual(firstReads, [.lookup(original.batch.audioPath), .verified(original.batch.audioPath)])
+        let failedPaths = await failure.failedPaths
+        XCTAssertEqual(failedPaths, [original.batch.audioPath])
+        let firstCalls = await fixture.model.calls
+        XCTAssertTrue(firstCalls.isEmpty)
+        let afterFailure = try await fixture.reader.getRetainedFirstPassEntry(id: original.batch.id)
+        XCTAssertEqual(afterFailure, before)
+        XCTAssertFalse(priority.owesHistoricalTurn)
+        if let power { XCTAssertFalse(power.onAC) }
+
+        power?.restore()
+        let expected: RecoveryReviewRecording
+        if shouldRetry {
+            expected = original
+        } else {
+            // Keep the failed recording newer so it would win the next probe without its cooldown.
+            let other = try await captureRecoveryWave(fixture, age: 55, frames: 64_000)
+            try await preserveReviewDraft(id: other.batch.id, text: Self.olderDraft, queries: fixture.queries, media: other.proof)
+            let otherInput = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: other.batch.audioPath, inputPass: 1)
+            let otherMarked = try await fixture.queries.markWordingReviewed(batchAudioPath: other.batch.audioPath,
+                expected: XCTUnwrap(otherInput), mediaIsCurrent: { true })
+            XCTAssertTrue(otherMarked)
+            expected = other
+        }
+        fixture.clock.advance(15)
+        await fixture.governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: .init(observedAt: fixture.now,
+            sampleUptime: fixture.clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
+            oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
+
+        priority = try await runTurn(priority: priority, governor: fixture.governor, quality: fixture.quality,
+            context: fixture.context, now: fixture.now, authority: authority)
+        let allReads = await fixture.reads.events
+        XCTAssertEqual(allReads, firstReads + [.lookup(expected.batch.audioPath), .verified(expected.batch.audioPath)])
+        let calls = await fixture.model.calls
+        XCTAssertEqual(calls.map(\.prompt), [Self.neighbour])
+        XCTAssertEqual(calls.map(\.pcm), [expected.pcm])
+        XCTAssertEqual(calls.map(\.automaticallyAdmitted), [true])
+        let reviewed = try await fixture.reader.getRetainedFirstPassEntry(id: expected.batch.id)
+        XCTAssertTrue(reviewFlags(reviewed).contains(AudioPreparationMetadata.contextReview))
+        XCTAssertTrue(priority.owesHistoricalTurn)
+        if !shouldRetry {
+            let stillPending = try await fixture.reader.getRetainedFirstPassEntry(id: original.batch.id)
+            XCTAssertEqual(stillPending, before)
+        }
+    }
+
     private func checkPairedReviewRetryAfterRevocation(needsContext: Bool, revokeBeforeInference: Bool = false,
                                                       power: PairedReviewMains? = nil) async throws {
         let exactReads = PairedReviewRecordingReads(revokeOnFirstRead: !revokeBeforeInference && power == nil)
@@ -747,6 +829,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     private func makeRecoveryReviewFixture(
         revokeBeforeInference: Bool = false,
         power: PairedReviewMains? = nil,
+        decodeFailure: OneReviewDecodeFailure? = nil,
         wrapReader: (@Sendable (LiveAudioContextReader) -> any AutomaticAudioReviewReading)? = nil
     ) async throws -> RecoveryReviewFixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("automatic-wave-review-\(UUID())")
@@ -797,7 +880,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         else { inference = governedInference }
         let writer = AudioSegmentWriter(storageRoot: root)
         let reads = RecoveryReviewMediaReads()
-        let mediaReader = verifiedMediaReader(markers: markers, media: media, observe: { event in
+        let mediaReader = verifiedMediaReader(markers: markers, media: media, decodeFailure: decodeFailure, observe: { event in
             await reads.append(event)
             if case .verified = event { power?.disconnectOnce() }
         })
@@ -824,21 +907,22 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let pcm: Data
     }
 
-    private func captureRecoveryWave(_ fixture: RecoveryReviewFixture) async throws -> RecoveryReviewRecording {
-        let frames = 48_000
+    private func captureRecoveryWave(_ fixture: RecoveryReviewFixture, age: TimeInterval = 35,
+                                     frames: Int = 48_000) async throws -> RecoveryReviewRecording {
         let pcm = signal(frames: frames)
-        let start = fixture.now.addingTimeInterval(-35)
+        let start = fixture.now.addingTimeInterval(-age)
+        let duration = Double(frames) / 16_000
         let waveWriter = AudioSegmentWriter(storageRoot: fixture.root)
         await waveWriter.simulateUnsupportedAACForTesting()
         // The real capture writer stages, publishes and acknowledges a recovery recording.
         // The mock first-pass model leaves its saved row pending for each test to prepare.
         let capture = AudioProcessingManager(transcriptionService: MockTranscriptionService(),
             transcriptionQueries: fixture.queries, audioWriter: waveWriter, governor: fixture.governor,
-            config: .init(maxBufferDuration: 3))
+            config: .init(maxBufferDuration: duration))
         let media = fixture.media
         let installed = await capture.setPersistedBatchRegistration { try await media.register($0) }
         XCTAssertTrue(installed)
-        let packet = CapturedAudio(timestamp: start, audioData: pcm, duration: 3, source: .microphone,
+        let packet = CapturedAudio(timestamp: start, audioData: pcm, duration: duration, source: .microphone,
             sampleIdentity: .init(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
                 sampleCount: Int64(frames), sampleRate: 16_000, approximateOrigin: start))
         await capture.startProcessing(audioStream: AsyncStream { $0.yield(packet); $0.finish() })
@@ -1381,6 +1465,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
     private func verifiedMediaReader(
         markers: TimelineMarkerService, media: MarkerAudioMediaService, changedPath: String? = nil,
         replaceOnMissingManifest: (path: String, original: URL, staged: URL)? = nil,
+        decodeFailure: OneReviewDecodeFailure? = nil,
         observe: (@Sendable (ReviewMediaRead) async -> Void)? = nil
     ) -> AudioRefinementMediaReader {
         AudioRefinementMediaReader { path, source in
@@ -1395,6 +1480,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             let bytes = try await ServiceContainer.verifiedReviewBytes(for: selected, source: source, reader: media)
             await observe?(.verified(path))
             guard path != changedPath else { throw AudioRefinementMediaError.changed }
+            try await decodeFailure?.failOnce(path: path)
             return (selected, bytes)
         }
     }
@@ -1518,6 +1604,23 @@ private actor RecoveryReviewMediaReads {
     private(set) var events: [ReviewMediaRead] = []
 
     func append(_ event: ReviewMediaRead) { events.append(event) }
+}
+
+private actor OneReviewDecodeFailure {
+    private let error: ExactAudioDecodeError
+    init(_ error: ExactAudioDecodeError) { self.error = error }
+
+    private var target: String?
+    private(set) var failedPaths: [String] = []
+
+    func arm(path: String) { target = path }
+
+    func failOnce(path: String) throws {
+        guard target == path else { return }
+        target = nil
+        failedPaths.append(path)
+        throw error
+    }
 }
 
 private struct PairedReviewRecordingReader: AutomaticAudioReviewReading {
