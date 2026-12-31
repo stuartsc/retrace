@@ -1815,7 +1815,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         clock.advance(15)
         await refresh(idle: 60)
         try await assertDefaultReviewPicks(newer.relativePath, pass: 1, fixture: fixture)
-        _ = try await heldReview(priority, expires: false) // #18 missed recovery
+        priority = try await heldReview(priority, expires: false) // #18 missed recovery
 
         let interruptedAfter = try await fixture.reader.getRetainedFirstPassEntry(id: interrupted.rawBatchID)
         let missedAfter = try await fixture.reader.getRetainedFirstPassEntry(id: missed.rawBatchID)
@@ -1827,15 +1827,26 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         XCTAssertEqual(missedAfter?.text, Self.original)
         XCTAssertEqual(missedAfter?.transcriptionPass, 1)
         XCTAssertEqual(newerAfter, newerBefore)
+
+        // The successful 20-second reread left room for a fresh recording.
+        // Confirm the real coordinator's durable receipt unlocks one further
+        // turn, with a new selection and a separate exact media verification.
+        clock.advance(15)
+        await refresh(idle: 95)
+        _ = try await heldReview(priority, expires: false) // #19 back to fresh speech
+        let freshResult = try await fixture.reader.getRetainedFirstPassEntry(id: newer.rawBatchID)
+        XCTAssertFalse(reviewFlags(newerBefore).contains(AudioPreparationMetadata.wordReview))
+        XCTAssertTrue(reviewFlags(freshResult).contains(AudioPreparationMetadata.wordReview))
+        XCTAssertEqual(freshResult?.text, newerBefore?.text)
         let calls = await model.calls
         let verified = await fixture.reads.events.filter {
             if case .verified = $0 { return true }
             return false
         }
-        let expected = [interrupted, history, recentContext, missed]
+        let expected = [interrupted, history, recentContext, missed, newer]
         XCTAssertEqual(verified, expected.map { .verified($0.relativePath) })
         XCTAssertEqual(calls.map(\.pcm.count), expected.map { Int($0.frameCount * 2) })
-        XCTAssertEqual(calls.map(\.prompt), [needsContext ? Self.neighbour : nil, nil, Self.neighbour, needsContext ? Self.neighbour : nil])
+        XCTAssertEqual(calls.map(\.prompt), [needsContext ? Self.neighbour : nil, nil, Self.neighbour, needsContext ? Self.neighbour : nil, nil])
         XCTAssertTrue(calls.allSatisfy(\.automaticallyAdmitted))
         XCTAssertFalse(grant.allowsProcessing)
     }

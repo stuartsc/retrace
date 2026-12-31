@@ -1166,6 +1166,185 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         }
     }
 
+    func testCommittedRecoveryCanEarnOneBoundedFollowUpAtEitherDurationBoundary() async throws {
+        enum FollowUpEnd: CaseIterable { case deadline, committed, quickRecent, firstPass }
+        for end in FollowUpEnd.allCases {
+            let duration = end == .deadline ? 15.0 : 30.0
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                monotonicNow: { clock.now }, reviewSampleTime: { clock.now }, reviewOnMains: { true })
+            let owner = LocalReviewAuthority(.standalone)
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let first = try await beginOwnedReview(owner, governor: governor)
+            await governor.noteAutomaticReviewSubmitted(first)
+            clock.advance(duration)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60 + duration))
+            await governor.noteDurableReviewCommitted(first)
+            owner.finish(first)
+            let rest = await governor.finishAutomaticReview(first)
+            XCTAssertEqual(rest, .seconds(15))
+
+            clock.advance(14)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 74 + duration))
+            try await assertOwnedReviewBlocked(owner, governor: governor, "Follow-up must wait for the full rest")
+            clock.advance(1)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 75 + duration))
+            let followUp = try await beginOwnedReview(owner, governor: governor)
+            XCTAssertEqual(followUp.threadCount, 1)
+            await governor.noteAutomaticReviewSubmitted(followUp)
+            var firstPass: Task<BackgroundProcessingPermit, Error>?
+            switch end {
+            case .deadline:
+                clock.advance(29)
+                XCTAssertFalse(followUp.cancellation.isCancelled)
+                clock.advance(1)
+                XCTAssertTrue(followUp.cancellation.isCancelled, "The follow-up expires without another sampler tick")
+            case .committed, .quickRecent:
+                let secondDuration = end == .quickRecent ? 4.0 : 20.0
+                clock.advance(secondDuration)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 105 + secondDuration))
+                await governor.noteDurableReviewCommitted(followUp)
+                if end == .quickRecent { await governor.noteRecentReviewCommitted(followUp) }
+                XCTAssertFalse(followUp.cancellation.isCancelled)
+            case .firstPass:
+                firstPass = Task { try await governor.acquire(.recentTranscription) }
+                try await waitForQueue(governor, count: 1)
+                XCTAssertTrue(followUp.cancellation.isCancelled, "Recent speech must interrupt the follow-up")
+            }
+            owner.finish(followUp)
+            _ = await governor.finishAutomaticReview(followUp)
+            if let firstPass { await governor.release(try await firstPass.value) }
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 155))
+            try await assertOwnedReviewBlocked(owner, governor: governor, "A follow-up cannot earn another turn")
+            await governor.close()
+        }
+    }
+
+    func testRecoveryFollowUpRequiresThirtySecondsInTheOriginalWindowAndTheSameOwner() async throws {
+        for delay in [15.0, 16.0] {
+            let clock = QuietGrantClock(), unplugged = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                monotonicNow: { clock.now }, reviewSampleTime: { clock.now }, reviewOnMains: { unplugged.now == 0 })
+            let owner = LocalReviewAuthority(.standalone)
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(240)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let first = try await beginOwnedReview(owner, governor: governor)
+            await governor.noteAutomaticReviewSubmitted(first)
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 75))
+            await governor.noteDurableReviewCommitted(first)
+            owner.finish(first)
+            _ = await governor.finishAutomaticReview(first)
+
+            clock.advance(delay)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 75 + delay))
+            if delay == 15 {
+                try await assertOwnedReviewBlocked(LocalReviewAuthority(.standalone), governor: governor,
+                                                   "A replacement owner cannot use the follow-up")
+                try await assertOwnedReviewBlocked(LocalReviewAuthority(.recoveryOnly), governor: governor,
+                                                   "A paired review cannot use the follow-up")
+                unplugged.advance(1)
+                try await assertOwnedReviewBlocked(owner, governor: governor, "The follow-up requires mains power")
+                unplugged.advance(-1)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 59))
+                try await assertOwnedReviewBlocked(owner, governor: governor, "The follow-up requires sixty seconds idle")
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 90, app: 20))
+                try await assertOwnedReviewBlocked(owner, governor: governor, "The follow-up requires available CPU headroom")
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 90))
+                let followUp = try await beginOwnedReview(owner, governor: governor)
+                clock.advance(29)
+                XCTAssertFalse(followUp.cancellation.isCancelled)
+                clock.advance(1)
+                XCTAssertTrue(followUp.cancellation.isCancelled, "The original window ends at exactly 300 seconds")
+                owner.finish(followUp)
+                _ = await governor.finishAutomaticReview(followUp)
+            } else {
+                try await assertOwnedReviewBlocked(owner, governor: governor, "The original window has only 29 seconds left")
+                clock.advance(29)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 120))
+                let ordinary = try await beginOwnedReview(owner, governor: governor)
+                clock.advance(15)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 135))
+                XCTAssertTrue(ordinary.cancellation.isCancelled, "Ordinary short turns return after the window")
+                owner.finish(ordinary)
+                _ = await governor.finishAutomaticReview(ordinary)
+            }
+            await governor.close()
+        }
+    }
+
+    func testUnqualifiedRecoveryCannotEarnAFollowUp() async throws {
+        enum Outcome: CaseIterable { case tooShort, tooLong, notSubmitted, notCommitted, sleep, firstPass }
+        for outcome in Outcome.allCases {
+            let clock = QuietGrantClock(), sleep = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                monotonicNow: { clock.now }, reviewSampleTime: { clock.now + sleep.now }, reviewOnMains: { true })
+            let owner = LocalReviewAuthority(.standalone)
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let first = try await beginOwnedReview(owner, governor: governor)
+            if outcome != .notSubmitted { await governor.noteAutomaticReviewSubmitted(first) }
+
+            let duration = outcome == .tooShort ? 14.0 : outcome == .tooLong ? 31.0 : 20.0
+            clock.advance(duration)
+            if outcome == .sleep { sleep.advance(1) }
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now + sleep.now, idle: 60 + duration))
+            var firstPass: Task<BackgroundProcessingPermit, Error>?
+            if outcome == .firstPass {
+                firstPass = Task { try await governor.acquire(.recentTranscription) }
+                try await waitForQueue(governor, count: 1)
+                XCTAssertTrue(first.cancellation.isCancelled)
+            }
+            if outcome != .notCommitted { await governor.noteDurableReviewCommitted(first) }
+            owner.finish(first)
+            _ = await governor.finishAutomaticReview(first)
+            if let firstPass { await governor.release(try await firstPass.value) }
+
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now + sleep.now, idle: 100))
+            try await assertOwnedReviewBlocked(owner, governor: governor, "\(outcome) must not earn a follow-up")
+            await governor.close()
+        }
+    }
+
+    private func beginOwnedReview(_ owner: LocalReviewAuthority, governor: BackgroundProcessingGovernor) async throws
+        -> BackgroundProcessingPermit {
+        let permit = try await sampleOwnedReviewAdmission(owner, governor: governor)
+        let admitted = try XCTUnwrap(permit)
+        XCTAssertTrue(owner.begin(admitted))
+        return admitted
+    }
+
+    private func assertOwnedReviewBlocked(_ owner: LocalReviewAuthority, governor: BackgroundProcessingGovernor,
+                                          _ message: String) async throws {
+        if let admitted = try await sampleOwnedReviewAdmission(owner, governor: governor) {
+            await governor.release(admitted)
+            XCTFail(message)
+        }
+    }
+
+    private func sampleOwnedReviewAdmission(_ owner: LocalReviewAuthority, governor: BackgroundProcessingGovernor) async throws
+        -> BackgroundProcessingPermit? {
+        let request = Task { try await owner.acquire(from: governor) }
+        for _ in 0..<100 {
+            let state = await governor.snapshot()
+            if state.activeKind == .localAudioRefinement { return try await request.value }
+            if state.waitingCount == 1 {
+                request.cancel()
+                do { return try await request.value } catch is CancellationError { return nil }
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        request.cancel()
+        XCTFail("Owned review was neither admitted nor queued")
+        do { return try await request.value } catch is CancellationError { return nil }
+    }
+
     private func deferSubmittedShortReviews(_ governor: BackgroundProcessingGovernor,
                                             clock: QuietGrantClock) async throws {
         _ = try await timeOutSubmittedShortReview(governor, clock: clock)

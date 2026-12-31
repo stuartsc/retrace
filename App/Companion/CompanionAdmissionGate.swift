@@ -71,7 +71,8 @@ final class LocalReviewAuthority: @unchecked Sendable {
         try Task.checkCancellation()
         let request = try lock.withLock {
             guard !retired, waiting == nil, active == nil else { throw CancellationError() }
-            let request = Task { try await governor.acquire(.localAudioRefinement) }
+            let standalone = route == .standalone ? admission : nil
+            let request = Task { try await governor.acquire(.localAudioRefinement, standalone: standalone) }
             waiting = request
             return request
         }

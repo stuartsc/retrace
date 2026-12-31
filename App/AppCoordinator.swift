@@ -1860,6 +1860,7 @@ public actor AppCoordinator {
                                 let submitted = dispatch == .submitted
                                 if submitted {
                                     await governor.noteAutomaticReviewSubmitted(permit)
+                                    if committed { await governor.noteDurableReviewCommitted(permit) }
                                 } else {
                                     await governor.noteAutomaticReviewLookup(permit, empty: empty)
                                 }
