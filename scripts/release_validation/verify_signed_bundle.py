@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.31.7"
+VERIFIED_TRANSCRIPTION_BUILD = "2612.31.8"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "47bd3f7f139b23dfbf8334dc0c9adabd50c5ebff200d6a214dc23f153c769e63"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "99b372ea386c01c5d99837bffc5409192455a992b0f76849a81e42656b4e92e7"
 VERIFIED_TRANSCRIPTION_SOURCES = {
     "App/AppCoordinator.swift",
     "App/AudioPrivacyManagedStores.swift",
@@ -704,6 +704,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "UI/Tests/LiveContextScrollInteractionTests.swift",
     "UI/Tests/LiveContextWorkspaceTests.swift",
     "UI/Tests/LiveConversationTests.swift",
+    "UI/Tests/LiveTranscriptPresentationProgressTests.swift",
     "UI/Tests/LiveTranscriptProjectionTests.swift",
     "UI/Tests/LiveTranscriptReadingViewTests.swift",
     "UI/Tests/ManualRefinementPresentationTests.swift",
