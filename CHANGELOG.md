@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 3 January 2027
 
+Refresh the selected Timeline recording after a transient database conflict while keeping stale words hidden.
+
 Verify saved drafts independently of the busy recording connection and check search during audio registration.
 
 Pace missed recordings while new speech continues. Recheck permissions before combining transcript endings and retain the reading position.
