@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 3 January 2027
 
+- A quiet recording that slipped through Live can get a background check after eight first readings. Current speech and the reserved turn for older work keep priority. Cancelling a check during model start leaves the turn available.
+
 - When a voice picks up near the end of a quiet stretch, Live keeps the start of the phrase with the next words. A momentary dip no longer cuts a rising word in two.
 - When exactly the same short draft grows into a longer reading, Conversation can show the expanded phrase once. Compare earlier draft keeps the original wording available. Each recording still has its own playback. The check requires the same source samples and compatible wording.
 
