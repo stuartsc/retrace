@@ -621,32 +621,51 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
 
     func testPendingNativeDraftTimeoutLeavesRecordingForCPUFallback() async throws {
         let cpuText = "CPU fallback recovered the retained recording."
+        let lateText = "Expirednative fixture words must remain unpublished."
         let cpu = NativeReuseCPU(text: cpuText), governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
         let expired = expectation(description: "Unfinished native response is released at its deadline")
-        let run = await start(cpu: cpu, governor: governor, provider: nil,
-                              draftProvider: { await probe.pending($0, onTermination: { expired.fulfill() }) })
+        let committed = expectation(description: "CPU fallback publishes the retained recording exactly once")
+        committed.assertForOverFulfill = true
+        let run = await start(cpu: cpu, governor: governor, provider: nil, draftProvider: { batch in
+            await probe.pending(batch) { elapsed in
+                XCTAssertGreaterThanOrEqual(elapsed, .seconds(4))
+                XCTAssertLessThan(elapsed, .seconds(5), "Allow one second for fixture setup and scheduling")
+                expired.fulfill()
+            }
+        }, onCommit: { receipt in
+            XCTAssertFalse(receipt.firstPassText.contains(lateText), "Expired native text cannot commit")
+            XCTAssertEqual(receipt.firstPassText, cpuText)
+            committed.fulfill()
+        })
         run.continuation.yield(sample())
         let pending = try await pendingDraft(from: probe, governor: governor)
         await fulfillment(of: [expired], timeout: 6)
-        XCTAssertGreaterThanOrEqual(pending.requestedAt.duration(to: .now), .seconds(3))
-        pending.assertTerminated()
+        // The cancellation callback can run before AsyncStream rejects new values.
+        // Offer a valid late draft here, then check stream closure after joining the worker.
+        _ = pending.send(lateText, fence: NativeMutationFence())
         let saved = try await queries.getContextEntry(id: pending.batch.rawBatchID)
         XCTAssertEqual(saved?.transcriptStatus, "pending")
         XCTAssertEqual(saved?.text, "")
         await assertNativeUsedNoCPU(cpu, governor)
 
         await governor.grantOne()
-        try await wait { try await self.queries.searchTranscriptions(query: "recovered").count == 1 }
+        // The test must not compete with admission by polling the writer.
+        await fulfillment(of: [committed], timeout: 5)
+        let savedHits = try await queries.searchTranscriptions(query: "recovered")
+        XCTAssertEqual(savedHits.count, 1)
         let calls = await cpu.calls
         XCTAssertGreaterThan(calls, 0)
         await stop(run)
+        pending.assertTerminated()
+        let lateHits = try await queries.searchTranscriptions(query: "Expirednative")
+        XCTAssertTrue(lateHits.isEmpty)
     }
 
     func testStoppingCancelsPendingNativeDraftAndLeavesOriginal() async throws {
         let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
         let released = expectation(description: "Stop releases the unfinished response")
         let run = await start(cpu: cpu, governor: governor, provider: nil,
-                              draftProvider: { await probe.pending($0, onTermination: { released.fulfill() }) })
+                              draftProvider: { await probe.pending($0) { _ in released.fulfill() } })
         run.continuation.yield(sample())
         let pending = try await pendingDraft(from: probe, governor: governor)
         await stop(run)
@@ -668,13 +687,12 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         let governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
         let lostClaim = expectation(description: "CPU claim releases the competing native response")
         let run = await start(cpu: cpu, governor: governor, provider: nil,
-                              draftProvider: { await probe.pending($0, onTermination: { lostClaim.fulfill() }) })
+                              draftProvider: { await probe.pending($0) { _ in lostClaim.fulfill() } })
         run.continuation.yield(sample())
         let pending = try await pendingDraft(from: probe, governor: governor)
         await governor.grantOne()
         try await wait { await cpu.calls == 1 }
         await fulfillment(of: [lostClaim], timeout: 1)
-        pending.assertTerminated()
         let duringCPU = try await queries.getContextEntry(id: pending.batch.rawBatchID)
         XCTAssertEqual(duringCPU?.transcriptStatus, "pending")
         XCTAssertEqual(duringCPU?.text, "")
@@ -682,6 +700,7 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         releaseCPU.continuation.finish()
         try await wait { try await self.queries.searchTranscriptions(query: "Fullpass").count == 1 }
         await stop(run)
+        pending.assertTerminated()
     }
 
     private func pendingDraft(from probe: NativePendingDraftProbe,
@@ -916,19 +935,22 @@ private actor NativePendingDraftProbe {
     struct Candidate: Sendable {
         let batch: NativeFirstPassBatch
         let continuation: AsyncStream<NativeFirstPassText>.Continuation
-        let requestedAt = ContinuousClock.now
 
-        func yield(_ text: String, fence: NativeMutationFence) {
+        func send(_ text: String, fence: NativeMutationFence) -> AsyncStream<NativeFirstPassText>.Continuation.YieldResult {
             let range = batch.range.source.startSample..<(batch.range.source.startSample + batch.frameCount)
             let draft = NativeFirstPassText(batch: batch, text: text, recognisedRanges: [range])
-            guard case .enqueued = continuation.yield(draft.admitted(by: fence)) else {
+            return continuation.yield(draft.admitted(by: fence))
+        }
+
+        func yield(_ text: String, fence: NativeMutationFence) {
+            guard case .enqueued = send(text, fence: fence) else {
                 XCTFail("The pending draft must still be accepted by the response stream")
                 return
             }
         }
 
         func assertTerminated(file: StaticString = #filePath, line: UInt = #line) {
-            guard case .terminated = continuation.yield(.init(batch: batch, text: "Closed stream fixture.")) else {
+            guard case .terminated = send("Closed stream fixture.", fence: NativeMutationFence()) else {
                 XCTFail("A discarded response cannot receive later values", file: file, line: line)
                 return
             }
@@ -937,9 +959,17 @@ private actor NativePendingDraftProbe {
 
     private(set) var candidate: Candidate?
 
-    func pending(_ batch: NativeFirstPassBatch, onTermination: (@Sendable () -> Void)? = nil) -> NativeDraftReply {
+    func pending(_ batch: NativeFirstPassBatch, onCancellation: (@Sendable (Duration) -> Void)? = nil) -> NativeDraftReply {
         let pair = AsyncStream<NativeFirstPassText>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        pair.continuation.onTermination = { _ in onTermination?() }
+        let requestedAt = ContinuousClock.now
+        pair.continuation.onTermination = { termination in
+            guard let onCancellation else { return }
+            guard case .cancelled = termination else {
+                XCTFail("The unfinished native response must be cancelled")
+                return
+            }
+            onCancellation(requestedAt.duration(to: .now))
+        }
         candidate = Candidate(batch: batch, continuation: pair.continuation)
         return .pending(pair.stream)
     }
