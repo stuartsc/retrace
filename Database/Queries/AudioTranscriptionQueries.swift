@@ -340,17 +340,38 @@ public actor AudioTranscriptionQueries {
         }
         let original = try RecoveryReviewSources.needsOriginalProof(db, id: batch.id, path: batch.audioPath)
         let registeredOriginal = verifiedExcerptMedia != nil && AudioRecoveryPath.isRecording(batch.audioPath)
-        if batch.windowedExcerpt != nil || batch.requiresVerifiedRecoveryMedia || batch.requiresVerifiedRecoveryPCM || original || registeredOriginal {
+        let needsRecoveryProof = batch.requiresVerifiedRecoveryMedia || batch.requiresVerifiedRecoveryPCM || original || registeredOriginal
+        let verifiesRegisteredAAC = excerpt == nil && batch.windowedExcerpt == nil && !needsRecoveryProof
+        // The native and queue paths both carry the registered media. A
+        // recogniser grant alone does not prove which recording it belongs to.
+        if verifiesRegisteredAAC, RegisteredAACPath.requiresManifest(batch.audioPath),
+           verifiedExcerptMedia == nil { return false }
+        if let selected = batch.selectedAACRecording, verifiedExcerptMedia?.selectedRecording != selected { return false }
+        if let media = verifiedExcerptMedia, let row = media.selectedRecording {
+            guard verifiesRegisteredAAC,
+                  let current = try readSelectedPendingRecording(row, storeID: media.manifest.nativeStoreID),
+                  current.id == batch.id, current.audioPath.utf8.elementsEqual(batch.audioPath.utf8),
+                  current.source == batch.source, current.startTimeMilliseconds == batch.startTimeMilliseconds,
+                  current.endTimeMilliseconds == batch.endTimeMilliseconds, current.audioSize == batch.audioSize else { return false }
+        }
+        if batch.windowedExcerpt != nil || needsRecoveryProof {
             guard let media = verifiedExcerptMedia, media.rowID == batch.id,
                   media.manifest.relativePath.utf8.elementsEqual(batch.audioPath.utf8),
                   media.manifest.source == batch.source, try RecallSQL.nativeStore(db) == media.manifest.nativeStoreID,
                   media.isCurrent() else { return false }
-            if batch.requiresVerifiedRecoveryMedia || original || batch.requiresVerifiedRecoveryPCM || registeredOriginal {
+            if needsRecoveryProof {
                 // A draft or a revision of the same live excerpt already holds
                 // the capture owner's publication fence through COMMIT.
                 guard media.privacyFence != nil || excerpt != nil,
                       try recoveryManifestMatches(batch, manifest: media.manifest) else { return false }
             }
+        }
+        if verifiesRegisteredAAC, let media = verifiedExcerptMedia {
+            guard media.privacyFence != nil, media.rowID == batch.id, media.isCurrent(),
+                  try registeredPendingAACMatches(batch, manifest: media.manifest) else { return false }
+            do { try AudioPrivacySQL.requireAccessibleManifest(db, manifest: media.manifest) }
+            catch AudioPrivacyIntervalError.conflict { return false }
+            catch AudioPrivacyIntervalError.unavailable { return false }
         }
         do { try operation() } catch WindowedExcerptConflict.changedRow { return false }
         #if DEBUG
@@ -372,6 +393,44 @@ public actor AudioTranscriptionQueries {
             committed = try commit()
         }
         return committed
+    }
+
+    /// The sidecar registers native sample ranges. The verified decoder checks
+    /// the AAC container and byte count, while this writer checks the raw row's
+    /// saved size and the registered sample mapping before accepting the result.
+    private func registeredPendingAACMatches(_ batch: UntranscribedBatch, manifest: AudioMediaManifest) throws -> Bool {
+        guard batch.audioSize > 0,
+              Self.isCanonicalPendingAACPath(batch.audioPath, source: batch.source, start: batch.startTimeMilliseconds),
+              !manifest.hasRecoveryPCMOrigin, manifest.source == batch.source,
+              manifest.relativePath.utf8.elementsEqual(batch.audioPath.utf8),
+              try RecallSQL.nativeStore(db) == manifest.nativeStoreID,
+              manifest.sampleRate == 16_000, (1...1_920_000).contains(manifest.frameCount),
+              (1...256).contains(manifest.sourceRanges.count), (try? CompanionBounds.digest(manifest.sha256)) != nil,
+              try rawRecordingMatches(batch, predicate: "AND transcription_pass=1 AND batch_audio_path IS NULL")
+        else { return false }
+
+        var mappedEnd: Int64 = 0
+        for range in manifest.sourceRanges {
+            guard range.source.isValid, range.source.sampleRate == manifest.sampleRate,
+                  range.batchStartSample >= mappedEnd, range.batchStartSample < manifest.frameCount,
+                  range.source.sampleCount <= manifest.frameCount - range.batchStartSample else { return false }
+            mappedEnd = range.batchStartSample + range.source.sampleCount
+        }
+        // The packet table and native sample ranges establish duration.
+        // Wall time can jump between buffers. Check the stored timestamps
+        // against the selected row, never against an approximate clock origin.
+        return true
+    }
+
+    private static func isCanonicalPendingAACPath(_ path: String, source: AudioSource, start: Int64) -> Bool {
+        guard source.isNativeCaptureTrack, start > 0, path.utf8.count <= 2_048,
+              !path.utf8.contains(0), !path.contains("\\") else { return false }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0] == "audio", parts[1].utf8.count == 4,
+              parts[2].utf8.count == 2, parts[3].utf8.count == 2,
+              parts[1...3].allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return false }
+        let prefix = "batch_\(start)_\(source.rawValue)_"
+        return parts[4].hasPrefix(prefix) && parts[4].hasSuffix(".m4a") && parts[4].utf8.count > prefix.utf8.count + 4
     }
 
     package func pendingRecoveryMediaMatches(_ batch: UntranscribedBatch, manifest: AudioMediaManifest) throws -> Bool {
@@ -2404,6 +2463,30 @@ public actor AudioTranscriptionQueries {
     /// does not replace this identity. Callers compare the complete retained row.
     public func getRetainedFirstPassEntry(id: Int64) throws -> AudioTranscription? {
         try withContextReadBudget { try readContextEntry(id: id, latestOnly: false) }
+    }
+
+    /// An explicit action can target only the selected empty, native first-pass
+    /// recording while it still owns this canonical path.
+    package func selectedPendingRecording(_ row: AudioTranscription, storeID: UUID) throws -> UntranscribedBatch? {
+        try withContextReadBudget { try readSelectedPendingRecording(row, storeID: storeID) }
+    }
+
+    private func readSelectedPendingRecording(_ row: AudioTranscription, storeID: UUID) throws -> UntranscribedBatch? {
+        guard row.id > 0, row.transcriptionPass == 1, row.transcriptStatus == "pending", row.text.isEmpty,
+              row.batchAudioPath == nil, row.sessionID == nil, row.confidence == nil,
+              row.audioVariant == "raw", row.detectedLanguage == nil,
+              row.qualityFlags == nil || row.qualityFlags == AudioPreparationMetadata.lowEnergyPending,
+              let path = row.audioPath, try RecallSQL.nativeStore(db) == storeID else { return nil }
+        return try localWordingRow(id: row.id) { current, _ in
+            guard current.matches(row), let bytes = current.audioSize, bytes > 0,
+                  Self.isCanonicalPendingAACPath(path, source: row.source, start: current.start),
+                  try localWordingOwnsPath(path, rawID: row.id) else { return nil }
+            var batch = UntranscribedBatch(id: row.id, startTime: row.startTime, endTime: row.endTime,
+                source: row.source, audioPath: path, audioSize: bytes, startTimeMilliseconds: current.start,
+                endTimeMilliseconds: current.end)
+            batch.selectedAACRecording = row
+            return batch
+        }
     }
 
     /// Reopen a spelling-only revision as whole audio using its retained original.
@@ -5446,21 +5529,24 @@ public struct AudioTranscription: Sendable, Equatable {
 // MARK: - Untranscribed Batch Model
 
 public struct UntranscribedBatch: Sendable {
-    /// A full pass can supersede a saved excerpt only while its verified original
-    /// still owns the pathname. The final check runs inside the SQLite transaction.
+    /// A verified original may publish only while it still owns the pathname.
+    /// The final file check runs inside the SQLite transaction.
     public struct VerifiedMedia: Sendable {
         public let rowID: Int64
         public let manifest: AudioMediaManifest
         public let privacyFence: NativeMutationFence?
+        package let selectedRecording: AudioTranscription?
         public let isCurrent: @Sendable () -> Bool
         public init(rowID: Int64, manifest: AudioMediaManifest, privacyFence: NativeMutationFence? = nil,
-                    isCurrent: @escaping @Sendable () -> Bool) {
+                    selectedRecording: AudioTranscription? = nil, isCurrent: @escaping @Sendable () -> Bool) {
             self.rowID = rowID
             self.manifest = manifest
             self.privacyFence = privacyFence
+            self.selectedRecording = selectedRecording
             self.isCurrent = isCurrent
         }
     }
+    fileprivate var selectedAACRecording: AudioTranscription?
     public let id: Int64
     public let startTime: Date
     public let endTime: Date

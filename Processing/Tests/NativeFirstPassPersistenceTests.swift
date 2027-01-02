@@ -287,12 +287,10 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         XCTAssertEqual(changedBytes.last, 0)
         let originalBytes = Data(changedBytes.dropLast())
         XCTAssertEqual(NativeReuseMedia.digest(originalBytes), proof.encodedSHA256)
-        let recoveryPCM = AudioRecoveryPath.isRecording(proof.relativePath)
-        if recoveryPCM {
-            // The verified WAVE reader also rejects changed bytes. Restore the
-            // exact recording only after the native draft was rejected.
-            try originalBytes.write(to: url, options: .atomic)
-        }
+        // The CPU reader now verifies AAC as well as recovery PCM. A changed
+        // file is never a sound basis for replacement words. Restore the exact
+        // original only after the native result was demonstrably rejected.
+        try originalBytes.write(to: url, options: .atomic)
         await governor.grantOne()
         try await wait {
             let rows = try? await self.queries.getContextBatchEntries(batchAudioPath: proof.relativePath)
@@ -314,8 +312,7 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         let untrusted = try await queries.searchTranscriptions(query: "Untrusted")
         XCTAssertTrue(untrusted.isEmpty)
 
-        let expectedBytes = recoveryPCM ? originalBytes : changedBytes
-        XCTAssertEqual(try Data(contentsOf: url), expectedBytes)
+        XCTAssertEqual(try Data(contentsOf: url), originalBytes)
         XCTAssertEqual(try AudioFileDecoder.decodeToPCM(fileURL: url).data.count, Int(proof.frameCount) * 2)
     }
 

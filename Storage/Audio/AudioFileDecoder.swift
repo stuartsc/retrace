@@ -18,6 +18,13 @@ public enum AudioFileDecoder {
         return .init(data: pcm, sampleRate: 16_000, duration: Double(expectedFrames) / 16_000)
     }
 
+    /// A raw AAC recording needs the capture packet table, including valid frames
+    /// after priming and remainder. A playback-compatible replacement is not enough.
+    package static func decodeOriginalAAC(_ bytes: Data, expectedFrames: Int64) throws -> DecodedAudio {
+        let pcm = try ExactAudioDecoder.decodeRegisteredAAC(bytes, expectedFrames: expectedFrames)
+        return .init(data: pcm, sampleRate: 16_000, duration: Double(expectedFrames) / 16_000)
+    }
+
     /// Decode a registered privacy replacement without admitting a different codec.
     package static func decodeVerifiedALAC(_ bytes: Data, expectedFrames: Int64) throws -> DecodedAudio {
         let pcm = try ExactAudioDecoder.decodeRegisteredALAC(bytes, expectedFrames: expectedFrames)

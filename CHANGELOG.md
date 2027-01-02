@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Check registered audio before recognition and again when saving text. If a recording changes or restarts before registration finishes, keep it waiting for its own audio. Preserve valid recordings through clock changes.
+
 - If the database silently skips a transcript sentence or status change, keep the original recording queued for a retry. Report a successful transcription only after every write succeeds.
 
 - Open Audio Recordings at the selected time, including when several recordings overlap. Use **Jump to selected time** to get back after scrolling. Show a gap if the loaded recordings do not cover the selection.

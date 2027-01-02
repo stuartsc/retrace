@@ -1,5 +1,14 @@
 import Foundation
 
+/// A path marked by the capture writer must have a catalogue receipt even if
+/// the first query races registration or the app restarts. The suffix conveys
+/// that requirement only. It never verifies a file or grants access.
+package enum RegisteredAACPath {
+    package static let suffix = "_bound1.m4a"
+
+    package static func requiresManifest(_ path: String) -> Bool { path.hasSuffix(suffix) }
+}
+
 /// Only native batches created when the AAC encoder is unavailable are eligible.
 /// This is a name check, never a substitute for the media digest or frame count.
 public enum AudioRecoveryPath {

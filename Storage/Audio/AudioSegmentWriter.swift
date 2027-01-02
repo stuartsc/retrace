@@ -217,7 +217,7 @@ public actor AudioSegmentWriter {
     /// Metadata is only built if the native AAC encoder refuses this format.
     public func writeRecording(
         audioData: Data, sampleRate: Int, channels: Int, timestamp: Date,
-        source: AudioSource, makeIntent: RecoveryBuilder?
+        source: AudioSource, requiresAACRegistration: Bool = false, makeIntent: RecoveryBuilder?
     ) async throws -> (filePath: String, fileSize: Int64, recovery: RecoveryRecording?) {
 
         guard !audioData.isEmpty else {
@@ -239,7 +239,8 @@ public actor AudioSegmentWriter {
         let timestampMs = Int(timestamp.timeIntervalSince1970 * 1000)
         let hash = String(audioData.hashValue.magnitude & 0xFFFF, radix: 16, uppercase: true)
         let uuid = UUID().uuidString.prefix(8)
-        let filename = "batch_\(timestampMs)_\(source.rawValue)_\(hash)_\(uuid).m4a"
+        let suffix = requiresAACRegistration ? RegisteredAACPath.suffix : ".m4a"
+        let filename = "batch_\(timestampMs)_\(source.rawValue)_\(hash)_\(uuid)\(suffix)"
         let outputURL = outputDir.appendingPathComponent(filename)
 
         guard !FileManager.default.fileExists(atPath: outputURL.path) else {

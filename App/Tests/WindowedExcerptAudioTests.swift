@@ -369,6 +369,50 @@ final class WindowedExcerptAudioTests: XCTestCase {
         }
     }
 
+    func testRawAACWaitsForRegistrationAcrossRestartThenSavesTheExactRecording() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try await Store(root)
+        let picked = try await first.write(source: .microphone, expectsManifest: true)
+        guard !AudioRecoveryPath.isRecording(picked.receipt.relativePath) else {
+            try await first.close()
+            throw XCTSkip("AAC encoding unavailable. Recovery PCM has a separate durable journal.")
+        }
+        XCTAssertTrue(RegisteredAACPath.requiresManifest(picked.receipt.relativePath))
+        try await first.queries.updateBatchOutcome(id: picked.selection.rowID, text: "", transcriptStatus: "pending",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: nil)
+        let before = try await first.queries.getContextEntry(id: picked.selection.rowID)
+        try await first.close()
+
+        let store = try await Store(root)
+        let model = QualityFixtureModel(response: .timed) {}
+        let manager = AudioBackfillManager(transcriptionService: model, transcriptionQueries: store.queries,
+            audioWriter: AudioSegmentWriter(storageRoot: root), storageRoot: root,
+            windowedQualityReader: store.registeredQualityReader())
+        _ = await manager.processRecentSpeechBatches()
+        let stillWaiting = try await store.queries.getContextEntry(id: picked.selection.rowID)
+        let earlyInputs = await model.inputs
+        XCTAssertEqual(stillWaiting, before)
+        XCTAssertTrue(earlyInputs.isEmpty)
+
+        try await store.media.registerAuthoredBatch(picked.receipt)
+        let second = await manager.processRecentSpeechBatches()
+        let registeredInputs = await model.inputs
+        XCTAssertEqual(second.processedCount, 1)
+        XCTAssertEqual(registeredInputs.count, 1)
+        let saved = try await store.queries.searchTranscriptions(query: "approved")
+        XCTAssertEqual(saved.map(\.batchAudioPath), [picked.receipt.relativePath])
+        try await store.close()
+    }
+
+    func testRawFirstPassReadsOnlyTheRegisteredAACAndKeepsFailedReadsPending() async throws {
+        for route in Route.allCases {
+            for change in [Change.none, .beforeRead, .duringInference, .atCommit, .blankAtCommit, .hold] {
+                try await quality(route, change: change, raw: true)
+            }
+        }
+    }
+
     func testNeitherQualityRoutePublishesAfterReplacementDeletionPrivacyOrStop() async throws {
         for route in Route.allCases {
             for change in [Change.duringInference, .atCommit, .blankAtCommit, .deletion, .hold, .stop] {
@@ -2870,13 +2914,17 @@ final class WindowedExcerptAudioTests: XCTestCase {
     }
     #endif
 
-    private func quality(_ route: Route, change: Change) async throws {
+    private func quality(_ route: Route, change: Change, raw: Bool = false) async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let original = try await Store(root)
         let picked = try await original.write(source: .microphone, frequency: 440)
         let other = try await original.write(source: .microphone, frequency: 880)
         try await original.media.registerAuthoredBatch(picked.receipt)
+        if raw {
+            try await original.queries.updateBatchOutcome(id: picked.selection.rowID, text: "", transcriptStatus: "pending",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: nil)
+        }
         _ = try await original.queries.deleteTranscription(id: other.selection.rowID)
         let before = try Data(contentsOf: picked.receipt.fileURL)
         let different = try Data(contentsOf: other.receipt.fileURL)
@@ -2890,7 +2938,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let started = change == .beforeRead ? nil : expectation(description: "First verified model input")
         let gate = QualityFixtureGate()
         let model = QualityFixtureModel(text: change == .blankAtCommit ? "" : "We confirm the approved delivery for tomorrow.") {
-            started?.fulfill()
+            guard let started else { return }
+            started.fulfill()
             await gate.wait()
         }
         let completed = expectation(description: "One bounded quality attempt completed")
@@ -2954,11 +3003,12 @@ final class WindowedExcerptAudioTests: XCTestCase {
             _ = try await store.database.cancelAudioPrivacyHold(id: holdID)
             let restored = try await store.queries.getContextEntry(id: picked.selection.rowID)
             let publishedWhileHeld = try await store.queries.searchTranscriptions(query: "confirm")
-            XCTAssertEqual(restored?.text, "the approved delivery for tomorrow")
+            XCTAssertEqual(restored?.text, raw ? "" : Self.deliveryDraft)
             XCTAssertTrue(publishedWhileHeld.isEmpty)
         default:
-            XCTAssertEqual(current?.text, "the approved delivery for tomorrow")
-            XCTAssertEqual(current?.qualityFlags, AudioPreparationMetadata.windowedExcerpt)
+            XCTAssertEqual(current?.text, raw ? "" : Self.deliveryDraft)
+            XCTAssertEqual(current?.transcriptStatus, "pending")
+            XCTAssertEqual(current?.qualityFlags, raw ? nil : AudioPreparationMetadata.windowedExcerpt)
             XCTAssertTrue(full.isEmpty)
         }
         try await store.close()
@@ -3060,7 +3110,8 @@ final class WindowedExcerptAudioTests: XCTestCase {
                    draft: String = "the approved delivery for tomorrow",
                    liveFragments: [(samples: Range<Int64>, text: String)]? = nil, frameCount: Int64 = 32_000,
                    startSample: Int64 = 0, preview: WindowedRecordingExcerpts? = nil,
-                   lane: NativeMutationFence = NativeMutationFence(), fixturePCM: Data? = nil) async throws
+                   lane: NativeMutationFence = NativeMutationFence(), fixturePCM: Data? = nil,
+                   expectsManifest: Bool = false) async throws
             -> (selection: WindowedExcerptAudioSelection, receipt: PersistedAudioBatchReceipt) {
             let sampleRange = startSample..<(startSample + frameCount)
             let start = origin.addingTimeInterval(Double(startSample) / 16_000)
@@ -3072,8 +3123,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 let samples: [Int16] = sampleRange.map { Int16(8_000 * sin(Double($0) * 2 * .pi * frequency / 16_000)) }
                 pcm = samples.withUnsafeBytes { Data($0) }
             }
-            let encoded = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(
-                audioData: pcm, timestamp: start, source: source)
+            let encoded = try await AudioSegmentWriter(storageRoot: root).writeRecording(
+                audioData: pcm, sampleRate: 16_000, channels: 1, timestamp: start, source: source,
+                requiresAACRegistration: expectsManifest, makeIntent: nil)
             let url = root.appendingPathComponent(encoded.filePath)
             var bytes = try Data(contentsOf: url)
             if encoded.filePath.hasSuffix(".m4a") {
@@ -3150,7 +3202,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
             let privacy = AudioPrivacyOutput()
             let checkedMedia = checkedReader(privacy)
             return WindowedExcerptQualityReader(agreement: privacy.readingAgreement,
-                privacyPermit: { try privacy.permit() }) { batch in
+                privacyPermit: { try privacy.permit() }, registeredOriginal: { path in
+                    try await markers.audioManifest(relativePath: path, recordMetrics: false) != nil
+                }) { batch in
                 try await WindowedExcerptAudio.readRegistered(batch, storeID: storeID, queries: queries,
                     markers: markers, media: checkedMedia)
             }
