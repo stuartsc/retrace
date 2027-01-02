@@ -405,3 +405,34 @@ python_path=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3
 Omit `--check-only` to run the full headless suite and a separate clean optimised build, then stage the signed candidate in a new private directory. The helper checks the source, the installed app and its matching Developer ID, the pinned preview model, storage headroom and the existing Sparkle archive. Supply `--sparkle-archive` with an absolute path if the pinned archive is outside the usual SwiftPM cache. Logs and receipts stay outside the worktree. Preserve a failed run for diagnosis and use a fresh workspace for the retry.
 
 Staging leaves the recorder running. Independently verify the signed package and receipt before pinning them for the installer. Require the private rollback rehearsal and a fresh recording check before declaring an installation successful. No staging or signing check proves installed accuracy or acceptable CPU.
+
+### First words in the native Conversation view
+
+For a separate headless run, use a debug build with the pinned Tiny model
+and both authored WAV files above. The hidden test refuses to acknowledge
+a screen draw. It checks the actual first nonempty native text fields
+intersecting the visible part of the transcript inside the hidden window.
+
+```sh
+umask 077
+export RETRACE_TEST_DISABLE_FILE_LOGGING=1 RETRACE_TEST_NONINTERACTIVE=1
+export RETRACE_TEST_NATIVE_PACED_DRAFT=1
+export RETRACE_SUSTAINED_PREVIEW_MODEL="$PINNED_TINY"
+export RETRACE_SUSTAINED_PREVIEW_FIXTURES="$AUTHORED_WAV_DIR"
+for mode in cold warm; do
+  RETRACE_PACED_DRAFT_MODE="$mode" swift test --filter \
+    LiveDraftPresentationLatencyTests/testPacedPCMFirstWordsMountOnBothTracksWithPendingBacklog
+done
+```
+
+The quality-model preflight must fail with a missing model. The test plays
+the two authored tracks in real time through the shared fallback recogniser,
+queries the actual pending selector 20 times during each feed and checks that
+all 500 private pending rows survive. One process per trial. Warm runs first
+decode the pinned readiness clip. Collect stdout separately from XCTest
+stderr, require a passing test and keep failures. Each `PACED_DRAFT` row
+reports time since the start of the WAV including leading quiet. Polling
+the view every 10 ms can miss a transient change. Count wrong openings and
+misses separately. Do not use a hidden-window measurement as screen latency
+or as evidence of an active remote worker outage, acoustic performance or a
+particular GPU backend.
