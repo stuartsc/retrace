@@ -7,6 +7,23 @@ import Shared
 @testable import Processing
 
 final class NativeDraftProofReceiptTests: XCTestCase {
+    func testVerifiedReadFailureDoesNotMisreportContentionAsBadAudio() {
+        let cases: [(any Error, NativeDraftReceipt.Save)] = [
+            (CancellationError(), .cancelled),
+            (AudioContextReadError.connectionBusy, .readerBusy),
+            (AudioContextReadError.budgetExceeded, .readBudget),
+            (AudioContextReadError.closed, .readerMissing),
+            (AudioPrivacyIntervalError.unavailable, .privacyCheck),
+            (AudioPrivacyIntervalError.conflict, .privacyCheck),
+            (PendingAudioCompletionError.staleRow, .staleRow),
+            (ExactAudioDecodeError.invalidInput, .decodeFailed),
+            (AudioContextReadError.invalidContinuation, .verificationFailed),
+        ]
+        for (error, expected) in cases {
+            XCTAssertEqual(AudioProcessingManager.nativeReadFailure(error), expected)
+        }
+    }
+
     func testCheckedProofDistinguishesAbsentSplitAndIncompleteSampleMapping() {
         let origin = Date(timeIntervalSince1970: 1_700_000_000)
         let first = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),

@@ -904,6 +904,7 @@ NATIVE_DRAFT_OUTCOMES = {
     b"queue": {b"full"},
     b"save": {
         b"windowed", b"proof_expired", b"media_changed", b"reader_missing", b"decode_failed",
+        b"reader_busy", b"read_budget", b"privacy_check", b"verification_failed",
         b"provider_failed", b"no_result", b"empty", b"invalid", b"stale_row", b"cancelled",
         b"write_failed", b"committed",
     },

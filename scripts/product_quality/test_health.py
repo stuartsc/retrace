@@ -1370,6 +1370,7 @@ class HealthTests(unittest.TestCase):
                        "request_failed input_timeout ack_timeout interval_gap unsliceable empty covered"),
             "queue": "full",
             "save": ("windowed proof_expired media_changed reader_missing decode_failed provider_failed "
+                     "reader_busy read_budget privacy_check verification_failed "
                      "no_result empty invalid stale_row cancelled write_failed committed"),
             "analyser": "finalise_failed",
         }
