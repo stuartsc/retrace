@@ -351,11 +351,17 @@ final class WindowedExcerptAudioTests: XCTestCase {
             // media itself is still sound. The earlier approval is stale.
             XCTAssertTrue(verified.media.isCurrent())
             XCTAssertFalse(before.isCurrent())
-            let stale = try await store.queries.completePendingRawBatch(batch, with: [(
-                nil, candidate, batch.startTime, batch.endTime, batch.source, nil, [],
-                batch.audioPath, 1, batch.audioPath, "transcribed", "en", "raw", nil
-            )], verifiedExcerptMedia: before)
-            XCTAssertFalse(stale)
+            do {
+                try await edges.complete(batch, with: [(
+                    nil, candidate, batch.startTime, batch.endTime, batch.source, nil, [],
+                    batch.audioPath, 1, batch.audioPath, "transcribed", "en", "raw", nil
+                )], media: verified.media, queries: store.queries)
+                XCTFail("A stale overlap snapshot must not commit")
+            } catch is CancellationError {
+                // The automatic worker reschedules cancellations without
+                // counting them as a failed attempt against this recording.
+                XCTAssertFalse(Task.isCancelled)
+            }
         }
 
         let pendingTarget = try await store.queries.getContextEntry(id: target.rawBatchID)

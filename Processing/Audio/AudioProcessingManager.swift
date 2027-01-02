@@ -165,6 +165,20 @@ struct FirstPassOverlap: Equatable, Sendable {
         shared = queries.neighbouringSpeech(for: batch)
     }
 
+    func complete(_ batch: UntranscribedBatch, with sentences: [AudioTranscriptionQueries.TranscriptionBatchRecord],
+                  media: UntranscribedBatch.VerifiedMedia?, queries: AudioTranscriptionQueries) async throws {
+        let proof = rechecking(media, for: batch, queries: queries)
+        guard try await queries.completePendingRawBatch(batch, with: sentences,
+            cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: proof) else {
+            // Selection lost a race with another caption. The row and the
+            // original recording are still available. Reselect normally,
+            // without spending a repair retry or delaying this file.
+            if batch.windowedExcerpt != nil, let media, media.isCurrent(),
+               self != FirstPassOverlap(batch, queries: queries) { throw CancellationError() }
+            throw PendingAudioCompletionError.staleRow
+        }
+    }
+
     func rechecking(_ media: UntranscribedBatch.VerifiedMedia?, for batch: UntranscribedBatch,
                     queries: AudioTranscriptionQueries) -> UntranscribedBatch.VerifiedMedia? {
         guard let media, batch.windowedExcerpt != nil else { return media }
@@ -179,7 +193,8 @@ extension AudioTranscriptionDecision {
     func rejectedFirstPassRevision(of batch: UntranscribedBatch, candidate: String,
                                    confidence: Double?, hasSavedTiming: Bool,
                                    queries: AudioTranscriptionQueries,
-                                   overlap: FirstPassOverlap? = nil) -> TranscriptRevisionQuality? {
+                                   overlap: FirstPassOverlap? = nil,
+                                   publishedWords: [TranscriptionWord]? = nil) -> TranscriptRevisionQuality? {
         let earlier = batch.windowedExcerpt?.text ?? batch.retainedFirstPass?.text ?? ""
         let saved = earlier.trimmingCharacters(in: .whitespacesAndNewlines)
         // First observations have no reference. Record the model signal, never
@@ -217,8 +232,16 @@ extension AudioTranscriptionDecision {
             Log.info("[AudioRevision] \(hold.diagnostic)", category: .processing)
             return hold
         }
+        let placement: DetailedTranscriptionResult
+        if hasCompleteTiming, let publishedWords {
+            // A verified prefix may have been removed before segmentation.
+            // Never compare the trimmed sentence against the untrimmed times.
+            placement = .init(text: candidate, words: publishedWords, wordTimingCoverage: .complete)
+        } else {
+            placement = transcription
+        }
         let checked = review.checkingSharedAudio(published.shared,
-            stage: .firstPass, saved: saved, candidate: candidate, reading: transcription, timed: hasCompleteTiming)
+            stage: .firstPass, saved: saved, candidate: candidate, reading: placement, timed: hasCompleteTiming)
         Log.info("[AudioRevision] " + checked.diagnostic, category: .processing)
         return checked.accept ? nil : checked
     }
@@ -1992,10 +2015,12 @@ public actor AudioProcessingManager {
                 transcriptionQueries.map { FirstPassOverlap(pending, queries: $0) }
             }
             func preserveDraftIfNeeded(_ candidate: String, confidence: Double? = nil,
-                                       hasSavedTiming: Bool = false, allowDirectReview: Bool = false) async throws -> Bool {
+                                       hasSavedTiming: Bool = false, allowDirectReview: Bool = false,
+                                       publishedWords: [TranscriptionWord]? = nil) async throws -> Bool {
                 guard let pending = persistedBatch.pendingRecord, let queries = transcriptionQueries,
                       let rejection = decision.rejectedFirstPassRevision(of: pending, candidate: candidate,
-                         confidence: confidence, hasSavedTiming: hasSavedTiming, queries: queries, overlap: overlap) else {
+                         confidence: confidence, hasSavedTiming: hasSavedTiming, queries: queries,
+                         overlap: overlap, publishedWords: publishedWords) else {
                     return false
                 }
                 if allowDirectReview, governor != nil, decision.attempts == 1,
@@ -2130,7 +2155,8 @@ public actor AudioProcessingManager {
 
             if try await preserveDraftIfNeeded(sentences.map(\.text).joined(separator: " "),
                 confidence: firstPassRevisionConfidence(sentences),
-                hasSavedTiming: sentences.allSatisfy { !$0.words.isEmpty }, allowDirectReview: true) { return }
+                hasSavedTiming: sentences.allSatisfy { !$0.words.isEmpty }, allowDirectReview: true,
+                publishedWords: mergedWords.count < transcription.words.count ? sentences.flatMap(\.words) : nil) { return }
 
             // Step 3: Save to database
             guard let queries = transcriptionQueries else {
@@ -2196,12 +2222,9 @@ public actor AudioProcessingManager {
 
             try BackgroundProcessingContext.checkCancellation()
             if let pending = persistedBatch.pendingRecord {
-                guard try await queries.completePendingRawBatch(pending, with: transcriptionsBatch,
-                    cancellation: BackgroundProcessingContext.permit?.cancellation,
-                    verifiedExcerptMedia: overlap?.rechecking(persistedBatch.verifiedQualityMedia, for: pending,
-                                                               queries: queries) ?? persistedBatch.verifiedQualityMedia) else {
-                    throw PendingAudioCompletionError.staleRow
-                }
+                let approved = overlap ?? FirstPassOverlap(pending, queries: queries)
+                try await approved.complete(pending, with: transcriptionsBatch,
+                    media: persistedBatch.verifiedQualityMedia, queries: queries)
             } else {
                 _ = try await queries.insertTranscriptionsBatch(transcriptionsBatch)
             }
