@@ -6,6 +6,10 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Recover a newly recorded AAC file after an interrupted save. Journal its exact sample identity and digest before writing the single audio copy. Recheck the complete recording before releasing any recovered text. A failed final sync can no longer create a second copy of the words through the fallback.
+- Keep verified audio remaining after a partial erasure available to local transcription. Check the current media generation again at publication, and keep the recording clock available when the Pause & review control is hidden.
+- Stop a scheduled slow review from updating a transcript after its minute has expired, even if the Mac sleeps or a load check arrives late. A fresh recording can use the slot once the earlier work has stopped.
+
 - Keep the next healthy recording moving while a missing or changed file awaits a retry, even if macOS delays processing. Repeatedly unavailable recordings wait progressively longer, up to two minutes. Restoring the exact original lets processing resume.
 
 - In Timeline, choose **Transcribe** on a waiting recording at the playhead. Cancel it without affecting recording. Changing the selected moment or closing Timeline cancels the request. If saved words still need another pass, Timeline says so.
