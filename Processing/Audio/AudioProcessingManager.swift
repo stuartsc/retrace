@@ -430,6 +430,10 @@ public actor AudioProcessingManager {
     /// Attempt budget survives quiet-time revocation for this manager's lifetime. Durable
     /// rows remain the queue; a new process starts by giving current recordings a turn.
     private var consecutiveRecentAutomaticAttempts = 0
+    // A quiet hint can be wrong. Give a missed recent voice a paced
+    // opportunity without taking an oldest turn or a fresh-speech permit.
+    private static let quietCheckSpacing = 8
+    private var firstPassAttemptsSinceQuietCheck = 0
     private var preferSpeechOnOldestTurn = true
     // Three fresh turns, then a backlog turn. Half of backlog turns take
     // the oldest row including quiet recordings. Divide only the other half
@@ -1450,7 +1454,9 @@ public actor AudioProcessingManager {
             let generation = pendingGeneration
             let preferRecent = consecutiveRecentAutomaticAttempts < 3
             let preferSpeech = preferRecent || preferSpeechOnOldestTurn
-            let backlogOrder = Self.speechBacklogOrders[speechBacklogIndex]
+            let backlogOrder: AudioTranscriptionQueries.BacklogSpeechOrder =
+                preferRecent && firstPassAttemptsSinceQuietCheck >= Self.quietCheckSpacing
+                ? .recentQuietCheck : Self.speechBacklogOrders[speechBacklogIndex]
             var fresh: UntranscribedBatch?
             var kind: BackgroundProcessingKind
             var recentRepair = false
@@ -1552,6 +1558,11 @@ public actor AudioProcessingManager {
             // Keep the chosen identity with this permit request and revalidate
             // it against current privacy, media and priority before inference.
             let reserved = !preferRecent && kind.isPacedTranscription && !recentRepair ? fresh : nil
+            // A quiet arrival alone must not replace the quiet recording we
+            // picked before a long wait. Unlike a reserved oldest turn, this
+            // normal turn still yields to live speech and priority changes.
+            let quietRequest = preferRecent && kind == .overdueTranscription &&
+                fresh?.hasSpeechPriority == false ? fresh : nil
             if protectRepair {
                 savedArrivalPolicy = .keepReservation
             } else if recentRepair, let fresh, Self.hasSpokenDraft(fresh) {
@@ -1626,9 +1637,17 @@ public actor AudioProcessingManager {
                                 selection = .firstPass(preferRecent: preferRecent, excluding: deferred,
                                     preferSpeech: preferSpeech, order: backlogOrder)
                             }
-                            let selected = try await queueReader.selectPendingAudio(selection)
+                            var selected = try await queueReader.selectPendingAudio(selection)
+                            var expected = reserved
+                            if let quietRequest, let latest = selected, !latest.hasSpeechPriority {
+                                expected = quietRequest
+                                if latest.id != quietRequest.id {
+                                    selected = try await queueReader.selectPendingAudio(
+                                        .reservedFirstPass(id: quietRequest.id, excluding: deferred))
+                                }
+                            }
                             guard let firstPass = selected else { return false }
-                            if let reserved {
+                            if let reserved = expected {
                                 guard firstPass.id == reserved.id,
                                       firstPass.source == reserved.source,
                                       firstPass.startTimeMilliseconds == reserved.startTimeMilliseconds,
@@ -1982,6 +2001,16 @@ public actor AudioProcessingManager {
                 compareEnhancedSilence: persistedBatch.pendingRecord?.windowedExcerpt?.rawAttempted == true
             )
             try BackgroundProcessingContext.checkCancellation()
+            // Charge this opportunity only after the model actually answers.
+            // Decode errors, native reuse, failed startup and withdrawn permits
+            // leave it due. An old quiet row cannot use the recent check.
+            if let row = persistedBatch.pendingRecord, row.id == activePendingRowID {
+                if !row.hasSpeechPriority, (0...900).contains(Date().timeIntervalSince(row.startTime)) {
+                    firstPassAttemptsSinceQuietCheck = 0
+                } else {
+                    firstPassAttemptsSinceQuietCheck = min(Self.quietCheckSpacing, firstPassAttemptsSinceQuietCheck + 1)
+                }
+            }
             let transcription = decision.transcription
             if awaitWindowedExcerpt != nil, let row = persistedBatch.pendingRecord {
                 // Join the current write first. A subsequent arrival waits

@@ -276,6 +276,76 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures WHERE transcript_status='pending'"), 1102)
     }
 
+    func testRecentQuietIsTheFallbackAfterSpeechChecksMiss() async throws {
+        let oldest = Schema.dateToTimestamp(now.addingTimeInterval(-90 * 86_400))
+        try exec("""
+            WITH RECURSIVE quiet(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM quiet WHERE i<11999)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(oldest)+i,\(oldest)+i+10,'microphone','audio/batch_ancient_'||i,'pending',
+                   '\(AudioPreparationMetadata.lowEnergyPending)' FROM quiet
+            """)
+        _ = try await seed(at: now.addingTimeInterval(-86_401), deferForLowEnergy: true)
+        let earlierQuiet = try await seed(at: now.addingTimeInterval(-10_800), deferForLowEnergy: true)
+        let newestQuiet = try await seed(at: now.addingTimeInterval(-30), deferForLowEnergy: true)
+        let missedSpeech = try await seed(at: now.addingTimeInterval(-90_000))
+        let fresh = try await queries.getFreshPendingBatch(now: now)
+        XCTAssertNil(fresh)
+        let missed = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+        XCTAssertEqual(missed?.id, missedSpeech)
+        try await queries.deleteTranscription(id: missedSpeech)
+
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+        let fallback = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        XCTAssertEqual(fallback?.id, newestQuiet)
+        XCTAssertEqual(fallback?.hasSpeechPriority, false)
+        XCTAssertLessThan(trace.entries.reduce(0) { $0 + $1.steps }, 40_000)
+        let plans = try trace.entries.filter { $0.sql.contains("audio_captures") }.flatMap { try plan($0.sql) }
+        XCTAssertFalse(plans.isEmpty)
+        XCTAssertFalse(plans.contains { $0.contains("TEMP B-TREE") || $0.contains("SCAN audio_captures") })
+
+        let unrestricted = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now)
+        XCTAssertEqual(unrestricted?.startTimeMilliseconds, oldest)
+        XCTAssertEqual(unrestricted?.hasSpeechPriority, false)
+        let noDayQuiet = try await queries.getFirstPassPendingBatch(now: now, excluding: [newestQuiet, earlierQuiet], preferSpeech: true)
+        XCTAssertEqual(noDayQuiet?.id, unrestricted?.id)
+        let daySpeech = try await seed(at: now.addingTimeInterval(-3_600))
+        let day = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true)
+        XCTAssertEqual(day?.id, daySpeech)
+    }
+
+    func testRecentQuietCheckKeepsSpeechWithinFifteenMinutesAheadOfQuiet() async throws {
+        let olderSpeech = try await seed(at: now.addingTimeInterval(-1_800))
+        let boundarySpeech = try await seed(at: now.addingTimeInterval(-900))
+        let recentSpeech = try await seed(at: now.addingTimeInterval(-300))
+        _ = try await seed(at: now.addingTimeInterval(-901), deferForLowEnergy: true)
+        let earlierQuiet = try await seed(at: now.addingTimeInterval(-150), deferForLowEnergy: true)
+        let latestQuiet = try await seed(at: now.addingTimeInterval(-30), deferForLowEnergy: true)
+        _ = try await seed(at: now.addingTimeInterval(1), deferForLowEnergy: true)
+
+        let recent = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true, order: .recentQuietCheck)
+        XCTAssertEqual(recent?.id, recentSpeech)
+        let boundary = try await queries.getFirstPassPendingBatch(now: now, excluding: [recentSpeech],
+            preferSpeech: true, order: .recentQuietCheck)
+        XCTAssertEqual(boundary?.id, boundarySpeech)
+
+        let excludingSpeech = [recentSpeech, boundarySpeech]
+        let ordinary = try await queries.getFirstPassPendingBatch(now: now, excluding: excludingSpeech, preferSpeech: true)
+        XCTAssertEqual(ordinary?.id, olderSpeech)
+        let quiet = try await queries.getFirstPassPendingBatch(now: now, excluding: excludingSpeech,
+            preferSpeech: true, order: .recentQuietCheck)
+        XCTAssertEqual(quiet?.id, latestQuiet)
+        XCTAssertEqual(quiet?.hasSpeechPriority, false)
+        let next = try await queries.getFirstPassPendingBatch(now: now, excluding: excludingSpeech + [latestQuiet],
+            preferSpeech: true, order: .recentQuietCheck)
+        XCTAssertEqual(next?.id, earlierQuiet)
+        let fallback = try await queries.getFirstPassPendingBatch(now: now, excluding: excludingSpeech + [latestQuiet, earlierQuiet],
+            preferSpeech: true, order: .recentQuietCheck)
+        XCTAssertEqual(fallback?.id, olderSpeech)
+    }
+
     func testNewerMissedSpeechIsReachableFromTheBackOfADeepQuietQueue() async throws {
         let old = Schema.dateToTimestamp(now.addingTimeInterval(-90 * 86_400))
         let newer = Schema.dateToTimestamp(now.addingTimeInterval(-26 * 3_600))
@@ -1381,9 +1451,11 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         }, Unmanaged.passUnretained(trace).toOpaque())
     }
 
-    private func seed(at date: Date, status: String = "pending", path: String? = nil) async throws -> Int64 {
+    private func seed(at date: Date, status: String = "pending", path: String? = nil,
+                      deferForLowEnergy: Bool = false) async throws -> Int64 {
         let id = try await queries.insertRawBatch(startTime: date, endTime: date.addingTimeInterval(10),
-            source: .microphone, audioPath: path ?? "audio/batch_\(UUID().uuidString).m4a", audioSize: 60_598)
+            source: .microphone, audioPath: path ?? "audio/batch_\(UUID().uuidString).m4a", audioSize: 60_598,
+            deferForLowEnergy: deferForLowEnergy)
         if status != "pending" {
             try await queries.updateBatchOutcome(id: id, text: "", transcriptStatus: status,
                 detectedLanguage: nil, audioVariant: "raw", qualityFlags: nil)

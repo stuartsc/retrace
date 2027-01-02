@@ -1408,6 +1408,124 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.id), [speech[6]], "The quiet row gets its turn after six newest and one oldest speech reads")
     }
 
+    func testRecentQuietGetsNinthStartWithoutTakingAReservedBacklogTurn() async throws {
+        let now = Date()
+        let quiet = try await seedQuiet(at: now.addingTimeInterval(-10 * 60))
+        let governor = FreshnessTestGovernor()
+        let service = FreshnessTestTranscriber()
+        let olderSpeech = try await reachQuietAdmission(now: now, quietIDs: [quiet], service: service, governor: governor)
+
+        let newerQuiet = try await seedQuiet(at: now.addingTimeInterval(-5 * 60))
+        await governor.grantOne()
+        await assertFirstPassRelease(9, starts: 9, service: service, governor: governor)
+        let pending = try await pendingIDs()
+        XCTAssertEqual(pending, olderSpeech.union([newerQuiet]),
+            "The ninth permit must run the quiet recording it requested while older speech is still pending")
+    }
+
+    func testQuietAdmissionCancelledDuringInitialisationRemainsOwed() async throws {
+        let now = Date()
+        let quiet = try await seedQuiet(at: now.addingTimeInterval(-10 * 60))
+        let nextQuiet = try await seedQuiet(at: now.addingTimeInterval(-12 * 60))
+        let governor = FreshnessTestGovernor()
+        let service = FreshnessTestTranscriber()
+        let olderSpeech = try await reachQuietAdmission(now: now, quietIDs: [quiet, nextQuiet],
+            service: service, governor: governor)
+
+        let queries = try XCTUnwrap(self.queries)
+        await service.setOnNextInitialization {
+            let removed = try await queries.deleteTranscription(id: quiet)
+            XCTAssertTrue(removed)
+            BackgroundProcessingContext.permit?.cancellation.cancel()
+        }
+        await governor.grantOne()
+        await assertFirstPassRelease(9, starts: 8, service: service, governor: governor)
+        let cancelled = await governor.lastReleasedCancellation
+        XCTAssertTrue(cancelled, "The revoked permit must exit before raw inference")
+        let beforeRetry = try await pendingIDs()
+        XCTAssertEqual(beforeRetry, olderSpeech.union([nextQuiet]))
+
+        await assertRequests(Array(repeating: .overdueTranscription, count: 10), from: governor)
+        await governor.grantOne()
+        await assertFirstPassRelease(10, starts: 9, service: service, governor: governor)
+        let pending = try await pendingIDs()
+        XCTAssertEqual(pending, olderSpeech,
+            "Cancellation before inference must leave the quiet turn owed to the next eligible recording")
+    }
+
+    func testRecentSpeechSavedDuringQuietAdmissionTakesPriority() async throws {
+        let now = Date()
+        let quiet = try await seedQuiet(at: now.addingTimeInterval(-10 * 60))
+        let governor = FreshnessTestGovernor()
+        let service = FreshnessTestTranscriber()
+        let olderSpeech = try await reachQuietAdmission(now: now, quietIDs: [quiet], service: service, governor: governor)
+
+        // Write directly to the queue without notifying the running capture stream.
+        let recentSpeech = try await seed(at: now.addingTimeInterval(-5 * 60))
+        await governor.grantOne()
+        await assertFirstPassRelease(9, starts: 8, service: service, governor: governor)
+        let beforeSpeech = try await pendingIDs()
+        XCTAssertEqual(beforeSpeech, olderSpeech.union([quiet, recentSpeech]))
+
+        let requests = Array(repeating: BackgroundProcessingKind.overdueTranscription, count: 9) + [.recentTranscription]
+        await assertRequests(requests, from: governor)
+        await governor.grantOne()
+        await assertFirstPassRelease(10, starts: 9, service: service, governor: governor)
+        let afterSpeech = try await pendingIDs()
+        XCTAssertEqual(afterSpeech, olderSpeech.union([quiet]), "Recent speech must overtake the proposed quiet turn")
+
+        await assertRequests(requests + [.overdueTranscription], from: governor)
+        await governor.grantOne()
+        await assertFirstPassRelease(11, starts: 10, service: service, governor: governor)
+        let pending = try await pendingIDs()
+        XCTAssertEqual(pending, olderSpeech, "The quiet turn remains due after serving recent speech")
+    }
+
+    private func reachQuietAdmission(now: Date, quietIDs: [Int64], service: FreshnessTestTranscriber,
+                                     governor: FreshnessTestGovernor) async throws -> Set<Int64> {
+        let ancientSpeech = try await seed(at: now.addingTimeInterval(-72 * 3_600))
+        var speech: [Int64] = []
+        for minutes in stride(from: 120, through: 600, by: 40) {
+            speech.append(try await seed(at: now.addingTimeInterval(-Double(minutes) * 60)))
+        }
+        _ = startAcknowledgedCapture(service: service, governor: governor)
+        let oldestWithinDay = try XCTUnwrap(speech.last)
+        let expected = Array(speech.prefix(3)) + [ancientSpeech] + Array(speech[3..<6]) + [oldestWithinDay]
+        var pendingBefore = Set(speech + [ancientSpeech] + quietIDs)
+        for (index, rowID) in expected.enumerated() {
+            let turn = index + 1
+            await assertRequests(Array(repeating: .overdueTranscription, count: turn), from: governor)
+            await governor.grantOne()
+            await assertFirstPassRelease(turn, starts: turn, service: service, governor: governor)
+            let pending = try await pendingIDs()
+            XCTAssertEqual(pendingBefore.subtracting(pending), [rowID],
+                "Turn \(turn) must process its own row, including reserved turns 4 and 8")
+            pendingBefore = pending
+        }
+        await assertRequests(Array(repeating: .overdueTranscription, count: 9), from: governor)
+        return pendingBefore.subtracting(quietIDs)
+    }
+
+    private func assertFirstPassRelease(_ releases: Int, starts: Int, service: FreshnessTestTranscriber,
+                                        governor: FreshnessTestGovernor, file: StaticString = #filePath,
+                                        line: UInt = #line) async {
+        let completed = await eventually { await governor.releaseCount == releases }
+        XCTAssertTrue(completed, "Expected permit \(releases) to finish", file: file, line: line)
+        let actualStarts = await service.callCount
+        XCTAssertEqual(actualStarts, starts, file: file, line: line)
+    }
+
+    private func pendingIDs() async throws -> Set<Int64> {
+        Set(try await queries.getUntranscribedBatches(limit: 100).map(\.id))
+    }
+
+    private func seedQuiet(at date: Date) async throws -> Int64 {
+        let id = try await seed(at: date)
+        try await queries.updateBatchOutcome(id: id, text: "", transcriptStatus: "pending",
+            detectedLanguage: nil, audioVariant: "raw", qualityFlags: AudioPreparationMetadata.lowEnergyPending)
+        return id
+    }
+
     func testRepairRowClaimedWhileDivertedKeepsWorkerAliveForOverdueWork() async throws {
         let now = Date()
         let repair = try await seed(at: now.addingTimeInterval(-72 * 3_600), status: "needs_repair")
@@ -2148,7 +2266,18 @@ private actor FreshnessTestTranscriber: TranscriptionProtocol {
         self.firstInferenceEntered = firstInferenceEntered
         self.holdCancellationCleanup = holdCancellationCleanup
     }
-    func initialize() { initializationCount += 1 }
+    private var onNextInitialization: (@Sendable () async throws -> Void)?
+
+    func setOnNextInitialization(_ hook: @escaping @Sendable () async throws -> Void) {
+        onNextInitialization = hook
+    }
+
+    func initialize() async throws {
+        initializationCount += 1
+        let hook = onNextInitialization
+        onNextInitialization = nil
+        try await hook?()
+    }
     func transcribe(_ audioData: Data) async throws -> TranscriptionResult {
         .init(text: "The invoice total is twelve dollars.", confidence: 0.9, language: "en", duration: 1)
     }
