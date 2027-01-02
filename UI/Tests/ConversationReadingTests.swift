@@ -1,5 +1,7 @@
 import App
+import AppKit
 import CryptoKit
+import SwiftUI
 import Database
 import Foundation
 import Shared
@@ -1052,6 +1054,139 @@ final class ConversationReadingTests: XCTestCase {
             XCTAssertEqual(rows.last?.actionItem?.recording, earlier.row)
         }
         XCTAssertEqual(readWindows([later, earlier], previous: page).rows(live: []).first?.id, laterID)
+    }
+
+    func testNewClosingRecordingKeepsBothReadingsAndControlsUntilTheAudioIsVerified() async throws {
+        @MainActor final class Page { var arrived = false }
+        let page = Page()
+        let early = try shortTailDraft(), late = try shortTailSentence()
+        let storeID = store, original = early.row, closing = late.row
+        let anchors = [original.id: early.anchor, closing.id: late.anchor]
+        let gate = AsyncStream.makeStream(of: Void.self)
+        let stream = gate.stream
+        defer { gate.continuation.finish() }
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in
+            let both = await page.arrived
+            return .init(entries: both ? [closing, original] : [original], nextCursor: nil)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) },
+           readConversationSources: { _ in (storeID, anchors) }, verifyConversationOverlap: { _ in
+               for await _ in stream { break }
+               // A genuine repeat must stay visible throughout the comparison.
+               return nil
+           })
+        _ = NSApplication.shared
+        let evidence = EvidenceViewModel(client: .live(service: { throw EvidenceUnavailableReason.unsupported }))
+        let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+        let view = LiveContextWorkspaceView(model: model, evidence: evidence, playback: playback,
+            isActive: true, isRecording: true, validateScreen: { _ in false },
+            openEvidence: { _ in XCTFail("No history navigation during comparison") })
+        let content = view.padding(16).environment(\.colorScheme, .dark)
+        #if DEBUG
+        let controller = NSHostingController(rootView: content.environment(\.observesTranscriptControlActions, true))
+        #else
+        let controller = NSHostingController(rootView: content)
+        #endif
+        let size = NSSize(width: 980, height: 720)
+        let window = HiddenTranscriptWindow(contentRect: .init(origin: .zero, size: size), styleMask: [.borderless],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.setContentSize(size)
+        defer {
+            model.setActive(false)
+            evidence.closeEvidence()
+            XCTAssertFalse(window.isVisible)
+            window.contentViewController = nil
+            window.close()
+        }
+        let surface = ReadingSurface(host: controller.view)
+        model.setActive(true)
+        await model.refresh(forceAfterJoin: true)
+        try await surface.wait("first visible paragraph") {
+            model.presentationReady && surface.conversationRows.count == 1
+        }
+        page.arrived = true
+        await model.refresh(forceAfterJoin: true)
+        try await surface.wait("separate recording controls") { surface.conversationRows.count == 2 }
+        let firstPaint = try surface.words()
+        XCTAssertTrue(firstPaint.contains("checking overlap"), firstPaint)
+        XCTAssertEqual(firstPaint.components(separatedBy: "million units are due").count - 1, 2, firstPaint)
+        #if DEBUG
+        for id in [original.id, closing.id] {
+            let passage = try XCTUnwrap(model.conversationReading.recordingPassageIDs[id])
+            XCTAssertTrue(surface.hasControl("live-play-\(passage)"))
+        }
+        #endif
+        gate.continuation.finish()
+        try await surface.wait("independent spoken repeat") {
+            guard model.comparingNewEnding(in: model.conversationReading.rows(live: [])) == nil else { return false }
+            let rendered = try surface.words()
+            return !rendered.contains("checking overlap")
+                && rendered.components(separatedBy: "million units are due").count == 3
+        }
+    }
+
+    func testNewClosingRecordingShowsItsOwnActionsWhileComparingTheSharedWords() async throws {
+        let older = try shortTailDraft(), newer = try shortTailSentence()
+        let original = older.row, closing = newer.row
+        let storeID = store, now = closing.endTime.addingTimeInterval(1)
+        let anchors = [original.id: older.anchor, closing.id: newer.anchor]
+        for outcome in ["confirmed", "distinct", "deferred", "paused", "hidden", "cold"] {
+            let comparison = AsyncStream.makeStream(of: Void.self)
+            let releases = comparison.stream
+            let model = LiveContextWorkspaceModel(loadAudio: { interval, _, _ in
+                .init(entries: interval.end >= closing.endTime || outcome == "cold" ? [closing, original] : [original],
+                      nextCursor: nil)
+            }, loadScreens: { _ in .init(rows: [], hasMore: false) },
+               readConversationSources: { _ in (storeID, anchors) }, verifyConversationOverlap: { candidate in
+                   for await _ in releases { break }
+                   if outcome == "distinct" { return nil }
+                   if outcome == "deferred" { throw CancellationError() }
+                   return ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+                        checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive)
+               })
+            model.setActive(true)
+            defer {
+                comparison.continuation.finish()
+                model.setActive(false)
+            }
+            await model.refresh(now: now.addingTimeInterval(-8))
+            let earlierID = try XCTUnwrap(model.conversationReading.recordingPassageIDs[original.id])
+            model.noteVisibleConversationPassage(earlierID, visible: true)
+            await model.refresh(now: now)
+            let rows = model.conversationReading.rows(live: [])
+            XCTAssertEqual(rows.map(\.text), [closing.text, original.text])
+            XCTAssertEqual(rows.map { $0.actionItem?.recording?.id }, [closing.id, original.id])
+            if outcome == "cold" {
+                XCTAssertNil(model.comparingNewEnding(in: rows))
+                continue
+            }
+            let handle = try XCTUnwrap(model.comparingNewEnding(in: rows), outcome)
+            let newerLine = preview("These are brand new words.", 310_000..<338_000, trace: UUID())
+            let withLive = model.conversationReading.rows(live: [newerLine])
+            XCTAssertEqual(withLive.first?.text, "These are brand new words.")
+            XCTAssertNil(model.comparingNewEnding(in: withLive))
+            if outcome == "paused" { model.pauseFollowing() }
+            if outcome == "hidden" { model.setActive(false) }
+            if ["paused", "hidden"].contains(outcome) {
+                XCTAssertNil(model.comparingNewEnding(in: rows))
+                continue
+            }
+            XCTAssertEqual(model.comparingNewEnding(in: rows), handle)
+            comparison.continuation.finish()
+            let end = ContinuousClock.now + .seconds(2)
+            while model.comparingNewEnding(in: rows) != nil && ContinuousClock.now < end {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNil(model.comparingNewEnding(in: rows))
+            let final = model.conversationReading.rows(live: [])
+            if outcome == "confirmed" {
+                XCTAssertEqual(final.map(\.text), [original.text])
+                XCTAssertEqual(final.first?.alternatives.first?.passage.actionItem?.recording?.id, closing.id)
+            } else {
+                XCTAssertEqual(final.map(\.text), [closing.text, original.text])
+            }
+        }
     }
 
     func testShortUntimedFirstPassReadsOnceOnlyAfterTheOverlappingAudioIsVerified() throws {

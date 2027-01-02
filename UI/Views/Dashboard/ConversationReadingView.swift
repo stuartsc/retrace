@@ -248,7 +248,8 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
     }
 
     private func transcript(_ passages: ConversationPassages, live: [LiveConversationLine]) -> some View {
-        ScrollViewReader { proxy in
+        let closingCheck = workspace.comparingNewEnding(in: passages)
+        return ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     // The scroll target includes the top margin so returning to
@@ -267,7 +268,8 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                                 }
                                 .padding(.top, previous == nil ? 2 : 24)
                             }
-                            paragraph(passage, continuation: passage.continues(previous))
+                            paragraph(passage, continuation: passage.continues(previous),
+                                      closingCheck: entry.index == passages.startIndex ? closingCheck : nil)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(LiveContextTranscriptRowIdentity(rowID: entry.id))
@@ -355,7 +357,7 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
         returnToLive()
     }
 
-    private func paragraph(_ passage: ConversationPassage, continuation: Bool) -> some View {
+    private func paragraph(_ passage: ConversationPassage, continuation: Bool, closingCheck: UUID?) -> some View {
         let speaker = passage.speaker ?? LiveSourcePresentation.name(passage.source)
         return VStack(alignment: .leading, spacing: 4) {
             if !continuation {
@@ -368,6 +370,12 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                     } else if passage.isRecordingExcerpt {
                         Text("Draft excerpt").font(.callout).foregroundStyle(Color.retraceSecondary)
                             .help("These words cover part of the recording. Play the full audio or open Details to check progress.")
+                    }
+                    if closingCheck != nil {
+                        // Both recordings stay fully readable and playable until
+                        // the audio itself proves that the words were shared.
+                        Text("Checking overlap").font(.callout).foregroundStyle(Color.retraceSecondary)
+                            .help("These recordings share a few seconds. Both readings stay visible while Retrace compares the audio.")
                     }
                 }
                 .foregroundStyle(Color.retraceAccent)
