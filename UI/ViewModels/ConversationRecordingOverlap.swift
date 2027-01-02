@@ -31,7 +31,13 @@ enum ConversationRecordingOverlap {
             let source = anchor.identity
             let rate = Int64(source.sampleRate)
             let file = source.startSample..<(source.startSample + source.sampleCount)
-            guard (14 * rate ... 16 * rate).contains(source.sampleCount), row.text.utf8.count <= 2_048,
+            // Flush can leave five seconds of overlap plus a short fresh
+            // interval. Admit an untimed, sole first reading only to the
+            // separate acoustic check below, never as an ordinary neighbour.
+            let short = source.sampleCount > 5 * rate && source.sampleCount < 14 * rate &&
+                !isExcerpt && row.transcriptionPass == 1 && anchor.sentencePosition == .only &&
+                anchor.recognisedRanges.isEmpty
+            guard short || (14 * rate ... 16 * rate).contains(source.sampleCount), row.text.utf8.count <= 2_048,
                   (anchor.recognisedRanges.isEmpty ? anchor.samples == file :
                     isExcerpt || anchor.recognisedRanges == [anchor.samples]) else { return nil }
             let text = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -272,8 +278,92 @@ enum ConversationRecordingOverlap {
                 }
             }
         }
-        guard best >= 3, ties == 1 else { return false }
-        return before[(bestEnd - best)..<bestEnd].contains { $0.count >= 5 && $0.allSatisfy(\.isLetter) }
+        guard ties == 1 else { return false }
+        if best >= 3 {
+            return before[(bestEnd - best)..<bestEnd].contains { $0.count >= 5 && $0.allSatisfy(\.isLetter) }
+        }
+        return best == 2 && revisedShortOpening(before, after, shorterText: tail, longerText: next)
+    }
+
+    /// Both inputs contain a four-word clause at the same sample. A distinctive
+    /// ending and similar openings let the reader show one clause with the full
+    /// earlier draft. The words and playback for each original stay available.
+    private static func revisedShortOpening(_ before: [Substring], _ after: [Substring],
+                                            shorterText: String, longerText: String) -> Bool {
+        guard before.count == 4, after.count >= 6, before[2] == after[2], before[3] == after[3],
+              asciiDraftWord(before[2]), before[3].hasSuffix("."),
+              before[3].count >= 6, asciiDraftWord(before[3].dropLast()),
+              before[0].lowercased() != after[0], before[1] != after[1],
+              asciiDraftWord(before[0], allowsInitialCapital: true), asciiDraftWord(before[1]),
+              asciiDraftWord(after[0]), asciiDraftWord(after[1]),
+              after[4].first?.isUppercase == true,
+              asciiDraftWord(after[4], allowsInitialCapital: true),
+              hasUniqueMatch([String(before[2]), String(before[3].dropLast())], in: draftWords(longerText)),
+              !shorterText.utf8.contains(where: { (28...31).contains($0) }),
+              !longerText.utf8.contains(where: { (28...31).contains($0) })
+        else { return false }
+        let nextWord = after[5]
+        let nextLetters = nextWord.last.map { ".,;:?!".contains($0) } == true ? nextWord.dropLast() : nextWord
+        guard asciiDraftWord(nextLetters, allowsInitialCapital: true) else { return false }
+
+        return zip(before.prefix(2), after.prefix(2)).allSatisfy { old, new in
+            let earlier = old.lowercased(), later = String(new)
+            return !isProtectedOpeningWord(earlier) && !isProtectedOpeningWord(later) &&
+                similarOpeningWords(earlier, later)
+        }
+    }
+
+    private static func asciiDraftWord(_ token: Substring, allowsInitialCapital: Bool = false) -> Bool {
+        guard let first = token.utf8.first else { return false }
+        return ((97...122).contains(first) || (allowsInitialCapital && (65...90).contains(first))) &&
+            token.utf8.dropFirst().allSatisfy { (97...122).contains($0) }
+    }
+
+    private static let protectedOpeningWords: Set<String> = [
+        "above", "after", "ahead", "away", "back", "backward", "backwards", "before", "behind", "below", "beneath",
+        "beside", "bottom", "down", "east", "eastern", "forward", "forwards", "front", "inside", "left", "lower",
+        "north", "northern", "out", "outside", "over", "right", "south", "southern", "top", "under", "up", "upper",
+        "west", "western", "within", "northeast", "northeastern", "northwest", "northwestern",
+        "southeast", "southeastern", "southwest", "southwestern", "eastbound", "northbound", "southbound", "westbound",
+        "can", "could", "may", "might", "must", "ought", "shall", "should", "will", "would"
+    ]
+
+    private static func isProtectedOpeningWord(_ word: String) -> Bool {
+        func protected(_ stem: String) -> Bool {
+            protectedDraftWords.contains(stem) || protectedOpeningWords.contains(stem)
+        }
+
+        if protected(word) { return true }
+        for suffix in ["s", "es", "d", "ed", "ing", "ies", "ied", "ward", "wards"] where word.hasSuffix(suffix) {
+            let stem = word.dropLast(suffix.count)
+            if protected(String(stem)) { return true }
+            if suffix == "ies" || suffix == "ied" {
+                if protected(String(stem) + "y") { return true }
+            } else if suffix == "ed" || suffix == "ing" {
+                if protected(String(stem) + "e") { return true }
+                if stem.last == stem.dropLast().last, protected(String(stem.dropLast())) { return true }
+            }
+        }
+        return false
+    }
+
+    private static func similarOpeningWords(_ earlier: String, _ later: String) -> Bool {
+        let a = Array(earlier.utf8), b = Array(later.utf8)
+        guard (4...12).contains(a.count), (4...12).contains(b.count),
+              a.prefix(2).elementsEqual(b.prefix(2)) || a.suffix(2).elementsEqual(b.suffix(2)) else { return false }
+        // Use insertions and deletions as the edit budget. Retain at least
+        // three letters in order and at least half of each word.
+        var longest = Array(repeating: 0, count: b.count + 1)
+        for letter in a {
+            var diagonal = 0
+            for index in b.indices {
+                let above = longest[index + 1]
+                longest[index + 1] = letter == b[index] ? diagonal + 1 : max(above, longest[index])
+                diagonal = above
+            }
+        }
+        let kept = longest[b.count]
+        return kept >= 3 && kept * 2 >= max(a.count, b.count) && a.count + b.count - kept * 2 <= 5
     }
 
     /// Only display a changed ending separately when all the preceding words
@@ -574,6 +664,14 @@ enum ConversationRecordingOverlap {
                   earlier.file.lowerBound < later.file.lowerBound, earlier.file.upperBound < later.file.upperBound,
                   PreparedTranscriptProjection.sameClockOrigin(earlier.anchor.identity.approximateOrigin,
                                                                later.anchor.identity.approximateOrigin) else { continue }
+            guard earlier.file.count >= 14 * earlier.anchor.identity.sampleRate else { continue }
+            if later.file.count < 14 * later.anchor.identity.sampleRate {
+                if earlyRows.count == 1, laterRows.count == 1, earlier.anchor.requiresExactPreviewRange,
+                   earlier.row.transcriptionPass == 1, earlier.anchor.excerptGrant != nil {
+                    neighbours.append(Neighbour(earlier, later, kind: .recording))
+                }
+                continue
+            }
             // A single timed sentence has the same positioning obligation
             // as the last sentence of a split recording.
             let mixed = laterRows.count == 1 && later.row.transcriptionPass == 1 &&
@@ -717,6 +815,9 @@ enum ConversationRecordingOverlap {
     private static func compareEdges(_ earlier: Recording, _ later: Recording) -> Match? {
         if let a = earlier.anchor.excerptGrant, let b = later.anchor.excerptGrant, a != b { return nil }
         let shared = later.file.lowerBound..<earlier.file.upperBound
+        if later.file.count < 14 * later.anchor.identity.sampleRate {
+            return compareShortReading(earlier, later, shared: shared)
+        }
         let tailInput = earlier.edgeInput(leading: false), headInput = later.edgeInput(leading: true)
         // Known decoder runs outside the shared audio cannot read the same moment.
         if let tailInput, !tailInput.samples.overlaps(shared) { return nil }
@@ -759,6 +860,45 @@ enum ConversationRecordingOverlap {
             return corroboratedMatch(earlier, later, words: range, shared: shared, extendSpelling: true)
         }
         return corroboratedMatch(earlier, later, words: range, shared: shared)
+    }
+
+    /// A flush can start part-way through the penultimate decoder input.
+    /// Locate the complete later reading, including that fragment. Never
+    /// cut a prefix off a short file or let its duration prove a duplicate.
+    private static func compareShortReading(_ earlier: Recording, _ later: Recording,
+                                             shared: Range<Int64>) -> Match? {
+        let inputs = earlier.anchor.recognisedRanges
+        guard (4...24).contains(later.words.count),
+              let last = inputs.last, shared.lowerBound <= last.lowerBound, last.upperBound <= shared.upperBound,
+              let final = earlier.anchor.recognisedText(at: inputs.count - 1, in: earlier.row.text)
+        else { return nil }
+        var length = ConversationOverlapCandidate.normalisedWords(final).count
+        guard length > 0 else { return nil }
+        if inputs.count >= 2 {
+            let previous = inputs.count - 2
+            if inputs[previous].overlaps(shared), inputs[previous].upperBound <= last.lowerBound,
+               let text = earlier.anchor.recognisedText(at: previous, in: earlier.row.text) {
+                length += ConversationOverlapCandidate.normalisedWords(text).count
+            }
+        }
+        for count in [later.words.count, later.words.count - 3] where count >= 4 && count <= length && count <= earlier.words.count {
+            let range = (earlier.words.count - count)..<earlier.words.count
+            let words = Array(earlier.words[range])
+            guard !earlier.followsNegation(before: range.lowerBound),
+                  hasUniqueMatch(words, in: earlier.words),
+                  words == later.words || !earlier.words.indices.contains(where: {
+                      earlier.words[$0...].starts(with: later.words)
+                  }),
+                  let candidate = ConversationOverlapCandidate(storeID: earlier.anchor.storeID, source: earlier.anchor.source,
+                      earlierRowID: earlier.row.id, laterRowID: later.row.id, earlierFile: earlier.anchor.identity,
+                      laterFile: later.anchor.identity, earlierTextSHA256: ConversationOverlapCandidate.textSHA256(earlier.row.text),
+                      laterTextSHA256: ConversationOverlapCandidate.textSHA256(later.row.text), samples: shared,
+                      words: words, earlierWords: range, laterWords: later.words.indices, verificationWindow: shared,
+                      shortSuffix: (earlier.spelling(of: range), later.spelling(of: later.words.indices))),
+                  candidate.shortReading == later.words else { continue }
+            return Match(earlierWords: range, laterCount: later.words.count, alternateEnding: nil, candidate: candidate)
+        }
+        return nil
     }
 
     /// The discovery tokens discard punctuation. Check the actual displayed

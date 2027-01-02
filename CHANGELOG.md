@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Keep two readings of the same short clause together when Live revises the opening as more speech arrives. The earlier draft remains available with its recording. A separate check for repeated speech in a short final recording keeps both readings visible whenever the extra audio contains a nonzero sample.
+
 - Check the phrase as well as individual word times before restoring a missing letter at the end of a sentence. Require both full reviews to agree on every word and on where the repaired ending was spoken. Keep the original recording and its playback link.
 
 - Keep the saved words if no complete word of a repeated line can be placed clear of the neighbouring recordings. Two windows meeting in the middle of a word no longer make it look like a new utterance.

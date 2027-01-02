@@ -20,6 +20,11 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
     /// Set only for a long verbatim prefix with a known regional spelling at its end.
     /// The two saved strings, their hashes and their exact word ranges stay distinct.
     public let laterFinalSpelling: String?
+    /// All of a short follow-on reading, in its own word coordinates.
+    /// This may differ in length from the other file's terminal phrase.
+    package let shortReading: [String]?
+    private let earlierLiteral: String?
+    private let laterLiteral: String?
     public let earlierWords: Range<Int>
     public let laterWords: Range<Int>
 
@@ -30,7 +35,8 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
                  earlierFile: LiveAudioSampleIdentity, laterFile: LiveAudioSampleIdentity,
                  earlierTextSHA256: String, laterTextSHA256: String, samples: Range<Int64>,
                  words: [String], earlierWords: Range<Int>, laterWords: Range<Int>,
-                 laterFinalSpelling: String? = nil, verificationWindow: Range<Int64>? = nil) {
+                 laterFinalSpelling: String? = nil, verificationWindow: Range<Int64>? = nil,
+                 shortSuffix: (earlier: [Substring], later: [Substring])? = nil) {
         guard source.isNativeCaptureTrack, earlierFile.isValid, laterFile.isValid,
               earlierFile.recordingGeneration == laterFile.recordingGeneration,
               earlierFile.continuityID == laterFile.continuityID, earlierFile.sampleRate == laterFile.sampleRate,
@@ -46,7 +52,26 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
               (2...24).contains(words.count),
               words.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 && Self.normalisedWord($0[...]) == $0 }),
               earlierWords.lowerBound >= 0, earlierWords.upperBound <= 96, earlierWords.count == words.count,
-              laterWords == 0..<words.count else { return nil }
+              laterWords.lowerBound == 0 else { return nil }
+        if let shortSuffix {
+            guard earlierFile.sampleRate == 16_000,
+                  (224_000...256_000).contains(earlierFile.sampleCount),
+                  (80_001..<224_000).contains(laterFile.sampleCount),
+                  verificationWindow == samples, laterFinalSpelling == nil,
+                  shortSuffix.earlier.count == words.count, shortSuffix.later.count == laterWords.count,
+                  (4...24).contains(words.count), (4...24).contains(laterWords.count),
+                  Self.sameTerminalPhrase(shortSuffix.earlier, shortSuffix.later),
+                  shortSuffix.earlier.map(Self.normalisedWord) == words,
+                  Set(words).count > 1 else { return nil }
+            shortReading = shortSuffix.later.map(Self.normalisedWord)
+            earlierLiteral = shortSuffix.earlier.joined(separator: " ").lowercased()
+            laterLiteral = shortSuffix.later.joined(separator: " ").lowercased()
+        } else {
+            guard laterWords.count == words.count else { return nil }
+            shortReading = nil
+            earlierLiteral = nil
+            laterLiteral = nil
+        }
         if let alternate = laterFinalSpelling {
             guard words.count >= 11, let end = words.last, Self.regionalSpellings(end, alternate) else { return nil }
         }
@@ -69,6 +94,43 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
         self.words = words
         self.earlierWords = earlierWords
         self.laterWords = laterWords
+    }
+
+    /// Recheck the supplied fields against the actual saved suffix. Search
+    /// normalisation can discard a minus sign, even as a separate token.
+    package func matchesShortReading(_ text: String, earlier: Bool) -> Bool {
+        guard let literal = earlier ? earlierLiteral : laterLiteral else { return false }
+        let start = earlier ? earlierWords.lowerBound : laterWords.lowerBound
+        let fields = text.split(whereSeparator: \.isWhitespace)
+        var skipped = 0
+        var index = fields.startIndex
+        while skipped < start && index < fields.endIndex {
+            if !Self.normalisedWord(fields[index]).isEmpty { skipped += 1 }
+            index += 1
+        }
+        return skipped == start && fields[index...].joined(separator: " ").lowercased() == literal
+    }
+
+    /// Compare literal fields before punctuation normalisation. A decimal
+    /// half can expand at a sentence start. Never strip a sign, unit or
+    /// differing word to make the readings agree.
+    private static func sameTerminalPhrase(_ a: [Substring], _ b: [Substring]) -> Bool {
+        guard (a + b).allSatisfy({ $0.utf8.count <= 128 && $0.utf8.allSatisfy { $0 < 128 } }),
+              b.allSatisfy({ field in
+                  let label = field.last == "." || field.last == "," ? field.dropLast() : field
+                  return !label.isEmpty && label.allSatisfy(\.isLetter)
+              }) else { return false }
+        let original = a.map { $0.lowercased() }
+        let later = b.map { $0.lowercased() }
+        if original == later { return true }
+        guard later.count == original.count + 3,
+              let i = original.firstIndex(where: { $0.contains(".5") }),
+              (1...5).contains(i), i + 3 < original.count, original[i - 1].hasSuffix("."),
+              let digit = (1...9).first(where: { original[i] == "\($0).5" }) else { return false }
+        let numbers = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+        var expanded = original
+        expanded.replaceSubrange(i...i, with: [numbers[digit - 1], "and", "a", "half"])
+        return later == expanded
     }
 
     // Use a closed vocabulary. Arbitrary suffix changes can alter a name, a unit

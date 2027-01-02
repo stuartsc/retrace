@@ -2,7 +2,7 @@ import Database
 import Foundation
 import Processing
 import Shared
-import Storage
+@testable import Storage
 import XCTest
 @testable import App
 
@@ -167,6 +167,141 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         XCTAssertNil(ConversationOverlapVerifier.trustedLanguage(earlier: row("en"), later: row(nil)))
         XCTAssertNil(ConversationOverlapVerifier.trustedLanguage(earlier: row("auto"), later: row("auto")))
         XCTAssertNil(ConversationOverlapVerifier.trustedLanguage(earlier: row("silver lantern"), later: row("silver lantern")))
+    }
+
+    private func shortReading(savedPrefix: String? = nil) throws -> ConversationOverlapCandidate {
+        let base = try makeCandidate(["silver", "lantern"])
+        let spoken = "estimate. Two and a half million units are due."
+        let original = "estimate. 2.5 million units are due."
+        let file = base.laterFile
+        let shorter = LiveAudioSampleIdentity(recordingGeneration: file.recordingGeneration,
+            continuityID: file.continuityID, startSample: file.startSample, sampleCount: 118_615,
+            sampleRate: file.sampleRate, approximateOrigin: file.approximateOrigin)
+        return try XCTUnwrap(.init(storeID: base.storeID, source: base.source, earlierRowID: 1, laterRowID: 2,
+            earlierFile: base.earlierFile, laterFile: shorter,
+            earlierTextSHA256: ConversationOverlapCandidate.textSHA256(savedPrefix ?? ("Check the " + original)),
+            laterTextSHA256: ConversationOverlapCandidate.textSHA256(spoken), samples: base.samples,
+            words: words(original), earlierWords: 2..<8, laterWords: 0..<9, verificationWindow: base.samples,
+            shortSuffix: (original.split(separator: " "), spoken.split(separator: " "))))
+    }
+
+    func testShortRecordingProofRechecksLiteralValuesFromTheSavedRow() throws {
+        let aac = "audio/batch_1800000000000_microphone_A3_11111111.m4a"
+        func checked(_ value: String) throws -> String? {
+            let text = "Check the estimate. " + value + " million units are due."
+            // Simulate a caller that hashed the correct row but presented unsigned fields.
+            let candidate = try shortReading(savedPrefix: text)
+            let date = candidate.earlierFile.approximateOrigin
+            let row = AudioTranscription(id: 1, sessionID: nil, text: text, startTime: date, endTime: date + 15,
+                source: .microphone, confidence: nil, createdAt: date, audioPath: aac, batchAudioPath: nil,
+                transcriptStatus: "pending", audioVariant: "raw", qualityFlags: AudioPreparationMetadata.windowedExcerpt,
+                transcriptionPass: 1)
+            return ConversationOverlapVerifier.recordingPath(row, candidate: candidate, earlier: true)
+        }
+        XCTAssertEqual(try checked("2.5"), aac)
+        XCTAssertNil(try checked("-2.5"))
+        XCTAssertNil(try checked("- 2.5"))
+        XCTAssertNil(try checked("(2.5)"))
+    }
+
+    func testShortReadingRequiresAllTheWordsAndChecksTheEntireAdditionalAudio() async throws {
+        let candidate = try shortReading()
+        let spoken = "estimate. Two and a half million units are due."
+        let prefix = "Check the " + spoken
+        let shared = tone(600, count: 80_000)
+        let before = tone(330, count: 160_085) + shared
+        let later = shared + Data(count: 38_615 * 2)
+        func timed(_ start: Double) -> [TranscriptionWord] {
+            spoken.split(separator: " ").enumerated().map { i, word in
+                let t = start + 0.3 * Double(i)
+                return .init(word: String(word), start: t, end: t + 0.24, confidence: 0.93)
+            }
+        }
+        let full = [TranscriptionWord(word: "Check", start: 7, end: 7.4, confidence: 0.98),
+                    TranscriptionWord(word: "the", start: 7.5, end: 7.8, confidence: 0.94)] + timed(10.6)
+        func check(_ second: Data, _ readings: [String], earlier: [TranscriptionWord],
+                   tail: [TranscriptionWord]) async throws -> Bool {
+            let fixture = RecognitionFixture(expected: [second.prefix(160_000), before, second], text: readings,
+                                             locations: [[], earlier, tail])
+            let proof = try await ConversationOverlapVerifier.verifyRecordedAudio(candidate,
+                earlierAAC: RecordingPCM.encode(before), laterAAC: RecordingPCM.encode(second)) {
+                    try await fixture.recognise($0)
+                }
+            return proof != nil
+        }
+        let text = [spoken, prefix, spoken]
+        let valid = try await check(later, text, earlier: full, tail: [])
+        XCTAssertTrue(valid)
+        var faint = later
+        faint[faint.count - 2] = 1
+        let unplaced = try await check(faint, text, earlier: full, tail: [])
+        XCTAssertFalse(unplaced)
+        var altered = later
+        altered[3] ^= 1
+        let unmatched = try await check(altered, text, earlier: full, tail: [])
+        XCTAssertFalse(unmatched)
+        let spokenAgain = try await check(later, [spoken, prefix, spoken + " " + spoken], earlier: full, tail: [])
+        XCTAssertFalse(spokenAgain)
+        let untimed = try await check(later, text, earlier: [], tail: [])
+        XCTAssertFalse(untimed)
+        let wrong = try await check(later, [spoken.replacingOccurrences(of: "Two", with: "Three"), prefix, spoken],
+                                    earlier: full, tail: [])
+        XCTAssertFalse(wrong)
+        let crossesBoundary = try await check(later, text, earlier: full, tail: timed(3.0))
+        XCTAssertFalse(crossesBoundary)
+        let audible = shared + tone(400, count: 38_615)
+        let agreed = try await check(later, text, earlier: full, tail: timed(0.6))
+        XCTAssertTrue(agreed)
+        // Even a confident decode can miss a new or repeated word after the
+        // shared audio. A missing word cannot be evidence of silence.
+        let missed = try await check(audible, text, earlier: full, tail: timed(0.6))
+        XCTAssertFalse(missed)
+        let faintAgain = try await check(faint, text, earlier: full, tail: timed(0.6))
+        XCTAssertFalse(faintAgain)
+        let repeated = try await check(later, [spoken, spoken + " " + spoken, spoken],
+                                       earlier: timed(7.6) + timed(10.6), tail: timed(0.6))
+        XCTAssertFalse(repeated)
+    }
+
+    func testNativeAACShortReadingNeedsTheSameSpokenEndingAcrossBothRecordings() async throws {
+        let candidate = try shortReading()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let shared = tone(600, count: 70_000) + Data(repeating: 0, count: 2 * 10_000)
+        let a = try await writer.writeFullBatch(audioData: tone(330, count: 160_085) + shared,
+            timestamp: candidate.earlierFile.approximateOrigin, source: .microphone)
+        let b = try await writer.writeFullBatch(audioData: shared + Data(repeating: 0, count: 2 * 38_615),
+            timestamp: candidate.earlierFile.approximateOrigin + 10, source: .microphone)
+        let bytesA = try Data(contentsOf: root.appendingPathComponent(a.filePath))
+        let bytesB = try Data(contentsOf: root.appendingPathComponent(b.filePath))
+        let pcmA = try ExactAudioDecoder.decodeRecording(bytesA, expectedFrames: candidate.earlierFile.sampleCount)
+        let pcmB = try ExactAudioDecoder.decodeRecording(bytesB, expectedFrames: candidate.laterFile.sampleCount)
+        XCTAssertTrue(pcmB.dropFirst(160_000).allSatisfy { $0 == 0 })
+        let expected = [Data(pcmB.prefix(160_000)), pcmA, pcmB]
+        let phrase = "estimate. Two and a half million units are due."
+        func locations(_ start: Double) -> [TranscriptionWord] {
+            phrase.split(separator: " ").enumerated().map { i, label in
+                let t = start + 0.3 * Double(i)
+                return .init(word: String(label), start: t, end: t + 0.2, confidence: 0.91)
+            }
+        }
+        for (start, shouldFold) in [(0.6, true), (1.6, false), (4.5, false)] {
+            let fixture = RecognitionFixture(expected: expected, text: [phrase, phrase, phrase],
+                                             locations: [[], locations(10.6), locations(start)])
+            let result = try await ConversationOverlapVerifier.verifyRecordedAudio(candidate,
+                earlierAAC: bytesA, laterAAC: bytesB) { try await fixture.recognise($0) }
+            XCTAssertEqual(result != nil, shouldFold)
+        }
+        let extra = try await writer.writeFullBatch(audioData: shared + tone(400, count: 38_615),
+            timestamp: candidate.earlierFile.approximateOrigin + 20, source: .microphone)
+        let bytesC = try Data(contentsOf: root.appendingPathComponent(extra.filePath))
+        let pcmC = try ExactAudioDecoder.decodeRecording(bytesC, expectedFrames: candidate.laterFile.sampleCount)
+        let fixture = RecognitionFixture(expected: [Data(pcmC.prefix(160_000)), pcmA, pcmC],
+            text: [phrase, phrase, phrase], locations: [[], locations(10.6), locations(0.6)])
+        let missed = try await ConversationOverlapVerifier.verifyRecordedAudio(candidate,
+            earlierAAC: bytesA, laterAAC: bytesC) { try await fixture.recognise($0) }
+        XCTAssertNil(missed)
     }
 
     func testNativeAACChecksDisjointPaddedIntervalsAndVetoesAnExclusiveRepeat() async throws {
