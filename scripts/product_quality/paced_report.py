@@ -67,6 +67,8 @@ REVIEW_SELECTION = r"eligible|exhausted|scanIncomplete"
 REVIEW_READING = "PUBLIC_REVIEW_READING "
 REVIEW_EVIDENCE = "PUBLIC_REVIEW_EVIDENCE "
 REVIEW_VERIFIED = "PUBLIC_REVIEW_VERIFIED "
+REVIEW_FIRST_PAGE = "PUBLIC_REVIEW_FIRST_PAGE "
+REVIEW_MARKERS = (REVIEW_READING, REVIEW_EVIDENCE, REVIEW_VERIFIED, "PUBLIC_REVIEW ")
 REVIEW_FIRST = re.compile(
     rf"PUBLIC_REVIEW stage=first status=(?P<status>complete|incomplete) "
     rf"pending_before=(?P<pending_before>{REVIEW_COUNT}) pending_after=(?P<pending_after>{REVIEW_COUNT}) "
@@ -595,6 +597,10 @@ def first_text_timing(openings, observations):
     return report
 
 
+def is_first_page_receipt(line):
+    return REVIEW_FIRST_PAGE.rstrip() in line and not line.startswith(REVIEW_MARKERS)
+
+
 def replay_records(log):
     records = defaultdict(list)
     positions = defaultdict(list)
@@ -617,8 +623,12 @@ def replay_records(log):
             records["METRICS"].append(restored)
             metrics_prefix = None
             continue
+        if is_first_page_receipt(line):
+            require("PACED_" not in line, "review_marker")
+            records["REVIEW"].append(line)
+            continue
         if "PUBLIC_REVIEW" in line:
-            require(line.startswith((REVIEW_READING, REVIEW_EVIDENCE, REVIEW_VERIFIED, "PUBLIC_REVIEW ")) and "PACED_" not in line,
+            require(line.startswith(REVIEW_MARKERS) and "PACED_" not in line,
                     "review_marker")
             records["REVIEW"].append(line)
             positions["REVIEW"].append(index)
@@ -1356,8 +1366,8 @@ def review_categories(line, pattern):
             for key, value in match.groupdict().items()}
 
 
-def review_reading(line, stage, sequence, recording_count, *, verified=False):
-    prefix = REVIEW_VERIFIED if verified else REVIEW_READING
+def review_reading(line, stage, sequence, recording_count, *, verified=False, prefix=None):
+    prefix = prefix or (REVIEW_VERIFIED if verified else REVIEW_READING)
     require(line.startswith(prefix), "review_reading")
     keys = {"sequence", "stage", "recordings", "indexed", "checkedAnchors", "overlapsToVerify", "lines"}
     if verified:
@@ -1400,6 +1410,22 @@ def review_reading(line, stage, sequence, recording_count, *, verified=False):
         require(indices == sorted(set(indices)), "review_proof_identity")
         summary["proof_indices"] = indices
     return primary, summary
+
+
+def separate_first_pages(lines):
+    ordinary, pages, reasons = [], {}, []
+    observed = False
+    for index, line in enumerate(lines):
+        if not is_first_page_receipt(line):
+            ordinary.append(line)
+            continue
+        observed = True
+        if (0 < index < len(lines) - 1 and lines[index - 1].startswith(REVIEW_EVIDENCE)
+                and lines[index + 1].startswith(REVIEW_VERIFIED)):
+            pages[lines[index - 1]] = line
+        elif "first_page_receipt_order" not in reasons:
+            reasons.append("first_page_receipt_order")
+    return ordinary, pages, reasons if observed else None
 
 
 def separate_verified_readings(lines):
@@ -1596,10 +1622,15 @@ def review_evidence(line, stage, sequence, expected, original_rows, view, known_
 
 
 def verified_reading(evidence, line, stage, sequence, recording_count, original_rows, original_summary, view,
-                     known_sources, draft_saved):
-    rows, summary = review_reading(line, stage, sequence, recording_count, verified=True)
+                     known_sources, draft_saved, *, prefix=None, confirmed_by=None):
+    rows, summary = review_reading(line, stage, sequence, recording_count, verified=True, prefix=prefix)
     require(all(summary[key] == original_summary[key] for key in
                 ("indexed_rows", "checked_anchors", "overlaps_to_verify")), "review_verified_counts")
+    if confirmed_by is not None:
+        full_rows, full_summary = confirmed_by
+        first_indices, full_indices = set(summary["proof_indices"]), set(full_summary["proof_indices"])
+        require(first_indices <= full_indices, "review_first_page_unconfirmed")
+        require(first_indices != full_indices or rows == full_rows, "review_first_page_projection")
     bound, candidates, tails = review_evidence(evidence, stage, sequence, summary["overlaps_to_verify"],
                                                original_rows, view, known_sources, draft_saved)
     # Retained passages keep their source row, pass and relative order.
@@ -1777,9 +1808,63 @@ def word_error_reduction(before, after):
     return {"errors_reduced": reduction, "outcome": outcome}
 
 
+def definite_word_losses(stage, baseline, candidate, *, target=None):
+    reference = baseline.reference
+    target = target or stage
+    baseline_every, _ = baseline.positions[stage]
+    _, candidate_possible = candidate.positions[target]
+    fixed = Counter(reference[index] for index in baseline_every)
+    lost_positions = Counter(reference[index] for index in baseline_every - candidate_possible)
+    # These bounds can identify the same loss. Count the larger one per word.
+    missing_occurrences = fixed - candidate.literal_counts[target]
+    return sum((lost_positions | missing_occurrences).values())
+
+
+def score_first_pages(reference, live, layers, first_page_layers, stages):
+    reasons = []
+    earlier_pages = {}
+    positions, literal_counts = {}, {}
+    for stage, texts in first_page_layers.items():
+        layer = f"{stage}_first_page"
+        page = stages[stage]["first_page_reading"]
+        baselines = {"live": live, "draft": layers["draft"], stage: layers[stage], **earlier_pages}
+        comparisons = {baseline: (layer,) for baseline in baselines}
+        evidence = []
+        try:
+            scores = score_layers(reference, {**baselines, layer: texts}, comparisons,
+                                  loss_unit="reference_positions", match_observer=evidence.append)
+        except InputError as error:
+            page["receipt_error"] = str(error)
+            reasons.append(f"{layer}_receipt_error")
+            continue
+        matches = evidence[0]
+        positions[layer] = matches.positions[layer]
+        literal_counts[layer] = matches.literal_counts[layer]
+        earlier_pages[layer] = texts
+        page["word_accuracy"] = scores[layer]
+        page["comparisons"] = {}
+        for baseline in baselines:
+            delta = scores[layer]["errors"] - scores[baseline]["errors"]
+            losses = definite_word_losses(baseline, matches, matches, target=layer)
+            gains = definite_word_losses(layer, matches, matches, target=baseline)
+            page["comparisons"][baseline] = {
+                "error_delta": delta,
+                "definite_reference_word_losses": losses,
+                "definite_reference_word_gains": gains,
+            }
+            if delta > 0:
+                reasons.append(f"{layer}_more_errors_than_{baseline}")
+            if losses:
+                reasons.append(f"{layer}_definite_reference_word_loss_from_{baseline}")
+    return reasons, AlignmentEvidence(tuple(reference), positions, literal_counts)
+
+
 def review_report(lines, *, linkage, sequence, recording_count, indexed, originals, view, reference, live, combined,
-                  draft_saved=None, match_observer=None):
+                  draft_saved=None, match_observer=None, require_first_pages=False):
     require(linkage == "verified", "review_linkage_required")
+    lines, first_pages, first_page_reasons = separate_first_pages(lines)
+    if require_first_pages and first_page_reasons is None:
+        first_page_reasons = []
     lines, proof_receipts = separate_verified_readings(lines)
     require(len(lines) >= 7, "review_receipt_count")
     draft_line, first_line, processed_counts_line, processed_line = lines[:4]
@@ -1822,6 +1907,7 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
     layers = {stage: [text for _, text, _ in values] for stage, values in readings.items()}
     comparisons = {"live": ("live_and_history", *layers), "draft": ("processed", "reviewed"),
                    "processed": ("reviewed",)}
+    first_page_layers = {}
     if proof_receipts:
         known_sources = {}
         for (stage, original_rows), (evidence, line) in zip(readings.items(), proof_receipts):
@@ -1831,10 +1917,30 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
                 draft_saved)
             comparisons["live"] += (verified_stage,)
             comparisons[stage] = comparisons.get(stage, ()) + (verified_stage,)
+            if first_page_reasons is None:
+                continue
+            try:
+                require(evidence in first_pages, "review_first_page_missing")
+                full = review_reading(line, stage, sequence, recording_count, verified=True)
+                texts, page = verified_reading(
+                    evidence, first_pages[evidence], stage, sequence, recording_count, original_rows,
+                    stages[stage], view, known_sources, draft_saved, prefix=REVIEW_FIRST_PAGE, confirmed_by=full,
+                )
+            except InputError as error:
+                stages[stage]["first_page_reading"] = {"receipt_error": str(error)}
+                first_page_reasons.append(f"{stage}_first_page_receipt_error")
+            except (ValueError, RecursionError, OverflowError):
+                stages[stage]["first_page_reading"] = {"receipt_error": "review_first_page_invalid_receipt"}
+                first_page_reasons.append(f"{stage}_first_page_receipt_error")
+            else:
+                stages[stage]["first_page_reading"] = page
+                first_page_layers[stage] = texts
         comparisons["draft_verified"] = ("processed_verified", "reviewed_verified")
         comparisons["processed_verified"] = ("reviewed_verified",)
+    evidence = []
     scores = score_layers(reference, {"live": live, "live_and_history": combined, **layers},
-                          comparisons, loss_unit="reference_positions", match_observer=match_observer)
+                          comparisons, loss_unit="reference_positions",
+                          match_observer=evidence.append if match_observer is not None else None)
     for stage, result in stages.items():
         result["word_accuracy"] = scores[stage]
         if proof_receipts:
@@ -1851,7 +1957,7 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
         "regression": ["reviewed_more_errors_than_draft"],
     }.get(reductions["draft_to_reviewed"]["outcome"], [])
     reasons = list(dict.fromkeys(workers["blocking_reasons"] + display["blocking_reasons"] + improvement_reasons))
-    return {
+    report = {
         "first_pass": first,
         "automatic_review": turns,
         "worker_gate": workers,
@@ -1862,10 +1968,26 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
         "word_loss_basis": "independent_reference_alignments",
         "stages": stages,
     }
+    if first_page_reasons is not None:
+        if not proof_receipts:
+            first_page_reasons.append("first_page_full_audit_required")
+        if first_page_layers:
+            page_reasons, page_evidence = score_first_pages(reference, live, layers, first_page_layers, stages)
+            first_page_reasons.extend(page_reasons)
+            if evidence:
+                matched = evidence.pop()
+                evidence.append(AlignmentEvidence(
+                    matched.reference, matched.positions | page_evidence.positions,
+                    matched.literal_counts | page_evidence.literal_counts,
+                ))
+        report["first_page_gate"] = {"passed": not first_page_reasons, "blocking_reasons": first_page_reasons}
+    if match_observer is not None:
+        match_observer(evidence[0])
+    return report
 
 
 def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, presentation_stderr=None,
-             match_observer=None, require_bound_pcm=False):
+             match_observer=None, require_bound_pcm=False, require_first_pages=False):
     corpus = load_reference(inventory, pcm)
     records = replay_records(read_bounded(replay_log, REPLAY_LIMIT))
     handoff_bytes = wire_bytes(records["PRESENTATION_INPUT"][0])
@@ -1958,7 +2080,10 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
             review, linkage=linkage, sequence=handoff.get("sequenceSHA256"), recording_count=rows,
             indexed=indexed, originals=originals, view=view, reference=corpus.words, live=layers["live"],
             combined=layers["live_and_history"], draft_saved=saved_rows, match_observer=match_observer,
+            require_first_pages=require_first_pages,
         )
+    else:
+        require(not require_first_pages, "review_first_page_required")
     return report
 
 
@@ -1968,10 +2093,12 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--replay-stderr", type=Path)
     parser.add_argument("--presentation-stderr", type=Path)
+    parser.add_argument("--require-first-pages", action="store_true", help="Require all three first-page receipts.")
     args = parser.parse_args()
     try:
         report = evaluate(args.inventory, args.pcm, args.replay_log, args.presentation,
-                          replay_stderr=args.replay_stderr, presentation_stderr=args.presentation_stderr)
+                          replay_stderr=args.replay_stderr, presentation_stderr=args.presentation_stderr,
+                          require_first_pages=args.require_first_pages)
     except InputError as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 2
@@ -1980,7 +2107,7 @@ def main():
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
     review = report.get("automatic_quality_replay")
-    if review and not review["quality_gate"]["passed"]:
+    if review and any(not review[name]["passed"] for name in ("quality_gate", "first_page_gate") if name in review):
         return 3
     return 0
 

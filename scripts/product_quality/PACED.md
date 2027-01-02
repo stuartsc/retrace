@@ -398,6 +398,29 @@ without a review result. A passing review run can still have errors inherited
 from the initial Live words. Check the absolute error counts and the corpus
 for every comparison.
 
+### What appears when someone opens the conversation
+
+Run both `paced_report.py` and `compare_paced.py` with `--require-first-pages` when
+evaluating the first page. Keep all three `PUBLIC_REVIEW_FIRST_PAGE` receipts
+from the same replay. Each receipt records the offscreen conversation after
+the fast check of saved audio, before background verification. The test
+compares that page with a fresh projection and checks both playback actions.
+This measures the words a reader gets from the model. Actual window paint
+time still needs an installed measurement.
+
+For draft, processed and reviewed text, read `first_page_reading` inside the
+stage. The separate `first_page_gate` checks for added errors and lost
+reference words against Live, the saved draft, that stage before checking
+and earlier pages. Missing receipts, an incomplete acoustic audit or a lost
+repeat can fail the check even when the total error count falls. The
+original `quality_gate` for the unassisted path remains in force. A report
+may therefore pass the first-page check and still exit with status 3.
+
+Comparisons accept a historical baseline without first-page measurements.
+When both runs contain them, check `first_page_matched_gate` for regressions
+against the same stage in the baseline. A missing baseline cannot establish
+a measured first-page improvement.
+
 ### Compare the stock and reuse encoder paths
 
 Start two fresh processes with the same pinned models. Verify the resolved

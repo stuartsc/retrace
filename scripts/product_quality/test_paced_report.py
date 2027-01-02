@@ -1216,8 +1216,14 @@ class PacedAutomaticReviewTests(unittest.TestCase):
             [line, self.evidence(line), self.verified(line)] if line.startswith("PUBLIC_REVIEW_READING ") else [line]
         )]
 
+    def with_first_pages(self, receipts):
+        return [receipt for line in receipts for receipt in (
+            [line.replace("PUBLIC_REVIEW_VERIFIED ", "PUBLIC_REVIEW_FIRST_PAGE ", 1), line]
+            if line.startswith("PUBLIC_REVIEW_VERIFIED ") else [line]
+        )]
+
     def evaluate(self, receipts, *, legacy=False, with_envelopes=True, before_handoff=False,
-                 modern=True, cli=False, feed_delay=None):
+                 modern=True, cli=False, feed_delay=None, require_first_pages=False, match_observer=None):
         if feed_delay is None:
             feed_delay = str(self.input.get("maxFeedDelayNanos", 123))
         paced = [f"PACED_DELAY_NS {feed_delay}" if line.startswith("PACED_DELAY_NS ") else line
@@ -1252,11 +1258,14 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                                "--replay-log", str(replay), "--presentation", str(presentation)]
                     for name, value in kwargs.items():
                         options.extend(("--" + name.replace("_", "-"), str(value)))
+                    if require_first_pages:
+                        options.append("--require-first-pages")
                     stdout, stderr = StringIO(), StringIO()
                     with patch.object(sys, "argv", options), redirect_stdout(stdout), redirect_stderr(stderr):
                         status = main()
                     return status, stdout.getvalue(), stderr.getvalue()
-                return evaluate(None, None, replay, presentation, **kwargs)
+                return evaluate(None, None, replay, presentation, require_first_pages=require_first_pages,
+                                match_observer=match_observer, **kwargs)
 
     def test_additional_replay_requires_pcm_digest_in_linked_handoff(self):
         self.reference_set = "vctk-23"
@@ -1325,6 +1334,93 @@ class PacedAutomaticReviewTests(unittest.TestCase):
             self.assertEqual(verified["word_accuracy"]["errors"], stage["word_accuracy"]["errors"])
         self.assertEqual(report, older)
 
+    def test_first_pages_preserve_ordinary_and_full_audit_reports(self):
+        receipts = self.with_verified()
+        old = self.evaluate(receipts)
+        new = self.evaluate(self.with_first_pages(receipts))
+        review = new["automatic_quality_replay"]
+        self.assertFalse(review.pop("first_page_gate")["passed"])
+        for stage, reading in review["stages"].items():
+            page = reading.pop("first_page_reading")
+            self.assertEqual(page["verified_pairs"], 0)
+            self.assertEqual(page["word_accuracy"]["errors"], reading["word_accuracy"]["errors"])
+            self.assertEqual(page["comparisons"][stage], {
+                "error_delta": 0, "definite_reference_word_losses": 0, "definite_reference_word_gains": 0,
+            })
+        self.assertEqual(new, old)
+
+    def test_acceptance_flag_rejects_a_run_with_every_first_page_removed(self):
+        self.receipts[-1] = self.reading("reviewed")
+        stripped = self.with_verified()
+        pages = self.with_first_pages(stripped)
+        self.assertEqual(self.evaluate(stripped, cli=True)[0], 0)
+        self.assertEqual(self.evaluate(pages, cli=True, require_first_pages=True)[0], 0)
+
+        status, stdout, stderr = self.evaluate(stripped, cli=True, require_first_pages=True)
+        self.assertEqual((status, stderr), (3, ""))
+        review = json.loads(stdout)["automatic_quality_replay"]
+        self.assertTrue(review["quality_gate"]["passed"])
+        self.assertFalse(review["first_page_gate"]["passed"])
+        for stage in review["stages"].values():
+            self.assertEqual(stage["first_page_reading"], {"receipt_error": "review_first_page_missing"})
+            self.assertEqual(stage["overlap_verified_reading"]["verified_pairs"], 0)
+
+        status, stdout, stderr = self.evaluate([], cli=True, require_first_pages=True)
+        self.assertEqual((status, stdout, json.loads(stderr)), (2, "", {"error": "review_first_page_required"}))
+
+        observed = []
+        self.evaluate(pages, require_first_pages=True, match_observer=observed.append)
+        self.assertEqual(len(observed), 1)
+        for stage in ("draft", "processed", "reviewed"):
+            layer = stage + "_first_page"
+            self.assertEqual(observed[0].positions[layer], observed[0].positions[stage])
+            self.assertEqual(observed[0].literal_counts[layer], observed[0].literal_counts[stage])
+
+    def test_bad_first_pages_block_the_cli_without_overriding_passing_baseline(self):
+        self.receipts[-1] = self.reading("reviewed")
+        receipts = self.with_first_pages(self.with_verified())
+        first = receipts[2]
+        self.assertEqual(self.evaluate(receipts, cli=True)[0], 0)
+        for replacement, error in (
+            ("PUBLIC_REVIEW_FIRST_PAGE !", "review_first_page_invalid_receipt"),
+            ("prefix " + first, "review_reading"),
+            (first.replace(" ", "\t", 1), "review_reading"),
+            (self.with_first_pages([self.verified(self.receipts[3])])[0], "review_stage"),
+            (self.with_first_pages([self.verified(self.receipts[0], sequence="0" * 64)])[0], "review_sequence"),
+            (self.with_first_pages([self.verified(self.receipts[0], indexed=2)])[0], "review_verified_counts"),
+            (self.with_first_pages([self.verified(self.receipts[0], proofs=[0])])[0], "review_proof_count"),
+        ):
+            with self.subTest(error=error):
+                status, stdout, stderr = self.evaluate([*receipts[:2], replacement, *receipts[3:]], cli=True)
+                self.assertEqual((status, stderr), (3, ""))
+                review = json.loads(stdout)["automatic_quality_replay"]
+                self.assertTrue(review["quality_gate"]["passed"])
+                self.assertFalse(review["first_page_gate"]["passed"])
+                self.assertEqual(review["stages"]["draft"]["first_page_reading"], {"receipt_error": error})
+                self.assertEqual(review["stages"]["draft"]["overlap_verified_reading"]["verified_pairs"], 0)
+
+    def test_partial_duplicate_and_reordered_first_pages_block_independently(self):
+        full = self.with_verified()
+        receipts = self.with_first_pages(full)
+        for variant, order_error in (
+            ([*receipts[:2], *receipts[3:]], False),
+            ([*receipts[:3], receipts[2], *receipts[3:]], True),
+            ([*receipts[:2], receipts[3], receipts[2], *receipts[4:]], True),
+        ):
+            with self.subTest(order_error=order_error):
+                review = self.evaluate(variant)["automatic_quality_replay"]
+                gate = review["first_page_gate"]
+                self.assertFalse(gate["passed"])
+                self.assertEqual("first_page_receipt_order" in gate["blocking_reasons"], order_error)
+                self.assertEqual(review["stages"]["draft"]["first_page_reading"],
+                                 {"receipt_error": "review_first_page_missing"})
+                self.assertEqual(review["quality_gate"], self.evaluate(full)["automatic_quality_replay"]["quality_gate"])
+
+        no_full = [*self.receipts[:1], receipts[2], *self.receipts[1:]]
+        review = self.evaluate(no_full)["automatic_quality_replay"]
+        self.assertIn("first_page_full_audit_required", review["first_page_gate"]["blocking_reasons"])
+        self.assertNotIn("overlap_verified_reading", review["stages"]["draft"])
+
     def test_verified_receipts_score_folded_and_trimmed_passages(self):
         _, first, processed, _, turn, ending, reviewed, _ = self.receipts
         first = first.replace("pending_before=1", "pending_before=3")
@@ -1333,7 +1429,7 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         revised = {"id": 99, "text": "one four two three", "pass": 3}
         revised_late = {"id": 101, "text": "two three two", "pass": 1}
         restored = {"id": 102, "text": "opening words", "pass": 1}
-        restored_raw = {**restored, "text": "opening words full ending"}
+        restored_raw = {**restored, "text": "opening words full clear restored ending"}
         draft = self.reading("draft", recordings=3)
         processed_reading = self.reading("processed", recordings=3, indexed=3, checkedAnchors=3,
                                          overlapsToVerify=1, entries=[restored, early, late])
@@ -1372,7 +1468,7 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         final_first_pass = processed_stage["overlap_verified_reading"]
         self.assertEqual(final_first_pass["verified_pairs"], 1)
         self.assertEqual(final_first_pass["primary_passage_counts"]["first_pass"], 2)
-        self.assertEqual(final_first_pass["word_accuracy"]["errors"], 4)
+        self.assertEqual(final_first_pass["word_accuracy"]["errors"], 6)
         final = stages["reviewed"]["overlap_verified_reading"]
         self.assertEqual(final["verified_pairs"], 1)
         self.assertEqual(final["word_accuracy"]["errors"], 1)
@@ -1388,6 +1484,48 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         self.assertEqual(overlap_gain["word_error_reductions"]["draft_to_reviewed"],
                          {"errors_reduced": 0, "outcome": "unchanged_imperfect"})
         self.assertFalse(overlap_gain["improvement_gate"]["passed"])
+
+        first_pages = self.with_first_pages(receipts)
+        result = report(first_pages, "one four two three two five".split())
+        self.assertEqual(result["quality_gate"], overlap_gain["quality_gate"])
+        for stage in result["stages"]:
+            self.assertEqual(result["stages"][stage]["overlap_verified_reading"],
+                             overlap_gain["stages"][stage]["overlap_verified_reading"])
+        reviewed_page = result["stages"]["reviewed"]["first_page_reading"]
+        self.assertEqual(reviewed_page["comparisons"]["reviewed"]["error_delta"], -1)
+        self.assertEqual(reviewed_page["verified_pairs"], 1)
+
+        tradeoff_reference = f"{restored_raw['text']} {early['text']} {late['text']}".split()
+        tradeoff = report(first_pages, tradeoff_reference)
+        comparison = tradeoff["stages"]["processed"]["first_page_reading"]["comparisons"]["processed"]
+        self.assertEqual(comparison, {
+            "error_delta": -2, "definite_reference_word_losses": 2, "definite_reference_word_gains": 4,
+        })
+        self.assertIn("processed_first_page_definite_reference_word_loss_from_processed",
+                      tradeoff["first_page_gate"]["blocking_reasons"])
+
+        # The full model can confirm more than the immediately displayed page.
+        partial = self.with_first_pages([self.verified(reviewed_reading)])[0]
+        subset = report([*first_pages[:-2], partial, reviewed_verified])
+        self.assertEqual(subset["stages"]["reviewed"]["first_page_reading"]["verified_pairs"], 0)
+        self.assertEqual(subset["stages"]["reviewed"]["overlap_verified_reading"]["verified_pairs"], 1)
+
+        # An acoustically plausible cut is unconfirmed if only the first page claims it.
+        unconfirmed = report([*first_pages[:-1], self.verified(reviewed_reading)])
+        self.assertEqual(unconfirmed["stages"]["reviewed"]["first_page_reading"],
+                         {"receipt_error": "review_first_page_unconfirmed"})
+        self.assertFalse(unconfirmed["first_page_gate"]["passed"])
+
+        hidden_fold = self.with_first_pages([self.verified(reviewed_reading, lines=[revised])])[0]
+        hidden = report([*first_pages[:-2], hidden_fold, reviewed_verified])
+        self.assertEqual(hidden["stages"]["reviewed"]["first_page_reading"],
+                         {"receipt_error": "review_verified_fold"})
+
+        # Even equal proof lists cannot describe two different projections.
+        spoof = self.with_first_pages([self.verified(reviewed_reading, verifiedPairs=1, proofs=[0])])[0]
+        spoofed = report([*first_pages[:-2], spoof, reviewed_verified])
+        self.assertEqual(spoofed["stages"]["reviewed"]["first_page_reading"],
+                         {"receipt_error": "review_first_page_projection"})
 
         for entries, category in (
             ([revised_late, revised], "review_verified_source"),

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import json
 from pathlib import Path
 import struct
@@ -22,16 +21,31 @@ def change(baseline, candidate):
     return {"baseline": baseline, "candidate": candidate, "delta": candidate - baseline}
 
 
-def definite_word_losses(stage, baseline, candidate):
-    reference = baseline.reference
-    baseline_every, _ = baseline.positions[stage]
-    _, candidate_possible = candidate.positions[stage]
-    fixed = Counter(reference[index] for index in baseline_every)
-    lost_positions = Counter(reference[index] for index in baseline_every - candidate_possible)
-    # Each literal occurrence can match at most one reference position. The
-    # two bounds can describe the same loss, so take the larger one per word.
-    missing_occurrences = fixed - candidate.literal_counts[stage]
-    return sum((lost_positions | missing_occurrences).values())
+def compare_first_pages(baseline, baseline_matches, candidate, candidate_matches):
+    changes, reasons = {}, []
+    for stage in SAVED_STAGES:
+        layer = f"{stage}_first_page"
+        old = baseline["stages"][stage].get("first_page_reading", {}).get("word_accuracy")
+        new = candidate["stages"][stage].get("first_page_reading", {}).get("word_accuracy")
+        if old is None or new is None:
+            reasons.append(f"{layer}_comparison_unavailable")
+            continue
+        paced.require(all(layer in matches.positions and layer in matches.literal_counts
+                          for matches in (baseline_matches, candidate_matches)), "comparison_first_page_matches_required")
+        errors = change(old["errors"], new["errors"])
+        losses = paced.definite_word_losses(layer, baseline_matches, candidate_matches)
+        gains = paced.definite_word_losses(layer, candidate_matches, baseline_matches)
+        changes[stage] = {
+            "errors": errors,
+            "word_error_rate": change(old["word_error_rate"], new["word_error_rate"]),
+            "definite_reference_word_losses": losses,
+            "definite_reference_word_gains": gains,
+        }
+        if errors["delta"] > 0:
+            reasons.append(f"{layer}_more_errors")
+        if losses:
+            reasons.append(f"{layer}_definite_reference_word_loss")
+    return changes, {"passed": not reasons, "blocking_reasons": reasons}
 
 
 def compare_runs(baseline, baseline_matches, candidate, candidate_matches):
@@ -65,8 +79,8 @@ def compare_runs(baseline, baseline_matches, candidate, candidate_matches):
     stage_changes = {}
     for stage in before:
         errors = change(before[stage]["errors"], after[stage]["errors"])
-        losses = definite_word_losses(stage, baseline_matches, candidate_matches)
-        gains = definite_word_losses(stage, candidate_matches, baseline_matches)
+        losses = paced.definite_word_losses(stage, baseline_matches, candidate_matches)
+        gains = paced.definite_word_losses(stage, candidate_matches, baseline_matches)
         stage_changes[stage] = {
             "errors": errors,
             "definite_reference_word_losses": losses,
@@ -90,7 +104,8 @@ def compare_runs(baseline, baseline_matches, candidate, candidate_matches):
         reasons.extend(f"{stage}_fewer_{key}" for key in ("indexed_rows", "checked_anchors") if counts[key]["delta"] < 0)
 
     within_run = {name: report["quality_gate"] for name, report in reviews.items()}
-    return {
+    first_pages = {name: review["first_page_gate"] for name, review in reviews.items() if "first_page_gate" in review}
+    result = {
         "reference_set": baseline["reference_set"],
         "reference_words": baseline["reference_words"],
         "spacing": baseline["spacing"],
@@ -100,13 +115,25 @@ def compare_runs(baseline, baseline_matches, candidate, candidate_matches):
         "matched_gate": {"passed": not reasons, "blocking_reasons": reasons},
         "passed": not reasons and within_run["candidate"]["passed"],
     }
+    if first_pages:
+        if first_pages.keys() == reviews.keys():
+            stage_changes, gate = compare_first_pages(old_review, baseline_matches, new_review, candidate_matches)
+            result["first_page_stages"] = stage_changes
+            result["first_page_matched_gate"] = gate
+            result["passed"] = result["passed"] and gate["passed"]
+        candidate_page = first_pages.setdefault("candidate", {
+            "passed": False, "blocking_reasons": ["first_page_receipts_missing"],
+        })
+        result["first_page_gates"] = first_pages
+        result["passed"] = result["passed"] and candidate_page["passed"]
+    return result
 
 
 def evaluate_run(args, name):
     receipts = {key: getattr(args, f"{name}_{key}") for key in RECEIPTS}
     evidence = []
     report = paced.evaluate(args.inventory, args.pcm, **receipts, match_observer=evidence.append,
-                            require_bound_pcm=True)
+                            require_bound_pcm=True, require_first_pages=name == "candidate" and args.require_first_pages)
     return report, evidence[0] if evidence else None
 
 
@@ -117,6 +144,8 @@ def main(argv=None):
     for name in ("baseline", "candidate"):
         for receipt in RECEIPTS:
             parser.add_argument(f"--{name}-{receipt.replace('_', '-')}", type=Path, required=True)
+    parser.add_argument("--require-first-pages", action="store_true",
+                        help="Require all three first-page receipts from the candidate.")
     args = parser.parse_args(argv)
     try:
         report = compare_runs(*evaluate_run(args, "baseline"), *evaluate_run(args, "candidate"))

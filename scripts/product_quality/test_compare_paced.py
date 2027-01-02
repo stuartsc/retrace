@@ -10,6 +10,7 @@ from paced_report import InputError, score_layers
 
 STAGES = ("live", "live_and_history", "draft", "processed", "reviewed",
           "draft_verified", "processed_verified", "reviewed_verified")
+FIRST_PAGE_STAGES = ("draft_first_page", "processed_first_page", "reviewed_first_page")
 
 
 def run(errors=22, *, spacing="room", corpus="vctk-24", reason=None, indexed=11, recovered=11):
@@ -39,7 +40,8 @@ def run(errors=22, *, spacing="room", corpus="vctk-24", reason=None, indexed=11,
 
 def scored_stages(reference, default, **overrides):
     evidence = []
-    readings = {stage: [overrides.get(stage, default)] for stage in STAGES}
+    first_pages = tuple(stage for stage in FIRST_PAGE_STAGES if stage in overrides)
+    readings = {stage: [overrides.get(stage, default)] for stage in (*STAGES, *first_pages)}
     scores = score_layers(reference.split(), readings, {}, match_observer=evidence.append)
     return scores, evidence[0]
 
@@ -57,6 +59,10 @@ def run_from_words(reference, default, **overrides):
     for stage, result in report["automatic_quality_replay"]["stages"].items():
         result["word_accuracy"] = scores[stage]
         result["overlap_verified_reading"]["word_accuracy"] = scores[f"{stage}_verified"]
+        if f"{stage}_first_page" in scores:
+            result["first_page_reading"] = {"word_accuracy": scores[f"{stage}_first_page"]}
+    if all(stage in scores for stage in FIRST_PAGE_STAGES):
+        report["automatic_quality_replay"]["first_page_gate"] = {"passed": True, "blocking_reasons": []}
     return report, evidence
 
 
@@ -82,6 +88,53 @@ class PacedComparisonTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertEqual(report["within_run"]["candidate"]["blocking_reasons"],
                          ["reviewed_more_errors_than_draft"])
+
+    def test_candidate_first_page_has_a_separate_gate_from_legacy_comparison(self):
+        old, candidate = run(), run()
+        candidate["automatic_quality_replay"]["first_page_gate"] = {
+            "passed": False, "blocking_reasons": ["draft_first_page_receipt_error"],
+        }
+        report = compare_runs(old, matches(), candidate, matches())
+        self.assertTrue(report["matched_gate"]["passed"])
+        self.assertTrue(report["within_run"]["candidate"]["passed"])
+        self.assertFalse(report["first_page_gates"]["candidate"]["passed"])
+        self.assertFalse(report["passed"])
+
+        candidate["automatic_quality_replay"]["first_page_gate"] = {"passed": True, "blocking_reasons": []}
+        self.assertTrue(compare_runs(old, matches(), candidate, matches())["passed"])
+        self.assertFalse(compare_runs(candidate, matches(), old, matches())["passed"])
+
+    def test_matched_first_page_cannot_trade_a_correct_word_for_fewer_errors(self):
+        reference = "go go quickly now"
+        ordinary = "go very slowly later"
+        stable = {"draft_first_page": ordinary, "processed_first_page": ordinary}
+        baseline = run_from_words(reference, ordinary, **stable, reviewed_first_page="go go slowly later")
+        candidate = run_from_words(reference, ordinary, **stable, reviewed_first_page="go quickly now")
+        report = compare_runs(*baseline, *candidate)
+        self.assertTrue(report["matched_gate"]["passed"])
+        self.assertTrue(report["first_page_gates"]["candidate"]["passed"])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["first_page_matched_gate"]["blocking_reasons"],
+                         ["reviewed_first_page_definite_reference_word_loss"])
+        self.assertEqual(report["first_page_stages"]["reviewed"], {
+            "errors": {"baseline": 2, "candidate": 1, "delta": -1},
+            "word_error_rate": {"baseline": .5, "candidate": .25, "delta": -.25},
+            "definite_reference_word_losses": 1,
+            "definite_reference_word_gains": 2,
+        })
+
+    def test_more_first_page_errors_block_each_stage_without_a_definite_word_loss(self):
+        reference = "violet lanterns travel home"
+        baseline = run_from_words(reference, reference, **dict.fromkeys(FIRST_PAGE_STAGES, reference))
+        for stage in FIRST_PAGE_STAGES:
+            with self.subTest(stage=stage):
+                pages = dict.fromkeys(FIRST_PAGE_STAGES, reference)
+                pages[stage] += " twice"
+                candidate = run_from_words(reference, reference, **pages)
+                report = compare_runs(*baseline, *candidate)
+                self.assertTrue(report["matched_gate"]["passed"])
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["first_page_matched_gate"]["blocking_reasons"], [f"{stage}_more_errors"])
 
     def test_a_matching_candidate_can_fix_the_baseline_gate(self):
         report = compare_runs(run(reason="reviewed_no_error_reduction_from_draft"), matches(), run(), matches())
@@ -171,13 +224,14 @@ class PacedComparisonTests(unittest.TestCase):
                 args.extend((f"--{label}-{name}", f"{label}-{name}"))
 
         def evaluate(inventory, pcm, replay_log, presentation, *,
-                     replay_stderr, presentation_stderr, match_observer, require_bound_pcm):
+                     replay_stderr, presentation_stderr, match_observer, require_bound_pcm, require_first_pages):
             label = replay_log.name.removesuffix("-replay-log")
             self.assertEqual((inventory, pcm, presentation),
                              (Path("inventory"), Path("pcm"), Path(f"{label}-presentation")))
             self.assertEqual(replay_stderr, Path(f"{label}-replay-stderr"))
             self.assertEqual(presentation_stderr, Path(f"{label}-presentation-stderr"))
             self.assertTrue(require_bound_pcm)
+            self.assertFalse(require_first_pages)
             match_observer(matches())
             return run()
 
@@ -188,6 +242,31 @@ class PacedComparisonTests(unittest.TestCase):
                     main(args[:-2])
             self.assertEqual(missing.exception.code, 2)
             self.assertEqual(scorer.call_count, 2)
+
+    def test_acceptance_flag_applies_only_to_candidate_and_blocks_stripped_receipts(self):
+        args = ["--inventory", "inventory", "--pcm", "pcm", "--require-first-pages"]
+        for label in ("baseline", "candidate"):
+            for name in ("replay-log", "presentation", "replay-stderr", "presentation-stderr"):
+                args.extend((f"--{label}-{name}", f"{label}-{name}"))
+
+        gate = {"passed": False, "blocking_reasons": ["draft_first_page_receipt_error"]}
+        for stripped in (True, False):
+            def evaluate(inventory, pcm, replay_log, presentation, **options):
+                candidate = replay_log.name == "candidate-replay-log"
+                self.assertEqual(options["require_first_pages"], candidate)
+                pages = dict.fromkeys(FIRST_PAGE_STAGES, "lanterns") if candidate and not stripped else {}
+                result, evidence = run_from_words("lanterns", "lanterns", **pages)
+                if candidate and stripped:
+                    result["automatic_quality_replay"]["first_page_gate"] = gate
+                options["match_observer"](evidence)
+                return result
+
+            stdout, stderr = StringIO(), StringIO()
+            with self.subTest(stripped=stripped), patch("compare_paced.paced.evaluate", side_effect=evaluate), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(main(args), 3 if stripped else 0)
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertIn('"first_page_gates"', stdout.getvalue())
 
 
 if __name__ == "__main__":
