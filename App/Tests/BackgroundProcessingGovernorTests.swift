@@ -377,6 +377,234 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         await governor.close()
     }
 
+    func testOnlyTheNativeHoldLetsFreshSpeechOvertakeAPacedReservation() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 0))
+        let route = NativeMutationFence()
+        await governor.livePreviewSpeechWindowArrived()
+        let sharedPreview = await governor.isRestingPacedTranscription(.overdueTranscription)
+        XCTAssertFalse(sharedPreview)
+        await governor.livePreviewSpeechWindowArrived(requiring: route)
+        for kind in [BackgroundProcessingKind.overdueTranscription, .recentTranscription] {
+            let blocked = await governor.isRestingPacedTranscription(kind)
+            XCTAssertTrue(blocked, "The worker must be free to request a fresh turn instead")
+        }
+        let fresh = await governor.isRestingPacedTranscription(.freshTranscription)
+        XCTAssertFalse(fresh)
+        route.invalidate()
+        let stale = await governor.isRestingPacedTranscription(.recentTranscription)
+        XCTAssertFalse(stale)
+        let next = NativeMutationFence()
+        await governor.livePreviewSpeechWindowArrived(requiring: next)
+        clock.advance(BackgroundProcessingGovernor.liveSpeechQuietSeconds)
+        let resumed = await governor.isRestingPacedTranscription(.recentTranscription)
+        XCTAssertFalse(resumed, "Oldest-turn debt can now be served")
+        await governor.close()
+    }
+
+    func testSustainedNativeSpeechLetsOneFreshRecordingRunAndStillYieldsToLocalPreview() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let route = NativeMutationFence()
+        clock.advance(1)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 0))
+        await governor.livePreviewSpeechWindowArrived(requiring: route)
+        let saved = Task { try await governor.acquire(.freshTranscription) }
+        try await waitForQueue(governor, count: 1)
+
+        for _ in 0..<30 {
+            clock.advance(1)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 0))
+            await governor.livePreviewSpeechWindowArrived(requiring: route)
+        }
+        let early = await governor.snapshot()
+        XCTAssertNil(early.activeKind)
+
+        clock.advance(1)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 0))
+        await governor.livePreviewSpeechWindowArrived(requiring: route)
+        let admitted = await governor.snapshot()
+        guard admitted.activeKind == .freshTranscription else {
+            saved.cancel()
+            await governor.close()
+            return XCTFail("Continuously deferred saved speech never got a turn")
+        }
+        let permit = try await saved.value
+        XCTAssertEqual(permit.threadCount, 1)
+        clock.advance(1)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 0))
+        await governor.livePreviewSpeechWindowArrived(requiring: route)
+        XCTAssertFalse(permit.cancellation.isCancelled)
+        await governor.livePreviewSpeechWindowArrived()
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        await governor.release(permit)
+        await governor.close()
+    }
+
+    func testNativeSpeechReliefExpiresAndOnlyFreshSpeechCanUseItAgainAfterRest() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let route = NativeMutationFence()
+        await advanceNativeSpeech(1, clock: clock, governor: governor, route: route)
+        let firstRequest = Task { try await governor.acquire(.freshTranscription) }
+        try await waitForQueue(governor, count: 1)
+        await advanceNativeSpeech(31, clock: clock, governor: governor, route: route)
+        let firstAdmission = await governor.snapshot()
+        guard firstAdmission.activeKind == .freshTranscription else {
+            await governor.close()
+            return XCTFail("Saved speech did not get its first turn")
+        }
+        let first = try await firstRequest.value
+        let pendingKinds: [BackgroundProcessingKind] = [.overdueTranscription, .recentTranscription, .localAudioRefinement]
+        let olderRequests = pendingKinds.map { kind in Task { try await governor.acquire(kind) } }
+        let secondRequest = Task { try await governor.acquire(.freshTranscription) }
+        try await waitForQueue(governor, count: 4)
+
+        await advanceNativeSpeech(19, clock: clock, governor: governor, route: route, appCPU: 120)
+        XCTAssertFalse(first.cancellation.isCancelled, "The decoder's own CPU burst must not undo its turn")
+        await governor.setProcessNow(true)
+        await governor.setProcessNow(false)
+        clock.advance(1)
+        XCTAssertTrue(first.cancellation.isCancelled, "The native token expires without a resource refresh")
+        await governor.release(first)
+        await advanceNativeSpeech(89, clock: clock, governor: governor, route: route)
+        let resting = await governor.snapshot()
+        XCTAssertNil(resting.activeKind)
+        XCTAssertEqual(resting.waitingCount, 4)
+        let dashboard = try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            try await governor.tryAcquire(.dashboardRefresh)
+        }
+        XCTAssertNil(dashboard)
+        if let dashboard { await governor.release(dashboard) }
+
+        await advanceNativeSpeech(1, clock: clock, governor: governor, route: route)
+        let resumed = await governor.snapshot()
+        guard resumed.activeKind == .freshTranscription else {
+            secondRequest.cancel()
+            olderRequests.forEach { $0.cancel() }
+            if let kind = resumed.activeKind, let index = pendingKinds.firstIndex(of: kind),
+               let unexpected = try? await olderRequests[index].value {
+                await governor.release(unexpected)
+            }
+            await governor.close()
+            return XCTFail("The next turn did not admit the recent recording after its full rest")
+        }
+        olderRequests.forEach { $0.cancel() }
+        await governor.release(try await secondRequest.value)
+        await governor.close()
+        for request in olderRequests {
+            do { _ = try await request.value; XCTFail("Older audio or review used a fresh recording's turn") }
+            catch is CancellationError {}
+        }
+    }
+
+    func testDeferralNeedsWaitingFreshSpeechAndContinuousAuthorisedNativeEvents() async throws {
+        let clock = QuietGrantClock(), continuous = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now },
+                                                     reviewSampleTime: { continuous.now })
+        let firstRoute = NativeMutationFence()
+        await advanceNativeSpeech(35, clock: clock, continuous: continuous, governor: governor, route: firstRoute)
+        let saved = Task { try await governor.acquire(.freshTranscription) }
+        try await waitForQueue(governor, count: 1)
+        await advanceNativeSpeech(29, clock: clock, continuous: continuous, governor: governor, route: firstRoute)
+        let afterLateDemand = await governor.snapshot()
+        XCTAssertNil(afterLateDemand.activeKind, "Native speech without a waiting row earns no time")
+
+        firstRoute.invalidate()
+        let secondRoute = NativeMutationFence()
+        await advanceNativeSpeech(1, clock: clock, continuous: continuous, governor: governor, route: secondRoute)
+        await advanceNativeSpeech(28, clock: clock, continuous: continuous, governor: governor, route: secondRoute)
+        await governor.livePreviewSpeechWindowArrived(requiring: firstRoute)
+        let afterRevokedRoute = await governor.snapshot()
+        XCTAssertNil(afterRevokedRoute.activeKind, "Revoked routes cannot carry time into a new stream")
+
+        // Native uptime can advance during sleep while the governor's other
+        // clock and its ordinary saved-audio hold have barely advanced.
+        continuous.advance(60)
+        await advanceNativeSpeech(1, clock: clock, continuous: continuous, governor: governor, route: secondRoute)
+        let afterSleep = await governor.snapshot()
+        XCTAssertNil(afterSleep.activeKind, "A silent gap cannot qualify the next native event")
+        saved.cancel()
+        if (await governor.snapshot()).activeKind == .freshTranscription, let permit = try? await saved.value {
+            await governor.release(permit)
+        }
+        await governor.close()
+    }
+
+    func testNativeSpeechReliefStartsOnlyWithMeasuredCPUAndHostHeadroom() async throws {
+        for (appCPU, hostCPU) in [(100.0, 25.0), (12.0, 70.0)] {
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+            let route = NativeMutationFence()
+            await advanceNativeSpeech(1, clock: clock, governor: governor, route: route)
+            let saved = Task { try await governor.acquire(.freshTranscription) }
+            try await waitForQueue(governor, count: 1)
+            await advanceNativeSpeech(35, clock: clock, governor: governor, route: route, appCPU: appCPU, hostCPU: hostCPU)
+            let busy = await governor.snapshot()
+            guard busy.activeKind == nil else {
+                await governor.release(try await saved.value)
+                await governor.close()
+                return XCTFail("Native speech relief started at application CPU \(appCPU) and host CPU \(hostCPU)")
+            }
+            await advanceNativeSpeech(30, clock: clock, governor: governor, route: route)
+            let early = await governor.snapshot()
+            XCTAssertNil(early.activeKind, "Native speech during load cannot bank eligibility for later")
+            await advanceNativeSpeech(1, clock: clock, governor: governor, route: route)
+            let recovered = await governor.snapshot()
+            guard recovered.activeKind == .freshTranscription else {
+                await governor.close()
+                return XCTFail("The recording stayed deferred after CPU and host load recovered")
+            }
+            await governor.release(try await saved.value)
+            await governor.close()
+        }
+    }
+
+    func testNativeSpeechReliefYieldsToDictationAndUnsafeResources() async throws {
+        enum Interruption: CaseIterable { case dictation, heat, thermal, memory, host, measurement, spool }
+        for interruption in Interruption.allCases {
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+            let route = NativeMutationFence()
+            await advanceNativeSpeech(1, clock: clock, governor: governor, route: route)
+            let saved = Task { try await governor.acquire(.freshTranscription) }
+            try await waitForQueue(governor, count: 1)
+            await advanceNativeSpeech(31, clock: clock, governor: governor, route: route)
+            let state = await governor.snapshot()
+            guard state.activeKind == .freshTranscription else {
+                await governor.close()
+                return XCTFail("The fixture could not admit a fresh turn for \(interruption)")
+            }
+            let permit = try await saved.value
+            switch interruption {
+            case .dictation: await governor.yieldToDictation()
+            case .spool: await governor.setOriginalSpoolPressure(true)
+            case .measurement: await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: .unavailable))
+            case .host: await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 0, app: 60, host: 90))
+            case .heat, .thermal, .memory:
+                await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 12, uptime: clock.now),
+                    heldBackByHeat: interruption == .heat, seriousThermalPressure: interruption == .thermal,
+                    memoryUnderPressure: interruption == .memory))
+            }
+            XCTAssertTrue(permit.cancellation.isCancelled, "\(interruption)")
+            await governor.release(permit)
+            await governor.close()
+        }
+    }
+
+    private func advanceNativeSpeech(_ seconds: Int, clock: QuietGrantClock, continuous: QuietGrantClock? = nil,
+                                     governor: BackgroundProcessingGovernor, route: NativeMutationFence,
+                                     appCPU: Double = 12, hostCPU: Double = 25) async {
+        for _ in 0..<seconds {
+            clock.advance(1)
+            continuous?.advance(1)
+            await governor.updateEnvironment(quietReviewEnvironment(continuous?.now ?? clock.now, idle: 10,
+                                                                     app: appCPU, host: hostCPU))
+            await governor.livePreviewSpeechWindowArrived(requiring: route)
+        }
+    }
+
     func testSavedRecordingLetsColdReviewFinishAndRetainsItsCPUCooldown() async throws {
         let clock = QuietGrantClock()
         let events = AutomaticReviewEvents()
