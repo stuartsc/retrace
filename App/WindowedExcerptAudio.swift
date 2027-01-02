@@ -67,6 +67,10 @@ enum WindowedExcerptAudio {
         } else {
             bytes = try await media.verifiedBytes(for: manifest, recordMetrics: false)
         }
+        if batch.requiresVerifiedRecoveryMedia,
+           try await markers.audioManifest(relativePath: batch.audioPath, recordMetrics: false) != manifest {
+            throw MarkerAudioMediaError.unavailable
+        }
         try BackgroundProcessingContext.checkCancellation()
         guard try await matches(manifest) else {
             throw MarkerAudioMediaError.unavailable

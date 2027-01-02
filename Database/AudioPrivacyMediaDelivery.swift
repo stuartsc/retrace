@@ -2,6 +2,17 @@ import Foundation
 import Shared
 import SQLCipher
 
+extension RecoveryRecording {
+    func matchesStagedOriginal(_ original: AudioMediaManifest) -> Bool {
+        guard isValid, !sourceMappingIncomplete, original.relativePath == relativePath,
+              original.sha256 == sha256, original.source == source, original.frameCount == frameCount,
+              original.sampleRate == 16_000, original.sourceRanges == sourceRanges,
+              original.privacySampleMap == privacySampleMap, original.originalZeroCoverage == originalZeroCoverage
+        else { return false }
+        return isRegisteredAAC ? !original.hasRecoveryPCMOrigin : original.hasRecoveryPCMOrigin
+    }
+}
+
 public struct AudioPrivacyPlaybackSpan: Sendable, Equatable {
     public let rowID: Int64
     public let path: String
@@ -73,17 +84,11 @@ extension DatabaseManager {
         return try await reserveStagedErasure(id, identity: captureID.uuidString, original: original, originalMissing: false)
     }
 
-    /// Recovery WAVs have no original-channel blank proof. Bind their entire metadata receipt to the
-    /// same erasure work. A missing WAV requires an exact retirement claim or a completed retirement.
+    /// Bind the verified AAC or recovery WAV and its clocks to this exact cut.
+    /// A missing original needs a retirement claim or completed retirement.
     public func reserveStagedRecoveryErasure(_ id: UUID, recording: RecoveryRecording, original: AudioMediaManifest,
                                              originalMissing: Bool) async throws -> AudioPrivacyMediaWork {
-        guard recording.isValid, !recording.sourceMappingIncomplete,
-              original.relativePath == recording.relativePath, original.sha256 == recording.sha256,
-              original.source == recording.source, original.frameCount == recording.frameCount, original.sampleRate == 16_000,
-              original.sourceRanges == recording.sourceRanges, original.privacySampleMap == recording.privacySampleMap,
-              original.originalZeroCoverage == nil, original.hasRecoveryPCMOrigin else {
-            throw AudioPrivacyIntervalError.conflict
-        }
+        guard recording.matchesStagedOriginal(original) else { throw AudioPrivacyIntervalError.conflict }
         let commitment = recording.commitment
         try CompanionBounds.digest(commitment)
         return try await reserveStagedErasure(id, identity: recording.id.uuidString + ":" + commitment,
@@ -172,25 +177,21 @@ extension DatabaseManager {
             old_path TEXT NOT NULL,new_path TEXT NOT NULL,sha TEXT NOT NULL,frames INTEGER NOT NULL,
             UNIQUE(interval_id,old_path))
             """)
+        let aacOrigin = try !original.hasRecoveryPCMOrigin &&
+            (RegisteredAACPath.journalID(original.relativePath) != nil ||
+                RecoveryReviewSources.isAACSuccessor(db, path: original.relativePath, source: original.source, digest: original.sha256))
         if let replacement, let clock = try privacyMediaClock(id), let packetMap = replacement.privacySampleMap,
            let first = packetMap.packets.first, let last = packetMap.packets.last {
-            guard first.frame == 0, last.frame + last.count == replacement.frameCount, first.nanos <= UInt64(Int64.max),
-                  last.nanos <= UInt64(Int64.max) - UInt64(last.count)*62_500 else { throw AudioPrivacyIntervalError.conflict }
-            let lower = first.nanos, upper = last.nanos + UInt64(last.count)*62_500
-            let cutoff = clock.nanos - 300_000_000_000
-            guard upper <= cutoff || lower >= clock.nanos else { throw AudioPrivacyIntervalError.conflict }
-            let time: (UInt64) -> Double = { value in clock.date.timeIntervalSince1970 + Double(Int64(value) - Int64(clock.nanos))/1_000_000_000 }
-            var lowerMS = Int64((time(lower)*1_000).rounded(.down)), upperMS = Int64((time(upper)*1_000).rounded(.down))
-            if upper <= cutoff { upperMS = min(upperMS,Int64((interval.start.timeIntervalSince1970*1_000).rounded(.down))) }
-            else { lowerMS = max(lowerMS,Int64((clock.date.timeIntervalSince1970*1_000).rounded(.up))) }
-            guard lowerMS < upperMS else { throw AudioPrivacyIntervalError.conflict }
+            let (lowerMS, upperMS) = try AudioPrivacySQL.successorTimestamps(
+                first: first, last: last, frames: replacement.frameCount, clock: clock)
             let prior = try PipelineSQL.integers(db, "SELECT row_id FROM retrace_audio_erasure_playback WHERE interval_id=? AND old_path=?",
                                                  [.text(id.uuidString),.text(original.relativePath)])
+            let blank = replacement.originalZeroCoverage?.covers(track: replacement.source, frames: replacement.frameCount,
+                ranges: replacement.sourceRanges) == true
             let rawID: Int64
             if let existing = prior.first {
                 rawID = existing
             } else {
-                let blank = replacement.originalZeroCoverage?.covers(track: replacement.source, frames: replacement.frameCount, ranges: replacement.sourceRanges) == true
                 try PipelineSQL.execute(db, """
                     INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcription_pass,pipeline_version,transcript_status,audio_variant,quality_flags)
                     VALUES('',?,?,?,?,1,?,?,'raw',nullif(?,''))
@@ -204,10 +205,12 @@ extension DatabaseManager {
             guard replacement.hasRecoveryPCMOrigin == original.hasRecoveryPCMOrigin else {
                 throw AudioPrivacyIntervalError.conflict
             }
-            if replacement.hasRecoveryPCMOrigin {
+            if replacement.hasRecoveryPCMOrigin || (aacOrigin && !blank) {
                 let folder = (original.relativePath as NSString).deletingLastPathComponent
                 let expected = folder + "/" + replacement.id.uuidString.lowercased() + ".m4a"
                 guard replacement.relativePath == expected, RecoveryReviewSources.isSuccessorPath(expected),
+                      replacement.sampleRate == 16_000, (1...1_920_000).contains(replacement.frameCount),
+                      (try? CompanionBounds.digest(replacement.sha256)) != nil,
                       try PipelineSQL.integers(db, """
                         SELECT EXISTS(SELECT 1 FROM main.retrace_audio_erasure_playback
                             WHERE row_id=? AND interval_id=? AND old_path=? AND new_path=? AND sha=? AND frames=?)
@@ -219,7 +222,8 @@ extension DatabaseManager {
                     throw AudioPrivacyIntervalError.conflict
                 }
                 try RecoveryReviewSources.record(db, path: expected, rawID: rawID, start: lowerMS,
-                    source: replacement.source, digest: replacement.sha256, isSuccessor: true)
+                    source: replacement.source, digest: replacement.sha256,
+                    origin: replacement.hasRecoveryPCMOrigin ? .recoveryWave : .aac)
             }
         }
         try PipelineSQL.execute(db, """
@@ -268,7 +272,8 @@ extension DatabaseManager {
                 AND f.path=v.path AND f.original_sha=v.digest WHERE v.row_id=a.id AND v.path=a.audio_path))
             """
         }
-        if AudioRecoveryPath.isRecording(original.relativePath), try PipelineSQL.integers(db, """
+        if AudioRecoveryPath.isRecording(original.relativePath) || RegisteredAACPath.journalID(original.relativePath) != nil,
+           try PipelineSQL.integers(db, """
             SELECT count(*) FROM sqlite_schema WHERE name IN ('retrace_recovery_recording','retrace_erasure_staged_blank')
             """) == [2] {
             permittedStatus += """
@@ -322,7 +327,7 @@ extension DatabaseManager {
             FROM audio_captures a
             JOIN retrace_recovery_review_sources m ON m.path=a.batch_audio_path AND m.source=a.source
             JOIN retrace_audio_erasure_playback r ON r.row_id=m.raw_id AND r.new_path=m.path AND r.sha=m.digest
-            WHERE a.id=?1 AND a.audio_path=?2 AND a.batch_audio_path=?2 AND m.is_successor=1
+            WHERE a.id=?1 AND a.audio_path=?2 AND a.batch_audio_path=?2 AND m.is_successor IN (1,2)
               AND a.id != r.row_id AND a.transcription_pass >= 1
             """ : ""
         let stmt = try NativeAudioPrivacyRead.prepare(db, sql: """
@@ -354,6 +359,32 @@ extension DatabaseManager {
 }
 
 extension AudioPrivacySQL {
+    /// Convert the verified sample edge to the raw row's saved civil bounds.
+    /// The same calculation fences recognition after the database reopens.
+    static func successorTimestamps(first: AudioPrivacySampleMap.Packet, last: AudioPrivacySampleMap.Packet,
+                                    frames: Int64, clock: AudioPrivacyInstant) throws -> (Int64, Int64) {
+        guard (1...1_920_000).contains(frames), first.frame == 0,
+              (1...frames).contains(last.count), last.frame == frames - last.count,
+              first.nanos <= UInt64(Int64.max), last.nanos <= UInt64(Int64.max) - UInt64(last.count) * 62_500,
+              (300_000_000_000...UInt64(Int64.max)).contains(clock.nanos) else { throw AudioPrivacyIntervalError.conflict }
+        let lower = first.nanos, upper = last.nanos + UInt64(last.count) * 62_500
+        let cutoff = clock.nanos - 300_000_000_000
+        guard upper <= cutoff || lower >= clock.nanos else { throw AudioPrivacyIntervalError.conflict }
+        let time: (UInt64) -> Double = {
+            clock.date.timeIntervalSince1970 + Double(Int64($0) - Int64(clock.nanos)) / 1_000_000_000
+        }
+        guard var lowerMS = Int64(exactly: (time(lower) * 1_000).rounded(.down)),
+              var upperMS = Int64(exactly: (time(upper) * 1_000).rounded(.down)),
+              let cutoffMS = Int64(exactly: ((clock.date.timeIntervalSince1970 - 300) * 1_000).rounded(.down)),
+              let clickMS = Int64(exactly: (clock.date.timeIntervalSince1970 * 1_000).rounded(.up)) else {
+            throw AudioPrivacyIntervalError.conflict
+        }
+        if upper <= cutoff { upperMS = min(upperMS, cutoffMS) }
+        else { lowerMS = max(lowerMS, clickMS) }
+        guard lowerMS < upperMS else { throw AudioPrivacyIntervalError.conflict }
+        return (lowerMS, upperMS)
+    }
+
     static func installErasureProofs(_ db: OpaquePointer) throws {
         try PipelineSQL.execute(db, """
             CREATE TABLE IF NOT EXISTS retrace_audio_erasure_buckets(interval_id TEXT NOT NULL,path TEXT NOT NULL,track TEXT NOT NULL,

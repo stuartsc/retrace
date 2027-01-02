@@ -77,7 +77,7 @@ public actor MarkerAudioMediaService {
               !receipt.sourceRanges.isEmpty else { throw VoiceRecognitionError.invalidInput }
         let hash = try Self.digest(relativePath: receipt.relativePath, root: root,
             expectedURL: receipt.fileURL, expectedSize: receipt.fileSize)
-        if AudioRecoveryPath.isRecording(receipt.relativePath) {
+        if AudioRecoveryPath.isRecording(receipt.relativePath) || RegisteredAACPath.journalID(receipt.relativePath) != nil {
             // The media bytes do not identify their track, sample ranges or
             // privacy clock. Reject a conflicting receipt before either store
             // can publish it and prevent replay of the original handoff.
@@ -87,6 +87,7 @@ public actor MarkerAudioMediaService {
                   intent.start == receipt.startTimestamp, intent.end == receipt.endTimestamp,
                   intent.sourceMappingIncomplete == receipt.sourceMappingIncomplete,
                   intent.sourceRanges == receipt.sourceRanges,
+                  !intent.isRegisteredAAC || intent.originalZeroCoverage == receipt.originalZeroCoverage,
                   intent.privacySampleMap == receipt.privacySampleMap else { throw MarkerAudioMediaError.invalidMedia }
         }
         let storeID = try await nativeStoreID()

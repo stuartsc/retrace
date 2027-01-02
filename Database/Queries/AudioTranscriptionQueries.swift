@@ -348,7 +348,8 @@ public actor AudioTranscriptionQueries {
            verifiedExcerptMedia == nil { return false }
         if let selected = batch.selectedPendingRow, verifiedExcerptMedia?.selectedRecording != selected { return false }
         if let media = verifiedExcerptMedia, let row = media.selectedRecording {
-            guard verifiesRegisteredAAC || (excerpt == nil && batch.windowedExcerpt == nil && registeredOriginal),
+            guard verifiesRegisteredAAC ||
+                  (excerpt == nil && batch.windowedExcerpt == nil && (registeredOriginal || batch.requiresVerifiedRecoveryMedia)),
                   let current = try readSelectedPendingRecording(row, storeID: media.manifest.nativeStoreID),
                   current.id == batch.id, current.audioPath.utf8.elementsEqual(batch.audioPath.utf8),
                   current.source == batch.source, current.startTimeMilliseconds == batch.startTimeMilliseconds,
@@ -463,11 +464,20 @@ public actor AudioTranscriptionQueries {
 
     private func recoveryManifestMatches(_ batch: UntranscribedBatch, manifest: AudioMediaManifest) throws -> Bool {
         guard manifest.relativePath.utf8.elementsEqual(batch.audioPath.utf8), manifest.source == batch.source,
-              manifest.hasRecoveryPCMOrigin, manifest.sampleRate == 16_000,
-              try RecallSQL.nativeStore(db) == manifest.nativeStoreID else { return false }
+              manifest.sampleRate == 16_000, try RecallSQL.nativeStore(db) == manifest.nativeStoreID else { return false }
         if AudioRecoveryPath.isRecording(batch.audioPath) {
+            guard manifest.hasRecoveryPCMOrigin else { return false }
             return try RecoveryReviewSources.originalManifestMatches(db, manifest: manifest,
                 pending: (batch.id, batch.startTimeMilliseconds, batch.audioSize))
+        }
+        guard batch.requiresVerifiedRecoveryMedia, batch.audioSize == 0 else { return false }
+        if !manifest.hasRecoveryPCMOrigin {
+            guard try RecoveryReviewSources.aacSuccessorIsCurrent(db, id: batch.id, path: batch.audioPath, source: batch.source,
+                start: batch.startTimeMilliseconds, end: batch.endTimeMilliseconds, manifest: manifest) else { return false }
+            do { try AudioPrivacySQL.requireAccessibleManifest(db, manifest: manifest) }
+            catch AudioPrivacyIntervalError.conflict { return false }
+            catch AudioPrivacyIntervalError.unavailable { return false }
+            return true
         }
         guard try RecoveryReviewSources.installed(db) else { return false }
         return try PipelineSQL.integers(db, """
@@ -874,7 +884,7 @@ public actor AudioTranscriptionQueries {
                 AND instr(\(flags), ',\(AudioPreparationMetadata.retainedLocalDraft),')>0
                 AND EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources m
                     WHERE m.raw_id=\(alias).id AND m.path=\(alias).audio_path
-                      AND m.source=\(alias).source AND m.start_time=\(alias).start_time AND m.is_successor=1)))
+                      AND m.source=\(alias).source AND m.start_time=\(alias).start_time AND m.is_successor IN (1,2))))
             """ : "\(alias).audio_size>0"
         return """
         (\(batchColumn) IS NULL AND \(alias).transcription_pass=1
@@ -1160,7 +1170,7 @@ public actor AudioTranscriptionQueries {
         if RecoveryReviewSources.isSuccessorPath(batchAudioPath) {
             if try RecoveryReviewSources.installed(db),
                let exactStart = try PipelineSQL.integers(db, """
-                 SELECT start_time FROM main.retrace_recovery_review_sources WHERE path=? AND source=? AND is_successor=1
+                 SELECT start_time FROM main.retrace_recovery_review_sources WHERE path=? AND source=? AND is_successor IN (1,2)
                  """, [.text(batchAudioPath), .text(source.rawValue)]).first {
                 guard rawStarts.first.map({ $0 == exactStart }) ?? true else { return nil }
                 return .init(source: source, startMilliseconds: exactStart, inputPass: inputPass, rows: rows)
@@ -1975,7 +1985,8 @@ public actor AudioTranscriptionQueries {
     /// Register one verified fallback recording. A committed receipt survives
     /// completion and deletion. Mapped audio can wait for its media manifest.
     public func commitRecoveryRecording(_ recording: RecoveryRecording, awaitingManifest: Bool = false) async throws -> Int64? {
-        try await writeRecoveryRecording(recording, operation: .register(awaitingManifest: awaitingManifest))
+        try await writeRecoveryRecording(recording, operation: .register(
+            awaitingManifest: awaitingManifest || recording.isRegisteredAAC))
     }
 
     /// Release a held row after the caller has confirmed its separate manifest.
@@ -2045,9 +2056,11 @@ public actor AudioTranscriptionQueries {
             let state = try recoveryRecordingState(rawID: rawID, identity: identity)
             if state != .retired {
                 try requireRecoveryPrivacyAccess(recording)
-                try RecoveryReviewSources.record(db, path: recording.relativePath, rawID: rawID, start: start,
-                    source: recording.source, digest: recording.sha256, isSuccessor: false,
-                    originalFrames: recording.sourceRanges.isEmpty ? nil : recording.frameCount)
+                if !recording.isRegisteredAAC {
+                    try RecoveryReviewSources.record(db, path: recording.relativePath, rawID: rawID, start: start,
+                        source: recording.source, digest: recording.sha256, isSuccessor: false,
+                        originalFrames: recording.sourceRanges.isEmpty ? nil : recording.frameCount)
+                }
             }
             if case .acknowledge(let expectedID) = operation {
                 guard expectedID == rawID else { throw DatabaseError.queryExecutionFailed("Recovery recording receipt has a different row") }
@@ -2085,9 +2098,11 @@ public actor AudioTranscriptionQueries {
             """, arguments + quality)
         guard sqlite3_changes(db) == 1 else { throw DatabaseError.queryExecutionFailed("Recovery recording was not inserted") }
         let rawID = sqlite3_last_insert_rowid(db)
-        try RecoveryReviewSources.record(db, path: recording.relativePath, rawID: rawID, start: start,
-            source: recording.source, digest: recording.sha256, isSuccessor: false,
-                    originalFrames: recording.sourceRanges.isEmpty ? nil : recording.frameCount)
+        if !recording.isRegisteredAAC {
+            try RecoveryReviewSources.record(db, path: recording.relativePath, rawID: rawID, start: start,
+                source: recording.source, digest: recording.sha256, isSuccessor: false,
+                        originalFrames: recording.sourceRanges.isEmpty ? nil : recording.frameCount)
+        }
         try PipelineSQL.execute(db, "INSERT INTO main.retrace_recovery_recording(id,commitment,raw_id) VALUES(?,?,?)",
                                 [id, .text(commitment), .integer(rawID)])
         guard sqlite3_changes(db) == 1 else { throw DatabaseError.queryExecutionFailed("Recovery recording receipt was not inserted") }
@@ -2485,6 +2500,7 @@ public actor AudioTranscriptionQueries {
 
     private static func isSelectablePendingPath(_ path: String, source: AudioSource, start: Int64) -> Bool {
         if isCanonicalPendingAACPath(path, source: source, start: start) { return true }
+        if RecoveryReviewSources.isSuccessorPath(path) { return source.isNativeCaptureTrack }
         guard path.hasPrefix("audio/"), AudioRecoveryPath.isRecording(path) else { return false }
         return (path as NSString).lastPathComponent.hasPrefix("batch_\(start)_\(source.rawValue)_")
     }
@@ -2493,9 +2509,18 @@ public actor AudioTranscriptionQueries {
         guard Self.isPendingRecordingCandidate(row), let path = row.audioPath,
               try RecallSQL.nativeStore(db) == storeID else { return nil }
         return try localWordingRow(id: row.id) { current, _ in
-            guard current.matches(row), let bytes = current.audioSize, bytes > 0,
-                  Self.isSelectablePendingPath(path, source: row.source, start: current.start),
+            guard current.matches(row), Self.isSelectablePendingPath(path, source: row.source, start: current.start),
                   try localWordingOwnsPath(path, rawID: row.id) else { return nil }
+            let bytes: Int64
+            if RecoveryReviewSources.isSuccessorPath(path) {
+                guard current.audioSize == nil,
+                      try RecoveryReviewSources.aacSuccessorIsCurrent(db, id: row.id, path: path,
+                        source: row.source, start: current.start, end: current.end) else { return nil }
+                bytes = 0
+            } else {
+                guard let size = current.audioSize, size > 0 else { return nil }
+                bytes = size
+            }
             var batch = UntranscribedBatch(id: row.id, startTime: row.startTime, endTime: row.endTime,
                 source: row.source, audioPath: path, audioSize: bytes, startTimeMilliseconds: current.start,
                 endTimeMilliseconds: current.end)
@@ -3871,7 +3896,7 @@ public actor AudioTranscriptionQueries {
         if let key { values += [.integer(key.start), .text(key.path)] }
         return try PipelineSQL.query(db, """
             SELECT start_time,path FROM main.retrace_recovery_review_sources INDEXED BY retrace_recovery_review_sources_time
-            WHERE \(bounds.joined(separator: " AND "))\(seek)
+            WHERE \(bounds.joined(separator: " AND "))\(seek) AND is_successor IN (0,1)
             ORDER BY start_time \(order), path \(order) LIMIT 25
             """, values) {
                 .init(start: sqlite3_column_int64($0, 0), path: String(cString: sqlite3_column_text($0, 1)))
@@ -5570,7 +5595,7 @@ public struct UntranscribedBatch: Sendable {
     public let audioSize: Int64
     package let requiresVerifiedRecoveryPCM: Bool
     package var requiresVerifiedRecoveryMedia: Bool {
-        audioSize == 0 && RecoveryReviewSources.isSuccessorPath(audioPath)
+        RecoveryReviewSources.isSuccessorPath(audioPath)
     }
     public let startTimeMilliseconds: Int64
     public let endTimeMilliseconds: Int64

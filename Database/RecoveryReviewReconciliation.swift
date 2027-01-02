@@ -17,6 +17,7 @@ package struct RecoveryReviewReconciliationCandidate: Equatable, Sendable {
     fileprivate let clockStart: Int64
     fileprivate let clockEnd: Int64
     fileprivate let matchingPredecessorClock: Bool
+    fileprivate let retiredEmptyPending: Bool
 
     package var hasSuccessorPredecessor: Bool { RecoveryReviewSources.isSuccessorPath(originalPath) }
 }
@@ -69,8 +70,8 @@ extension DatabaseManager {
         defer { sqlite3_mutex_leave(mutex) }
         guard sqlite3_get_autocommit(db) != 0 else { throw AudioContextReadError.connectionBusy }
         guard try RecoveryReviewReconciliationSQL.available(db),
-              RecoveryReviewReconciliationSQL.matches(candidate, manifest: manifest, original: originalManifest,
-                                                     nativeStore: try RecallSQL.nativeStore(db)) else { return false }
+              let origin = RecoveryReviewReconciliationSQL.origin(candidate, manifest: manifest, original: originalManifest,
+                                                                nativeStore: try RecallSQL.nativeStore(db)) else { return false }
         try PipelineSQL.execute(db, "BEGIN IMMEDIATE TRANSACTION")
         var committed = false
         defer { if !committed { try? PipelineSQL.execute(db, "ROLLBACK") } }
@@ -79,7 +80,11 @@ extension DatabaseManager {
         }
         try requireAudioPrivacyAccess(to: manifest)
         try RecoveryReviewSources.record(db, path: candidate.path, rawID: candidate.rawID, start: candidate.start,
-            source: candidate.source, digest: candidate.digest, isSuccessor: true)
+            source: candidate.source, digest: candidate.digest, origin: origin)
+        if origin == .aac {
+            guard try RecoveryReviewSources.aacSuccessorIsCurrent(db, id: candidate.rawID, path: candidate.path,
+                source: candidate.source, start: candidate.start, end: candidate.end, manifest: manifest) else { return false }
+        }
         try privacyFence.withJoinedAdmission {
             try Task.checkCancellation()
             try PipelineSQL.execute(db, "COMMIT")
@@ -130,7 +135,8 @@ private enum RecoveryReviewReconciliationSQL {
             """ : ""
         return try PipelineSQL.query(db, """
             SELECT v.row_id, v.new_path, v.old_path, f.replacement_id, a.source, a.start_time, a.end_time,
-                   v.sha, f.original_sha, v.frames, c.boot, c.lo, c.hi, prior.path IS NOT NULL
+                   v.sha, f.original_sha, v.frames, c.boot, c.lo, c.hi, prior.path IS NOT NULL,
+                   f.stage='retired' AND a.transcript_status='pending' AND a.text='' AND a.quality_flags IS NULL
             FROM main.retrace_audio_erasure_playback v
             CROSS JOIN main.audio_captures a ON a.id=v.row_id AND a.audio_path=v.new_path
             CROSS JOIN main.retrace_audio_erasure_files f ON f.interval_id=v.interval_id AND f.path=v.old_path
@@ -167,7 +173,7 @@ private enum RecoveryReviewReconciliationSQL {
         guard (originalPath as NSString).deletingLastPathComponent == folder,
               path == folder + "/" + generation.uuidString.lowercased() + ".m4a" else { return nil }
         if !RecoveryReviewSources.isSuccessorPath(originalPath) {
-            guard AudioRecoveryPath.isRecording(originalPath),
+            guard AudioRecoveryPath.isRecording(originalPath) || RegisteredAACPath.journalID(originalPath) != nil,
                   (originalPath as NSString).lastPathComponent.split(separator: "_")[2] == source.rawValue else { return nil }
         }
         let frames = sqlite3_column_int64(row, 9), lo = sqlite3_column_int64(row, 11), hi = sqlite3_column_int64(row, 12)
@@ -175,40 +181,50 @@ private enum RecoveryReviewReconciliationSQL {
         return .init(path: path, originalPath: originalPath, rawID: sqlite3_column_int64(row, 0),
             generation: generation, source: source, start: sqlite3_column_int64(row, 5), end: sqlite3_column_int64(row, 6),
             digest: digest, originalDigest: originalDigest, frames: frames, boot: boot, clockStart: lo, clockEnd: hi,
-            matchingPredecessorClock: sqlite3_column_int(row, 13) == 1)
+            matchingPredecessorClock: sqlite3_column_int(row, 13) == 1,
+            retiredEmptyPending: sqlite3_column_int(row, 14) == 1)
     }
 
-    static func matches(_ candidate: RecoveryReviewReconciliationCandidate, manifest: AudioMediaManifest,
-                        original: AudioMediaManifest?, nativeStore: UUID) -> Bool {
+    static func origin(_ candidate: RecoveryReviewReconciliationCandidate, manifest: AudioMediaManifest,
+                        original: AudioMediaManifest?, nativeStore: UUID) -> RecoveryReviewSources.SuccessorOrigin? {
         guard manifest.nativeStoreID == nativeStore, manifest.id == candidate.generation,
               manifest.relativePath.utf8.elementsEqual(candidate.path.utf8), manifest.source == candidate.source,
               manifest.sha256 == candidate.digest, manifest.sampleRate == 16_000, manifest.frameCount == candidate.frames,
-              manifest.hasRecoveryPCMOrigin, manifest.originalZeroCoverage == nil,
+              manifest.originalZeroCoverage == nil,
               (1...256).contains(manifest.sourceRanges.count),
               let map = manifest.privacySampleMap, map.boot == candidate.boot,
               map.frames(in: 0..<UInt64.max, boot: map.boot, frameCount: manifest.frameCount) == 0..<manifest.frameCount,
-              let first = map.packets.first, let last = map.packets.last else { return false }
+              let first = map.packets.first, let last = map.packets.last else { return nil }
         let (lastSample, intervalOverflow) = last.nanos.addingReportingOverflow(UInt64(last.count) * 62_500)
         let (latest, uncertaintyOverflow) = lastSample.addingReportingOverflow(last.uncertainty)
         guard first.nanos >= first.uncertainty, !intervalOverflow, !uncertaintyOverflow,
               Int64(exactly: first.nanos - first.uncertainty) == candidate.clockStart,
-              Int64(exactly: latest) == candidate.clockEnd else { return false }
+              Int64(exactly: latest) == candidate.clockEnd else { return nil }
         var nextFrame: Int64 = 0
         for range in manifest.sourceRanges {
             guard range.batchStartSample == nextFrame, range.source.isValid, range.source.sampleRate == manifest.sampleRate,
-                  range.source.sampleCount <= manifest.frameCount - nextFrame else { return false }
+                  range.source.sampleCount <= manifest.frameCount - nextFrame else { return nil }
             nextFrame += range.source.sampleCount
         }
-        guard nextFrame == manifest.frameCount else { return false }
+        guard nextFrame == manifest.frameCount else { return nil }
+        let origin: RecoveryReviewSources.SuccessorOrigin = manifest.hasRecoveryPCMOrigin ? .recoveryWave : .aac
+        if origin == .aac, !candidate.retiredEmptyPending { return nil }
         if candidate.hasSuccessorPredecessor {
-            // The earlier ALAC's manifest can already have been retired. Its immutably
-            // registered clock and digest still bind the exact predecessor in the ledger.
-            guard let original else { return candidate.matchingPredecessorClock }
+            // An earlier WAVE-origin ALAC can already have lost its context manifest.
+            // Keep the previous WAVE reconciliation rule. Older AAC needs the
+            // current predecessor manifest to establish how it was captured.
+            guard let original else {
+                return origin == .recoveryWave && candidate.matchingPredecessorClock ? origin : nil
+            }
             guard original.nativeStoreID == nativeStore, original.source == candidate.source,
-                  original.hasRecoveryPCMOrigin, original.sha256 == candidate.originalDigest,
+                  original.hasRecoveryPCMOrigin == manifest.hasRecoveryPCMOrigin, original.sha256 == candidate.originalDigest,
                   original.relativePath.utf8.elementsEqual(candidate.originalPath.utf8),
-                  original.relativePath.hasSuffix(original.id.uuidString.lowercased() + ".m4a") else { return false }
+                  original.relativePath.hasSuffix(original.id.uuidString.lowercased() + ".m4a") else { return nil }
+        } else {
+            let predecessorOrigin: RecoveryReviewSources.SuccessorOrigin =
+                AudioRecoveryPath.isRecording(candidate.originalPath) ? .recoveryWave : .aac
+            guard predecessorOrigin == origin else { return nil }
         }
-        return true
+        return origin
     }
 }

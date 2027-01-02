@@ -700,7 +700,12 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         try await exerciseRejectedRecoveryRegistration(changeTrack: false)
     }
 
-    private func exerciseRejectedRecoveryRegistration(changeTrack: Bool) async throws {
+    func testRegisteredAACRetriesExactlyOnceAfterRejectedTrackOrRangeAndRestart() async throws {
+        try await exerciseRejectedRecoveryRegistration(changeTrack: true, aac: true)
+        try await exerciseRejectedRecoveryRegistration(changeTrack: false, aac: true)
+    }
+
+    private func exerciseRejectedRecoveryRegistration(changeTrack: Bool, aac: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -713,7 +718,7 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store })
         let writer = AudioSegmentWriter(storageRoot: root)
-        await writer.simulateUnsupportedAACForTesting()
+        if !aac { await writer.simulateUnsupportedAACForTesting() }
 
         let sound = packet(.microphone, start: 0, origin: Date(), ids: (UUID(), UUID()), output: .init())
         let identity = try XCTUnwrap(sound.sampleIdentity)
@@ -730,6 +735,12 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         let initialReceipts = OSAllocatedUnfairLock(initialState: [PersistedAudioBatchReceipt]())
         let manager = AudioProcessingManager(transcriptionService: MockTranscriptionService(), transcriptionQueries: queries,
             audioWriter: writer, governor: ExcerptGovernor(open: false), config: .init(maxBufferDuration: 0.5))
+        if aac {
+            await manager.setWindowedQualityReader(.init { _ in
+                XCTFail("No recognition while awaiting a valid receipt")
+                throw MarkerAudioMediaError.unavailable
+            })
+        }
         let installed = await manager.setPersistedBatchRegistration { receipt in
             initialReceipts.withLock { $0.append(receipt) }
             let wrong = Self.withRegistrationTrackAndRanges(receipt, source: wrongTrack,
@@ -767,7 +778,11 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         XCTAssertFalse(journal.incomplete)
         XCTAssertEqual(journal.ready.count, 1)
         let recording = try XCTUnwrap(journal.ready.first)
-        XCTAssertTrue(AudioRecoveryPath.isRecording(recording.relativePath))
+        if aac, AudioRecoveryPath.isRecording(recording.relativePath) {
+            throw XCTSkip("Native AAC encoder unavailable, exercised by the recovery WAVE test")
+        }
+        XCTAssertEqual(recording.isRegisteredAAC, aac)
+        XCTAssertEqual(AudioRecoveryPath.isRecording(recording.relativePath), !aac)
         XCTAssertEqual(recording.relativePath, receipt.relativePath)
         XCTAssertEqual(recording.sha256, CompanionWire.digest(try Data(contentsOf: receipt.fileURL)))
         XCTAssertEqual(recording.source, .microphone)
@@ -787,7 +802,10 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         XCTAssertTrue(falseLinks.isEmpty)
         let beforeSearch = try await queries.searchTranscriptions(query: "forbidden")
         XCTAssertTrue(beforeSearch.isEmpty)
-        XCTAssertEqual(try AudioFileDecoder.decodeToPCM(fileURL: receipt.fileURL).data, sound.audioData)
+        let expected = try aac ? AudioFileDecoder.decodeOriginalAAC(Data(contentsOf: receipt.fileURL),
+            expectedFrames: recording.frameCount).data : sound.audioData
+        XCTAssertEqual(expected.count, sound.audioData.count)
+        if !aac { XCTAssertEqual(try AudioFileDecoder.decodeToPCM(fileURL: receipt.fileURL).data, sound.audioData) }
         try await markers.close()
         try await firstDB.close()
 
@@ -850,7 +868,13 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         XCTAssertEqual(manifest.relativePath, receipt.relativePath)
         XCTAssertEqual(manifest.sha256, recording.sha256)
         let recoveredBytes = try await reopenedMedia.verifiedBytes(for: manifest)
-        XCTAssertEqual(try AudioFileDecoder.decodeRecoveryPCM(recoveredBytes).data, sound.audioData)
+        XCTAssertEqual(manifest.hasRecoveryPCMOrigin, !aac)
+        if aac {
+            XCTAssertEqual(try AudioFileDecoder.decodeOriginalAAC(recoveredBytes,
+                expectedFrames: recording.frameCount).data, expected)
+        } else {
+            XCTAssertEqual(try AudioFileDecoder.decodeRecoveryPCM(recoveredBytes).data, sound.audioData)
+        }
         let wrongLinks = try await reopenedMarkers.audioManifests(intersecting: wrongRange)
         XCTAssertTrue(wrongLinks.isEmpty)
         let recoveryCoverage = try await reopenedMarkers.recoveryCaptureSpans(for: manifest.id)

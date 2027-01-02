@@ -2978,6 +2978,92 @@ final class WindowedExcerptAudioTests: XCTestCase {
         }
     }
 
+    func testAACPrivacySurvivorTranscribesOnlyKeptSamplesAfterReopen() async throws {
+        for route in Route.allCases {
+            let root = try temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let seed = try await Store(root)
+            let fixture = try await ConfirmedAudioBoundaryTests.makeRecoveryQualitySurvivor(root: root, database: seed.database, aac: true)
+            if route == .automatic {
+                let prior = await seed.database.getConnection()
+                try PipelineSQL.execute(try XCTUnwrap(prior),
+                    "DELETE FROM retrace_recovery_review_sources WHERE path=?", [.text(fixture.manifest.relativePath)])
+            }
+            try await seed.close()
+
+            let services = try await recoveryServices(root)
+            let database = await services.database
+            let storeID = try await database.activityStoreID()
+            let connection = await database.getConnection()
+            let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+            if route == .automatic {
+                let unindexed = try await queries.getOldestUntranscribedBatch()
+                XCTAssertNil(unindexed)
+                let page = try await database.recoveryReviewReconciliationPage()
+                let candidate = try XCTUnwrap(page.candidates.first)
+                let markers = try await services.timelineMarkers()
+                let saved = try await markers.audioManifest(relativePath: candidate.path)
+                let registered = try XCTUnwrap(saved)
+                let reconciled = try await database.reconcileRecoveryReviewSource(candidate, manifest: registered,
+                    originalManifest: nil, privacyFence: NativeMutationFence())
+                XCTAssertTrue(reconciled)
+            }
+            let selected = try await queries.getOldestUntranscribedBatch()
+            let pending = try XCTUnwrap(selected)
+            let row = try await queries.getContextEntry(id: pending.id)
+            let savedPending = try XCTUnwrap(row)
+            let admission = try await queries.selectedPendingRecording(savedPending, storeID: storeID)
+            XCTAssertEqual(admission?.id, pending.id)
+            XCTAssertEqual(pending.audioPath, fixture.manifest.relativePath)
+            XCTAssertTrue(pending.requiresVerifiedRecoveryMedia)
+            XCTAssertFalse(fixture.manifest.hasRecoveryPCMOrigin)
+            let unverified = try await queries.updatePendingRawBatchOutcome(pending, text: "Erasedfixturetoken",
+                transcriptStatus: "transcribed", detectedLanguage: nil, audioVariant: "raw", qualityFlags: nil)
+            XCTAssertFalse(unverified)
+            let removedBefore = try await queries.searchTranscriptions(query: "Erasedfixturetoken")
+            XCTAssertTrue(removedBefore.isEmpty)
+
+            let reader = await services.windowedQualityReader()
+            let file = root.appendingPathComponent(pending.audioPath)
+            var substitute = fixture.bytes
+            substitute[15] ^= 1
+            try substitute.write(to: file, options: .atomic)
+            let rejected = QualityFixtureModel {}
+            await tryRecoveryFirstPass(route, root: root, queries: queries, reader: reader, model: rejected)
+            let rejectedInputs = await rejected.inputs
+            XCTAssertTrue(rejectedInputs.isEmpty)
+            try fixture.bytes.write(to: file, options: .atomic)
+
+            let accepted = QualityFixtureModel(response: route == .manual ? .timed : .untimed) {}
+            if route == .manual {
+                let manager = AudioBackfillManager(transcriptionService: accepted, transcriptionQueries: queries,
+                    audioWriter: AudioSegmentWriter(storageRoot: root), storageRoot: root, windowedQualityReader: reader)
+                let result = await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+                    await BackgroundProcessingContext.$permit.withValue(BackgroundProcessingPermit(threadCount: 1)) {
+                        await manager.processSelectedRecording(savedPending, storeID: storeID)
+                    }
+                }
+                XCTAssertEqual(result, .saved)
+            } else {
+                await tryRecoveryFirstPass(route, root: root, queries: queries, reader: reader, model: accepted)
+            }
+            let inputs = await accepted.inputs
+            XCTAssertEqual(inputs.first, fixture.pcm)
+            XCTAssertEqual(inputs.first?.count, Int(fixture.manifest.frameCount) * 2)
+            let results = try await queries.getContextBatchEntries(batchAudioPath: pending.audioPath)
+            XCTAssertEqual(results.map(\.text), ["We confirm the approved delivery for tomorrow."])
+            let sentence = try XCTUnwrap(results.first)
+            let playback = try await database.privacyPlaybackSpan(rowID: sentence.id, path: pending.audioPath)
+            XCTAssertEqual(playback?.digest, fixture.manifest.sha256)
+            XCTAssertEqual(playback?.frames, fixture.manifest.frameCount)
+            XCTAssertFalse(CompanionTranscriptSnapshot.permitsContextReference(sentence))
+            XCTAssertThrowsError(try CompanionTranscriptSnapshot.firstPassReferences(for: [sentence], nativeStoreID: storeID))
+            let removedAfter = try await queries.searchTranscriptions(query: "Erasedfixturetoken")
+            XCTAssertTrue(removedAfter.isEmpty)
+            try await services.shutdown()
+        }
+    }
+
     private func tryRecoveryFirstPass(_ route: Route, root: URL, queries: AudioTranscriptionQueries,
                                       reader: WindowedExcerptQualityReader, model: QualityFixtureModel) async {
         let writer = AudioSegmentWriter(storageRoot: root)
