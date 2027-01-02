@@ -424,9 +424,12 @@ public struct TranscriptRevisionQuality: Sendable {
     /// A saved excerpt may have a different opening and ending from the
     /// full recording. Only the word bounded by the same five unchanged
     /// neighbours in the draft, the reading and its actual timed tokens is
-    /// a candidate. Partial word timing outside this phrase is immaterial.
+    /// a candidate. Only the unprompted quality reading can supply a fourth
+    /// left anchor for one withheld time. Small and context must each locate
+    /// all the ordinary anchors, including the unchanged function word.
     static func interiorWord(saved: String, windows: [Range<Int64>],
-                             reading: DetailedTranscriptionResult) -> InteriorWord? {
+                             reading: DetailedTranscriptionResult,
+                             unpromptedQuality: Bool = false) -> InteriorWord? {
         guard reading.language == "en", let architecture = reading.whisperArchitecture,
               reading.wordTimingCoverage != .unavailable,
               let duration = reading.duration, duration.isFinite, duration > 0, duration <= 30,
@@ -482,15 +485,37 @@ public struct TranscriptRevisionQuality: Sendable {
               !repetitions(tokens(reading.text)).contains(where: { $0.contains(j) })
         else { return nil }
         let matches = centres(positioned, near: i)
-        guard matches.count == 1, let index = matches.first, timed[index] == full[j],
-              !unmatchedOriginal(positioned, centre: index),
+        let index: Int, left: Int, right: Int
+        if matches.count == 1, let centre = matches.first, timed[centre] == full[j] {
+            index = centre
+            left = 3
+            right = 2
+        } else {
+            // Whisper can withhold a zero-duration token. Require its unique
+            // place in the otherwise complete reading and five actual timed
+            // neighbours in this same input. Never supply a missing time.
+            guard matches.isEmpty, unpromptedQuality, architecture == .largeV3Turbo,
+                  reading.wordTimingCoverage == .partial, timed.count + 1 == full.count,
+                  i >= 4, j >= 4, before[i - 4] == after[j - 4],
+                  !saved[old[i - 4].endIndex..<old[i - 3].startIndex].contains("."),
+                  !reading.text[full[j - 4].endIndex..<full[j - 3].startIndex].contains("."),
+                  ["a", "an", "the", "by", "in", "of", "at", "to", "on", "for", "with"].contains(String(full[j + 1])),
+                  after[j + 1] != after[j + 2],
+                  timed.indices.allSatisfy({ timed[$0] == full[$0 <= j ? $0 : $0 + 1] }),
+                  (0.04...0.40).contains(reading.words[j + 1].start - reading.words[j].end)
+            else { return nil }
+            index = j
+            left = 4
+            right = 1
+        }
+        guard !unmatchedOriginal(positioned, centre: index),
               positioned.filter({ $0 == after[j] }).count == 1 else { return nil }
         let window = windows[i]
-        guard windows[(i - 3)...(i + 2)].allSatisfy({ $0 == window }) else { return nil }
+        guard windows[(i - left)...(i + 2)].allSatisfy({ $0 == window }) else { return nil }
         let begin = Double(window.lowerBound) / 16_000
         let end = min(duration, Double(window.upperBound) / 16_000)
         var previous = begin
-        for word in reading.words[(index - 3)...(index + 2)] {
+        for word in reading.words[(index - left)...(index + right)] {
             guard word.start >= previous, word.end > word.start, word.end <= end,
                   let score = word.confidence, (0...1).contains(score) else { return nil }
             previous = word.end

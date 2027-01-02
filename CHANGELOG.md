@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 3 January 2027
 
+- If Whisper leaves a short connecting word untimed in its unprompted quality check, Retrace can use another timed word from the same phrase. Each pass must still place the corrected word and five unchanged neighbours. Retrace leaves missing timestamps empty.
 - A later pass can repair one word inside an otherwise useful Live passage. The two unprompted readings and the context check must agree on the word and its location. Unrelated words, playback links and both original recordings stay intact.
 - If the Mac was closed over a weekend, a recent recording marked quiet can still get its turn. Retrace checks up to seven days back after the current speech and last day are covered. It moves past missing files a page at a time and keeps the oldest work moving.
 - While both live streams are busy, one recent saved recording can keep its turn on a lightly loaded Mac. A warmed, single-threaded local preview can run beside that turn for up to 1.5 seconds. Recording, dictation and pressure limits still take priority.

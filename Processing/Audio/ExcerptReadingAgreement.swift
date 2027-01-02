@@ -421,7 +421,8 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
                                           privacyFence: privacyFence, reading: reading),
               windows == prior.windows else { return nil }
         if prior.timing == nil, let first = prior.interior?.position, interiorReviewAuthority(prior) != nil,
-           let edit = TranscriptRevisionQuality.interiorWord(saved: saved, windows: prior.windows, reading: reading) {
+           let edit = TranscriptRevisionQuality.interiorWord(saved: saved, windows: prior.windows,
+                reading: reading, unpromptedQuality: true) {
             let quality = position(edit, saved: saved)
             if first.agrees(with: quality) {
                 return PartialTiming(evidenceID: prior.id, rowID: rowID, words: [], scores: [],

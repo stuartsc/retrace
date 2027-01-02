@@ -1072,10 +1072,10 @@ final class WindowedExcerptAudioTests: XCTestCase {
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let store = try await Store(root)
         addTeardownBlock { try await store.close() }
-        let original = "A late start. We saw the candle by the window. Bring it home."
+        let original = "A late start. We all saw the candle by the window. Bring it home."
         let fragments: [(Range<Int64>, String)] = [
             (0..<12_800, "A late start."),
-            (12_800..<57_600, "We saw the candle by the window."),
+            (12_800..<57_600, "We all saw the candle by the window."),
             (57_600..<76_800, "Bring it home.")
         ]
         let item = try await store.write(source: .microphone, draft: original, liveFragments: fragments, frameCount: 80_000)
@@ -1093,7 +1093,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let cache = ExcerptReadingAgreement(now: { clock.withLock { $0 } })
         func read(_ architecture: WhisperModelArchitecture, startDelta: Double = 0,
                   word: String = "castle", timed: Bool = true, confidence: Double = 0.98) -> DetailedTranscriptionResult {
-            let full = "Earlier words changed. We saw the \(word) by the window. Another ending."
+            let full = "Earlier words changed. We all saw the \(word) by the window. Another ending."
             let positions = full.split(separator: " ").enumerated().map { offset, token in
                 let a = Double(offset) * 0.3 + startDelta
                 return TranscriptionWord(word: String(token), start: a, end: a + 0.26, confidence: confidence)
@@ -1146,6 +1146,32 @@ final class WindowedExcerptAudioTests: XCTestCase {
         XCTAssertNil(final(read(.largeV3Turbo, word: "candle")))
         let expected = original.replacingOccurrences(of: "candle", with: "castle")
         XCTAssertEqual(final(read(.largeV3Turbo, startDelta: 0.025)), expected)
+        // Whisper can emit a zero-width function word. Only the clean,
+        // unprompted second reader can use the extra preceding anchor.
+        func omitting(_ result: DetailedTranscriptionResult, _ offsets: [Int],
+                      delayAfter: Double = 0, extraDifference: Bool = false) -> DetailedTranscriptionResult {
+            let words = result.words.enumerated().compactMap { index, word -> TranscriptionWord? in
+                guard !offsets.contains(index) else { return nil }
+                let shift = index > 8 ? delayAfter : 0
+                return TranscriptionWord(word: index == 3 && extraDifference ? "You" : word.word,
+                    start: word.start + shift, end: word.end + shift, confidence: word.confidence)
+            }
+            return .init(text: result.text, words: words, language: result.language, duration: result.duration,
+                         wordTimingCoverage: .partial, whisperArchitecture: result.whisperArchitecture)
+        }
+        let gap = omitting(quality, [8])
+        remember(omitting(first, [8]))
+        XCTAssertNil(second(quality))
+        remember(first)
+        XCTAssertNil(second(omitting(quality, [7])))
+        XCTAssertNil(second(omitting(quality, [8, 11])))
+        XCTAssertNil(second(omitting(quality, [8], delayAfter: 0.18)))
+        XCTAssertNil(second(omitting(quality, [8], extraDifference: true)))
+        XCTAssertNil(second(omitting(read(.largeV3Turbo, confidence: 0.53), [8])))
+        retain(try XCTUnwrap(second(gap)))
+        XCTAssertNil(final(gap))
+        XCTAssertNil(final(quality, prompt: "castle"))
+        XCTAssertEqual(final(quality), expected)
         clock.withLock { $0 = $0.advanced(by: .seconds(901)) }
         XCTAssertNil(final(quality))
         remember(first)
