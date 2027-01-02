@@ -3,6 +3,59 @@ import Shared
 @testable import Processing
 
 final class TranscriptRevisionProtectionTests: XCTestCase {
+    func testRepeatedFirstWordCannotMoveTheRetainedSpanAcrossSharedAudio() {
+        let saved = "soft rain fell across the garden"
+        let candidate = "soft breezes brought soft rain fell across the garden"
+        let words = candidate.split(separator: " ").enumerated().map { index, field in
+            let start = Double(index) / 4
+            return TranscriptionWord(word: String(field), start: start, end: start + 0.20, confidence: 0.97)
+        }
+        let reading = DetailedTranscriptionResult(text: candidate, words: words, language: "en",
+                                                 wordTimingCoverage: .complete)
+        let base = TranscriptRevisionQuality.evaluateRecording(stage: .quality, saved: saved, candidate: candidate,
+            result: reading, candidateIsClean: true, verifiedExcerptDuration: 4,
+            excerptWindows: Array(repeating: 0.75..<3.75, count: 6))
+        XCTAssertTrue(base.accept, base.diagnostic)
+        let edges = NeighbouringSpeech(sampleRate: 16_000, sampleCount: 64_000,
+                                       opening: [0..<10_000], ending: [])
+        let checked = base.checkingSharedAudio(edges, stage: .quality, saved: saved, candidate: candidate,
+                                               reading: reading, timed: true)
+        XCTAssertFalse(checked.accept, checked.diagnostic)
+        XCTAssertTrue(checked.requiresIndependentReading)
+    }
+
+    func testBoundaryAdditionsNeedSeparateAudioOnEachSide() {
+        let saved = "soft rain fell across the garden"
+        let candidate = "gentle soft rain fell across the garden overnight"
+        let words = candidate.split(separator: " ").enumerated().map { index, field in
+            let start = Double(index) / 2
+            return TranscriptionWord(word: String(field), start: start, end: start + 0.25, confidence: 0.97)
+        }
+        let reading = DetailedTranscriptionResult(text: candidate, words: words, language: "en",
+                                                  wordTimingCoverage: .complete)
+        let base = TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: saved, candidate: candidate,
+                                                      confidence: nil, candidateIsClean: true)
+        XCTAssertTrue(base.accept)
+        for stage in [TranscriptRevisionQuality.Stage.firstPass, .quality, .context] {
+            func check(_ opening: [Range<Int64>], _ ending: [Range<Int64>], timed: Bool = true) -> Bool {
+                let edges = NeighbouringSpeech(sampleRate: 16_000, sampleCount: 64_000,
+                                               opening: opening, ending: ending)
+                let result = base.checkingSharedAudio(edges, stage: stage, saved: saved, candidate: candidate,
+                                                      reading: reading, timed: timed)
+                if !result.accept { XCTAssertTrue(result.requiresIndependentReading) }
+                return result.accept
+            }
+            // First word 0..<4000, final word 56000..<60000. An exact
+            // half-open boundary is disjoint. A single shared sample is not.
+            XCTAssertTrue(check([4000..<7000], [60000..<64000]))
+            XCTAssertFalse(check([3999..<7000], [60000..<64000]))
+            XCTAssertFalse(check([4000..<7000], [59999..<64000]))
+            XCTAssertFalse(check([4000..<7000], [], timed: false))
+            XCTAssertFalse(check([], [60000..<64000], timed: false))
+            XCTAssertTrue(check([], [], timed: false))
+        }
+    }
+
     func testLastInputRequiresOneUniqueSentenceAndKeepsTheOriginalOpening() throws {
         let prefix = "There was a knock at noon. "
         let saved = prefix + "She's crew said, we expected it to be garded."

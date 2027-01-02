@@ -935,6 +935,9 @@ public actor AudioContextualRefinementManager {
         let transcription = following?.transcription ?? decodedReading
         let sentences = following?.preservesSavedComma == true ? segment(transcription) : decodedSentences
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
+        let confirmedEnding = transcription.wordTimingCoverage == .complete &&
+            contextSnapshot?.usesFollowingWords == true && contextSnapshot?.supportsWording(candidate) == true
+        let neighbours = transcriptionQueries.neighbouringSpeech(for: recording, confirmedEnding: confirmedEnding)
         let quality = TranscriptRevisionQuality.evaluateRecording(stage: .context, saved: saved, candidate: candidate,
             result: transcription, candidateIsClean: decision.status == .transcribed,
             verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
@@ -942,6 +945,8 @@ public actor AudioContextualRefinementManager {
             excerptWindows: windows,
             liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
             previousWordTimings: recording.inputPass == 2)
+            .checkingSharedAudio(neighbours,
+                stage: .context, saved: saved, candidate: candidate, reading: transcription, timed: true)
         let repair: ExcerptReadingAgreement.Spelling?
         if !quality.accept, completion == nil, automatic, contextSnapshot != nil,
            contextSnapshot?.usesFollowingWords != true,
@@ -1031,9 +1036,10 @@ public actor AudioContextualRefinementManager {
         // 11. Atomically publish the new revision against the exact input and context.
         do {
             try BackgroundProcessingContext.checkCancellation()
-            let mediaIsCurrent: @Sendable () -> Bool = {
+            let mediaIsCurrent: @Sendable () -> Bool = { [transcriptionQueries] in
                 SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
                     && completion?.isCurrent() != false
+                    && transcriptionQueries.neighbouringSpeech(for: recording, confirmedEnding: confirmedEnding) == neighbours
             }
             let inserted: [Int64]
             if let repair {

@@ -55,6 +55,21 @@ public actor AudioTranscriptionQueries {
         conversationLineage?.hasLinkedOpening(batch) == true
     }
 
+    package nonisolated func neighbouringSpeech(for batch: UntranscribedBatch) -> NeighbouringSpeech? {
+        guard let excerpt = batch.windowedExcerpt else { return nil }
+        return conversationLineage?.neighbouringSpeech(id: batch.id, path: batch.audioPath,
+                                                       source: batch.source, saved: excerpt.text)
+    }
+
+    package nonisolated func neighbouringSpeech(for recording: RefinementRecording,
+                                                 confirmedEnding: Bool = false) -> NeighbouringSpeech? {
+        guard let path = recording.rows.first?.audioPath, recording.rows.allSatisfy({ $0.audioPath == path })
+        else { return nil }
+        return conversationLineage?.neighbouringSpeech(id: recording.retainedWindowedExcerptID, path: path,
+            source: recording.source, saved: recording.inputText, ids: recording.orderedInput.map(\.id),
+            pass: recording.inputPass, confirmedEnding: confirmedEnding)
+    }
+
     public nonisolated func excerptWindows(rowID: Int64, manifest: AudioMediaManifest, saved: String) -> [Range<Int64>]? {
         conversationLineage?.excerptWindows(rowID: rowID, manifest: manifest, saved: saved)
     }

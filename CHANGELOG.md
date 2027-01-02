@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Keep a later reading from repeating words already covered by an adjacent recording. Use the original preview’s sample ranges to check additions at each end independently, and check again when saving. Preserve both original recordings, genuine repetition and the saved wording when an addition cannot be located.
+
 - Keep Whisper’s built-in repetition check. A setting above its maximum score forced good readings of longer speech through repeated, less predictable retries. The rule for checking faint speech is unchanged.
 
 - Recover a newly recorded AAC file after an interrupted save. Journal its exact sample identity and digest before writing the single audio copy. Recheck the complete recording before releasing any recovered text. A failed final sync can no longer create a second copy of the words through the fallback.
