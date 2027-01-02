@@ -11,6 +11,24 @@ public enum ConversationOverlapVerificationError: Error, Sendable {
 
 /// A single, local reader-side job. Its cache holds verdicts and immutable identities only.
 actor ConversationOverlapVerifier {
+    /// One deadline per visible request. Finishing dictation and deferring
+    /// fresh decoding share the same first-paint grace period.
+    struct StartDelay: Sendable {
+        let deadline: ContinuousClock.Instant
+
+        init(now: ContinuousClock.Instant = .now) {
+            deadline = now + .milliseconds(80)
+        }
+
+        func wait(unlessRecheckingVerifiedEnding: Bool = false) async throws {
+            try Task.checkCancellation()
+            if !unlessRecheckingVerifiedEnding && ContinuousClock.now < deadline {
+                try await ContinuousClock().sleep(until: deadline)
+            }
+            try Task.checkCancellation()
+        }
+    }
+
     struct Evidence: Equatable, Sendable {
         let earlier: AudioTranscription
         let later: AudioTranscription
@@ -72,6 +90,10 @@ actor ConversationOverlapVerifier {
             negativeRevisions = proof == nil ? [RowRevision(evidence.earlier), RowRevision(evidence.later)] : nil
         }
 
+        func matchesVerifiedShortReading(_ current: ConversationOverlapCandidate, fence: NativeMutationFence) -> Bool {
+            current.shortReading != nil && current == candidate && proof != nil && self.fence === fence
+        }
+
         func reuse(for current: ConversationOverlapCandidate, evidence: Evidence,
                    fence: NativeMutationFence) throws -> CachedResult? {
             guard self.fence === fence,
@@ -125,7 +147,7 @@ actor ConversationOverlapVerifier {
     private var closed = false
 
     func verify(_ candidate: ConversationOverlapCandidate, services: ServiceContainer,
-                fence: NativeMutationFence) async throws -> ConversationOverlapProof? {
+                fence: NativeMutationFence, start: StartDelay) async throws -> ConversationOverlapProof? {
         try fence.withAdmission {}
         guard !closed else { throw CancellationError() }
         let caller = UUID()
@@ -140,7 +162,7 @@ actor ConversationOverlapVerifier {
             request = current
         } else {
             let task = Task(priority: .utility) {
-                try await self.verifyCurrent(candidate, services: services, fence: fence)
+                try await self.verifyCurrent(candidate, services: services, fence: fence, start: start)
             }
             request = Request(candidate: candidate, fence: fence, task: task, waiters: [caller])
             active = request
@@ -182,9 +204,14 @@ actor ConversationOverlapVerifier {
     }
 
     private func verifyCurrent(_ candidate: ConversationOverlapCandidate, services: ServiceContainer,
-                               fence: NativeMutationFence) async throws -> ConversationOverlapProof? {
-        guard Self.hasRecordingWindows(candidate),
-              let current = try await evidence(for: candidate, services: services) else { return nil }
+                               fence: NativeMutationFence, start: StartDelay) async throws -> ConversationOverlapProof? {
+        guard Self.hasRecordingWindows(candidate) else { return nil }
+        let revalidatingShortReading = cache.contains { $0.matchesVerifiedShortReading(candidate, fence: fence) }
+        // Leave first paint and scrolling room. A known closing reading can
+        // promptly recheck its current rows and files without starting a decoder.
+        try await start.wait(unlessRecheckingVerifiedEnding: revalidatingShortReading)
+        try fence.withAdmission {}
+        guard let current = try await evidence(for: candidate, services: services) else { return nil }
         try fence.withAdmission {}
         let media = try await services.registeredAudioReader()
         for verdict in cache.reversed() {
@@ -195,6 +222,9 @@ actor ConversationOverlapVerifier {
             return try fence.withAdmission { result.proof }
         }
 
+        // A matching candidate is only a reason to look in the cache sooner.
+        // If its evidence changed, fresh decoding still waits its turn.
+        try await start.wait()
         let governor = services.backgroundProcessing
         let permit = try await governor.acquire(.conversationOverlap)
         let proof: ConversationOverlapProof?

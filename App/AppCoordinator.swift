@@ -1159,11 +1159,17 @@ public actor AppCoordinator {
     }
 
     /// On-device corroboration of two currently visible original recordings.
+    /// An existing proof is returned only after its current rows, files and privacy are checked again.
     public func verifyConversationOverlap(_ candidate: ConversationOverlapCandidate) async throws -> ConversationOverlapProof? {
         guard !commandAccessClosed, !reviewingAudio, !audioPrivacyReviewInProgress else { throw CancellationError() }
-        guard endingDictationCount == 0 else { throw ConversationOverlapVerificationError.deferred }
+        let start = ConversationOverlapVerifier.StartDelay()
         let fence = try services.audioPrivacyOutput.permit()
-        let proof = try await conversationOverlapVerifier.verify(candidate, services: services, fence: fence)
+        if endingDictationCount != 0 {
+            try await start.wait()
+            guard !commandAccessClosed, !reviewingAudio, !audioPrivacyReviewInProgress else { throw CancellationError() }
+            guard endingDictationCount == 0 else { throw ConversationOverlapVerificationError.deferred }
+        }
+        let proof = try await conversationOverlapVerifier.verify(candidate, services: services, fence: fence, start: start)
         guard !commandAccessClosed, !reviewingAudio, !audioPrivacyReviewInProgress else { throw CancellationError() }
         return try fence.withAdmission { proof }
     }

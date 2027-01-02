@@ -88,6 +88,65 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         }
     }
 
+    func testEndingRecheckAndFreshDecodeShareOneCancellableDeadline() async throws {
+        let origin = ContinuousClock.now
+        let elapsed = ConversationOverlapVerifier.StartDelay(now: origin - .seconds(1))
+        XCTAssertEqual(elapsed.deadline, origin - .milliseconds(920))
+        try await elapsed.wait()
+        try await elapsed.wait()
+
+        // A known ending can revalidate, but a subsequent cache miss must still
+        // honour cancellation before taking a decoder permit.
+        let future = ConversationOverlapVerifier.StartDelay(now: origin + .seconds(2))
+        let (ready, signal) = AsyncStream<Void>.makeStream()
+        let recheck = Task {
+            defer { signal.finish() }
+            try await future.wait(unlessRecheckingVerifiedEnding: true)
+            signal.yield()
+            try await future.wait()
+        }
+        for await _ in ready { break }
+        recheck.cancel()
+        do {
+            try await recheck.value
+            XCTFail("Cancelled request entered the decoder")
+        } catch is CancellationError {}
+        let alreadyCancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await elapsed.wait(unlessRecheckingVerifiedEnding: true)
+        }
+        do {
+            try await alreadyCancelled.value
+            XCTFail("Cancelled request entered the cache")
+        } catch is CancellationError {}
+    }
+
+    func testOnlyTheSameVerifiedShortReadingCanStartRevalidationImmediately() throws {
+        let candidate = try shortReading()
+        let fence = NativeMutationFence()
+        let proof = try XCTUnwrap(ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+            checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive))
+        let original = evidence(candidate)
+        let verdict = ConversationOverlapVerifier.Verdict(candidate: candidate, evidence: original, proof: proof, fence: fence)
+        XCTAssertTrue(verdict.matchesVerifiedShortReading(candidate, fence: fence))
+        XCTAssertFalse(verdict.matchesVerifiedShortReading(candidate, fence: NativeMutationFence()))
+
+        let replacement = try shortReading(replacing: candidate, rowIDs: (1, 3))
+        XCTAssertFalse(verdict.matchesVerifiedShortReading(replacement, fence: fence))
+        let rejected = ConversationOverlapVerifier.Verdict(candidate: candidate, evidence: original, proof: nil, fence: fence)
+        XCTAssertFalse(rejected.matchesVerifiedShortReading(candidate, fence: fence))
+        let ordinary = try makeCandidate(["silver", "lantern"])
+        let ordinaryProof = try XCTUnwrap(ConversationOverlapProof(candidate: ordinary, recognisedSamples: ordinary.samples,
+            checkedEarlierExclusive: ordinary.earlierExclusive, checkedLaterExclusive: ordinary.laterExclusive))
+        let ordinaryVerdict = ConversationOverlapVerifier.Verdict(candidate: ordinary, evidence: evidence(ordinary),
+            proof: ordinaryProof, fence: fence)
+        XCTAssertFalse(ordinaryVerdict.matchesVerifiedShortReading(ordinary, fence: fence))
+
+        XCTAssertNil(try verdict.reuse(for: candidate, evidence: evidence(candidate, alternateFile: true), fence: fence))
+        fence.invalidate()
+        XCTAssertThrowsError(try verdict.reuse(for: candidate, evidence: original, fence: fence))
+    }
+
     func testPositiveVerdictDoesNotMoveToAnotherOccurrenceInTheSameText() throws {
         let text = "silver lantern beside another silver lantern"
         let original = try makeCandidate(["silver", "lantern"], earlierText: text)
@@ -169,15 +228,16 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         XCTAssertNil(ConversationOverlapVerifier.trustedLanguage(earlier: row("silver lantern"), later: row("silver lantern")))
     }
 
-    private func shortReading(savedPrefix: String? = nil) throws -> ConversationOverlapCandidate {
-        let base = try makeCandidate(["silver", "lantern"])
+    private func shortReading(savedPrefix: String? = nil, replacing prior: ConversationOverlapCandidate? = nil,
+                              rowIDs: (Int64, Int64) = (1, 2)) throws -> ConversationOverlapCandidate {
+        let base = try makeCandidate(["silver", "lantern"], replacing: prior, rowIDs: rowIDs)
         let spoken = "estimate. Two and a half million units are due."
         let original = "estimate. 2.5 million units are due."
         let file = base.laterFile
         let shorter = LiveAudioSampleIdentity(recordingGeneration: file.recordingGeneration,
             continuityID: file.continuityID, startSample: file.startSample, sampleCount: 118_615,
             sampleRate: file.sampleRate, approximateOrigin: file.approximateOrigin)
-        return try XCTUnwrap(.init(storeID: base.storeID, source: base.source, earlierRowID: 1, laterRowID: 2,
+        return try XCTUnwrap(.init(storeID: base.storeID, source: base.source, earlierRowID: base.earlierRowID, laterRowID: base.laterRowID,
             earlierFile: base.earlierFile, laterFile: shorter,
             earlierTextSHA256: ConversationOverlapCandidate.textSHA256(savedPrefix ?? ("Check the " + original)),
             laterTextSHA256: ConversationOverlapCandidate.textSHA256(spoken), samples: base.samples,

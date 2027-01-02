@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- On reopening a conversation, recheck a previously verified repeated ending immediately. Both recordings remain playable until their current words, audio and privacy state agree. Fresh recognition still gives way to scrolling and dictation.
 - A Dashboard refresh now reaches playable speech after a run of failed recordings. Each click still tries up to three. New arrivals keep priority, and the original files stay available for another attempt.
 - Keep a missed recording in line for its independent third reading even when newer speech arrives or the database is briefly busy. A changed source still invalidates the reading.
 - Give Live enough of a new phrase after a pause before making a draft eligible to save. Keep the earlier soft sound on the recording clock. A short final interjection can still be read when the recording ends.
