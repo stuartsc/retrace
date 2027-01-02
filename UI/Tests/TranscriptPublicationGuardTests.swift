@@ -1,4 +1,5 @@
 import App
+import AppKit
 import Database
 import Foundation
 import Shared
@@ -39,6 +40,119 @@ final class TranscriptPublicationGuardTests: XCTestCase {
             XCTAssertFalse(controller.isVisible)
             controller.hide()
             try await db.close()
+        }
+    }
+
+    func testDeletingPendingRowToSaveSpeechRefreshesTheOpenPanel() async throws {
+        _ = NSApplication.shared
+        let db = DatabaseManager(databasePath: ":memory:")
+        try await db.initialize()
+        let connection = await db.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let pendingID = try await queries.insertRawBatch(startTime: time, endTime: time.addingTimeInterval(10),
+            source: .microphone, audioPath: "audio/batch_0001.m4a", audioSize: 32_768)
+        let selected = try await queries.getRecentPendingBatch(now: time.addingTimeInterval(15))
+        let batch = try XCTUnwrap(selected)
+        let events = TranscriptPublicationEvents()
+        var presented = 0
+        let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+        let controller = TranscriptWindowController(playback: playback, presentWindow: { _ in presented += 1 },
+            loadRecordings: { instant in
+                let publication = events.guardBeforeRead()
+                var page = try await TranscriptRecordingLoader.load(queries: queries, at: instant)
+                publication.narrow(recordings: page.transcriptions, speakers: [])
+                page.publication = publication
+                return page
+            })
+        defer { controller.hide(); controller.window?.close() }
+        controller.currentTimestampProvider = { self.time }
+        await controller.open(at: time)
+        let panel = try XCTUnwrap(controller.window)
+        let host = try XCTUnwrap(panel.contentView as? FirstMouseHostingView<TranscriptContentView>)
+        let initialScroll = try XCTUnwrap(host.rootView.timelineScrollRequest)
+        XCTAssertEqual(host.rootView.transcriptions.map(\.id), [pendingID])
+        let committed = try await queries.completePendingRawBatch(batch, with: [(
+            sessionID: nil, text: "The lighthouse is ready.", startTime: batch.startTime, endTime: batch.endTime,
+            source: batch.source, confidence: 0.9, words: [], audioPath: batch.audioPath,
+            transcriptionPass: 1, batchAudioPath: batch.audioPath, transcriptStatus: "transcribed",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil
+        )])
+        XCTAssertTrue(committed)
+        // A delete in the pending-to-sentence transaction invalidates every
+        // source dependency. It is not a revocation of all presentations.
+        events.send(.source(.all))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while controller.isVisible, host.rootView.transcriptions.first?.text != "The lighthouse is ready.",
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertTrue(controller.window === panel)
+        XCTAssertEqual(host.rootView.transcriptions.map(\.text), ["The lighthouse is ready."])
+        XCTAssertNotEqual(host.rootView.transcriptions.first?.id, pendingID)
+        XCTAssertEqual(host.rootView.timelineScrollRequest, initialScroll)
+        XCTAssertEqual(presented, 1)
+        XCTAssertNil(playback.player)
+        events.send(.all)
+        for _ in 0..<100 where controller.isVisible { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertNil(controller.refreshIfNeeded())
+        controller.hide()
+        try await db.close()
+    }
+
+    func testShowsSavedAudioBeforeSpeakerReadAndRejectsStaleUpdates() async throws {
+        _ = NSApplication.shared
+        enum Finish { case publish, correction, replaceProvider, privacy, close }
+        for finish in [Finish.publish, .correction, .replaceProvider, .privacy, .close] {
+            let events = TranscriptPublicationEvents(), hold = TranscriptPublicationHold()
+            let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+            var presented = 0
+            let controller = TranscriptWindowController(playback: playback, presentWindow: { _ in presented += 1 },
+                loadRecordings: { time in
+                    let initial = events.guardBeforeRead(), detail = events.guardBeforeRead()
+                    let recording = AudioTranscription(id: 4, sessionID: nil, text: "Saved early.",
+                        startTime: time, endTime: time.addingTimeInterval(10), source: .microphone,
+                        confidence: nil, createdAt: time, audioPath: "audio/authored-early.m4a")
+                    var page = TranscriptRecordingPage(transcriptions: [recording], isTruncated: false)
+                    initial.narrow(recordings: [recording], speakers: [])
+                    page.publication = initial
+                    page.enriched = {
+                        await hold.wait()
+                        detail.narrow(recordings: [recording], speakers: [])
+                        return TranscriptRecordingPage(transcriptions: [recording], isTruncated: false,
+                            publication: detail, enrichmentNotice: "Additional speaker coverage")
+                    }
+                    return page
+                })
+            controller.currentTimestampProvider = { self.time }
+            await controller.open(at: time)
+            defer { controller.hide(); controller.window?.close() }
+            let panel = try XCTUnwrap(controller.window)
+            let host = try XCTUnwrap(panel.contentView as? FirstMouseHostingView<TranscriptContentView>)
+            await hold.waitUntilEntered()
+            XCTAssertEqual(host.rootView.transcriptions.map(\.text), ["Saved early."])
+            XCTAssertNil(host.rootView.enrichmentNotice)
+            let request = try XCTUnwrap(host.rootView.timelineScrollRequest)
+            switch finish {
+            case .publish: break
+            case .correction: events.send(.correction(jobID: "changed-job", speakerID: "speaker"))
+            case .replaceProvider: controller.currentTimestampProvider = { self.time }
+            case .privacy: NotificationCenter.default.post(name: .retraceAudioPrivacyChanged, object: nil)
+            case .close: controller.hide()
+            }
+            await hold.release()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            let expected = (finish == .close || finish == .privacy) ? 0 : 1
+            while events.count > expected, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(events.count, expected)
+            XCTAssertEqual(host.rootView.enrichmentNotice, finish == .publish ? "Additional speaker coverage" : nil)
+            XCTAssertEqual(host.rootView.timelineScrollRequest, request)
+            XCTAssertEqual(controller.isVisible, expected == 1)
+            XCTAssertEqual(presented, 1)
+            XCTAssertNil(playback.player)
         }
     }
 

@@ -16,6 +16,24 @@ struct TranscriptContentView: View {
     var recordingReferences: [V23TranscriptReference] = []
     var enrichmentNotice: String? = nil
     let recordingSummary: String?
+    let timelineScrollRequest: UUID?
+    var recordingsAreUpdating = false
+    @State private var positionedRequest: UUID? = nil
+    // Keep only the document's size during a revoked read, never the old rows.
+    // This cache is deliberately not observed while the user scrolls.
+    @State private var lastLayout = DocumentSize()
+
+    private final class DocumentSize {
+        var height: CGFloat = 0
+        var headerHeight: CGFloat = 0
+    }
+
+    private struct HeaderHeight: PreferenceKey {
+        static let defaultValue: CGFloat = 0
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+            value = max(value, nextValue())
+        }
+    }
 
     /// Strip whisper.cpp control tokens for display (handles legacy DB records)
     static func stripControlTokens(_ text: String) -> String {
@@ -39,104 +57,96 @@ struct TranscriptContentView: View {
         return f
     }()
 
+    private static let selectedTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private struct DocumentLayout: Equatable {
+        let request: UUID
+        let height: CGFloat
+    }
+
+    private struct LaidOutRequest: PreferenceKey {
+        static let defaultValue: DocumentLayout? = nil
+        static func reduce(value: inout DocumentLayout?, nextValue: () -> DocumentLayout?) {
+            value = nextValue() ?? value
+        }
+    }
+
+    private enum ListEntry: Identifiable {
+        enum ID: Hashable { case item(TranscriptPanelItem.ID), selectedTime }
+
+        case item(TranscriptPanelItem)
+        case selectedTime(TranscriptTimelineSelection)
+
+        var id: ID {
+            switch self {
+            case .item(let item): return .item(item.id)
+            case .selectedTime: return .selectedTime
+            }
+        }
+    }
+
+    var panelItems: [TranscriptPanelItem] {
+        TranscriptPanelItem.make(recordings: transcriptions, speakers: speakers, timestamp: timestamp,
+                                 recordingReferences: recordingReferences)
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Audio Recordings")
-                        .font(.headline)
-                        .foregroundColor(.white)
-                    Text(Self.headerFormatter.string(from: timestamp))
-                        .font(.caption)
-                        .foregroundColor(.white.opacity(0.6))
-                    if let recordingSummary {
-                        Text(recordingSummary)
+        let items = panelItems
+        let selection = timelineScrollRequest.map { _ in TranscriptTimelineSelection(items: items, at: timestamp) }
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    header {
+                        proxy.scrollTo(ListEntry.ID.selectedTime, anchor: .center)
+                    }
+                    Divider().background(Color.white.opacity(0.1))
+
+                    if isTruncated {
+                        Text("Showing the latest \(TranscriptRecordingLoader.maximumRows) audio entries in this one-hour window. Move the timeline to see earlier audio.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.white.opacity(0.6))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                    }
+
+                    if let enrichmentNotice {
+                        Text(enrichmentNotice).font(.caption).foregroundStyle(.secondary).padding(8)
                     }
                 }
-
-                Spacer()
-
-                Button(action: onClose) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundColor(.white.opacity(0.5))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close audio recordings")
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Divider()
-                .background(Color.white.opacity(0.1))
-
-            if isTruncated {
-                Text("Showing the latest \(TranscriptRecordingLoader.maximumRows) audio entries in this one-hour window. Move the timeline to see earlier audio.")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.6))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-            }
-
-            if let enrichmentNotice {
-                Text(enrichmentNotice).font(.caption).foregroundStyle(.secondary).padding(8)
-            }
-            // Content
-            if transcriptions.isEmpty {
-                Spacer()
-                VStack(spacing: 8) {
-                    Image(systemName: "waveform.slash")
-                        .font(.system(size: 32))
-                        .foregroundColor(.white.opacity(0.3))
-                    Text("No audio recordings for this time range")
-                        .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.4))
-                }
-                Spacer()
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        if speakers.isEmpty {
-                            ForEach(TranscriptPresentationPolicy.presentationRows(from: transcriptions)) { row in
-                                TranscriptionRow(row: row, playback: playback, onReveal: onReveal)
-                            }
-                        } else {
-                        ForEach(preparedItems) { item in
-                            switch item {
-                            case .recording(let record):
-                                ForEach(TranscriptPresentationPolicy.presentationRows(from: [record])) { row in
-                                    TranscriptionRow(row: row, playback: playback, onReveal: onReveal)
-                                }
-                            case .turn(let turn):
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(turn.displayLabel + " · " + turn.presentation.enhancement.captureTrack.displayName + " · " + turn.statusText)
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    Text(turn.turn.text).textSelection(.enabled)
-                                }.padding(.vertical, 6)
-                            case .original(let original):
-                                VStack(alignment: .leading, spacing: 4) {
-                                    if !original.presentation.enhancement.enhancedText.isEmpty {
-                                        DisclosureGroup("Full refined transcript · recording-level timing") {
-                                            Text(original.presentation.enhancement.enhancedText).textSelection(.enabled)
-                                        }
-                                    }
-                                    DisclosureGroup("Original draft and recordings") {
-                                        Text(original.presentation.firstPassText).textSelection(.enabled)
-                                        ForEach(transcriptions.filter { record in original.presentation.firstPassReferences.contains { $0.rowID == record.id } }, id: \.id) { record in
-                                            ForEach(TranscriptPresentationPolicy.presentationRows(from: [record])) { row in
-                                                TranscriptionRow(row: row, playback: playback, onReveal: onReveal)
-                                            }
-                                        }
-                                    }
-                                }.padding(.vertical, 6)
-                            }
-                        }
-                        }
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: HeaderHeight.self, value: geometry.size.height)
                     }
-                    .padding(16)
+                }
+                .onPreferenceChange(HeaderHeight.self) { height in
+                    if !recordingsAreUpdating && height > 0 { lastLayout.headerHeight = height }
+                }
+                .frame(minHeight: recordingsAreUpdating ? lastLayout.headerHeight : nil, alignment: .top)
+
+                if items.isEmpty && selection == nil {
+                    Spacer()
+                    VStack(spacing: 8) {
+                        Image(systemName: "waveform.slash")
+                            .font(.system(size: 32))
+                            .foregroundColor(.white.opacity(0.3))
+                        Text("No audio recordings for this time range")
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.4))
+                    }
+                    Spacer()
+                } else {
+                    recordings(items, selection: selection)
+                        .onPreferenceChange(LaidOutRequest.self) { layout in
+                            guard let layout, layout.request == timelineScrollRequest else { return }
+                            lastLayout.height = layout.height
+                            guard layout.request != positionedRequest else { return }
+                            proxy.scrollTo(ListEntry.ID.selectedTime, anchor: .center)
+                            positionedRequest = layout.request
+                        }
                 }
             }
         }
@@ -144,11 +154,139 @@ struct TranscriptContentView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private var preparedItems: [PreparedTranscriptItem] {
-        PreparedTranscriptProjection.make(recordings: transcriptions, speakers: speakers,
-            interval: DateInterval(start: timestamp.addingTimeInterval(-TranscriptRecordingLoader.windowSeconds),
-                                   end: timestamp.addingTimeInterval(TranscriptRecordingLoader.windowSeconds)),
-            recordingReferences: recordingReferences).items
+    private func header(jumpToSelectedTime: @escaping () -> Void) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Audio Recordings")
+                    .font(.headline)
+                    .foregroundColor(.white)
+                Text(Self.headerFormatter.string(from: timestamp))
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.6))
+                if let recordingSummary {
+                    Text(recordingSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            if timelineScrollRequest != nil {
+                Button(action: jumpToSelectedTime) {
+                    Label("Jump to selected time", systemImage: "scope")
+                }
+                .controlSize(.small)
+                .disabled(recordingsAreUpdating)
+            }
+
+            Button(action: onClose) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundColor(.white.opacity(0.5))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close audio recordings")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func recordings(_ items: [TranscriptPanelItem], selection: TranscriptTimelineSelection?) -> some View {
+        var entries = items.map(ListEntry.item)
+        if let selection, !recordingsAreUpdating {
+            entries.insert(.selectedTime(selection), at: selection.insertionIndex)
+        }
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 4) {
+                // Keep the cue and rows in one identity space as their order changes.
+                ForEach(entries) { entry in
+                    VStack(alignment: .leading, spacing: 0) {
+                        switch entry {
+                        case .item(let item):
+                            recordingRow(item, isAtSelectedTime: selection?.matchingIDs.contains(item.id) == true)
+                        case .selectedTime(let selection):
+                            selectedTimeCue(selection, isEmpty: items.isEmpty)
+                        }
+                    }
+                }
+            }
+            .padding(16)
+            // A cold NSHostingView can start its task before the lazy stack
+            // has a document to scroll. Wait for the actual content layout.
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.preference(key: LaidOutRequest.self,
+                        value: !recordingsAreUpdating && geometry.size.height > 0 && geometry.size.width > 0
+                            ? timelineScrollRequest.map { DocumentLayout(request: $0, height: geometry.size.height) } : nil)
+                }
+            }
+            .frame(minHeight: recordingsAreUpdating ? lastLayout.height : nil, alignment: .topLeading)
+        }
+        .scrollDisabled(recordingsAreUpdating)
+        .overlay {
+            if recordingsAreUpdating { Text("Updating recordings…").foregroundStyle(.secondary) }
+        }
+    }
+
+    private func selectedTimeCue(_ selection: TranscriptTimelineSelection, isEmpty: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("Selected time \(Self.selectedTimeFormatter.string(from: timestamp))", systemImage: "scope")
+                .font(.subheadline.weight(.semibold))
+            if selection.ranges.isEmpty {
+                Text(isEmpty ? "No audio recordings in the loaded time range." :
+                     "No recording entry covers this time in the loaded page.")
+            } else {
+                ForEach(selection.ranges, id: \.source) { range in
+                    let start = Self.selectedTimeFormatter.string(from: range.start)
+                    let end = Self.selectedTimeFormatter.string(from: range.end)
+                    let source = range.source == .system ? "Mac audio" : range.source.displayName
+                    let interval = range.isApproximate ? "about \(start)–\(end)" : "\(start)–\(end)"
+                    Text("\(source) · \(interval)")
+                }
+            }
+        }
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func recordingRow(_ item: TranscriptPanelItem, isAtSelectedTime: Bool) -> some View {
+        rowContents(item)
+            .background((isAtSelectedTime ? Color.accentColor.opacity(0.06) : .clear),
+                        in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    @ViewBuilder
+    private func rowContents(_ item: TranscriptPanelItem) -> some View {
+        switch item {
+        case .recording(let row):
+            TranscriptionRow(row: row, playback: playback, onReveal: onReveal)
+        case .turn(let turn):
+            VStack(alignment: .leading, spacing: 4) {
+                Text(turn.displayLabel + " · " + turn.presentation.enhancement.captureTrack.displayName + " · " + turn.statusText)
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(turn.turn.text).textSelection(.enabled)
+            }.padding(.vertical, 6)
+        case .original(let original):
+            VStack(alignment: .leading, spacing: 4) {
+                if !original.presentation.enhancement.enhancedText.isEmpty {
+                    DisclosureGroup("Full refined transcript · recording-level timing") {
+                        Text(original.presentation.enhancement.enhancedText).textSelection(.enabled)
+                    }
+                }
+                DisclosureGroup("Original draft and recordings") {
+                    Text(original.presentation.firstPassText).textSelection(.enabled)
+                    ForEach(transcriptions.filter { record in original.presentation.firstPassReferences.contains { $0.rowID == record.id } }, id: \.id) { record in
+                        ForEach(TranscriptPresentationPolicy.presentationRows(from: [record])) { row in
+                            TranscriptionRow(row: row, playback: playback, onReveal: onReveal)
+                        }
+                    }
+                }
+            }.padding(.vertical, 6)
+        }
     }
 }
 
@@ -156,10 +294,11 @@ struct TranscriptContentView: View {
 
 struct TranscriptPresentationRow: Identifiable {
     let transcription: AudioTranscription
-    let repeatedCount: Int
+    private(set) var repeatedCount: Int = 1
     let captionLabel: String?
     let captionSignature: String?
-    let endedAt: Date
+    private(set) var endedAt: Date
+    private(set) var intervals: [TranscriptTimeRange]
 
     var id: Int64 { transcription.id }
 
@@ -178,14 +317,18 @@ struct TranscriptPresentationRow: Identifiable {
         repeatedCount > 1 && captionLabel != nil
     }
 
-    func merged(with next: AudioTranscription, captionLabel: String) -> TranscriptPresentationRow {
-        TranscriptPresentationRow(
-            transcription: transcription,
-            repeatedCount: repeatedCount + 1,
-            captionLabel: captionLabel,
-            captionSignature: captionSignature,
-            endedAt: max(endedAt, next.endTime)
-        )
+    init(transcription: AudioTranscription, captionLabel: String?, captionSignature: String?) {
+        self.transcription = transcription
+        self.captionLabel = captionLabel
+        self.captionSignature = captionSignature
+        endedAt = transcription.endTime
+        intervals = [TranscriptTimeRange(transcription)]
+    }
+
+    mutating func merge(with next: AudioTranscription) {
+        repeatedCount += 1
+        endedAt = max(endedAt, next.endTime)
+        intervals.append(TranscriptTimeRange(next))
     }
 }
 
@@ -248,30 +391,23 @@ enum TranscriptPresentationPolicy {
     ]
 
     static func presentationRows(from transcriptions: [AudioTranscription]) -> [TranscriptPresentationRow] {
-        let sorted = transcriptions.sorted { $0.startTime < $1.startTime }
+        let sorted = transcriptions.sorted {
+            $0.startTime == $1.startTime ? $0.id < $1.id : $0.startTime < $1.startTime
+        }
         var rows: [TranscriptPresentationRow] = []
 
         for transcription in sorted {
-            if let caption = ambientCaption(for: transcription),
-               let last = rows.last,
-               last.captionSignature == caption.signature,
+            let caption = ambientCaption(for: transcription)
+            if let caption, let last = rows.last, last.captionSignature == caption.signature,
+               last.transcription.source == transcription.source,
                !TranscriptAudioRequest(transcription: transcription).hasAudioPath,
                !TranscriptAudioRequest(transcription: last.transcription).hasAudioPath {
-                rows[rows.count - 1] = last.merged(
-                    with: transcription,
-                    captionLabel: caption.label
-                )
+                rows[rows.count - 1].merge(with: transcription)
                 continue
             }
 
-            let caption = ambientCaption(for: transcription)
-            rows.append(TranscriptPresentationRow(
-                transcription: transcription,
-                repeatedCount: 1,
-                captionLabel: caption?.label,
-                captionSignature: caption?.signature,
-                endedAt: transcription.endTime
-            ))
+            rows.append(TranscriptPresentationRow(transcription: transcription,
+                captionLabel: caption?.label, captionSignature: caption?.signature))
         }
 
         return rows

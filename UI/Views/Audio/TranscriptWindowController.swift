@@ -114,6 +114,7 @@ public class TranscriptWindowController: NSObject {
     private var revealTask: Task<Void, Never>?
     private var openTask: Task<Void, Never>?
     private var openingTimestamp: Date?
+    private var timelineScrollRequest: UUID?
     private var openGeneration = UUID()
     private var exactCommandGeneration: UUID?
     private var refreshGeneration = UUID()
@@ -127,6 +128,7 @@ public class TranscriptWindowController: NSObject {
     public var currentTimestampProvider: (() -> Date?)? {
         didSet {
             cancelOpen()
+            speakerTask?.cancel()
             // Keep the old task owned until it returns; a replacement provider must
             // neither publish its result nor create overlapping refresh reads.
             refreshTask?.cancel()
@@ -143,7 +145,7 @@ public class TranscriptWindowController: NSObject {
     private var loadExactCommand: (@Sendable (V23TranscriptReference) async throws -> (AudioTranscription, CompanionController, TranscriptPublicationGuard))?
     private var lastRefreshAttemptAt: Date?
     private var enrichmentPublication: TranscriptPublicationGuard?
-    private var preparedPage: TranscriptRecordingPage?
+    private var speakerTask: Task<Void, Never>?
     private var preparedTimestamp: Date?
     private var preparedIsExact = false
     private var exactCommandObserver: (owner: CompanionController, id: UUID, generation: UUID)?
@@ -196,6 +198,7 @@ public class TranscriptWindowController: NSObject {
     }
 
     deinit {
+        speakerTask?.cancel()
         if let privacyObserver { NotificationCenter.default.removeObserver(privacyObserver) }
     }
 
@@ -225,24 +228,41 @@ public class TranscriptWindowController: NSObject {
                 throw TranscriptRecordingLoadError.unavailable
             }
             let owner = try await coordinator.companion()
+            // The plain and improved pages have independent observers. Publishing
+            // the plain one must not narrow the scope of the in-flight speaker read.
+            let initial = TranscriptPublicationGuard(owner: owner, privacyFence: privacyFence)
             let publication = TranscriptPublicationGuard(owner: owner, privacyFence: privacyFence)
-            var page = try await TranscriptRecordingLoader.load(reader: reader, at: timestamp)
-            page.publication = publication
-            do {
-                let enrichment = try await owner.speakerPresentations(
-                    from: timestamp.addingTimeInterval(-TranscriptRecordingLoader.windowSeconds),
-                    to: timestamp.addingTimeInterval(TranscriptRecordingLoader.windowSeconds), before: nil, limit: 50)
-                let search = try await coordinator.liveContextSearch()
-                let references = try await search.transcriptReferences(Array(page.transcriptions.prefix(500)))
-                page.speakers = enrichment.items
-                page.references = references.compactMap { if case .transcript(let value) = $0 { return value }; return nil }
-                page.enrichmentNotice = TranscriptPresentationPolicy.enrichmentNotice(
-                    hasCursor: enrichment.nextCursor != nil, isIncomplete: enrichment.incomplete)
-            } catch is CancellationError { throw CancellationError() }
-            catch { page.enrichmentNotice = "Improved text and speaker labels are unavailable. Original recordings remain available." }
-            publication.narrow(recordings: page.transcriptions, speakers: page.speakers)
-            try publication.withAdmission { }
-            return page
+            let base = try await TranscriptRecordingLoader.load(reader: reader, at: timestamp)
+            initial.narrow(recordings: base.transcriptions, speakers: [])
+            try initial.withAdmission { }
+            var visible = base
+            visible.publication = initial
+            visible.enriched = {
+                try Task.checkCancellation()
+                var page = base
+                page.publication = publication
+                do {
+                    let enrichment = try await owner.speakerPresentations(
+                        from: timestamp.addingTimeInterval(-TranscriptRecordingLoader.windowSeconds),
+                        to: timestamp.addingTimeInterval(TranscriptRecordingLoader.windowSeconds), before: nil, limit: 50)
+                    try Task.checkCancellation()
+                    let candidates = TranscriptRecordingLoader.firstPassRows(in: page.transcriptions,
+                        matching: TranscriptRecordingLoader.replacementReferences(enrichment.items, at: timestamp))
+                    if !candidates.isEmpty {
+                        let search = try await coordinator.liveContextSearch()
+                        let references = try await search.transcriptReferences(candidates)
+                        page.references = references.compactMap { if case .transcript(let value) = $0 { return value }; return nil }
+                    }
+                    page.speakers = enrichment.items
+                    page.enrichmentNotice = TranscriptPresentationPolicy.enrichmentNotice(
+                        hasCursor: enrichment.nextCursor != nil, isIncomplete: enrichment.incomplete)
+                } catch is CancellationError { throw CancellationError() }
+                catch { page.enrichmentNotice = "Improved text and speaker labels are unavailable. Original recordings remain available." }
+                publication.narrow(recordings: page.transcriptions, speakers: page.speakers)
+                try publication.withAdmission { }
+                return page
+            }
+            return visible
         }
         playback = TranscriptAudioPlayback(coordinator: coordinator, surface: .timeline)
     }
@@ -257,7 +277,7 @@ public class TranscriptWindowController: NSObject {
         refreshGeneration = UUID()
         refreshTask?.cancel()
         stopRefreshTimer()
-        show(transcriptions: [record], timestamp: record.startTime)
+        render(transcriptions: [record], timestamp: record.startTime, exact: true)
         stopRefreshTimer()
     }
 
@@ -279,7 +299,11 @@ public class TranscriptWindowController: NSObject {
         guard self.coordinator === coordinator, let loadExactCommand else { throw RetraceCommandError.unavailable }
         let token = try authorization.effect {
             cancelOpen()
-            refreshGeneration = UUID(); refreshTask?.cancel()
+            refreshGeneration = UUID()
+            refreshTask?.cancel()
+            refreshTask = nil
+            speakerTask?.cancel()
+            speakerTask = nil
             exactCommandGeneration = openGeneration
             return openGeneration
         }
@@ -318,8 +342,10 @@ public class TranscriptWindowController: NSObject {
     }
 
     private func clearEnrichmentObserver() {
+        speakerTask?.cancel()
+        speakerTask = nil
         enrichmentPublication = nil
-        preparedPage = nil; preparedTimestamp = nil
+        preparedTimestamp = nil
     }
 
     /// No observer installation occurs here: the page already owns its pre-read observer.
@@ -327,15 +353,15 @@ public class TranscriptWindowController: NSObject {
         guard let publication = page.publication else {
             guard page.speakers.isEmpty else { throw CompanionError.staleEvidence }
             render(transcriptions: page.transcriptions, timestamp: timestamp, isTruncated: page.isTruncated, recordingSummary: page.recordingSummary,
-                 enrichmentNotice: page.enrichmentNotice, bringToFront: bringToFront)
+                 enrichmentNotice: page.enrichmentNotice, bringToFront: bringToFront, exact: exact)
             return
         }
         try publication.withAdmission {
             render(transcriptions: page.transcriptions, timestamp: timestamp, isTruncated: page.isTruncated, recordingSummary: page.recordingSummary,
                  speakers: page.speakers, recordingReferences: page.references,
-                 enrichmentNotice: page.enrichmentNotice, bringToFront: bringToFront)
+                 enrichmentNotice: page.enrichmentNotice, bringToFront: bringToFront, exact: exact)
             enrichmentPublication = publication
-            preparedPage = page; preparedTimestamp = timestamp; preparedIsExact = exact
+            preparedTimestamp = timestamp; preparedIsExact = exact
             let id = publication.id
             publication.observeVisibleInvalidation { [weak self] change in
                 Task { @MainActor [weak self] in
@@ -344,15 +370,51 @@ public class TranscriptWindowController: NSObject {
                 }
             }
         }
+        guard !exact, let enriched = page.enriched else { return }
+        let visibleID = publication.id
+        speakerTask = Task { [weak self] in
+            defer {
+                if self?.enrichmentPublication?.id == visibleID { self?.speakerTask = nil }
+            }
+            do {
+                let updated = try await enriched()
+                guard !Task.isCancelled, self?.isVisible == true,
+                      self?.exactCommandGeneration == nil,
+                      self?.enrichmentPublication?.id == visibleID,
+                      self?.currentTimestampProvider?() == timestamp,
+                      updated.publication != nil, updated.enriched == nil,
+                      !updated.speakers.isEmpty || updated.enrichmentNotice != nil else { return }
+                try self?.publish(updated, timestamp: timestamp, bringToFront: false)
+            } catch {
+                // Leave the already validated audio available. Normal refresh retries.
+                if !Task.isCancelled { Log.debug("[TranscriptWindowController] Speaker details deferred", category: .ui) }
+            }
+        }
     }
 
     private func invalidatePreparedPage(_ change: CompanionSpeakerChange) {
-        guard case .correction = change, let timestamp = preparedTimestamp else { hide(); return }
-        // Preserve the panel's position and selected time, but remove stale names immediately.
+        guard isVisible, let timestamp = preparedTimestamp else { hide(); return }
         let wasExact = preparedIsExact
-        render(transcriptions: [], timestamp: timestamp,
-             enrichmentNotice: wasExact ? "Speaker labels changed. Open this search result again to refresh it." : "Updating speaker labels…",
-             bringToFront: false)
+        let notice: String?
+        switch change {
+        case .all:
+            clearPrivatePresentation()
+            return
+        case .source:
+            // Completing a pending batch inserts its sentences and deletes
+            // the old row. Revoke the old content before reading anything
+            // else. An exact result can never become a neighbouring page.
+            guard !wasExact, exactCommandGeneration == nil, currentTimestampProvider?() != nil,
+                  loadRecordings != nil else { clearPrivatePresentation(); return }
+            playback?.stop(reason: .closed)
+            revealTask?.cancel()
+            revealTask = nil
+            notice = nil
+        case .correction:
+            notice = wasExact ? "Speaker labels changed. Open this search result again to refresh it." : "Updating speaker labels…"
+        }
+        render(transcriptions: [], timestamp: timestamp, enrichmentNotice: notice,
+               bringToFront: false, exact: wasExact, recordingsAreUpdating: !wasExact)
         if wasExact { stopRefreshTimer() }
         else {
             lastRefreshedTimestamp = nil; lastRefreshAttemptAt = nil
@@ -422,13 +484,17 @@ public class TranscriptWindowController: NSObject {
     }
 
     private func render(transcriptions: [AudioTranscription], timestamp: Date,
-                     isTruncated: Bool = false, recordingSummary: String? = nil, speakers: [CompanionSpeakerPresentation] = [], recordingReferences: [V23TranscriptReference] = [], enrichmentNotice: String? = nil, bringToFront: Bool = true) {
+                     isTruncated: Bool = false, recordingSummary: String? = nil, speakers: [CompanionSpeakerPresentation] = [],
+                     recordingReferences: [V23TranscriptReference] = [], enrichmentNotice: String? = nil,
+                     bringToFront: Bool = true, exact: Bool = false, recordingsAreUpdating: Bool = false) {
         if exactCommandGeneration != nil { cancelOpen() }
         Log.info("[TranscriptWindowController] show requested timestamp=\(Log.timestamp(from: timestamp)) count=\(transcriptions.count) existingWindow=\(window != nil) visible=\(isVisible)", category: .ui)
         let wasVisible = isVisible
         guard let playback else { return }
         clearEnrichmentObserver()
         playback.retainSelection(in: transcriptions.map(TranscriptAudioRequest.init))
+        if exact { timelineScrollRequest = nil }
+        else if timelineScrollRequest == nil || bringToFront || !wasVisible { timelineScrollRequest = UUID() }
 
         let contentView = TranscriptContentView(
             transcriptions: transcriptions,
@@ -440,7 +506,9 @@ public class TranscriptWindowController: NSObject {
                 self?.hide()
             },
             speakers: speakers, recordingReferences: recordingReferences, enrichmentNotice: enrichmentNotice,
-            recordingSummary: recordingSummary
+            recordingSummary: recordingSummary,
+            timelineScrollRequest: timelineScrollRequest,
+            recordingsAreUpdating: recordingsAreUpdating
         )
 
         lastRefreshedTimestamp = timestamp
@@ -564,7 +632,7 @@ public class TranscriptWindowController: NSObject {
 
     @discardableResult
     func refreshIfNeeded(now: Date = Date()) -> Task<Void, Never>? {
-        guard isVisible, openTask == nil,
+        guard isVisible, timelineScrollRequest != nil, openTask == nil, exactCommandGeneration == nil,
               let provider = currentTimestampProvider,
               let currentTimestamp = provider(),
               let loadRecordings else { return nil }
@@ -592,7 +660,13 @@ public class TranscriptWindowController: NSObject {
             let start = CFAbsoluteTimeGetCurrent()
             do {
                 Log.debug("[TranscriptWindowController] refresh query started timestamp=\(Log.timestamp(from: currentTimestamp))", category: .ui)
-                let page = try await loadRecordings(currentTimestamp)
+                var page = try await loadRecordings(currentTimestamp)
+                try Task.checkCancellation()
+                // Keep the current speaker text on screen during a routine poll.
+                // A revoked page, like initial open, needs its audio links first.
+                if self?.hostingView?.rootView.recordingsAreUpdating == false, let enriched = page.enriched {
+                    page = try await enriched()
+                }
                 let transcriptions = page.transcriptions
                 let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
                 Task.detached(priority: .utility) {
@@ -604,7 +678,7 @@ public class TranscriptWindowController: NSObject {
                 Log.info("[TranscriptWindowController] refresh query completed count=\(transcriptions.count) elapsed=\(String(format: "%.1f", elapsedMs))ms", category: .ui)
                 try await MainActor.run {
                     guard !Task.isCancelled, self?.isVisible == true,
-                          self?.refreshGeneration == generation,
+                          self?.refreshGeneration == generation, self?.exactCommandGeneration == nil,
                           self?.currentTimestampProvider?() == currentTimestamp else { return }
                     try self?.publish(page, timestamp: currentTimestamp, bringToFront: false)
                 }

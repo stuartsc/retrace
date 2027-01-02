@@ -25,6 +25,44 @@ final class TranscriptCommandLifecycleTests: XCTestCase {
         controller.window?.close(); try await fixture.close()
     }
 
+    func testExplicitCommandWinsOverPendingSpeakerReadAndTimerRefresh() async throws {
+        let fixture = try await TranscriptCommandFixture.make()
+        let read = expectation(description: "Earlier speaker details held")
+        let command = expectation(description: "Later exact selection held")
+        let speakerHold = TranscriptCommandHold(entered: read), commandHold = TranscriptCommandHold(entered: command)
+        let events = TranscriptPublicationEvents(), previous = fixture.rows[1]
+        let controller = fixture.controller(present: { _ in }, hold: commandHold, loadRecordings: { _ in
+            let plain = events.guardBeforeRead(), details = events.guardBeforeRead()
+            plain.narrow(recordings: [previous], speakers: [])
+            var page = TranscriptRecordingPage(transcriptions: [previous], isTruncated: false, publication: plain)
+            page.enriched = {
+                await speakerHold.wait()
+                details.narrow(recordings: [previous], speakers: [])
+                return TranscriptRecordingPage(transcriptions: [previous], isTruncated: false,
+                    publication: details, enrichmentNotice: "Old speaker details")
+            }
+            return page
+        })
+        controller.currentTimestampProvider = { previous.startTime }
+        await controller.open(at: previous.startTime)
+        await fulfillment(of: [read], timeout: 3)
+        let opening = Task { try await controller.showExactFromCommand(fixture.references[0], coordinator: fixture.coordinator,
+            authorization: .init(fence: NativeMutationFence(), validation: {})) }
+        await fulfillment(of: [command], timeout: 3)
+        await speakerHold.release()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while events.count > 1 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(events.count, 1)
+        let poll = controller.refreshIfNeeded(now: Date().addingTimeInterval(30))
+        XCTAssertNil(poll)
+        poll?.cancel()
+        await commandHold.release()
+        do { try await opening.value }
+        catch { XCTFail("An automatic update must not revoke the newer exact command") }
+        XCTAssertEqual(try visibleIDs(controller), [fixture.rows[0].id])
+        controller.hide(); controller.window?.close(); try await fixture.close()
+    }
+
     func testOrdinarySelectionDuringHeldAuthorizationWinsOverExactCommand() async throws {
         let fixture = try await TranscriptCommandFixture.make()
         let entered = expectation(description: "Command authorization held")
@@ -143,9 +181,10 @@ private struct TranscriptCommandFixture: Sendable {
             references: try rows.map { try CompanionTranscriptSnapshot.recordingReference(for: $0, nativeStoreID: native) })
     }
 
-    @MainActor func controller(present: @escaping (NSPanel) -> Void, hold: TranscriptCommandHold? = nil) -> TranscriptWindowController {
+    @MainActor func controller(present: @escaping (NSPanel) -> Void, hold: TranscriptCommandHold? = nil,
+        loadRecordings: (@Sendable (Date) async throws -> TranscriptRecordingPage)? = nil) -> TranscriptWindowController {
         let playback = TranscriptAudioPlayback(resolve: { _ in XCTFail("Opening must not prepare playback"); throw TranscriptAudioError.unavailable }, isMuted: true)
-        return .init(playback: playback, presentWindow: present, commandCoordinator: coordinator, loadExactCommand: { reference in
+        return .init(playback: playback, presentWindow: present, loadRecordings: loadRecordings, commandCoordinator: coordinator, loadExactCommand: { reference in
             let publication = TranscriptPublicationGuard(owner: companion)
             let row = try await reader.resolveTranscript(reference)
             await hold?.wait()

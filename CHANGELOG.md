@@ -6,6 +6,9 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Open Audio Recordings at the selected time, including when several recordings overlap. Use **Jump to selected time** to get back after scrolling. Show a gap if the loaded recordings do not cover the selection.
+- Keep the audio panel open as saved words arrive. Show the original entries while speaker details load, then update the same view. A late update cannot replace a newer explicit selection.
+
 - Keep recording during Live speech. When a recording closes, the recorder waits up to a second for matching words. A final answer can still arrive over the next four seconds while background transcription is available. A newer transcript or a manual edit takes precedence.
 - Give a recent recording without words a brief, single-threaded turn during sustained speech when resources permit. Dictation takes priority. Return to the waiting older recording when speech pauses.
 - Require the two readings to agree on where a missing word belongs in a sentence. On an untimed Live draft, unchanged grammar away from the correction can be less certain when the local words and their positions agree. Keep whole-recording playback and preserve the original wording around the change.
