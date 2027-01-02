@@ -20,9 +20,28 @@ public actor AudioContextualRefinementManager {
     private var isRunning = false
     private var automaticProgress = AutomaticRefinementProgression()
 
-    /// A following sentence is useful after restart, but the words it
-    /// suggests must also be heard in the target alone. Keep no text,
-    /// filenames or audio while waiting for the next admitted opportunity.
+    private enum ConfirmationLane {
+        case missed, historical
+
+        init?(_ scope: AudioTranscriptionQueries.AutomaticRefinementScope) {
+            switch scope {
+            case .missed: self = .missed
+            case .oldestBefore: self = .historical
+            default: return nil
+            }
+        }
+    }
+
+    private struct ConfirmationTurn {
+        let lane: ConfirmationLane
+        let position: AudioTranscriptionQueries.ConfirmationPosition
+        let start: Date
+        var transientRetries = 0
+    }
+
+    /// A following sentence may suggest a change. Retain only its keyed
+    /// proof, timing evidence and queue position until the target can be
+    /// heard alone under a new permit.
     private struct PendingConfirmation: Sendable {
         typealias Digest = HashedAuthenticationCode<SHA256>
         let input: Digest
@@ -30,6 +49,7 @@ public actor AudioContextualRefinementManager {
         let support: SavedFollowingSupport
         let privacy: NativeMutationFence
         let authority: NativeMutationFence
+        var turn: ConfirmationTurn?
         let expiry = ContinuousClock.now.advanced(by: .seconds(900))
 
         var current: Bool {
@@ -41,6 +61,42 @@ public actor AudioContextualRefinementManager {
 
     private var confirmations: [PendingConfirmation] = []
     private let confirmationKey = SymmetricKey(size: .bits256)
+
+    private func takeConfirmation(in scope: AudioTranscriptionQueries.AutomaticRefinementScope) -> PendingConfirmation? {
+        guard let lane = ConfirmationLane(scope), AudioTranscriptionQueries.allowSavedFollowingContext,
+              !AudioTranscriptionQueries.automaticRecoveryOnly, AudioTranscriptionQueries.earlierReview == nil,
+              !BackgroundProcessingContext.explicitRequest,
+              let authority = AudioTranscriptionQueries.automaticReviewAdmission else { return nil }
+        func isInScope(_ start: Date) -> Bool {
+            switch scope {
+            case .missed(let since, let before): return since <= start && start < before
+            case .oldestBefore(let before): return start < before
+            default: return false
+            }
+        }
+        confirmations.removeAll { !$0.current }
+        guard let index = confirmations.firstIndex(where: {
+            guard $0.authority === authority, let turn = $0.turn else { return false }
+            return turn.lane == lane && isInScope(turn.start)
+        }) else { return nil }
+        let selected = confirmations[index]
+        confirmations[index].turn = nil
+        return selected
+    }
+
+    private func restoreConfirmation(_ confirmation: PendingConfirmation, transient: Bool = false) {
+        guard var turn = confirmation.turn, let index = confirmations.firstIndex(where: {
+            $0.input == confirmation.input && $0.authority === confirmation.authority &&
+                $0.privacy === confirmation.privacy && $0.current
+        }) else { return }
+        if transient {
+            // A short lock is not an attempt. A perpetually bad row must
+            // still yield to ordinary selection, which can recheck it later.
+            guard turn.transientRetries < 2 else { return }
+            turn.transientRetries += 1
+        }
+        confirmations[index].turn = turn
+    }
 
     private func confirmationInput(recording: AudioTranscriptionQueries.RefinementRecording,
                                    cue: AudioTranscriptionQueries.SavedFollowing,
@@ -455,6 +511,7 @@ public actor AudioContextualRefinementManager {
         }
 
         let scope = AutomaticRefinementProgression.scope(since: recentSince, before: historicalBefore)
+        let confirmationLane = scope.flatMap { ConfirmationLane($0) }
         let batchLimit = scope == nil ? maxBatches.map { max($0, 0) } : min(max(maxBatches ?? 1, 0), 1)
         if batchLimit == 0 {
             return RefinementResult(attemptedCount: 0, refinedCount: 0, deferredCount: 0, keptCount: 0, skippedCount: 0, failedCount: 0, totalSentences: 0)
@@ -498,10 +555,32 @@ public actor AudioContextualRefinementManager {
             // Only a supplementary read shares the remainder of the selection
             // budget. A timeout there must not cool down an untouched recording.
             let retryPoint = scope != nil ? automaticProgress : nil
+            let reserved = runMode == .automatic && idleLowPowerPermitID == nil
+                ? scope.flatMap { takeConfirmation(in: $0) } : nil
             let batchPaths: [String]
             var automaticCandidate: AutomaticRefinementProgression.Candidate? = nil
             do {
-                if let scope {
+                if let turn = reserved?.turn, let scope {
+                    // The ordinary history sweep might have backed this path off
+                    // during the very same database outage. A reserved, bounded
+                    // lookup revalidates exactly one row under the current policy
+                    // and both media proofs, independent of that sweep's cooldown.
+                    let checked = try await AudioTranscriptionQueries.$followingConfirmation.withValue(turn.position) {
+                        try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(screening.selectionDeadline) {
+                            try await automaticReader().selectAutomaticRefinement(inputPass: 2, scope: scope,
+                                cursor: nil, excluding: [], requireNearbyContext: true)
+                        }
+                    }
+                    try BackgroundProcessingContext.checkCancellation()
+                    guard case .candidate(let candidate) = checked,
+                          candidate.confirmationPosition == turn.position else {
+                        screening.select()
+                        screening.skipBeforeInference()
+                        continue
+                    }
+                    automaticCandidate = candidate
+                    batchPaths = [candidate.path]
+                } else if let scope {
                     var progress = automaticProgress
                     defer { automaticProgress = progress }
                     let selected = try await AudioTranscriptionQueries.$reviewSelectionDeadline.withValue(screening.selectionDeadline) {
@@ -522,6 +601,13 @@ public actor AudioContextualRefinementManager {
                     batchPaths = candidates.filter { !attemptedBatchPaths.contains($0) }
                 }
             } catch {
+                if let reserved {
+                    if error is CancellationError || BackgroundProcessingContext.isCancelled {
+                        restoreConfirmation(reserved)
+                    } else if AutomaticRefinementProgression.deferralReason(error) != nil {
+                        restoreConfirmation(reserved, transient: true)
+                    }
+                }
                 if error is CancellationError || BackgroundProcessingContext.isCancelled {
                     totalDeferred += 1
                     Log.info("[ContextualRefinement] phase=selection reason=cancelled", category: .processing)
@@ -549,24 +635,27 @@ public actor AudioContextualRefinementManager {
                 screening.select()
                 var committed = false
                 var retryUnattempted = false
-                var confirmWithoutHint = false
+                var awaitingIndependentRead = false
                 // Release the turn even when a read or inference is interrupted.
                 defer {
-                    if let retryPoint, confirmWithoutHint {
-                        // One submission per turn. The next normal selection
-                        // must pass the fresh-work and power gates again.
-                        automaticProgress = retryPoint
-                    } else if let retryPoint, dispatch != .submitted,
+                    if let retryPoint, dispatch != .submitted,
                        BackgroundProcessingContext.isCancelled || dispatch.shouldRetryPreparedRecording {
                         // No speech ran. Retry the prepared row without
                         // classifying it as a media failure.
-                        automaticProgress = retryPoint
+                        if let reserved { restoreConfirmation(reserved) }
+                        else { automaticProgress = retryPoint }
                         if dispatch != .unavailable { dispatch = .interrupted }
+                    } else if let reserved {
+                        if dispatch == .submitted, !committed, let automaticCandidate {
+                            automaticProgress.advance(automaticCandidate, needsCooldown: true, moveCursor: false)
+                        } else if dispatch != .submitted && retryUnattempted {
+                            restoreConfirmation(reserved, transient: true)
+                        }
                     } else if retryUnattempted, screening.isExtraAutomaticLookup, let retryPoint {
                         automaticProgress = retryPoint
                         screening.skipBeforeInference()
                     } else if let automaticCandidate {
-                        automaticProgress.advance(automaticCandidate, needsCooldown: !committed,
+                        automaticProgress.advance(automaticCandidate, needsCooldown: !committed && !awaitingIndependentRead,
                                                   moveCursor: !freshOnly && historicalBefore == nil)
                     }
                 }
@@ -596,6 +685,10 @@ public actor AudioContextualRefinementManager {
                     } else {
                         original = try await transcriptionQueries.recordingForRefinement(batchAudioPath: batchPath, inputPass: 2)
                     }
+                    if let turn = reserved?.turn, original?.startTime != turn.start {
+                        screening.skipBeforeInference()
+                        continue
+                    }
                     guard let original else {
                         if BackgroundProcessingContext.explicitRequest { totalDeferred += 1 }
                         else { totalFailed += 1 }
@@ -608,7 +701,8 @@ public actor AudioContextualRefinementManager {
                         totalDeferred += 1
                         Log.info("[ContextualRefinement] phase=recording reason=cancelled", category: .processing)
                     } else if automaticCandidate != nil, let reason = AutomaticRefinementProgression.deferralReason(error) {
-                        if case AudioContextReadError.budgetExceeded = error { retryUnattempted = true }
+                        if reserved != nil { retryUnattempted = true }
+                        else if case AudioContextReadError.budgetExceeded = error { retryUnattempted = true }
                         totalDeferred += 1
                         Log.info("[ContextualRefinement] phase=recording reason=\(reason) outcome=deferred", category: .processing)
                     } else {
@@ -620,9 +714,17 @@ public actor AudioContextualRefinementManager {
                 let fileURL = storageRoot.appendingPathComponent(batchPath)
                 let version = SavedAACVersion(fileURL)
                 let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
+                let confirmationTurn: ConfirmationTurn?
+                if let confirmationLane, let automaticCandidate {
+                    confirmationTurn = .init(lane: confirmationLane, position: automaticCandidate.confirmationPosition,
+                                             start: recording.startTime)
+                } else {
+                    confirmationTurn = nil
+                }
                 let result = await processSingleBatch(batchPath, recording: recording, dispatch: &dispatch, fileURL: fileURL,
                     fileVersion: version, privacyFence: privacyFence, scoped: scope != nil, runMode: runMode,
-                    lookupDeadline: lookupDeadline, idleLowPowerPermitID: idleLowPowerPermitID)
+                    lookupDeadline: lookupDeadline, idleLowPowerPermitID: idleLowPowerPermitID,
+                    reserved: reserved, confirmationTurn: confirmationTurn)
                 if case .failed = result {
                     Log.error("[ContextualRefinement] \(result.diagnostic)", category: .processing)
                 } else {
@@ -637,8 +739,9 @@ public actor AudioContextualRefinementManager {
                     if phase == .commit, BackgroundProcessingContext.explicitRequest { totalDeferred += 1 }
                     else { totalFailed += 1 }
                 case .deferred(let phase, let reason):
-                    confirmWithoutHint = phase == .context && reason == "confirm_without_hint"
-                    retryUnattempted = phase == .context && reason == "read_budget_exceeded"
+                    awaitingIndependentRead = phase == .context && reason == "confirm_without_hint"
+                    retryUnattempted = phase == .context && (reason == "read_budget_exceeded" ||
+                        (reserved != nil && (reason == "connection_busy" || reason == "privacy_read_unavailable")))
                     totalDeferred += 1
                     break processingLoop
                 case .refined(let sentenceCount):
@@ -669,9 +772,9 @@ public actor AudioContextualRefinementManager {
                 case .skipped(let reason):
                     totalSkipped += 1
                     if automaticCandidate != nil, requireNearbyContext,
-                       reason == "overlap_only" || reason == "unverified_following" {
-                        // Keep the old words untouched. The existing defer advances
-                        // the cursor and cools this path before the next selection.
+                       reason == "overlap_only" || reason == "unverified_following" || reason == "stale_confirmation" {
+                        // A stale confirmation gives the remaining budget back
+                        // to the normal scan. Only ordinary selections move its cursor.
                         screening.skipBeforeInference()
                         continue
                     }
@@ -742,7 +845,8 @@ public actor AudioContextualRefinementManager {
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
                                     dispatch: inout AutomaticReviewDispatch, fileURL: URL, fileVersion: SavedAACVersion?,
                                     privacyFence: NativeMutationFence?, scoped: Bool,
-                                    runMode: RunMode, lookupDeadline: ContinuousClock.Instant?, idleLowPowerPermitID: UUID?) async -> AudioRefinementBatchResult {
+                                    runMode: RunMode, lookupDeadline: ContinuousClock.Instant?, idleLowPowerPermitID: UUID?,
+                                    reserved: PendingConfirmation?, confirmationTurn: ConfirmationTurn?) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
         var prompt: String
@@ -759,6 +863,7 @@ public actor AudioContextualRefinementManager {
                 nearby = try await transcriptionQueries.refinementContext(forBatchPath: batchPath, recording: recording)
             }
             try BackgroundProcessingContext.checkCancellation()
+            if reserved != nil, nearby?.savedFollowing == nil { return .skipped(reason: "stale_confirmation") }
             guard let nearby else { return .skipped(reason: "no_context") }
             guard !nearby.usesFollowingWords || (scoped && runMode == .automatic && mediaReader != nil)
             else { return .skipped(reason: "no_context") }
@@ -852,6 +957,9 @@ public actor AudioContextualRefinementManager {
                 confirmations.removeAll { !$0.current }
                 let prior = confirmations.first { $0.privacy === privacyFence && $0.authority === authority &&
                     $0.input == fingerprint }
+                if let reserved, prior?.input != reserved.input {
+                    return .skipped(reason: "stale_confirmation")
+                }
                 let matches: (@Sendable (String) -> Bool)?
                 if let prior {
                     matches = { [confirmationKey] wording in
@@ -1037,7 +1145,7 @@ public actor AudioContextualRefinementManager {
                 if confirmations.count >= 8 { confirmations.removeFirst() }
                 let wording = HMAC<SHA256>.authenticationCode(for: Data(candidate.utf8), using: confirmationKey)
                 confirmations.append(.init(input: input, wording: wording, support: following.support,
-                    privacy: privacyFence, authority: authority))
+                    privacy: privacyFence, authority: authority, turn: confirmationTurn))
                 return .deferred(phase: .context, reason: "confirm_without_hint")
             }
         }

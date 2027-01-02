@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Keep a missed recording in line for its independent third reading even when newer speech arrives or the database is briefly busy. A changed source still invalidates the reading.
+- Give Live enough of a new phrase after a pause before making a draft eligible to save. Keep the earlier soft sound on the recording clock. A short final interjection can still be read when the recording ends.
 - Keep both full readings and play buttons visible while comparing a new short ending with the previous recording. Show “Checking overlap” on that ending until the audio check finishes. Only verified shared speech is displayed once.
 - Restore a missing opening word only when the later readings also agree on where it and the next two words occurred. Keep the saved wording when those timings disagree.
 
