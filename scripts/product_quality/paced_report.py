@@ -1479,18 +1479,37 @@ def short_tail_words_match(earlier, later):
     simple_word = re.compile(r"[a-z]+[.,]?")
     if not all(simple_word.fullmatch(word) for word in later):
         return False
-    if earlier == later:
-        return True
+    return earlier == later or short_tail_decimal_index(earlier, later) is not None
+
+
+def short_tail_decimal_index(earlier, later):
     if len(later) != len(earlier) + 3:
-        return False
+        return None
     digits = "one two three four five six seven eight nine".split()
     for index in range(1, min(5, len(earlier) - 4) + 1):
         word = earlier[index]
         if not earlier[index - 1].endswith(".") or not re.fullmatch(r"[1-9]\.5", word):
             continue
         if earlier[:index] == later[:index] and earlier[index + 1:] == later[index + 4:]:
-            return later[index:index + 4] == [digits[int(word[0]) - 1], "and", "a", "half"]
-    return False
+            return index if later[index:index + 4] == [digits[int(word[0]) - 1], "and", "a", "half"] else None
+    return None
+
+
+@dataclass(frozen=True)
+class SpokenHalf:
+    overlap_start: int
+    start: int
+    end: int
+    phrase: str
+
+    def readings(self, raw, shown, cuts):
+        shown_start = len(raw) - len(shown)
+        if shown != raw and (not raw.endswith(shown) or shown_start not in overlap_input(raw)[1]):
+            return set()
+        # A verified incoming cut may remove a prefix before the shared
+        # speech. Keep the surviving earlier text byte for byte.
+        return {raw[start:self.start] + self.phrase + raw[self.end:]
+                for start in {shown_start, *cuts} if shown_start <= start <= self.overlap_start}
 
 
 def follows_overlap_negation(text, words, offsets, first):
@@ -1545,6 +1564,7 @@ def review_evidence(line, stage, sequence, expected, original_rows, view, known_
         bound[row] = (original_id, text)
 
     pairs = []
+    expansions = {}
     seen_pairs = set()
     expected_rows = set()
     draft_candidates = []
@@ -1576,9 +1596,12 @@ def review_evidence(line, stage, sequence, expected, original_rows, view, known_
                     and len(set(shared)) >= 2 and "laterFinalSpelling" not in candidate, "review_proof_words")
             # Start after the preceding word so standalone signs remain part of
             # the literal comparison even if the search tokens discarded them.
-            start = re.compile(r"\S+").match(earlier_text, early_offsets[first - 1]).end() if first else 0
-            literal_earlier = earlier_text[start:].split()
-            literal_later = later_text.split()
+            words = re.compile(r"\S+")
+            start = words.match(earlier_text, early_offsets[first - 1]).end() if first else 0
+            earlier_tokens = list(words.finditer(earlier_text, start))
+            later_tokens = list(words.finditer(later_text))
+            literal_earlier = [token.group() for token in earlier_tokens]
+            literal_later = [token.group() for token in later_tokens]
             require(len(literal_earlier) == count and len(literal_later) == later_count
                     and short_tail_words_match(literal_earlier, literal_later), "review_proof_words")
             require(occurrences(early_words, shared) == 1
@@ -1591,6 +1614,12 @@ def review_evidence(line, stage, sequence, expected, original_rows, view, known_
                     and saved.file_range == (a_start, a_end) and saved.windows
                     and later_original in draft_saved, "review_proof_source")
             verify_short_tail_windows(saved, (a_start, a_end), b_start, count)
+            number = short_tail_decimal_index([word.lower() for word in literal_earlier],
+                                              [word.lower() for word in literal_later])
+            if number is not None:
+                decimal = earlier_tokens[number]
+                phrase = later_text[later_tokens[number].start():later_tokens[number + 3].end()]
+                expansions[len(pairs)] = SpokenHalf(early_offsets[first], decimal.start(), decimal.end(), phrase)
             pairs.append((earlier, later, late_offsets[later_count]))
             continue
         require(len(shared) == count and first + count <= 96 and len(late_words) >= count
@@ -1618,7 +1647,7 @@ def review_evidence(line, stage, sequence, expected, original_rows, view, known_
         expected_rows.add(row)
         tails[row] = next_row
     require(set(bound) == expected_rows, "review_evidence_source")
-    return bound, pairs, tails
+    return bound, pairs, tails, expansions
 
 
 def verified_reading(evidence, line, stage, sequence, recording_count, original_rows, original_summary, view,
@@ -1631,8 +1660,8 @@ def verified_reading(evidence, line, stage, sequence, recording_count, original_
         first_indices, full_indices = set(summary["proof_indices"]), set(full_summary["proof_indices"])
         require(first_indices <= full_indices, "review_first_page_unconfirmed")
         require(first_indices != full_indices or rows == full_rows, "review_first_page_projection")
-    bound, candidates, tails = review_evidence(evidence, stage, sequence, summary["overlaps_to_verify"],
-                                               original_rows, view, known_sources, draft_saved)
+    bound, candidates, tails, expansions = review_evidence(evidence, stage, sequence, summary["overlaps_to_verify"],
+                                                           original_rows, view, known_sources, draft_saved)
     # Retained passages keep their source row, pass and relative order.
     retained = [(row, stage_pass) for row, _, stage_pass in rows]
     kept = set(retained)
@@ -1642,11 +1671,16 @@ def verified_reading(evidence, line, stage, sequence, recording_count, original_
     before = {row: text for row, text, _ in original_rows}
     after = {row: text for row, text, _ in rows}
     cuts = defaultdict(set)
-    for index in summary["proof_indices"]:
+    removed = before.keys() - after.keys()
+    selected = summary["proof_indices"]
+    later_proofs = Counter(candidates[index][1] for index in selected)
+    folded_expansions = defaultdict(list)
+    for index in selected:
         earlier, later, cut = candidates[index]
         if earlier in after and later in before:
             cuts[later].add(cut)
-    removed = before.keys() - after.keys()
+            if index in expansions and later in removed and later_proofs[later] == 1:
+                folded_expansions[earlier].append(expansions[index])
     require(all(row in cuts and len(bound[row][1]) in cuts[row] for row in removed), "review_verified_fold")
     for row, text in after.items():
         shown = before[row]
@@ -1667,6 +1701,8 @@ def verified_reading(evidence, line, stage, sequence, recording_count, original_
                     permitted.add(raw[cut:len(source)].rstrip())
                 elif source.endswith(retained_text):
                     permitted.add(retained_text)
+        if len(folded_expansions[row]) == 1:
+            permitted.update(folded_expansions[row][0].readings(raw, shown, cuts[row]))
         require(text in permitted, "review_verified_text")
     return [text for _, text, _ in rows], {
         "verified_pairs": summary["verified_pairs"],

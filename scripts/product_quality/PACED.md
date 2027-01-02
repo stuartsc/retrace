@@ -385,6 +385,14 @@ intact recordings. The earlier whole-file decode must place each word
 inside the overlap. Without complete later timing, the decoded overlap
 must match byte for byte. Any nonzero sample after the shared interval
 prevents folding, even if recognition missed it. This is a display rule.
+When a single checked pair folds the entire later passage, the earlier
+primary may show the four spoken words in place of its matching unsigned
+decimal. The receipt must reproduce those four words exactly as written
+in the folded passage, including case and whitespace. The surrounding
+earlier text stays exact, including any punctuation, after an optional
+overlap cut that leaves the verified words visible. Existing receipts that
+keep the decimal still score that wording. Word accuracy uses the text
+shown in the receipt and the same reference and checks for both forms.
 The original words, media, search and playback remain available. The Python
 report checks the structured evidence and window bounds, and relies on the
 Swift process for recognition and decoded samples. It does not certify

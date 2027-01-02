@@ -1555,11 +1555,13 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                 report([*receipts[:-1], self.verified(reviewed_reading, verifiedPairs=1, proofs=indices)])
 
     def short_tail_reading(self, earlier, later, *, stage="processed", duration=8 * RATE, offset=0,
-                           overrides=None, include_later_count=True, passes=(1, 1), draft_changes=None):
+                           overrides=None, include_later_count=True, passes=(1, 1), draft_changes=None,
+                           shown=None, folded=None, proofs=(0,), keep_later=False, confirmed_by=None):
         early_row = {"id": 98, "text": earlier, "pass": passes[0]}
         late_row = {"id": 100, "text": later, "pass": passes[1]}
+        shown_early = early_row if shown is None else {**early_row, "text": shown}
         reading = self.reading(stage, recordings=2, indexed=2, checkedAnchors=2, overlapsToVerify=1,
-                               entries=[early_row, late_row])
+                               entries=[shown_early, late_row])
         candidate = {"earlierRowID": 98, "laterRowID": 100, "earlierStart": 2, "wordCount": 5}
         if include_later_count:
             candidate["laterWordCount"] = len(later.split())
@@ -1567,7 +1569,10 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         evidence = self.evidence(reading, rows=[{**row, "originalID": row["id"]} for row in (early_row, late_row)],
                                  candidates=[candidate])
         rows, summary = review_reading(reading, stage, self.digest, 2)
-        verified = self.verified(reading, verifiedPairs=1, proofs=[0], lines=[early_row])
+        verified_rows = [shown_early if folded is None else {**early_row, "text": folded}]
+        if keep_later:
+            verified_rows.append(late_row)
+        verified = self.verified(reading, verifiedPairs=len(proofs), proofs=list(proofs), lines=verified_rows)
         self.view["recordings"] = [
             {"rowID": 98, "fileSamples": [0, 15 * RATE]},
             {"rowID": 100, "fileSamples": [10 * RATE + offset, 10 * RATE + offset + duration]},
@@ -1579,7 +1584,8 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         }
         if draft_changes:
             saved = draft_changes(saved)
-        return verified_reading(evidence, verified, stage, self.digest, 2, rows, summary, self.view, {}, saved)
+        return verified_reading(evidence, verified, stage, self.digest, 2, rows, summary, self.view, {}, saved,
+                                confirmed_by=confirmed_by)
 
     def test_short_tail_receipt_folds_the_entire_exact_or_expanded_later_reading(self):
         earlier = "Set the estimate. 2.5 million units are due."
@@ -1594,6 +1600,129 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                     folded, report = self.short_tail_reading(early_text, later, stage=stage, overrides={"wordCount": 6})
                     self.assertEqual(folded, [early_text])
                     self.assertEqual(report["verified_pairs"], 1)
+
+    def test_verified_short_tail_can_display_the_exact_spoken_half_on_the_earlier_row(self):
+        earlier = "Set the Estimate.\t2.5  million units are due."
+        later = "estimate. Two  and\ta half Million Units Are Due."
+        expanded = "Set the Estimate.\tTwo  and\ta half  million units are due."
+        for stage in ("processed", "reviewed"):
+            for shown, folded in ((earlier, expanded), (earlier[4:], expanded[4:])):
+                with self.subTest(stage=stage, shown=shown):
+                    texts, report = self.short_tail_reading(earlier, later, stage=stage, shown=shown,
+                        folded=folded, overrides={"wordCount": 6})
+                    self.assertEqual(texts, [folded])
+                    self.assertEqual(report["verified_pairs"], 1)
+
+    def test_spoken_half_expansion_preserves_four_literal_reference_positions(self):
+        earlier = "Set the Estimate. 2.5 million units are due."
+        later = "estimate. Two and a half million units are due."
+        expanded = earlier.replace("2.5", "Two and a half")
+        legacy, _ = self.short_tail_reading(earlier, later, overrides={"wordCount": 6})
+        current, _ = self.short_tail_reading(earlier, later, folded=expanded, overrides={"wordCount": 6})
+        reference = "set the estimate two and a half million units are due".split()
+        scores = score_layers(reference, {"legacy": legacy, "current": current}, {"legacy": ("current",)},
+                              loss_unit="reference_positions")
+        self.assertEqual((scores["legacy"]["errors"], scores["current"]["errors"]), (4, 0))
+        paired = scores["current"]["paired_reference_positions"]["legacy"]
+        self.assertEqual((paired["definite_gains"], paired["definite_losses"]), (4, 0))
+
+    def test_verified_short_tail_expansion_cannot_change_other_visible_text(self):
+        earlier = "Set the Estimate. 2.5 million units are due."
+        later = "estimate. Two  and a half million units are due."
+        expanded = "Set the Estimate. Two  and a half million units are due."
+        for proposed in (
+            expanded.replace("Two", "Three"), expanded.replace("Two", "two"),
+            expanded.replace("Two  and", "Two and"), expanded.replace("Two  and a half", "Two point five"),
+            expanded.replace("Estimate.", "Estimate,"), expanded.replace("due.", "due!"),
+            expanded.replace("million units", "million  units"), "Changed " + expanded,
+        ):
+            with self.subTest(proposed=proposed), self.assertRaisesRegex(InputError, "review_verified_text"):
+                self.short_tail_reading(earlier, later, folded=proposed, overrides={"wordCount": 6})
+        for shown in (earlier[1:], earlier.removesuffix(" due."), earlier[18:]):
+            with self.subTest(shown=shown), self.assertRaisesRegex(InputError, "review_verified_text"):
+                self.short_tail_reading(earlier, later, shown=shown,
+                    folded=shown.replace("2.5", "Two  and a half"), overrides={"wordCount": 6})
+
+    def test_spoken_half_expansion_requires_the_claimed_fold_and_first_page_confirmation(self):
+        earlier = "Set the Estimate. 2.5 million units are due."
+        later = "estimate. Two and a half million units are due."
+        expanded = earlier.replace("2.5", "Two and a half")
+        for options, error in (
+            ({"proofs": (), "keep_later": True}, "review_verified_text"),
+            ({"proofs": ()}, "review_verified_fold"),
+            ({"keep_later": True}, "review_verified_text"),
+            ({"confirmed_by": ([(98, earlier, 1)], {"proof_indices": [0]})}, "review_first_page_projection"),
+            ({"confirmed_by": ([(98, earlier, 1)], {"proof_indices": []})}, "review_first_page_unconfirmed"),
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(InputError, error):
+                self.short_tail_reading(earlier, later, folded=expanded, overrides={"wordCount": 6}, **options)
+        with self.assertRaisesRegex(InputError, "review_proof_words"):
+            self.short_tail_reading(earlier.replace("2.5", "+2.5"), later, folded=expanded,
+                                    overrides={"wordCount": 6})
+
+    def test_spoken_half_expansion_follows_the_checked_row_and_its_incoming_cut(self):
+        prior = {"id": 97, "text": "Ahead there were 2.5 entries. Set the Estimate.", "pass": 1}
+        earlier = {"id": 98, "text": "Set the Estimate. 2.5 million units are due.", "pass": 1}
+        later = {"id": 100, "text": "estimate. Two and a half million units are due.", "pass": 1}
+        incoming = {"earlierRowID": 97, "laterRowID": 98, "earlierStart": 5, "wordCount": 2}
+        ending = {"earlierRowID": 98, "laterRowID": 100, "earlierStart": 2, "wordCount": 6, "laterWordCount": 9}
+        stage = "processed"
+        reading = self.reading(stage, recordings=3, indexed=3, checkedAnchors=3, overlapsToVerify=2,
+                               entries=[prior, earlier, later])
+        rows, summary = review_reading(reading, stage, self.digest, 3)
+        self.view["recordings"] = [
+            {"rowID": 97, "fileSamples": [0, 15 * RATE]},
+            {"rowID": 98, "fileSamples": [10 * RATE, 25 * RATE]},
+            {"rowID": 100, "fileSamples": [20 * RATE, 28 * RATE]},
+        ]
+        text = earlier["text"]
+        window = DraftWindow(21 * RATE, 0, tuple(text.split()), 24 * RATE, text)
+        saved = {98: SavedRow(text, (window,), (10 * RATE, 25 * RATE), pcm_excerpt_eligible=True),
+                 100: SavedRow("")}
+
+        def read(entries, incoming_candidate=incoming):
+            evidence = self.evidence(reading, rows=[{**row, "originalID": row["id"]} for row in (prior, earlier, later)],
+                                     candidates=[incoming_candidate, ending])
+            verified = self.verified(reading, verifiedPairs=2, proofs=[0, 1], lines=entries)
+            return verified_reading(evidence, verified, stage, self.digest, 3, rows, summary, self.view, {}, saved)[0]
+
+        expanded = "Estimate. Two and a half million units are due."
+        self.assertEqual(read([prior, {**earlier, "text": expanded}]), [prior["text"], expanded])
+        with self.assertRaisesRegex(InputError, "review_verified_text"):
+            read([prior, {**earlier, "text": expanded.removeprefix("Estimate. ")}], {**incoming, "wordCount": 3})
+        with self.assertRaisesRegex(InputError, "review_verified_text"):
+            read([{**prior, "text": prior["text"].replace("2.5", "Two and a half")}, earlier])
+
+    def test_competing_proven_folds_cannot_supply_a_spoken_half_expansion(self):
+        earlier = {"id": 98, "text": "Set the Estimate. 2.5 million units are due.", "pass": 1}
+        competing = {**earlier, "id": 99}
+        later = {"id": 100, "text": "estimate. Two and a half million units are due.", "pass": 1}
+        candidate = {"earlierRowID": 98, "laterRowID": 100, "earlierStart": 2,
+                     "wordCount": 6, "laterWordCount": 9}
+        stage = "processed"
+        entries = [earlier, competing, later]
+        reading = self.reading(stage, recordings=3, indexed=3, checkedAnchors=3, overlapsToVerify=2, entries=entries)
+        rows, summary = review_reading(reading, stage, self.digest, 3)
+        evidence = self.evidence(reading, rows=[{**row, "originalID": row["id"]} for row in entries],
+                                 candidates=[candidate, {**candidate, "earlierRowID": 99}])
+        self.view["recordings"] = [
+            {"rowID": 98, "fileSamples": [0, 15 * RATE]},
+            {"rowID": 99, "fileSamples": [0, 15 * RATE]},
+            {"rowID": 100, "fileSamples": [10 * RATE, 18 * RATE]},
+        ]
+        text = earlier["text"]
+        window = DraftWindow(11 * RATE, 0, tuple(text.split()), 14 * RATE, text)
+        earlier_saved = SavedRow(text, (window,), (0, 15 * RATE), pcm_excerpt_eligible=True)
+        saved = {98: earlier_saved, 99: earlier_saved, 100: SavedRow("")}
+
+        def read(entries):
+            verified = self.verified(reading, verifiedPairs=2, proofs=[0, 1], lines=entries)
+            return verified_reading(evidence, verified, stage, self.digest, 3, rows, summary, self.view, {}, saved)[0]
+
+        self.assertEqual(read([earlier, competing]), [text, text])
+        expanded = {**earlier, "text": text.replace("2.5", "Two and a half")}
+        with self.assertRaisesRegex(InputError, "review_verified_text"):
+            read([expanded, competing])
 
     def test_short_tail_receipt_preserves_full_length_and_draft_rules(self):
         earlier, later = "Keep the exact existing saved words.", "exact existing saved words."
