@@ -731,6 +731,105 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
+    func testContinuousLocalPreviewProvidesFreshSavedSpeechATurnOnlyWithThePackagedWarmCPUModel() async throws {
+        // An empty reply is deliberately common here. Waiting for recognised
+        // words would permanently defer the exact recording we need to check.
+        for sources in [[AudioSource.microphone], [.system], [.microphone, .system]] {
+            for eligible in [true, false] {
+                try await exerciseContinuousPreview(sources: sources, eligible: eligible)
+            }
+        }
+    }
+
+    private func exerciseContinuousPreview(sources: [AudioSource], eligible: Bool) async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                                                     monotonicNow: { clock.now })
+        let modelURL = URL(fileURLWithPath: #filePath)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "io.retrace.test.\(UUID())"))
+        let selection = LivePreviewDecoderSelection.read(from: defaults, configuredPath: modelURL.path)
+        let decoder = RecordingWindowModel(responses: Array(repeating: "", count: 100))
+        let model = LocalWindowedPreviewModel(selection: { selection }, makeDecoder: { _, _ in decoder })
+        let readers = sources.map { source in
+            LocalWindowedPreviewRecognizer(model: model, governor: governor, source: source,
+                                           includedPreviewModel: eligible ? modelURL : nil)
+        }
+        let inputs = sources.map { _ in AsyncStream<CapturedAudio>.makeStream() }
+        let ids = sources.map { _ in (UUID(), UUID(), Date()) }
+        let routes = sources.map { _ in NativeMutationFence() }
+        let runs = zip(readers, inputs).map { reader, input in
+            Task { try await reader.run(input: input.stream) { _ in } }
+        }
+        clock.advance(1)
+        let initial = ResourceUsageSnapshot(observedAt: Date(), sampleUptime: clock.now, cpuPercent: 60,
+            systemCPUPercent: 25, systemFiveSecondCPUPercent: 25, logicalCoreCount: 10,
+            oneMinute: .init(cpuPercent: 60, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)
+        await governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: initial))
+        await governor.livePreviewSpeechWindowArrived()
+        let saved = Task { try await governor.acquire(.freshTranscription) }
+        defer {
+            saved.cancel()
+            for input in inputs { input.continuation.finish() }
+            for run in runs { run.cancel() }
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await governor.snapshot().waitingCount == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        for index in 0..<33 {
+            clock.advance(1.2)
+            let sample = ResourceUsageSnapshot(observedAt: Date(), sampleUptime: clock.now, cpuPercent: 60,
+                systemCPUPercent: 25, systemFiveSecondCPUPercent: 25, logicalCoreCount: 10,
+                oneMinute: .init(cpuPercent: 60, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)
+            await governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: sample))
+            for (track, reader) in readers.enumerated() {
+                let previous = await reader.metrics.inferenceCompleted
+                inputs[track].continuation.yield(packet(Int64(index * 19_200), value: 5_000, ids: ids[track],
+                    source: sources[track], frames: 19_200, microphoneRoute: routes[track]))
+                while await reader.metrics.inferenceCompleted == previous, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+            }
+            if ContinuousClock.now >= deadline { break }
+        }
+        let active = await governor.snapshot()
+        XCTAssertEqual(active.activeKind == .freshTranscription, eligible)
+        if active.activeKind != .freshTranscription { saved.cancel() }
+        if let granted = try? await saved.value {
+            if eligible { XCTAssertFalse(granted.cancellation.isCancelled) }
+            await governor.release(granted)
+        }
+        for input in inputs { input.continuation.finish() }
+        for run in runs { try await run.value }
+        for reader in readers {
+            let metrics = await reader.metrics
+            XCTAssertGreaterThanOrEqual(metrics.inferenceCompleted, 33)
+            XCTAssertEqual(metrics.admissionDeferred, 0)
+            XCTAssertEqual(metrics.governorCancelled, 0)
+        }
+        await governor.close()
+    }
+
+    func testClosingMicrophoneDuringLocalDecodeDropsTheBufferedResult() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let hardware = NativeMutationFence()
+        let service = RecordingWindowModel(firstInference: { hardware.invalidate() })
+        let reader = LocalWindowedPreviewRecognizer(service: service, governor: governor, source: .microphone,
+                                                   windowFrames: 16_000)
+        let sample = packet(0, value: 5_000, ids: (UUID(), UUID(), Date()), source: .microphone,
+                            microphoneRoute: hardware)
+        let stream = AsyncStream<CapturedAudio> { $0.yield(sample); $0.finish() }
+        try await reader.run(input: stream) { event in
+            if case .update = event { XCTFail("A retired input cannot deliver a buffered update") }
+        }
+        let metrics = await reader.metrics
+        XCTAssertEqual(metrics.inferenceStarted, 1)
+        XCTAssertEqual(metrics.submittedResults, 0)
+        XCTAssertEqual(metrics.privacyRevoked, 1)
+        await governor.close()
+    }
+
     func testAudibleOpeningGivesSavedDecoderTimeToReleaseBeforeFirstLiveWindow() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
@@ -1868,12 +1967,13 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
     }
 
     private func packet(_ offset: Int64, value: Int16, ids: (UUID, UUID, Date), source: AudioSource = .system,
-                        frames: Int = 16_000) -> CapturedAudio {
+                        frames: Int = 16_000, microphoneRoute: NativeMutationFence? = nil) -> CapturedAudio {
         let samples = [Int16](repeating: value, count: frames)
         return .init(timestamp: ids.2, audioData: samples.withUnsafeBytes { Data($0) }, duration: Double(frames) / 16_000, source: source,
             sampleIdentity: .init(recordingGeneration: ids.0, continuityID: ids.1, startSample: offset,
                                   sampleCount: Int64(frames), sampleRate: 16_000, approximateOrigin: ids.2),
-            systemAudioAdmission: source == .system ? fixtureAdmission : nil)
+            systemAudioAdmission: source == .system ? fixtureAdmission : nil,
+            microphoneRouteAdmission: source == .microphone ? microphoneRoute : nil)
     }
 }
 

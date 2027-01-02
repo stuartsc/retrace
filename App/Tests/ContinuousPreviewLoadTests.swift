@@ -2,7 +2,7 @@ import AVFAudio
 import CryptoKit
 import Darwin
 import Foundation
-import Processing
+@testable import Processing
 import Shared
 import XCTest
 @testable import App
@@ -66,7 +66,29 @@ final class ContinuousPreviewLoadTests: XCTestCase {
         guard selection.modelURL == modelURL, selection.modelIsReadable, !selection.requestsMetal else {
             throw VoiceRecognitionError.invalidInput
         }
-        let model = LocalWindowedPreviewModel(selection: { selection })
+        let model: LocalWindowedPreviewModel
+        let savedSpeech: SavedSpeechLoad?
+        if let smallPath = environment["RETRACE_PREVIEW_LOAD_SMALL_MODEL"] {
+            #if DEBUG
+            guard environment["RETRACE_TEST_DISABLE_FILE_LOGGING"] == "1" else {
+                XCTFail("Launch the Small overlap test with RETRACE_TEST_DISABLE_FILE_LOGGING=1")
+                return
+            }
+            let track = try XCTUnwrap(tracks[.microphone])
+            let load = try await SavedSpeechLoad.prepare(path: smallPath, track: track)
+            let tiny = WhisperCppTranscriptionService(modelPath: modelURL.path, useGPU: false,
+                modelResidency: .onDemand(idleTimeout: .seconds(15)), livePreview: true)
+            let witness = load.witness
+            await tiny.setNativeInferenceStartedForTesting { witness.previewStarted() }
+            model = LocalWindowedPreviewModel(selection: { selection }, makeDecoder: { _, _ in tiny })
+            savedSpeech = load
+            #else
+            throw XCTSkip("Small overlap requires a debug test build")
+            #endif
+        } else {
+            model = LocalWindowedPreviewModel(selection: { selection })
+            savedSpeech = nil
+        }
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         let microphone = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .microphone)
         let system = LocalWindowedPreviewRecognizer(model: model, governor: governor, source: .system)
@@ -88,18 +110,21 @@ final class ContinuousPreviewLoadTests: XCTestCase {
             }
             let sweep = environment["RETRACE_PREVIEW_LOAD_SWEEP"] == "1"
             try await Self.replay(cycles: cycles, sweep: sweep, tracks: tracks, controller: controller,
-                                  microphone: microphone, system: system)
+                                  microphone: microphone, system: system, savedSpeech: savedSpeech)
         } catch {
             await controller.close()
             await governor.close()
+            await savedSpeech?.decoder.cleanup()
             throw error
         }
         await controller.close()
         await governor.close()
+        await savedSpeech?.decoder.cleanup()
     }
 
     private static func replay(cycles: Int, sweep: Bool, tracks: [AudioSource: Track], controller: LiveTranscriptionController,
-                               microphone: LocalWindowedPreviewRecognizer, system: LocalWindowedPreviewRecognizer) async throws {
+                               microphone: LocalWindowedPreviewRecognizer, system: LocalWindowedPreviewRecognizer,
+                               savedSpeech: SavedSpeechLoad?) async throws {
         let bridge = LiveRecognitionPacketBridge()
         let input = controller.input
         // Give the bridge a separate consumer, as in the app. Per-source drop
@@ -130,6 +155,7 @@ final class ContinuousPreviewLoadTests: XCTestCase {
             async let feed = Self.feed(cycles: cycles, sweep: sweep, tracks: tracks, bridge: bridge, generation: generation,
                                  started: started, captureStart: captureStart, origin: origin)
             async let foreground = foregroundProbe(seconds: cycles * cycleSeconds, started: started)
+            async let overlap = savedSpeech?.run(seconds: cycles * cycleSeconds, sweep: sweep, started: started)
             var firstMisses: [AudioSource: Int] = [:]
             var missingEndings: [AudioSource: Int] = [:]
             var incompleteWindows: [AudioSource: Int] = [:]
@@ -233,6 +259,17 @@ final class ContinuousPreviewLoadTests: XCTestCase {
                 let metrics = await (source == .microphone ? microphone : system).metrics
                 print("PREVIEW_LOAD_SOURCE source=\(source.rawValue) first_misses=\(firstMisses[source, default: 0]) wrong_first_words=\(wrongFirstWords[source, default: 0]) short_or_wrong_openings=\(wrongOpenings[source, default: 0]) final_edits=\(totalEdits[source, default: 0]) reference_words=\(reference(source).count * cycles) missing_endings=\(missingEndings[source, default: 0]) incomplete_windows=\(incompleteWindows[source, default: 0]) max_first_ms=\(format(maximumFirst[source])) bridge_drops=\(bridge.losses.counts[source, default: 0]) input_drop_episodes=\(drops.count(source)) inferences=\(metrics.inferenceCompleted)/\(metrics.inferenceStarted) submitted=\(metrics.submittedResults) blank=\(metrics.blankResults) superseded=\(metrics.supersededPendingWindows) deferred=\(metrics.admissionDeferred) cancelled=\(metrics.governorCancelled) max_inference_ms=\(format(metrics.maximumInferenceMilliseconds))")
             }
+            if let overlapReceipt = try await overlap {
+                overlapReceipt.reportAndCheck()
+                let bridgeDrops = sources.reduce(0) { $0 + bridge.losses.counts[$1, default: 0] }
+                let inputDrops = sources.reduce(0) { $0 + drops.count($1) }
+                XCTAssertEqual(bridgeDrops, 0, "Overlapping load comparison has bridge drops")
+                XCTAssertEqual(inputDrops, 0, "Overlapping load comparison has input drops")
+                let expectedPackets = UInt64(cycles * packetsPerCycle)
+                XCTAssertEqual(input.microphone.packetActivity.serial, expectedPackets, "Microphone input did not receive every packet")
+                XCTAssertEqual(input.system.packetActivity.serial, expectedPackets, "Mac audio input did not receive every packet")
+                XCTAssertEqual(receipt.latePackets, 0, "Overlapping load comparison has packets at least 100 ms late")
+            }
             fflush(nil)
         } catch {
             bridge.finish()
@@ -277,6 +314,196 @@ final class ContinuousPreviewLoadTests: XCTestCase {
             print("PREVIEW_LOAD_FEED cycle=\(cycle + 1) max_feed_late_ms=\(format(maximumLateness)) mic_bridge_drops_total=\(loss[.microphone, default: 0]) system_bridge_drops_total=\(loss[.system, default: 0])")
         }
         return total
+    }
+
+    private struct SavedSpeechLoad: Sendable {
+        let decoder: SavedSpeechDecoder
+        let pcm: Data
+        var witness: OverlapWitness { decoder.witness }
+
+        #if DEBUG
+        static func prepare(path: String, track: Track) async throws -> Self {
+            let url = URL(fileURLWithPath: path)
+            try verifyDigest(url, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+                             maximumBytes: 500_000_000)
+            // Reuse the pinned microphone sentence with 1.6 s of initial
+            // silence and at least 2 s of trailing silence in exactly 15 s of PCM.
+            var pcm = Data(capacity: cycleFrames * MemoryLayout<Int16>.size)
+            for packet in track.packets.prefix(packetsPerCycle) { pcm.append(packet) }
+            guard pcm.count == cycleFrames * MemoryLayout<Int16>.size else {
+                throw VoiceRecognitionError.invalidInput
+            }
+            let native = WhisperCppTranscriptionService(modelPath: url.path, useGPU: false)
+            let trace = OverlapWitness()
+            await native.setNativeInferenceStartedForTesting { trace.savedSpeechStarted() }
+            let load = Self(decoder: SavedSpeechDecoder(native: native, witness: trace), pcm: pcm)
+            // Warm just the Small context before the test clock. Tiny still
+            // loads on demand, as it does in the comparison without Small.
+            do {
+                try await load.decoder.initialize()
+            } catch {
+                await load.decoder.cleanup()
+                throw error
+            }
+            return load
+        }
+        #endif
+
+        func run(seconds: Int, sweep: Bool, started: ContinuousClock.Instant) async throws -> OverlapReceipt {
+            var receipt = OverlapReceipt()
+            let replayEnd = started.advanced(by: .seconds(seconds))
+            let firstOnset = leadPackets(0, sweep: sweep) * 100
+            for minute in stride(from: 0, to: seconds, by: 60) {
+                let due = started.advanced(by: .milliseconds(minute * 1_000 + firstOnset))
+                // The trial has a 100 ms launch deadline. Distinguish OS
+                // wake-up delay from actual time spent preparing the PCM.
+                try await Task.sleep(until: due, tolerance: .milliseconds(1), clock: .continuous)
+                receipt.scheduled += 1
+                let wake = ContinuousClock.now
+                receipt.maximumWakeDelay = max(receipt.maximumWakeDelay, milliseconds(wake - due))
+                receipt.maximumStartLateness = max(receipt.maximumStartLateness, receipt.maximumWakeDelay)
+                let nextPacket = due.advanced(by: .milliseconds(100))
+                guard wake < nextPacket else { receipt.lateStarts += 1; continue }
+
+                let cycle = minute / cycleSeconds
+                let speech = started.advanced(by: .milliseconds(minute * 1_000 + leadPackets(cycle, sweep: sweep) * 100))
+                let cycleEnd = started.advanced(by: .seconds(minute + cycleSeconds))
+                witness.expectPreview(in: speech..<cycleEnd)
+                // This permit is deliberately independent of the preview governor.
+                // The native abort callback checks elapsed wall time synchronously.
+                let permit = BackgroundProcessingPermit(threadCount: 1)
+                permit.cancellation.expire(at: 20) { (ContinuousClock.now - due) / .seconds(1) }
+                let decision = try? await withTaskCancellationHandler {
+                    try await BackgroundProcessingContext.$permit.withValue(permit) {
+                        try await AudioTranscriptionRetryPipeline.transcribeBest(audioData: pcm,
+                            sampleRate: rate, channels: 1, transcriptionService: decoder, wordLevel: false,
+                            initialPrompt: nil, profile: .liveFirstPass)
+                    }
+                } onCancel: { permit.cancellation.cancel() }
+                let completedAt = ContinuousClock.now
+                let observed = witness.finish()
+                try Task.checkCancellation()
+
+                if permit.cancellation.didExpire || completedAt >= due.advanced(by: .seconds(20)) {
+                    receipt.timeouts += 1
+                }
+                if completedAt > replayEnd { receipt.finishedAfterFeed += 1 }
+                if let began = observed.start {
+                    receipt.maximumPreparation = max(receipt.maximumPreparation, milliseconds(began - wake))
+                    receipt.maximumStartLateness = max(receipt.maximumStartLateness, milliseconds(began - due))
+                    if began >= nextPacket { receipt.lateStarts += 1 }
+                    if let returned = observed.end {
+                        receipt.maximumRun = max(receipt.maximumRun, milliseconds(returned - began))
+                    }
+                }
+                if observed.count == 1, let decision, decision.attempts == 1,
+                   case .small? = decision.transcription.whisperArchitecture,
+                   decision.transcription.duration == Double(cycleSeconds) {
+                    receipt.completed += 1
+                    if observed.previewStarts > 0 { receipt.overlapped += 1 }
+                    receipt.previewStartsWhileActive += observed.previewStarts
+                }
+            }
+            return receipt
+        }
+    }
+
+    private struct OverlapReceipt {
+        var scheduled = 0
+        var completed = 0
+        var overlapped = 0
+        var previewStartsWhileActive = 0
+        var timeouts = 0
+        var lateStarts = 0
+        var finishedAfterFeed = 0
+        var maximumWakeDelay = 0.0
+        var maximumPreparation = 0.0
+        var maximumStartLateness = 0.0
+        var maximumRun = 0.0
+
+        func reportAndCheck() {
+            print("PREVIEW_LOAD_SMALL scheduled=\(scheduled) completed=\(completed) overlapped=\(overlapped) tiny_starts_during_small=\(previewStartsWhileActive) timed_out=\(timeouts) late_starts=\(lateStarts) finished_after_feed=\(finishedAfterFeed) max_wake_late_ms=\(format(maximumWakeDelay)) max_prep_ms=\(format(maximumPreparation)) max_start_late_ms=\(format(maximumStartLateness)) max_decode_ms=\(format(maximumRun))")
+            XCTAssertEqual(completed, scheduled, "Each scheduled load needs one completed native Small first pass")
+            XCTAssertEqual(overlapped, scheduled, "Each Small pass needs a Tiny native start during the target speech cycle")
+            XCTAssertEqual(timeouts, 0, "A Small pass exceeded its 20-second permit")
+            XCTAssertEqual(lateStarts, 0, "A Small pass started at least one packet late")
+            XCTAssertEqual(finishedAfterFeed, 0, "A Small pass finished after the paced replay")
+        }
+    }
+
+    /// Records when Whisper returns, before the retry pipeline assesses the text.
+    private actor SavedSpeechDecoder: TranscriptionProtocol {
+        private let native: WhisperCppTranscriptionService
+        nonisolated let witness: OverlapWitness
+
+        init(native: WhisperCppTranscriptionService, witness: OverlapWitness) {
+            self.native = native
+            self.witness = witness
+        }
+
+        func initialize() async throws { try await native.initialize() }
+        func cleanup() async { await native.cleanup() }
+
+        func transcribe(_ audioData: Data) async throws -> TranscriptionResult {
+            try await native.transcribe(audioData)
+        }
+
+        func transcribeWithTimestamps(_ audioData: Data, wordLevel: Bool,
+                                      initialPrompt: String?) async throws -> DetailedTranscriptionResult {
+            try await transcribeWithTimestamps(audioData, wordLevel: wordLevel, initialPrompt: initialPrompt, languageHint: nil)
+        }
+
+        func transcribeWithTimestamps(_ audioData: Data, wordLevel: Bool,
+                                      initialPrompt: String?, languageHint: String?) async throws -> DetailedTranscriptionResult {
+            defer { witness.savedSpeechReturned() }
+            return try await native.transcribeWithTimestamps(audioData, wordLevel: wordLevel,
+                                                              initialPrompt: initialPrompt, languageHint: languageHint)
+        }
+    }
+
+    /// The existing Whisper hooks record entry to actual native inference.
+    /// Count only Tiny entries between Small's native entry and decoder return,
+    /// during the targeted cycle after its first authored speech sample.
+    private final class OverlapWitness: @unchecked Sendable {
+        private let lock = NSLock()
+        private var speech: Range<ContinuousClock.Instant>?
+        private var start: ContinuousClock.Instant?
+        private var end: ContinuousClock.Instant?
+        private var smallStarts = 0
+        private var previewStarts = 0
+
+        func expectPreview(in speech: Range<ContinuousClock.Instant>) {
+            lock.withLock { self.speech = speech }
+        }
+
+        func savedSpeechStarted() {
+            lock.withLock {
+                start = ContinuousClock.now
+                smallStarts += 1
+            }
+        }
+
+        func savedSpeechReturned() {
+            lock.withLock { end = ContinuousClock.now }
+        }
+
+        func previewStarted() {
+            lock.withLock {
+                if start != nil, end == nil, speech?.contains(ContinuousClock.now) == true { previewStarts += 1 }
+            }
+        }
+
+        func finish() -> (start: ContinuousClock.Instant?, end: ContinuousClock.Instant?, count: Int, previewStarts: Int) {
+            lock.withLock {
+                let observed = (start, end, smallStarts, previewStarts)
+                speech = nil
+                start = nil
+                end = nil
+                smallStarts = 0
+                previewStarts = 0
+                return observed
+            }
+        }
     }
 
     private static func foregroundProbe(seconds: Int, started: ContinuousClock.Instant) async throws -> (count: Int, p95: Double, maximum: Double) {

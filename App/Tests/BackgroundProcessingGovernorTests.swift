@@ -594,6 +594,380 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         }
     }
 
+    func testForegroundPreviewRequiresProtectedSavedTurnAndItsAuthorisedSpeechRoute() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let route = NativeMutationFence()
+        await advanceNativeSpeech(1, clock: clock, governor: governor, route: route)
+        let withoutSavedTurn = try await governor.tryAcquireForegroundPreview(requiring: route)
+        XCTAssertNil(withoutSavedTurn)
+        if let withoutSavedTurn { await governor.release(withoutSavedTurn) }
+
+        let saved = Task { try await governor.acquire(.freshTranscription) }
+        try await waitForQueue(governor, count: 1)
+        await advanceNativeSpeech(30, clock: clock, governor: governor, route: route)
+        let beforeThreshold = try await governor.tryAcquireForegroundPreview(requiring: route)
+        XCTAssertNil(beforeThreshold)
+        if let beforeThreshold { await governor.release(beforeThreshold) }
+        await advanceNativeSpeech(1, clock: clock, governor: governor, route: route)
+        guard (await governor.snapshot()).activeKind == .freshTranscription else {
+            await governor.close()
+            return XCTFail("Protected saved speech fixture did not admit")
+        }
+        let permit = try await saved.value
+        let otherRoute = try await governor.tryAcquireForegroundPreview(requiring: NativeMutationFence())
+        XCTAssertNil(otherRoute)
+        if let otherRoute { await governor.release(otherRoute) }
+        let preview = try await governor.tryAcquireForegroundPreview(requiring: route)
+        XCTAssertNotNil(preview)
+        if let preview { await governor.release(preview) }
+        route.invalidate()
+        let closedRoute = try await governor.tryAcquireForegroundPreview(requiring: route)
+        XCTAssertNil(closedRoute)
+        if let closedRoute { await governor.release(closedRoute) }
+        await governor.release(permit)
+        await governor.close()
+    }
+
+    func testForegroundPreviewJoinsBothReleaseOrdersAndHasAOneAndAHalfSecondDeadline() async throws {
+        for savedFinishesFirst in [true, false] {
+            let (governor, clock, route, saved) = try await foregroundPreviewFixture()
+            let preview = try await governor.tryAcquireForegroundPreview(requiring: route)
+            guard let preview else {
+                await governor.release(saved)
+                await governor.close()
+                return XCTFail("Protected saved speech did not admit one foreground preview")
+            }
+            XCTAssertEqual(preview.threadCount, 1)
+            XCTAssertFalse(saved.cancellation.isCancelled)
+            let repeated = try await governor.tryAcquireForegroundPreview(requiring: route)
+            XCTAssertNil(repeated)
+            if let repeated { await governor.release(repeated) }
+
+            await governor.release(savedFinishesFirst ? saved : preview)
+            let solo = await governor.snapshot()
+            XCTAssertTrue(solo.isRunning)
+            XCTAssertEqual(solo.activeKind, savedFinishesFirst ? .livePreview : .freshTranscription)
+            let freshOCR = try await governor.tryAcquire(.freshOCR)
+            XCTAssertNil(freshOCR)
+            if let freshOCR { await governor.release(freshOCR) }
+            if savedFinishesFirst {
+                clock.advance(1)
+                XCTAssertFalse(preview.cancellation.isCancelled)
+                clock.advance(0.5)
+                XCTAssertTrue(preview.cancellation.isCancelled)
+                let stillJoining = await governor.snapshot()
+                XCTAssertTrue(stillJoining.isRunning)
+            } else {
+                XCTAssertFalse(saved.cancellation.isCancelled)
+            }
+            await governor.release(savedFinishesFirst ? preview : saved)
+            let idle = await governor.snapshot()
+            XCTAssertFalse(idle.isRunning)
+            await governor.close()
+        }
+    }
+
+    func testForegroundPreviewRequiresMeasuredHeadroomMainsAndARecentNativeSignal() async throws {
+        let mains = QuietGrantClock()
+        let (governor, clock, route, saved) = try await foregroundPreviewFixture(reviewOnMains: { mains.now > 0 })
+        let onBattery = try await governor.tryAcquireForegroundPreview(requiring: route)
+        XCTAssertNil(onBattery)
+        if let onBattery { await governor.release(onBattery) }
+        mains.advance(1)
+        for (app, host) in [(100.0, 25.0), (12.0, 50.0)] {
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 10, app: app, host: host))
+            let withoutHeadroom = try await governor.tryAcquireForegroundPreview(requiring: route)
+            XCTAssertNil(withoutHeadroom)
+            if let withoutHeadroom { await governor.release(withoutHeadroom) }
+        }
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 10))
+        let withHeadroom = try await governor.tryAcquireForegroundPreview(requiring: route)
+        XCTAssertNotNil(withHeadroom)
+        if let withHeadroom { await governor.release(withHeadroom) }
+        clock.advance(BackgroundProcessingGovernor.liveSpeechQuietSeconds + 0.1)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 10))
+        let staleSignal = try await governor.tryAcquireForegroundPreview(requiring: route)
+        XCTAssertNil(staleSignal)
+        if let staleSignal { await governor.release(staleSignal) }
+        await governor.release(saved)
+        await governor.close()
+    }
+
+    func testForegroundPreviewCancelsForUnsafePressureOrDictationBeforeReleasing() async throws {
+        enum Interruption: CaseIterable { case dictation, input, spool, host, unknown, battery, thermal, lowPower, route }
+        let mains = QuietGrantClock()
+        for interruption in Interruption.allCases {
+            let onMainsUntil = mains.now + 1
+            let (governor, clock, route, saved) = try await foregroundPreviewFixture(
+                reviewOnMains: { mains.now < onMainsUntil }
+            )
+            let preview = try await governor.tryAcquireForegroundPreview(requiring: route)
+            guard let preview else {
+                await governor.release(saved)
+                await governor.close()
+                return XCTFail("Foreground preview fixture did not admit for \(interruption)")
+            }
+            switch interruption {
+            case .dictation: await governor.yieldToDictation()
+            case .input: await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 4.9))
+            case .spool: await governor.setOriginalSpoolPressure(true)
+            case .host: await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 10, app: 60, host: 80))
+            case .unknown: await governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: .unavailable))
+            case .route:
+                route.invalidate()
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 10))
+            case .battery:
+                mains.advance(1)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 10))
+            case .thermal, .lowPower:
+                await governor.updateEnvironment(.init(idleSeconds: 10, lowPowerMode: interruption == .lowPower,
+                    resourceUsage: cpuSample(cpu: 12, uptime: clock.now), seriousThermalPressure: interruption == .thermal))
+            }
+            XCTAssertTrue(preview.cancellation.isCancelled, "\(interruption)")
+            let replacement = try await governor.tryAcquireForegroundPreview(requiring: route)
+            XCTAssertNil(replacement)
+            if let replacement { await governor.release(replacement) }
+            await governor.release(saved)
+            let joining = await governor.snapshot()
+            XCTAssertTrue(joining.isRunning)
+            await governor.release(preview)
+            await governor.close()
+        }
+    }
+
+    func testForegroundPreviewProtectsInterleavedMicrophoneAndSystemSpeechUntilARouteChanges() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        let mic = NativeMutationFence(), system = NativeMutationFence()
+        await advanceLocalSpeech(clock, governor: governor, route: mic, source: .microphone)
+        await advanceLocalSpeech(clock, governor: governor, route: system, source: .system)
+        let request = Task { try await governor.acquire(.freshTranscription) }
+        try await waitForQueue(governor, count: 1)
+        for _ in 0..<30 {
+            await advanceLocalSpeech(clock, governor: governor, route: mic, source: .microphone)
+            await advanceLocalSpeech(clock, governor: governor, route: system, source: .system)
+        }
+        await advanceLocalSpeech(clock, governor: governor, route: mic, source: .microphone)
+        guard !(await governor.snapshot()).isRunning else {
+            await governor.release(try await request.value)
+            await governor.close()
+            return XCTFail("A qualified microphone cannot lend time to system speech")
+        }
+
+        await advanceLocalSpeech(clock, governor: governor, route: system, source: .system)
+        guard (await governor.snapshot()).activeKind == .freshTranscription else {
+            await governor.close()
+            return XCTFail("Both independent local routes should have qualified")
+        }
+        let saved = try await request.value
+        let wrongSource = try await governor.tryAcquireForegroundPreview(requiring: mic, source: .system)
+        XCTAssertNil(wrongSource)
+        if let wrongSource { await governor.release(wrongSource) }
+        let micPreview = try await governor.tryAcquireForegroundPreview(requiring: mic, source: .microphone)
+        guard let micPreview else {
+            await governor.release(saved)
+            await governor.close()
+            return XCTFail("Qualified microphone did not get a preview permit")
+        }
+        await advanceLocalSpeech(clock, governor: governor, route: mic, source: .microphone)
+        await advanceLocalSpeech(clock, governor: governor, route: system, source: .system)
+        XCTAssertFalse(saved.cancellation.isCancelled)
+        XCTAssertFalse(micPreview.cancellation.isCancelled)
+        await governor.release(micPreview)
+
+        let systemPreview = try await governor.tryAcquireForegroundPreview(requiring: system, source: .system)
+        guard let systemPreview else {
+            await governor.release(saved)
+            await governor.close()
+            return XCTFail("Qualified system did not get a preview permit")
+        }
+        let replacement = NativeMutationFence()
+        await advanceLocalSpeech(clock, governor: governor, route: replacement, source: .system)
+        XCTAssertTrue(saved.cancellation.isCancelled)
+        XCTAssertTrue(systemPreview.cancellation.isCancelled)
+        for route in [system, replacement] {
+            let preview = try await governor.tryAcquireForegroundPreview(requiring: route, source: .system)
+            XCTAssertNil(preview)
+            if let preview { await governor.release(preview) }
+        }
+        await governor.release(saved)
+        await governor.release(systemPreview)
+        await governor.close()
+    }
+
+    private func advanceLocalSpeech(_ clock: QuietGrantClock, governor: BackgroundProcessingGovernor,
+                                    route: NativeMutationFence, source: AudioSource, interval: Double = 0.5) async {
+        clock.advance(interval)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 10))
+        await governor.localPreviewSpeechWindowArrived(requiring: route, source: source)
+    }
+
+    func testForegroundPreviewShedsSavedWorkBeforeLiveWhenHostReachesSixtyPercent() async throws {
+        let (governor, clock, route, saved) = try await foregroundPreviewFixture(local: true)
+        let preview = try await governor.tryAcquireForegroundPreview(requiring: route)
+        guard let preview else {
+            await governor.release(saved)
+            await governor.close()
+            return XCTFail("Foreground preview fixture did not admit")
+        }
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 5, app: 120, host: 59.9))
+        await governor.localPreviewSpeechWindowArrived(requiring: route)
+        XCTAssertFalse(saved.cancellation.isCancelled)
+        XCTAssertFalse(preview.cancellation.isCancelled)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 5, app: 120, host: 60))
+        await governor.localPreviewSpeechWindowArrived(requiring: route)
+        XCTAssertTrue(saved.cancellation.isCancelled)
+        XCTAssertFalse(preview.cancellation.isCancelled)
+        await governor.release(saved)
+        XCTAssertFalse(preview.cancellation.isCancelled)
+        let remaining = await governor.snapshot()
+        XCTAssertEqual(remaining.activeKind, .livePreview)
+        await governor.release(preview)
+        await governor.close()
+    }
+
+    func testForegroundPreviewLocalSignalsDoNotBankAReliefTurnWithoutStartingHeadroom() async throws {
+        for (idle, app, host) in [(4.9, 12.0, 25.0), (10.0, 100.0, 25.0), (10.0, 12.0, 55.0)] {
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+            let route = NativeMutationFence()
+            clock.advance(1)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: idle, app: app, host: host))
+            await governor.localPreviewSpeechWindowArrived(requiring: route)
+            let saved = Task { try await governor.acquire(.freshTranscription) }
+            try await waitForQueue(governor, count: 1)
+            for _ in 0..<35 {
+                clock.advance(1)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: idle, app: app, host: host))
+                await governor.localPreviewSpeechWindowArrived(requiring: route)
+            }
+            let state = await governor.snapshot()
+            guard !state.isRunning else {
+                if let permit = try? await saved.value { await governor.release(permit) }
+                await governor.close()
+                return XCTFail("Ineligible local preview opened a protected saved turn")
+            }
+
+            let serialPreview = try await governor.acquire(.livePreview)
+            await governor.release(serialPreview)
+            for _ in 0..<30 {
+                clock.advance(1)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 10))
+                await governor.localPreviewSpeechWindowArrived(requiring: route)
+            }
+            let stillWaiting = await governor.snapshot()
+            guard !stillWaiting.isRunning else {
+                if let permit = try? await saved.value { await governor.release(permit) }
+                await governor.close()
+                return XCTFail("Ineligible local signals banked time towards a protected turn")
+            }
+            clock.advance(1)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 10))
+            await governor.localPreviewSpeechWindowArrived(requiring: route)
+            guard (await governor.snapshot()).activeKind == .freshTranscription else {
+                await governor.close()
+                return XCTFail("A full eligible local deferral did not admit saved speech")
+            }
+            await governor.release(try await saved.value)
+            await governor.close()
+        }
+    }
+
+    func testForegroundPreviewYieldsBothPermitsToAnExplicitWaiter() async throws {
+        let (governor, _, route, saved) = try await foregroundPreviewFixture()
+        let preview = try await governor.tryAcquireForegroundPreview(requiring: route)
+        guard let preview else {
+            await governor.release(saved)
+            await governor.close()
+            return XCTFail("Foreground preview fixture did not admit")
+        }
+        let manual = Task {
+            try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+                try await governor.acquire(.freshOCR)
+            }
+        }
+        try await waitForQueue(governor, count: 1)
+        XCTAssertTrue(saved.cancellation.isCancelled)
+        XCTAssertTrue(preview.cancellation.isCancelled)
+        await governor.release(preview)
+        let stillJoining = await governor.snapshot()
+        XCTAssertEqual(stillJoining.activeKind, .freshTranscription)
+        XCTAssertEqual(stillJoining.waitingCount, 1)
+        await governor.release(saved)
+        await governor.release(try await manual.value)
+        await governor.close()
+    }
+
+    func testForegroundPreviewLetsGenericPreviewPreemptAndShutdownJoinsBoth() async throws {
+        let (governor, _, route, saved) = try await foregroundPreviewFixture()
+        let preview = try await governor.tryAcquireForegroundPreview(requiring: route)
+        guard let preview else {
+            await governor.release(saved)
+            await governor.close()
+            return XCTFail("Foreground preview fixture did not admit")
+        }
+        let generic = Task { try await governor.acquire(.livePreview) }
+        try await waitForQueue(governor, count: 1)
+        XCTAssertTrue(saved.cancellation.isCancelled)
+        XCTAssertTrue(preview.cancellation.isCancelled)
+        await governor.release(saved)
+        let joining = await governor.snapshot()
+        XCTAssertEqual(joining.activeKind, .livePreview)
+        XCTAssertEqual(joining.waitingCount, 1)
+        await governor.release(preview)
+        await governor.release(try await generic.value)
+        await governor.close()
+
+        let (closingGovernor, _, closingRoute, closingSaved) = try await foregroundPreviewFixture()
+        let closingPreview = try await closingGovernor.tryAcquireForegroundPreview(requiring: closingRoute)
+        guard let closingPreview else {
+            await closingGovernor.release(closingSaved)
+            await closingGovernor.close()
+            return XCTFail("Foreground preview fixture did not admit")
+        }
+        let close = Task { await closingGovernor.close() }
+        for _ in 0..<100 {
+            if closingSaved.cancellation.isCancelled { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(closingSaved.cancellation.isCancelled)
+        XCTAssertTrue(closingPreview.cancellation.isCancelled)
+        await closingGovernor.release(closingSaved)
+        do {
+            try await closingGovernor.reopenAfterJoinedClose()
+            XCTFail("Close returned while a cancelled preview still held its permit")
+        } catch BackgroundProcessingAdmissionError.closeIncomplete {}
+        await closingGovernor.release(closingPreview)
+        await close.value
+        try await closingGovernor.reopenAfterJoinedClose()
+    }
+
+    private func foregroundPreviewFixture(local: Bool = false,
+                                          reviewOnMains: @escaping @Sendable () -> Bool = { true }) async throws
+        -> (BackgroundProcessingGovernor, QuietGrantClock, NativeMutationFence, BackgroundProcessingPermit) {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now },
+                                                     reviewOnMains: reviewOnMains)
+        let route = NativeMutationFence()
+        await advanceNativeSpeech(1, clock: clock, governor: governor, route: route)
+        let saved = Task { try await governor.acquire(.freshTranscription) }
+        try await waitForQueue(governor, count: 1)
+        if local {
+            for _ in 0..<31 {
+                await advanceLocalSpeech(clock, governor: governor, route: route, source: .microphone, interval: 1)
+            }
+        } else {
+            await advanceNativeSpeech(31, clock: clock, governor: governor, route: route)
+        }
+        let snapshot = await governor.snapshot()
+        guard snapshot.activeKind == .freshTranscription else {
+            await governor.close()
+            return try XCTUnwrap(nil, "Protected saved speech fixture did not admit")
+        }
+        return (governor, clock, route, try await saved.value)
+    }
+
     private func advanceNativeSpeech(_ seconds: Int, clock: QuietGrantClock, continuous: QuietGrantClock? = nil,
                                      governor: BackgroundProcessingGovernor, route: NativeMutationFence,
                                      appCPU: Double = 12, hostCPU: Double = 25) async {

@@ -103,7 +103,8 @@ actor LocalWindowedPreviewModel {
 
     /// Callers already own the shared turn and a governor permit. A load failure can
     /// happen after an idle unload. Switch once for both tracks, before any decode.
-    func transcribe(_ pcm: Data, admission: NativeMutationFence?) async throws -> DetailedTranscriptionResult {
+    func transcribe(_ pcm: Data, admission: NativeMutationFence?,
+                    keepDecoder: Bool = false) async throws -> DetailedTranscriptionResult {
         guard var choice = current else { throw VoiceRecognitionError.missingAssets }
         while true {
             try BackgroundProcessingContext.checkCancellation()
@@ -122,6 +123,9 @@ actor LocalWindowedPreviewModel {
                 try BackgroundProcessingContext.checkCancellation()
                 // A backend outage affects every model. Keep the small selected
                 // model and the original CPU budget. Never retry an inference.
+                // A short foreground slot cannot initialise a different, potentially large decoder.
+                // Clear qualification and retry on the ordinary serial path on the next input.
+                if keepDecoder { throw CancellationError() }
                 let backendFailed = WhisperCppTranscriptionService.isMetalUnavailable(error)
                 let retry = backendFailed ? choice.useCPU : choice.useConfigured
                 guard let fallback = retry, !backendFailed || BackgroundProcessingContext.permit != nil else {
@@ -199,6 +203,7 @@ actor LocalWindowedPreviewModel {
 /// durable history keep their separate copies, including quiet or deferred PCM.
 actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     private let model: LocalWindowedPreviewModel
+    private let includedPreviewModel: URL?
     private let source: AudioSource
     private let governor: any BackgroundProcessingProtocol
     private let windowFrames: Int
@@ -211,6 +216,29 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     private var pressureRevision = 0
     private var pausedForPressure = false
     private var activePermit: BackgroundProcessingPermit?
+    // Warm only after a measured fast decode on this exact track. Both
+    // callers still share the model’s single FIFO turn. No audio is retained.
+    private var warmPreview: (route: NativeMutationFence, at: ContinuousClock.Instant)?
+
+    private func closeWarmPreview() {
+        warmPreview?.route.closeAdmission()
+        warmPreview = nil
+    }
+
+    private func currentWarmRoute() -> NativeMutationFence? {
+        guard let warmPreview else { return nil }
+        guard warmPreview.at.duration(to: .now) < .seconds(3) else {
+            closeWarmPreview()
+            return nil
+        }
+        return warmPreview.route
+    }
+
+    private func isBundledCPU(_ status: LivePreviewDecoderRuntime?) -> Bool {
+        guard let status, let includedPreviewModel else { return false }
+        return status.state == .decoded && !status.requestsMetal && status.replacedModelURL == nil &&
+            status.modelURL.standardizedFileURL == includedPreviewModel.standardizedFileURL
+    }
     func observeWindows(grant: WindowGrant? = nil, _ observer: WindowObserver?) {
         windowGrant = grant
         windowObserver = observer
@@ -221,6 +249,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         guard pausedForPressure != pressured else { return }
         pausedForPressure = pressured
         pressureRevision &+= 1
+        closeWarmPreview()
         if pressured {
             pendingWindows?.clear()
             activePermit?.cancellation.cancel()
@@ -228,7 +257,9 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
     }
 
     init(model: LocalWindowedPreviewModel, governor: any BackgroundProcessingProtocol, source: AudioSource,
-         windowFrames: Int = 19_200, admissionTimeout: Duration = .milliseconds(200)) {
+         windowFrames: Int = 19_200, admissionTimeout: Duration = .milliseconds(200),
+         includedPreviewModel: URL? = LivePreviewDecoderSelection.includedModelURL) {
+        self.includedPreviewModel = includedPreviewModel
         self.model = model
         self.governor = governor
         self.source = source
@@ -273,7 +304,8 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         func withdrawIfCovered(by next: Window) -> Bool {
             guard next.start == start, next.end > end, next.identity == identity,
                   next.first.source == first.source, next.excerptLane === excerptLane,
-                  next.first.systemAudioAdmission === first.systemAudioAdmission else { return false }
+                  next.first.systemAudioAdmission === first.systemAudioAdmission,
+                  next.first.microphoneRouteAdmission === first.microphoneRouteAdmission else { return false }
             guard let completion else { return true }
             guard completion.grant == next.completion?.grant else { return false }
             if let withdraw = completion.withdrawIfUnclaimed { return withdraw() }
@@ -670,7 +702,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         try await model.acquire()
         let work = PendingWindows()
         pendingWindows = work
-        defer { pendingWindows = nil }
+        defer { closeWarmPreview(); pendingWindows = nil }
         let signal = work.wake.continuation
         let assembly = Task {
             do {
@@ -778,9 +810,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         func notifyScheduler(_ block: Block) async {
             guard let scheduler, assemblyRevision == pressureRevision, !pausedForPressure,
                   !Task.isCancelled, !work.failed else { return }
-            if let fence = block.positions.first?.packet.systemAudioAdmission,
-               (try? fence.withAdmission { true }) != true { return }
-            await scheduler.livePreviewSpeechWindowArrived()
+            guard let packet = block.positions.first?.packet else { return }
+            do { _ = try admission(for: packet) } catch { return }
+            if let local = scheduler as? BackgroundProcessingGovernor, let route = currentWarmRoute() {
+                await local.localPreviewSpeechWindowArrived(requiring: route, source: source)
+            } else {
+                await scheduler.livePreviewSpeechWindowArrived()
+            }
         }
 
         // At most one speculative read on a new passage. Keep the untouched
@@ -887,7 +923,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                   let source = packet.sampleIdentity, source.isValid,
                   packet.audioData.count == source.sampleCount * 2 else { throw VoiceRecognitionError.invalidInput }
             let fence = try admission(for: packet)
-            if let priorAdmission, priorAdmission !== fence { throw VoiceRecognitionError.discontinuity }
+            if previous != nil, priorAdmission !== fence { throw VoiceRecognitionError.discontinuity }
             priorAdmission = fence
             if let previous, previous.recordingGeneration != source.recordingGeneration ||
                previous.continuityID != source.continuityID || previous.approximateOrigin != source.approximateOrigin ||
@@ -895,12 +931,15 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             // Opting in starts permission at the next captured packet. Finish the
             // earlier Live passage and start a fresh one, including its lookback.
             // Reinstalling the observer with the same capture grant has no effect.
-            let currentWindowGrant = windowGrant?(source, fence)
+            // The excerpt queue tracks microphone hardware separately. Its
+            // output parameter is exclusively the Mac playback permission.
+            let currentWindowGrant = windowGrant?(source, packet.systemAudioAdmission)
             if assemblyRevision != pressureRevision {
                 resetPassage()
                 assemblyRevision = pressureRevision
             }
             if previous != nil, currentWindowGrant !== priorWindowGrant {
+                closeWarmPreview()
                 if block.frames > 0 { await consume(block) }
                 submitPassage()
                 resetPassage()
@@ -972,7 +1011,8 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             return fence
         }
         guard packet.systemAudioAdmission == nil else { throw VoiceRecognitionError.invalidInput }
-        return nil
+        try packet.microphoneRouteAdmission?.withAdmission {}
+        return packet.microphoneRouteAdmission
     }
 
     private func process(pending: PendingWindows,
@@ -985,7 +1025,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         try Task.checkCancellation()
         guard revision == pressureRevision, !pausedForPressure, let update,
               pending === pendingWindows, let audible = pending.selected, !pending.failed else { return }
-        if let fence = audible.first.systemAudioAdmission, (try? fence.withAdmission { true }) != true {
+        do { _ = try admission(for: audible.first) } catch {
             metrics.privacyRevoked += 1
             return
         }
@@ -1003,9 +1043,17 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             return nil
         }
         let permit: BackgroundProcessingPermit?
+        let foreground: Bool
         if work.selected?.quietOnly == true || work.selected?.onlyIfIdle == true {
+            foreground = false
             permit = try await (governor as? any LivePreviewSpeechScheduling)?.tryAcquireQuietPreview()
+        } else if let local = governor as? BackgroundProcessingGovernor,
+                  let route = currentWarmRoute(), isBundledCPU(await model.status),
+                  let turn = try await local.tryAcquireForegroundPreview(requiring: route, source: source) {
+            foreground = true
+            permit = turn
         } else {
+            foreground = false
             permit = try await acquireForPreview()
         }
         guard let permit else { metrics.admissionDeferred += 1; return nil }
@@ -1029,7 +1077,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 try await BackgroundProcessingContext.$permit.withValue(permit) {
                     try BackgroundProcessingContext.checkCancellation()
                     try fence?.withAdmission {}
-                    let value = try await self.recognize(audible)
+                    let value = try await self.recognize(audible, admission: fence, keepDecoder: foreground)
                     try BackgroundProcessingContext.checkCancellation()
                     return value
                 }
@@ -1037,6 +1085,11 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         } catch {
             await governor.release(permit)
             try Task.checkCancellation()
+            closeWarmPreview()
+            if let fence, (try? fence.withAdmission { true }) != true {
+                metrics.privacyRevoked += 1
+                return nil
+            }
             if error is CancellationError { metrics.governorCancelled += 1; return nil }
             throw error
         }
@@ -1045,6 +1098,13 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         metrics.inferenceCompleted += 1
         let milliseconds = Double(AudioCaptureClock.nowNanos() - began) / 1_000_000
         metrics.maximumInferenceMilliseconds = max(milliseconds, metrics.maximumInferenceMilliseconds ?? 0)
+        if let fence, !audible.quietOnly, milliseconds < 250, includedPreviewModel != nil,
+           isBundledCPU(await model.status), revision == pressureRevision, !pausedForPressure,
+           work === pendingWindows, !work.failed, (try? fence.withAdmission { true }) == true {
+            warmPreview = (currentWarmRoute() ?? NativeMutationFence(requiring: fence), .now)
+        } else if !audible.quietOnly {
+            closeWarmPreview()
+        }
         guard let update else { metrics.blankResults += 1; return nil }
         if Self.isDecoderLoop(update.text, frames: audible.pcm.count / 2, sampleRate: audible.identity.sampleRate) {
             metrics.rejectedDecoderLoops += 1
@@ -1108,7 +1168,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         }
     }
 
-    private func recognize(_ window: Window) async throws -> VoiceRecognitionUpdate? {
+    private func recognize(_ window: Window, admission: NativeMutationFence?, keepDecoder: Bool) async throws -> VoiceRecognitionUpdate? {
         let source = window.identity
         // Very short raised previews sometimes return no words. Leave
         // the opening alone. After 2.4 s use the same single model call
@@ -1116,7 +1176,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         let analysis = window.quietOnly && window.frames >= 38_400
             ? AudioEnhancer.quietPreviewCopy(window.pcm) : window.pcm
         let appended = AudioCaptureClock.nowNanos()
-        let result = try await model.transcribe(analysis, admission: window.first.systemAudioAdmission)
+        let result = try await model.transcribe(analysis, admission: admission, keepDecoder: keepDecoder)
         let returned = AudioCaptureClock.nowNanos()
         try Task.checkCancellation()
         // Decide before the update reaches Live, captions, or the excerpt ledger.

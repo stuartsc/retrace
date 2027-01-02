@@ -6,6 +6,9 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 3 January 2027
 
+- While both live streams are busy, one recent saved recording can keep its turn on a lightly loaded Mac. A warmed, single-threaded local preview can run beside that turn for up to 1.5 seconds. Recording, dictation and pressure limits still take priority.
+- Audio preparation uses Apple Accelerate for PCM conversion and sound levels. The samples sent to Whisper and the thresholds for prioritising quiet audio stay the same.
+
 - After two audio checks run out of time, a routine screen text request can wait through the first 30 seconds of a longer retry already in progress. Live speech, dictation, explicit requests, resource pressure and screen work already queued keep their priority.
 
 - A quiet recording that slipped through Live can get a background check after eight first readings. Current speech and the reserved turn for older work keep priority. Cancelling a check during model start leaves the turn available.
