@@ -309,6 +309,13 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         }
     }
 
+    public func livePreviewSpeechWindowArrived(requiring admission: NativeMutationFence) {
+        guard !closed else { return }
+        // Recheck cancellation, the exact preview interval and its hardware
+        // route after the actor hop. Never retain a recording or its words.
+        try? admission.withJoinedAdmission { livePreviewSpeechWindowArrived() }
+    }
+
     public func livePreviewSpeechWindowArrived() {
         dashboardMayResumeAt = monotonicNow() + Self.liveSpeechQuietSeconds
         deferDashboardRefresh()

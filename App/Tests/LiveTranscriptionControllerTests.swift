@@ -142,6 +142,158 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         await owner.close()
     }
 
+    func testNativeMicrophoneAndMacSpeechDeferDashboardRefresh() async throws {
+        for source in [AudioSource.microphone, .system] {
+            let governor = await makeSpeechPriorityGovernor()
+            let admission = try await dashboardTurn(governor)
+            let refresh = try XCTUnwrap(admission)
+            let owner = LiveTranscriptionController(previewGovernor: governor,
+                changed: {}, makeSystemRecognizer: { DraftFixtureRecognizer() },
+                makeRecognizer: { DraftFixtureRecognizer() })
+            addTeardownBlock {
+                await owner.close()
+                await governor.release(refresh)
+                await governor.close()
+            }
+            await owner.setSystemAudioEnabled(source == .system)
+            await owner.setEnabled(true)
+            await owner.setRecording(true)
+            try await wait { await owner.snapshot().sources[source]?.state == .listening }
+            XCTAssertFalse(refresh.cancellation.isCancelled, "\(source) readiness is not speech")
+
+            owner.input.offer(packet(source: source))
+            try await wait { await owner.snapshot().sources[source]?.spans.map(\.text) == ["corrected draft"] }
+            try await wait { refresh.cancellation.isCancelled }
+            await governor.release(refresh)
+            let followUp = try await dashboardTurn(governor)
+            if let followUp { await governor.release(followUp) }
+            XCTAssertNil(followUp, "\(source) speech must defer new refreshes during the quiet interval")
+        }
+    }
+
+    func testNativeSpeechPreemptsSavedAudio() async throws {
+        let governor = await makeSpeechPriorityGovernor()
+        let admission = try await governor.tryAcquire(.recentTranscription)
+        let savedAudio = try XCTUnwrap(admission)
+        let owner = LiveTranscriptionController(previewGovernor: governor, changed: {},
+            makeRecognizer: { DraftFixtureRecognizer() })
+        addTeardownBlock {
+            await owner.close()
+            await governor.release(savedAudio)
+            await governor.close()
+        }
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        try await wait { await owner.snapshot().state == .listening }
+        XCTAssertFalse(savedAudio.cancellation.isCancelled)
+
+        owner.input.offer(packet())
+        try await wait { await owner.snapshot().text == "corrected draft" }
+        try await wait { savedAudio.cancellation.isCancelled }
+    }
+
+    func testNativeSignalRevokedBeforeGovernorAdmissionDoesNotCancelOrDelayRefresh() async throws {
+        let governor = await makeSpeechPriorityGovernor()
+        let permit = try await dashboardTurn(governor)
+        let refresh = try XCTUnwrap(permit)
+        addTeardownBlock {
+            await governor.release(refresh)
+            await governor.close()
+        }
+        let route = NativeMutationFence()
+        let pending = NativeMutationFence(requiring: route)
+        route.invalidate()
+        await governor.livePreviewSpeechWindowArrived(requiring: pending)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await governor.livePreviewSpeechWindowArrived(requiring: NativeMutationFence())
+        }
+        await cancelled.value
+        XCTAssertFalse(refresh.cancellation.isCancelled)
+        await governor.release(refresh)
+        let resumed = try await dashboardTurn(governor)
+        if let resumed { await governor.release(resumed) }
+        XCTAssertNotNil(resumed)
+    }
+
+    func testNativeRevisionsDoNotRepeatedlyInterruptSavedAudio() async throws {
+        let clock = QuietGrantClock()
+        clock.advance(1)
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+            monotonicNow: { clock.now })
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let recognizer = FirstPassFinalizationFixture(.alwaysPending)
+        let owner = LiveTranscriptionController(previewGovernor: governor, changed: {}, makeRecognizer: { recognizer })
+        let initial = try await dashboardTurn(governor)
+        let first = try XCTUnwrap(initial)
+        addTeardownBlock {
+            await owner.close()
+            await governor.release(first)
+            await governor.close()
+        }
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        try await wait { await owner.snapshot().state == .listening }
+        let audio = packet()
+        let identity = try XCTUnwrap(audio.sampleIdentity)
+        owner.input.offer(audio)
+        try await wait { await recognizer.queuedInput == identity }
+        try await recognizer.emitUpdate("first words")
+        try await wait { first.cancellation.isCancelled }
+        await governor.release(first)
+        clock.advance(10)
+        let resumed = try await dashboardTurn(governor)
+        let second = try XCTUnwrap(resumed)
+        addTeardownBlock { await governor.release(second) }
+
+        try await recognizer.emitUpdate("revised words")
+        // An ordered second revision proves the first has returned from the scheduler.
+        try await recognizer.emitUpdate("settled words")
+        try await wait { await owner.snapshot().text == "settled words" }
+        XCTAssertFalse(second.cancellation.isCancelled)
+
+        let more = packet(start: 160, continuing: identity)
+        owner.input.offer(more)
+        try await wait { await recognizer.queuedInput == more.sampleIdentity }
+        try await recognizer.emitUpdate("more words")
+        try await wait { second.cancellation.isCancelled }
+    }
+
+    func testNativeReadinessCueAndRevokedMicrophoneDoNotPreemptSavedAudio() async throws {
+        let governor = await makeSpeechPriorityGovernor()
+        let admission = try await governor.tryAcquire(.recentTranscription)
+        let savedAudio = try XCTUnwrap(admission)
+        let recognizer = FirstPassFinalizationFixture(.alwaysPending)
+        let processedCues = DraftAttemptCounter()
+        let owner = LiveTranscriptionController(previewGovernor: governor, changed: {}, microphoneEvent: { event in
+            if case .update(let update) = event, update.text == "[music]" { _ = processedCues.next() }
+        }, makeRecognizer: { recognizer })
+        addTeardownBlock {
+            await owner.close()
+            await governor.release(savedAudio)
+            await governor.close()
+        }
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        try await wait { await owner.snapshot().state == .listening }
+        XCTAssertFalse(savedAudio.cancellation.isCancelled, "Readiness is not speech")
+
+        let route = NativeMutationFence()
+        let audio = packet(route: route)
+        let identity = try XCTUnwrap(audio.sampleIdentity)
+        owner.input.offer(audio)
+        try await wait { await recognizer.queuedInput == identity }
+        try await recognizer.emitUpdate("[music]")
+        // The marker callback only runs after the owner handles the update.
+        try await wait { processedCues.count == 1 }
+        XCTAssertFalse(savedAudio.cancellation.isCancelled, "A standalone sound cue is not speech")
+
+        route.invalidate()
+        try await recognizer.emitUpdate("Revoked draft")
+        try await wait { await owner.snapshot().state == .interrupted }
+        XCTAssertFalse(savedAudio.cancellation.isCancelled, "Revoked microphone input cannot claim priority")
+    }
+
     func testNativeTracksSurviveBriefHostLoadAndStopOnSustainedLoadOrHeat() async throws {
         let mic = DraftFixtureRecognizer(), mac = DraftFixtureRecognizer()
         let pressure = DraftPressureFixture()
@@ -862,6 +1014,18 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         XCTFail("Draft state did not settle")
     }
 
+    private func makeSpeechPriorityGovernor() async -> BackgroundProcessingGovernor {
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { 1 })
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        return governor
+    }
+
+    private func dashboardTurn(_ governor: BackgroundProcessingGovernor) async throws -> BackgroundProcessingPermit? {
+        try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            try await governor.tryAcquire(.dashboardRefresh)
+        }
+    }
+
     private func startFirstPassOwner(microphone: any VoiceRecognitionProtocol,
                                      system: FirstPassFinalizationFixture? = nil) async -> LiveTranscriptionController {
         let owner = LiveTranscriptionController(sourceIdleTimeout: .seconds(30), changed: {},
@@ -978,6 +1142,13 @@ actor FirstPassFinalizationFixture: VoiceRecognitionProtocol {
         self.response = response
         self.text = text
         self.onPending = onPending
+    }
+
+    func emitUpdate(_ text: String) async throws {
+        let source = try XCTUnwrap(queuedInput)
+        let receive = try XCTUnwrap(self.receive)
+        try await receive(.update(.init(source: source, startSample: source.startSample,
+            endSample: source.startSample + source.sampleCount, text: text, tokens: [], isFinal: true)))
     }
 
     func requestFinalization(source: LiveAudioSampleIdentity, throughSample: Int64) async throws {
